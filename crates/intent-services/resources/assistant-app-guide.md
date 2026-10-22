@@ -59,7 +59,7 @@ Open Settings and use these sidebar labels (English labels shown):
 
 | Section | What it contains | Canonical link |
 | --- | --- | --- |
-| Appearance | Theme, colors, language, fonts, and chat display (such as Collapse tool activity) | `/settings?tab=display#theme` |
+| Appearance | Theme, colors, language, fonts, and chat display (such as Show full transcript) | `/settings?tab=display#theme` |
 | General | Notifications, updates, external apps, GitHub link behavior | `/settings?tab=app-behavior#notifications` |
 | Input and shortcuts | Voice dictation and keyboard shortcuts | `/settings?tab=input#keyboard-shortcuts` |
 | Agent defaults | Global instructions and agent features | `/settings?tab=agent-behavior#global-instructions` |
@@ -398,6 +398,16 @@ At the start of the text, **Up Arrow** moves to an older prompt; at the end,
 message is present, **Up Arrow** in an empty composer edits that message first.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/TipTapEditor.svelte; src/lib/utils/user-message-presentation.ts. -->
+
+Agent turns use a condensed view by default: expand the activity row to see the
+work behind an answer. Automatic event history stays in a pinned footer above
+the composer, titled **Events** when nothing is pending and **Waiting** while
+watches or automatic messages are pending. For all intermediate messages, tool
+calls, and reasoning inline, turn on **Settings → Appearance → Show full
+transcript**. Automatic updates then show their source category inline. This
+choice is saved on this device; previously saved transcript choices are kept.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/{ChatPanel,MessageContent,StreamingMessageContent,ResponseGroup,EventSubscriptionsCard}.svelte; src/lib/components/chat/operational-run-collapse.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
 
 On desktop, recent conversation messages appear progressively, newest first, while
 older messages in the initial window load. The conversation stays bottom-aligned
