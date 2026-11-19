@@ -12,10 +12,11 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
+use intentd_test_support::GuardedChild;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,15 +37,14 @@ const TOKEN: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdc
 
 /// Live `intentd serve` process; killed and its data dir removed on drop.
 struct Daemon {
-    child: Child,
+    child: GuardedChild,
     _data_dir_guard: tempfile::TempDir,
     data_dir: PathBuf,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.kill_tree();
     }
 }
 
@@ -52,7 +52,7 @@ fn temp_data_dir() -> tempfile::TempDir {
     common::test_tempdir_in("/tmp", "itd-wss-host-")
 }
 
-fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
+fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> GuardedChild {
     let log = std::fs::File::create(data_dir.join("daemon.log")).expect("create daemon log");
     let workspaces_dir = data_dir.join("workspaces");
     std::fs::create_dir_all(&workspaces_dir).expect("mkdir hermetic workspaces dir");
@@ -69,7 +69,7 @@ fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
         cmd.env(k, v);
     }
     common::hermetic_fixture_identity(&mut cmd, data_dir);
-    cmd.spawn().expect("spawn intentd serve")
+    GuardedChild::spawn(&mut cmd).expect("spawn intentd serve")
 }
 
 async fn await_uds(socket: &Path) -> bool {
@@ -367,129 +367,6 @@ async fn host_detection_services_over_wss() {
     );
 }
 
-/// Setup is deliberately unavailable over WSS, even after an app-capability
-/// hello. The real UDS path requires that handshake and owns its operation.
-#[tokio::test]
-async fn antigravity_setup_is_local_app_only_and_connection_owned() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    async fn uds_call(
-        reader: &mut BufReader<UnixStream>,
-        id: i64,
-        method: &str,
-        params: Value,
-    ) -> Value {
-        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        reader
-            .get_mut()
-            .write_all(format!("{frame}\n").as_bytes())
-            .await
-            .unwrap();
-        loop {
-            let mut line = String::new();
-            timeout(common::rpc_read_timeout(), reader.read_line(&mut line))
-                .await
-                .unwrap()
-                .unwrap();
-            let response: Value = serde_json::from_str(&line).unwrap();
-            if response["id"] == id {
-                return response;
-            }
-        }
-    }
-
-    let (daemon, port, cfg) = boot().await;
-    let mut ws = connect_ws(port, cfg).await;
-    let hello = wss_rpc(
-        &mut ws,
-        1,
-        "client.hello",
-        json!({"capabilities":{"antigravitySetup":1}}),
-    )
-    .await;
-    assert_eq!(hello["server"]["capabilities"]["antigravitySetup"], 1);
-    for (id, method) in (2_i64..).zip([
-        "providers.setup.status",
-        "providers.setup.start",
-        "providers.setup.login",
-        "providers.setup.cancel",
-    ]) {
-        ws.send(Message::Text(
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":{"providerId":"antigravity"}})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let response = wss_expect_error(&mut ws, id).await;
-        assert_eq!(response["jsonrpc"], "2.0");
-        assert_eq!(response["id"], id);
-        assert_eq!(response["error"]["code"], -32001);
-        assert_eq!(
-            response["error"]["message"],
-            "Antigravity setup requires an authorized local app connection"
-        );
-        assert!(response.get("result").is_none());
-    }
-    let mut local = BufReader::new(
-        UnixStream::connect(daemon.data_dir.join("intentd.sock"))
-            .await
-            .unwrap(),
-    );
-    let request = json!({"providerId":"antigravity"});
-    let anonymous = uds_call(&mut local, 10, "providers.setup.status", request.clone()).await;
-    assert_eq!(anonymous["error"]["code"], -32001);
-    let hello = uds_call(
-        &mut local,
-        11,
-        "client.hello",
-        json!({"capabilities":{"antigravitySetup":1}}),
-    )
-    .await;
-    assert!(hello.get("error").is_none());
-    let status = uds_call(&mut local, 12, "providers.setup.status", request.clone()).await;
-    assert_eq!(status["result"]["phase"], "idle");
-    assert!(status["result"]["cliDetected"].is_boolean());
-    assert!(status["result"]["runtimeInstalled"].is_boolean());
-    assert!(status["result"]["operationId"].is_null());
-    // A deliberately invalid custom path guarantees no downloads or real ACP
-    // subprocesses, even on a developer host with Antigravity installed.
-    let setting = uds_call(&mut local,13,"settings.update",json!({"changes":[{"path":"providers.paths","value":{"antigravity":daemon.data_dir.join("missing-bridge")}}]})).await;
-    assert!(setting.get("error").is_none(), "{setting}");
-    let started = uds_call(&mut local, 14, "providers.setup.start", request).await;
-    let operation_id = started["result"]["operationId"].as_str().unwrap();
-    let mut other = BufReader::new(
-        UnixStream::connect(daemon.data_dir.join("intentd.sock"))
-            .await
-            .unwrap(),
-    );
-    uds_call(
-        &mut other,
-        15,
-        "client.hello",
-        json!({"capabilities":{"antigravitySetup":1}}),
-    )
-    .await;
-    let params = json!({"providerId":"antigravity","operationId":operation_id});
-    for method in ["providers.setup.login", "providers.setup.cancel"] {
-        let response = uds_call(&mut other, 16, method, params.clone()).await;
-        assert_eq!(response["error"]["code"], -32602);
-    }
-    let cancelled = uds_call(&mut local, 17, "providers.setup.cancel", params.clone()).await;
-    assert_eq!(cancelled["result"]["phase"], "cancelled");
-    let login = uds_call(&mut local, 18, "providers.setup.login", params).await;
-    assert_eq!(login["error"]["code"], -32602);
-    uds_call(&mut local, 19, "client.hello", json!({})).await;
-    let revoked = uds_call(
-        &mut local,
-        20,
-        "providers.setup.status",
-        json!({"providerId":"antigravity"}),
-    )
-    .await;
-    assert_eq!(revoked["error"]["code"], -32001);
-}
-
 /// host.findApp / host.listInstalledEditors over the real WSS wire.
 #[tokio::test]
 async fn host_app_detection_services_over_wss() {
@@ -608,6 +485,7 @@ async fn host_provider_auth_status_over_wss() {
         "grok",
         "pi",
         "antigravity",
+        "cursor",
     ];
     assert_eq!(
         providers.len(),
@@ -863,7 +741,7 @@ fi
         }
         common::hermetic_fixture_identity(&mut command, &data_dir);
         let _daemon = Daemon {
-            child: command.spawn().unwrap(),
+            child: GuardedChild::spawn(&mut command).unwrap(),
             _data_dir_guard: data_dir_guard,
             data_dir: data_dir.clone(),
         };
@@ -941,9 +819,7 @@ async fn host_check_auggie_is_resolution_only_over_wss() {
 /// Seed one workspace with a filesystem root so `host.exec` can enforce the
 /// within-workspace containment guard on `cwd`. Returns `(workspace_id, root)`.
 async fn seed_workspace_with_path(data_dir: &Path, root: &Path) -> String {
-    use intent_core::{
-        now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceId, WorkspaceStatus,
-    };
+    use intent_core::{now_iso, Workspace, WorkspaceId};
     use intent_store::Store;
     let db_path = data_dir.join("intentd.db");
     let store = Store::open(&db_path).await.expect("open store");
@@ -953,49 +829,11 @@ async fn seed_workspace_with_path(data_dir: &Path, root: &Path) -> String {
         id: ws_id.clone(),
         title: "WSS-HOST-EXEC".to_string(),
         branch: "main".to_string(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
         path: Some(root.to_string_lossy().into_owned()),
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
         worktree_path: Some(root.to_string_lossy().into_owned()),
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     };
     store.insert_workspace(&ws).await.expect("insert ws");
     ws_id.0
@@ -1231,9 +1069,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let next = timeout(Duration::from_secs(secs), ws.next())
-            .await
-            .expect("wss stream event timed out");
+        let next = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(secs)),
+            ws.next(),
+        )
+        .await
+        .expect("wss stream event timed out");
         match next {
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
@@ -1954,6 +1795,28 @@ async fn host_provider_discovery_over_wss() {
         "{pi}"
     );
     for p in providers.iter().filter(|p| p["id"] != "pi") {
+        // Cursor reports its CLI identity (cliCommand/cliVersion) without a
+        // version requirement.
+        if p["id"] == "cursor" {
+            assert!(p.get("cliRequirement").is_none(), "{p}");
+            if p.get("cliCommand").is_some() {
+                assert_eq!(p["cliCommand"], "cursor-agent", "{p}");
+            }
+            continue;
+        }
+        // agy's minimum is the first release with `agy acp`; an old agy is
+        // updated at launch, never gated.
+        if p["id"] == "antigravity" {
+            assert_eq!(p["cliCommand"], "agy", "{p}");
+            assert_eq!(
+                p["cliMinimumVersion"],
+                intent_providers::antigravity::MIN_VERSION,
+                "{p}"
+            );
+            assert_eq!(p["cliResolved"], p["installed"], "{p}");
+            assert!(p.get("cliUpdateError").is_none(), "{p}");
+            continue;
+        }
         if let Some(requirement) =
             intent_providers::adapter_cli::requirement(p["id"].as_str().unwrap())
         {
@@ -2159,6 +2022,84 @@ async fn host_provider_discovery_honors_path_overrides_over_wss() {
         Some(unsloth_bin.to_str().unwrap()),
         "secondaryResolvedPath must stay auto-detected, never the override: {unsloth}"
     );
+
+    drop(daemon);
+}
+
+/// WSS e2e for display versions on host.providerDiscovery: installed
+/// local-binary providers report their CLI's `--version` line as
+/// `cliVersion` (unsloth: its own `unsloth` CLI, not the opencode primary),
+/// and a CLI that hangs is cut off without a version.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_provider_discovery_reports_cli_versions_over_wss() {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+
+    let bin_dir = data_dir.join("override-bins");
+    std::fs::create_dir_all(&bin_dir).expect("mkdir override bins");
+    let fakes = [
+        ("auggie", "#!/bin/sh\necho '0.35.0 (commit 9a7f3836)'\n"),
+        ("opencode", "#!/bin/sh\necho 1.18.18\n"),
+        ("unsloth", "#!/bin/sh\necho 'unsloth 2026.8.18'\n"),
+        ("grok", "#!/bin/sh\nsleep 30\n"),
+    ];
+    let mut config = String::from("[providers.paths]\n");
+    for (name, script) in fakes {
+        let bin = bin_dir.join(name);
+        std::fs::write(&bin, script).expect("write fake bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+        writeln!(config, "{name} = \"{}\"", bin.display()).expect("write config line");
+    }
+    std::fs::write(data_dir.join("config.toml"), config).expect("seed config.toml");
+
+    let env: [(&str, &str); 1] = [("INTENTD_AUTH_TOKEN", TOKEN)];
+    let child = spawn_serve(&data_dir, "both", &env);
+    let daemon = Daemon {
+        child,
+        _data_dir_guard: data_dir_guard,
+        data_dir: data_dir.clone(),
+    };
+
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let mut ws = connect_ws(port, client_config(&fingerprint)).await;
+
+    // The hanging grok CLI (sleep 30) must be cut off for this call to
+    // return within the RPC helper's own timeout.
+    let result = wss_rpc(&mut ws, 2, "host.providerDiscovery", json!({})).await;
+    let row = |id: &str| {
+        result["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("{id} must be in the discovery payload"))
+            .clone()
+    };
+
+    for (id, version) in [
+        ("auggie", "0.35.0 (commit 9a7f3836)"),
+        ("opencode", "1.18.18"),
+        ("unsloth", "unsloth 2026.8.18"),
+    ] {
+        let p = row(id);
+        assert_eq!(p["installed"], true, "{p}");
+        assert_eq!(p["cliVersion"], version, "{p}");
+    }
+    let grok = row("grok");
+    assert_eq!(grok["installed"], true, "{grok}");
+    assert!(grok.get("cliVersion").is_none(), "{grok}");
 
     drop(daemon);
 }

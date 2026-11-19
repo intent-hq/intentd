@@ -33,6 +33,7 @@ pub(crate) static ENTRY: HarnessEntry = HarnessEntry {
     version: "1.0",
     harness: &V1,
     doctrine: &DOCTRINE,
+    context: &super::CONTEXT_V1,
     default_features: intent_core::settings_file::AgentFeaturesSettings::default,
     feature_labels: FEATURE_LABELS,
 };
@@ -45,11 +46,13 @@ pub(crate) const FEATURE_LABELS: &[(&str, &str)] = &[
     ("scripts", "Saved scripts (ws.script.*)"),
     ("terminalAccess", "Terminal read access (ws.terminal.*)"),
     ("browserAutomation", "Browser automation (ws.browser.*)"),
+    ("desktopControl", "Desktop control (ws.desktop.*)"),
     ("richChatBlocks", "Rich chat block guidance"),
     (
         "structuredQuestions",
         "Structured questions (ws.app.question.ask)",
     ),
+    ("secretRequests", "Secret requests (ws.secret.*)"),
     (
         "attentionRequests",
         "Attention requests (reportBlocker / requestDiscussion)",
@@ -78,6 +81,12 @@ pub(crate) const STALE_REDRIVE_NOTE_PREFIX: &str =
 /// drained again. Distinct from [`STALE_REDRIVE_NOTE_PREFIX`] ("…queued
 /// before you completed"), so the two checks never shadow each other.
 pub(crate) const DEQUEUE_WAIT_NOTE_PREFIX: &str = "[SYSTEM NOTE] This message was queued at";
+
+/// Stable prefix of [`Harness::preemption_attribution_note`], asserted by the
+/// goldens. NOT the annotation skip condition: the guard exact-matches the
+/// whole trailing note, so a body quoting this prefix still gets the note.
+pub(crate) const PREEMPTION_ATTRIBUTION_NOTE_PREFIX: &str =
+    "[SYSTEM NOTE] This message interrupted your previous turn.";
 
 /// Stable prefix of [`Harness::a2a_sender_note`], asserted by the goldens
 /// as the contract the FE's header-strip regex keys on. NOT the annotation
@@ -112,7 +121,7 @@ pub(super) fn single_line_name(name: Option<&str>) -> Option<String> {
 
 /// Cap (in chars) on the `[hook logs]` section appended to dispatch/evict
 /// wakes.
-pub(crate) const HOOK_WAKE_LOGS_CAP: usize = 2048;
+pub const HOOK_WAKE_LOGS_CAP: usize = 2048;
 
 /// `{name} ({id})` display label for a settling child, falling back to the
 /// bare id when no name resolved.
@@ -166,6 +175,60 @@ fn attention_verb(kind: &str) -> &str {
     }
 }
 
+/// Per-reviewer review changes (intentd#2605: a repeated `changes
+/// requested` left the decision and counts unchanged, so no wake fired).
+/// Reported only when BOTH snapshots carry `latestReviews`, so a baseline
+/// persisted before the field existed is adopted silently. Two lines:
+/// a reviewer's latest review identity moved ("new review"), and an
+/// approve / changes-requested review is now known to be on an older
+/// commit and was not already reported so ("older commit"; a baseline whose
+/// head was unknown counts as not yet reported).
+fn diff_latest_reviews(old: &PrMonitorSnapshot, new: &PrMonitorSnapshot) -> Vec<String> {
+    let (Some(before), Some(after)) = (
+        old.requirements.approvals.latest_reviews.as_ref(),
+        new.requirements.approvals.latest_reviews.as_ref(),
+    ) else {
+        return Vec::new();
+    };
+    let short = |sha: &str| -> String { sha.chars().take(8).collect() };
+    let head = new.head_sha.as_deref().filter(|h| !h.is_empty());
+    let mut changes = Vec::new();
+    // Oldest first, so a wake reads chronologically.
+    for review in after.iter().rev() {
+        let prior = before.iter().find(|b| b.reviewer == review.reviewer);
+        let state = review.state.replace('_', " ");
+        if prior.is_none_or(|p| p.identity() != review.identity()) {
+            let place = match (review.commit_sha.as_deref(), review.on_current_head) {
+                (Some(commit), Some(true)) => format!(" on {} (current head)", short(commit)),
+                (Some(commit), Some(false)) => format!(
+                    " on {} (older commit; head is {})",
+                    short(commit),
+                    head.map_or_else(|| "unknown".to_string(), short)
+                ),
+                (Some(commit), None) => format!(" on {}", short(commit)),
+                (None, _) => String::new(),
+            };
+            changes.push(format!(
+                "new review from {}: {state}{place}",
+                review.reviewer
+            ));
+        } else if matches!(review.state.as_str(), "approved" | "changes_requested")
+            && review.on_current_head == Some(false)
+            && prior.is_some_and(|p| p.on_current_head != Some(false))
+        {
+            if let (Some(commit), Some(head)) = (review.commit_sha.as_deref(), head) {
+                changes.push(format!(
+                    "{}'s latest review ({state}) is on an older commit {}; head is {}",
+                    review.reviewer,
+                    short(commit),
+                    short(head)
+                ));
+            }
+        }
+    }
+    changes
+}
+
 fn describe_opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "unknown".to_string(), |v| v.to_string())
 }
@@ -191,7 +254,7 @@ fn plural(n: i64) -> &'static str {
 /// name's required flag, independently of uncertainty for other check names.
 ///
 /// Normal success transitions are suppressed: a check going `pending` →
-/// `passed`, or appearing already green, is expected progress rather than a
+/// `passed` or `skipped`, or appearing already green or skipped, is expected progress rather than a
 /// reportable change — the suite-completion summary in
 /// [`V1::pr_diff_lines`] covers the "everything finished" moment. A
 /// `failed` → `passed` recovery IS reported, since it resolves a previously
@@ -214,13 +277,14 @@ fn diff_checks(old: &PrMonitorSnapshot, new: &PrMonitorSnapshot) -> Vec<String> 
     for check in &n.items {
         match before.get(&check.name) {
             None => {
-                if check.status != "passed" {
+                if !matches!(check.status.as_str(), "passed" | "skipped") {
                     changes.push(format!("check started: {} ({})", check.name, check.status));
                 }
             }
             Some(prev) => {
                 if prev.status != check.status
-                    && !(check.status == "passed" && prev.status == "pending")
+                    && !(matches!(check.status.as_str(), "passed" | "skipped")
+                        && prev.status == "pending")
                 {
                     changes.push(format!(
                         "check {}: {} → {}",
@@ -273,45 +337,6 @@ impl Harness for V1 {
             "Prefix these commands with rtk for compressed, LLM-friendly output: {}",
             subcommands.join(", ")
         )
-    }
-
-    fn sandboxed_implementor_hint(&self, sandbox_path: &str, sandbox_branch: &str) -> String {
-        // Base commit isn't on AgentSession; it is tracked in the sandbox
-        // record, so the hint names that instead of a SHA.
-        let base_sha_note = "base commit tracked in sandbox metadata";
-        format!(
-            "## Workspace Isolation\n\n\
-             You are working in an **isolated CoW (copy-on-write) sandbox** at `{sandbox_path}` \
-             on branch `{sandbox_branch}` ({base_sha_note}). Your dependency caches (node_modules, \
-             target/, .venv, etc.) are warm — you inherited them from the canonical workspace.\n\n\
-             **Critical constraints:**\n\
-             - Do NOT switch branches or checkout other refs in your sandbox.\n\
-             - On completion, the system automatically merges your branch back to the canonical workspace.\n\
-             - If your changes conflict with canonical, you will be **woken with the conflicting paths** \
-             and a ref to reconcile against. When that happens, resolve the conflicts **in your sandbox only** \
-             (rebase or merge onto the fetched canonical ref), then end your turn again. The system will \
-             retry the merge. Do NOT attempt to touch other checkouts or the canonical workspace directly.\n\
-             - You have up to 2 conflict-resolution attempts before the merge is deferred to manual intervention."
-        )
-    }
-
-    fn coordinator_cow_hint(&self) -> String {
-        "## Agent Delegation & Isolation\n\n\
-         Delegated agents in this workspace run in **isolated CoW sandboxes** when you \
-         use `isolation: \"cow\"` (or when the workspace's `cowIsolation` setting defaults it). \
-         Each sandboxed agent works in its own copy-on-write clone of the workspace directory, \
-         so parallel delegation is safe even when tasks touch overlapping files — agents cannot \
-         stomp each other's work.\n\n\
-         **Merge-back is automatic:** when a sandboxed agent completes, the system merges its \
-         commits back into the canonical workspace **before** waking you. Clean merges propagate \
-         completion normally. Conflicts suppress completion propagation and wake the agent (not you) \
-         with conflict paths and resolution instructions; the agent fixes its sandbox and retries \
-         the merge (up to 2 attempts).\n\n\
-         **You only handle `blocked` outcomes:** if the canonical workspace has uncommitted changes \
-         overlapping with the agent's work, or if conflict retries are exhausted, completion propagates \
-         with `merge_pending` status. Use `sandbox.cow.merge` or `sandbox.cow.discard` RPCs, or ask the user \
-         to commit/stash their WIP, then manually merge."
-            .to_string()
     }
 
     fn specialist_role_section(&self, behavior_prompt: &str) -> String {
@@ -513,6 +538,15 @@ impl Harness for V1 {
         }
     }
 
+    fn preemption_attribution_note(&self) -> String {
+        format!(
+            "{PREEMPTION_ATTRIBUTION_NOTE_PREFIX} Any \"interrupted by user\" text, or tool-use \
+             rejection telling you to stop and wait for the user, just before this message was \
+             caused by this message's delivery, not by the user. Do not wait for the user because \
+             of it: act on this message, and re-run an interrupted tool call if it is still needed."
+        )
+    }
+
     fn collaborator_sender_preamble(
         &self,
         login: Option<&str>,
@@ -577,8 +611,37 @@ impl Harness for V1 {
             .to_string()
     }
 
-    fn note_images_notice(&self, n: usize) -> String {
-        format!("[System: {n} image(s) from the referenced note(s) are attached to this message.]")
+    fn note_reference_notice(
+        &self,
+        title: &str,
+        id: &str,
+        image_urls: &[String],
+        omitted: usize,
+    ) -> String {
+        let (title, id) = (notice_field(title), notice_field(id));
+        let mut notice = format!(
+            "[Note in context: \"{title}\" (ID: {id}). Its content is NOT inlined in this \
+             message; read it with ws.note.read(\"{id}\")."
+        );
+        if !image_urls.is_empty() {
+            let total = image_urls.len() + omitted;
+            let _ = write!(
+                notice,
+                " It embeds {total} image(s), also NOT inlined; view one with \
+                 ws.note.readAsset(\"<url>\"):"
+            );
+            for url in image_urls {
+                let _ = write!(notice, "\n- {url}");
+            }
+            if omitted > 0 {
+                let _ = write!(
+                    notice,
+                    "\n- …and {omitted} more (listed in the note content)"
+                );
+            }
+        }
+        notice.push(']');
+        notice
     }
 
     fn attachment_reference_notice(
@@ -965,8 +1028,21 @@ impl Harness for V1 {
     }
 
     fn pr_checklist(&self, s: &PrMonitorSnapshot) -> String {
+        let mut requirements =
+            serde_json::to_value(&s.requirements).expect("serialize requirements");
+        // A carried-forward list is bookkeeping, not this read's observation:
+        // render the row as unknown rather than as fresh data.
+        if s.latest_reviews_carried {
+            if let Some(approvals) = requirements
+                .get_mut("approvals")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                approvals.remove("latestReviews");
+            }
+        }
         super::review_wake::checklist(
-            &serde_json::to_value(&s.requirements).expect("serialize requirements"),
+            &requirements,
+            s.head_sha.as_deref(),
             crate::pr_monitor::requirements_ready(&s.requirements),
         )
     }
@@ -1022,6 +1098,7 @@ impl Harness for V1 {
                 describe_opt(n.approvals.needed)
             ));
         }
+        changes.extend(diff_latest_reviews(old, new));
 
         // Comments + threads.
         if old.conversation_count != new.conversation_count {
@@ -1042,10 +1119,14 @@ impl Harness for V1 {
                 new.review_comment_count
             ));
         }
-        // A count delta is only meaningful when both sides are known; a
-        // readability transition is reported as such, never as a `n → 0` /
-        // `0 → n` delta.
-        match (o.threads.unresolved, n.threads.unresolved) {
+        // Counts compare last known values: an unreadable thread read is
+        // silent, and a recovery reports only a count that differs from the
+        // last one seen (never a fabricated `n → 0` / `0 → n` delta). Only a
+        // count never known before reports as "readable again".
+        match (
+            old.unresolved_threads_known(),
+            new.unresolved_threads_known(),
+        ) {
             (Some(before), Some(after)) if before != after => {
                 let verb = if after < before {
                     "thread(s) resolved"
@@ -1053,10 +1134,6 @@ impl Harness for V1 {
                     "thread(s) unresolved/opened"
                 };
                 changes.push(format!("{verb}: {before} → {after} unresolved"));
-            }
-            (Some(_), None) => {
-                changes
-                    .push("review threads unreadable (resolution state unavailable)".to_string());
             }
             (None, Some(after)) => {
                 changes.push(format!("review threads readable again: {after} unresolved"));
@@ -1074,14 +1151,35 @@ impl Harness for V1 {
             && n.checks.pending == 0
             && n.checks.total > 0
         {
-            changes.push(if n.checks.failed == 0 {
-                format!("all checks passed ({})", n.checks.total)
-            } else {
-                format!(
-                    "all checks completed: {} passed, {} failed",
-                    n.checks.passed, n.checks.failed
-                )
-            });
+            changes.push(super::review_wake::checks_completed(
+                n.checks.total,
+                n.checks.passed,
+                n.checks.failed,
+                &n.checks.names_with("skipped"),
+            ));
+        }
+
+        // CI never started on the head (intentd#2531): reported once per
+        // head, keyed on the flagged SHA. Its clearing is silent — arriving
+        // checks, a new head or conflicts report themselves.
+        if let Some(stall) = &n.checks_not_started {
+            let flagged_before = o
+                .checks_not_started
+                .as_ref()
+                .is_some_and(|s| s.head_sha == stall.head_sha)
+                || [old, new].iter().any(|s| {
+                    s.checks_not_started_delivered.as_deref() == Some(stall.head_sha.as_str())
+                });
+            if !flagged_before {
+                let short: String = stall.head_sha.chars().take(8).collect();
+                changes.push(format!(
+                    "no checks reported for head {short} after {}+ min — CI may never have \
+                     started; push again (e.g. an empty commit) or rebase to trigger it \
+                     (expected only if the required checks are path-filtered or run only in \
+                     the merge queue)",
+                    stall.threshold_minutes
+                ));
+            }
         }
 
         // Mergeability + residual signals. `unknown` is a transient GitHub
@@ -1092,15 +1190,17 @@ impl Harness for V1 {
         // direction is suppressed alongside the raw `mergeable`/`merge
         // state` transitions (the appearing direction always reports). A
         // blip either reverts (net silent against the emit baseline) or
-        // settles at a known value, which then reports as a single
-        // old → new line.
-        let merge_state_known = n
-            .merge_state_status
-            .as_deref()
-            .is_some_and(|s| s != "UNKNOWN");
-        let recomputing = n.mergeable.is_none() || !merge_state_known;
-        if o.has_conflicts != n.has_conflicts && (n.has_conflicts || !recomputing) {
-            changes.push(if n.has_conflicts {
+        // settles at a known value, which reports as a single old → new line
+        // only when it differs from the last known one, even after an
+        // unrelated wake moved the emit baseline onto the unknown read.
+        // The derived signals likewise compare the last known verdict, so
+        // settling back at it after such a wake is silent too.
+        let merge_state_known =
+            crate::pr_monitor::known_merge_state(n.merge_state_status.as_deref()).is_some();
+        let recomputing = new.merge_recomputing();
+        let has_conflicts = new.has_conflicts_known();
+        if old.has_conflicts_known() != has_conflicts && (has_conflicts || !recomputing) {
+            changes.push(if has_conflicts {
                 "merge conflicts appeared".to_string()
             } else {
                 "merge conflicts resolved".to_string()
@@ -1110,7 +1210,13 @@ impl Harness for V1 {
         // availability changes warrant a wake or reset the debounce window.
         // Only a known true→false forge verdict clears this requirement.
         // In particular, an old persisted baseline has None, not false.
-        let update_change = match (o.branch_update_required, n.branch_update_required) {
+        // Verdicts compare last known values: GitHub reports the verdict
+        // unknown while it recomputes after the base moves, and that blip
+        // (or its settling back) is not news (intent-hq/intent#8843).
+        let update_change = match (
+            old.branch_update_required_known(),
+            new.branch_update_required_known(),
+        ) {
             (Some(false), Some(true)) => Some("forge now requires a branch update before merging"),
             (Some(true), Some(false)) => {
                 Some("forge no longer requires a branch update before merging")
@@ -1119,7 +1225,6 @@ impl Harness for V1 {
                 Some("forge branch-update requirement available: required before merging")
             }
             (None, Some(false)) => Some("forge branch-update requirement available: not required"),
-            (Some(_), None) => Some("forge branch-update requirement unknown"),
             _ => None,
         };
         if let Some(line) = update_change {
@@ -1149,24 +1254,88 @@ impl Harness for V1 {
                 });
             }
         }
-        if o.mergeable != n.mergeable && n.mergeable.is_some() {
+        // The queue entry's state is otherwise informational (position,
+        // size, estimate), but `unmergeable` strands the PR. GitHub raises
+        // it for two causes. Usually the entry's merge-group CI failed: the
+        // flag comes minutes after the failure, before the ejection (four
+        // intentd wakes on 2026-11-08, each read as a conflict with a clean
+        // merge-tree). Then the wake names the failed check so the agent
+        // diagnoses it. Otherwise the PR conflicts with an entry ahead, or
+        // the flag is stale (intentd#2937 re-enqueued unchanged and merged),
+        // so the advice checks the conflict before fixing anything; its
+        // branch is locked while queued (intentd#2897 sat ~55 min). A
+        // failed check found after a conflict line reports again. Recovery
+        // reports only while the entry is still read with a known state;
+        // leaving the queue reports itself.
+        let queued_entry = |r: &crate::pr_ops::MergeRequirements| {
+            r.merge_queue
+                .clone()
+                .filter(|_| r.is_in_merge_queue == Some(true))
+        };
+        let (before, after) = (queued_entry(o), queued_entry(n));
+        let state = |e: &Option<intent_sourcecontrol::MergeQueueEntry>| {
+            e.as_ref().and_then(|e| e.state.clone())
+        };
+        let failed = |e: &Option<intent_sourcecontrol::MergeQueueEntry>| {
+            e.as_ref().and_then(|e| e.failed_check.clone())
+        };
+        match (state(&before).as_deref(), state(&after).as_deref()) {
+            (was, Some("unmergeable")) => match failed(&after) {
+                Some(check) if was != Some("unmergeable") || failed(&before).is_none() => {
+                    changes.push(format!(
+                        "merge queue entry is UNMERGEABLE because its merge-group CI failed, \
+                         not because of a conflict: {}. Read that job's log and diagnose it \
+                         first. The queue ejects the entry once its required checks finish; \
+                         its branch is locked while queued, so to push a fix sooner remove it \
+                         from the queue (GraphQL dequeuePullRequest). If the failure is \
+                         infrastructure (a lost runner, a timeout, a flake), enqueue the same \
+                         commit again; otherwise fix the branch, then enqueue it again",
+                        super::review_wake::merge_group_failure(&check)
+                    ));
+                }
+                None if was != Some("unmergeable") => {
+                    changes.push(
+                        "merge queue entry is UNMERGEABLE: the PR conflicts with an entry ahead \
+                         of it and will not merge. Its branch is locked while queued, so a push \
+                         is rejected — remove it from the queue first (GraphQL \
+                         dequeuePullRequest), then git fetch origin and check the conflict is \
+                         real: git merge-tree --write-tree <entry ahead's merge-group branch \
+                         origin/gh-readonly-queue/<base>/pr-<ahead>-<sha>, or origin/<base> when \
+                         none is ahead> <this head>. If that is clean the flag was stale: \
+                         enqueue the same commit again; otherwise fix the branch, then enqueue \
+                         it again"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            },
+            (Some("unmergeable"), Some(now)) => {
+                changes.push(format!(
+                    "merge queue entry is no longer unmergeable (now {})",
+                    now.replace('_', " ")
+                ));
+            }
+            _ => {}
+        }
+        if n.mergeable.is_some() && old.mergeable_known() != n.mergeable {
             changes.push(format!(
                 "mergeable: {} → {}",
-                describe_opt(o.mergeable),
+                describe_opt(old.mergeable_known()),
                 describe_opt(n.mergeable)
             ));
         }
-        if o.merge_state_status != n.merge_state_status && merge_state_known {
+        if merge_state_known && old.merge_state_status_known() != n.merge_state_status.as_deref() {
             changes.push(format!(
                 "merge state: {} → {}",
-                o.merge_state_status.as_deref().unwrap_or("unknown"),
+                old.merge_state_status_known()
+                    .or(o.merge_state_status.as_deref())
+                    .unwrap_or("unknown"),
                 n.merge_state_status.as_deref().unwrap_or("unknown")
             ));
         }
-        if o.merge_blocked_reason != n.merge_blocked_reason
-            && (n.merge_blocked_reason.is_some() || !recomputing)
-        {
-            changes.push(match &n.merge_blocked_reason {
+        let blocked = new.merge_blocked_reason_known();
+        if old.merge_blocked_reason_known() != blocked && (blocked.is_some() || !recomputing) {
+            changes.push(match blocked {
                 Some(reason) => format!("merge blocked: {reason}"),
                 None => "merge is no longer blocked".to_string(),
             });
@@ -1314,4 +1483,21 @@ impl Harness for V1 {
              your other work or end your turn."
         )
     }
+}
+
+/// A user-controlled value (note title / id) made safe to quote inside a
+/// bracketed prompt notice: control characters (newlines included) become
+/// spaces, `"` becomes `'`, and `[` / `]` become `(` / `)`, so the value
+/// cannot close the notice or forge a separate system note.
+fn notice_field(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            c if c.is_control() => ' ',
+            '"' => '\'',
+            '[' => '(',
+            ']' => ')',
+            c => c,
+        })
+        .collect()
 }

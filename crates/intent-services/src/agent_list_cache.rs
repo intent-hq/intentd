@@ -204,10 +204,7 @@ impl AgentListProjectionCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use intent_core::{
-        now_iso, AgentId, AgentSession, AgentStatus, Workspace, WorkspaceActivity,
-        WorkspaceAttention, WorkspaceId, WorkspaceStatus,
-    };
+    use intent_core::{now_iso, AgentId, AgentSession, AgentStatus, Workspace, WorkspaceId};
     use intent_store::Store;
 
     struct TempDb {
@@ -229,49 +226,9 @@ mod tests {
             id: id.clone(),
             title: "WS".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts,
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         }
     }
 
@@ -284,50 +241,13 @@ mod tests {
     fn session(ws: &WorkspaceId, id: &str) -> AgentSession {
         let ts = now_iso();
         AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId(id.to_string()),
             workspace_id: ws.clone(),
-            backend_session_id: None,
-            acp_session_id: None,
             name: id.to_string(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
             status: AgentStatus::Idle,
-            is_active: false,
-            system_prompt: None,
             created_at: ts.clone(),
             updated_at: ts,
-            messages: vec![],
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            stats: None,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         }
     }
 

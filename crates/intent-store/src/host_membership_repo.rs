@@ -24,10 +24,30 @@ const HOST_INVITE_COLUMNS: &str = "id, secret_hash, secret, created_by_principal
 const HOST_INVITE_CANDIDATE: &str = "revoked_at IS NULL AND redeemed_at IS NULL \
     AND redemption_count = 0 AND julianday(expires_at) >= julianday(?)";
 
-/// A validated current owner, held through a synchronous queue pop. The write
-/// transaction excludes changes to both role and the exact personal credential.
+/// A validated current owner, held through a synchronous queue pop. The open
+/// write transaction (`SQLite` `BEGIN IMMEDIATE`, or the Postgres tenant
+/// writer lock) excludes changes to both role and the exact personal
+/// credential. Dropping it rolls back; it never writes.
 pub struct OwnerQueuePermit {
-    _transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
+    _transaction: PermitTransaction,
+}
+
+enum PermitTransaction {
+    Sqlite(
+        #[expect(dead_code, reason = "held only for its lock")]
+        sqlx::Transaction<'static, sqlx::Sqlite>,
+    ),
+    #[cfg(feature = "postgres")]
+    Postgres(#[expect(dead_code, reason = "held only for its lock")] crate::postgres::WriteTx),
+}
+
+impl OwnerQueuePermit {
+    #[cfg(feature = "postgres")]
+    pub(crate) fn postgres(transaction: crate::postgres::WriteTx) -> Self {
+        Self {
+            _transaction: PermitTransaction::Postgres(transaction),
+        }
+    }
 }
 
 /// A roster and its revision read from one `SQLite` snapshot.
@@ -112,22 +132,137 @@ impl Store {
     /// # Errors
     /// Returns `Internal` on a database failure.
     pub async fn principal_instructions_revoked(&self, principal: &PrincipalId) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principal_revocation WHERE principal_id = ?) AND NOT EXISTS(SELECT 1 FROM principal_credential WHERE principal_id = ? AND revoked_at IS NULL)")
-            .bind(&principal.0).bind(&principal.0).fetch_one(self.read_pool()).await.map_err(db_error)
+        dispatch!(self, backend => backend.principal_instructions_revoked(principal).await)
     }
+
     /// Read durable counters, also suitable for taking a proof challenge's
     /// authorization-generation snapshot before its identity is known.
     ///
     /// # Errors
     /// Returns `Internal` for a database failure.
     pub async fn host_membership_state(&self) -> Result<HostMembershipState> {
-        state_in_tx(&mut *self.read_pool().acquire().await.map_err(db_error)?).await
+        dispatch!(self, backend => backend.host_membership_state().await)
     }
 
     /// Resolve host authority without inspecting any workspace membership.
     ///
     /// # Errors
     /// Returns `NotFound` for an unknown principal, `Internal` on DB failure.
+    pub async fn get_host_role(&self, principal_id: &PrincipalId) -> Result<HostRole> {
+        dispatch!(self, backend => backend.get_host_role(principal_id).await)
+    }
+
+    /// Owner first, then members by grant time and ID. Profiles and revision
+    /// are read in the same statement, including on a no-repository host.
+    ///
+    /// # Errors
+    /// Returns `Internal` for a database failure.
+    pub async fn list_host_members(&self) -> Result<HostMembersSnapshot> {
+        dispatch!(self, backend => backend.list_host_members().await)
+    }
+
+    /// Insert a new pinned invite; the creator must still be the primary.
+    /// No linked owner profile or repository credential is consulted.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for an invalid invite/non-owner issuer, or
+    /// `Internal` on database failure (including a duplicate invitation).
+    pub async fn insert_host_invite(&self, invite: &HostInvite) -> Result<()> {
+        dispatch!(self, backend => backend.insert_host_invite(invite).await)
+    }
+
+    /// Read only the host scope, retaining closed history.
+    ///
+    /// # Errors
+    /// Returns `Internal` for a database failure.
+    pub async fn get_host_invite(&self, id: &str) -> Result<Option<HostInvite>> {
+        dispatch!(self, backend => backend.get_host_invite(id).await)
+    }
+
+    /// List open host invitations by creation time, then ID.
+    ///
+    /// # Errors
+    /// Returns `Internal` for a database failure.
+    pub async fn list_open_host_invites(&self) -> Result<Vec<HostInvite>> {
+        dispatch!(self, backend => backend.list_open_host_invites().await)
+    }
+
+    /// Revoke only a usable host invitation. Unknown/wrong-scope IDs are
+    /// `NotFound`; already closed invitations are an unchanged `false`.
+    ///
+    /// # Errors
+    /// Returns `NotFound` for an unknown host invite, `Internal` on DB failure.
+    pub async fn revoke_host_invite(&self, id: &str) -> Result<bool> {
+        dispatch!(self, backend => backend.revoke_host_invite(id).await)
+    }
+
+    /// Redeem one verified host invite, resolving the full stable identity
+    /// and atomically stamping the invite, granting membership, and minting
+    /// (proof) or rechecking/reusing (accept) a credential. All refusals write
+    /// nothing, even profile fields. Concurrent single-use losers are Redeemed.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for a missing identity/empty hash, `Internal`
+    /// on database failure. A failed mint rolls back the entire join.
+    pub async fn join_host_by_invite(
+        &self,
+        invite_id: &str,
+        identity: &Principal,
+        credential: HostJoinCredential<'_>,
+    ) -> Result<HostInviteJoinOutcome> {
+        dispatch!(self, backend => backend.join_host_by_invite(invite_id, identity, credential).await)
+    }
+
+    /// Remove an active host member and their direct collaborator grants,
+    /// revoke all their bearer credentials and every usable workspace invite
+    /// they issued (including previously used reusable links). Closed history,
+    /// other people and workspace ownership remain intact. A no-op neither
+    /// revokes a workspace guest nor advances any clock.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for the primary, `Internal` for a DB failure.
+    pub async fn remove_host_member(
+        &self,
+        principal_id: &PrincipalId,
+    ) -> Result<HostMemberRemoval> {
+        dispatch!(self, backend => backend.remove_host_member(principal_id).await)
+    }
+
+    /// Owner removal, with authority checked under the same write transaction.
+    ///
+    /// # Errors
+    /// Returns `Forbidden` for a non-primary actor, `InvalidInput` for the
+    /// primary target, or `Internal` for a database failure.
+    pub async fn remove_host_member_by_owner(
+        &self,
+        actor: &PrincipalId,
+        principal_id: &PrincipalId,
+    ) -> Result<HostMemberRemoval> {
+        dispatch!(self, backend => backend.remove_host_member_by_owner(actor, principal_id).await)
+    }
+
+    /// Revoke the caller's own access, whether a guest or an active member.
+    /// The membership decision and credentials share one transaction.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for the primary or `Internal` on a DB failure.
+    pub async fn revoke_principal_access(
+        &self,
+        principal_id: &PrincipalId,
+    ) -> Result<HostMemberRemoval> {
+        dispatch!(self, backend => backend.revoke_principal_access(principal_id).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn principal_instructions_revoked(&self, principal: &PrincipalId) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principal_revocation WHERE principal_id = ?) AND NOT EXISTS(SELECT 1 FROM principal_credential WHERE principal_id = ? AND revoked_at IS NULL)")
+            .bind(&principal.0).bind(&principal.0).fetch_one(self.read_pool()).await.map_err(db_error)
+    }
+    pub async fn host_membership_state(&self) -> Result<HostMembershipState> {
+        state_in_tx(&mut *self.read_pool().acquire().await.map_err(db_error)?).await
+    }
+
     pub async fn get_host_role(&self, principal_id: &PrincipalId) -> Result<HostRole> {
         let row = sqlx::query(
             "SELECT p.is_primary, h.principal_id IS NOT NULL AS is_member \
@@ -147,11 +282,6 @@ impl Store {
         })
     }
 
-    /// Owner first, then members by grant time and ID. Profiles and revision
-    /// are read in the same statement, including on a no-repository host.
-    ///
-    /// # Errors
-    /// Returns `Internal` for a database failure.
     pub async fn list_host_members(&self) -> Result<HostMembersSnapshot> {
         let rows = sqlx::query(
             "SELECT p.id, p.is_primary, p.login, p.display_name, p.avatar_url, \
@@ -192,12 +322,6 @@ impl Store {
         Ok(HostMembersSnapshot { members, revision })
     }
 
-    /// Insert a new pinned invite; the creator must still be the primary.
-    /// No linked owner profile or repository credential is consulted.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for an invalid invite/non-owner issuer, or
-    /// `Internal` on database failure (including a duplicate invitation).
     pub async fn insert_host_invite(&self, invite: &HostInvite) -> Result<()> {
         invite.validate_new()?;
         let mut tx = self
@@ -218,7 +342,7 @@ impl Store {
             ));
         }
         let sql = format!("INSERT INTO host_invite ({HOST_INVITE_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,0)");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&invite.id)
             .bind(&invite.secret_hash)
             .bind(&invite.secret)
@@ -235,13 +359,9 @@ impl Store {
         tx.commit().await.map_err(db_error)
     }
 
-    /// Read only the host scope, retaining closed history.
-    ///
-    /// # Errors
-    /// Returns `Internal` for a database failure.
     pub async fn get_host_invite(&self, id: &str) -> Result<Option<HostInvite>> {
         let sql = format!("SELECT {HOST_INVITE_COLUMNS} FROM host_invite WHERE id = ?");
-        Ok(sqlx::query(&sql)
+        Ok(sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_optional(self.read_pool())
             .await
@@ -250,17 +370,13 @@ impl Store {
             .map(map_invite))
     }
 
-    /// List open host invitations by creation time, then ID.
-    ///
-    /// # Errors
-    /// Returns `Internal` for a database failure.
     pub async fn list_open_host_invites(&self) -> Result<Vec<HostInvite>> {
         self.list_open_host_invites_at(&now_iso()).await
     }
 
     pub(crate) async fn list_open_host_invites_at(&self, now: &str) -> Result<Vec<HostInvite>> {
         let sql = format!("SELECT {HOST_INVITE_COLUMNS} FROM host_invite WHERE {HOST_INVITE_CANDIDATE} ORDER BY created_at, id");
-        Ok(sqlx::query(&sql)
+        Ok(sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(now)
             .fetch_all(self.read_pool())
             .await
@@ -271,11 +387,6 @@ impl Store {
             .collect())
     }
 
-    /// Revoke only a usable host invitation. Unknown/wrong-scope IDs are
-    /// `NotFound`; already closed invitations are an unchanged `false`.
-    ///
-    /// # Errors
-    /// Returns `NotFound` for an unknown host invite, `Internal` on DB failure.
     pub async fn revoke_host_invite(&self, id: &str) -> Result<bool> {
         let mut tx = self
             .write_pool()
@@ -283,7 +394,7 @@ impl Store {
             .await
             .map_err(db_error)?;
         let sql = format!("SELECT {HOST_INVITE_COLUMNS} FROM host_invite WHERE id = ?");
-        let Some(row) = sqlx::query(&sql)
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
@@ -305,14 +416,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Redeem one verified host invite, resolving the full stable identity
-    /// and atomically stamping the invite, granting membership, and minting
-    /// (proof) or rechecking/reusing (accept) a credential. All refusals write
-    /// nothing, even profile fields. Concurrent single-use losers are Redeemed.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for a missing identity/empty hash, `Internal`
-    /// on database failure. A failed mint rolls back the entire join.
     pub async fn join_host_by_invite(
         &self,
         invite_id: &str,
@@ -329,7 +432,7 @@ impl Store {
             .await
             .map_err(db_error)?;
         let sql = format!("SELECT {HOST_INVITE_COLUMNS} FROM host_invite WHERE id = ?");
-        let Some(row) = sqlx::query(&sql)
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(invite_id)
             .fetch_optional(&mut *tx)
             .await
@@ -353,7 +456,7 @@ impl Store {
         }
         let lookup =
             format!("SELECT {PRINCIPAL_COLUMNS} FROM principal WHERE {PRINCIPAL_BY_IDENTITY}");
-        let existing = bind_identity(sqlx::query(&lookup), &key)
+        let existing = bind_identity(sqlx::query(sqlx::AssertSqlSafe(lookup.as_str())), &key)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?
@@ -432,10 +535,13 @@ impl Store {
                 String::new()
             }
         );
-        bind_principal(sqlx::query(&upsert), &principal)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
+        bind_principal(
+            sqlx::query(sqlx::AssertSqlSafe(upsert.as_str())),
+            &principal,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
         let membership_added = sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?,?) ON CONFLICT(principal_id) DO NOTHING")
             .bind(&principal.id.0).bind(&now).execute(&mut *tx).await.map_err(db_error)?.rows_affected() != 0;
         sqlx::query("UPDATE host_invite SET redeemed_at = ?, redeemed_by_principal_id = ?, redemption_count = 1 WHERE id = ?")
@@ -454,14 +560,6 @@ impl Store {
         })
     }
 
-    /// Remove an active host member and their direct collaborator grants,
-    /// revoke all their bearer credentials and every usable workspace invite
-    /// they issued (including previously used reusable links). Closed history,
-    /// other people and workspace ownership remain intact. A no-op neither
-    /// revokes a workspace guest nor advances any clock.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for the primary, `Internal` for a DB failure.
     pub async fn remove_host_member(
         &self,
         principal_id: &PrincipalId,
@@ -470,11 +568,6 @@ impl Store {
             .await
     }
 
-    /// Owner removal, with authority checked under the same write transaction.
-    ///
-    /// # Errors
-    /// Returns `Forbidden` for a non-primary actor, `InvalidInput` for the
-    /// primary target, or `Internal` for a database failure.
     pub async fn remove_host_member_by_owner(
         &self,
         actor: &PrincipalId,
@@ -484,11 +577,6 @@ impl Store {
             .await
     }
 
-    /// Revoke the caller's own access, whether a guest or an active member.
-    /// The membership decision and credentials share one transaction.
-    ///
-    /// # Errors
-    /// Returns `InvalidInput` for the primary or `Internal` on a DB failure.
     pub async fn revoke_principal_access(
         &self,
         principal_id: &PrincipalId,
@@ -564,7 +652,8 @@ impl Store {
         if removed || revoke_guest {
             if removed {
                 result.affected_workspaces = sqlx::query_scalar::<_, String>(
-                    "SELECT id FROM workspace WHERE id != '__chief__' ORDER BY id",
+                    "SELECT id FROM workspace WHERE id != '__chief__' \
+                     AND substr(id, 1, 9) <> '__home__:' ORDER BY id",
                 )
                 .fetch_all(&mut *tx)
                 .await
@@ -580,12 +669,12 @@ impl Store {
                 .bind(&principal_id.0).execute(&mut *tx).await.map_err(db_error)?;
             result.credentials = sqlx::query("UPDATE principal_credential SET revoked_at = ? WHERE principal_id = ? AND revoked_at IS NULL")
                 .bind(&now).bind(&principal_id.0).execute(&mut *tx).await.map_err(db_error)?.rows_affected();
-            result.workspaces = sqlx::query_scalar::<_, String>("DELETE FROM workspace_member WHERE principal_id = ? AND (role = 'collaborator' OR ?) RETURNING workspace_id")
+            result.workspaces = sqlx::query_scalar::<_, String>("DELETE FROM workspace_member WHERE principal_id = ? AND (role IN ('collaborator', 'manager') OR ?) RETURNING workspace_id")
                 .bind(&principal_id.0).bind(removed).fetch_all(&mut *tx).await.map_err(db_error)?.into_iter().map(WorkspaceId).collect();
             result.workspaces.sort_by(|a, b| a.0.cmp(&b.0));
             if removed {
                 let revoke = format!("UPDATE workspace_invite AS i SET revoked_at = ? WHERE i.created_by_principal_id = ? AND {INVITE_OPEN} RETURNING id");
-                result.revoked_invites = sqlx::query_scalar(&revoke)
+                result.revoked_invites = sqlx::query_scalar(sqlx::AssertSqlSafe(revoke.as_str()))
                     .bind(&now)
                     .bind(&principal_id.0)
                     .bind(&now)
@@ -641,6 +730,16 @@ impl Store {
         principal_id: &PrincipalId,
         token_hash: Option<&str>,
     ) -> Result<Option<OwnerQueuePermit>> {
+        dispatch!(self, backend => backend.owner_queue_permit(principal_id, token_hash).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn owner_queue_permit(
+        &self,
+        principal_id: &PrincipalId,
+        token_hash: Option<&str>,
+    ) -> Result<Option<OwnerQueuePermit>> {
         let mut transaction = self
             .write_pool()
             .begin_with("BEGIN IMMEDIATE")
@@ -651,7 +750,7 @@ impl Store {
              AND (? IS NULL OR EXISTS(SELECT 1 FROM principal_credential c WHERE c.principal_id = p.id AND c.token_hash = ? AND c.revoked_at IS NULL)))"
         ).bind(principal_id.as_str()).bind(token_hash).bind(token_hash).fetch_one(&mut *transaction).await.map_err(db_error)?;
         Ok(authorized.then_some(OwnerQueuePermit {
-            _transaction: transaction,
+            _transaction: PermitTransaction::Sqlite(transaction),
         }))
     }
 }

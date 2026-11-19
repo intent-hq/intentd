@@ -83,9 +83,9 @@
     "tab": "devices",
     "scrollSelector": "#devices",
     "highlightSelector": "#devices",
-    "label": "Settings: Devices",
+    "label": "Settings: Machines",
     "route": "/settings?tab=devices#devices",
-    "description": "Saved remote device settings.",
+    "description": "Saved remote machine settings.",
     "hashAliases": [
       "devices",
       "machines"
@@ -194,6 +194,19 @@
     "label": "Settings: MCP Servers",
     "route": "/settings?tab=connections#mcp-servers",
     "description": "MCP server configuration.",
+    "category": "settings"
+  },
+  {
+    "id": "plugins",
+    "tab": "connections",
+    "hashAliases": [
+      "plugins"
+    ],
+    "scrollSelector": "#plugins",
+    "highlightSelector": "[data-highlight-id=\"plugins\"]",
+    "label": "Settings: Plugins",
+    "route": "/settings?tab=connections#plugins",
+    "description": "App-wide Agent Plugins.",
     "category": "settings"
   },
   {

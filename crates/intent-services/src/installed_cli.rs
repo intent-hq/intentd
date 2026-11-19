@@ -36,10 +36,48 @@ fn private_hash(value: &impl Hash) -> u64 {
     HASHER.get_or_init(RandomState::new).hash_one(value)
 }
 
+/// An installed-CLI discovery failure that remembers whether the CLI itself
+/// is missing, so the model catalog can label it `warningKind:
+/// "cli-missing"` (PROTOCOL §5.30) without matching the message text.
+#[derive(Debug, Clone)]
+pub struct DiscoveryError {
+    /// The human-readable reason, unchanged from the untyped path.
+    pub message: String,
+    /// `true` when no canonical executable was found on the host.
+    pub cli_missing: bool,
+}
+
+impl DiscoveryError {
+    /// A failure other than a missing CLI.
+    pub(crate) fn other(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            cli_missing: false,
+        }
+    }
+}
+
+impl From<DiscoveryError> for String {
+    fn from(err: DiscoveryError) -> Self {
+        err.message
+    }
+}
+
 impl InstalledContext {
     pub fn resolve(cli: InstalledCli) -> Result<Self, String> {
-        let runtime = cli.resolve().map_err(|e| e.to_string())?;
-        Self::with_runtime(runtime)
+        Self::classify(cli.resolve()).map_err(String::from)
+    }
+
+    /// Build a context from a CLI lookup, keeping a missing CLI distinct
+    /// from every later failure.
+    pub(crate) fn classify(
+        found: Result<InstalledCliRuntime, intent_providers::installed_cli::MissingInstalledCli>,
+    ) -> Result<Self, DiscoveryError> {
+        let runtime = found.map_err(|missing| DiscoveryError {
+            message: missing.to_string(),
+            cli_missing: true,
+        })?;
+        Self::with_runtime(runtime).map_err(DiscoveryError::other)
     }
 
     fn with_runtime(runtime: InstalledCliRuntime) -> Result<Self, String> {
@@ -92,8 +130,19 @@ impl InstalledContext {
         let Some(profile) = profile else {
             return self;
         };
-        profile.apply_to_map(&mut self.env);
         let cli = self.runtime.cli();
+        // A Codex API key profile signs in in its own home (resolved against
+        // this host's home, as a node does for a remote launch).
+        let profile = if cli == InstalledCli::Codex {
+            Arc::new(
+                (*profile)
+                    .clone()
+                    .with_codex_api_key_home(self.home().as_deref()),
+            )
+        } else {
+            profile
+        };
+        profile.apply_to_map(&mut self.env);
         // A profile that selects its own Codex home also selects the custom
         // credential names that home's config declares, so the isolated model
         // probe, fingerprint and redaction use the same names as runs. Bounded
@@ -131,6 +180,14 @@ impl InstalledContext {
         self
     }
 
+    /// Whether the applied profile is a Codex API key profile, which the
+    /// adapter signs in with the key at launch.
+    pub fn signs_in_with_codex_api_key(&self) -> bool {
+        self.profile
+            .as_ref()
+            .is_some_and(|p| p.signs_in_with_codex_api_key())
+    }
+
     /// The applied profile, if any.
     pub fn profile(&self) -> Option<&Arc<ProfileEnv>> {
         self.profile.as_ref()
@@ -146,9 +203,21 @@ impl InstalledContext {
         cli: InstalledCli,
         profile: Option<Arc<ProfileEnv>>,
     ) -> Result<Self, String> {
-        tokio::task::spawn_blocking(move || Self::resolve(cli).map(|c| c.with_profile(profile)))
+        Self::discover_classified(cli, profile)
             .await
-            .map_err(|_| "installed CLI discovery failed".to_owned())?
+            .map_err(String::from)
+    }
+
+    /// [`Self::discover_for`] keeping whether the CLI itself is missing.
+    pub(crate) async fn discover_classified(
+        cli: InstalledCli,
+        profile: Option<Arc<ProfileEnv>>,
+    ) -> Result<Self, DiscoveryError> {
+        tokio::task::spawn_blocking(move || {
+            Self::classify(cli.resolve()).map(|c| c.with_profile(profile))
+        })
+        .await
+        .map_err(|_| DiscoveryError::other("installed CLI discovery failed"))?
     }
 
     pub async fn with_catalog_fingerprint(mut self) -> Result<Self, String> {
@@ -200,10 +269,33 @@ impl InstalledContext {
         values
     }
 
+    /// A non-empty variable of the launch environment.
+    pub fn env_value(&self, key: &str) -> Option<&std::ffi::OsStr> {
+        nonempty(&self.env, key).map(OsString::as_os_str)
+    }
+
     pub fn codex_home(&self) -> Option<PathBuf> {
         nonempty(&self.env, "CODEX_HOME")
             .map(PathBuf::from)
             .or_else(|| self.home().map(|p| p.join(".codex")))
+    }
+
+    pub fn claude_config_dir(&self) -> Option<PathBuf> {
+        nonempty(&self.env, "CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| self.home().map(|p| p.join(".claude")))
+    }
+
+    /// The provider's own MCP config file for this launch environment:
+    /// Codex's `config.toml` or Claude Code's `.claude.json`.
+    pub(crate) fn mcp_config_file(&self) -> Option<PathBuf> {
+        match self.runtime.cli() {
+            InstalledCli::Codex => self.codex_home().map(|home| home.join("config.toml")),
+            InstalledCli::Claude => nonempty(&self.env, "CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .or_else(|| self.home())
+                .map(|dir| dir.join(".claude.json")),
+        }
     }
 
     fn home(&self) -> Option<PathBuf> {
@@ -809,10 +901,13 @@ async fn version_output(
     })
     .await
     .unwrap_or(Err("installed CLI version check timed out"));
-    guard
-        .cleanup()
-        .await
-        .map_err(|_| "installed CLI version cleanup failed")?;
+    // A failed or unconfirmed cleanup must not hide a version the CLI already
+    // reported; the guard keeps any directory it could not release. Linux
+    // kernels without /proc/<pid>/task/<tid>/children (e.g. Jetson L4T) never
+    // confirm teardown.
+    if guard.cleanup().await.is_err() {
+        tracing::warn!("installed CLI version probe cleanup failed or was unconfirmed");
+    }
     result.map_err(str::to_owned)
 }
 

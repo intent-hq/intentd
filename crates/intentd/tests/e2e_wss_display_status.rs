@@ -10,7 +10,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
@@ -19,8 +19,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use intent_core::{
-    now_iso, PullRequestStatus, Result as CoreResult, Workspace, WorkspaceActivity, WorkspaceApi,
-    WorkspaceAttention, WorkspaceId, WorkspaceStatus,
+    now_iso, PullRequestStatus, Result as CoreResult, Workspace, WorkspaceApi, WorkspaceId,
 };
 use intent_services::{AgentManager, BusEventSink, EventBus, Services};
 use intent_sourcecontrol::{
@@ -379,54 +378,17 @@ async fn boot(forge: StubForge, linkable: bool, pr_status: Option<PullRequestSta
         } else {
             String::new()
         },
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
         repository_owner: linkable.then(|| "o".into()),
         repository_name: linkable.then(|| "r".into()),
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
         pr_status,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     };
     store.insert_workspace(&ws).await.expect("seed workspace");
 
     let services = Arc::new(
-        Services::new(store.clone())
+        Services::new_isolated(store.clone())
             .with_workspaces_root(workspaces_root)
             .with_event_bus(bus.clone())
             .with_source_control(Arc::new(forge)),
@@ -524,24 +486,28 @@ async fn next_event(ws: &mut TlsWs, event_type: &str) -> Value {
 /// Assert no `workspace:displayStatus-changed` notification arrives within the
 /// window (transition-only emission — no spam on no-op recomputes).
 async fn assert_no_display_status_event(ws: &mut TlsWs) {
-    let res = timeout(Duration::from_millis(500), async {
-        loop {
-            match ws.next().await.unwrap().unwrap() {
-                Message::Text(text) => {
-                    let v: Value = serde_json::from_str(&text).unwrap();
-                    if v["method"] == json!("events.event")
-                        && v["params"]["event"]["type"] == json!("workspace:displayStatus-changed")
-                    {
-                        return v["params"]["event"].clone();
+    let res = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(500)),
+        async {
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Text(text) => {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        if v["method"] == json!("events.event")
+                            && v["params"]["event"]["type"]
+                                == json!("workspace:displayStatus-changed")
+                        {
+                            return v["params"]["event"].clone();
+                        }
                     }
+                    Message::Ping(p) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
                 }
-                Message::Ping(p) => {
-                    let _ = ws.send(Message::Pong(p)).await;
-                }
-                _ => {}
             }
-        }
-    })
+        },
+    )
     .await;
     assert!(res.is_err(), "unexpected displayStatus event: {res:?}");
 }
@@ -818,50 +784,13 @@ async fn persisted_pr_status_only_is_pr_open_over_wss() {
 fn top_level_session(ws: &WorkspaceId, id: &str) -> intent_core::AgentSession {
     let ts = now_iso();
     intent_core::AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: intent_core::AgentId::from(id),
         workspace_id: ws.clone(),
-        parent_agent_id: None,
-        backend_session_id: None,
-        acp_session_id: None,
         name: id.to_string(),
-        name_explicitly_set: false,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
-        provider: None,
-        system_prompt: None,
-        specialist: None,
         status: intent_core::AgentStatus::Waiting,
-        is_active: false,
-        messages: vec![],
-        stats: None,
-        task_note_id: None,
-        skip_auto_commit: false,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
         created_at: ts.clone(),
         updated_at: ts,
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
+        ..Default::default()
     }
 }
 

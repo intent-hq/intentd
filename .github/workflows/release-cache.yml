@@ -20,6 +20,8 @@ name: Warm release Rust caches
     - '**/*.h'
     - .github/dist-build-setup.yml
     - scripts/setup-sccache.py
+    - scripts/download_retry.py
+    - scripts/install-dist.sh
     - .github/workflows/release-cache.yml
     - .github/workflows/release-sitter.yml
     - scripts/*release*cache*.py
@@ -50,6 +52,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      release_push: ${{ steps.release.outputs.release_push }}
     steps:
     - uses: actions/setup-python@v6
       with:
@@ -57,9 +60,24 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
+    - id: release
+      name: Classify release-metadata push
+      if: github.event_name == 'push'
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.before }}
+      run: |
+        # Same classifier and contract as ci.yml's release-fast-path job: any
+        # failure or unknown shape is a miss, so the warm still runs.
+        git fetch --no-tags --depth=2 origin "$GITHUB_SHA" || true
+        out=$(./scripts/release-pr-fast-path.sh --exact-parent "$BASE_SHA" HEAD) || out="fast_path=false"
+        printf '%s\n' "$out"
+        line=$(printf '%s\n' "$out" | grep -E '^fast_path=(true|false)$' | tail -n1 || true)
+        line=${line:-fast_path=false}
+        echo "release_push=${line#fast_path=}" >> "$GITHUB_OUTPUT"
     - name: Install dist
       shell: bash
-      run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh
+      run: curl --proto '=https' --tlsv1.2 --retry 5 --retry-connrefused -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh
         | sh
     - id: plan
       name: Plan build-only matrix
@@ -70,6 +88,7 @@ jobs:
         echo "matrix=$(jq -c '.ci.github.artifacts_matrix' cache-plan.json)" >> "$GITHUB_OUTPUT"
   daemon:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && needs.plan.outputs.release_push != 'true'
     needs: [plan, runner-route]
     strategy:
       fail-fast: false
@@ -126,13 +145,13 @@ jobs:
     - name: Provision Rust toolchain and matrix targets
       shell: bash
       run: "if ! command -v rustup >/dev/null 2>&1; then\n  if [ ! -x \"$HOME/.cargo/bin/rustup\" ]; then\n    curl\
-        \ --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain none -y\n  fi\n  echo\
-        \ \"$HOME/.cargo/bin\" >> \"$GITHUB_PATH\"\n  export PATH=\"$HOME/.cargo/bin:$PATH\"\nfi\nchannel=$(sed\
-        \ -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\\1/p' rust-toolchain.toml | head -n1)\n\
-        rustup toolchain install \"$channel\" --profile minimal --no-self-update\nrustup target add --toolchain\
-        \ \"$channel\" ${{ join(matrix.targets, ' ') }}\n# Pin the rustup proxies to the toolchain provisioned above\
-        \ for all\n# later steps. Without this, the first `cargo` invocation inside\n# `dist build` re-enters rustup's\
-        \ rust-toolchain.toml sync to add the\n# declared rustfmt/clippy components, which on the GitHub-hosted\n\
+        \ --proto '=https' --tlsv1.2 --retry 5 --retry-connrefused -sSf https://sh.rustup.rs | sh -s -- --default-toolchain\
+        \ none -y\n  fi\n  echo \"$HOME/.cargo/bin\" >> \"$GITHUB_PATH\"\n  export PATH=\"$HOME/.cargo/bin:$PATH\"\
+        \nfi\nchannel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\\1/p' rust-toolchain.toml\
+        \ | head -n1)\nrustup toolchain install \"$channel\" --profile minimal --no-self-update\nrustup target add\
+        \ --toolchain \"$channel\" ${{ join(matrix.targets, ' ') }}\n# Pin the rustup proxies to the toolchain provisioned\
+        \ above for all\n# later steps. Without this, the first `cargo` invocation inside\n# `dist build` re-enters\
+        \ rustup's rust-toolchain.toml sync to add the\n# declared rustfmt/clippy components, which on the GitHub-hosted\n\
         # gh-linux-16x images collides with the preinstalled Rust (\"failed to\n# install component: 'rustfmt-preview-...',\
         \ detected conflict:\n# 'bin/cargo-fmt'\"), rolls back, and leaves the shim reporting cargo\n# as missing\
         \ (v0.2.16 Release run 30706345522, aarch64-musl leg).\n# The components aren't needed for release builds.\n\
@@ -201,7 +220,10 @@ jobs:
     - name: Install dist (Unix)
       if: runner.os != 'Windows'
       shell: bash
-      run: ${{ matrix.install_dist.run }}
+      env:
+        INSTALL_DIST_RUN: ${{ matrix.install_dist.run }}
+        INSTALL_DIST_SHELL: ${{ matrix.install_dist.shell }}
+      run: bash scripts/install-dist.sh
     - name: Install dist (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
@@ -224,9 +246,16 @@ jobs:
         echo "Build duration: $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
     - name: Report compiler cache statistics
       shell: bash
-      run: sccache --show-stats >> "$GITHUB_STEP_SUMMARY"
+      run: |
+        if command -v sccache >/dev/null; then
+          sccache --show-stats >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "sccache was unavailable; the build was uncached." >> "$GITHUB_STEP_SUMMARY"
+        fi
   sitter:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && needs.plan.outputs.release_push != 'true'
+    needs: [plan, runner-route]
     strategy:
       fail-fast: false
       matrix:
@@ -241,7 +270,6 @@ jobs:
           zigbuild: true
         - target: x86_64-pc-windows-msvc
           os: gh-windows-16x
-    needs: [runner-route]
     runs-on: ${{ contains(matrix.os, 'gh-linux') && fromJSON(needs.runner-route.outputs.slots || '{}')[format('sitter-{0}', matrix.target)] || fromJSON(needs.runner-route.outputs.runners || '{}')[matrix.os] || matrix.os }}
     timeout-minutes: 30
     env:
@@ -290,4 +318,9 @@ jobs:
         echo "Build duration: $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
     - name: Report compiler cache statistics
       shell: bash
-      run: sccache --show-stats >> "$GITHUB_STEP_SUMMARY"
+      run: |
+        if command -v sccache >/dev/null; then
+          sccache --show-stats >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "sccache was unavailable; the build was uncached." >> "$GITHUB_STEP_SUMMARY"
+        fi

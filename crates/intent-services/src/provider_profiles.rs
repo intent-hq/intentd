@@ -44,8 +44,14 @@ use intent_store::NewEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::profile_activation::SettingsRead;
 use crate::settings::AsyncSecretStore;
 use crate::Services;
+
+mod remote;
+pub(crate) use remote::REMOTE_CHOICES_FILE;
+use remote::{adds_credential, classify, migration_rule, resolve_choice, ChoiceKey, RemoteChoices};
+pub use remote::{RemoteLaunchPlan, RemoteTarget, REMOTE_INCOMPATIBLE_NOT_MARKED};
 
 /// File name of the metadata document inside the daemon data dir.
 pub(crate) const PROFILES_FILE: &str = "provider-profiles.json";
@@ -98,6 +104,19 @@ pub(crate) fn is_qualified_ref(reference: &str) -> bool {
     reference.contains(REF_SEPARATOR)
 }
 
+/// Whether `reference` names the Default configuration of a profile-capable
+/// base provider (bare canonical `codex` / `claude-code`), which may carry
+/// saved environment overrides.
+pub(crate) fn is_default_config_ref(reference: &str) -> bool {
+    PROFILE_BASE_PROVIDERS.contains(&reference)
+}
+
+/// Whether a process for `reference` may run with a saved overlay: a profile
+/// reference, or the Default configuration of a profile-capable base.
+pub(crate) fn may_have_overlay(reference: &str) -> bool {
+    is_qualified_ref(reference) || is_default_config_ref(reference)
+}
+
 /// The selection identity of a provider id: a qualified reference is its own
 /// identity (two profiles, or a profile and Default, never compare equal);
 /// a bare id or legacy alias canonicalizes through the registry.
@@ -107,6 +126,15 @@ pub(crate) fn canonical_selection(provider_id: &str) -> String {
     } else {
         intent_providers::provider_config(provider_id).id.to_owned()
     }
+}
+
+/// What [`Services::resolve_selected_profile`] read for a new process.
+#[derive(Debug)]
+pub(crate) struct SelectedProfile {
+    /// The saved overlay to run with (`None`: no overrides).
+    pub(crate) overlay: Option<Arc<intent_acp::ProfileEnv>>,
+    /// The settings read, for the shared quota cache.
+    pub(crate) read: SettingsRead,
 }
 
 /// A human-readable label for a selection in daemon-written text: a bare id
@@ -198,11 +226,43 @@ impl ProfileMeta {
     }
 }
 
+/// One base provider's Default configuration overrides (PROTOCOL §5.54
+/// "Default configuration overrides"). `name` is present only for a renamed
+/// Default; `env_id` only while environment entries are saved. It names the
+/// secret-store document (`providerProfiles.<envId>.env`), minted like a
+/// profile id so a daemon sharing the secret store never reads or overwrites
+/// another daemon's Default environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DefaultMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) env_id: Option<String>,
+}
+
+impl DefaultMeta {
+    fn is_empty(&self) -> bool {
+        self.name.is_none() && self.env_id.is_none()
+    }
+}
+
+/// Default overrides keyed by base provider id (only non-empty entries).
+pub(crate) type Defaults = std::collections::BTreeMap<String, DefaultMeta>;
+
+/// The display name of an unrenamed Default configuration.
+pub(crate) const DEFAULT_NAME: &str = "Default";
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProfilesFile {
     version: u32,
     profiles: Vec<ProfileMeta>,
+    /// Default configuration overrides; omitted when none is saved, so the
+    /// steady-state file keeps its original shape. An older daemon ignores
+    /// it and drops it on its next write.
+    #[serde(default, skip_serializing_if = "Defaults::is_empty")]
+    defaults: Defaults,
     /// Ids whose secret may exist without metadata (see module docs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_env_cleanup: Vec<String>,
@@ -223,12 +283,15 @@ impl StoredEnv {
         }
     }
 
+    /// The wire read form: a non-empty `set` value is [`MASK`] except for
+    /// the account-folder variables ([`is_folder_path_key`]), whose saved
+    /// value is returned as stored (a leading `~` is not expanded).
     fn masked_json(&self) -> Value {
         match self {
             Self::Set { key, value } => json!({
                 "key": key,
                 "kind": "set",
-                "value": if value.is_empty() { "" } else { MASK },
+                "value": if value.is_empty() || is_folder_path_key(key) { value.as_str() } else { MASK },
             }),
             Self::Unset { key } => json!({ "key": key, "kind": "unset" }),
         }
@@ -454,30 +517,73 @@ fn is_valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-/// Account-directory variables whose leading `~` the daemon expands.
-const TILDE_EXPANDED_KEYS: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
-
-/// Expand a leading `~` in an account-directory value at resolution time:
-/// for `CLAUDE_CONFIG_DIR` and `CODEX_HOME` only (keys compared ignoring
-/// ASCII case), a value of exactly `~` or
-/// one starting with `~/` is joined onto `home` (the daemon user's home).
-/// `~user`, variables and every other key stay literal, and without a home
-/// the value is used as typed. The saved value is never rewritten.
-pub(crate) fn expand_account_dir(key: &str, value: &str, home: Option<&Path>) -> String {
-    let Some(home) = home.and_then(Path::to_str) else {
-        return value.to_owned();
-    };
-    if !TILDE_EXPANDED_KEYS
+/// Whether `key` names an account folder (`CLAUDE_CONFIG_DIR` or
+/// `CODEX_HOME`, ignoring ASCII case). Reads return these values unmasked:
+/// a folder path is not a credential. Launch-log redaction still covers
+/// them through `ProfileEnv::secret_values`.
+fn is_folder_path_key(key: &str) -> bool {
+    intent_acp::profile_env::ACCOUNT_DIR_KEYS
         .iter()
         .any(|k| k.eq_ignore_ascii_case(key))
-    {
-        return value.to_owned();
+}
+
+/// Whether a provider reference can run on a machine other than this
+/// backend (a remote agent's execution node). The one classifier for this
+/// question: remote quota failover asks it today, and agent placement and
+/// the provider picker are meant to share it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteCompatibility {
+    /// Runs anywhere: the machine's own sign-in (no overrides) or an
+    /// environment that only carries values such as API keys.
+    Compatible,
+    /// Tied to this backend.
+    NotRemoteCompatible {
+        /// Why: [`REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER`] or
+        /// [`REMOTE_INCOMPATIBLE_NOT_MARKED`].
+        reason: &'static str,
+        /// The variables that tie it here, as saved.
+        keys: Vec<String>,
+    },
+}
+
+/// [`RemoteCompatibility::NotRemoteCompatible`] reason: the configuration
+/// sets an account folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). The folder is
+/// signed in on this backend; another machine may lack it or hold a
+/// different account under the same path, so such a configuration never
+/// runs remotely, whether or not the folder exists there.
+pub const REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER: &str = "account-folder";
+
+impl RemoteCompatibility {
+    /// The wire `RemoteIncompatibility` (§5.54 "Remote compatibility"):
+    /// `{ reason, keys }`, `None` when compatible. Names only, never values.
+    #[must_use]
+    pub fn incompatibility_json(&self) -> Option<Value> {
+        match self {
+            Self::Compatible => None,
+            Self::NotRemoteCompatible { reason, keys } => {
+                Some(json!({ "reason": reason, "keys": keys }))
+            }
+        }
     }
-    match value.strip_prefix('~') {
-        Some("") => home.to_owned(),
-        Some(rest) if rest.starts_with('/') => format!("{}{rest}", home.trim_end_matches('/')),
-        _ => value.to_owned(),
+
+    /// Add `remoteCompatible` and, when false, `remoteIncompatibility` to a
+    /// read row.
+    fn annotate(&self, row: &mut Value) {
+        row["remoteCompatible"] = json!(matches!(self, Self::Compatible));
+        if let Some(incompatibility) = self.incompatibility_json() {
+            row["remoteIncompatibility"] = incompatibility;
+        }
     }
+}
+
+/// `data.code` of [`not_remote_compatible_error`].
+pub const PROFILE_NOT_REMOTE_COMPATIBLE: &str = "profile-not-remote-compatible";
+
+/// Expand a leading `~` in an account-directory value at resolution time
+/// against the daemon user's home ([`intent_acp::profile_env::expand_account_dir`]).
+/// The saved value is never rewritten.
+pub(crate) fn expand_account_dir(key: &str, value: &str, home: Option<&Path>) -> String {
+    intent_acp::profile_env::expand_account_dir(key, value, home)
 }
 
 /// The daemon user's home directory, as the installed-CLI context resolves
@@ -493,6 +599,41 @@ fn daemon_home() -> Option<PathBuf> {
 /// of Unicode simple case folding).
 fn fold_name(name: &str) -> String {
     name.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Whether a Default configuration name is not a rename: blank, or
+/// `Default` ignoring case (after trimming).
+pub(crate) fn is_unrenamed_default_name(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty() || fold_name(name) == fold_name(DEFAULT_NAME)
+}
+
+/// The shared shape rule for every display name: no control characters and
+/// at most [`MAX_NAME_CHARS`] after trimming.
+fn check_name_shape(name: &str, errors: &mut Vec<FieldError>) {
+    if name.chars().any(char::is_control) || name.chars().count() > MAX_NAME_CHARS {
+        errors.push(FieldError::new(
+            "name",
+            "name-invalid",
+            format!("Use at most {MAX_NAME_CHARS} characters and no control characters."),
+        ));
+    }
+}
+
+/// Whether another profile of `base_provider` (not `self_id`) uses `name`,
+/// ignoring case.
+fn profile_name_taken(
+    name: &str,
+    base_provider: &str,
+    existing: &[ProfileMeta],
+    self_id: Option<&str>,
+) -> bool {
+    let folded = fold_name(name);
+    existing.iter().any(|p| {
+        p.base_provider == base_provider
+            && Some(p.id.as_str()) != self_id
+            && fold_name(&p.name) == folded
+    })
 }
 
 /// Validate a display name; returns the trimmed name.
@@ -512,25 +653,14 @@ pub(crate) fn validate_name(
         ));
         return name;
     }
-    if name.chars().any(char::is_control) || name.chars().count() > MAX_NAME_CHARS {
-        errors.push(FieldError::new(
-            "name",
-            "name-invalid",
-            format!("Use at most {MAX_NAME_CHARS} characters and no control characters."),
-        ));
-    }
-    let folded = fold_name(&name);
-    if folded == "default" {
+    check_name_shape(&name, errors);
+    if fold_name(&name) == fold_name(DEFAULT_NAME) {
         errors.push(FieldError::new(
             "name",
             "name-reserved",
             "Default names the original configuration; choose another name.",
         ));
-    } else if existing.iter().any(|p| {
-        p.base_provider == base_provider
-            && Some(p.id.as_str()) != self_id
-            && fold_name(&p.name) == folded
-    }) {
+    } else if profile_name_taken(&name, base_provider, existing, self_id) {
         errors.push(FieldError::new(
             "name",
             "name-duplicate",
@@ -538,6 +668,48 @@ pub(crate) fn validate_name(
         ));
     }
     name
+}
+
+/// A profile name that collides with its base provider's renamed Default
+/// (ignoring case) is a duplicate: both label configurations of one provider.
+pub(crate) fn check_default_name_conflict(
+    name: &str,
+    default_name: Option<&str>,
+    errors: &mut Vec<FieldError>,
+) {
+    if default_name.is_some_and(|d| fold_name(d) == fold_name(name))
+        && !errors.iter().any(|e| e.field == "name")
+    {
+        errors.push(FieldError::new(
+            "name",
+            "name-duplicate",
+            "The Default configuration of this provider already uses this name.",
+        ));
+    }
+}
+
+/// Validate a Default configuration name (`updateDefault`). Returns `None`
+/// for a name that is not a rename (blank, or `Default` ignoring case),
+/// otherwise the trimmed name.
+pub(crate) fn validate_default_name(
+    raw: &str,
+    base_provider: &str,
+    existing: &[ProfileMeta],
+    errors: &mut Vec<FieldError>,
+) -> Option<String> {
+    if is_unrenamed_default_name(raw) {
+        return None;
+    }
+    let name = raw.trim().to_string();
+    check_name_shape(&name, errors);
+    if profile_name_taken(&name, base_provider, existing, None) {
+        errors.push(FieldError::new(
+            "name",
+            "name-duplicate",
+            "A profile for this provider already uses this name.",
+        ));
+    }
+    Some(name)
 }
 
 /// Validate env writes against the saved entries (`None` on create) and
@@ -636,6 +808,8 @@ pub(crate) fn validate_env(
 struct Loaded {
     /// `None` when the file is malformed or has an unknown version.
     profiles: Option<Arc<Vec<ProfileMeta>>>,
+    /// Default configuration overrides (meaningful only while readable).
+    defaults: Arc<Defaults>,
     pending: Vec<String>,
 }
 
@@ -644,6 +818,10 @@ pub(crate) struct ProviderProfileStore {
     /// `None` keeps metadata in memory only (unit/read-only wiring).
     path: Option<PathBuf>,
     loaded: RwLock<Loaded>,
+    /// The saved remote-compatible choices (`None` while unreadable).
+    choices: RwLock<Option<RemoteChoices>>,
+    /// `None` keeps the choices in memory only.
+    choices_path: Option<PathBuf>,
     mutation: tokio::sync::Mutex<()>,
     revision: AtomicU64,
 }
@@ -660,8 +838,11 @@ impl ProviderProfileStore {
             path: None,
             loaded: RwLock::new(Loaded {
                 profiles: Some(Arc::new(Vec::new())),
+                defaults: Arc::default(),
                 pending: Vec::new(),
             }),
+            choices: RwLock::new(Some(RemoteChoices::default())),
+            choices_path: None,
             mutation: tokio::sync::Mutex::new(()),
             revision: AtomicU64::new(0),
         }
@@ -677,31 +858,38 @@ impl ProviderProfileStore {
                 if let Some(file) = parse_file(&bytes) {
                     Loaded {
                         profiles: Some(Arc::new(file.profiles)),
+                        defaults: Arc::new(file.defaults),
                         pending: file.pending_env_cleanup,
                     }
                 } else {
                     tracing::warn!(path = %path.display(), "provider profiles file is malformed or has an unknown version; profiles are unavailable until it is fixed");
                     Loaded {
                         profiles: None,
+                        defaults: Arc::default(),
                         pending: Vec::new(),
                     }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded {
                 profiles: Some(Arc::new(Vec::new())),
+                defaults: Arc::default(),
                 pending: Vec::new(),
             },
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "provider profiles file is unreadable");
                 Loaded {
                     profiles: None,
+                    defaults: Arc::default(),
                     pending: Vec::new(),
                 }
             }
         };
+        let choices_path = data_dir.join(REMOTE_CHOICES_FILE);
         Self {
             path: Some(path),
             loaded: RwLock::new(loaded),
+            choices: RwLock::new(remote::load_choices(&choices_path)),
+            choices_path: Some(choices_path),
             mutation: tokio::sync::Mutex::new(()),
             revision: AtomicU64::new(0),
         }
@@ -739,6 +927,20 @@ impl ProviderProfileStore {
             .is_some_and(|p| p.iter().any(|m| m.id == id && m.base_provider == base))
     }
 
+    /// Saved Default configuration overrides, or the unreadable error.
+    pub(crate) fn defaults(&self) -> Result<Arc<Defaults>> {
+        let loaded = self.loaded.read().unwrap();
+        loaded.profiles.as_ref().ok_or_else(unreadable)?;
+        Ok(loaded.defaults.clone())
+    }
+
+    /// The renamed Default of `base`, if any (`None` while unreadable).
+    pub(crate) fn default_name(&self, base: &str) -> Option<String> {
+        let loaded = self.loaded.read().unwrap();
+        loaded.profiles.as_ref()?;
+        loaded.defaults.get(base).and_then(|d| d.name.clone())
+    }
+
     pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.mutation.lock().await
     }
@@ -750,10 +952,24 @@ impl ProviderProfileStore {
     /// Atomically persist `profiles` + `pending`, then publish the snapshot.
     /// Callers hold the mutation lock.
     fn persist(&self, profiles: Vec<ProfileMeta>, pending: Vec<String>) -> Result<()> {
+        let defaults = self.loaded.read().unwrap().defaults.as_ref().clone();
+        self.persist_with_defaults(profiles, defaults, pending)
+    }
+
+    /// [`Self::persist`] that also replaces the Default overrides. Empty
+    /// entries are dropped so the file only records real overrides.
+    fn persist_with_defaults(
+        &self,
+        profiles: Vec<ProfileMeta>,
+        mut defaults: Defaults,
+        pending: Vec<String>,
+    ) -> Result<()> {
+        defaults.retain(|_, d| !d.is_empty());
         if let Some(path) = &self.path {
             let file = ProfilesFile {
                 version: FILE_VERSION,
                 profiles: profiles.clone(),
+                defaults: defaults.clone(),
                 pending_env_cleanup: pending.clone(),
             };
             let bytes = serde_json::to_vec_pretty(&file)
@@ -762,6 +978,7 @@ impl ProviderProfileStore {
         }
         *self.loaded.write().unwrap() = Loaded {
             profiles: Some(Arc::new(profiles)),
+            defaults: Arc::new(defaults),
             pending,
         };
         Ok(())
@@ -769,7 +986,19 @@ impl ProviderProfileStore {
 }
 
 fn parse_file(bytes: &[u8]) -> Option<ProfilesFile> {
-    let file: ProfilesFile = serde_json::from_slice(bytes).ok()?;
+    let mut file: ProfilesFile = serde_json::from_slice(bytes).ok()?;
+    // A blank or `Default` name is not a rename (hand edits included).
+    for default in file.defaults.values_mut() {
+        default.name = default
+            .name
+            .take()
+            .filter(|n| !is_unrenamed_default_name(n))
+            .map(|n| n.trim().to_owned());
+    }
+    // An entry for a base this daemon does not know (a newer daemon's) is
+    // ignored rather than making every profile unreadable.
+    file.defaults
+        .retain(|base, d| !d.is_empty() && PROFILE_BASE_PROVIDERS.contains(&base.as_str()));
     if file.version != FILE_VERSION {
         return None;
     }
@@ -781,7 +1010,12 @@ fn parse_file(bytes: &[u8]) -> Option<ProfilesFile> {
     }) && file
         .pending_env_cleanup
         .iter()
-        .all(|id| is_valid_profile_id(id));
+        .all(|id| is_valid_profile_id(id))
+        && file.defaults.values().all(|d| {
+            d.env_id
+                .as_ref()
+                .is_none_or(|id| is_valid_profile_id(id) && ids.insert(id.clone()))
+        });
     well_formed.then_some(file)
 }
 
@@ -821,8 +1055,13 @@ async fn load_env(secrets: &AsyncSecretStore, profile_id: &str) -> Result<Option
     }
 }
 
-fn profile_json(meta: &ProfileMeta, env: &EnvDoc, running_processes: usize) -> Value {
-    json!({
+fn profile_json(
+    meta: &ProfileMeta,
+    env: &EnvDoc,
+    running_processes: usize,
+    choice: Option<bool>,
+) -> Value {
+    let mut row = json!({
         "id": meta.id,
         "providerRef": meta.provider_ref(),
         "baseProviderId": meta.base_provider,
@@ -833,7 +1072,61 @@ fn profile_json(meta: &ProfileMeta, env: &EnvDoc, running_processes: usize) -> V
         "createdAt": meta.created_at,
         "updatedAt": meta.updated_at,
         "activation": { "runningProcesses": running_processes },
+    });
+    classify(choice, &env.entries, false).annotate(&mut row);
+    row
+}
+
+/// The wire `DefaultConfig` of one base provider (masked except folder paths).
+impl Services {
+    /// The wire `DefaultConfig` with its remote-compatible choice and
+    /// `remoteLaunch`.
+    fn default_row(&self, base: &str, name: Option<&str>, env: &EnvDoc, running: usize) -> Value {
+        let mut row = default_config_json(base, name, env, running);
+        self.annotate_default(&mut row, base, &env.entries);
+        row
+    }
+}
+
+fn default_config_json(base: &str, name: Option<&str>, env: &EnvDoc, running: usize) -> Value {
+    json!({
+        "baseProviderId": base,
+        "providerRef": base,
+        "name": name.unwrap_or(DEFAULT_NAME),
+        "env": env.entries.iter().map(StoredEnv::masked_json).collect::<Vec<_>>(),
+        "settingsFingerprint": env.fingerprint,
+        "activation": { "runningProcesses": running },
     })
+}
+
+/// Prefix of a Default configuration's activation-registry key. The `:`
+/// keeps it disjoint from every profile id.
+const DEFAULT_ACTIVATION_PREFIX: &str = "default:";
+
+/// The activation-registry key of a base provider's Default configuration.
+pub(crate) fn default_activation_key(base: &str) -> String {
+    format!("{DEFAULT_ACTIVATION_PREFIX}{base}")
+}
+
+/// The base provider of a Default configuration's activation key, or `None`
+/// for a profile id.
+pub(crate) fn parse_default_activation_key(key: &str) -> Option<&str> {
+    key.strip_prefix(DEFAULT_ACTIVATION_PREFIX)
+}
+
+/// `change: "default-updated"` / `"default-activation"`: carries the base
+/// provider, never a profile id, summary or environment.
+fn default_changed_event(
+    revision: u64,
+    change: &str,
+    base_provider: &str,
+    env_changed: Option<bool>,
+) -> NewEvent {
+    profiles_changed_event_with(
+        json!({ "revision": revision, "change": change, "baseProviderId": base_provider }),
+        None,
+        env_changed,
+    )
 }
 
 fn profiles_changed_event(
@@ -1124,6 +1417,48 @@ pub(crate) fn batch_has_references(changes: &Value) -> bool {
     })
 }
 
+/// Whether a recorded native-session binding (`None` = never recorded)
+/// matches `fingerprint`: an absent binding counts as `""`, the fingerprint
+/// of a Default configuration with no saved overrides.
+pub(crate) fn binding_matches(binding: Option<&str>, fingerprint: &str) -> bool {
+    binding.unwrap_or("") == fingerprint
+}
+
+/// The recorded native-session settings binding of `stored`, if any.
+fn native_session_binding(stored: &intent_core::AgentSession) -> Option<&str> {
+    stored
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get(NATIVE_SESSION_SETTINGS_KEY))
+        .and_then(Value::as_str)
+}
+
+/// Build the launch overlay of a saved environment document. Reserved keys
+/// are dropped even if the stored document was edited outside the daemon,
+/// and `~` in an account directory expands against `home` here, before
+/// account-home lookup, isolation and fingerprinting, so every path agrees.
+/// `None` keeps values as typed (a remote node expands against its own home).
+pub(crate) fn overlay_from(
+    reference: &str,
+    base: &str,
+    doc: EnvDoc,
+    home: Option<&Path>,
+) -> intent_acp::ProfileEnv {
+    let entries = doc
+        .entries
+        .into_iter()
+        .filter(|e| reserved_key_reason(e.key(), base).is_none())
+        .map(|e| match e {
+            StoredEnv::Set { key, value } => {
+                let value = expand_account_dir(&key, &value, home);
+                (key, Some(value))
+            }
+            StoredEnv::Unset { key } => (key, None),
+        })
+        .collect();
+    intent_acp::ProfileEnv::new(reference, doc.fingerprint, entries)
+}
+
 // ---------------------------------------------------------------------------
 // Service surface
 // ---------------------------------------------------------------------------
@@ -1141,9 +1476,14 @@ impl Services {
         let Ok(profiles) = store.profiles() else {
             return;
         };
+        let defaults = store.defaults().unwrap_or_default();
         let mut remaining = Vec::new();
         for id in pending {
-            if profiles.iter().any(|p| p.id == id) {
+            if profiles.iter().any(|p| p.id == id)
+                || defaults
+                    .values()
+                    .any(|d| d.env_id.as_deref() == Some(id.as_str()))
+            {
                 continue;
             }
             if let Err(e) = self.secrets.delete(&env_account(&id)).await {
@@ -1167,8 +1507,35 @@ impl Services {
         &self,
         reference: &str,
     ) -> Result<Option<intent_acp::ProfileEnv>> {
+        self.resolve_profile_env_for(reference, daemon_home().as_deref())
+            .await
+    }
+
+    /// The overlay a remote node launch for `reference` must run with, under
+    /// the same selection gate as a local launch (a missing profile or a
+    /// disabled base fails with `provider-profile-replacement-required` and
+    /// never falls back). `None` means no overrides: the node uses its own
+    /// login. Account directories are returned as typed; the node expands a
+    /// leading `~` against its own home ([`intent_acp::ProfileEnv::for_node`]).
+    ///
+    /// # Errors
+    /// Replacement-required for an unselectable reference; an unreadable
+    /// environment document fails closed.
+    pub async fn resolve_remote_profile_env(
+        &self,
+        reference: &str,
+    ) -> Result<Option<intent_acp::ProfileEnv>> {
+        self.ensure_provider_ref_selectable(reference)?;
+        self.resolve_profile_env_for(reference, None).await
+    }
+
+    async fn resolve_profile_env_for(
+        &self,
+        reference: &str,
+        home: Option<&Path>,
+    ) -> Result<Option<intent_acp::ProfileEnv>> {
         if !is_qualified_ref(reference) {
-            return Ok(None);
+            return self.resolve_default_env(reference, home).await;
         }
         let missing = || replacement_required(reference, "profile-missing");
         let (base, id) = parse_profile_ref(reference).ok_or_else(missing)?;
@@ -1186,26 +1553,41 @@ impl Services {
                 "provider profile {reference} environment is unavailable"
             ))
         })?;
-        // `~` in an account directory expands here, before account-home
-        // lookup, isolation and fingerprinting, so every path agrees.
-        let home = daemon_home();
-        let entries = doc
-            .entries
-            .into_iter()
-            .filter(|e| reserved_key_reason(e.key(), base).is_none())
-            .map(|e| match e {
-                StoredEnv::Set { key, value } => {
-                    let value = expand_account_dir(&key, &value, home.as_deref());
-                    (key, Some(value))
-                }
-                StoredEnv::Unset { key } => (key, None),
-            })
-            .collect();
-        Ok(Some(intent_acp::ProfileEnv::new(
-            reference,
-            doc.fingerprint,
-            entries,
-        )))
+        Ok(Some(overlay_from(reference, base, doc, home)))
+    }
+
+    /// The Default configuration's saved overlay (PROTOCOL §5.54 "Default
+    /// configuration overrides"), keyed by the bare reference. `None` when
+    /// the reference is not a profile-capable base, nothing is saved, or the
+    /// profile file is unreadable (bare references keep today's behavior
+    /// then). A recorded environment whose secret cannot be read fails
+    /// closed: the Default never silently runs without its overrides.
+    async fn resolve_default_env(
+        &self,
+        reference: &str,
+        home: Option<&Path>,
+    ) -> Result<Option<intent_acp::ProfileEnv>> {
+        let Some(base) = PROFILE_BASE_PROVIDERS
+            .iter()
+            .copied()
+            .find(|base| *base == reference)
+        else {
+            return Ok(None);
+        };
+        let Some(env_id) = self
+            .provider_profiles
+            .defaults()
+            .ok()
+            .and_then(|d| d.get(base).and_then(|d| d.env_id.clone()))
+        else {
+            return Ok(None);
+        };
+        let doc = load_env(&self.secrets, &env_id).await?.ok_or_else(|| {
+            Error::Internal(format!(
+                "the {base} Default configuration environment is unavailable"
+            ))
+        })?;
+        Ok(Some(overlay_from(reference, base, doc, home)))
     }
 
     /// Selection gate for a provider reference about to be persisted or
@@ -1280,12 +1662,38 @@ impl Services {
         agent_id: &intent_core::AgentId,
         profile: &intent_acp::ProfileEnv,
     ) -> Option<crate::profile_activation::ActivationLease> {
-        let (token, changes) = self.profile_activation.register(
+        self.register_overlay_process(
             workspace_id,
             agent_id,
             profile.provider_ref(),
             profile.fingerprint(),
-        )?;
+        )
+        .await
+    }
+
+    /// Record a newly started Default-configuration process that runs with
+    /// no saved overrides (fingerprint `""`), so a later edit can report it
+    /// as running on earlier settings.
+    pub(crate) async fn register_default_process(
+        &self,
+        workspace_id: &intent_core::WorkspaceId,
+        agent_id: &intent_core::AgentId,
+        base: &str,
+    ) -> Option<crate::profile_activation::ActivationLease> {
+        self.register_overlay_process(workspace_id, agent_id, base, "")
+            .await
+    }
+
+    async fn register_overlay_process(
+        &self,
+        workspace_id: &intent_core::WorkspaceId,
+        agent_id: &intent_core::AgentId,
+        reference: &str,
+        fingerprint: &str,
+    ) -> Option<crate::profile_activation::ActivationLease> {
+        let (token, changes) =
+            self.profile_activation
+                .register(workspace_id, agent_id, reference, fingerprint)?;
         self.publish_activation_changes(changes).await;
         Some(crate::profile_activation::ActivationLease::new(
             self.clone(),
@@ -1307,6 +1715,15 @@ impl Services {
         }
         let saved = self.provider_profiles.profiles().ok();
         for profile_id in &changes.profiles {
+            if let Some(base) = parse_default_activation_key(profile_id) {
+                let revision = self.provider_profiles.bump_revision();
+                crate::publish_event(
+                    self.event_bus.as_ref(),
+                    default_changed_event(revision, "default-activation", base, None),
+                )
+                .await;
+                continue;
+            }
             if !saved
                 .as_ref()
                 .is_some_and(|all| all.iter().any(|p| p.id == *profile_id))
@@ -1334,14 +1751,32 @@ impl Services {
     /// The settings fingerprint the process serving `agent_id` under
     /// `selection` runs with: the live registration when present, else the
     /// saved one (the fingerprint a process started now would read). `None`
-    /// for a bare selection or an unresolvable profile.
+    /// for a bare selection without Default overrides support or an
+    /// unresolvable profile. A Default configuration with no saved entries
+    /// (or an unreadable one) reads `""`.
     pub(crate) async fn profile_process_fingerprint(
         &self,
         agent_id: &intent_core::AgentId,
         selection: &str,
     ) -> Option<String> {
-        if !is_qualified_ref(selection) {
+        if !may_have_overlay(selection) {
             return None;
+        }
+        if is_default_config_ref(selection) {
+            if let Some(live) = self
+                .profile_activation
+                .live_fingerprint(agent_id, selection)
+            {
+                return Some(live);
+            }
+            return Some(
+                Box::pin(self.resolve_profile_env(selection))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|overlay| overlay.fingerprint().to_owned())
+                    .unwrap_or_default(),
+            );
         }
         if let Some(live) = self
             .profile_activation
@@ -1359,18 +1794,26 @@ impl Services {
     /// Whether the stored native session of `stored` was opened under the
     /// settings `fingerprint` (PROTOCOL §5.54: a native session id never
     /// crosses an account-relevant settings change). A session with no
-    /// recorded binding is treated as foreign, so it is recreated with
-    /// Intent history rather than loaded on possibly another account.
+    /// recorded binding counts as bound to `""`, the fingerprint of a
+    /// Default configuration with no saved overrides; profile fingerprints
+    /// are never empty, so an unbound session is foreign to every profile
+    /// and is recreated with Intent history rather than loaded on possibly
+    /// another account.
     pub(crate) fn native_session_bound_to(
         stored: &intent_core::AgentSession,
         fingerprint: &str,
     ) -> bool {
-        stored
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get(NATIVE_SESSION_SETTINGS_KEY))
-            .and_then(Value::as_str)
-            == Some(fingerprint)
+        binding_matches(native_session_binding(stored), fingerprint)
+    }
+
+    /// Whether recording `fingerprint` for `stored` would change what
+    /// [`Self::native_session_bound_to`] reads (an absent binding already
+    /// reads as `""`).
+    pub(crate) fn native_session_binding_differs(
+        stored: &intent_core::AgentSession,
+        fingerprint: &str,
+    ) -> bool {
+        !binding_matches(native_session_binding(stored), fingerprint)
     }
 
     /// Record that `agent_id`'s current native session was opened under the
@@ -1420,22 +1863,146 @@ impl Services {
 
     /// [`Self::ensure_provider_ref_selectable`] then
     /// [`Self::resolve_profile_env`]: the overlay a new process for
-    /// `reference` must run with (`None` = Default configuration).
+    /// `reference` must run with, and the [`SettingsRead`] its quota
+    /// observations are recorded with.
     pub(crate) async fn resolve_selected_profile(
         &self,
         reference: &str,
-    ) -> Result<Option<Arc<intent_acp::ProfileEnv>>> {
+    ) -> Result<SelectedProfile> {
         self.ensure_provider_ref_selectable(reference)?;
-        Ok(self.resolve_profile_env(reference).await?.map(Arc::new))
+        let overlay = self.resolve_profile_env(reference).await?.map(Arc::new);
+        let read = SettingsRead::resolved(reference, overlay.as_deref());
+        Ok(SelectedProfile { overlay, read })
     }
 
-    /// `providers.catalog` `profiles`: one summary per saved profile, no env
-    /// and no counts. An unreadable profile file yields an empty list.
-    pub(crate) fn provider_profile_summaries(&self) -> Vec<Value> {
-        self.provider_profiles
-            .profiles()
-            .map(|profiles| profiles.iter().map(ProfileMeta::summary_json).collect())
-            .unwrap_or_default()
+    /// `providers.catalog` `profiles`: one summary per saved profile (no env
+    /// values and no counts; an unreadable profile file yields an empty
+    /// list) with its remote compatibility, plus `defaultRemoteLaunch` and
+    /// `defaultRemoteIncompatibility` (only the Defaults that cannot run on
+    /// another machine; §5.54 "Remote compatibility in the catalog"). A row
+    /// whose saved environment cannot be read carries neither field (clients
+    /// then treat it as compatible and placement decides).
+    pub(crate) async fn provider_profile_catalog(
+        &self,
+    ) -> (Vec<Value>, Option<Value>, Option<Value>) {
+        let store = &self.provider_profiles;
+        let profiles = store.profiles().unwrap_or_default();
+        let mut rows = Vec::with_capacity(profiles.len());
+        for meta in profiles.iter() {
+            let mut row = meta.summary_json();
+            match load_env(&self.secrets, &meta.id).await {
+                Ok(env) => classify(
+                    self.effective_profile_choice(&meta.id),
+                    &env.unwrap_or_default().entries,
+                    false,
+                )
+                .annotate(&mut row),
+                Err(e) => {
+                    tracing::warn!(profile = %meta.id, error = %e, "catalog: profile environment unreadable; remote compatibility omitted");
+                }
+            }
+            rows.push(row);
+        }
+        (rows, self.default_remote_catalog().await, None)
+    }
+
+    /// The backend's part of the remote-placement text for `workspace_id`:
+    /// each saved profile (reference, name, backup flag, remote
+    /// compatibility; never a value), the Default configurations that set an
+    /// account folder or cannot be read, and the providers turned off in
+    /// Settings → Providers. Profile and Default names are host settings: as
+    /// in `providers.catalog` (§5.54 "Guest reads"), no profile is listed for
+    /// a guest caller or a workspace shared with guests (or with open
+    /// invites), nor when sharing cannot be read. Only key names are read, so
+    /// the cached environment is enough.
+    #[doc(hidden)]
+    pub async fn placement_backend_facts(
+        &self,
+        workspace_id: &intent_core::WorkspaceId,
+    ) -> intent_core::machine_selection::PlacementBackendFacts {
+        use intent_core::machine_selection::{PlacementProfile, ProfileRemote};
+        let remote = |compat: RemoteCompatibility| match compat {
+            RemoteCompatibility::Compatible => ProfileRemote::Compatible,
+            RemoteCompatibility::NotRemoteCompatible { reason, keys }
+                if reason == REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER =>
+            {
+                ProfileRemote::Incompatible { keys }
+            }
+            RemoteCompatibility::NotRemoteCompatible { .. } => ProfileRemote::NotMarked,
+        };
+        let store = &self.provider_profiles;
+        let cached = |id: String| async move {
+            let raw = self.secrets.load(&env_account(&id)).await.ok()?;
+            match raw {
+                None => Some(EnvDoc::default()),
+                Some(raw) => serde_json::from_str::<EnvDoc>(&raw).ok(),
+            }
+        };
+        let mut facts = intent_core::machine_selection::PlacementBackendFacts::default();
+        let guest = match intent_core::current_caller() {
+            Some(intent_core::Caller::Wire { principal_id, .. }) => !matches!(
+                self.store.get_host_role(&principal_id).await,
+                Ok(intent_core::HostRole::Owner | intent_core::HostRole::Member)
+            ),
+            Some(intent_core::Caller::Executor { .. }) => true,
+            Some(intent_core::Caller::Agent { .. } | intent_core::Caller::Daemon) | None => false,
+        };
+        let shared = self
+            .store
+            .count_workspace_guests(workspace_id)
+            .await
+            .map_or(true, |count| count.committed() > 0);
+        if !guest && !shared {
+            for meta in self.provider_profiles.profiles().unwrap_or_default().iter() {
+                let compat = match cached(meta.id.clone()).await {
+                    Some(env) => remote(classify(
+                        self.effective_profile_choice(&meta.id),
+                        &env.entries,
+                        false,
+                    )),
+                    None => ProfileRemote::Unknown,
+                };
+                facts.profiles.push(PlacementProfile {
+                    provider_ref: meta.provider_ref(),
+                    base_provider: meta.base_provider.clone(),
+                    name: meta.name.clone(),
+                    backup: meta.backup,
+                    remote: compat,
+                });
+            }
+        }
+        let saved_defaults = store.defaults().unwrap_or_default();
+        for base in PROFILE_BASE_PROVIDERS {
+            let saved = saved_defaults.get(*base).cloned().unwrap_or_default();
+            let env = match &saved.env_id {
+                None => Some(EnvDoc::default()),
+                Some(env_id) => cached(env_id.clone()).await,
+            };
+            // On a machine every Default runs (machine sign-in when it is not
+            // marked); only one whose settings cannot be read is listed.
+            let compat = if env.is_some() {
+                ProfileRemote::Compatible
+            } else {
+                ProfileRemote::Unknown
+            };
+            let base = (*base).to_owned();
+            if compat != ProfileRemote::Compatible {
+                facts.incompatible_defaults.push((base.clone(), compat));
+            }
+        }
+        facts.remote_profile_bases = self.remote_profile_bases().await;
+        let settings = self.effective_settings();
+        facts.disabled_providers = intent_providers::ACP_PROVIDERS
+            .iter()
+            .filter(|provider| {
+                crate::agent_ops::provider_is_disabled(
+                    provider.id,
+                    settings.providers.enabled.as_ref(),
+                )
+            })
+            .map(|provider| provider.id.to_owned())
+            .collect();
+        facts
     }
 
     /// `host.providerAuthStatus` for profile references (PROTOCOL §5.54).
@@ -1452,6 +2019,21 @@ impl Services {
     ) -> Result<Value> {
         let single = provider_ref.is_some();
         let refs = provider_ref.map_or_else(|| self.provider_profile_refs(), |r| vec![r]);
+        if !self.may_spawn_provider_locally() {
+            // An orchestrator never probes: every profile is *configured*.
+            for reference in &refs {
+                if single && self.resolve_profile_env(reference).await?.is_none() {
+                    return Err(Error::InvalidParams(format!(
+                        "invalid params: not a provider profile reference: {reference}"
+                    )));
+                }
+            }
+            return Ok(Value::Array(
+                refs.iter()
+                    .map(|r| json!({ "id": r, "authenticated": null }))
+                    .collect(),
+            ));
+        }
         let paths = self.effective_settings().providers.paths;
         // Unknown until its probe reports; a panicked probe stays unknown.
         let mut entries: Vec<Value> = refs
@@ -1496,6 +2078,138 @@ impl Services {
         Ok(Value::Array(entries))
     }
 
+    /// Whether `provider_id`'s Default configuration has saved environment
+    /// overrides (in-memory; `false` while the profile file is unreadable).
+    pub(crate) fn default_has_overrides(&self, provider_id: &str) -> bool {
+        is_default_config_ref(provider_id)
+            && self
+                .provider_profiles
+                .defaults()
+                .ok()
+                .is_some_and(|d| d.get(provider_id).is_some_and(|d| d.env_id.is_some()))
+    }
+
+    /// [`crate::agent_ops::ensure_provider_available`] for a selection: a
+    /// Default configuration with saved overrides is not refused on the bare
+    /// installation's verdict (its own verdict is keyed by its overlay).
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub fn ensure_provider_available_for(
+        &self,
+        method: &str,
+        provider_id: &str,
+        providers: &intent_core::settings_file::ProvidersSettings,
+    ) -> Result<()> {
+        crate::agent_ops::ensure_provider_available_checked(
+            method,
+            provider_id,
+            providers,
+            !self.default_has_overrides(provider_id),
+        )
+    }
+
+    /// The fresh cached auth verdict of a selection's saved settings: a
+    /// profile's or an overridden Default's overlay verdict, else the bare
+    /// verdict. An unresolvable overlay is an error (fail closed).
+    pub(crate) async fn selection_auth_verdict(&self, selection: &str) -> Result<Option<bool>> {
+        if !may_have_overlay(selection) {
+            return Ok(crate::provider_auth::cached_auth_verdict(selection));
+        }
+        Ok(match Box::pin(self.resolve_profile_env(selection)).await? {
+            Some(overlay) => crate::provider_auth::cached_profile_auth_verdict(&overlay),
+            None => crate::provider_auth::cached_auth_verdict(selection),
+        })
+    }
+
+    /// The sign-in of a selection's saved settings, probing when no fresh
+    /// verdict is cached (the [`Self::selection_auth_verdict`] counterpart
+    /// for callers that must decide right after a restart, when the cache is
+    /// empty). `Some(false)` only on an explicit signed-out probe outcome;
+    /// `None` when the provider has no probe, is not installed, the probe is
+    /// inconclusive, or the overlay cannot be resolved. A probe-less
+    /// provider is never reported signed out.
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "unit tests read the auth cache only")
+    )]
+    pub(crate) async fn probe_selection_sign_in(&self, selection: &str) -> Option<bool> {
+        let base = intent_providers::find_provider_or_legacy_alias(
+            intent_providers::base_provider_id(selection),
+        )?
+        .id;
+        let override_path = self.effective_settings().providers.paths.get(base).cloned();
+        if may_have_overlay(selection) {
+            match Box::pin(self.resolve_profile_env(selection)).await {
+                Ok(Some(overlay)) => {
+                    let entry = crate::provider_auth::profile_auth_status(
+                        Arc::new(overlay),
+                        false,
+                        override_path,
+                    )
+                    .await;
+                    return entry.get("authenticated").and_then(Value::as_bool);
+                }
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        crate::provider_auth::default_sign_in(base, override_path)
+            .await
+            .signed_in
+    }
+
+    /// `host.providerAuthStatus` rows for Default configurations with saved
+    /// overrides: each is probed with its overlay and cached under its
+    /// reference plus fingerprint (never the base verdict). An unresolvable
+    /// Default reports `authenticated: null`.
+    pub(crate) async fn provider_default_auth_status_impl(
+        &self,
+        provider_id: Option<String>,
+        force: bool,
+    ) -> Result<Value> {
+        let paths = self.effective_settings().providers.paths;
+        let bases: Vec<&'static str> = PROFILE_BASE_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|base| provider_id.as_deref().is_none_or(|wanted| wanted == *base))
+            .filter(|base| self.default_has_overrides(base))
+            .collect();
+        let mut entries: Vec<Value> = bases
+            .iter()
+            .map(|base| json!({ "id": base, "authenticated": null }))
+            .collect();
+        // Probes run in parallel, like the base and profile sweeps.
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, base) in bases.into_iter().enumerate() {
+            match self.resolve_profile_env(base).await {
+                Ok(Some(overlay)) => {
+                    let override_path = paths.get(base).cloned();
+                    probes.spawn(async move {
+                        let entry = crate::provider_auth::profile_auth_status(
+                            Arc::new(overlay),
+                            force,
+                            override_path,
+                        )
+                        .await;
+                        (index, entry)
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(provider = %base, error = %e, "Default configuration auth check skipped");
+                }
+            }
+        }
+        while let Some(joined) = probes.join_next().await {
+            if let Ok((index, entry)) = joined {
+                entries[index] = entry;
+            }
+        }
+        Ok(Value::Array(entries))
+    }
+
     /// `host.providerTestPrompt { providerId: providerRef }` (PROTOCOL
     /// §5.54): the live probe on the base installation under the profile's
     /// saved overlay. A missing profile needs a replacement.
@@ -1505,14 +2219,14 @@ impl Services {
         model: Option<String>,
         node_max_old_space_mb: Option<u32>,
     ) -> Result<Value> {
-        let profile = self
-            .resolve_profile_env(&provider_ref)
-            .await?
-            .ok_or_else(|| {
-                Error::InvalidParams(format!(
-                    "invalid params: not a provider profile reference: {provider_ref}"
-                ))
-            })?;
+        // A Default configuration runs under its saved overrides, when any
+        // (the bare base otherwise, exactly as before).
+        let profile = self.resolve_profile_env(&provider_ref).await?;
+        if profile.is_none() && !is_default_config_ref(&provider_ref) {
+            return Err(Error::InvalidParams(format!(
+                "invalid params: not a provider profile reference: {provider_ref}"
+            )));
+        }
         let paths: std::collections::HashMap<String, String> = self
             .effective_settings()
             .providers
@@ -1525,7 +2239,7 @@ impl Services {
             model.as_deref(),
             &paths,
             node_max_old_space_mb,
-            Some(Arc::new(profile)),
+            profile.map(Arc::new),
         )
         .await
         .map_err(Error::InvalidParams)
@@ -1555,9 +2269,296 @@ impl Services {
         }) {
             let env = load_env(&self.secrets, &meta.id).await?.unwrap_or_default();
             let running = self.profile_activation.running_processes(&meta.id);
-            rows.push(profile_json(meta, &env, running));
+            rows.push(profile_json(
+                meta,
+                &env,
+                running,
+                store.profile_choice(&meta.id),
+            ));
         }
-        Ok(json!({ "profiles": rows, "revision": store.revision() }))
+        let saved_defaults = store.defaults()?;
+        let mut defaults = Vec::new();
+        for base in PROFILE_BASE_PROVIDERS.iter().filter(|base| {
+            base_provider_id
+                .as_deref()
+                .is_none_or(|wanted| wanted == **base)
+        }) {
+            let saved = saved_defaults.get(*base).cloned().unwrap_or_default();
+            let env = self.load_default_env(&saved).await?;
+            let running = self
+                .profile_activation
+                .running_processes(&default_activation_key(base));
+            defaults.push(self.default_row(base, saved.name.as_deref(), &env, running));
+        }
+        Ok(json!({ "profiles": rows, "defaults": defaults, "revision": store.revision() }))
+    }
+
+    /// The saved environment of one Default configuration for reads and
+    /// edits: empty (with the `""` fingerprint) when none is recorded or the
+    /// recorded document is missing, as for profiles, so a save can replace
+    /// it; an undecodable document is an error. Launches never use this:
+    /// they fail closed on a missing document ([`Self::resolve_profile_env`]).
+    async fn load_default_env(&self, saved: &DefaultMeta) -> Result<EnvDoc> {
+        let Some(env_id) = &saved.env_id else {
+            return Ok(EnvDoc::default());
+        };
+        let doc = load_env(&self.secrets, env_id).await?;
+        if doc.is_none() {
+            tracing::warn!("a Default configuration environment is missing; launches fail until it is saved again");
+        }
+        Ok(doc.unwrap_or_default())
+    }
+
+    /// Whether `providers.catalog` is read by a workspace guest of this host,
+    /// who must not learn the host's profile or Default names. The durable
+    /// role decides, re-read per call like [`Self::require_host_execution`],
+    /// so a removed member is a guest from the next read. Fails closed: an
+    /// unknown principal or a failed lookup counts as a guest.
+    pub(crate) async fn catalog_caller_is_guest(&self) -> Result<bool> {
+        let Some(principal_id) = crate::capability::gated_collaborator_caller("providers.catalog")?
+        else {
+            return Ok(false);
+        };
+        Ok(!matches!(
+            self.store.get_host_role(&principal_id).await,
+            Ok(intent_core::HostRole::Owner | intent_core::HostRole::Member)
+        ))
+    }
+
+    /// `providers.catalog` `defaultNames`: the renamed Default of each base
+    /// provider, or `None` when none is renamed (or the file is unreadable).
+    pub(crate) fn provider_default_names(&self) -> Option<Value> {
+        let defaults = self.provider_profiles.defaults().ok()?;
+        let names: serde_json::Map<String, Value> = defaults
+            .iter()
+            .filter_map(|(base, d)| Some((base.clone(), json!(d.name.as_ref()?))))
+            .collect();
+        (!names.is_empty()).then_some(Value::Object(names))
+    }
+
+    pub(crate) async fn provider_profiles_update_default_impl(
+        &self,
+        params: Value,
+    ) -> Result<Value> {
+        Self::require_administrator("providers.profiles.updateDefault")?;
+        self.owned_profile_mutation(move |svc| async move {
+            svc.provider_profiles_update_default_owned(params).await
+        })
+        .await
+    }
+
+    /// `providers.profiles.updateDefault` (PROTOCOL §5.54 "Default
+    /// configuration overrides"). An environment change writes the new
+    /// document under a freshly minted `envId`, journals the new and the
+    /// previous id, then commits name and `envId` together through the
+    /// profile file's atomic rename; the previous secret is removed after
+    /// the commit. A failed file write removes the new secret, so the saved
+    /// name and environment are unchanged.
+    async fn provider_profiles_update_default_owned(&self, params: Value) -> Result<Value> {
+        let base = opt_string(&params, "baseProviderId")?
+            .ok_or_else(|| Error::InvalidParams("missing required param: baseProviderId".into()))?;
+        let raw_name = opt_string(&params, "name")?;
+        let writes = opt_env(&params)?;
+        let remote_requested = opt_bool(&params, "remoteCompatible")?;
+
+        let store = &self.provider_profiles;
+        let _guard = store.lock().await;
+        let profiles = store.profiles()?;
+        let mut defaults = store.defaults()?.as_ref().clone();
+        let Some(base) = PROFILE_BASE_PROVIDERS
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == base)
+        else {
+            return Err(field_errors(&[FieldError::new(
+                "baseProviderId",
+                "base-provider-unsupported",
+                format!("{base} does not support profiles."),
+            )]));
+        };
+        let current = defaults.get(base).cloned().unwrap_or_default();
+        let saved_doc = self.load_default_env(&current).await?;
+
+        let mut errors = Vec::new();
+        let name = raw_name.map(|raw| validate_default_name(&raw, base, &profiles, &mut errors));
+        let entries = writes
+            .as_ref()
+            .map(|writes| validate_env(writes, base, Some(&saved_doc.entries), &mut errors));
+        // An explicit choice needs a readable choices file (§5.54).
+        if remote_requested.is_some() {
+            store.choices()?;
+        }
+        let current_marked = store
+            .default_choice(base)
+            .unwrap_or_else(|| migration_rule(&saved_doc.entries, true));
+        // Adding an API key or token marks the Default unless the write
+        // says otherwise or the Default sets an account folder (§5.54
+        // "Credential auto-mark").
+        let next_entries = entries.as_deref().unwrap_or(&saved_doc.entries);
+        let auto_mark = remote_requested.is_none()
+            && adds_credential(&saved_doc.entries, next_entries)
+            && classify(Some(true), next_entries, true) == RemoteCompatibility::Compatible
+            && store.choices().is_ok();
+        let marked = resolve_choice(
+            remote_requested.or(auto_mark.then_some(true)),
+            Some(current_marked),
+            entries.as_deref().unwrap_or(&saved_doc.entries),
+            true,
+            &mut errors,
+        );
+        if !errors.is_empty() {
+            return Err(field_errors(&errors));
+        }
+        // A missing entry is saved only when the migration rule would now
+        // read otherwise, so a write that changes nothing saves nothing.
+        let final_entries = entries.as_deref().unwrap_or(&saved_doc.entries);
+        let remote_changed = store
+            .default_choice(base)
+            .unwrap_or_else(|| migration_rule(final_entries, true))
+            != marked;
+
+        // A recorded environment whose document is missing reads empty
+        // (with no fingerprint); any env write replaces or clears it.
+        let saved_missing = current.env_id.is_some() && saved_doc.fingerprint.is_empty();
+        let env_changed = entries
+            .as_ref()
+            .is_some_and(|entries| *entries != saved_doc.entries || saved_missing);
+        let name_changed = name.as_ref().is_some_and(|n| *n != current.name);
+        let key = default_activation_key(base);
+        if !env_changed && !name_changed && !remote_changed {
+            let running = self.profile_activation.running_processes(&key);
+            return Ok(json!({
+                "defaultConfig": self.default_row(base, current.name.as_deref(), &saved_doc, running),
+                "revision": store.revision(),
+                "activation": { "envChanged": false, "runningProcesses": running },
+            }));
+        }
+
+        let mut next = current.clone();
+        if let Some(name) = name {
+            next.name = name;
+        }
+        let mut env = saved_doc;
+        let pending = store.pending();
+        let mut new_secret: Option<String> = None;
+        if env_changed {
+            let entries = entries.unwrap_or_default();
+            if entries.is_empty() {
+                next.env_id = None;
+                env = EnvDoc::default();
+            } else {
+                let doc = EnvDoc::fresh(entries);
+                let id = loop {
+                    let candidate = format!("d{}", random_token(12));
+                    if !profiles.iter().any(|p| p.id == candidate)
+                        && !pending.contains(&candidate)
+                        && !defaults
+                            .values()
+                            .any(|d| d.env_id.as_deref() == Some(candidate.as_str()))
+                    {
+                        break candidate;
+                    }
+                };
+                let mut journaled = pending.clone();
+                journaled.push(id.clone());
+                if let Some(previous) = &current.env_id {
+                    journaled.push(previous.clone());
+                }
+                store.persist(profiles.as_ref().clone(), journaled)?;
+                if let Err(e) = self.secrets.store(&env_account(&id), &doc.encode()?).await {
+                    if let Err(journal) = store.persist(profiles.as_ref().clone(), pending.clone())
+                    {
+                        tracing::warn!(error = %journal, "provider default journal rollback failed");
+                    }
+                    return Err(e);
+                }
+                new_secret = Some(id.clone());
+                next.env_id = Some(id);
+                env = doc;
+            }
+        }
+
+        // Commit point: name and envId land together. A removed environment
+        // journals its previous secret here; a replaced one already did.
+        let mut journal = store.pending();
+        if env_changed && new_secret.is_none() {
+            if let Some(previous) = &current.env_id {
+                journal.push(previous.clone());
+            }
+        }
+        defaults.insert(base.to_owned(), next.clone());
+        let previous_choices = if remote_changed {
+            match store.save_choice(ChoiceKey::Default(base), marked) {
+                Ok(previous) => previous,
+                Err(e) => {
+                    if let Some(id) = &new_secret {
+                        if let Err(cleanup) = self.secrets.delete(&env_account(id)).await {
+                            tracing::warn!(error = %cleanup, "provider default secret rollback failed; it is removed at next start");
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(e) = store.persist_with_defaults(
+            profiles.as_ref().clone(),
+            defaults.clone(),
+            journal.clone(),
+        ) {
+            store.restore_choices(previous_choices);
+            if let Some(id) = &new_secret {
+                if let Err(cleanup) = self.secrets.delete(&env_account(id)).await {
+                    tracing::warn!(error = %cleanup, "provider default secret rollback failed; it is removed at next start");
+                }
+            }
+            return Err(e);
+        }
+        if env_changed {
+            let mut remaining = journal;
+            if let Some(id) = &new_secret {
+                remaining.retain(|p| p != id);
+            }
+            if let Some(previous) = &current.env_id {
+                match self.secrets.delete(&env_account(previous)).await {
+                    Ok(()) => remaining.retain(|p| p != previous),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "previous provider default secret delete failed; it is removed at next start");
+                    }
+                }
+            }
+            if let Err(e) =
+                store.persist_with_defaults(profiles.as_ref().clone(), defaults, remaining)
+            {
+                tracing::warn!(error = %e, "provider default cleanup journal update failed");
+            }
+        }
+
+        // Every saved edit resets the Default's shared quota state before
+        // anyone reads the new revision. The saved fingerprint moves first,
+        // so a process still on the earlier settings cannot mark it again
+        // (see `crate::provider_quota_cache`).
+        let activation = env_changed.then(|| {
+            self.profile_activation
+                .saved_changed(&key, Some(&env.fingerprint))
+        });
+        self.provider_quota_cache.forget(base);
+        let revision = store.bump_revision();
+        crate::publish_event(
+            self.event_bus.as_ref(),
+            default_changed_event(revision, "default-updated", base, Some(env_changed)),
+        )
+        .await;
+        if let Some(changes) = activation {
+            self.publish_activation_changes(changes).await;
+        }
+        let running = self.profile_activation.running_processes(&key);
+        Ok(json!({
+            "defaultConfig": self.default_row(base, next.name.as_deref(), &env, running),
+            "revision": revision,
+            "activation": { "envChanged": env_changed, "runningProcesses": running },
+        }))
     }
 
     /// Run one profile mutation as an owned daemon task over a settled
@@ -1650,7 +2651,12 @@ impl Services {
         for meta in after.iter().filter(|p| p.base_provider == base) {
             let env = load_env(&self.secrets, &meta.id).await?.unwrap_or_default();
             let running = self.profile_activation.running_processes(&meta.id);
-            rows.push(profile_json(meta, &env, running));
+            rows.push(profile_json(
+                meta,
+                &env,
+                running,
+                store.profile_choice(&meta.id),
+            ));
         }
         store.persist(after, store.pending())?;
         let revision = store.bump_revision();
@@ -1669,6 +2675,7 @@ impl Services {
             .ok_or_else(|| Error::InvalidParams("missing required param: name".into()))?;
         let writes = opt_env(&params)?.unwrap_or_default();
         let backup = opt_bool(&params, "backup")?.unwrap_or(false);
+        let remote_requested = opt_bool(&params, "remoteCompatible")?;
 
         let store = &self.provider_profiles;
         let _guard = store.lock().await;
@@ -1690,7 +2697,9 @@ impl Services {
             ));
         }
         let name = validate_name(&raw_name, &base, &profiles, None, &mut errors);
+        check_default_name_conflict(&name, store.default_name(&base).as_deref(), &mut errors);
         let entries = validate_env(&writes, &base, None, &mut errors);
+        let marked = resolve_choice(remote_requested, None, &entries, false, &mut errors);
         if !errors.is_empty() {
             return Err(field_errors(&errors));
         }
@@ -1713,6 +2722,14 @@ impl Services {
         };
         let env = EnvDoc::fresh(entries);
         let account = env_account(&id);
+
+        // The choice first: an entry with no metadata is inert and pruned.
+        // While the choices file is unreadable, only an explicit choice fails.
+        if let Err(e) = store.save_choice(ChoiceKey::Profile(&id), marked) {
+            if remote_requested.is_some() {
+                return Err(e);
+            }
+        }
 
         // Journal → secret → metadata (see module docs).
         let before = profiles.as_ref().clone();
@@ -1743,7 +2760,9 @@ impl Services {
         )
         .await;
         let running = self.profile_activation.running_processes(&meta.id);
-        Ok(json!({ "profile": profile_json(&meta, &env, running), "revision": revision }))
+        Ok(
+            json!({ "profile": profile_json(&meta, &env, running, store.profile_choice(&id)), "revision": revision }),
+        )
     }
 
     async fn provider_profiles_update_owned(
@@ -1754,6 +2773,7 @@ impl Services {
         let raw_name = opt_string(&params, "name")?;
         let writes = opt_env(&params)?;
         let backup = opt_bool(&params, "backup")?;
+        let remote_requested = opt_bool(&params, "remoteCompatible")?;
 
         let store = &self.provider_profiles;
         let _guard = store.lock().await;
@@ -1768,13 +2788,19 @@ impl Services {
 
         let mut errors = Vec::new();
         let name = raw_name.map(|raw| {
-            validate_name(
+            let name = validate_name(
                 &raw,
                 &current.base_provider,
                 &profiles,
                 Some(&profile_id),
                 &mut errors,
-            )
+            );
+            check_default_name_conflict(
+                &name,
+                store.default_name(&current.base_provider).as_deref(),
+                &mut errors,
+            );
+            name
         });
         let entries = writes.as_ref().map(|writes| {
             validate_env(
@@ -1784,28 +2810,55 @@ impl Services {
                 &mut errors,
             )
         });
+        // An explicit choice needs a readable choices file (§5.54).
+        if remote_requested.is_some() {
+            store.choices()?;
+        }
+        let current_marked = store
+            .profile_choice(&profile_id)
+            .unwrap_or_else(|| migration_rule(&saved_doc.entries, false));
+        let marked = resolve_choice(
+            remote_requested,
+            Some(current_marked),
+            entries.as_deref().unwrap_or(&saved_doc.entries),
+            false,
+            &mut errors,
+        );
         if !errors.is_empty() {
             return Err(field_errors(&errors));
         }
+        let final_entries = entries.as_deref().unwrap_or(&saved_doc.entries);
+        let remote_changed = store
+            .profile_choice(&profile_id)
+            .unwrap_or_else(|| migration_rule(final_entries, false))
+            != marked;
 
         let env_changed = entries
             .as_ref()
             .is_some_and(|entries| *entries != saved_doc.entries || saved.is_none());
         let name_changed = name.as_ref().is_some_and(|n| *n != current.name);
         let backup_changed = backup.is_some_and(|b| b != current.backup);
-        if !env_changed && !name_changed && !backup_changed {
+        if !env_changed && !name_changed && !backup_changed && !remote_changed {
             let running = self.profile_activation.running_processes(&profile_id);
             return Ok(json!({
-                "profile": profile_json(&current, &saved_doc, running),
+                "profile": profile_json(&current, &saved_doc, running, store.profile_choice(&profile_id)),
                 "revision": store.revision(),
                 "activation": { "envChanged": false, "runningProcesses": running },
             }));
         }
 
         let account = env_account(&profile_id);
+        let previous_choices = if remote_changed {
+            store.save_choice(ChoiceKey::Profile(&profile_id), marked)?
+        } else {
+            None
+        };
         let env = if env_changed {
             let next = EnvDoc::fresh(entries.unwrap_or_default());
-            self.secrets.store(&account, &next.encode()?).await?;
+            if let Err(e) = async { self.secrets.store(&account, &next.encode()?).await }.await {
+                store.restore_choices(previous_choices);
+                return Err(e);
+            }
             next
         } else {
             saved_doc
@@ -1821,6 +2874,7 @@ impl Services {
         let mut after = profiles.as_ref().clone();
         after[index] = meta.clone();
         if let Err(e) = store.persist(after, store.pending()) {
+            store.restore_choices(previous_choices);
             if env_changed {
                 let restored = match &saved {
                     Some(previous) => match previous.encode() {
@@ -1836,6 +2890,17 @@ impl Services {
             return Err(e);
         }
 
+        // Running processes keep the settings they started with; only the
+        // saved fingerprint moves. Nothing is interrupted or restarted. It
+        // moves before the profile's shared quota state is reset, so a
+        // process still on the earlier settings cannot mark it again (see
+        // `crate::provider_quota_cache`); every saved edit resets the state
+        // before anyone reads the new revision.
+        let activation = env_changed.then(|| {
+            self.profile_activation
+                .saved_changed(&profile_id, Some(&env.fingerprint))
+        });
+        self.provider_quota_cache.forget(&meta.provider_ref());
         let revision = store.bump_revision();
         crate::publish_event(
             self.event_bus.as_ref(),
@@ -1848,17 +2913,12 @@ impl Services {
             ),
         )
         .await;
-        // Running processes keep the settings they started with; only the
-        // saved fingerprint moves. Nothing is interrupted or restarted.
-        if env_changed {
-            let changes = self
-                .profile_activation
-                .saved_changed(&profile_id, Some(&env.fingerprint));
+        if let Some(changes) = activation {
             self.publish_activation_changes(changes).await;
         }
         let running = self.profile_activation.running_processes(&profile_id);
         Ok(json!({
-            "profile": profile_json(&meta, &env, running),
+            "profile": profile_json(&meta, &env, running, store.profile_choice(&profile_id)),
             "revision": revision,
             "activation": { "envChanged": env_changed, "runningProcesses": running },
         }))
@@ -1921,16 +2981,20 @@ impl Services {
                 tracing::warn!(profile_id = %profile_id, error = %e, "provider profile secret delete failed; it is removed at next start");
             }
         }
+        store.forget_choice(&profile_id);
 
+        // An in-progress turn finishes on its process; later turns need a
+        // replacement (`providerReplacementRequired`), not earlier settings.
+        // The saved fingerprint goes before the quota state, so that
+        // process cannot mark the deleted reference again.
+        let changes = self.profile_activation.saved_changed(&profile_id, None);
+        self.provider_quota_cache.forget(&reference);
         let revision = store.bump_revision();
         crate::publish_event(
             self.event_bus.as_ref(),
             profiles_changed_event(revision, "deleted", &profile_id, None, None),
         )
         .await;
-        // An in-progress turn finishes on its process; later turns need a
-        // replacement (`providerReplacementRequired`), not earlier settings.
-        let changes = self.profile_activation.saved_changed(&profile_id, None);
         self.publish_activation_changes(changes).await;
 
         // Prune the profile's `model.providerDefaults` and

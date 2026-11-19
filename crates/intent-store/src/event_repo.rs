@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use crate::{enum_to_db, Store};
 
-const EVENT_COLUMNS: &str = "id, workspace_id, timestamp, event_type, actor, session_id, \
+pub(crate) const EVENT_COLUMNS: &str =
+    "id, workspace_id, timestamp, event_type, actor, session_id, \
     correlation_id, parent_event_id, metadata_json, data_json";
 
 /// Max rows removed per retention DELETE statement. Each chunk is its own
@@ -21,6 +22,49 @@ const EVENT_COLUMNS: &str = "id, workspace_id, timestamp, event_type, actor, ses
 /// between chunks and concurrent writers stay responsive (the old
 /// single-statement full-table-scan sweep held the pool 2–3.5s on a 1.2GB DB).
 pub(crate) const RETENTION_DELETE_CHUNK: i64 = 1000;
+
+/// Event-type prefixes the ephemeral retention sweep removes
+/// ([`Store::delete_ephemeral_events_before`]):
+/// - agent:stream:* — streaming chunks
+/// - file:* — file watcher events (finding F4: 87% of event table)
+/// - host:exec:* — streaming command output
+pub(crate) const EPHEMERAL_TYPE_PREFIXES: &[&str] = &[
+    intent_core::events::AGENT_STREAM_PREFIX,
+    "file:",
+    "host:exec:",
+];
+
+/// Exact event types the ephemeral retention sweep removes.
+///
+/// `terminal:data` (live PTY output) and `script:output` (script PTY output
+/// chunks, monorepo#620; exact type, not a `script:` prefix, so
+/// `script:state` survives) are now published transient (broadcast-only,
+/// never persisted) at the emit site, as are the `host:exec:stdout`/`stderr`
+/// chunks; they stay listed so rows persisted by older daemon versions still
+/// age out.
+///
+/// The rest are high-churn state-notification families (spec P3: 20k+ rows
+/// each on the dev seat, never previously swept). Every consumer takes these
+/// from the live `events.subscribe` bus and rehydrates current state from its
+/// authoritative table (`workspace`, `draft`, `agent_session`,
+/// `event_subscription`, `settings` rows) — nothing reads them back from the persisted log by type,
+/// so a 72h window loses no history that matters. Exact types only: their
+/// lifecycle siblings (`workspace:created/deleted/archived`, `agent:created/
+/// deleted/completed/failed`, `agent:queue:processing`, ...) remain audit
+/// history and are never swept.
+pub(crate) const EPHEMERAL_EVENT_TYPES: &[&str] = &[
+    intent_core::events::TERMINAL_DATA,
+    intent_core::events::SCRIPT_OUTPUT,
+    intent_core::events::WORKSPACE_UPDATED,
+    intent_core::events::DRAFT_CHANGED,
+    intent_core::events::AGENT_STATUS_CHANGED,
+    intent_core::events::AGENT_IDLE,
+    intent_core::events::AGENT_SUBSCRIPTIONS_CHANGED,
+    intent_core::events::SETTINGS_CHANGED,
+    intent_core::events::WORKSPACE_TOKEN_USAGE_CHANGED,
+    // queue-egress: allow — retention sweep deletes rows by type; no entry leaves the daemon
+    intent_core::events::AGENT_QUEUE_UPDATED,
+];
 
 /// Input to [`Store::insert_event`]: an event without its id. The repository
 /// mints a `UUIDv7` `id` and returns the persisted [`Event`].
@@ -41,6 +85,9 @@ pub struct NewEvent {
 /// fields are ignored. Results are ordered newest-first (`timestamp` DESC).
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {
+    /// Human discussions are not agent context. Filter legacy durable rows in
+    /// SQL before limits/offsets, without hiding unrelated agent history.
+    pub exclude_discussion_events: bool,
     /// Guests may read only their own device events, including legacy/durable
     /// rows. Applied in SQL before limits and paging, not after fetching.
     pub client_principal_id: Option<intent_core::PrincipalId>,
@@ -73,6 +120,100 @@ impl Store {
     ///
     /// Returns `Error::Internal` if the database operation fails.
     pub async fn insert_event(&self, ev: &NewEvent) -> Result<Event> {
+        dispatch!(self, backend => backend.insert_event(ev).await)
+    }
+
+    /// Batch-insert multiple events in a single transaction, preserving order.
+    /// Each event gets a freshly minted `UUIDv7` id. Returns the persisted events
+    /// in insertion order. Empty input returns an empty vec.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn insert_events(&self, events: &[NewEvent]) -> Result<Vec<Event>> {
+        dispatch!(self, backend => backend.insert_events(events).await)
+    }
+
+    /// Run a filtered event query (newest-first). See [`EventQuery`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<Event>> {
+        dispatch!(self, backend => backend.query_events(q).await)
+    }
+
+    /// Retention/compaction sweep (§10.2 / finding F4): delete high-volume
+    /// ephemeral event families (`agent:stream:*`, `file:*`, `terminal:data`,
+    /// `host:exec:*`, `script:output`, plus the high-churn state-notification
+    /// families listed in the body — including `workspace:updated` and
+    /// `workspace:tokenUsage-changed`) whose `timestamp` is strictly older
+    /// than `cutoff` (an RFC-3339 string), and return the number of rows
+    /// removed. Lifecycle/audit events (`workspace:created`/`deleted`/
+    /// `archived`, `agent:created`/`deleted`/`completed`/`failed`, note/task/
+    /// comment/git families, ...) are preserved regardless of age
+    /// (`agent:tool:call` has its own TTL via
+    /// [`Store::delete_tool_call_events_before`]). This is deliberately scoped
+    /// to high-volume families that can be safely trimmed so the log stays the
+    /// source of truth for everything else. Each family is deleted separately
+    /// in index-driven chunks (see
+    /// [`Store::delete_events_by_type_range_before`]) so no single write
+    /// transaction holds the pool for long. Idempotent — a re-run with the same
+    /// cutoff removes nothing more.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if a chunked delete fails.
+    pub async fn delete_ephemeral_events_before(&self, cutoff: &str) -> Result<u64> {
+        dispatch!(self, backend => backend.delete_ephemeral_events_before(cutoff).await)
+    }
+
+    /// Retention sweep for `agent:tool:call` events (87% of live data on the
+    /// dev seat): delete rows whose `timestamp` is strictly older than `cutoff`
+    /// and return the number removed. Kept separate from
+    /// [`Store::delete_ephemeral_events_before`] because tool calls carry a
+    /// longer TTL (24h) than the ephemeral stream families. No consumer reads
+    /// persisted `agent:tool:call` rows beyond bounded recent windows —
+    /// conversation replay uses `agent_message`, and live streaming synthesizes
+    /// tool blocks from the in-memory bus.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if a chunked delete fails.
+    pub async fn delete_tool_call_events_before(&self, cutoff: &str) -> Result<u64> {
+        dispatch!(self, backend => backend.delete_tool_call_events_before(cutoff).await)
+    }
+
+    /// Most-recent events for a workspace regardless of type (newest first).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the query fails.
+    pub async fn events_by_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: i64,
+    ) -> Result<Vec<Event>> {
+        dispatch!(self, backend => backend.events_by_workspace(workspace_id, limit).await)
+    }
+
+    /// Most-recent events of a single `event_type` for a workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the query fails.
+    pub async fn events_by_type(
+        &self,
+        workspace_id: &WorkspaceId,
+        event_type: &str,
+        limit: i64,
+    ) -> Result<Vec<Event>> {
+        dispatch!(self, backend => backend.events_by_type(workspace_id, event_type, limit).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn insert_event(&self, ev: &NewEvent) -> Result<Event> {
         let id = Uuid::now_v7().to_string();
         let actor_json = serde_json::to_string(&ev.actor)
             .map_err(|e| Error::Internal(format!("encode actor failed: {e}")))?;
@@ -85,7 +226,7 @@ impl Store {
             .transpose()
             .map_err(|e| Error::Internal(format!("encode metadata_json failed: {e}")))?;
         let sql = format!("INSERT INTO event ({EVENT_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?)");
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&id)
             .bind(&ev.workspace_id.0)
             .bind(&ev.timestamp)
@@ -113,13 +254,6 @@ impl Store {
         })
     }
 
-    /// Batch-insert multiple events in a single transaction, preserving order.
-    /// Each event gets a freshly minted `UUIDv7` id. Returns the persisted events
-    /// in insertion order. Empty input returns an empty vec.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn insert_events(&self, events: &[NewEvent]) -> Result<Vec<Event>> {
         if events.is_empty() {
             return Ok(Vec::new());
@@ -211,14 +345,28 @@ impl Store {
         Ok(result)
     }
 
-    /// Run a filtered event query (newest-first). See [`EventQuery`].
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<Event>> {
         let mut qb: QueryBuilder<Sqlite> =
             QueryBuilder::new(format!("SELECT {EVENT_COLUMNS} FROM event WHERE 1=1"));
+        // Desktop event visibility is connection/principal bound, including
+        // administrator reads and durable search. Unbound/agent reads get none.
+        qb.push(" AND (event_type NOT LIKE 'desktop:%'");
+        if let Some(intent_core::Caller::Wire { principal_id, .. }) = intent_core::current_caller()
+        {
+            qb.push(" OR (json_extract(metadata_json,'$.desktopPrincipalId') = ")
+                .push_bind(principal_id.0)
+                .push(" AND (json_extract(metadata_json,'$.desktopConnectionEpoch') IS NULL");
+            if let Some(connection) = intent_core::desktop::current_connection() {
+                qb.push(" OR json_extract(metadata_json,'$.desktopConnectionEpoch') = ")
+                    .push_bind(connection.connection_epoch);
+            }
+            qb.push(")))");
+        } else {
+            qb.push(")");
+        }
+        if q.exclude_discussion_events {
+            qb.push(" AND event_type NOT GLOB 'discussion:*'");
+        }
         if let Some(principal) = &q.client_principal_id {
             qb.push(" AND (event_type NOT IN (");
             let mut sep = qb.separated(", ");
@@ -323,92 +471,17 @@ impl Store {
         rows.iter().map(map_event_row).collect()
     }
 
-    /// Retention/compaction sweep (§10.2 / finding F4): delete high-volume
-    /// ephemeral event families (`agent:stream:*`, `file:*`, `terminal:data`,
-    /// `host:exec:*`, `script:output`, plus the high-churn state-notification
-    /// families listed in the body — including `workspace:updated` and
-    /// `workspace:tokenUsage-changed`) whose `timestamp` is strictly older
-    /// than `cutoff` (an RFC-3339 string), and return the number of rows
-    /// removed. Lifecycle/audit events (`workspace:created`/`deleted`/
-    /// `archived`, `agent:created`/`deleted`/`completed`/`failed`, note/task/
-    /// comment/git families, ...) are preserved regardless of age
-    /// (`agent:tool:call` has its own TTL via
-    /// [`Store::delete_tool_call_events_before`]). This is deliberately scoped
-    /// to high-volume families that can be safely trimmed so the log stays the
-    /// source of truth for everything else. Each family is deleted separately
-    /// in index-driven chunks (see
-    /// [`Store::delete_events_by_type_range_before`]) so no single write
-    /// transaction holds the pool for long. Idempotent — a re-run with the same
-    /// cutoff removes nothing more.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if a chunked delete fails.
     pub async fn delete_ephemeral_events_before(&self, cutoff: &str) -> Result<u64> {
-        // High-volume event families eligible for retention sweep:
-        // - agent:stream:* — streaming chunks
-        // - file:* — file watcher events (finding F4: 87% of event table)
-        // - terminal:data — live PTY output
-        // - host:exec:* — streaming command output
-        // - script:output — script PTY output chunks (monorepo#620: same
-        //   live-output shape as terminal:data; was leaking pre-fix and
-        //   dominated the event table on long-lived daemons). Exact type,
-        //   not a `script:` prefix, so `script:state` (lifecycle) survives.
-        //
-        // `terminal:data`, `script:output`, and the `host:exec:stdout`/
-        // `host:exec:stderr` chunks are now published transient
-        // (broadcast-only, never persisted) at the emit site; their arms here
-        // stay so rows persisted by older daemon versions still age out.
         let mut removed = 0;
-        removed += self
-            .delete_type_prefix_before(intent_core::events::AGENT_STREAM_PREFIX, cutoff)
-            .await?;
-        removed += self.delete_type_prefix_before("file:", cutoff).await?;
-        removed += self
-            .delete_exact_type_before(intent_core::events::TERMINAL_DATA, cutoff)
-            .await?;
-        removed += self.delete_type_prefix_before("host:exec:", cutoff).await?;
-        removed += self
-            .delete_exact_type_before(intent_core::events::SCRIPT_OUTPUT, cutoff)
-            .await?;
-        // High-churn state-notification families (spec P3: 20k+ rows each on
-        // the dev seat, never previously swept). Every consumer takes these
-        // from the live `events.subscribe` bus and rehydrates current state
-        // from its authoritative table (workspace/draft/agent_session/
-        // event_subscription/settings rows) — nothing reads them back from
-        // the persisted log by type, so a 72h window loses no history that
-        // matters. Exact types only: their lifecycle siblings
-        // (`workspace:created/deleted/archived`, `agent:created/deleted/
-        // completed/failed`, `agent:queue:processing`, ...) remain audit
-        // history and are never swept.
-        for event_type in [
-            intent_core::events::WORKSPACE_UPDATED,
-            intent_core::events::DRAFT_CHANGED,
-            intent_core::events::AGENT_STATUS_CHANGED,
-            intent_core::events::AGENT_IDLE,
-            intent_core::events::AGENT_SUBSCRIPTIONS_CHANGED,
-            intent_core::events::SETTINGS_CHANGED,
-            intent_core::events::WORKSPACE_TOKEN_USAGE_CHANGED,
-            // queue-egress: allow — retention sweep deletes rows by type; no entry leaves the daemon
-            intent_core::events::AGENT_QUEUE_UPDATED,
-        ] {
+        for prefix in EPHEMERAL_TYPE_PREFIXES {
+            removed += self.delete_type_prefix_before(prefix, cutoff).await?;
+        }
+        for event_type in EPHEMERAL_EVENT_TYPES {
             removed += self.delete_exact_type_before(event_type, cutoff).await?;
         }
         Ok(removed)
     }
 
-    /// Retention sweep for `agent:tool:call` events (87% of live data on the
-    /// dev seat): delete rows whose `timestamp` is strictly older than `cutoff`
-    /// and return the number removed. Kept separate from
-    /// [`Store::delete_ephemeral_events_before`] because tool calls carry a
-    /// longer TTL (24h) than the ephemeral stream families. No consumer reads
-    /// persisted `agent:tool:call` rows beyond bounded recent windows —
-    /// conversation replay uses `agent_message`, and live streaming synthesizes
-    /// tool blocks from the in-memory bus.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if a chunked delete fails.
     pub async fn delete_tool_call_events_before(&self, cutoff: &str) -> Result<u64> {
         self.delete_exact_type_before(intent_core::events::AGENT_TOOL_CALL, cutoff)
             .await
@@ -496,11 +569,6 @@ impl Store {
         self.delete_ephemeral_events_before(cutoff).await
     }
 
-    /// Most-recent events for a workspace regardless of type (newest first).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the query fails.
     pub async fn events_by_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -514,11 +582,6 @@ impl Store {
         .await
     }
 
-    /// Most-recent events of a single `event_type` for a workspace.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the query fails.
     pub async fn events_by_type(
         &self,
         workspace_id: &WorkspaceId,
@@ -540,7 +603,7 @@ impl Store {
 /// the final byte. Returns `None` when no valid bound exists — empty or
 /// non-ASCII prefixes, or a final byte of 0x7F (incrementing would leave
 /// ASCII) — so callers with arbitrary input can fall back safely.
-fn prefix_upper_bound(prefix: &str) -> Option<String> {
+pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
     if prefix.is_empty() || !prefix.is_ascii() {
         return None;
     }
@@ -555,7 +618,7 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
 
 /// Escape LIKE wildcards so a prefix is matched literally (paired with
 /// `ESCAPE '\'` in the query).
-fn escape_like(s: &str) -> String {
+pub(crate) fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")

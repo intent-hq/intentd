@@ -15,7 +15,7 @@
 mod adaptive;
 #[path = "e2e_wss_pr_monitor/ancestry.rs"]
 mod ancestry;
-mod common;
+use crate::common;
 #[path = "../../intent-sourcecontrol/tests/support/qwen.rs"]
 mod qwen;
 #[path = "e2e_wss_pr_monitor/registration_visibility.rs"]
@@ -28,8 +28,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use intent_core::{
-    now_iso, AgentId, AgentSession, AgentStatus, Result as CoreResult, Workspace,
-    WorkspaceActivity, WorkspaceApi, WorkspaceAttention, WorkspaceId, WorkspaceStatus,
+    now_iso, AgentId, AgentSession, AgentStatus, Result as CoreResult, Workspace, WorkspaceApi,
+    WorkspaceId,
 };
 use intent_services::{EventBus, Services};
 use intent_sourcecontrol::{
@@ -376,6 +376,7 @@ impl SourceControl for StubForge {
                 .collect(),
             checks_head_sha: None,
             checks_known: true,
+            head_committed_at: None,
             branch_rules: Some(BranchRules {
                 required_approving_review_count: Some(1),
                 required_conversation_resolution: Some(true),
@@ -486,98 +487,24 @@ fn workspace(id: &WorkspaceId) -> Workspace {
         id: id.clone(),
         title: "PR monitor".into(),
         branch: "feature".into(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
         repository_owner: Some("o".into()),
         repository_name: Some("r".into()),
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }
 
 fn agent_session(ws: &WorkspaceId, id: &str) -> AgentSession {
     AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: AgentId::from(id),
         workspace_id: ws.clone(),
-        parent_agent_id: None,
-        backend_session_id: None,
-        acp_session_id: None,
         name: "Owner".into(),
         name_explicitly_set: true,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
-        provider: None,
-        system_prompt: None,
-        specialist: None,
         status: AgentStatus::Active,
-        is_active: false,
-        messages: vec![],
-        stats: None,
-        task_note_id: None,
-        skip_auto_commit: false,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
         created_at: now_iso(),
         updated_at: now_iso(),
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
+        ..Default::default()
     }
 }
 
@@ -665,13 +592,13 @@ async fn boot_with_source_control(sc: Option<Arc<dyn SourceControl>>) -> Fixture
         .expect("seed agent");
 
     let forge = StubForge::default();
-    let services = Arc::new(
-        Services::new(store)
+    let services = Arc::new(intent_app::compose(
+        Services::new_isolated(store)
             .with_workspaces_root(workspaces_root)
             .with_event_bus(bus.clone())
             .with_source_control(sc.unwrap_or_else(|| Arc::new(forge.clone())))
             .with_pr_monitor_debounce_seconds(3600),
-    );
+    ));
     let api: Arc<dyn WorkspaceApi> = services.clone();
     let tls = ensure_tls_certificate(&dir).expect("cert");
     let token_store_inner = Arc::new(MemTokenStore::default());
@@ -767,24 +694,27 @@ async fn next_event(ws: &mut TlsWs, event_type: &str) -> Value {
 
 /// Assert no `event_type` notification arrives within a short quiet window.
 async fn assert_no_event(ws: &mut TlsWs, event_type: &str) {
-    let quiet = timeout(Duration::from_millis(500), async {
-        loop {
-            match ws.next().await.unwrap().unwrap() {
-                Message::Text(text) => {
-                    let v: Value = serde_json::from_str(&text).unwrap();
-                    if v["method"] == json!("events.event")
-                        && v["params"]["event"]["type"] == json!(event_type)
-                    {
-                        return v["params"]["event"].clone();
+    let quiet = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(500)),
+        async {
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Text(text) => {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        if v["method"] == json!("events.event")
+                            && v["params"]["event"]["type"] == json!(event_type)
+                        {
+                            return v["params"]["event"].clone();
+                        }
                     }
+                    Message::Ping(p) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
                 }
-                Message::Ping(p) => {
-                    let _ = ws.send(Message::Pong(p)).await;
-                }
-                _ => {}
             }
-        }
-    })
+        },
+    )
     .await;
     assert!(quiet.is_err(), "expected no {event_type} event: {quiet:?}");
 }
@@ -794,7 +724,7 @@ async fn owner_messages(fx: &Fixture) -> String {
     let session = fx
         .services
         .store()
-        .get_agent_session(&fx.agent_id)
+        .get_agent_session_with_transcript(&fx.agent_id)
         .await
         .unwrap();
     serde_json::to_string(&session.messages).unwrap()
@@ -1029,6 +959,7 @@ async fn pr_monitor_list_carries_merge_queue_position_without_waking_over_wss() 
         state: Some("queued".into()),
         enqueued_at: Some("2026-10-20T03:50:26Z".into()),
         estimated_time_to_merge: Some(estimate),
+        failed_check: None,
     };
 
     let mut rpc = connect(fx.port, fx.cfg.clone()).await;
@@ -1696,7 +1627,7 @@ async fn a_monitor_owned_by_a_dead_agent_is_adopted_over_wss() {
     let second_session = fx
         .services
         .store()
-        .get_agent_session(&second_id)
+        .get_agent_session_with_transcript(&second_id)
         .await
         .expect("second agent session");
     assert!(
@@ -1752,7 +1683,10 @@ async fn link_task_note_over_wss(
     assert_eq!(marked["ok"], json!(true), "{marked}");
     assert_eq!(marked["status"], json!(status), "{marked}");
     let store = fx.services.store();
-    let mut session = store.get_agent_session(agent_id).await.unwrap();
+    let mut session = store
+        .get_agent_session_with_transcript(agent_id)
+        .await
+        .unwrap();
     session.task_note_id = Some(intent_core::NoteId::from(note_id.clone()));
     store
         .update_agent_session(&fx.ws_id, &session)
@@ -3355,7 +3289,7 @@ async fn qwen_silent_passing_discovery_reports_required_flip_once_over_wss() {
     assert_eq!(
         fx.services
             .store()
-            .get_agent_session(&fx.agent_id)
+            .get_agent_session_with_transcript(&fx.agent_id)
             .await
             .unwrap()
             .messages
@@ -3502,7 +3436,7 @@ async fn qwen_old_snapshot_recovery_and_known_required_flip_over_wss() {
         assert_eq!(
             fx.services
                 .store()
-                .get_agent_session(&fx.agent_id)
+                .get_agent_session_with_transcript(&fx.agent_id)
                 .await
                 .unwrap()
                 .messages
@@ -3649,7 +3583,7 @@ async fn qwen_legacy_fallback_and_post_push_recovery_over_wss() {
     assert_eq!(
         fx.services
             .store()
-            .get_agent_session(&fx.agent_id)
+            .get_agent_session_with_transcript(&fx.agent_id)
             .await
             .unwrap()
             .messages
@@ -3686,7 +3620,7 @@ async fn qwen_legacy_fallback_and_post_push_recovery_over_wss() {
     assert_eq!(
         fx.services
             .store()
-            .get_agent_session(&fx.agent_id)
+            .get_agent_session_with_transcript(&fx.agent_id)
             .await
             .unwrap()
             .messages

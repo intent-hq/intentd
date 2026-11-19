@@ -15,7 +15,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -184,9 +184,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let next = timeout(Duration::from_secs(secs), ws.next())
-            .await
-            .expect("wss event timed out");
+        let next = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(secs)),
+            ws.next(),
+        )
+        .await
+        .expect("wss event timed out");
         match next {
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
@@ -477,7 +480,10 @@ async fn default_provider_change_never_moves_an_existing_conversation() {
             .expect("open daemon store");
         let ws = intent_core::WorkspaceId::from(ws_id.as_str());
         let id = intent_core::AgentId::from(legacy.as_str());
-        let session = store.get_agent_session(&id).await.expect("legacy session");
+        let session = store
+            .get_agent_session_with_transcript(&id)
+            .await
+            .expect("legacy session");
         store
             .set_agent_session_model(
                 &ws,

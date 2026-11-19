@@ -17,33 +17,34 @@ use sqlx::Row;
 
 use crate::{enum_from_db, enum_to_db, Store};
 
-const COMMENT_COLUMNS: &str = "id, thread_id, note_id, kind, content, author, author_type, \
+pub(crate) const COMMENT_COLUMNS: &str =
+    "id, thread_id, note_id, kind, content, author, author_type, \
     status, parent_id, anchor_json, anchor_text, extra_json, created_at, updated_at";
 
 /// The non-columnar comment fields, persisted together as `extra_json`.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ExtraFields {
+pub(crate) struct ExtraFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    author_principal_id: Option<intent_core::PrincipalId>,
+    pub(crate) author_principal_id: Option<intent_core::PrincipalId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    author_identity: Option<intent_core::PrincipalIdentity>,
+    pub(crate) author_identity: Option<intent_core::PrincipalIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    anchor_before: Option<String>,
+    pub(crate) anchor_before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    anchor_after: Option<String>,
+    pub(crate) anchor_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    suggestion_original: Option<String>,
+    pub(crate) suggestion_original: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    suggestion_proposed: Option<String>,
+    pub(crate) suggestion_proposed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    agent_id: Option<AgentId>,
+    pub(crate) agent_id: Option<AgentId>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "lenient_bool"
     )]
-    is_orphaned: Option<bool>,
+    pub(crate) is_orphaned: Option<bool>,
 }
 
 /// Tolerate wrong-typed legacy `isOrphaned` values preserved verbatim in
@@ -64,7 +65,7 @@ impl ExtraFields {
     /// The camelCase keys this struct owns inside `extra_json`. Anything else
     /// in the blob is a preserved legacy/unknown key (see
     /// [`Store::insert_comment_with_extras`]) that updates must not drop.
-    const KNOWN_KEYS: [&'static str; 8] = [
+    pub(crate) const KNOWN_KEYS: [&'static str; 8] = [
         "authorPrincipalId",
         "authorIdentity",
         "anchorBefore",
@@ -76,7 +77,7 @@ impl ExtraFields {
     ];
 
     /// Serialize into the `extra_json` object map (`None` fields omitted).
-    fn to_map(&self) -> Result<Map<String, Value>> {
+    pub(crate) fn to_map(&self) -> Result<Map<String, Value>> {
         match serde_json::to_value(self) {
             Ok(Value::Object(m)) => Ok(m),
             Ok(_) => Err(Error::Internal("encode extra failed: not an object".into())),
@@ -86,7 +87,7 @@ impl ExtraFields {
 }
 
 /// Encode a merged `extra_json` map for persistence: empty → SQL `NULL`.
-fn extra_map_to_json(merged: Map<String, Value>) -> Result<Option<String>> {
+pub(crate) fn extra_map_to_json(merged: Map<String, Value>) -> Result<Option<String>> {
     if merged.is_empty() {
         Ok(None)
     } else {
@@ -99,7 +100,7 @@ fn extra_map_to_json(merged: Map<String, Value>) -> Result<Option<String>> {
 
 /// Encode a comment's `anchor_json` + `extra_json` column values, merging
 /// `legacy_extra` (comment's own fields win on key collision).
-fn encode_comment_json(
+pub(crate) fn encode_comment_json(
     c: &Comment,
     legacy_extra: &Map<String, Value>,
 ) -> Result<(String, Option<String>)> {
@@ -129,6 +130,48 @@ fn encode_comment_json(
     Ok((anchor_json, extra_json))
 }
 
+/// The `anchor_json` + `extra_json` an update writes: the comment's own
+/// fields plus the preserved legacy/unknown keys of the stored `existing`
+/// blob. Creation attribution is immutable and comes only from `existing`.
+pub(crate) fn encode_comment_update(
+    c: &Comment,
+    existing: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let anchor_json = serde_json::to_string(&c.anchor)
+        .map_err(|e| Error::Internal(format!("encode anchor failed: {e}")))?;
+    let extra = ExtraFields {
+        // Creation attribution is immutable. Carry these from the stored
+        // row below, including absence on legacy comments.
+        author_principal_id: None,
+        author_identity: None,
+        anchor_before: c.anchor_before.clone(),
+        anchor_after: c.anchor_after.clone(),
+        suggestion_original: c.suggestion_original.clone(),
+        suggestion_proposed: c.suggestion_proposed.clone(),
+        agent_id: c.agent_id.clone(),
+        is_orphaned: c.is_orphaned,
+    };
+    let mut merged = extra.to_map()?;
+    if let Some(raw) = existing {
+        if let Ok(Value::Object(old)) = serde_json::from_str::<Value>(raw) {
+            for (k, v) in old {
+                // A non-bool `isOrphaned` can only be a legacy value the
+                // importer preserved verbatim (the store itself only ever
+                // encodes booleans here) — carry it over too.
+                let legacy_orphaned = k == "isOrphaned" && !matches!(v, Value::Bool(_));
+                if matches!(k.as_str(), "authorPrincipalId" | "authorIdentity")
+                    || !ExtraFields::KNOWN_KEYS.contains(&k.as_str())
+                    || legacy_orphaned
+                {
+                    merged.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+    let extra_json = extra_map_to_json(merged)?;
+    Ok((anchor_json, extra_json))
+}
+
 impl Store {
     /// Insert a comment row, scoping it to `workspace_id` (0022 added the
     /// per-workspace column plus the composite FK to `note(id, workspace_id)`).
@@ -139,8 +182,7 @@ impl Store {
     ///
     /// Returns `Error::Internal` if encoding the comment JSON or the insert fails.
     pub async fn insert_comment(&self, workspace_id: &WorkspaceId, c: &Comment) -> Result<()> {
-        self.insert_comment_with_extras(workspace_id, c, &Map::new())
-            .await
+        dispatch!(self, backend => backend.insert_comment(workspace_id, c).await)
     }
 
     /// [`Store::insert_comment`], additionally merging `legacy_extra` — legacy
@@ -158,12 +200,187 @@ impl Store {
         c: &Comment,
         legacy_extra: &Map<String, Value>,
     ) -> Result<()> {
+        dispatch!(self, backend => backend.insert_comment_with_extras(workspace_id, c, legacy_extra).await)
+    }
+
+    /// Atomically persist a `comment.add`: the anchor-marker note rewrite
+    /// (the same full-row UPDATE + `rev` bump as
+    /// [`Store::update_note_with_version`], gated on `expected_version` when
+    /// `Some`), its version snapshot under the bumped rev (stamped with
+    /// `author`) and the comment INSERT run in ONE transaction, so a failure
+    /// between them can never leave anchor markers embedded in the note with
+    /// no comment row (monorepo#638), no reader can observe the new rev
+    /// before its snapshot, and a rewrite built on a rev another writer has
+    /// since replaced never overwrites that write (it conflicts, so the
+    /// caller can re-read and re-anchor). Returns the post-rewrite note `rev`
+    /// so the caller can echo the authoritative value; nothing persists on
+    /// any error.
+    ///
+    /// Takes `note`'s [`NoteWriteLock`](crate::NoteWriteLock) from this store;
+    /// any other lock is refused with `Error::Internal` before anything is
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Conflict` (carrying the current entity) when `expected_version` is supplied and does not match the stored `rev`; `Error::NotFound` if the note row is absent; `Error::InvalidInput` on a duplicate comment id; `Error::Internal` if encoding fields or the transaction fails.
+    pub async fn update_note_with_comment(
+        &self,
+        lock: &crate::NoteWriteLock,
+        note: &Note,
+        expected_version: Option<i64>,
+        c: &Comment,
+        author: &NoteVersionAuthor,
+    ) -> Result<i64> {
+        dispatch!(self, backend => backend.update_note_with_comment(lock, note, expected_version, c, author).await)
+    }
+
+    /// Fetch a single comment by id, or `NotFound`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the comment does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_comment(&self, id: &str) -> Result<Comment> {
+        dispatch!(self, backend => backend.get_comment(id).await)
+    }
+
+    /// Update an existing comment (full row replace). Scoped to `workspace_id`
+    /// (defense-in-depth) so a caller bound to workspace B cannot mutate a
+    /// comment row that belongs to workspace A. `NotFound` if the row is absent
+    /// or the workspace does not match.
+    ///
+    /// `extra_json` is rebuilt from the comment's own fields but any
+    /// unknown/legacy keys already present on the row (preserved by
+    /// [`Store::insert_comment_with_extras`]) are carried over, so updates
+    /// never silently drop imported legacy data.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the comment does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn update_comment(&self, workspace_id: &WorkspaceId, c: &Comment) -> Result<()> {
+        dispatch!(self, backend => backend.update_comment(workspace_id, c).await)
+    }
+
+    /// Flag one root comment of `note_id` orphaned, touching only its
+    /// `isOrphaned` extra and `updated_at`. Status, content, attribution and
+    /// every other field are left as stored, so a concurrent
+    /// `comment.resolveThread` (which does not bump the note rev) is never
+    /// undone by a stale whole-row write. Returns whether a row matched; a
+    /// comment deleted in the meantime is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn mark_comment_orphaned(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+        comment_id: &str,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.mark_comment_orphaned(workspace_id, note_id, comment_id, updated_at).await)
+    }
+
+    /// Delete a comment by id, scoped to `workspace_id` (defense-in-depth).
+    /// `NotFound` if the row is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the comment does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn delete_comment(&self, workspace_id: &WorkspaceId, id: &str) -> Result<()> {
+        dispatch!(self, backend => backend.delete_comment(workspace_id, id).await)
+    }
+
+    /// Delete a comment within a note and return its authoritative thread ID.
+    /// The scope check and identity capture share the DELETE statement: a
+    /// concurrent same-ID replacement cannot be deleted outside this note or
+    /// cause a notification naming a thread read before the mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` for an absent or out-of-scope row;
+    /// `Error::Internal` if the database operation fails.
+    pub async fn delete_comment_in_note(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+        id: &str,
+    ) -> Result<String> {
+        dispatch!(self, backend => backend.delete_comment_in_note(workspace_id, note_id, id).await)
+    }
+
+    /// List a note's comments, ordered by creation time.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_comments(&self, note_id: &NoteId) -> Result<Vec<Comment>> {
+        dispatch!(self, backend => backend.list_comments(note_id).await)
+    }
+
+    /// List a note's comments scoped to `workspace_id`, ordered by creation
+    /// time. Callers that resolve a caller-supplied `comment_id` from the
+    /// result set must use this variant so a cross-workspace bare-id probe
+    /// cannot match a comment belonging to a different workspace's note that
+    /// happens to share the same `note_id` (e.g. the well-known `spec` id).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_comments_in_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+    ) -> Result<Vec<Comment>> {
+        dispatch!(self, backend => backend.list_comments_in_workspace(workspace_id, note_id).await)
+    }
+
+    /// Set the `status` of every comment in a thread, refreshing `updated_at`.
+    /// Scoped to `workspace_id` (defense-in-depth) so a caller bound to
+    /// workspace B cannot resolve a thread owned by workspace A. Returns the
+    /// number of rows updated (0 when the thread does not exist in that
+    /// workspace).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_thread_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        thread_id: &str,
+        status: CommentStatus,
+        updated_at: &str,
+    ) -> Result<u64> {
+        dispatch!(self, backend => backend.set_thread_status(workspace_id, thread_id, status, updated_at).await)
+    }
+
+    /// Assemble a [`CommentThread`] (the comments sharing `thread_id`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if no comments share `thread_id`; `Error::Internal` if the database query fails.
+    pub async fn get_thread(&self, thread_id: &str) -> Result<CommentThread> {
+        dispatch!(self, backend => backend.get_thread(thread_id).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn insert_comment(&self, workspace_id: &WorkspaceId, c: &Comment) -> Result<()> {
+        self.insert_comment_with_extras(workspace_id, c, &Map::new())
+            .await
+    }
+
+    pub async fn insert_comment_with_extras(
+        &self,
+        workspace_id: &WorkspaceId,
+        c: &Comment,
+        legacy_extra: &Map<String, Value>,
+    ) -> Result<()> {
         let (anchor_json, extra_json) = encode_comment_json(c, legacy_extra)?;
         let sql = format!(
             "INSERT INTO comment ({COMMENT_COLUMNS}, workspace_id) \
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&c.id)
             .bind(&c.thread_id)
             .bind(c.note_id.as_ref().map(|n| n.0.clone()))
@@ -185,29 +402,15 @@ impl Store {
         Ok(())
     }
 
-    /// Atomically persist a `comment.add`: the anchor-marker note rewrite
-    /// (the same full-row UPDATE + `rev` bump as
-    /// [`Store::update_note_with_version`], gated on `expected_version` when
-    /// `Some`), its version snapshot under the bumped rev (stamped with
-    /// `author`) and the comment INSERT run in ONE transaction, so a failure
-    /// between them can never leave anchor markers embedded in the note with
-    /// no comment row (monorepo#638), no reader can observe the new rev
-    /// before its snapshot, and a rewrite built on a rev another writer has
-    /// since replaced never overwrites that write (it conflicts, so the
-    /// caller can re-read and re-anchor). Returns the post-rewrite note `rev`
-    /// so the caller can echo the authoritative value; nothing persists on
-    /// any error.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Conflict` (carrying the current entity) when `expected_version` is supplied and does not match the stored `rev`; `Error::NotFound` if the note row is absent; `Error::InvalidInput` on a duplicate comment id; `Error::Internal` if encoding fields or the transaction fails.
     pub async fn update_note_with_comment(
         &self,
+        lock: &crate::NoteWriteLock,
         note: &Note,
         expected_version: Option<i64>,
         c: &Comment,
         author: &NoteVersionAuthor,
     ) -> Result<i64> {
+        lock.ensure_covers(&self.note_write_lanes, note)?;
         let (anchor_json, extra_json) = encode_comment_json(c, &Map::new())?;
 
         // IMMEDIATE mode: acquires the write lock upfront, avoiding the
@@ -245,7 +448,7 @@ impl Store {
                 "INSERT INTO comment ({COMMENT_COLUMNS}, workspace_id) \
                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             );
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(&c.id)
                 .bind(&c.thread_id)
                 .bind(c.note_id.as_ref().map(|n| n.0.clone()))
@@ -291,14 +494,9 @@ impl Store {
         }
     }
 
-    /// Fetch a single comment by id, or `NotFound`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the comment does not exist; `Error::Internal` if the database operation fails.
     pub async fn get_comment(&self, id: &str) -> Result<Comment> {
         let sql = format!("SELECT {COMMENT_COLUMNS} FROM comment WHERE id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_optional(self.read_pool())
             .await
@@ -309,35 +507,7 @@ impl Store {
         }
     }
 
-    /// Update an existing comment (full row replace). Scoped to `workspace_id`
-    /// (defense-in-depth) so a caller bound to workspace B cannot mutate a
-    /// comment row that belongs to workspace A. `NotFound` if the row is absent
-    /// or the workspace does not match.
-    ///
-    /// `extra_json` is rebuilt from the comment's own fields but any
-    /// unknown/legacy keys already present on the row (preserved by
-    /// [`Store::insert_comment_with_extras`]) are carried over, so updates
-    /// never silently drop imported legacy data.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the comment does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn update_comment(&self, workspace_id: &WorkspaceId, c: &Comment) -> Result<()> {
-        let anchor_json = serde_json::to_string(&c.anchor)
-            .map_err(|e| Error::Internal(format!("encode anchor failed: {e}")))?;
-        let extra = ExtraFields {
-            // Creation attribution is immutable. Carry these from the stored
-            // row below, including absence on legacy comments.
-            author_principal_id: None,
-            author_identity: None,
-            anchor_before: c.anchor_before.clone(),
-            anchor_after: c.anchor_after.clone(),
-            suggestion_original: c.suggestion_original.clone(),
-            suggestion_proposed: c.suggestion_proposed.clone(),
-            agent_id: c.agent_id.clone(),
-            is_orphaned: c.is_orphaned,
-        };
-        let mut merged = extra.to_map()?;
         // Carry over preserved legacy/unknown keys from the existing row.
         let existing: Option<String> =
             sqlx::query("SELECT extra_json FROM comment WHERE id = ? AND workspace_id = ?")
@@ -347,23 +517,7 @@ impl Store {
                 .await
                 .map_err(|e| Error::Internal(format!("read comment extras failed: {e}")))?
                 .and_then(|r| r.get::<Option<String>, _>("extra_json"));
-        if let Some(raw) = existing {
-            if let Ok(Value::Object(old)) = serde_json::from_str::<Value>(&raw) {
-                for (k, v) in old {
-                    // A non-bool `isOrphaned` can only be a legacy value the
-                    // importer preserved verbatim (the store itself only ever
-                    // encodes booleans here) — carry it over too.
-                    let legacy_orphaned = k == "isOrphaned" && !matches!(v, Value::Bool(_));
-                    if matches!(k.as_str(), "authorPrincipalId" | "authorIdentity")
-                        || !ExtraFields::KNOWN_KEYS.contains(&k.as_str())
-                        || legacy_orphaned
-                    {
-                        merged.entry(k).or_insert(v);
-                    }
-                }
-            }
-        }
-        let extra_json = extra_map_to_json(merged)?;
+        let (anchor_json, extra_json) = encode_comment_update(c, existing.as_deref())?;
         let res = sqlx::query(
             "UPDATE comment SET thread_id=?, note_id=?, kind=?, content=?, author=?, \
              author_type=?, status=?, parent_id=?, anchor_json=?, anchor_text=?, extra_json=?, \
@@ -392,16 +546,6 @@ impl Store {
         Ok(())
     }
 
-    /// Flag one root comment of `note_id` orphaned, touching only its
-    /// `isOrphaned` extra and `updated_at`. Status, content, attribution and
-    /// every other field are left as stored, so a concurrent
-    /// `comment.resolveThread` (which does not bump the note rev) is never
-    /// undone by a stale whole-row write. Returns whether a row matched; a
-    /// comment deleted in the meantime is not an error.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn mark_comment_orphaned(
         &self,
         workspace_id: &WorkspaceId,
@@ -423,12 +567,6 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Delete a comment by id, scoped to `workspace_id` (defense-in-depth).
-    /// `NotFound` if the row is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the comment does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn delete_comment(&self, workspace_id: &WorkspaceId, id: &str) -> Result<()> {
         let res = sqlx::query("DELETE FROM comment WHERE id = ? AND workspace_id = ?")
             .bind(id)
@@ -442,15 +580,6 @@ impl Store {
         Ok(())
     }
 
-    /// Delete a comment within a note and return its authoritative thread ID.
-    /// The scope check and identity capture share the DELETE statement: a
-    /// concurrent same-ID replacement cannot be deleted outside this note or
-    /// cause a notification naming a thread read before the mutation.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` for an absent or out-of-scope row;
-    /// `Error::Internal` if the database operation fails.
     pub async fn delete_comment_in_note(
         &self,
         workspace_id: &WorkspaceId,
@@ -469,16 +598,11 @@ impl Store {
         .ok_or_else(|| Error::NotFound(format!("comment {id}")))
     }
 
-    /// List a note's comments, ordered by creation time.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_comments(&self, note_id: &NoteId) -> Result<Vec<Comment>> {
         let sql = format!(
             "SELECT {COMMENT_COLUMNS} FROM comment WHERE note_id = ? ORDER BY created_at, id"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&note_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -486,15 +610,6 @@ impl Store {
         rows.iter().map(map_comment_row).collect()
     }
 
-    /// List a note's comments scoped to `workspace_id`, ordered by creation
-    /// time. Callers that resolve a caller-supplied `comment_id` from the
-    /// result set must use this variant so a cross-workspace bare-id probe
-    /// cannot match a comment belonging to a different workspace's note that
-    /// happens to share the same `note_id` (e.g. the well-known `spec` id).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_comments_in_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -504,7 +619,7 @@ impl Store {
             "SELECT {COMMENT_COLUMNS} FROM comment \
              WHERE note_id = ? AND workspace_id = ? ORDER BY created_at, id"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&note_id.0)
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
@@ -518,7 +633,7 @@ impl Store {
         let sql = format!(
             "SELECT {COMMENT_COLUMNS} FROM comment WHERE thread_id = ? ORDER BY created_at, id"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(thread_id)
             .fetch_all(self.read_pool())
             .await
@@ -526,15 +641,6 @@ impl Store {
         rows.iter().map(map_comment_row).collect()
     }
 
-    /// Set the `status` of every comment in a thread, refreshing `updated_at`.
-    /// Scoped to `workspace_id` (defense-in-depth) so a caller bound to
-    /// workspace B cannot resolve a thread owned by workspace A. Returns the
-    /// number of rows updated (0 when the thread does not exist in that
-    /// workspace).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn set_thread_status(
         &self,
         workspace_id: &WorkspaceId,
@@ -555,11 +661,6 @@ impl Store {
         Ok(res.rows_affected())
     }
 
-    /// Assemble a [`CommentThread`] (the comments sharing `thread_id`).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if no comments share `thread_id`; `Error::Internal` if the database query fails.
     pub async fn get_thread(&self, thread_id: &str) -> Result<CommentThread> {
         let comments = self.list_thread_comments(thread_id).await?;
         if comments.is_empty() {

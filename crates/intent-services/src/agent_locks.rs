@@ -10,7 +10,6 @@
 //! still reports as changes (intent-hq/intent#7266): a path the worktree
 //! status no longer lists — committed, reverted, ignored, deleted — is not a
 //! file a user could stage, so it neither locks nor makes its agent locked.
-//! Sandboxed (copy-on-write) agents' paths are not judged against the worktree.
 //!
 //! The snapshot is served on demand via `file-tracking.getAgentLocks`
 //! (PROTOCOL §5.19) and pushed as the self-sufficient `changes:agent-locks`
@@ -27,7 +26,7 @@ use intent_core::events::{
     CHANGES_METRICS_CHANGED, SETTINGS_CHANGED, TASK_STATUS_CHANGED, WORKSPACE_UPDATED,
 };
 use intent_core::{now_iso, AgentSession, AgentStatus, TaskStatus, WorkspaceId};
-use intent_store::NewEvent;
+use intent_store::{AgentSessionSummary, NewEvent};
 
 use crate::events::SubscriptionFilter;
 use crate::{publish_event, system_actor, Services};
@@ -147,7 +146,7 @@ impl Services {
         else {
             return empty;
         };
-        let by_id: HashMap<&str, &AgentSession> =
+        let by_id: HashMap<&str, &AgentSessionSummary> =
             sessions.iter().map(|s| (s.id.as_str(), s)).collect();
         let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (agent_id, paths) in paths_by_agent {
@@ -158,23 +157,14 @@ impl Services {
                 active.insert(agent_id, paths);
             }
         }
-        // Keep only paths git still reports as changes. A sandboxed (copy-on-write)
-        // agent's paths live in its sandbox, not in the workspace worktree,
-        // so the worktree status cannot judge them; they stay as recorded.
-        let judged: BTreeMap<&String, &BTreeSet<String>> = active
-            .iter()
-            .filter(|(id, _)| {
-                by_id
-                    .get(id.as_str())
-                    .is_some_and(|s| s.sandbox_path.is_none())
-            })
-            .collect();
+        // Keep only paths git still reports as changes: every agent works in
+        // the workspace worktree, so its status judges every agent's paths.
+        let judged: BTreeMap<&String, &BTreeSet<String>> = active.iter().collect();
         let lockable = self.lockable_paths(workspace_id, &judged).await;
-        let judged_ids: HashSet<String> = judged.keys().map(|id| (*id).clone()).collect();
         let mut locked_agent_ids: BTreeSet<String> = BTreeSet::new();
         let mut locked_file_paths: BTreeSet<String> = BTreeSet::new();
         for (agent_id, mut paths) in active {
-            if let Some(lockable) = lockable.as_ref().filter(|_| judged_ids.contains(&agent_id)) {
+            if let Some(lockable) = lockable.as_ref() {
                 paths.retain(|p| lockable.contains(p));
             }
             if !paths.is_empty() {
@@ -223,14 +213,16 @@ impl Services {
 
     /// Recompute `workspace_id`'s lock snapshot and publish
     /// `changes:agent-locks` iff it differs from `last` (the previously
-    /// published snapshot, if any). Returns the fresh snapshot.
+    /// published snapshot, if any). Returns the fresh snapshot. Plain-folder
+    /// workspaces emit no `changes:*` events (§5.1), so nothing is published
+    /// for them.
     pub(crate) async fn refresh_agent_locks(
         &self,
         workspace_id: &WorkspaceId,
         last: Option<&AgentLockSnapshot>,
     ) -> AgentLockSnapshot {
         let snap = self.compute_agent_locks(workspace_id).await;
-        if last != Some(&snap) {
+        if last != Some(&snap) && !self.is_plain_folder(workspace_id).await {
             publish_event(
                 self.event_bus.as_ref(),
                 changes_agent_locks_event(workspace_id, &snap),
@@ -318,7 +310,11 @@ impl Services {
                     }
                 }
                 if all_workspaces {
-                    if let Ok(list) = services.store().list_workspaces(false).await {
+                    if let Ok(list) = services
+                        .store()
+                        .list_workspaces(intent_core::WorkspaceListFilter::ACTIVE)
+                        .await
+                    {
                         dirty.extend(list.into_iter().map(|w| w.id.as_str().to_string()));
                     }
                 }

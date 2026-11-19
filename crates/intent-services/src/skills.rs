@@ -59,6 +59,9 @@ pub(crate) struct SkillMetadata {
     pub allowed_tools: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<String>,
+    /// The MCP servers whose tools the skill names (`mcp__<server>__`).
+    #[serde(skip)]
+    pub mcp_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +96,6 @@ struct PathFingerprint {
 #[derive(Debug, Clone)]
 struct CachePayload {
     skills: Vec<SkillMetadata>,
-    catalog: String,
     fingerprints: Vec<PathFingerprint>,
     watch_directories: Vec<PathBuf>,
     project_watch_directories: Vec<PathBuf>,
@@ -109,6 +111,59 @@ struct CacheEntry {
 static DISCOVERY_CACHE: std::sync::LazyLock<Mutex<HashMap<String, CacheEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static SKILL_IO_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Upper bound on remembered collisions, so a pathological skill tree cannot
+/// grow the set without limit. Past it, new collisions log at debug.
+const MAX_REPORTED_COLLISIONS: usize = 1024;
+
+/// Collisions already reported at warn level, keyed by (name, kept path,
+/// shadowed path). Every skills scan re-detects the same collisions, so
+/// warning on each one flooded the daemon log (intent-hq/intent#8480).
+#[derive(Default)]
+struct ReportedCollisions {
+    seen: HashSet<(String, String, String)>,
+    cap_reported: bool,
+}
+
+/// How a detected collision should be logged.
+#[derive(Debug, PartialEq, Eq)]
+enum CollisionReport {
+    /// First sighting this daemon run: warn.
+    New,
+    /// Already warned about (or the set is full): debug only.
+    Repeat,
+    /// The set just filled up: warn once that later new collisions are
+    /// logged at debug, so the cut-off is never silent.
+    CapReached,
+}
+
+impl ReportedCollisions {
+    fn record(&mut self, key: (String, String, String)) -> CollisionReport {
+        if self.seen.contains(&key) {
+            return CollisionReport::Repeat;
+        }
+        if self.seen.len() >= MAX_REPORTED_COLLISIONS {
+            if self.cap_reported {
+                return CollisionReport::Repeat;
+            }
+            self.cap_reported = true;
+            return CollisionReport::CapReached;
+        }
+        self.seen.insert(key);
+        CollisionReport::New
+    }
+}
+
+static REPORTED_COLLISIONS: std::sync::LazyLock<Mutex<ReportedCollisions>> =
+    std::sync::LazyLock::new(|| Mutex::new(ReportedCollisions::default()));
+
+fn record_collision(name: &str, kept: &str, shadowed: &str) -> CollisionReport {
+    let key = (name.to_owned(), kept.to_owned(), shadowed.to_owned());
+    REPORTED_COLLISIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(key)
+}
 
 /// Public API: discover skills for a workspace
 pub(crate) async fn discover_skills(workspace_path: &str) -> Vec<SkillMetadata> {
@@ -137,6 +192,64 @@ pub(crate) fn invalidate_skills_cache(workspace_path: &Path) {
     }
 }
 
+/// Discovery on a remote agent's machine (node-link.md § Skills on the
+/// machine): user roots under `home` (the daemon's own `CLAUDE_CONFIG_DIR`
+/// as for local agents), then project roots in `checkout`. Name-sorted.
+/// Fresh and blocking, like [`discover_skills_sync`].
+#[must_use]
+pub fn discover_on_machine(
+    checkout: Option<&Path>,
+    home: Option<PathBuf>,
+) -> Vec<intent_core::node_link::MachineSkill> {
+    let checkout = checkout.and_then(|path| path.canonicalize().ok());
+    let checkout = checkout.as_ref().map(|path| path.to_string_lossy());
+    let mut skills = scan_skills_sync(checkout.as_deref(), home).skills;
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+        .into_iter()
+        .map(SkillMetadata::into_machine)
+        .collect()
+}
+
+/// The `<available_skills>` prompt catalog of a machine's skills; empty
+/// when there are none.
+#[must_use]
+pub fn machine_catalog(skills: &[intent_core::node_link::MachineSkill]) -> String {
+    let skills: Vec<_> = skills
+        .iter()
+        .cloned()
+        .map(SkillMetadata::from_machine)
+        .collect();
+    build_skills_catalog(&skills)
+}
+
+impl SkillMetadata {
+    pub(crate) fn into_machine(self) -> intent_core::node_link::MachineSkill {
+        intent_core::node_link::MachineSkill {
+            name: self.name,
+            description: self.description,
+            location: self.location,
+            resource_directory: self.resource_directory,
+            scope: self.scope,
+            allowed_tools: self.allowed_tools,
+            compatibility: self.compatibility,
+        }
+    }
+
+    pub(crate) fn from_machine(skill: intent_core::node_link::MachineSkill) -> Self {
+        Self {
+            name: skill.name,
+            description: skill.description,
+            location: skill.location,
+            resource_directory: skill.resource_directory,
+            scope: skill.scope,
+            allowed_tools: skill.allowed_tools,
+            compatibility: skill.compatibility,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
 /// Empty `CLAUDE_CONFIG_DIR` has the same meaning as an unset variable.
 pub(crate) fn claude_config_dir(home: &Path) -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -144,10 +257,10 @@ pub(crate) fn claude_config_dir(home: &Path) -> PathBuf {
         .map_or_else(|| home.join(".claude"), PathBuf::from)
 }
 
-/// Public API: format skills catalog for prompt injection
-pub(crate) async fn format_skills_catalog_for_prompt(workspace_path: &str) -> String {
-    let payload = load_skills_payload(workspace_path).await;
-    payload.catalog.clone()
+/// The skills a prompt's skills block lists (cached discovery); the
+/// session's harness version builds the block from them.
+pub(crate) async fn discover_skills_for_prompt(workspace_path: &str) -> Vec<SkillMetadata> {
+    load_skills_payload(workspace_path).await.skills.clone()
 }
 
 /// Public API: check if skills have changed and return new list if they have.
@@ -319,7 +432,6 @@ async fn load_skills_payload_with_home(
                 CacheEntry {
                     payload: old_payload.clone().unwrap_or_else(|| CachePayload {
                         skills: Vec::new(),
-                        catalog: String::new(),
                         fingerprints: Vec::new(),
                         watch_directories: Vec::new(),
                         project_watch_directories: Vec::new(),
@@ -330,6 +442,8 @@ async fn load_skills_payload_with_home(
             );
         }
 
+        #[cfg(test)]
+        record_scan(&cache_key);
         let result = scan_skills_with_home(normalized.as_deref(), home_override.clone()).await;
 
         let invalidated = {
@@ -352,6 +466,31 @@ async fn load_skills_payload_with_home(
 
         return result;
     }
+}
+
+#[cfg(test)]
+static SCAN_COUNTS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn record_scan(cache_key: &str) {
+    *SCAN_COUNTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(cache_key.to_owned())
+        .or_default() += 1;
+}
+
+/// Test-only: how many cached-discovery scans have run for a workspace.
+#[cfg(test)]
+pub(crate) fn scan_count(workspace_path: &Path) -> usize {
+    let key = normalize_workspace_path(&workspace_path.to_string_lossy());
+    SCAN_COUNTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key.as_deref().unwrap_or(NO_WORKSPACE_CACHE_KEY))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Run filesystem traversal off async executor threads; synchronous consumers
@@ -380,6 +519,10 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
     let mut scan_state = ScanState::default();
     let mut project_watch_directories = HashSet::new();
 
+    let plugin_paths = home_override
+        .as_ref()
+        .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
+        .or_else(crate::plugins::PluginPaths::user);
     // Visit the winning tier first so canonical deduplication cannot erase it.
     for target in get_scan_targets(workspace_path, home_override)
         .into_iter()
@@ -404,12 +547,28 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
                     } else {
                         (&existing.metadata.location, &parsed.metadata.location)
                     };
-                    tracing::warn!(
-                        name = %name,
-                        kept = %kept,
-                        shadowed = %shadowed,
-                        "Skill name collision detected, keeping higher-precedence skill"
-                    );
+                    match record_collision(&name, kept, shadowed) {
+                        CollisionReport::New => tracing::warn!(
+                            name = %name,
+                            kept = %kept,
+                            shadowed = %shadowed,
+                            "Skill name collision detected, keeping higher-precedence skill"
+                        ),
+                        CollisionReport::CapReached => tracing::warn!(
+                            name = %name,
+                            kept = %kept,
+                            shadowed = %shadowed,
+                            limit = MAX_REPORTED_COLLISIONS,
+                            "Skill name collision detected; reported-collision limit reached, \
+                             further new collisions are logged at debug"
+                        ),
+                        CollisionReport::Repeat => tracing::debug!(
+                            name = %name,
+                            kept = %kept,
+                            shadowed = %shadowed,
+                            "Skill name collision (already reported)"
+                        ),
+                    }
                 }
 
                 if !discovered_by_name.contains_key(&name)
@@ -430,6 +589,15 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
         }
     }
 
+    if let Some(paths) = plugin_paths {
+        add_plugin_skills(
+            &paths,
+            &mut discovered_by_name,
+            &mut observed_paths,
+            &mut scan_state,
+        );
+    }
+
     let mut skills: Vec<SkillMetadata> = discovered_by_name
         .into_values()
         .map(|s| s.metadata)
@@ -446,11 +614,8 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
 
     let mut watch_directories: Vec<_> = scan_state.watch_directories.into_iter().collect();
     watch_directories.sort();
-    let catalog = build_skills_catalog(&skills);
-
     CachePayload {
         skills,
-        catalog,
         fingerprints,
         watch_directories,
         project_watch_directories: project_watch_directories.into_iter().collect(),
@@ -655,6 +820,44 @@ fn walk_directory(
     }
 }
 
+/// Enabled user plugins contribute `<plugin>:<skill>` entries. They rank below
+/// every directory tier, so a loose skill with the same name still wins.
+fn add_plugin_skills(
+    paths: &crate::plugins::PluginPaths,
+    discovered_by_name: &mut BTreeMap<String, DiscoveredSkill>,
+    observed_paths: &mut HashSet<PathBuf>,
+    scan_state: &mut ScanState,
+) {
+    observed_paths.insert(paths.plugins_dir());
+    observed_paths.insert(paths.registry_file());
+    for installed in crate::plugins::list_installed(paths) {
+        let crate::plugins::InstalledPlugin::Loaded { plugin, entry } = installed else {
+            continue;
+        };
+        observed_paths.insert(plugin.root.join(crate::plugins::MANIFEST_FILE));
+        observed_paths.insert(plugin.root.join("skills"));
+        if !entry.enabled {
+            continue;
+        }
+        for skill in &plugin.skills {
+            observed_paths.insert(skill.file.clone());
+            let Some(parsed) = parse_skill_file(&skill.file, scan_state) else {
+                continue;
+            };
+            let name = crate::plugins::skill_name(&plugin.manifest.name, &parsed.metadata.name);
+            discovered_by_name
+                .entry(name.clone())
+                .or_insert(DiscoveredSkill {
+                    metadata: SkillMetadata {
+                        name,
+                        ..parsed.metadata
+                    },
+                    precedence: 0,
+                });
+        }
+    }
+}
+
 /// Parse a SKILL.md file
 fn parse_skill_file(skill_path: &Path, state: &mut ScanState) -> Option<ParsedSkillFile> {
     let metadata = std::fs::metadata(skill_path).ok()?;
@@ -751,8 +954,34 @@ fn parse_skill_file(skill_path: &Path, state: &mut ScanState) -> Option<ParsedSk
             scope: "user".to_string(), // Will be overridden by scan_skills
             allowed_tools: parsed.allowed_tools,
             compatibility: parsed.compatibility,
+            mcp_servers: mcp_server_refs(&content),
         },
     })
+}
+
+/// The MCP servers whose tools `content` names as `mcp__<server>__`, sorted.
+fn mcp_server_refs(content: &str) -> Vec<String> {
+    let mut servers = std::collections::BTreeSet::new();
+    for (at, _) in content.match_indices("mcp__") {
+        if content[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let rest = &content[at + "mcp__".len()..];
+        let Some(end) = rest.find("__") else { continue };
+        let server = &rest[..end];
+        if !server.is_empty()
+            && server
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            servers.insert(server.to_string());
+        }
+    }
+    servers.into_iter().collect()
 }
 
 #[derive(Debug)]
@@ -910,7 +1139,7 @@ pub(crate) fn build_skills_catalog(skills: &[SkillMetadata]) -> String {
 }
 
 /// Escape XML special characters
-fn escape_xml(text: &str) -> String {
+pub(crate) fn escape_xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1014,7 +1243,7 @@ mod tests {
     // Test helper: format catalog with explicit home dir (no env mutation)
     async fn format_catalog_test(workspace_path: &str, home_dir: PathBuf) -> String {
         let payload = load_skills_payload_with_home(workspace_path, Some(home_dir)).await;
-        payload.catalog
+        build_skills_catalog(&payload.skills)
     }
 
     // Clear the global cache before each test
@@ -1273,6 +1502,82 @@ mod tests {
         );
     }
 
+    /// intent-hq/intent#8480: every scan re-detects the same collision, so
+    /// the warning is emitted once per daemon run and later scans log at
+    /// debug instead of flooding the daemon log.
+    #[tokio::test]
+    async fn skill_collision_warns_once_across_scans() {
+        clear_cache();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path().join("home");
+        let workspace_path = temp_dir.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace_path).await.unwrap();
+        for root in [".augment", ".intent"] {
+            write_skill(
+                &workspace_path.join(root).join("skills"),
+                "noisy-skill",
+                &build_skill_content(
+                    &format!("name: noisy-skill\ndescription: from {root}"),
+                    "Use this skill when needed.",
+                ),
+            )
+            .await;
+        }
+
+        let warnings = crate::test_tracing::Warnings::default();
+        let _guard = warnings.install();
+        let workspace = workspace_path.to_string_lossy().into_owned();
+        for _ in 0..3 {
+            let payload = scan_skills_sync(Some(&workspace), Some(home_dir.clone()));
+            assert_eq!(payload.skills.len(), 1, "the collision still resolves");
+        }
+        let reported = warnings.containing("noisy-skill");
+        assert_eq!(
+            reported.len(),
+            1,
+            "one warning across three scans: {:?}",
+            warnings.all()
+        );
+        assert!(reported[0].contains("Skill name collision detected"));
+    }
+
+    /// Exercises a local set, not the process-wide one, so it cannot hide the
+    /// first warning from `skill_collision_warns_once_across_scans` when tests
+    /// share a process.
+    #[test]
+    fn reported_collisions_dedupe_and_warn_once_at_the_cap() {
+        let key = |n: &str, s: &str| (n.to_owned(), "/kept".to_owned(), s.to_owned());
+        let mut reported = ReportedCollisions::default();
+        assert_eq!(reported.record(key("a", "/s")), CollisionReport::New);
+        assert_eq!(reported.record(key("a", "/s")), CollisionReport::Repeat);
+        assert_eq!(
+            reported.record(key("a", "/other")),
+            CollisionReport::New,
+            "a different shadowed path is a new collision"
+        );
+        for i in reported.seen.len()..MAX_REPORTED_COLLISIONS {
+            assert_eq!(
+                reported.record(key(&format!("fill-{i}"), "/s")),
+                CollisionReport::New
+            );
+        }
+        assert_eq!(
+            reported.record(key("past-cap", "/s")),
+            CollisionReport::CapReached,
+            "the first collision past the cap says so at warn"
+        );
+        assert_eq!(
+            reported.record(key("past-cap-2", "/s")),
+            CollisionReport::Repeat,
+            "later new collisions stay at debug"
+        );
+        assert_eq!(
+            reported.record(key("a", "/s")),
+            CollisionReport::Repeat,
+            "known collisions stay at debug past the cap"
+        );
+    }
+
     #[tokio::test]
     async fn test_xml_escaping() {
         assert_eq!(escape_xml("&<>\""), "&amp;&lt;&gt;&quot;");
@@ -1390,5 +1695,59 @@ mod tests {
         let skills2 = discover_skills_test(&workspace_path.to_string_lossy(), home_dir).await;
         assert_eq!(skills2.len(), 1);
         assert_eq!(skills2[0].description, "Updated description");
+    }
+
+    /// A remote agent's machine scans its own home and the agent's
+    /// checkout; a project skill wins a name collision, and without a
+    /// checkout only user skills are found (node-link.md § Skills on the
+    /// machine).
+    #[tokio::test]
+    async fn machine_discovery_scans_its_home_and_the_checkout() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home = temp_dir.path().join("home");
+        let checkout = temp_dir.path().join("checkout");
+        tokio::fs::create_dir_all(&checkout).await.unwrap();
+        let skill = |name: &str, from: &str| {
+            build_skill_content(&format!("name: {name}\ndescription: from {from}"), "Body.")
+        };
+        write_skill(&home.join(".claude/skills"), "mine", &skill("mine", "home")).await;
+        write_skill(
+            &home.join(".agents/skills"),
+            "shared",
+            &skill("shared", "user"),
+        )
+        .await;
+        write_skill(
+            &checkout.join(".claude/skills"),
+            "shared",
+            &skill("shared", "checkout"),
+        )
+        .await;
+
+        let found = discover_on_machine(Some(&checkout), Some(home.clone()));
+        let names: Vec<_> = found
+            .iter()
+            .map(|s| (s.name.as_str(), s.description.as_str(), s.scope.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("mine", "from home", "user"),
+                ("shared", "from checkout", "project")
+            ],
+            "sorted by name; project wins"
+        );
+
+        let user_only = discover_on_machine(None, Some(home.clone()));
+        let names: Vec<_> = user_only
+            .iter()
+            .map(|s| (s.name.as_str(), s.scope.as_str()))
+            .collect();
+        assert_eq!(names, [("mine", "user"), ("shared", "user")]);
+
+        let catalog = machine_catalog(&found);
+        assert!(catalog.contains("<available_skills>"), "{catalog}");
+        assert!(catalog.contains("<name>mine</name>"), "{catalog}");
+        assert!(machine_catalog(&[]).is_empty());
     }
 }

@@ -121,10 +121,113 @@ pub(crate) fn max_content_bytes_param(
     }
 }
 
+/// `offset` / `maxBytes` on `agent.getMessageBlock` (capped and paged block
+/// reads, PROTOCOL §5.5): absent or `null` → the default; `offset` a
+/// non-negative integer, `maxBytes` a positive integer (clamped later);
+/// anything else → the documented `-32602`.
+fn parse_message_block_page(
+    params: &Map<String, Value>,
+) -> std::result::Result<intent_core::MessageBlockPage, RpcErr> {
+    let offset = match params.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            json_integer_at_least(v, 0)
+                .ok_or_else(|| invalid_params("offset must be a non-negative integer"))?,
+        ),
+    };
+    let max_bytes = match params.get("maxBytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            json_integer_at_least(v, 1)
+                .ok_or_else(|| invalid_params("maxBytes must be a positive integer"))?,
+        ),
+    };
+    Ok(intent_core::MessageBlockPage { offset, max_bytes })
+}
+
+/// `maxBytes` on `git.diffs` / `git.branchDiff` (§5.6 "Response budget"):
+/// a positive integer sets the packed result's budget (the daemon clamps it into
+/// [64 KiB, 480,000]); absent / `null` → `None` (the 480,000-byte default);
+/// anything else → `-32602`.
+fn git_diff_max_bytes(params: &Map<String, Value>) -> Result<Option<usize>, RpcErr> {
+    match params.get("maxBytes") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => json_integer_at_least(v, 1)
+            .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+            .ok_or_else(|| invalid_params("maxBytes must be a positive integer".to_string())),
+    }
+}
+
 fn parse_max_content_bytes(
     params: &Map<String, Value>,
 ) -> std::result::Result<Option<usize>, RpcErr> {
     max_content_bytes_param(params).map_err(invalid_params)
+}
+
+/// The page a list read serves (bounded reads, `server.capabilities.boundedReads`):
+/// `limit` is clamped into `1..=max` (default `default`); `nextToken` must be
+/// a non-empty string.
+fn parse_page_request(
+    params: &Map<String, Value>,
+    default: usize,
+    max: usize,
+) -> std::result::Result<intent_core::note_read_bounds::PageRequest, RpcErr> {
+    let limit = opt_positive_usize(params, "limit")?;
+    let next_token = match params.get("nextToken") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err(invalid_params("nextToken must be a non-empty string")),
+    };
+    Ok(intent_core::note_read_bounds::PageRequest::new(
+        limit, default, max, next_token,
+    ))
+}
+
+/// Bounded-reads write guard: a whole-content write (`note.setContent`, the
+/// content arm of `note.update`) to a note whose default read is cut
+/// ([`intent_core::note_read_bounds::note_default_read_is_cut`]) must send
+/// `baseContentBytes`. A client that read the note by default saw only the
+/// cut prefix; without the guard its save would replace the full text.
+/// `-32602` with `error.data.code: "content-base-required"`; a note that
+/// cannot be read is left to the write's own error.
+async fn require_base_for_cut_note(
+    api: &dyn WorkspaceApi,
+    ws: &WorkspaceId,
+    note_id: &NoteId,
+    base_content_bytes: Option<u64>,
+) -> std::result::Result<(), RpcErr> {
+    if base_content_bytes.is_some() {
+        return Ok(());
+    }
+    let Ok(note) = api.get_note(ws.clone(), note_id.clone()).await else {
+        return Ok(());
+    };
+    if !intent_core::note_read_bounds::note_default_read_is_cut(&note) {
+        return Ok(());
+    }
+    Err(RpcErr {
+        code: INVALID_PARAMS,
+        message: "baseContentBytes is required to replace the content of a note larger than the read budget".to_string(),
+        data: Some(json!({
+            "code": "content-base-required",
+            "contentBytes": note.content.len(),
+        })),
+    })
+}
+
+/// An optional positive integer param (`startLine`, `maxLines`, `limit`):
+/// absent or `null` → `None`; a positive integer → its value; anything else
+/// → `-32602 "<name> must be a positive integer"`.
+fn opt_positive_usize(
+    params: &Map<String, Value>,
+    name: &str,
+) -> std::result::Result<Option<usize>, RpcErr> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => json_integer_at_least(v, 1)
+            .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+            .ok_or_else(|| invalid_params(format!("{name} must be a positive integer"))),
+    }
 }
 
 /// `baseContentBytes` on whole-content note writes (truncated-read write
@@ -206,11 +309,45 @@ fn domain_to_rpc(e: Error) -> RpcErr {
         // Provider profile failure (§5.54): -32602 (or -32603 for an
         // unreadable profile file) with the service-built `data` verbatim —
         // `data.code` plus `fieldErrors` / `inUse` / `providerRef`.
-        ref e @ Error::ProviderProfile(ref failure) => RpcErr {
+        // No node can run the requested placement: the documented -32602
+        // with `data.code: "placement-unavailable"` and the alternatives.
+        ref e @ Error::PlacementUnavailable(ref failure) => RpcErr {
             code: e.code(),
-            message: failure.message.clone(),
-            data: Some(failure.data.clone()),
+            message: failure.message(),
+            data: Some(failure.data()),
         },
+        // No exposed machine offers the requested model: -32602 with
+        // `data.code: "model-unavailable"` and what each machine has.
+        ref e @ Error::ModelUnavailable(ref failure) => RpcErr {
+            code: e.code(),
+            message: failure.message(),
+            data: Some(failure.data()),
+        },
+        // Backend and machine share no node-link version: -32602 with
+        // `data.code: "machine-update-required"` and the side to update.
+        ref e @ Error::MachineUpdateRequired(ref failure) => RpcErr {
+            code: e.code(),
+            message: failure.message(),
+            data: Some(failure.data()),
+        },
+        // The WSS listener is stopped (`executor.mint` has no routes to
+        // report): -32603 with `data.code: "listener-down"`, as on
+        // `pairing.getInfo`.
+        ref e @ Error::ListenerDown => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "listener-down" })),
+        },
+        // An exposed-machine request failed (`machine-unreachable` with the
+        // routes tried, `machine-revoked`, `machine-in-use`): the
+        // service-built `data` verbatim.
+        ref e @ (Error::RemoteMachine(ref failure) | Error::ProviderProfile(ref failure)) => {
+            RpcErr {
+                code: e.code(),
+                message: failure.message.clone(),
+                data: Some(failure.data.clone()),
+            }
+        }
         // Classified clone/provisioning failure: human message carries the
         // sanitized git stderr tail, `data.code` carries the machine-readable
         // category so clients stop showing a bare "Internal error"
@@ -222,6 +359,20 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             code: e.code(),
             message: e.to_string(),
             data: Some(json!({ "code": category.as_str(), "detail": detail })),
+        },
+        // Failed workspace base refresh (§9.2): readable message (the
+        // variant's Display, already redacted by the producer) plus the
+        // machine-readable `base-refresh-failed` envelope.
+        ref e @ Error::BaseRefreshFailed(ref failure) => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({
+                "code": "base-refresh-failed",
+                "category": failure.category.as_str(),
+                "detail": failure.detail,
+                "baseRef": failure.base_ref,
+                "remote": failure.remote,
+            })),
         },
         // Missing voice provider API key: same -32603 code and "Internal
         // error" message as before (deliberately not the variant's Display,
@@ -241,6 +392,73 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: Some(json!({ "code": "not-a-file", "path": path, "mode": mode })),
         },
+        // Mutation on a retired workspace (§5.1 "Retired workspaces"):
+        // -32602 with `data = { code: "workspace-retired", workspaceId }`.
+        ref e @ Error::WorkspaceRetired { ref workspace_id } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "workspace-retired", "workspaceId": workspace_id })),
+        },
+        // `workspace.retire` on a non-worktree checkout (§5.1): -32602 with
+        // `data = { code: "retire-unsupported", checkoutMode? }`.
+        ref e @ Error::RetireUnsupported {
+            ref checkout_mode,
+            plain_folder,
+            ..
+        } => {
+            let mut data = json!({ "code": "retire-unsupported" });
+            if let Some(mode) = checkout_mode {
+                data["checkoutMode"] = json!(mode);
+            }
+            if plain_folder {
+                data["plainFolder"] = json!(true);
+            }
+            RpcErr {
+                code: e.code(),
+                message: e.to_string(),
+                data: Some(data),
+            }
+        }
+        // An operation needing git or a forge on a plain-folder workspace
+        // (§5.1 "Plain-folder workspaces"): -32602 with `data = { code:
+        // "plain-folder-unsupported", operation }`.
+        ref e @ Error::PlainFolderUnsupported { operation } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "plain-folder-unsupported", "operation": operation })),
+        },
+        // Retired per-agent CoW isolation (`methods/nodes.md` "Errors and
+        // retirement gates"): -32602 with `data = { code: "isolation-removed" }`.
+        ref e @ Error::IsolationRemoved => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "isolation-removed" })),
+        },
+        // Plain-folder create shape rejection (§5.1 "Plain-folder
+        // workspaces"): -32602 with `data = { code: "invalid-params" }`.
+        ref e @ Error::PlainFolderInvalidParams(_) => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "invalid-params" })),
+        },
+        // Plain-folder create path rejection (§5.1): -32602 with
+        // `data = { code: "plain-folder-path-rejected", reason, path,
+        // repositoryRoot? }`.
+        ref e @ Error::PlainFolderPathRejected(ref rejection) => {
+            let mut data = json!({
+                "code": "plain-folder-path-rejected",
+                "reason": rejection.reason.as_str(),
+                "path": rejection.path,
+            });
+            if let Some(root) = &rejection.repository_root {
+                data["repositoryRoot"] = json!(root);
+            }
+            RpcErr {
+                code: e.code(),
+                message: e.to_string(),
+                data: Some(data),
+            }
+        }
         // Opportunistic warm rejected because one is already in flight:
         // -32603 with machine-readable `data = { code: "warm-in-flight",
         // owner, repo }` naming the repo currently being warmed, so the FE
@@ -292,6 +510,11 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: Some(json!({ "code": "host-membership-required" })),
         },
+        ref e @ Error::SecretRequest { code, .. } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": code })),
+        },
         ref e @ (Error::IdentityMismatch | Error::IdentityInUse) => RpcErr {
             code: e.code(),
             message: e.to_string(),
@@ -323,6 +546,20 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             code: crate::catalog::FORBIDDEN_ERROR_CODE,
             message: crate::catalog::FORBIDDEN_ERROR_MESSAGE.to_string(),
             data: Some(json!({ "code": "forbidden", "detail": detail })),
+        },
+        // Node mode: the same `-32003` envelope the connection-level
+        // node-mode gate emits, `data.code: "node-mode"`.
+        Error::NodeMode(detail) => RpcErr {
+            code: crate::catalog::FORBIDDEN_ERROR_CODE,
+            message: crate::catalog::NODE_MODE_ERROR_MESSAGE.to_string(),
+            data: Some(crate::catalog::node_mode_error_data(&detail)),
+        },
+        // Orchestrator mode (nodes.md "Orchestrator mode"): local work is
+        // refused with `data.code: "orchestrator-mode"`.
+        Error::OrchestratorMode(detail) => RpcErr {
+            code: crate::catalog::FORBIDDEN_ERROR_CODE,
+            message: format!("Not available on an orchestrator: {detail}"),
+            data: Some(json!({ "code": "orchestrator-mode", "detail": detail })),
         },
         // Invite / identity-only join refusal (multiplayer w4): the kind's
         // own code with the stable `data.code` so an invite client can route
@@ -579,7 +816,19 @@ pub(crate) async fn prepare_message(
     );
     let profile_span = span.clone();
     async move {
-        let result = dispatch(api, method, &params).await;
+        // Retired workspaces are read-only and plain-folder workspaces have
+        // no git or forge (§5.1): refuse gated writes before any handler runs.
+        let gate = match crate::retired_gate::check(api, method, &params).await {
+            Ok(()) => crate::plain_folder_gate::check(api, method, &params).await,
+            Err(e) => Err(e),
+        };
+        let result = match gate {
+            Ok(()) => match api.home_route(method, &params).await {
+                None => dispatch(api, method, &params).await,
+                Some(routed) => routed.map_err(home_call_to_rpc),
+            },
+            Err(e) => Err(domain_to_rpc(e)),
+        };
         let kind = if result.is_ok() {
             intent_core::repository_request::RepositoryReadReplyKind::Result
         } else {
@@ -618,6 +867,29 @@ pub(crate) async fn prepare_message(
     }
     .instrument(span)
     .await
+}
+
+/// A home call's failure as this daemon answers it: the machine's error
+/// unchanged, a local refusal as any domain error.
+fn home_call_to_rpc(failure: intent_core::node_link::HomeCallFailure) -> RpcErr {
+    match failure {
+        intent_core::node_link::HomeCallFailure::Local(error) => domain_to_rpc(error),
+        intent_core::node_link::HomeCallFailure::Home(error) => RpcErr {
+            code: i32::try_from(error.code).unwrap_or(-32603),
+            message: error.message,
+            data: error.data,
+        },
+    }
+}
+
+/// The JSON-RPC error frame of a call the workspace's home failed, for
+/// the fast paths that route to the home outside [`dispatch`].
+pub(crate) fn home_failure_frame(
+    id: &Value,
+    failure: intent_core::node_link::HomeCallFailure,
+) -> String {
+    let err = home_call_to_rpc(failure);
+    error_string(id, err.code, &err.message, err.data)
 }
 
 fn millis_u64(millis: u128) -> u64 {
@@ -675,8 +947,484 @@ fn encode_dispatch_result(
     }
 }
 
+async fn dispatch_desktop(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let connection = intent_core::desktop::current_connection().ok_or_else(|| {
+        domain_to_rpc(intent_core::Error::Forbidden(
+            "Desktop client.hello is required".into(),
+        ))
+    })?;
+    api.desktop_client_call(
+        method.trim_start_matches("desktop.").to_string(),
+        serde_json::Value::Object(params.clone()),
+        connection,
+    )
+    .await
+    .map_err(|e| RpcErr {
+        code: e.numeric_code(),
+        message: e.detail.clone(),
+        data: Some(serde_json::to_value(e).expect("desktop error serializes")),
+    })
+}
+
+fn discussion_optional_id(
+    params: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<String>, RpcErr> {
+    params
+        .get(key)
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| invalid_params(format!("{key} must be a non-empty string")))
+        })
+        .transpose()
+}
+fn discussion_limit(params: &Map<String, Value>) -> std::result::Result<u32, RpcErr> {
+    params
+        .get("limit")
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| invalid_params("limit must be an integer from 1 to 100"))
+        })
+        .transpose()
+        .map(|v| v.unwrap_or(50))
+}
+
+/// Bytes a single-definition read may carry: the shared 480,000-byte page
+/// budget, so the frame stays under the 500 KiB read payload budget.
+const SINGLE_READ_BUDGET_BYTES: usize = 480_000;
+
+/// `script.get` (bounded reads, §5.8): one definition, with a `command`
+/// too big for one reply served in parts (`commandOffset` in,
+/// `nextCommandOffset` out). Kept out of [`dispatch`] and awaited boxed, so
+/// its locals do not grow `dispatch`'s debug-build poll frame.
+async fn bounded_script_get(
+    params: &Map<String, Value>,
+    api: &dyn WorkspaceApi,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let offset = match params.get("commandOffset") {
+        None | Some(Value::Null) => 0,
+        Some(v) => json_integer_at_least(v, 1)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .ok_or_else(|| invalid_params("commandOffset must be a positive integer"))?,
+    };
+    let mut row = api
+        .script_get(ws, require_str_param(params, "scriptId")?)
+        .await
+        .map_err(domain_to_rpc)?;
+    intent_core::text_field_page::page_text_field(
+        &mut row,
+        "command",
+        offset,
+        SINGLE_READ_BUDGET_BYTES,
+    )
+    .map_err(invalid_params)?;
+    Ok(row)
+}
+
 /// Dispatch a validated request to the injected [`WorkspaceApi`].
+/// `note.list` (bounded reads, §5.2). Kept out of [`dispatch`] and awaited
+/// boxed, so its locals do not grow `dispatch`'s debug-build poll frame.
+async fn bounded_note_list(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws_id = match params.get("workspaceId").and_then(Value::as_str) {
+        Some(s) if !s.is_empty() => WorkspaceId::from(s),
+        _ => return Err(invalid_params("workspaceId is required")),
+    };
+    let projection = parse_note_list_projection(params)?;
+    let page = parse_page_request(
+        params,
+        intent_core::note_read_bounds::NOTE_LIST_DEFAULT_LIMIT,
+        intent_core::note_read_bounds::NOTE_LIST_MAX_LIMIT,
+    )?;
+    let notes = api.list_notes(&ws_id).await.map_err(domain_to_rpc)?;
+    let (rows, next) = intent_core::note_read_bounds::note_list_page(
+        notes,
+        ws_id.as_str(),
+        projection,
+        None,
+        &page,
+        intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES,
+    )
+    .map_err(invalid_params)?;
+    Ok(json!({ "notes": rows, "nextToken": next }))
+}
+
+/// `task.list` (§5.4). Without `limit` / `nextToken` the reply is the whole
+/// list as before; with either it is one bounded page (bounded reads) as
+/// `{ tasks, stats, nextToken }`, the read the `task.subscribe` snapshot's
+/// `nextToken` continues through. Kept out of [`dispatch`] and awaited
+/// boxed, so its locals do not grow `dispatch`'s debug-build poll frame.
+async fn task_list(api: &dyn WorkspaceApi, params: &Map<String, Value>) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let status = opt_str(params, "status");
+    let paged = ["limit", "nextToken"]
+        .iter()
+        .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
+    if !paged {
+        let result = api.task_list(ws, status).await.map_err(domain_to_rpc)?;
+        return Ok(json!({ "tasks": result.tasks, "stats": result.stats }));
+    }
+    let page = parse_page_request(
+        params,
+        intent_core::note_read_bounds::TASK_LIST_DEFAULT_LIMIT,
+        intent_core::note_read_bounds::TASK_LIST_MAX_LIMIT,
+    )?;
+    let result = api
+        .task_list_page(ws, status, page)
+        .await
+        .map_err(domain_to_rpc)?;
+    Ok(json!({ "tasks": result.tasks, "stats": result.stats, "nextToken": result.next_token }))
+}
+
+/// `note.get` (bounded reads, §5.2). Kept out of [`dispatch`] and awaited
+/// boxed, so its locals do not grow `dispatch`'s debug-build poll frame.
+async fn bounded_note_get(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let note_id = require_note_id(params)?;
+    let max_content_bytes = parse_max_content_bytes(params)?;
+    let content_offset = opt_positive_usize(params, "contentOffset")?.unwrap_or(0);
+    match api.get_note(ws, note_id).await {
+        // Bounded reads: whatever `maxContentBytes` asks for, the row
+        // is cut to fit the read budget (`contentTruncated`), and
+        // `nextContentOffset` reads the rest, so nothing is lost.
+        Ok(note) => {
+            let row = intent_core::note_read_bounds::note_get_row(
+                &note,
+                max_content_bytes,
+                content_offset,
+                intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES,
+            )
+            .map_err(|e| invalid_params(e.to_string()))?;
+            Ok(json!({ "note": row }))
+        }
+        Err(Error::NotFound(_)) => Err(not_found("Note not found")),
+        Err(e) => Err(domain_to_rpc(e)),
+    }
+}
+
+/// `note.listTasks` (bounded reads, §5.2). Kept out of [`dispatch`] and awaited
+/// boxed, so its locals do not grow `dispatch`'s debug-build poll frame.
+async fn bounded_note_list_tasks(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let note_id = require_note_id(params)?;
+    let page = parse_page_request(
+        params,
+        intent_core::note_read_bounds::NOTE_TASKS_DEFAULT_LIMIT,
+        intent_core::note_read_bounds::NOTE_TASKS_MAX_LIMIT,
+    )?;
+    let ws_key = ws.as_str().to_string();
+    let note_key = note_id.as_str().to_string();
+    let tasks = api
+        .list_note_tasks(ws, note_id)
+        .await
+        .map_err(domain_to_rpc)?;
+    // Bounded reads: one page as `{ tasks, nextToken }`.
+    let (rows, next) = intent_core::note_read_bounds::note_tasks_page(
+        &tasks,
+        &ws_key,
+        &note_key,
+        &page,
+        intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES,
+    )
+    .map_err(invalid_params)?;
+    Ok(json!({ "tasks": rows, "nextToken": next }))
+}
+
+/// `note.lineAttribution.load` (bounded reads, §5.2). Kept out of [`dispatch`] and awaited
+/// boxed, so its locals do not grow `dispatch`'s debug-build poll frame.
+async fn bounded_line_attribution_load(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let note_id = require_note_id(params)?;
+    let window = intent_core::note_read_bounds::LineWindow {
+        start_line: opt_positive_usize(params, "startLine")?,
+        max_lines: opt_positive_usize(params, "maxLines")?,
+        start_offset: None,
+    };
+    let data = api
+        .line_attribution_load(ws, note_id)
+        .await
+        .map_err(domain_to_rpc)?;
+    // Bare LineAttributionData | null so the FE gutter’s
+    // `line-attribution:load` decoder round-trips as-is. A page
+    // that holds fewer than every attributed line (a window, or the
+    // read budget) adds `truncated` and `nextStartLine`.
+    let Some(mut data) = data else {
+        return Ok(Value::Null);
+    };
+    let page = intent_core::note_read_bounds::line_attribution_page(
+        &mut data,
+        window,
+        intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES,
+    );
+    let mut value = to_result_value(&data)?;
+    if page.truncated {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("truncated".into(), Value::Bool(true));
+            obj.insert("nextStartLine".into(), json!(page.next_start_line));
+        }
+    }
+    Ok(value)
+}
+
+/// `comment.list` (bounded reads, §5.2). Kept out of [`dispatch`] and awaited
+/// boxed, so its locals do not grow `dispatch`'s debug-build poll frame.
+async fn bounded_comment_list(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let note_id = require_note_id(params)?;
+    let since = opt_str(params, "since");
+    let author_type = opt_str(params, "authorType");
+    let status = opt_str(params, "status");
+    let include_comments = parse_bool(params, "includeComments");
+    let page = parse_page_request(
+        params,
+        intent_core::note_read_bounds::COMMENT_LIST_DEFAULT_LIMIT,
+        intent_core::note_read_bounds::COMMENT_LIST_MAX_LIMIT,
+    )?;
+    let ws_key = ws.as_str().to_string();
+    let note_key = note_id.as_str().to_string();
+    let result = api
+        .comment_list(ws, note_id, since, author_type, status, include_comments)
+        .await
+        .map_err(domain_to_rpc)?;
+    // Totals count every thread the filters keep, not just this page.
+    let (rows, next) = intent_core::note_read_bounds::comment_list_page(
+        result.threads,
+        &ws_key,
+        &note_key,
+        &page,
+        intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES,
+    )
+    .map_err(invalid_params)?;
+    Ok(json!({
+        "threads": rows,
+        "totalThreads": result.total_threads,
+        "totalComments": result.total_comments,
+        "nextToken": next,
+    }))
+}
+
+/// `crossWorkspace.readNote` (bounded reads, §5.2). Kept out of [`dispatch`] and awaited
+/// boxed, so its locals do not grow `dispatch`'s debug-build poll frame.
+async fn bounded_cross_workspace_read_note(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let target = require_str_param(params, "targetWorkspaceId").map(WorkspaceId::from)?;
+    let note_id = require_note_id(params)?;
+    let window = intent_core::note_read_bounds::LineWindow {
+        start_line: opt_positive_usize(params, "startLine")?,
+        max_lines: opt_positive_usize(params, "maxLines")?,
+        start_offset: opt_positive_usize(params, "startOffset")?,
+    };
+    api.cross_workspace_read_note(ws, target, note_id, window, true)
+        .await
+        .map_err(domain_to_rpc)
+}
+
+/// `note.update` with the cut-note write guard (bounded reads, §5.2). Kept out
+/// of [`dispatch`] and awaited boxed: its locals live across two awaits.
+async fn guarded_note_update(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let note_id = require_note_id(params)?;
+    let input = NoteUpdateInput {
+        content: opt_str(params, "content"),
+        title: opt_str(params, "title"),
+        tags: opt_tags(params, "tags"),
+        expected_version: opt_int(params, "expectedVersion"),
+        base_content_bytes: parse_base_content_bytes(params)?,
+    };
+    if input.content.is_some() {
+        crate::stack_frame::boxed_await(|| {
+            require_base_for_cut_note(api, &ws, &note_id, input.base_content_bytes)
+        })
+        .await?;
+    }
+    let note = api
+        .update_note(ws, note_id, input)
+        .await
+        .map_err(domain_to_rpc)?;
+    Ok(json!({ "note": note }))
+}
+
+/// `note.setContent` with the cut-note write guard (bounded reads, §5.2). Kept out
+/// of [`dispatch`] and awaited boxed: its locals live across two awaits.
+async fn guarded_note_set_content(
+    api: &dyn WorkspaceApi,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let ws = require_ws_note(params)?;
+    let note_id = require_note_id(params)?;
+    let content = require_str_param(params, "content")?;
+    let confirm = parse_confirm(params);
+    let expected_version = opt_int(params, "expectedVersion");
+    let base_content_bytes = parse_base_content_bytes(params)?;
+    crate::stack_frame::boxed_await(|| {
+        require_base_for_cut_note(api, &ws, &note_id, base_content_bytes)
+    })
+    .await?;
+    let result = api
+        .set_note_content_guarded(
+            ws,
+            note_id,
+            content,
+            confirm,
+            expected_version,
+            base_content_bytes,
+            None,
+        )
+        .await
+        .map_err(domain_to_rpc)?;
+    to_result_value(&result)
+}
+
+/// Route `method` to its namespace's `*_methods` function (the text before
+/// the first `.`).
+///
+/// In a debug build a poll frame reserves room for the locals of every
+/// `match` arm, so one match over all methods reserved ~900 KiB per call.
+/// Each namespace function is built off-frame by `boxed_await`, so a call
+/// reserves only its own namespace's frame. Add a method's arm to its
+/// namespace function; a new namespace needs a function and a route here.
+/// `router::dispatch_stack_tests` guards the frame sizes.
 async fn dispatch(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    let namespace = method
+        .split_once('.')
+        .map_or(method, |(namespace, _)| namespace);
+    match namespace {
+        "workspace" => {
+            crate::stack_frame::boxed_await(|| workspace_methods(api, method, params)).await
+        }
+        "sourceControl" => {
+            crate::stack_frame::boxed_await(|| source_control_methods(api, method, params)).await
+        }
+        "discussion" => {
+            crate::stack_frame::boxed_await(|| discussion_methods(api, method, params)).await
+        }
+        "host" => crate::stack_frame::boxed_await(|| host_methods(api, method, params)).await,
+        "executor" => {
+            crate::stack_frame::boxed_await(|| executor_methods(api, method, params)).await
+        }
+        "remoteMachines" => {
+            crate::stack_frame::boxed_await(|| remote_machines_methods(api, method, params)).await
+        }
+        "cloudMachines" => {
+            crate::stack_frame::boxed_await(|| cloud_machines_methods(api, method, params)).await
+        }
+        "remoteLinkTraffic" => {
+            crate::stack_frame::boxed_await(|| remote_link_traffic_methods(api, method, params))
+                .await
+        }
+        "client" => crate::stack_frame::boxed_await(|| client_methods(api, method, params)).await,
+        "desktop" => crate::stack_frame::boxed_await(|| desktop_methods(api, method, params)).await,
+        "repoConfig" => {
+            crate::stack_frame::boxed_await(|| repo_config_methods(api, method, params)).await
+        }
+        "note" => crate::stack_frame::boxed_await(|| note_methods(api, method, params)).await,
+        "task" => crate::stack_frame::boxed_await(|| task_methods(api, method, params)).await,
+        "comment" => crate::stack_frame::boxed_await(|| comment_methods(api, method, params)).await,
+        "event" => crate::stack_frame::boxed_await(|| event_methods(api, method, params)).await,
+        "agent" => crate::stack_frame::boxed_await(|| agent_methods(api, method, params)).await,
+        "secret" => crate::stack_frame::boxed_await(|| secret_methods(api, method, params)).await,
+        "models" => crate::stack_frame::boxed_await(|| models_methods(api, method, params)).await,
+        "stats" => crate::stack_frame::boxed_await(|| stats_methods(api, method, params)).await,
+        "git" => crate::stack_frame::boxed_await(|| git_methods(api, method, params)).await,
+        "gitRoot" => {
+            crate::stack_frame::boxed_await(|| git_root_methods(api, method, params)).await
+        }
+        "repo" => crate::stack_frame::boxed_await(|| repo_methods(api, method, params)).await,
+        "pr" => crate::stack_frame::boxed_await(|| pr_methods(api, method, params)).await,
+        "github" => crate::stack_frame::boxed_await(|| github_methods(api, method, params)).await,
+        "identity" => {
+            crate::stack_frame::boxed_await(|| identity_methods(api, method, params)).await
+        }
+        "principal" => {
+            crate::stack_frame::boxed_await(|| principal_methods(api, method, params)).await
+        }
+        "presence" => {
+            crate::stack_frame::boxed_await(|| presence_methods(api, method, params)).await
+        }
+        "push" => crate::stack_frame::boxed_await(|| push_methods(api, method)).await,
+        "linear" => crate::stack_frame::boxed_await(|| linear_methods(api, method, params)).await,
+        "sentry" => crate::stack_frame::boxed_await(|| sentry_methods(api, method, params)).await,
+        "file-tracking" => {
+            crate::stack_frame::boxed_await(|| file_tracking_methods(api, method, params)).await
+        }
+        "metrics" => crate::stack_frame::boxed_await(|| metrics_methods(api, method, params)).await,
+        "settings" => {
+            crate::stack_frame::boxed_await(|| settings_methods(api, method, params)).await
+        }
+        "system" => crate::stack_frame::boxed_await(|| system_methods(api, method, params)).await,
+        "debug" => crate::stack_frame::boxed_await(|| debug_methods(api, method, params)).await,
+        "providers" => {
+            crate::stack_frame::boxed_await(|| providers_methods(api, method, params)).await
+        }
+        "unsloth" => crate::stack_frame::boxed_await(|| unsloth_methods(api, method, params)).await,
+        "voice" => crate::stack_frame::boxed_await(|| voice_methods(api, method, params)).await,
+        "accept-changes" => {
+            crate::stack_frame::boxed_await(|| accept_changes_methods(api, method, params)).await
+        }
+        "search" => crate::stack_frame::boxed_await(|| search_methods(api, method, params)).await,
+        "terminal" => {
+            crate::stack_frame::boxed_await(|| terminal_methods(api, method, params)).await
+        }
+        "file" => crate::stack_frame::boxed_await(|| file_methods(api, method, params)).await,
+        "primitive" => {
+            crate::stack_frame::boxed_await(|| primitive_methods(api, method, params)).await
+        }
+        "crossWorkspace" => {
+            crate::stack_frame::boxed_await(|| cross_workspace_methods(api, method, params)).await
+        }
+        "script" => crate::stack_frame::boxed_await(|| script_methods(api, method, params)).await,
+        "scriptMonitor" => {
+            crate::stack_frame::boxed_await(|| script_monitor_methods(api, method, params)).await
+        }
+        "hook" => crate::stack_frame::boxed_await(|| hook_methods(api, method, params)).await,
+        "prMonitor" => {
+            crate::stack_frame::boxed_await(|| pr_monitor_methods(api, method, params)).await
+        }
+        "rules" => crate::stack_frame::boxed_await(|| rules_methods(api, method, params)).await,
+        "specialist" => {
+            crate::stack_frame::boxed_await(|| specialist_methods(api, method, params)).await
+        }
+        "skill" => crate::stack_frame::boxed_await(|| skill_methods(api, method, params)).await,
+        "mcp" => crate::stack_frame::boxed_await(|| mcp_methods(api, method, params)).await,
+        "plugin" => crate::stack_frame::boxed_await(|| plugin_methods(api, method, params)).await,
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn workspace_methods(
     api: &dyn WorkspaceApi,
     method: &str,
     params: &Map<String, Value>,
@@ -732,94 +1480,6 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(json!(r))
         }
-        "sourceControl.gitlab.childGit.get" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .gitlab_child_git_policy_get(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.gitlab.childGit.set" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .gitlab_child_git_policy_set(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.resolveKnownRepository" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_resolve_known(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.captureScoped" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_capture_scoped(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.detailScoped" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_detail_scoped(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.releaseScoped" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_release_scoped(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.list" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_list(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.discussions" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_discussions(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.capture" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_capture(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.detail" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_detail(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
-        "sourceControl.read.release" => {
-            let input = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
-            Ok(json!(api
-                .repository_resource_release(input)
-                .await
-                .map_err(domain_to_rpc)?))
-        }
         "workspace.repositoryContext.capture" => {
             let input = serde_json::from_value(Value::Object(params.clone()))
                 .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
@@ -849,19 +1509,27 @@ async fn dispatch(
                 .get("includeArchived")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let workspaces = api
-                .list_workspaces(include_archived)
+            // Retired rows are opt-in only (§5.1): `includeArchived` alone
+            // never returns them.
+            let include_retired = opt_bool_if_present(params, "includeRetired")?.unwrap_or(false);
+            let filter = intent_core::WorkspaceListFilter::new(include_archived, include_retired);
+            // Paged for every caller (§5.1 "Paged workspace lists"): the
+            // reply always carries `nextToken` (`null` after the last page).
+            let (limit, next_token) = list_page_params(params)?;
+            let page = api
+                .list_workspaces_page(filter, false, limit, next_token)
                 .await
                 .map_err(domain_to_rpc)?;
-            Ok(json!({ "workspaces": workspaces }))
+            Ok(json!({ "workspaces": page.workspaces, "nextToken": page.next_token }))
         }
         "workspace.findByPullRequest" => {
             let url = params
                 .get("url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid_params("Missing required parameter: url"))?;
+            let include_retired = opt_bool_if_present(params, "includeRetired")?.unwrap_or(false);
             let workspaces = api
-                .find_workspaces_by_pull_request(url.to_string())
+                .find_workspaces_by_pull_request(url.to_string(), include_retired)
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(json!({ "workspaces": workspaces }))
@@ -893,6 +1561,13 @@ async fn dispatch(
             let mut result = json!({ "workspace": res.workspace });
             if let Some(agent) = res.initial_agent {
                 result["initialAgent"] = agent;
+            }
+            if let Some(origin) = res.proposal_origin {
+                result["proposalOrigin"] = json!(origin);
+            }
+            // A placed initial agent's launch notice, as on `agent.create`.
+            if let Some(notice) = res.notice {
+                result["notice"] = json!(notice);
             }
             Ok(result)
         }
@@ -942,6 +1617,20 @@ async fn dispatch(
             let id = require_workspace_id(params)?;
             let ws = api
                 .archive_workspace(id, None)
+                .await
+                .map_err(workspace_err)?;
+            Ok(json!({ "workspace": ws }))
+        }
+        "workspace.setHome" => {
+            let id = require_workspace_id(params)?;
+            api.set_workspace_home(id, Value::Object(params.clone()))
+                .await
+                .map_err(workspace_err)
+        }
+        "workspace.retire" => {
+            let id = require_workspace_id(params)?;
+            let ws = api
+                .retire_workspace(id, None)
                 .await
                 .map_err(workspace_err)?;
             Ok(json!({ "workspace": ws }))
@@ -1062,6 +1751,18 @@ async fn dispatch(
                 .map_err(workspace_err)?;
             Ok(r)
         }
+        "workspace.members.setRole" => {
+            let id = require_workspace_id(params)?;
+            let principal_id = require_str_param(params, "principalId")?;
+            let role = match require_str_param(params, "role")?.as_str() {
+                "collaborator" => intent_core::WorkspaceRole::Collaborator,
+                "manager" => intent_core::WorkspaceRole::Manager,
+                _ => return Err(invalid_params("role must be collaborator or manager")),
+            };
+            api.workspace_members_set_role(id, intent_core::PrincipalId::from(principal_id), role)
+                .await
+                .map_err(workspace_err)
+        }
         "workspace.members.remove" => {
             let id = require_workspace_id(params)?;
             let principal_id = require_str_param(params, "principalId")?;
@@ -1081,42 +1782,6 @@ async fn dispatch(
                 .map_err(workspace_err)?;
             Ok(r)
         }
-        // `workspace.invite.*` (multiplayer w4): owner-only invite links.
-        // `workspace.invite.create` is handled on the connection fast-path
-        // (it wraps the secret into the `intent://invite` link with the
-        // listener's own hosts/port); only list/revoke route here.
-        "host.members.list" => api.host_members_list().await.map_err(domain_to_rpc),
-        "host.members.remove" => api
-            .host_members_remove(intent_core::PrincipalId(require_str_param(
-                params,
-                "principalId",
-            )?))
-            .await
-            .map_err(domain_to_rpc),
-        "host.executionContext" => api.host_execution_context().await.map_err(domain_to_rpc),
-        "host.invite.searchAccounts" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let query = require_str_param(params, "query")?;
-            let limit = params
-                .get("limit")
-                .map(|value| {
-                    value
-                        .as_u64()
-                        .filter(|n| (1..=10).contains(n))
-                        .map(|n| u8::try_from(n).expect("bounded limit"))
-                        .ok_or_else(|| invalid_params("limit must be an integer from 1 to 10"))
-                })
-                .transpose()?;
-            api.host_invite_search_accounts(provider, host, query, limit)
-                .await
-                .map_err(domain_to_rpc)
-        }
-        "host.invite.list" => api.host_invite_list().await.map_err(domain_to_rpc),
-        "host.invite.revoke" => api
-            .host_invite_revoke(require_str_param(params, "inviteId")?)
-            .await
-            .map_err(domain_to_rpc),
         "workspace.invite.list" => {
             let id = require_workspace_id(params)?;
             let r = api.workspace_invite_list(id).await.map_err(workspace_err)?;
@@ -1164,10 +1829,6 @@ async fn dispatch(
                 .await
                 .map_err(workspace_err)?;
             Ok(json!({ "autoCommit": auto_commit }))
-        }
-        "client.list" => {
-            let clients = api.client_list().await.map_err(workspace_err)?;
-            Ok(json!({ "clients": clients }))
         }
         "workspace.getBrowserClient" => {
             let id = require_workspace_id(params)?;
@@ -1225,6 +1886,711 @@ async fn dispatch(
             let setup_script = api.generate_setup_script(id).await.map_err(workspace_err)?;
             Ok(json!({ "setupScript": setup_script }))
         }
+        "workspace.getContext" => {
+            let id = require_workspace_id(params)?;
+            let items = api.get_workspace_context(id).await.map_err(workspace_err)?;
+            Ok(json!({ "items": items }))
+        }
+        "workspace.updateContext" => {
+            let id = require_workspace_id(params)?;
+            let items = require_context_items(params)?;
+            let items = api
+                .update_workspace_context(id, items)
+                .await
+                .map_err(workspace_err)?;
+            Ok(json!({ "items": items }))
+        }
+        "workspace.getUiContext" => {
+            let id = require_workspace_id(params)?;
+            let ui_context = api
+                .get_workspace_ui_context(id)
+                .await
+                .map_err(workspace_err)?;
+            Ok(json!({ "uiContext": ui_context }))
+        }
+        "workspace.updateUiContext" => {
+            let id = require_workspace_id(params)?;
+            let ui_context = params
+                .get("uiContext")
+                .ok_or_else(|| invalid_params("uiContext required"))?
+                .clone();
+            let persisted = api
+                .update_workspace_ui_context(id, ui_context)
+                .await
+                .map_err(workspace_err)?;
+            Ok(json!({ "uiContext": persisted }))
+        }
+        "workspace.restore" => {
+            let id = require_workspace_id(params)?;
+            let ws = api.restore_workspace(id).await.map_err(workspace_err)?;
+            Ok(json!({ "workspace": ws }))
+        }
+        "workspace.cleanup" => {
+            let id = require_workspace_id(params)?;
+            api.cleanup_workspace(id).await.map_err(workspace_err)?;
+            Ok(json!({ "success": true }))
+        }
+        "workspace.findRepositories" => {
+            let directory = require_str_param(params, "directory")?;
+            let repositories = api
+                .find_repositories(directory)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!({ "repositories": repositories }))
+        }
+        "workspace.initializeRepository" => {
+            let path = require_str_param(params, "path")?;
+            api.initialize_repository(path)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!({ "success": true }))
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn source_control_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "sourceControl.gitlab.childGit.get" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .gitlab_child_git_policy_get(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.gitlab.childGit.set" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .gitlab_child_git_policy_set(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.resolveKnownRepository" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_resolve_known(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.captureScoped" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_capture_scoped(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.detailScoped" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_detail_scoped(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.releaseScoped" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_release_scoped(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.list" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_list(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.discussions" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_discussions(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.capture" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_capture(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.detail" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_detail(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        "sourceControl.read.release" => {
+            let input = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(format!("invalid params: {e}")))?;
+            Ok(json!(api
+                .repository_resource_release(input)
+                .await
+                .map_err(domain_to_rpc)?))
+        }
+        // `sourceControl.identityProof.*` (protocol 10.8): the
+        // provider-generic form of the pair above — `provider` required
+        // (`github` | `gitlab`), `host` optional and gitlab-only, parsed
+        // strictly like the `sourceControl.*` auth methods; `proofId` is the
+        // gist id / snippet id `create` answered.
+        "sourceControl.identityProof.create" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let nonce = require_str_param(params, "nonce")?;
+            let host_label = require_str_param(params, "hostLabel")?;
+            let r = api
+                .source_control_identity_proof_create(
+                    provider,
+                    host,
+                    nonce,
+                    host_label,
+                    opt_str_strict(params, "purpose")?,
+                    params
+                        .get("expectedIdentity")
+                        .filter(|v| !v.is_null())
+                        .map(|v| {
+                            serde_json::from_value(v.clone())
+                                .map_err(|_| invalid_params("invalid expectedIdentity"))
+                        })
+                        .transpose()?,
+                )
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        "sourceControl.identityProof.delete" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let proof_id = require_str_param(params, "proofId")?;
+            let r = api
+                .source_control_identity_proof_delete(
+                    provider,
+                    host,
+                    proof_id,
+                    opt_str_strict(params, "purpose")?,
+                )
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        // `host` names the forge, never an intentd routing destination.
+        // Optional `workspaceId` leaves provider/host credential selection intact.
+        "sourceControl.checkout.capture" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_capture(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.projects" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_projects(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.project" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_project(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.branches" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_branches(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.repoConfig" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_repo_config(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.warm" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_warm(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.release" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_release(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.authStatus" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
+            let r = api
+                .source_control_auth_status_for_instance(provider, host, instance_base_url)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        "sourceControl.connect" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
+            let method = opt_str_strict(params, "method")?;
+            let token = opt_str_strict(params, "token")?;
+            let r = api
+                .source_control_connect_for_instance(
+                    provider,
+                    host,
+                    method,
+                    token,
+                    instance_base_url,
+                )
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        "sourceControl.cancelAuth" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
+            let r = api
+                .source_control_cancel_auth_for_instance(provider, host, instance_base_url)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        "sourceControl.revoke" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
+            let r = api
+                .source_control_revoke_for_instance(provider, host, instance_base_url)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        "sourceControl.getUser" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
+            let r = api
+                .source_control_get_user_for_instance(provider, host, instance_base_url)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn discussion_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "discussion.rename" | "discussion.delete" => {
+            let ws = require_workspace_id(params)?;
+            let id = require_non_empty_str(params, "conversationId")?;
+            if method == "discussion.delete" {
+                api.discussion_delete(ws, id).await.map_err(domain_to_rpc)
+            } else {
+                api.discussion_rename(ws, id, require_str_param(params, "name")?)
+                    .await
+                    .map_err(domain_to_rpc)
+            }
+        }
+        "discussion.conversations" | "discussion.recipients" => {
+            let id = require_workspace_id(params)?;
+            let limit = discussion_limit(params)?;
+            if method == "discussion.conversations" {
+                api.discussion_conversations(id, discussion_optional_id(params, "beforeId")?, limit)
+                    .await
+                    .map_err(domain_to_rpc)
+            } else {
+                let query = match params.get("query") {
+                    None => String::new(),
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| invalid_params("query must be a string"))?
+                        .to_string(),
+                };
+                api.discussion_recipients(
+                    id,
+                    query,
+                    discussion_optional_id(params, "afterPrincipalId")?,
+                    limit,
+                )
+                .await
+                .map_err(domain_to_rpc)
+            }
+        }
+        "discussion.list" => {
+            let id = require_workspace_id(params)?;
+            let before = params
+                .get("beforeSequence")
+                .map(|v| {
+                    v.as_i64()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| invalid_params("beforeSequence must be a positive integer"))
+                })
+                .transpose()?;
+            let after = params
+                .get("afterSequence")
+                .map(|v| {
+                    v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                        invalid_params("afterSequence must be a nonnegative integer")
+                    })
+                })
+                .transpose()?;
+            if before.is_some() && after.is_some() {
+                return Err(invalid_params(
+                    "beforeSequence and afterSequence are mutually exclusive",
+                ));
+            }
+            let limit = params
+                .get("limit")
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|n| (1..=100).contains(n))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| invalid_params("limit must be an integer from 1 to 100"))
+                })
+                .transpose()?
+                .unwrap_or(intent_core::discussion::DISCUSSION_PAGE_DEFAULT);
+            let page = api
+                .discussion_list(
+                    id,
+                    discussion_optional_id(params, "conversationId")?
+                        .unwrap_or_else(|| "default".into()),
+                    before,
+                    after,
+                    limit,
+                )
+                .await
+                .map_err(domain_to_rpc)?;
+            to_result_value(&page)
+        }
+        "discussion.react" => {
+            let id = require_workspace_id(params)?;
+            let message_id = require_str_param(params, "messageId")?;
+            let reaction = require_str_param(params, "reaction")?;
+            let active = params
+                .get("active")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| invalid_params("active must be a boolean"))?;
+            let result = api
+                .discussion_react(
+                    id,
+                    discussion_optional_id(params, "conversationId")?
+                        .unwrap_or_else(|| "default".into()),
+                    message_id,
+                    reaction,
+                    active,
+                )
+                .await
+                .map_err(domain_to_rpc)?;
+            to_result_value(&result)
+        }
+        "discussion.stopAgent" | "discussion.retryAgent" => {
+            let request: intent_core::discussion::DiscussionAgentControl =
+                serde_json::from_value(Value::Object(params.clone())).map_err(|_| {
+                    invalid_params("expected workspaceId, messageId, agentId and positive attempt")
+                })?;
+            if request.attempt == 0
+                || request.message_id.trim().is_empty()
+                || request.agent_id.as_str().is_empty()
+            {
+                return Err(invalid_params("invalid discussion invocation"));
+            }
+            api.discussion_control_agent(request, method == "discussion.retryAgent")
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "discussion.send" => {
+            let id = require_workspace_id(params)?;
+            let message_id = require_str_param(params, "messageId")?;
+            let body = require_str_param(params, "body")?;
+            let conversation_id = discussion_optional_id(params, "conversationId")?;
+            let recipient_principal_ids = params
+                .get("recipientPrincipalIds")
+                .map(|v| {
+                    v.as_array()
+                        .ok_or_else(|| invalid_params("recipientPrincipalIds must be an array"))?
+                        .iter()
+                        .map(|p| {
+                            p.as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(intent_core::PrincipalId::from)
+                                .ok_or_else(|| {
+                                    invalid_params(
+                                        "recipientPrincipalIds must contain nonempty strings",
+                                    )
+                                })
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            let recipient_agent_ids = params
+                .get("recipientAgentIds")
+                .map(|value| {
+                    serde_json::from_value::<Vec<intent_core::AgentId>>(value.clone()).map_err(
+                        |_| invalid_params("recipientAgentIds must be an array of strings"),
+                    )
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let result = api
+                .discussion_send(
+                    id,
+                    message_id,
+                    body,
+                    intent_core::discussion::DiscussionTarget {
+                        create_conversation: params
+                            .get("createConversation")
+                            .map(|v| {
+                                v.as_bool().ok_or_else(|| {
+                                    invalid_params("createConversation must be a boolean")
+                                })
+                            })
+                            .transpose()?
+                            .unwrap_or(false),
+                        principal_mentions: params
+                            .get("principalMentions")
+                            .map(|v| {
+                                serde_json::from_value(v.clone())
+                                    .map_err(|_| invalid_params("invalid principalMentions"))
+                            })
+                            .transpose()?
+                            .unwrap_or_default(),
+                        agent_mentions: params
+                            .get("agentMentions")
+                            .map(|v| {
+                                serde_json::from_value(v.clone())
+                                    .map_err(|_| invalid_params("invalid agentMentions"))
+                            })
+                            .transpose()?
+                            .unwrap_or_default(),
+                        recipient_agent_ids,
+                        conversation_id,
+                        recipient_principal_ids,
+                        reply_to_message_id: discussion_optional_id(params, "replyToMessageId")?,
+                    },
+                )
+                .await
+                .map_err(domain_to_rpc)?;
+            to_result_value(&result)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn host_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        // `workspace.invite.*` (multiplayer w4): owner-only invite links.
+        // `workspace.invite.create` is handled on the connection fast-path
+        // (it wraps the secret into the `intent://invite` link with the
+        // listener's own hosts/port); only list/revoke route here.
+        "host.members.list" => api.host_members_list().await.map_err(domain_to_rpc),
+        "host.members.remove" => api
+            .host_members_remove(intent_core::PrincipalId(require_str_param(
+                params,
+                "principalId",
+            )?))
+            .await
+            .map_err(domain_to_rpc),
+        "host.executionContext" => api.host_execution_context().await.map_err(domain_to_rpc),
+        "host.invite.searchAccounts" => {
+            let provider = require_str_param(params, "provider")?;
+            let host = opt_str_strict(params, "host")?;
+            let query = require_str_param(params, "query")?;
+            let limit = params
+                .get("limit")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|n| (1..=10).contains(n))
+                        .map(|n| u8::try_from(n).expect("bounded limit"))
+                        .ok_or_else(|| invalid_params("limit must be an integer from 1 to 10"))
+                })
+                .transpose()?;
+            api.host_invite_search_accounts(provider, host, query, limit)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "host.invite.list" => api.host_invite_list().await.map_err(domain_to_rpc),
+        "host.invite.revoke" => api
+            .host_invite_revoke(require_str_param(params, "inviteId")?)
+            .await
+            .map_err(domain_to_rpc),
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn executor_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        // Daemon-to-daemon executor credentials (nodes.md "Machine methods:
+        // executor credentials"): owner-only, daemon-global. The services
+        // recheck the owner role; the minted token is in the result only.
+        "executor.mint" => api
+            .executor_mint(Value::Object(params.clone()))
+            .await
+            .map_err(domain_to_rpc),
+        "executor.list" => api.executor_list().await.map_err(domain_to_rpc),
+        "executor.revoke" => {
+            let credential = params.get("credentialId").filter(|v| !v.is_null());
+            let invite = params.get("inviteId").filter(|v| !v.is_null());
+            match (credential, invite) {
+                (Some(_), None) => api
+                    .executor_revoke(require_str_param(params, "credentialId")?)
+                    .await
+                    .map_err(domain_to_rpc),
+                (None, Some(_)) => api
+                    .executor_invite_revoke(require_str_param(params, "inviteId")?)
+                    .await
+                    .map_err(domain_to_rpc),
+                _ => Err(invalid_params(
+                    "executor.revoke takes exactly one of credentialId and inviteId",
+                )),
+            }
+        }
+        "executor.invite.create" => api
+            .executor_invite_create(Value::Object(params.clone()))
+            .await
+            .map_err(domain_to_rpc),
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn remote_machines_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        // Daemon-to-daemon exposed machines (nodes.md "Backend methods:
+        // exposed machines"): owner-only, daemon-global. The services
+        // recheck the owner role; `add` carries the executor token, which no
+        // result or error ever echoes.
+        "remoteMachines.backendInfo" => remote_machines(api, "backendInfo", params).await,
+        "remoteMachines.add" => remote_machines(api, "add", params).await,
+        "remoteMachines.claim" => remote_machines(api, "claim", params).await,
+        "remoteMachines.list" => remote_machines(api, "list", params).await,
+        "remoteMachines.remove" => remote_machines(api, "remove", params).await,
+        "remoteMachines.models" => remote_machines(api, "models", params).await,
+        "remoteMachines.refresh" => remote_machines(api, "refresh", params).await,
+        "remoteMachines.order" => remote_machines(api, "order", params).await,
+        "remoteMachines.setOrder" => remote_machines(api, "setOrder", params).await,
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn cloud_machines_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "cloudMachines.configure" => cloud_machines(api, "configure", params).await,
+        "cloudMachines.list" => cloud_machines(api, "list", params).await,
+        "cloudMachines.remove" => cloud_machines(api, "remove", params).await,
+        "cloudMachines.pause" => cloud_machines(api, "pause", params).await,
+        "cloudMachines.kill" => cloud_machines(api, "kill", params).await,
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn remote_link_traffic_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        // Executor-link traffic capture (nodes.md "Link traffic capture"):
+        // owner-only, daemon-global; the services recheck the owner role.
+        "remoteLinkTraffic.start" => remote_link_traffic(api, "start", params).await,
+        "remoteLinkTraffic.stop" => remote_link_traffic(api, "stop", params).await,
+        "remoteLinkTraffic.snapshot" => remote_link_traffic(api, "snapshot", params).await,
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn client_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    _params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "client.list" => {
+            let clients = api.client_list().await.map_err(workspace_err)?;
+            Ok(json!({ "clients": clients }))
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn desktop_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "desktop.getState" => dispatch_desktop(api, "desktop.getState", params).await,
+        "desktop.respondPermission" => {
+            dispatch_desktop(api, "desktop.respondPermission", params).await
+        }
+        "desktop.revoke" => dispatch_desktop(api, "desktop.revoke", params).await,
+        "desktop.setPermission" => dispatch_desktop(api, "desktop.setPermission", params).await,
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn repo_config_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "repoConfig.get" => {
             let id = require_workspace_id(params)?;
             let config = api.get_repo_config(id).await.map_err(workspace_err)?;
@@ -1262,107 +2628,20 @@ async fn dispatch(
                 .map_err(workspace_err)?;
             Ok(json!({ "ok": true }))
         }
-        "workspace.getContext" => {
-            let id = require_workspace_id(params)?;
-            let items = api.get_workspace_context(id).await.map_err(workspace_err)?;
-            Ok(json!({ "items": items }))
-        }
-        "workspace.updateContext" => {
-            let id = require_workspace_id(params)?;
-            let items = require_context_items(params)?;
-            let items = api
-                .update_workspace_context(id, items)
-                .await
-                .map_err(workspace_err)?;
-            Ok(json!({ "items": items }))
-        }
-        "workspace.getUiContext" => {
-            let id = require_workspace_id(params)?;
-            let ui_context = api
-                .get_workspace_ui_context(id)
-                .await
-                .map_err(workspace_err)?;
-            Ok(json!({ "uiContext": ui_context }))
-        }
-        "workspace.updateUiContext" => {
-            let id = require_workspace_id(params)?;
-            let ui_context = params
-                .get("uiContext")
-                .ok_or_else(|| invalid_params("uiContext required"))?
-                .clone();
-            let persisted = api
-                .update_workspace_ui_context(id, ui_context)
-                .await
-                .map_err(workspace_err)?;
-            Ok(json!({ "uiContext": persisted }))
-        }
-        "workspace.duplicate" => {
-            let id = require_workspace_id(params)?;
-            let new_title = opt_str(params, "newTitle");
-            let ws = api
-                .duplicate_workspace(id, new_title)
-                .await
-                .map_err(workspace_err)?;
-            Ok(json!({ "workspace": ws }))
-        }
-        "workspace.restore" => {
-            let id = require_workspace_id(params)?;
-            let ws = api.restore_workspace(id).await.map_err(workspace_err)?;
-            Ok(json!({ "workspace": ws }))
-        }
-        "workspace.cleanup" => {
-            let id = require_workspace_id(params)?;
-            api.cleanup_workspace(id).await.map_err(workspace_err)?;
-            Ok(json!({ "success": true }))
-        }
-        "workspace.findRepositories" => {
-            let directory = require_str_param(params, "directory")?;
-            let repositories = api
-                .find_repositories(directory)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!({ "repositories": repositories }))
-        }
-        "workspace.initializeRepository" => {
-            let path = require_str_param(params, "path")?;
-            api.initialize_repository(path)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!({ "success": true }))
-        }
-        "note.list" => {
-            let ws_id = match params.get("workspaceId").and_then(Value::as_str) {
-                Some(s) if !s.is_empty() => WorkspaceId::from(s),
-                _ => return Err(invalid_params("workspaceId is required")),
-            };
-            let projection = parse_note_list_projection(params)?;
-            let notes = api.list_notes(&ws_id).await.map_err(domain_to_rpc)?;
-            match projection {
-                Some(intent_core::NoteListProjection::Slim) => {
-                    let rows: Vec<Value> = notes
-                        .into_iter()
-                        .map(intent_core::note_list_slim_row)
-                        .collect();
-                    Ok(json!({ "notes": rows }))
-                }
-                None => Ok(json!({ "notes": notes })),
-            }
-        }
-        "note.get" => {
-            let ws = require_ws_note(params)?;
-            let note_id = require_note_id(params)?;
-            let max_content_bytes = parse_max_content_bytes(params)?;
-            match api.get_note(ws, note_id).await {
-                Ok(note) => match max_content_bytes {
-                    Some(limit) => {
-                        Ok(json!({ "note": intent_core::note_bounded_row(note, limit) }))
-                    }
-                    None => Ok(json!({ "note": note })),
-                },
-                Err(Error::NotFound(_)) => Err(not_found("Note not found")),
-                Err(e) => Err(domain_to_rpc(e)),
-            }
-        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn note_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        // Boxed off `dispatch`'s debug poll frame (see `crate::stack_frame`).
+        "note.list" => crate::stack_frame::boxed_await(|| bounded_note_list(api, params)).await,
+        // Boxed off `dispatch`'s debug poll frame (see `crate::stack_frame`).
+        "note.get" => crate::stack_frame::boxed_await(|| bounded_note_get(api, params)).await,
         "note.create" => {
             let ws = require_ws_note(params)?;
             let title = require_str_param(params, "title")?;
@@ -1384,22 +2663,9 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
-        "note.update" => {
-            let ws = require_ws_note(params)?;
-            let note_id = require_note_id(params)?;
-            let input = NoteUpdateInput {
-                content: opt_str(params, "content"),
-                title: opt_str(params, "title"),
-                tags: opt_tags(params, "tags"),
-                expected_version: opt_int(params, "expectedVersion"),
-                base_content_bytes: parse_base_content_bytes(params)?,
-            };
-            let note = api
-                .update_note(ws, note_id, input)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!({ "note": note }))
-        }
+        // Whole arm boxed: the write guard adds a second await, and locals live
+        // across two awaits would grow every `dispatch` state (see `crate::stack_frame`).
+        "note.update" => crate::stack_frame::boxed_await(|| guarded_note_update(api, params)).await,
         "note.add" => {
             let ws = require_ws_note(params)?;
             let note_id = require_note_id(params)?;
@@ -1448,26 +2714,10 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        // Whole arm boxed: the write guard adds a second await, and locals live
+        // across two awaits would grow every `dispatch` state (see `crate::stack_frame`).
         "note.setContent" => {
-            let ws = require_ws_note(params)?;
-            let note_id = require_note_id(params)?;
-            let content = require_str_param(params, "content")?;
-            let confirm = parse_confirm(params);
-            let expected_version = opt_int(params, "expectedVersion");
-            let base_content_bytes = parse_base_content_bytes(params)?;
-            let result = api
-                .set_note_content_guarded(
-                    ws,
-                    note_id,
-                    content,
-                    confirm,
-                    expected_version,
-                    base_content_bytes,
-                    None,
-                )
-                .await
-                .map_err(domain_to_rpc)?;
-            to_result_value(&result)
+            crate::stack_frame::boxed_await(|| guarded_note_set_content(api, params)).await
         }
         "note.updateMetadata" => {
             let ws = require_ws_note(params)?;
@@ -1491,21 +2741,25 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        // Boxed off `dispatch`'s debug poll frame (see `crate::stack_frame`).
         "note.listTasks" => {
-            let ws = require_ws_note(params)?;
-            let note_id = require_note_id(params)?;
-            let tasks = api
-                .list_note_tasks(ws, note_id)
-                .await
-                .map_err(domain_to_rpc)?;
-            // The TS peer returns a bare array.
-            to_result_value(&tasks)
+            crate::stack_frame::boxed_await(|| bounded_note_list_tasks(api, params)).await
         }
         "note.readAsset" => {
             let ws = require_ws_note(params)?;
             let asset = require_str_param(params, "asset")?;
+            let max_bytes = bounded_read::max_bytes_param(params)?;
             let result = api.read_asset(ws, asset).await.map_err(domain_to_rpc)?;
-            to_result_value(&result)
+            bounded_read::bound_asset(to_result_value(&result)?, max_bytes)
+        }
+        "note.readAssetChunk" => {
+            let ws = require_ws_note(params)?;
+            let asset = require_str_param(params, "asset")?;
+            let offset = require_u64(params, "offset")?;
+            let length = require_u64(params, "length")?;
+            api.read_asset_chunk(ws, asset, offset, length)
+                .await
+                .map_err(domain_to_rpc)
         }
         "note.saveAsset" => {
             let ws = require_ws_note(params)?;
@@ -1548,16 +2802,9 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        // Boxed off `dispatch`'s debug poll frame (see `crate::stack_frame`).
         "note.lineAttribution.load" => {
-            let ws = require_ws_note(params)?;
-            let note_id = require_note_id(params)?;
-            let data = api
-                .line_attribution_load(ws, note_id)
-                .await
-                .map_err(domain_to_rpc)?;
-            // Bare LineAttributionData | null so the FE gutter’s
-            // `line-attribution:load` decoder round-trips as-is.
-            to_result_value(&data)
+            crate::stack_frame::boxed_await(|| bounded_line_attribution_load(api, params)).await
         }
         "note.lineAttribution.computeNow" => {
             let ws = require_ws_note(params)?;
@@ -1568,6 +2815,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn task_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "task.updateStatus" => {
             let ws = require_ws_note(params)?;
             let note_id = require_note_id(params)?;
@@ -1696,12 +2953,8 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
-        "task.list" => {
-            let ws = require_ws_note(params)?;
-            let status = opt_str(params, "status");
-            let result = api.task_list(ws, status).await.map_err(domain_to_rpc)?;
-            Ok(json!({ "tasks": result.tasks, "stats": result.stats }))
-        }
+        // Boxed off `dispatch`'s debug poll frame (see `crate::stack_frame`).
+        "task.list" => crate::stack_frame::boxed_await(|| task_list(api, params)).await,
         "task.get" => {
             let ws = require_ws_note(params)?;
             let task_note_id = require_str_param(params, "taskNoteId").map(NoteId::from)?;
@@ -1744,6 +2997,16 @@ async fn dispatch(
                 "linksByNoteId": links_by_note_id(&links),
             }))
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn comment_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "comment.add" => {
             let ws = require_ws_note(params)?;
             let note_id = require_note_id(params)?;
@@ -1772,18 +3035,9 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        // Boxed off `dispatch`'s debug poll frame (see `crate::stack_frame`).
         "comment.list" => {
-            let ws = require_ws_note(params)?;
-            let note_id = require_note_id(params)?;
-            let since = opt_str(params, "since");
-            let author_type = opt_str(params, "authorType");
-            let status = opt_str(params, "status");
-            let include_comments = parse_bool(params, "includeComments");
-            let result = api
-                .comment_list(ws, note_id, since, author_type, status, include_comments)
-                .await
-                .map_err(domain_to_rpc)?;
-            to_result_value(&result)
+            crate::stack_frame::boxed_await(|| bounded_comment_list(api, params)).await
         }
         "comment.getThread" => {
             let ws = require_ws_note(params)?;
@@ -1846,6 +3100,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             to_result_value(&result)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn event_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "event.agentActivity" => {
             let ws = require_ws_note(params)?;
             let agent_id = opt_str(params, "agentId");
@@ -1878,6 +3142,16 @@ async fn dispatch(
             };
             api.event_query(ws, query).await.map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn agent_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "agent.list" => {
             let ws = require_ws_note(params)?;
             // Soft retire (§5.5): retired rows are excluded by default;
@@ -1927,21 +3201,22 @@ async fn dispatch(
                 RPC_REQUEST_SHAPE_FIELD,
                 agent_list_request_shape(scope.as_ref(), include_retired, retired_only).as_str(),
             );
-            let agents = if let Some(scope) = scope {
-                api.agent_list_scoped(ws.clone(), scope)
-                    .await
-                    .map_err(domain_to_rpc)?
-            } else if retired_only {
-                api.agent_list_retired_only(ws.clone())
-                    .await
-                    .map_err(domain_to_rpc)?
-            } else if include_retired {
-                api.agent_list_including_retired(ws.clone())
-                    .await
-                    .map_err(domain_to_rpc)?
-            } else {
-                api.agent_list(ws.clone()).await.map_err(domain_to_rpc)?
+            // Paged for every caller (§5.5 "Paged agent lists and queues"):
+            // the reply carries `nextToken` (`null` after the last page) next
+            // to the whole-workspace counts.
+            let (limit, token) = list_page_params(params)?;
+            let selection = match scope {
+                Some(scope) => intent_core::AgentListSelection::Scoped(scope),
+                None if retired_only => intent_core::AgentListSelection::RetiredOnly,
+                None if include_retired => intent_core::AgentListSelection::All,
+                None => intent_core::AgentListSelection::Active,
             };
+            let page = api
+                .agent_list_page(ws.clone(), selection, limit, token)
+                .await
+                .map_err(domain_to_rpc)?;
+            let next_token = page.next_token;
+            let agents = page.agents;
             let retired_count = api
                 .agent_retired_count(ws.clone())
                 .await
@@ -1959,6 +3234,7 @@ async fn dispatch(
                 "retiredCount": retired_count,
                 "scopeCounts": scope_counts,
                 "delegatedCounts": delegated_counts,
+                "nextToken": next_token,
             }))
         }
         "agent.listActive" => api.agent_list_active().await.map_err(domain_to_rpc),
@@ -2038,8 +3314,10 @@ async fn dispatch(
             let agent_id = require_agent_id(params)?;
             let ws = opt_workspace_id(params);
             let preview_chars = opt_int(params, "previewChars");
+            let limit = opt_int(params, "limit");
+            let next_token = opt_str_strict(params, "nextToken")?;
             match api
-                .agent_list_user_messages(agent_id, ws, preview_chars)
+                .agent_list_user_messages(agent_id, ws, preview_chars, limit, next_token)
                 .await
             {
                 Ok(v) => Ok(v),
@@ -2052,8 +3330,9 @@ async fn dispatch(
             let message_id = require_str_param(params, "messageId")?;
             let block_id = require_str_param(params, "blockId")?;
             let ws = opt_workspace_id(params);
+            let page = parse_message_block_page(params)?;
             match api
-                .agent_get_message_block(agent_id, message_id, block_id, ws)
+                .agent_get_message_block(agent_id, message_id, block_id, ws, page)
                 .await
             {
                 Ok(v) => Ok(v),
@@ -2074,7 +3353,7 @@ async fn dispatch(
         "agent.getSession" => {
             let agent_id = require_agent_id(params)?;
             let ws = opt_workspace_id(params);
-            match api.agent_get_session(agent_id, ws).await {
+            match api.agent_get_session_bounded(agent_id, ws).await {
                 Ok(session) => Ok(json!({ "session": session })),
                 Err(Error::NotFound(_)) => Err(not_found("Agent not found")),
                 Err(e) => Err(domain_to_rpc(e)),
@@ -2139,6 +3418,9 @@ async fn dispatch(
                     "agentId: agent IDs are server-assigned and the field must be omitted",
                 ));
             }
+            if let Some(message) = intent_core::placement::misplaced_member(params) {
+                return Err(invalid_params(message));
+            }
             let ws = require_ws_note(params)?;
             let name = opt_str(params, "name");
             let model = opt_str(params, "model");
@@ -2181,6 +3463,13 @@ async fn dispatch(
                 file_blocks: opt_value(params, "fileBlocks"),
                 is_background: opt_bool(params, "isBackground"),
                 name_explicitly_set,
+                // The documented placement object; omitted means local,
+                // `null` or an invalid object is `-32602`.
+                placement: params
+                    .get("placement")
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()
+                    .map_err(|e| invalid_params(format!("placement: {e}")))?,
             };
             // FE/RPC front door: top-level creates stay parentless.
             let result = api
@@ -2190,6 +3479,13 @@ async fn dispatch(
             Ok(result)
         }
         "agent.delegate" => {
+            let entries = params.get("tasks").and_then(Value::as_array);
+            if let Some(message) = std::iter::once(params)
+                .chain(entries.into_iter().flatten().filter_map(Value::as_object))
+                .find_map(intent_core::placement::misplaced_member)
+            {
+                return Err(invalid_params(message));
+            }
             let ws = require_ws_note(params)?;
             let mut rest = params.clone();
             rest.remove("workspaceId");
@@ -2314,7 +3610,7 @@ async fn dispatch(
             let detail = opt_str(params, "detail");
             let ws = require_ws_note(params)?;
             let result = api
-                .agent_resolve_proposal(ws, agent_id, proposal_id, outcome, detail)
+                .agent_resolve_proposal(ws, agent_id, proposal_id, outcome, detail, None)
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(result)
@@ -2409,11 +3705,11 @@ async fn dispatch(
         "agent.getQueue" => {
             let agent_id = require_agent_id(params)?;
             let ws = opt_workspace_id(params);
-            let result = api
-                .agent_get_queue(agent_id, ws)
+            // Paged for every caller (§5.5 "Paged agent lists and queues").
+            let (limit, token) = list_page_params(params)?;
+            api.agent_get_queue_page(agent_id, ws, limit, token)
                 .await
-                .map_err(domain_to_rpc)?;
-            Ok(result)
+                .map_err(domain_to_rpc)
         }
         "agent.workers.list" => {
             let ws = WorkspaceId::from(require_wire_id(params, "workspaceId")?);
@@ -2462,56 +3758,6 @@ async fn dispatch(
         }
         "agent.getModels" => {
             let result = api.agent_get_models().await.map_err(domain_to_rpc)?;
-            Ok(result)
-        }
-        "models.list" => {
-            // Additive rich model catalog (PROTOCOL §5.30); optional
-            // `providerId` (omitted or empty/whitespace → backward-compatible
-            // auggie path) and `forceRefresh` (skip the cache read, await a
-            // fresh probe).
-            let provider_id = opt_nonempty_str(params, "providerId");
-            let force_refresh = opt_bool(params, "forceRefresh").unwrap_or(false);
-            let result = api
-                .models_list(provider_id, force_refresh)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(result)
-        }
-        "stats.getUsage" => {
-            // Global usage-stats read behind the agentic usage-stats cards;
-            // no workspaceId. `period` is "24h" / "month" / "year"; `key`
-            // ("YYYY-MM" / "YYYY") is required for month/year and ignored for
-            // 24h; `tzOffsetMinutes` (minutes east of UTC, default 0) shifts
-            // buckets into the client's local time before grouping.
-            let period = require_str_param(params, "period")?;
-            let key = opt_str(params, "key");
-            let tz_offset_minutes = match params.get("tzOffsetMinutes") {
-                None | Some(Value::Null) => 0,
-                Some(v) => v
-                    .as_i64()
-                    .ok_or_else(|| invalid_params("tzOffsetMinutes must be an integer"))?,
-            };
-            let result = api
-                .stats_get_usage(period, key, tz_offset_minutes)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(result)
-        }
-        "stats.getRateHistory" => {
-            // Global per-minute token-rate history behind the HUD TOK/MIN
-            // chart (§5.39); no workspaceId. `limit` (default 60, max 1440)
-            // is the number of trailing minute samples returned.
-            let limit = match params.get("limit") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_i64()
-                        .ok_or_else(|| invalid_params("limit must be an integer"))?,
-                ),
-            };
-            let result = api
-                .stats_get_rate_history(limit)
-                .await
-                .map_err(domain_to_rpc)?;
             Ok(result)
         }
         "agent.enhancePrompt" => {
@@ -2610,6 +3856,29 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(result)
         }
+        "agent.importableSessions.list" => {
+            // Existing provider sessions that can become Intent agents
+            // (PROTOCOL §5.5). `provider` narrows to one provider (unknown
+            // is `-32602`); `query` filters title / cwd / sessionId.
+            let provider = opt_str_strict(params, "provider")?.filter(|p| !p.trim().is_empty());
+            let query = opt_str_strict(params, "query")?;
+            let cursor = opt_str_strict(params, "cursor")?;
+            let limit = opt_positive_usize(params, "limit")?;
+            api.agent_importable_sessions_list(provider, query, cursor, limit)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "agent.importSession" => {
+            // Import one listed session as a new top-level agent with its
+            // history (PROTOCOL §5.5). A missing session is `-32602 not-found`.
+            let ws = require_ws_note(params)?;
+            let provider = require_str_param(params, "provider")?;
+            let session_id = require_str_param(params, "sessionId")?;
+            let name = opt_str_strict(params, "name")?;
+            api.agent_import_session(ws, provider, session_id, name)
+                .await
+                .map_err(domain_to_rpc)
+        }
         "agent.rename" => {
             let agent_id = require_agent_id(params)?;
             let name = require_str_param(params, "name")?;
@@ -2690,6 +3959,12 @@ async fn dispatch(
             Ok(result)
         }
         "agent.wakeOrCreate" => {
+            if let Some(message) = std::iter::once(params)
+                .chain(params.get("create").and_then(Value::as_object))
+                .find_map(intent_core::placement::misplaced_member)
+            {
+                return Err(invalid_params(message));
+            }
             let ws = require_ws_note(params)?;
             let task_note_id = require_str_param(params, "taskNoteId").map(NoteId::from)?;
             let context_message = require_str_param(params, "contextMessage")?;
@@ -2784,8 +4059,15 @@ async fn dispatch(
             let agent_id = opt_str(params, "agentId").map(AgentId::from);
             let task_note_id = opt_str(params, "taskNoteId").map(NoteId::from);
             let stale_responding_after_ms = opt_int(params, "staleRespondingAfterMs");
+            let row_limit = opt_int(params, "limit");
             let result = api
-                .agent_diagnostics(ws, agent_id, task_note_id, stale_responding_after_ms)
+                .agent_diagnostics(
+                    ws,
+                    agent_id,
+                    task_note_id,
+                    stale_responding_after_ms,
+                    row_limit,
+                )
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(result)
@@ -2879,24 +4161,130 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(result)
         }
-        "sandbox.cow.merge" => {
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn secret_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        // Secret requests (PROTOCOL §5.56). `secret.provide` carries a secret
+        // value: it is handed to the service call and never logged, echoed or
+        // copied into an error (the request params own the original string).
+        "secret.provide" => {
             let ws = require_ws_note(params)?;
-            let sandbox_id = require_agent_id(params)?;
+            let request_id = require_str_param(params, "requestId")?;
+            let value = match params.get("value") {
+                Some(Value::String(value)) => value.clone(),
+                _ => return Err(invalid_params("Missing required parameter: value")),
+            };
+            api.secret_provide(ws, request_id, value)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "secret.dismiss" => {
+            let ws = require_ws_note(params)?;
+            let request_id = require_str_param(params, "requestId")?;
+            api.secret_dismiss(ws, request_id)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "secret.list" => {
+            let ws = require_ws_note(params)?;
+            let agent_id = require_agent_id(params)?;
+            api.secret_list(ws, agent_id).await.map_err(domain_to_rpc)
+        }
+        "secret.forget" => {
+            let ws = require_ws_note(params)?;
+            let agent_id = require_agent_id(params)?;
+            let name = require_str_param(params, "name")?;
+            api.secret_forget(ws, agent_id, name)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn models_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "models.list" => {
+            // Additive rich model catalog (PROTOCOL §5.30); optional
+            // `providerId` (omitted or empty/whitespace → backward-compatible
+            // auggie path) and `forceRefresh` (skip the cache read, await a
+            // fresh probe).
+            let provider_id = opt_nonempty_str(params, "providerId");
+            let force_refresh = opt_bool(params, "forceRefresh").unwrap_or(false);
             let result = api
-                .sandbox_merge(ws, sandbox_id)
+                .models_list(provider_id, force_refresh)
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(result)
         }
-        "sandbox.cow.discard" => {
-            let ws = require_ws_note(params)?;
-            let sandbox_id = require_agent_id(params)?;
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn stats_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "stats.getUsage" => {
+            // Global usage-stats read behind the agentic usage-stats cards;
+            // no workspaceId. `period` is "24h" / "month" / "year"; `key`
+            // ("YYYY-MM" / "YYYY") is required for month/year and ignored for
+            // 24h; `tzOffsetMinutes` (minutes east of UTC, default 0) shifts
+            // buckets into the client's local time before grouping.
+            let period = require_str_param(params, "period")?;
+            let key = opt_str(params, "key");
+            let tz_offset_minutes = match params.get("tzOffsetMinutes") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| invalid_params("tzOffsetMinutes must be an integer"))?,
+            };
             let result = api
-                .sandbox_discard(ws, sandbox_id)
+                .stats_get_usage(period, key, tz_offset_minutes)
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(result)
         }
+        "stats.getRateHistory" => {
+            // Global per-minute token-rate history behind the HUD TOK/MIN
+            // chart (§5.39); no workspaceId. `limit` (default 60, max 1440)
+            // is the number of trailing minute samples returned.
+            let limit = match params.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| invalid_params("limit must be an integer"))?,
+                ),
+            };
+            let result = api
+                .stats_get_rate_history(limit)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(result)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn git_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "git.status" => {
             let ws = require_ws_note(params)?;
             // §5.6 extension (monorepo#2053): optional `gitRootId` scopes the
@@ -2908,14 +4296,6 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)?;
             to_result_value(&status)
-        }
-        "gitRoot.list" => {
-            // Every registered git root for a workspace (agent-registered and
-            // auto-detected) as `{ gitRoots: [...] }`, each row carrying a
-            // live-read `branch` (monorepo#2053). Missing workspace → -32602.
-            let ws = require_ws_note(params)?;
-            let r = api.git_root_list(ws).await.map_err(domain_to_rpc)?;
-            Ok(r)
         }
         "git.getConfig" => {
             let ws = require_ws_note(params)?;
@@ -3090,30 +4470,6 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
-        "repo.list" => {
-            // No params; returns `{ repos: KnownRepo[] }` with camelCase keys.
-            let r = api.repo_list().await.map_err(domain_to_rpc)?;
-            Ok(r)
-        }
-        "repo.remove" => {
-            // Delete one known-repo registry entry by path; returns
-            // `{ removed: bool }` (false when the path was not registered).
-            let path = require_str_param(params, "path")?;
-            let r = api.repo_remove(path).await.map_err(domain_to_rpc)?;
-            Ok(r)
-        }
-        "repo.warmCache" => {
-            // Opportunistic background refresh of the repo cache for one
-            // GitHub repo; returns `{ started: true, owner, repo }`
-            // immediately. A warm already in flight is rejected with the
-            // `warm-in-flight` busy error (PROTOCOL §5.6).
-            let github_url = require_str_param(params, "githubUrl")?;
-            let r = api
-                .repo_warm_cache(github_url)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
         "git.clone" => {
             let url = require_str_param(params, "url")?;
             let parent_dir = require_str_param(params, "parentDir")?;
@@ -3190,8 +4546,22 @@ async fn dispatch(
             // §5.6 extension (monorepo#2053): optional `gitRootId` scopes the
             // walk to a registered git root; an unknown/foreign id is -32602.
             let git_root_id = opt_git_root_id(params);
+            let max_bytes = git_diff_max_bytes(params)?;
+            // §5.6 "Response budget": resumes the file list a previous
+            // page cut (its trailing `{ nextToken }` entry).
+            let next_token = opt_str(params, "nextToken");
             let r = api
-                .git_diffs(ws, paths, staged, commit_hash, git_root_id)
+                .git_diffs_budgeted(
+                    ws,
+                    paths,
+                    staged,
+                    commit_hash,
+                    git_root_id,
+                    intent_core::GitDiffPage {
+                        max_bytes,
+                        next_token,
+                    },
+                )
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(r)
@@ -3230,11 +4600,35 @@ async fn dispatch(
             // §5.6 extension (monorepo#2053): optional `gitRootId` scopes the
             // read to a registered git root; an unknown/foreign id is -32602.
             let git_root_id = opt_git_root_id(params);
+            let max_bytes = bounded_read::max_bytes_param(params)?;
             let r = api
                 .git_show_file(ws, file_path, git_ref, git_root_id)
                 .await
                 .map_err(domain_to_rpc)?;
-            Ok(r)
+            match r.get("content").and_then(Value::as_str) {
+                Some(text) => bounded_read::bound_text(
+                    "git.showFile",
+                    "git.showFileChunk",
+                    text.to_string(),
+                    max_bytes,
+                    |content| json!({ "content": content }),
+                ),
+                None => Ok(r),
+            }
+        }
+        "git.showFileChunk" => {
+            // One offset window of the blob `git.showFile` reads (same
+            // path/ref/root rules), as base64; sent over a transfer
+            // connection when `git.showFile` reports `truncated`.
+            let ws = require_ws_note(params)?;
+            let file_path = require_str_param(params, "filePath")?;
+            let git_ref = require_str_param(params, "ref")?;
+            let git_root_id = opt_git_root_id(params);
+            let offset = require_u64(params, "offset")?;
+            let length = require_u64(params, "length")?;
+            api.git_show_file_chunk(ws, file_path, git_ref, git_root_id, offset, length)
+                .await
+                .map_err(domain_to_rpc)
         }
         "git.numstat" => {
             // §5.6 extension: per-file additions/deletions for a workspace's
@@ -3269,8 +4663,20 @@ async fn dispatch(
             }
             let target_ref = opt_nonempty_str(params, "targetRef");
             let paths = opt_str_array(params, "paths");
+            let max_bytes = git_diff_max_bytes(params)?;
+            let next_token = opt_str(params, "nextToken");
             let r = api
-                .git_branch_diff(ws, base_ref, base_sha, target_ref, paths)
+                .git_branch_diff_budgeted(
+                    ws,
+                    base_ref,
+                    base_sha,
+                    target_ref,
+                    paths,
+                    intent_core::GitDiffPage {
+                        max_bytes,
+                        next_token,
+                    },
+                )
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(r)
@@ -3287,6 +4693,68 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn git_root_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "gitRoot.list" => {
+            // Every registered git root for a workspace (agent-registered and
+            // auto-detected) as `{ gitRoots: [...] }`, each row carrying a
+            // live-read `branch` (monorepo#2053). Missing workspace → -32602.
+            let ws = require_ws_note(params)?;
+            let r = api.git_root_list(ws).await.map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn repo_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "repo.list" => {
+            // No params; returns `{ repos: KnownRepo[] }` with camelCase keys.
+            let r = api.repo_list().await.map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        "repo.remove" => {
+            // Delete one known-repo registry entry by path; returns
+            // `{ removed: bool }` (false when the path was not registered).
+            let path = require_str_param(params, "path")?;
+            let r = api.repo_remove(path).await.map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        "repo.warmCache" => {
+            // Opportunistic background refresh of the repo cache for one
+            // GitHub repo; returns `{ started: true, owner, repo }`
+            // immediately. A warm already in flight is rejected with the
+            // `warm-in-flight` busy error (PROTOCOL §5.6).
+            let github_url = require_str_param(params, "githubUrl")?;
+            let r = api
+                .repo_warm_cache(github_url)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(r)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn pr_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "pr.refresh" => {
             let ws = require_ws_note(params)?;
             let automatic = opt_bool_strict(params, "automatic")?.unwrap_or(false);
@@ -3298,6 +4766,16 @@ async fn dispatch(
             .map_err(workspace_err)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn github_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // `github.*` explicit-addressing surface (PROTOCOL §5.27): every data
         // method takes `(owner, repo[, number])` rather than resolving from the
         // workspace. Optional `workspaceId` is routing metadata and must not
@@ -3658,51 +5136,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(r)
         }
-        // `sourceControl.identityProof.*` (protocol 10.8): the
-        // provider-generic form of the pair above — `provider` required
-        // (`github` | `gitlab`), `host` optional and gitlab-only, parsed
-        // strictly like the `sourceControl.*` auth methods; `proofId` is the
-        // gist id / snippet id `create` answered.
-        "sourceControl.identityProof.create" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let nonce = require_str_param(params, "nonce")?;
-            let host_label = require_str_param(params, "hostLabel")?;
-            let r = api
-                .source_control_identity_proof_create(
-                    provider,
-                    host,
-                    nonce,
-                    host_label,
-                    opt_str_strict(params, "purpose")?,
-                    params
-                        .get("expectedIdentity")
-                        .filter(|v| !v.is_null())
-                        .map(|v| {
-                            serde_json::from_value(v.clone())
-                                .map_err(|_| invalid_params("invalid expectedIdentity"))
-                        })
-                        .transpose()?,
-                )
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
-        "sourceControl.identityProof.delete" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let proof_id = require_str_param(params, "proofId")?;
-            let r = api
-                .source_control_identity_proof_delete(
-                    provider,
-                    host,
-                    proof_id,
-                    opt_str_strict(params, "purpose")?,
-                )
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn identity_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // Provider-generic auth (§5.27 "Provider-generic auth —
         // `sourceControl.*`", v10.5): `provider` is required on every method
         // (`github` | `gitlab`), `host` is optional and gitlab-only; both are
@@ -3757,129 +5200,16 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
-        // `host` names the forge, never an intentd routing destination.
-        // Optional `workspaceId` leaves provider/host credential selection intact.
-        "sourceControl.checkout.capture" => {
-            let query = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(e.to_string()))?;
-            let result = api
-                .repository_checkout_capture(query)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!(result))
-        }
-        "sourceControl.checkout.projects" => {
-            let query = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(e.to_string()))?;
-            let result = api
-                .repository_checkout_projects(query)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!(result))
-        }
-        "sourceControl.checkout.project" => {
-            let query = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(e.to_string()))?;
-            let result = api
-                .repository_checkout_project(query)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!(result))
-        }
-        "sourceControl.checkout.branches" => {
-            let query = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(e.to_string()))?;
-            let result = api
-                .repository_checkout_branches(query)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!(result))
-        }
-        "sourceControl.checkout.repoConfig" => {
-            let query = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(e.to_string()))?;
-            let result = api
-                .repository_checkout_repo_config(query)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!(result))
-        }
-        "sourceControl.checkout.warm" => {
-            let query = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(e.to_string()))?;
-            let result = api
-                .repository_checkout_warm(query)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!(result))
-        }
-        "sourceControl.checkout.release" => {
-            let query = serde_json::from_value(Value::Object(params.clone()))
-                .map_err(|e| invalid_params(e.to_string()))?;
-            let result = api
-                .repository_checkout_release(query)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(json!(result))
-        }
-        "sourceControl.authStatus" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
-            let r = api
-                .source_control_auth_status_for_instance(provider, host, instance_base_url)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
-        "sourceControl.connect" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
-            let method = opt_str_strict(params, "method")?;
-            let token = opt_str_strict(params, "token")?;
-            let r = api
-                .source_control_connect_for_instance(
-                    provider,
-                    host,
-                    method,
-                    token,
-                    instance_base_url,
-                )
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
-        "sourceControl.cancelAuth" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
-            let r = api
-                .source_control_cancel_auth_for_instance(provider, host, instance_base_url)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
-        "sourceControl.revoke" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
-            let r = api
-                .source_control_revoke_for_instance(provider, host, instance_base_url)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
-        "sourceControl.getUser" => {
-            let provider = require_str_param(params, "provider")?;
-            let host = opt_str_strict(params, "host")?;
-            let instance_base_url = opt_str_strict(params, "instanceBaseUrl")?;
-            let r = api
-                .source_control_get_user_for_instance(provider, host, instance_base_url)
-                .await
-                .map_err(domain_to_rpc)?;
-            Ok(r)
-        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn principal_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    _params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // `principal.me` (multiplayer w1): the principal this connection was
         // bound to at admission; no params. Fails when no caller is bound.
         "principal.me" => {
@@ -3900,6 +5230,31 @@ async fn dispatch(
             let r = api.principal_revoke_self().await.map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn push_methods(api: &dyn WorkspaceApi, method: &str) -> Result<Value, RpcErr> {
+    // Push relay linking (§5.58): self-directed, no params. Owner and host
+    // members only (services refuse guests and agents).
+    match method {
+        "push.createLink" => match api.push_create_link().await {
+            Ok(v) => Ok(v),
+            Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
+            Err(e) => Err(domain_to_rpc(e)),
+        },
+        "push.revokeLink" => api.push_revoke_link().await.map_err(domain_to_rpc),
+        "push.status" => api.push_status().await.map_err(domain_to_rpc),
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn presence_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // `presence.snapshot` (multiplayer w5): the current `presence:changed`
         // roster of a member workspace, on demand. Member+; a non-member is
         // `-32602 not-found` like any other membership-narrowed read.
@@ -3908,6 +5263,16 @@ async fn dispatch(
             let r = api.presence_snapshot(id).await.map_err(workspace_err)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn linear_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // `linear.*` (§5.28) uses leaf-configured credentials. Optional
         // `workspaceId` is routing metadata only; it never selects credentials. A key
         // that is absent or fails the `viewer` probe ("not configured") and any
@@ -4006,6 +5371,16 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn sentry_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // `sentry.*` (§5.29) accepts optional routing-only `workspaceId`;
         // explicit issue/project selectors and leaf credentials are unchanged. A
         // credential pair that is absent or fails the org probe ("not
@@ -4078,6 +5453,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn file_tracking_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "file-tracking.getChanges" => {
             let ws = require_ws_note(params)?;
             let filter = opt_value(params, "filter");
@@ -4126,6 +5511,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn metrics_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "metrics.getAgentStats" => {
             let agent_id = require_str_param(params, "agentId")?;
             let r = api
@@ -4134,6 +5529,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn settings_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "settings.list" => {
             // Daemon-wide storage; optional routing context does not scope settings.
             // Sensitive values are redacted.
@@ -4167,13 +5572,33 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn system_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    _params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "system.capabilities" => {
             // Machine-level capabilities; optional workspaceId is routing-only (§5.7).
             // Router method (unlike the system.* control fast-path): the
-            // cowSupported probe lives in the service layer's aggregate cache.
+            // capability map is built by the service layer.
             let r = api.system_capabilities().await.map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn debug_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "debug.sampleStacks" => {
             // Point-in-time sample of the daemon's own thread stacks
             // (PROTOCOL §5.43, monorepo#1755); no workspaceId — the daemon
@@ -4198,6 +5623,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn providers_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "providers.catalog" => {
             // The static provider registry (monorepo#928); no params, no
             // workspaceId — the registry is compiled-in daemon data.
@@ -4231,6 +5666,20 @@ async fn dispatch(
             .provider_profiles_reorder(Value::Object(params.clone()))
             .await
             .map_err(domain_to_rpc),
+        "providers.profiles.updateDefault" => api
+            .provider_profiles_update_default(Value::Object(params.clone()))
+            .await
+            .map_err(domain_to_rpc),
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn unsloth_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    _params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "unsloth.status" => {
             // Observe the daemon-managed singleton Unsloth server
             // (monorepo#878); no workspaceId — the server is daemon-global.
@@ -4243,6 +5692,16 @@ async fn dispatch(
             let r = api.unsloth_stop().await.map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn voice_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "voice.transcribe" => {
             // Daemon-owned and global: no required `workspaceId`. `audio`
             // (base64) is required; the service layer validates shape/size,
@@ -4271,6 +5730,16 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn accept_changes_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "accept-changes.getStatus" => {
             let ws = require_ws_note(params)?;
             let r = api
@@ -4356,6 +5825,16 @@ async fn dispatch(
                 .map_err(domain_to_rpc)?;
             Ok(r)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn search_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "search.inFiles" => {
             let ws = require_ws_note(params)?;
             let query = require_str_param(params, "query")?;
@@ -4435,6 +5914,7 @@ async fn dispatch(
             };
             let include_archived = opt_bool_strict(params, "includeArchived")?.unwrap_or(true);
             let request_id = opt_str_strict(params, "requestId")?;
+            let next_token = opt_str_strict(params, "nextToken")?;
             api.search_notes(
                 query,
                 workspace_id.map(WorkspaceId::from),
@@ -4442,6 +5922,7 @@ async fn dispatch(
                 limit,
                 include_archived,
                 request_id,
+                next_token,
             )
             .await
             .map_err(domain_to_rpc)
@@ -4457,6 +5938,16 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn terminal_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "terminal.create" => {
             let ws = require_ws_note(params)?;
             let cols = opt_dim(params, "cols", 80);
@@ -4508,12 +5999,34 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn file_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "file.read" => {
             let ws = require_ws_note(params)?;
             let path = require_str_param(params, "path")?;
-            api.file_read(ws, path, None, opt_git_root_id(params))
+            let max_bytes = bounded_read::max_bytes_param(params)?;
+            let content = api
+                .file_read(ws, path, None, opt_git_root_id(params))
                 .await
-                .map_err(domain_to_rpc)
+                .map_err(domain_to_rpc)?;
+            match content {
+                Value::String(text) => bounded_read::bound_text(
+                    "file.read",
+                    "file.readChunk",
+                    text,
+                    max_bytes,
+                    Value::String,
+                ),
+                other => Ok(other),
+            }
         }
         "file.readChunk" => {
             let ws = require_ws_note(params)?;
@@ -4649,6 +6162,16 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn primitive_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "primitive.addReference" => {
             let ws = require_ws_note(params)?;
             let note_id = require_note_id(params)?;
@@ -4689,19 +6212,26 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn cross_workspace_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "crossWorkspace.listSiblings" => {
             let ws = require_ws_note(params)?;
-            api.cross_workspace_list_siblings(ws)
+            let include_retired = opt_bool_if_present(params, "includeRetired")?.unwrap_or(false);
+            api.cross_workspace_list_siblings(ws, include_retired)
                 .await
                 .map_err(domain_to_rpc)
         }
+        // Boxed off `dispatch`'s debug poll frame (see `crate::stack_frame`).
         "crossWorkspace.readNote" => {
-            let ws = require_ws_note(params)?;
-            let target = require_str_param(params, "targetWorkspaceId").map(WorkspaceId::from)?;
-            let note_id = require_note_id(params)?;
-            api.cross_workspace_read_note(ws, target, note_id)
-                .await
-                .map_err(domain_to_rpc)
+            crate::stack_frame::boxed_await(|| bounded_cross_workspace_read_note(api, params)).await
         }
         "crossWorkspace.listNotes" => {
             let ws = require_ws_note(params)?;
@@ -4710,18 +6240,23 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn script_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "script.list" => {
             let ws = require_ws_note(params)?;
             api.script_list_view(ws, Value::Object(params.clone()))
                 .await
                 .map_err(domain_to_rpc)
         }
-        "script.get" => {
-            let ws = require_ws_note(params)?;
-            api.script_get(ws, require_str_param(params, "scriptId")?)
-                .await
-                .map_err(domain_to_rpc)
-        }
+        "script.get" => crate::stack_frame::boxed_await(|| bounded_script_get(params, api)).await,
         "script.create" => {
             let ws = require_ws_note(params)?;
             let create = parse_script_create(params)?;
@@ -4750,40 +6285,89 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
-        "scriptMonitor.list" => {
+        "script.start" | "script.stop" | "script.restart" | "script.output" | "script.status"
+        | "script.run"
+            if params.contains_key("remoteAgentId") =>
+        {
+            // A remote agent's machine run (`remoteScripts: 1`): status,
+            // output, stop and restart of an existing run; start and run
+            // are the remote agent's own. Guests keep the home run's narrow
+            // parameter set, plus the run's `remoteAgentId`.
+            if matches!(
+                intent_core::current_caller(),
+                Some(intent_core::Caller::Wire {
+                    host_role: intent_core::HostRole::Guest,
+                    ..
+                })
+            ) && params.keys().any(|k| {
+                !(["workspaceId", "scriptId", "remoteAgentId"].contains(&k.as_str())
+                    || (method == "script.output" && k == "maxLines"))
+            }) {
+                return Err(invalid_params(
+                    "saved script operations accept only workspaceId, scriptId and remoteAgentId",
+                ));
+            }
             let ws = require_ws_note(params)?;
-            let agent = params
-                .get("agentId")
-                .map(|_| require_str_param(params, "agentId").map(intent_core::AgentId::from))
-                .transpose()?;
-            api.script_monitor_list_view(ws, agent, Value::Object(params.clone()))
-                .await
-                .map_err(domain_to_rpc)
-        }
-        "scriptMonitor.get" => {
-            let ws = require_ws_note(params)?;
-            api.script_monitor_get(ws, require_str_param(params, "monitorId")?, None)
-                .await
-                .map_err(domain_to_rpc)
-        }
-        "scriptMonitor.cancel" | "scriptMonitor.cancelRun" => {
-            let ws = require_ws_note(params)?;
-            let id = require_str_param(params, "monitorId")?;
-            api.script_monitor_cancel(ws, id, None, method == "scriptMonitor.cancelRun")
+            require_str_param(params, "scriptId")?;
+            require_str_param(params, "remoteAgentId")?;
+            let method = method.trim_start_matches("script.").to_owned();
+            api.script_machine_run(ws, method, Value::Object(params.clone()))
                 .await
                 .map_err(domain_to_rpc)
         }
         "script.start" => {
+            if matches!(
+                intent_core::current_caller(),
+                Some(intent_core::Caller::Wire {
+                    host_role: intent_core::HostRole::Guest,
+                    ..
+                })
+            ) && params
+                .keys()
+                .any(|k| !["workspaceId", "scriptId"].contains(&k.as_str()))
+            {
+                return Err(invalid_params(
+                    "saved script operations accept only workspaceId and scriptId",
+                ));
+            }
             let ws = require_ws_note(params)?;
             let script_id = require_str_param(params, "scriptId")?;
             api.script_start(ws, script_id).await.map_err(domain_to_rpc)
         }
         "script.stop" => {
+            if matches!(
+                intent_core::current_caller(),
+                Some(intent_core::Caller::Wire {
+                    host_role: intent_core::HostRole::Guest,
+                    ..
+                })
+            ) && params
+                .keys()
+                .any(|k| !["workspaceId", "scriptId"].contains(&k.as_str()))
+            {
+                return Err(invalid_params(
+                    "saved script operations accept only workspaceId and scriptId",
+                ));
+            }
             let ws = require_ws_note(params)?;
             let script_id = require_str_param(params, "scriptId")?;
             api.script_stop(ws, script_id).await.map_err(domain_to_rpc)
         }
         "script.restart" => {
+            if matches!(
+                intent_core::current_caller(),
+                Some(intent_core::Caller::Wire {
+                    host_role: intent_core::HostRole::Guest,
+                    ..
+                })
+            ) && params
+                .keys()
+                .any(|k| !["workspaceId", "scriptId"].contains(&k.as_str()))
+            {
+                return Err(invalid_params(
+                    "saved script operations accept only workspaceId and scriptId",
+                ));
+            }
             let ws = require_ws_note(params)?;
             let script_id = require_str_param(params, "scriptId")?;
             api.script_restart(ws, script_id)
@@ -4808,6 +6392,26 @@ async fn dispatch(
                 .map_err(domain_to_rpc)
         }
         "script.run" => {
+            if matches!(
+                intent_core::current_caller(),
+                Some(intent_core::Caller::Wire {
+                    host_role: intent_core::HostRole::Guest,
+                    ..
+                })
+            ) && params.keys().any(|k| {
+                ![
+                    "workspaceId",
+                    "scriptId",
+                    "maxLines",
+                    "timeoutSeconds",
+                    "timeout",
+                ]
+                .contains(&k.as_str())
+            }) {
+                return Err(invalid_params(
+                    "saved script run accepts only IDs and output/timeout options",
+                ));
+            }
             let ws = require_ws_note(params)?;
             let script_id = require_str_param(params, "scriptId")?;
             let max_lines = opt_int(params, "maxLines");
@@ -4818,6 +6422,49 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn script_monitor_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "scriptMonitor.list" => {
+            let ws = require_ws_note(params)?;
+            let agent = params
+                .get("agentId")
+                .map(|_| require_str_param(params, "agentId").map(intent_core::AgentId::from))
+                .transpose()?;
+            api.script_monitor_list_view(ws, agent, Value::Object(params.clone()))
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "scriptMonitor.get" => {
+            let ws = require_ws_note(params)?;
+            api.script_monitor_get(ws, require_str_param(params, "monitorId")?, None)
+                .await
+                .map_err(domain_to_rpc)
+        }
+        "scriptMonitor.cancel" | "scriptMonitor.cancelRun" => {
+            let ws = require_ws_note(params)?;
+            let id = require_str_param(params, "monitorId")?;
+            api.script_monitor_cancel(ws, id, None, method == "scriptMonitor.cancelRun")
+                .await
+                .map_err(domain_to_rpc)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn hook_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // Background hooks (§6.8): the FE reads and manages hooks; there is
         // NO wire `hook.schedule` — hooks are agent-authored via the
         // `ws.hook.schedule` MCP binding only. An unknown/foreign `hookId`
@@ -4826,8 +6473,9 @@ async fn dispatch(
             let ws = require_ws_note(params)?;
             // Active hooks only by default; `includeRetired` appends the
             // terminal rows as a light projection (no code/lastState/lastLogs).
-            let include_retired = opt_bool(params, "includeRetired").unwrap_or(false);
-            api.hook_list(ws, None, include_retired)
+            // Paged: `limit?` (1–200, default 100), `cursor?`, plus a byte
+            // budget per page; `nextCursor` while more rows follow.
+            api.hook_list_page(ws, Value::Object(params.clone()))
                 .await
                 .map_err(domain_to_rpc)
         }
@@ -4847,6 +6495,16 @@ async fn dispatch(
                 .await
                 .map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn pr_monitor_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         // Centralized PR monitors (§6.9): the FE reads, cancels and flushes
         // monitors; there is NO wire registration method — monitors are
         // agent-owned via the `ws.pr.monitor` MCP binding only.
@@ -4875,11 +6533,22 @@ async fn dispatch(
             .await
             .map_err(domain_to_rpc)
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn rules_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "rules.list" => {
             // Optional workspaceId: present → include the workspace's read-only
             // rule files; omitted → global user-override set only.
             let workspace_id = opt_workspace_id(params);
-            api.rules_list(workspace_id).await.map_err(domain_to_rpc)
+            let listed = api.rules_list(workspace_id).await.map_err(domain_to_rpc)?;
+            catalog_lists::page_rules_list(listed, params)
         }
         "rules.get" => {
             let ws = require_ws_note(params)?;
@@ -4898,6 +6567,16 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn specialist_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "specialist.list" => {
             let workspace_path = if opt_bool_strict(params, "includeProject")?.unwrap_or(false) {
                 let workspace = api
@@ -4910,7 +6589,7 @@ async fn dispatch(
             };
             let provider = opt_str(params, "provider");
             match api.specialist_list(workspace_path, provider).await {
-                Ok(v) => Ok(v),
+                Ok(v) => catalog_lists::page_specialist_list(v, params),
                 // Unknown provider → -32602 with the raw message.
                 Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
                 Err(e) => Err(domain_to_rpc(e)),
@@ -4965,14 +6644,47 @@ async fn dispatch(
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
-        "skill.list" => {
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn skill_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "skill.list" if params.get("agentId").is_some_and(|v| !v.is_null()) => {
             let ws_id = require_workspace_id(params)?;
-            match api.skill_list(ws_id).await {
-                Ok(v) => Ok(v),
+            let agent_id = require_agent_id(params)?;
+            match api
+                .skill_list_for_agent(ws_id.clone(), agent_id.clone())
+                .await
+            {
+                Ok(v) => catalog_lists::page_agent_skill_list(v, params, &ws_id, &agent_id),
+                Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
                 Err(Error::NotFound(m)) => Err(not_found(m)),
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }
+        "skill.list" => {
+            let ws_id = require_workspace_id(params)?;
+            match api.skill_list(ws_id.clone()).await {
+                Ok(v) => catalog_lists::page_skill_list(v, params, &ws_id),
+                Err(Error::NotFound(m)) => Err(not_found(m)),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn mcp_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
         "mcp.servers.list" => {
             // Global (no required scope); optional workspaceId per PROTOCOL §5.22.
             let workspace_id = opt_workspace_id(params);
@@ -5101,6 +6813,41 @@ async fn dispatch(
     }
 }
 
+async fn plugin_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "plugin.list" => api.plugin_list().await.map_err(domain_to_rpc),
+        "plugin.install" => {
+            let source = require_str_param(params, "source")?;
+            plugin_result(api.plugin_install(source).await)
+        }
+        "plugin.update" => {
+            let name = require_str_param(params, "name")?;
+            plugin_result(api.plugin_update(name).await)
+        }
+        "plugin.uninstall" => {
+            let name = require_str_param(params, "name")?;
+            let keep_data = params
+                .get("keepData")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            plugin_result(api.plugin_uninstall(name, keep_data).await)
+        }
+        "plugin.toggle" => {
+            let name = require_str_param(params, "name")?;
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| invalid_params("enabled is required"))?;
+            plugin_result(api.plugin_toggle(name, enabled).await)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
 /// Extract a required `workspaceId` for `note.*` methods, matching the TS
 /// message `workspaceId is required` (distinct from the `workspace.*` wording).
 fn require_ws_note(params: &Map<String, Value>) -> Result<WorkspaceId, RpcErr> {
@@ -5153,7 +6900,9 @@ fn strip_sender_attribution(message_metadata: Option<Value>) -> Option<Value> {
         Some(Value::Object(mut obj)) => {
             obj.remove("fromAgentId");
             obj.remove("fromAgentName");
-            Some(Value::Object(obj))
+            let mut md = Value::Object(obj);
+            intent_core::script_monitor::strip_machine_wake_markers(&mut md);
+            Some(md)
         }
         other => other,
     }
@@ -5222,6 +6971,47 @@ fn require_wire_id(params: &Map<String, Value>, name: &str) -> Result<String, Rp
         _ => Err(invalid_params(format!(
             "{name} must be a nonempty string of at most 256 bytes without control characters"
         ))),
+    }
+}
+
+/// `remoteMachines.<method>` with the request's params object.
+async fn remote_machines(
+    api: &dyn WorkspaceApi,
+    method: &'static str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    api.remote_machines(method, Value::Object(params.clone()))
+        .await
+        .map_err(domain_to_rpc)
+}
+
+/// `cloudMachines.<method>` with the request's params object.
+async fn cloud_machines(
+    api: &dyn WorkspaceApi,
+    method: &'static str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    api.cloud_machines(method, Value::Object(params.clone()))
+        .await
+        .map_err(domain_to_rpc)
+}
+
+async fn remote_link_traffic(
+    api: &dyn WorkspaceApi,
+    method: &'static str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    api.remote_link_traffic(method, Value::Object(params.clone()))
+        .await
+        .map_err(domain_to_rpc)
+}
+
+fn plugin_result(result: intent_core::Result<Value>) -> Result<Value, RpcErr> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
+        Err(Error::NotFound(m)) => Err(not_found(m)),
+        Err(e) => Err(domain_to_rpc(e)),
     }
 }
 
@@ -5481,6 +7271,12 @@ fn strict_opt_str_array(
 /// Build [`ScriptCreateParams`] from `script.create` params: `name`, `command`,
 /// and `mode` (`service`|`command`) are required; the rest are optional.
 fn parse_script_create(params: &Map<String, Value>) -> Result<ScriptCreateParams, RpcErr> {
+    // `remoteAuthor` is daemon-owned (`remoteScripts: 1`), never a param.
+    if params.contains_key("remoteAuthor") {
+        return Err(invalid_params(
+            "remote-script-author-readonly: remoteAuthor is set by the backend",
+        ));
+    }
     let name = require_str_param(params, "name")?;
     let command = require_str_param(params, "command")?;
     let mode = match require_str_param(params, "mode")?.as_str() {
@@ -5526,6 +7322,17 @@ fn opt_bool_strict(params: &Map<String, Value>, name: &str) -> Result<Option<boo
     }
 }
 
+/// Stricter than [`opt_bool_strict`]: only an ABSENT key is `None`; a
+/// supplied `null` or any other non-boolean is `-32602`. Used for
+/// `includeRetired` (PROTOCOL §5.1), where only omission means `false`.
+fn opt_bool_if_present(params: &Map<String, Value>, name: &str) -> Result<Option<bool>, RpcErr> {
+    match params.get(name) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(invalid_params(format!("{name} must be a boolean"))),
+    }
+}
+
 /// Like [`opt_str`] but strict: absent/null → `None`, a string →
 /// `Some(..)`, anything else → `-32602`. Used where silently dropping a
 /// non-string would change semantics (e.g. an attachment `idempotencyKey`,
@@ -5549,6 +7356,25 @@ fn opt_string_map(
             .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
             .collect()
     })
+}
+
+/// Paging params of a bounded list read (`limit?`, `nextToken?`, §5.1 /
+/// §5.5): `limit` must be an integer and `nextToken` a string or `null`
+/// (`-32602` otherwise); defaults and range clamping are the service's.
+fn list_page_params(params: &Map<String, Value>) -> Result<(Option<i64>, Option<String>), RpcErr> {
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| invalid_params("limit must be an integer"))?,
+        ),
+    };
+    let next_token = match params.get("nextToken") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(invalid_params("nextToken must be a string")),
+    };
+    Ok((limit, next_token))
 }
 
 /// Optional integer param from a JSON number (absent/non-number → `None`).
@@ -6001,5 +7827,16 @@ mod response_profile_tests {
     }
 }
 
+mod catalog_lists;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod blank_model_tests;
+
+#[cfg(test)]
+mod dispatch_stack_tests;
+
+mod bounded_read;
+pub use bounded_read::REFUSE_OVER_CAP_WITHOUT_MAX_BYTES;

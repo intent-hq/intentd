@@ -29,6 +29,12 @@
 //! - **grok** — `grok models` parsed via
 //!   [`intent_providers::parse_grok_models_command_output`] (the exit code is
 //!   never trusted).
+//! - **cursor** — `cursor-agent models` parsed via
+//!   [`intent_providers::cursor::parse_cursor_models_command_output`]: model
+//!   rows ⇒ `true`, the explicit "Authentication required" error ⇒ `false`,
+//!   else unknown. Covers a stored login and `CURSOR_API_KEY` alike (the
+//!   stored login wins when both exist) and, unlike an ACP probe, starts no
+//!   chat in the user's Cursor history.
 //! - **pi** — ACP probe via the pinned pi-acp npx adapter, gated on the `pi`
 //!   CLI being installed: non-empty model list ⇒ `true`; an empty list or an
 //!   auth-required error ⇒ `false`; else unknown.
@@ -68,6 +74,7 @@ pub(crate) const AUTH_PROBE_PROVIDERS: &[&str] = &[
     "grok",
     "pi",
     "antigravity",
+    "cursor",
 ];
 
 /// Timeout for one CLI auth probe (`auth status` / `login status` /
@@ -103,7 +110,7 @@ pub enum CliAuthProbe {
 impl CliAuthProbe {
     /// The wire mapping for `host.providerAuthStatus`:
     /// `authenticated: true | false | null`.
-    fn auth_status(self) -> Option<bool> {
+    pub(crate) fn auth_status(self) -> Option<bool> {
         match self {
             CliAuthProbe::Authenticated => Some(true),
             CliAuthProbe::NotAuthenticated => Some(false),
@@ -158,6 +165,10 @@ impl AuthIdentity {
 struct AuthVerdict {
     authenticated: Option<bool>,
     identity: Option<AuthIdentity>,
+    /// Optional human-readable status text for the wire entry
+    /// (`statusNote`). Cursor only: says the stored login is in use when
+    /// `CURSOR_API_KEY` is also set.
+    status_note: Option<String>,
 }
 
 impl AuthVerdict {
@@ -167,6 +178,7 @@ impl AuthVerdict {
         Self {
             authenticated,
             identity: None,
+            status_note: None,
         }
     }
 }
@@ -199,19 +211,65 @@ pub async fn check_provider_auth_cli(
     check_provider_auth_cli_in(provider_id, program, auth_check_args, None).await
 }
 
+/// The login-shell credential capture a profile-less launch gap-fills
+/// (`intent_acp` `build_command`). The first capture can block on the
+/// login shell, so it runs off the async executor; a failure is empty.
+async fn captured_credential_env() -> &'static std::collections::BTreeMap<String, String> {
+    static EMPTY: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    tokio::task::spawn_blocking(intent_core::path_utils::login_shell_credential_env)
+        .await
+        .unwrap_or(&EMPTY)
+}
+
+/// Gap-fill `captured` into a probe the way a profile-less launch does:
+/// a variable the daemon's own environment sets is never overridden.
+/// SECURITY: the values are secrets — never log them.
+fn gap_fill_credentials(
+    cmd: &mut tokio::process::Command,
+    captured: &std::collections::BTreeMap<String, String>,
+) {
+    for (key, value) in captured {
+        if std::env::var_os(key).is_none() {
+            cmd.env(key, value);
+        }
+    }
+}
+
 /// [`check_provider_auth_cli`], optionally under a resolved installed
 /// context (a named profile): the probe then runs with exactly that
-/// context's environment, as its launches do.
+/// context's environment, as its launches do. Without one it runs with the
+/// environment a profile-less launch gets: the daemon's own, gap-filled
+/// with the captured login-shell credentials.
 async fn check_provider_auth_cli_in(
     provider_id: &str,
     program: &OsStr,
     auth_check_args: &[&str],
     context: Option<&crate::installed_cli::InstalledContext>,
 ) -> CliAuthProbe {
+    let captured = if context.is_none() && provider_id != "claude-code" {
+        captured_credential_env().await
+    } else {
+        static EMPTY: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        &EMPTY
+    };
+    check_provider_auth_cli_with(provider_id, program, auth_check_args, context, captured).await
+}
+
+/// [`check_provider_auth_cli_in`] with the captured credentials given
+/// (the test seam). claude-code applies its own allow-listed merge.
+async fn check_provider_auth_cli_with(
+    provider_id: &str,
+    program: &OsStr,
+    auth_check_args: &[&str],
+    context: Option<&crate::installed_cli::InstalledContext>,
+    captured: &std::collections::BTreeMap<String, String>,
+) -> CliAuthProbe {
     let probe_command = |program: &OsStr| {
         let mut cmd = probe_command(program);
-        if let Some(context) = context {
-            context.apply(&mut cmd);
+        match context {
+            Some(context) => context.apply(&mut cmd),
+            None => gap_fill_credentials(&mut cmd, captured),
         }
         cmd
     };
@@ -240,6 +298,19 @@ async fn check_provider_auth_cli_in(
                 }
                 Ok(Err(_)) => CliAuthProbe::Failed,
                 Err(_) => CliAuthProbe::TimedOut,
+            }
+        }
+        "cursor" => {
+            let mut cmd = probe_command(program);
+            cmd.args(auth_check_args);
+            match crate::cursor_cli::run_cursor_cli(cmd, CLI_AUTH_TIMEOUT).await {
+                Some(output) if could_not_run(output.status) => CliAuthProbe::Failed,
+                Some(output) => cursor_probe_outcome(
+                    &String::from_utf8_lossy(&output.stdout),
+                    &String::from_utf8_lossy(&output.stderr),
+                    output.status.success(),
+                ),
+                None => CliAuthProbe::TimedOut,
             }
         }
         "opencode" => {
@@ -453,6 +524,54 @@ fn grok_probe_outcome(
     }
 }
 
+/// Map one `cursor-agent models` run to a probe outcome. Never log the
+/// output: it lists the account's models.
+fn cursor_probe_outcome(stdout: &str, stderr: &str, exit_success: bool) -> CliAuthProbe {
+    let parsed =
+        intent_providers::cursor::parse_cursor_models_command_output(stdout, stderr, exit_success);
+    match parsed.authenticated {
+        Some(true) => CliAuthProbe::Authenticated,
+        Some(false) => CliAuthProbe::NotAuthenticated,
+        None if exit_success => CliAuthProbe::StatusUnknown,
+        None => CliAuthProbe::Failed,
+    }
+}
+
+/// Signed-in Cursor status text when both credentials exist.
+pub(crate) const CURSOR_STORED_LOGIN_IN_USE_NOTE: &str =
+    "Using the stored Cursor login. CURSOR_API_KEY is also set; Cursor uses the stored login while it exists.";
+
+/// The Cursor `statusNote` for a signed-in account: when `CURSOR_API_KEY`
+/// reaches the CLI (daemon env or captured login-shell env) and `cursor-agent
+/// status --format json` reports a stored access token, say the stored login
+/// is in use. Any probe failure omits the note.
+async fn cursor_stored_login_note(program: &OsStr) -> Option<String> {
+    let captured = captured_credential_env().await;
+    let key_present = std::env::var_os("CURSOR_API_KEY").is_some_and(|v| !v.is_empty())
+        || captured
+            .get("CURSOR_API_KEY")
+            .is_some_and(|v| !v.is_empty());
+    if !key_present {
+        return None;
+    }
+    let mut cmd = probe_command(program);
+    gap_fill_credentials(&mut cmd, captured);
+    cmd.args(["status", "--format", "json"]);
+    let output = crate::cursor_cli::run_cursor_cli(cmd, CLI_AUTH_TIMEOUT).await?;
+    cursor_status_note(true, &String::from_utf8_lossy(&output.stdout))
+}
+
+/// Pure seam for [`cursor_stored_login_note`]: a note only when the key is
+/// present and the status JSON reports a stored access token. Never log the
+/// payload (it carries the account email).
+fn cursor_status_note(key_present: bool, status_json: &str) -> Option<String> {
+    let stored = serde_json::from_str::<Value>(&intent_core::ansi::strip_ansi(status_json))
+        .ok()?
+        .get("hasAccessToken")
+        .and_then(Value::as_bool)?;
+    (key_present && stored).then(|| CURSOR_STORED_LOGIN_IN_USE_NOTE.to_string())
+}
+
 /// Timeout for the opencode readiness probe (`opencode models` can be slower
 /// than a simple auth-file read; parity with the FE's 10s budget).
 const OPENCODE_READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -508,6 +627,33 @@ async fn probe_provider(
         .as_ref()
         .map_or(program, |c| c.runtime.path().as_os_str().to_owned());
     match provider_id {
+        "cursor" => {
+            let args = intent_providers::find_provider(provider_id)
+                .and_then(|cfg| cfg.auth_check_args)
+                .unwrap_or_default();
+            let authenticated = check_provider_auth_cli_in(provider_id, &program, args, None)
+                .await
+                .auth_status();
+            let status_note = if authenticated == Some(true) {
+                cursor_stored_login_note(&program).await
+            } else {
+                None
+            };
+            AuthVerdict {
+                authenticated,
+                identity: None,
+                status_note,
+            }
+        }
+        // The adapter signs a Codex API key profile in at launch, so a
+        // `login status` before the first launch says nothing about the key.
+        "codex"
+            if context.as_ref().is_some_and(
+                crate::installed_cli::InstalledContext::signs_in_with_codex_api_key,
+            ) =>
+        {
+            AuthVerdict::plain(Some(true))
+        }
         "auggie" | "codex" | "opencode" | "grok" => {
             let args = intent_providers::find_provider(provider_id)
                 .and_then(|cfg| cfg.auth_check_args)
@@ -540,6 +686,7 @@ async fn probe_provider(
             AuthVerdict {
                 authenticated,
                 identity: status.identity,
+                status_note: None,
             }
         }
         "droid" => {
@@ -644,7 +791,8 @@ fn resolve_probe_binary(
         "droid" => "droid",
         "grok" => "grok",
         "pi" => "pi",
-        "antigravity" => "antigravity-acp",
+        "antigravity" => intent_providers::antigravity::COMMAND,
+        "cursor" => intent_providers::cursor::CURSOR_COMMAND,
         _ => return None,
     };
     let override_applies =
@@ -681,9 +829,14 @@ impl AuthStatusCache {
     }
 
     fn fresh(&self, provider_id: &str) -> Option<AuthVerdict> {
+        self.fresh_entry(provider_id).map(|(_, verdict)| verdict)
+    }
+
+    /// [`AuthStatusCache::fresh`] with the instant the verdict was stored.
+    fn fresh_entry(&self, provider_id: &str) -> Option<(Instant, AuthVerdict)> {
         let entries = self.entries.lock().expect("auth cache poisoned");
         let (at, verdict) = entries.get(provider_id)?;
-        (at.elapsed() < AUTH_CACHE_TTL).then(|| verdict.clone())
+        (at.elapsed() < AUTH_CACHE_TTL).then(|| (*at, verdict.clone()))
     }
 
     fn store(&self, provider_id: &str, verdict: AuthVerdict) {
@@ -754,12 +907,13 @@ impl AuthStatusCache {
     fn promote(&self, provider_id: &str) {
         let mut demotions = self.demotions.lock().expect("auth demotions poisoned");
         *demotions.entry(provider_id.to_owned()).or_insert(0) += 1;
-        let identity = self.fresh(provider_id).and_then(|verdict| verdict.identity);
+        let prior = self.fresh(provider_id);
         self.store(
             provider_id,
             AuthVerdict {
                 authenticated: Some(true),
-                identity,
+                identity: prior.as_ref().and_then(|verdict| verdict.identity.clone()),
+                status_note: prior.and_then(|verdict| verdict.status_note),
             },
         );
     }
@@ -809,6 +963,14 @@ fn auth_cache_key(provider_id: &str) -> Option<&'static str> {
     Some(intent_providers::provider_config(provider_id).id)
 }
 
+/// Whether `provider_id` is a base provider whose Default configuration can
+/// carry saved environment overrides (PROTOCOL §5.54), so its auth status
+/// and test prompt run through the services layer with that overlay.
+#[must_use]
+pub fn supports_default_overrides(provider_id: &str) -> bool {
+    crate::provider_profiles::is_default_config_ref(provider_id)
+}
+
 /// Read-only view of one provider's *fresh* cached auth verdict:
 /// `Some(false)` only when a still-fresh cache entry holds an explicit
 /// not-authenticated probe outcome; `Some(true)` for a fresh authenticated
@@ -836,17 +998,26 @@ pub(crate) fn not_authenticated_message(provider_id: &str) -> String {
     let display = intent_providers::provider_config(provider_id).display_name;
     let login_cmd =
         intent_providers::login_command(intent_providers::base_provider_id(provider_id));
-    let caveat = if intent_providers::base_provider_id(provider_id) == "claude-code" {
-        " Note: signing into the Claude desktop app does not carry over to the CLI — run \
-         \"claude\" in a terminal, then \"/login\"."
-    } else {
-        ""
+    let caveat = match intent_providers::base_provider_id(provider_id) {
+        "claude-code" => {
+            " Note: signing into the Claude desktop app does not carry over to the CLI — run \
+             \"claude\" in a terminal, then \"/login\"."
+        }
+        "cursor" => CURSOR_CREDENTIALS_NOTE,
+        _ => "",
     };
     format!(
         "provider \"{provider_id}\" ({display}) is not authenticated — run \
          \"{login_cmd}\" in a terminal, then retry.{caveat}"
     )
 }
+
+/// How Cursor picks credentials, appended to its not-authenticated message:
+/// `cursor-agent` also accepts `CURSOR_API_KEY`, but a stored login wins
+/// over the key when both exist.
+pub(crate) const CURSOR_CREDENTIALS_NOTE: &str =
+    " Cursor also accepts a CURSOR_API_KEY in the daemon's environment; when both exist, \
+     the stored \"cursor-agent login\" wins over the key.";
 
 /// Demote one provider's cached auth verdict to a hard `false` after the
 /// runtime observed an authoritative auth-required error from its adapter
@@ -882,9 +1053,82 @@ pub(crate) fn promote_auth_verdict(provider_id: &str) {
 /// Test seam: plant a verdict in the process-wide auth cache so gate tests
 /// are deterministic without spawning probes. Seed `None` to restore the
 /// permissive cached-unknown state.
-#[cfg(test)]
-pub(crate) fn seed_auth_verdict_for_tests(provider_id: &'static str, value: Option<bool>) {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn seed_auth_verdict_for_tests(provider_id: &'static str, value: Option<bool>) {
     cache().store(provider_id, AuthVerdict::plain(value));
+}
+
+/// Whether an ACP failure is the provider refusing to work until it is
+/// signed in: the same classification a local session's runtime auth
+/// failure uses.
+#[must_use]
+pub fn is_auth_required(error: &intent_acp::AcpError) -> bool {
+    crate::agent_session::is_acp_auth_required(error)
+}
+
+/// A provider's default account (the machine's own environment, no
+/// profile), as its sign-in probe last reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DefaultSignIn {
+    /// `Some(true)` signed in, `Some(false)` signed out, `None` when the
+    /// provider has no probe, is not installed or the probe was
+    /// inconclusive.
+    pub signed_in: Option<bool>,
+    /// When the verdict was observed; `None` when it was not cached.
+    pub probed_at: Option<Instant>,
+}
+
+/// The default account's sign-in for `provider_id`, from the same cached,
+/// single-flighted probe as `host.providerAuthStatus` (probed again once
+/// its cache entry is older than the TTL). `override_path` is the
+/// provider's `providers.paths` entry, as a launch resolves it. A provider
+/// without a probe is unknown.
+pub async fn default_sign_in(provider_id: &str, override_path: Option<String>) -> DefaultSignIn {
+    let Some(id) = AUTH_PROBE_PROVIDERS
+        .iter()
+        .copied()
+        .find(|id| *id == provider_id)
+    else {
+        return DefaultSignIn::default();
+    };
+    let verdict = resolve_auth_status(id, false, override_path).await;
+    let sign_in = match cache().fresh_entry(id) {
+        Some((at, cached)) => DefaultSignIn {
+            signed_in: cached.authenticated,
+            probed_at: Some(at),
+        },
+        None => DefaultSignIn {
+            signed_in: verdict.authenticated,
+            probed_at: None,
+        },
+    };
+    default_account_sign_in(id, sign_in)
+}
+
+/// Providers whose sign-in probe runs an ACP adapter without the
+/// login-shell credentials a profile-less launch gap-fills, so a daemon
+/// started outside a login shell can see a signed-out account that its
+/// launches would find signed in.
+const PROBES_WITHOUT_LAUNCH_ENV: &[&str] = &["droid", "pi", "antigravity"];
+
+/// What a probe says about the default account a launch uses: a signed-out
+/// verdict from a probe without the launch's environment is only `unknown`,
+/// so placement does not skip a machine on it.
+fn default_account_sign_in(provider_id: &str, mut sign_in: DefaultSignIn) -> DefaultSignIn {
+    if PROBES_WITHOUT_LAUNCH_ENV.contains(&provider_id) && sign_in.signed_in == Some(false) {
+        sign_in.signed_in = None;
+    }
+    sign_in
+}
+
+/// Test seam: make one provider's cached verdict `by` older, so a test
+/// can step past the TTL without waiting.
+#[cfg(all(test, unix))]
+fn age_cached_verdict_for_tests(provider_id: &str, by: Duration) {
+    let mut entries = cache().entries.lock().expect("auth cache poisoned");
+    if let Some((at, _)) = entries.get_mut(provider_id) {
+        *at = at.checked_sub(by).expect("instant in range");
+    }
 }
 
 /// Resolve one provider's auth status through the cache: non-forced reads
@@ -980,19 +1224,21 @@ pub(crate) async fn profile_auth_status(
     let cached = if force { None } else { cache().fresh(&key) };
     let verdict = match cached {
         Some(cached) => cached,
-        None => match crate::provider_profiles::parse_profile_ref(&reference)
-            .map(|(base, _)| base)
-            .and_then(|base| {
-                resolve_probe_binary(base, override_path.as_deref()).map(|bin| (base, bin))
-            }) {
-            Some((base, program)) => {
-                resolve_cached(&key, async {
-                    probe_provider(base, program, override_path.as_deref(), Some(profile)).await
-                })
-                .await
+        None => {
+            match intent_providers::find_provider(intent_providers::base_provider_id(&reference))
+                .map(|provider| provider.id)
+                .and_then(|base| {
+                    resolve_probe_binary(base, override_path.as_deref()).map(|bin| (base, bin))
+                }) {
+                Some((base, program)) => {
+                    resolve_cached(&key, async {
+                        probe_provider(base, program, override_path.as_deref(), Some(profile)).await
+                    })
+                    .await
+                }
+                None => AuthVerdict::default(),
             }
-            None => AuthVerdict::default(),
-        },
+        }
     };
     auth_status_entry(&reference, &verdict)
 }
@@ -1054,12 +1300,37 @@ pub async fn provider_auth_status<S: std::hash::BuildHasher>(
     Ok(json!({ "providers": providers }))
 }
 
+/// `host.providerAuthStatus` on an orchestrator (provider-profiles.md
+/// "Profiles on an orchestrator"): every provider is *configured*
+/// (`authenticated: null`) and nothing is probed.
+///
+/// # Errors
+///
+/// Returns an error string when `provider_id` names an unknown provider.
+pub fn unverified_auth_status(provider_id: Option<&str>) -> Result<Value, String> {
+    let selected: Vec<&'static str> = match provider_id {
+        Some(requested) => match AUTH_PROBE_PROVIDERS.iter().find(|id| **id == requested) {
+            Some(id) => vec![id],
+            None => return Err(format!("Unknown providerId: {requested}")),
+        },
+        None => AUTH_PROBE_PROVIDERS.to_vec(),
+    };
+    let providers: Vec<Value> = selected
+        .iter()
+        .map(|id| json!({ "id": id, "authenticated": null }))
+        .collect();
+    Ok(json!({ "providers": providers }))
+}
+
 /// One `providers[]` wire entry: `{ id, authenticated }` plus the additive
 /// `identity` object when the probe captured identity metadata.
 fn auth_status_entry(id: &str, verdict: &AuthVerdict) -> Value {
     let mut entry = json!({ "id": id, "authenticated": verdict.authenticated });
     if let Some(identity) = &verdict.identity {
         entry["identity"] = identity.to_json();
+    }
+    if let Some(note) = &verdict.status_note {
+        entry["statusNote"] = json!(note);
     }
     entry
 }
@@ -1135,6 +1406,78 @@ mod tests {
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let probe =
                 check_provider_auth_cli("auggie", stub.as_os_str(), &["token", "print"]).await;
+            assert_eq!(probe, expected, "stub {name}");
+        }
+    }
+
+    /// `cursor-agent models` decides Cursor auth from its output: model rows
+    /// (stored login, or `CURSOR_API_KEY` alone) ⇒ authenticated; the
+    /// explicit "Authentication required" error ⇒ not authenticated; a run
+    /// that listed nothing is unknown, a crash is a failure.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cursor_probe_parses_models_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("cursor-models");
+        let args = intent_providers::find_provider("cursor")
+            .unwrap()
+            .auth_check_args
+            .unwrap();
+        assert_eq!(args, &["models"]);
+        let signed_in = "printf 'Available models\\n\\nauto - Auto (current, default)\\ngpt-5.2 - GPT-5.2\\n'; exit 0";
+        let signed_out = "echo \"Error: Authentication required. Run 'agent login', pass --api-key/--auth-token, or set CURSOR_API_KEY/CURSOR_AUTH_TOKEN.\" >&2; exit 1";
+        let key_only =
+            format!("if [ -n \"$CURSOR_API_KEY\" ]; then {signed_in}; else {signed_out}; fi");
+        for (name, body, captured, expected) in [
+            (
+                "signed-in",
+                signed_in.to_string(),
+                None,
+                CliAuthProbe::Authenticated,
+            ),
+            (
+                "signed-out",
+                signed_out.to_string(),
+                None,
+                CliAuthProbe::NotAuthenticated,
+            ),
+            (
+                "empty",
+                "printf 'Available models\\n'; exit 0".into(),
+                None,
+                CliAuthProbe::StatusUnknown,
+            ),
+            (
+                "crash",
+                "echo boom >&2; exit 3".into(),
+                None,
+                CliAuthProbe::Failed,
+            ),
+            (
+                "key-only-without-key",
+                key_only.clone(),
+                None,
+                CliAuthProbe::NotAuthenticated,
+            ),
+            (
+                "key-only-with-key",
+                key_only,
+                Some("crsr-test-key"),
+                CliAuthProbe::Authenticated,
+            ),
+        ] {
+            let stub = dir.path().join(name);
+            std::fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if std::env::var_os("CURSOR_API_KEY").is_some() && captured.is_none() {
+                continue;
+            }
+            let captured: std::collections::BTreeMap<String, String> = captured
+                .map(|key| [("CURSOR_API_KEY".to_string(), key.to_string())].into())
+                .unwrap_or_default();
+            let probe =
+                check_provider_auth_cli_with("cursor", stub.as_os_str(), args, None, &captured)
+                    .await;
             assert_eq!(probe, expected, "stub {name}");
         }
     }
@@ -1623,6 +1966,138 @@ while IFS= read -r unexpected; do exit 95; done
 
     /// A fresh RAII temp dir; removed on drop (including on panic). Set
     /// `INTENTD_TEST_KEEP_TMP` (non-empty) to keep it around for debugging.
+    /// The default account's sign-in is probed once and served from the
+    /// cache, with the instant it was observed, until the entry is older
+    /// than the TTL; then the next read probes again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_sign_in_serves_the_cached_probe_until_the_ttl_then_probes_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_temp_dir("default-sign-in");
+        let calls = dir.path().join("calls");
+        let stub = dir.path().join("opencode");
+        let write_stub = |body: &str| {
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\n[ \"$*\" = 'models' ] || exit 64\necho x >> '{}'\n{body}\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let probes = || {
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let path = Some(stub.to_str().unwrap().to_owned());
+        write_stub("echo openai/gpt-5");
+
+        let first = default_sign_in("opencode", path.clone()).await;
+        assert_eq!(first.signed_in, Some(true));
+        let probed_at = first.probed_at.expect("a probed verdict is cached");
+        assert_eq!(probes(), 1);
+
+        // Within the TTL: the cached verdict, without spawning the CLI.
+        write_stub("exit 1");
+        let cached = default_sign_in("opencode", path.clone()).await;
+        assert_eq!(cached, first);
+        assert_eq!(probes(), 1);
+
+        // Past the TTL: probed again, with a newer observation.
+        age_cached_verdict_for_tests("opencode", AUTH_CACHE_TTL);
+        let again = default_sign_in("opencode", path).await;
+        assert_eq!(again.signed_in, Some(false));
+        assert!(again.probed_at.expect("cached") > probed_at.checked_sub(AUTH_CACHE_TTL).unwrap());
+        assert_eq!(probes(), 2);
+    }
+
+    /// droid, pi and antigravity probe without the login-shell credentials
+    /// a launch gets, so their signed-out verdict reads as unknown for the
+    /// default account; a signed-in one stands, and other providers keep
+    /// theirs.
+    #[tokio::test]
+    async fn default_sign_in_does_not_trust_signed_out_from_probes_without_the_launch_env() {
+        for id in ["droid", "pi", "antigravity"] {
+            let prior = cache().fresh(id);
+            cache().store(id, AuthVerdict::plain(Some(false)));
+            let sign_in = default_sign_in(id, None).await;
+            assert_eq!(sign_in.signed_in, None, "{id}");
+            assert!(sign_in.probed_at.is_some(), "{id}: still an observation");
+            cache().store(id, AuthVerdict::plain(Some(true)));
+            assert_eq!(
+                default_sign_in(id, None).await.signed_in,
+                Some(true),
+                "{id}"
+            );
+            cache().store(id, prior.unwrap_or_default());
+        }
+        let probed = DefaultSignIn {
+            signed_in: Some(false),
+            probed_at: None,
+        };
+        for id in ["claude-code", "codex", "opencode", "grok", "auggie"] {
+            assert_eq!(default_account_sign_in(id, probed), probed, "{id}");
+        }
+    }
+
+    /// A provider without a sign-in probe is unknown and never cached.
+    #[tokio::test]
+    async fn default_sign_in_without_a_probe_is_unknown() {
+        for id in ["mock", "unsloth", "not-a-provider"] {
+            assert_eq!(
+                default_sign_in(id, None).await,
+                DefaultSignIn::default(),
+                "{id}"
+            );
+        }
+    }
+
+    /// A daemon started outside a login shell (a GUI app or service) sees
+    /// a CLI's credential location only through the captured login-shell
+    /// environment, which a profile-less launch gap-fills; the default
+    /// probe sees the same account.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_cli_probe_sees_the_login_shell_credentials_a_launch_gets() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("CODEX_HOME").is_some() {
+            eprintln!("skipping: CODEX_HOME is set in the test environment");
+            return;
+        }
+        let dir = unique_temp_dir("shell-codex-home");
+        let home = dir.path().join("codex-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("auth.json"), "{}").unwrap();
+        let stub = dir.path().join("codex");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n[ \"$*\" = 'login status' ] || exit 64\n[ -n \"$CODEX_HOME\" ] && [ -f \"$CODEX_HOME/auth.json\" ]\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = &["login", "status"];
+        let shell_only = std::collections::BTreeMap::from([(
+            "CODEX_HOME".to_owned(),
+            home.to_str().unwrap().to_owned(),
+        )]);
+        let probe =
+            check_provider_auth_cli_with("codex", stub.as_os_str(), args, None, &shell_only).await;
+        assert_eq!(probe, CliAuthProbe::Authenticated);
+        let without = check_provider_auth_cli_with(
+            "codex",
+            stub.as_os_str(),
+            args,
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+        .await;
+        assert_eq!(without, CliAuthProbe::NotAuthenticated);
+    }
+
     fn unique_temp_dir(tag: &str) -> tempfile::TempDir {
         let mut dir = tempfile::Builder::new()
             .prefix(&format!("intent-provider-auth-{tag}-"))
@@ -1662,7 +2137,7 @@ while IFS= read -r unexpected; do exit 95; done
     #[test]
     fn valid_override_resolves_install_gate() {
         let dir = unique_temp_dir("valid-override");
-        for provider in ["droid", "antigravity"] {
+        for provider in ["droid", "antigravity", "cursor"] {
             let bin = dir.path().join(provider);
             make_executable(&bin);
             let resolved = resolve_probe_binary(provider, Some(bin.to_str().unwrap()));
@@ -1869,6 +2344,7 @@ while IFS= read -r unexpected; do exit 95; done
                         org_name: Some("Old Org".into()),
                         subscription_type: Some("max".into()),
                     }),
+                    status_note: None,
                 },
             ),
         );
@@ -1897,6 +2373,7 @@ while IFS= read -r unexpected; do exit 95; done
             AuthVerdict {
                 authenticated: Some(true),
                 identity: Some(identity.clone()),
+                status_note: None,
             },
         );
         cache().demote("test-identity-demote");
@@ -1910,6 +2387,7 @@ while IFS= read -r unexpected; do exit 95; done
             AuthVerdict {
                 authenticated: Some(false),
                 identity: Some(identity.clone()),
+                status_note: None,
             },
         );
         cache().promote("test-identity-promote");
@@ -1918,8 +2396,42 @@ while IFS= read -r unexpected; do exit 95; done
             Some(AuthVerdict {
                 authenticated: Some(true),
                 identity: Some(identity),
+                status_note: None,
             })
         );
+    }
+
+    /// Mixed Cursor credentials: with `CURSOR_API_KEY` set and a stored
+    /// login (`status --format json` → `hasAccessToken: true`), the signed-in
+    /// entry says the stored login is in use; otherwise no note.
+    #[test]
+    fn cursor_status_note_names_the_stored_login_only_in_the_mixed_case() {
+        let stored = r#"{"status":"authenticated","isAuthenticated":true,"hasAccessToken":true,"hasRefreshToken":true}"#;
+        let key_only =
+            r#"{"status":"authenticated","isAuthenticated":true,"hasAccessToken":false}"#;
+        assert_eq!(
+            cursor_status_note(true, stored).as_deref(),
+            Some(CURSOR_STORED_LOGIN_IN_USE_NOTE)
+        );
+        assert_eq!(cursor_status_note(false, stored), None);
+        assert_eq!(cursor_status_note(true, key_only), None);
+        assert_eq!(cursor_status_note(true, "not json"), None);
+        let entry = auth_status_entry(
+            "cursor",
+            &AuthVerdict {
+                authenticated: Some(true),
+                identity: None,
+                status_note: cursor_status_note(true, stored),
+            },
+        );
+        assert_eq!(
+            entry,
+            json!({ "id": "cursor", "authenticated": true, "statusNote": CURSOR_STORED_LOGIN_IN_USE_NOTE })
+        );
+        assert!(entry["statusNote"]
+            .as_str()
+            .unwrap()
+            .contains("stored Cursor login"));
     }
 
     /// The wire entry carries the additive `identity` object only when the
@@ -1939,6 +2451,7 @@ while IFS= read -r unexpected; do exit 95; done
                 org_name: None,
                 subscription_type: None,
             }),
+            status_note: None,
         };
         assert_eq!(
             auth_status_entry("claude-code", &partial),
@@ -1971,6 +2484,12 @@ while IFS= read -r unexpected; do exit 95; done
             "{droid}"
         );
         assert!(!droid.contains("desktop app"), "{droid}");
+        assert!(!droid.contains("CURSOR_API_KEY"), "{droid}");
+
+        let cursor = not_authenticated_message("cursor");
+        assert!(cursor.contains("\"cursor-agent login\""), "{cursor}");
+        assert!(cursor.contains("CURSOR_API_KEY"), "{cursor}");
+        assert!(cursor.contains("stored"), "{cursor}");
     }
 
     // -----------------------------------------------------------------------

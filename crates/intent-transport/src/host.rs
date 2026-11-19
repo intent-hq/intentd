@@ -16,7 +16,7 @@ use intent_core::WorkspaceApi;
 use intent_services::EventBus;
 use serde_json::{json, Map, Value};
 
-use crate::events::{error_frame, success_frame};
+use crate::events::{error_frame, error_frame_with_data, success_frame};
 use crate::host_env::{
     detect_display_server, detect_has_display, local_hostname, pretty_hostname, HostEnvironment,
 };
@@ -282,7 +282,7 @@ pub(crate) async fn handle_with_host_environment(
             let pretty_hostname = host_environment
                 .as_ref()
                 .map_or_else(pretty_hostname, |host| host.pretty_hostname.clone());
-            let result = host_status_json(
+            let mut result = host_status_json(
                 std::env::consts::OS,
                 std::env::consts::ARCH,
                 &hostname,
@@ -297,6 +297,7 @@ pub(crate) async fn handle_with_host_environment(
                     .and_then(|host| host.hardware_model.as_deref()),
                 is_local,
             );
+            result["daemonMode"] = json!(crate::catalog::daemon_mode(api.daemon_mode()));
             success_frame(&id_echo, &result)
         }
         HostMethod::CheckGit => {
@@ -451,6 +452,16 @@ pub(crate) async fn handle_with_host_environment(
             );
             success_frame(&id_echo, &json!({"accepted": true}))
         }
+        HostMethod::ProviderDiscovery
+            if api.daemon_mode() == intent_core::settings_file::DaemonMode::Orchestrator =>
+        {
+            // An orchestrator checks no CLI (provider-profiles.md "Profiles
+            // on an orchestrator").
+            success_frame(
+                &id_echo,
+                &json!({ "providers": [], "npx": { "resolvedPath": null, "version": null, "versionOk": false } }),
+            )
+        }
         HostMethod::ProviderDiscovery => {
             // `providers.paths` overrides live in settings, above the
             // discovery seam — read them here so `installed` /
@@ -549,6 +560,28 @@ pub(crate) async fn handle_with_host_environment(
                     },
                 );
             }
+            if api.daemon_mode() == intent_core::settings_file::DaemonMode::Orchestrator {
+                // Configured, never probed: no sign-in check runs here.
+                return Some(
+                    match intent_services::provider_auth::unverified_auth_status(
+                        provider_id.as_deref(),
+                    ) {
+                        Ok(mut result) => {
+                            if include_profiles && provider_id.is_none() {
+                                if let Ok(Value::Array(entries)) =
+                                    api.provider_profiles_auth_status(None, false).await
+                                {
+                                    if let Some(rows) = result["providers"].as_array_mut() {
+                                        rows.extend(entries);
+                                    }
+                                }
+                            }
+                            success_frame(&id_echo, &result)
+                        }
+                        Err(msg) => error_frame(&id_echo, -32602, &msg),
+                    },
+                );
+            }
             let provider_paths = read_provider_paths(api).await;
             match intent_services::provider_auth::provider_auth_status(
                 provider_id.as_deref(),
@@ -558,6 +591,29 @@ pub(crate) async fn handle_with_host_environment(
             .await
             {
                 Ok(mut result) => {
+                    // A Default configuration with saved environment
+                    // overrides (§5.54) reports the verdict of those
+                    // settings, not of the bare installation.
+                    match api
+                        .provider_default_auth_status(provider_id.clone(), force)
+                        .await
+                    {
+                        Ok(Value::Array(entries)) => {
+                            if let Some(rows) = result["providers"].as_array_mut() {
+                                for entry in entries {
+                                    if let Some(row) =
+                                        rows.iter_mut().find(|row| row["id"] == entry["id"])
+                                    {
+                                        *row = entry;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Default configuration auth check failed");
+                        }
+                    }
                     let _ = api.observe_execution_readiness(result.clone()).await;
                     if include_profiles && provider_id.is_none() {
                         match api.provider_profiles_auth_status(None, force).await {
@@ -576,6 +632,14 @@ pub(crate) async fn handle_with_host_environment(
                 }
                 Err(msg) => error_frame(&id_echo, -32602, &msg),
             }
+        }
+        HostMethod::ProviderTestPrompt
+            if api.daemon_mode() == intent_core::settings_file::DaemonMode::Orchestrator =>
+        {
+            crate::router::delivery_error(
+                &id_echo,
+                intent_core::Error::OrchestratorMode("the provider test prompt".into()),
+            )
         }
         HostMethod::ProviderTestPrompt => {
             let provider_id = match params.get("providerId").and_then(Value::as_str) {
@@ -617,7 +681,11 @@ pub(crate) async fn handle_with_host_environment(
             let node_max_old_space_mb = read_setting_u32(api, "agents.acpNodeMaxOldSpaceMb").await;
             // A named profile reference (PROTOCOL §5.54) runs under that
             // profile's saved environment and touches only its verdict.
-            if provider_id.contains('@') {
+            // So does a Default configuration that can carry saved
+            // environment overrides (it runs bare when none is saved).
+            if provider_id.contains('@')
+                || intent_services::provider_auth::supports_default_overrides(&provider_id)
+            {
                 return Some(
                     match api
                         .provider_profiles_test_prompt(provider_id, model, node_max_old_space_mb)
@@ -727,9 +795,14 @@ pub(crate) async fn handle_with_host_environment(
                     return Some(error_frame(&id_echo, e.code, &e.message));
                 }
             };
-            match exec_runtime.run(api, parsed).await {
-                Ok(v) => success_frame(&id_echo, &v),
-                Err(e) => error_frame(&id_echo, e.code, &e.message),
+            // A workspace whose home is on a machine runs it there.
+            match api.home_route("host.exec", &params).await {
+                Some(Ok(v)) => success_frame(&id_echo, &v),
+                Some(Err(failure)) => crate::router::home_failure_frame(&id_echo, failure),
+                None => match exec_runtime.run(api, parsed).await {
+                    Ok(v) => success_frame(&id_echo, &v),
+                    Err(e) => error_frame(&id_echo, e.code, &e.message),
+                },
             }
         }
         HostMethod::ExecStream => {
@@ -754,9 +827,19 @@ pub(crate) async fn handle_with_host_environment(
                     return Some(error_frame(&id_echo, e.code, &e.message));
                 }
             };
-            match intent_services::host_exec_stream::start_stream(api, bus, parsed).await {
-                Ok(request_id) => success_frame(&id_echo, &json!({ "requestId": request_id })),
-                Err(e) => error_frame(&id_echo, e.code, &e.message),
+            // A workspace whose home is on a machine runs it there, as an
+            // exec-mode `ptyOpen`.
+            match api.home_route("host.execStream", &params).await {
+                Some(Ok(started)) => success_frame(&id_echo, &started),
+                Some(Err(failure)) => crate::router::home_failure_frame(&id_echo, failure),
+                None => {
+                    match intent_services::host_exec_stream::start_stream(api, bus, parsed).await {
+                        Ok(request_id) => {
+                            success_frame(&id_echo, &json!({ "requestId": request_id }))
+                        }
+                        Err(e) => error_frame(&id_echo, e.code, &e.message),
+                    }
+                }
             }
         }
         HostMethod::ExecStreamWrite => {
@@ -788,7 +871,10 @@ pub(crate) async fn handle_with_host_environment(
                 .await
             {
                 Ok(()) => success_frame(&id_echo, &json!({ "ok": true })),
-                Err(e) => error_frame(&id_echo, e.code, &e.message),
+                Err(e) => match &e.data {
+                    Some(data) => error_frame_with_data(&id_echo, e.code, &e.message, data),
+                    None => error_frame(&id_echo, e.code, &e.message),
+                },
             }
         }
         HostMethod::ExecStreamCancel => {

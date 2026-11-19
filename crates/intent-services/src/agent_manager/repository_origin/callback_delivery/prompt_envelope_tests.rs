@@ -16,7 +16,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const FACTS: &str = "[Repository facts — inert JSON lines]";
 const POLICY: &str =
     include_str!("../../../../resources/agent-instructions/v3.2/repository-guidance.md");
-const WAIT: Duration = Duration::from_secs(15);
+fn wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(15))
+}
 
 struct Harness {
     git: GitFixture,
@@ -142,10 +144,15 @@ impl Harness {
                 )
                 .await
                 .unwrap();
-            assert_eq!(created["agent"]["harnessVersion"], "3.2");
+            assert_eq!(
+                created["agent"]["harnessVersion"],
+                intent_core::CURRENT_HARNESS_VERSION
+            );
             services
                 .store
-                .get_agent_session(&AgentId::from(created["agent"]["id"].as_str().unwrap()))
+                .get_agent_session_with_transcript(&AgentId::from(
+                    created["agent"]["id"].as_str().unwrap(),
+                ))
                 .await
                 .unwrap()
         };
@@ -172,7 +179,7 @@ impl Harness {
         &self,
         body: impl std::future::Future<Output = T> + Send + 'static,
     ) -> T {
-        intent_core::spawn_daemon(crate::host_execution::background_execution(
+        intent_core::spawn_daemon(crate::execution_call::background_execution(
             self.services.as_ref().clone(),
             None,
             body,
@@ -268,19 +275,24 @@ impl Harness {
         reason = "observe the actual owned bridge address"
     )]
     async fn tool(&self, code: &str) -> Value {
-        let address = self.manager.handles.lock().unwrap()[&self.row.id]
-            .execution
-            .local
-            .as_ref()
-            .unwrap()
-            .resources
-            .lock()
-            .unwrap()
-            ._mcp_bridge
-            .as_ref()
-            .unwrap()
-            .connect_addr();
-        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (address, token) = {
+            let handles = self.manager.handles.lock().unwrap();
+            let resources = handles[&self.row.id]
+                .execution
+                .local
+                .as_ref()
+                .unwrap()
+                .resources
+                .lock()
+                .unwrap();
+            let bridge = resources._mcp_bridge.as_ref().unwrap();
+            (bridge.connect_addr(), bridge.auth_token().to_owned())
+        };
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(intent_acp::bridge_auth_line(&token).as_bytes())
+            .await
+            .unwrap();
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
@@ -291,7 +303,7 @@ impl Harness {
             .await
             .unwrap();
         let mut line = String::new();
-        tokio::time::timeout(WAIT, read.read_line(&mut line))
+        tokio::time::timeout(wait(), read.read_line(&mut line))
             .await
             .unwrap()
             .unwrap();
@@ -547,7 +559,7 @@ async fn prompt_envelope_failed_load_recreates_with_a_distinct_original_owner() 
     let old_id = h
         .services
         .store
-        .get_agent_session(&h.row.id)
+        .get_agent_session_with_transcript(&h.row.id)
         .await
         .unwrap()
         .acp_session_id;
@@ -556,7 +568,7 @@ async fn prompt_envelope_failed_load_recreates_with_a_distinct_original_owner() 
     let new_id = h
         .services
         .store
-        .get_agent_session(&h.row.id)
+        .get_agent_session_with_transcript(&h.row.id)
         .await
         .unwrap()
         .acp_session_id;
@@ -614,7 +626,12 @@ async fn prompt_envelope_old_outbound_turn_resume_recovery_and_tools_keep_pinned
     for stamp in ["<missing>", "2.9", "2.10", "3.0", "3.1", "unknown-future"] {
         let h = Harness::new(Some(stamp), true).await;
         h.turn("historical ordinary turn").await;
-        let before = h.services.store.get_agent_session(&h.row.id).await.unwrap();
+        let before = h
+            .services
+            .store
+            .get_agent_session_with_transcript(&h.row.id)
+            .await
+            .unwrap();
         assert!(!before
             .system_prompt
             .as_deref()
@@ -643,7 +660,12 @@ async fn prompt_envelope_old_outbound_turn_resume_recovery_and_tools_keep_pinned
             assert!(!record.to_string().contains(FACTS), "{stamp}: {record}");
             assert!(!record.to_string().contains("qualified review read"));
         }
-        let after = h.services.store.get_agent_session(&h.row.id).await.unwrap();
+        let after = h
+            .services
+            .store
+            .get_agent_session_with_transcript(&h.row.id)
+            .await
+            .unwrap();
         assert_eq!(after.harness_version, before.harness_version);
         assert_eq!(after.harness_features, before.harness_features);
         assert_eq!(after.system_prompt, before.system_prompt);
@@ -800,10 +822,15 @@ let SESSION_ID = `config-session-${process.pid}`;
                 )
                 .await
                 .unwrap();
-            assert_eq!(created["agent"]["harnessVersion"], "3.2");
+            assert_eq!(
+                created["agent"]["harnessVersion"],
+                intent_core::CURRENT_HARNESS_VERSION
+            );
             services
                 .store
-                .get_agent_session(&AgentId::from(created["agent"]["id"].as_str().unwrap()))
+                .get_agent_session_with_transcript(&AgentId::from(
+                    created["agent"]["id"].as_str().unwrap(),
+                ))
                 .await
                 .unwrap()
         };
@@ -830,7 +857,12 @@ let SESSION_ID = `config-session-${process.pid}`;
         let manager = h.manager.clone();
         let id = h.row.id.clone();
         h.daemon(async move {
-            let row = manager.services.store.get_agent_session(&id).await.unwrap();
+            let row = manager
+                .services
+                .store
+                .get_agent_session_with_transcript(&id)
+                .await
+                .unwrap();
             let workspace = manager
                 .services
                 .store
@@ -885,7 +917,12 @@ let SESSION_ID = `config-session-${process.pid}`;
         assert_eq!(records.len(), expected);
         let record = records.last().unwrap();
         assert_eq!(record["childAllowed"], false);
-        let stored = h.services.store.get_agent_session(&h.row.id).await.unwrap();
+        let stored = h
+            .services
+            .store
+            .get_agent_session_with_transcript(&h.row.id)
+            .await
+            .unwrap();
         assert_eq!(record["rules"].as_str(), stored.system_prompt.as_deref());
         assert!(!record["rules"].as_str().unwrap().contains(FACTS));
         let address = h.manager.handles.lock().unwrap()[&h.row.id]
@@ -917,7 +954,7 @@ let SESSION_ID = `config-session-${process.pid}`;
             (state.endpoint.is_none(), state.prompt_context.clone())
         };
         assert!(endpoint_absent);
-        if stored.harness_version == "3.2" {
+        if intent_core::harness_uses_repository_monitor_guidance(&stored.harness_version) {
             let context = context.expect("initialized original prompt owner");
             assert!(!context.acknowledged.load(Ordering::SeqCst));
             assert!(!context.requires_callback_ack);
@@ -966,7 +1003,12 @@ let SESSION_ID = `config-session-${process.pid}`;
             .await
             .unwrap();
         let first_files = assert_consumed(&h, 1).await;
-        let before = h.services.store.get_agent_session(&h.row.id).await.unwrap();
+        let before = h
+            .services
+            .store
+            .get_agent_session_with_transcript(&h.row.id)
+            .await
+            .unwrap();
         let origin = h.origin();
         let connection = h.manager.handles.lock().unwrap()[&h.row.id]
             .execution
@@ -1064,7 +1106,12 @@ let SESSION_ID = `config-session-${process.pid}`;
             .records("rpc.jsonl")
             .iter()
             .all(|r| r["method"] != "_intent/session/register_mcp_callback"));
-        let after = h.services.store.get_agent_session(&h.row.id).await.unwrap();
+        let after = h
+            .services
+            .store
+            .get_agent_session_with_transcript(&h.row.id)
+            .await
+            .unwrap();
         assert_eq!(after.harness_version, before.harness_version);
         assert_eq!(after.harness_features, before.harness_features);
         assert_eq!(after.system_prompt, before.system_prompt);

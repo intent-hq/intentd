@@ -41,7 +41,7 @@ impl RuntimeHandle {
         }
     }
 
-    #[cfg(test)]
+    /// A runtime with no local resources: a remote agent's, or a test's.
     pub(super) fn custom(runtime: Arc<Runtime<'static>>) -> Self {
         Self {
             runtime,
@@ -103,6 +103,10 @@ pub(super) struct LocalResources {
     pub(super) _rules_config: Option<TempConfigFile>,
     pub(super) _pi_extension: Option<PiExtensionDelivery>,
     pub(super) npx_launch_dir: Option<NpxLaunchDir>,
+    /// The agent's private temp folder (`TMPDIR` / `TMP` / `TEMP`); moves
+    /// with the child into [`DetachedChild`] and is released after the tree
+    /// is killed, kept on disk for the agent's next launch.
+    pub(super) agent_tmp_dir: Option<intent_core::AgentTempDir>,
     pub(super) preparation_guard: Option<crate::provider_preparation::LaunchGuard>,
     pub(super) cleanup_lease: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(test)]
@@ -334,6 +338,11 @@ pub(super) struct DetachedChild {
     pub(super) spawn_pid: Option<u32>,
     /// `None` once moved into the owned cleanup task.
     pub(super) npx_launch_dir: Option<NpxLaunchDir>,
+    /// `None` once moved into the owned cleanup task. Released once the kill
+    /// finishes (or with the cleanup future, whichever comes first); the
+    /// folder stays for the agent's next launch until the idle sweep
+    /// reclaims it.
+    pub(super) agent_tmp_dir: Option<intent_core::AgentTempDir>,
     pub(super) preparation_guard: Option<crate::provider_preparation::LaunchGuard>,
     pub(super) cleanup_lease: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(test)]
@@ -354,6 +363,7 @@ impl DetachedChild {
             child: Some(child),
             spawn_pid: resources.child_pid,
             npx_launch_dir: resources.npx_launch_dir.take(),
+            agent_tmp_dir: resources.agent_tmp_dir.take(),
             preparation_guard: resources.preparation_guard.take(),
             cleanup_lease: resources.cleanup_lease.take(),
             #[cfg(test)]
@@ -379,6 +389,7 @@ impl DetachedChild {
         #[cfg(test)]
         let services = self.cleanup_services.take();
         let launch_dir = RetainUnlessSwept(self.npx_launch_dir.take());
+        let agent_tmp_dir = self.agent_tmp_dir.take();
         // Retain the exclusion if the runtime disappears or tree exit cannot
         // be confirmed, just as the live launch directory is retained.
         let preparation_guard = self
@@ -396,7 +407,16 @@ impl DetachedChild {
             if let Some(services) = services {
                 services.hold_periodic_commit("physical-cleanup").await;
             }
-            if kill_child_tree(child, spawn_pid).await {
+            let exited = kill_child_tree(child, spawn_pid).await;
+            if exited {
+                drop(agent_tmp_dir);
+            } else {
+                // A surviving tree may still write into the shared per-agent
+                // folder: keep holding it so neither the sweep nor an agent
+                // delete removes it from under the orphan.
+                std::mem::forget(agent_tmp_dir);
+            }
+            if exited {
                 launch_dir.remove();
                 if let Some(guard) = preparation_guard {
                     drop(std::mem::ManuallyDrop::into_inner(guard));
@@ -413,6 +433,7 @@ impl DetachedChild {
         let mut trees = Vec::with_capacity(children.len());
         let mut leases = Vec::with_capacity(children.len());
         let mut launch_dirs = Vec::with_capacity(children.len());
+        let mut agent_tmp_dirs = Vec::with_capacity(children.len());
         for mut detached in children {
             // Foreground npm exclusions require confirmed tree exit. Run
             // those owned sweeps concurrently; preserve the shared batch
@@ -428,21 +449,25 @@ impl DetachedChild {
                 trees.push((child, detached.spawn_pid));
             }
             launch_dirs.push(RetainUnlessSwept(detached.npx_launch_dir.take()));
+            agent_tmp_dirs.push(detached.agent_tmp_dir.take());
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let _ = spawn_owned_cleanup(&runtime, async move {
+        let sweep = async move {
             let _leases = leases;
             kill_child_trees(trees).await;
+            drop(agent_tmp_dirs);
             for cleanup in guarded {
                 let _ = cleanup.await;
             }
             for dir in launch_dirs {
                 dir.remove();
             }
-        })
-        .await;
+        };
+        #[cfg(all(test, unix))]
+        let sweep = super::term_grace_gate::inherit(sweep);
+        let _ = spawn_owned_cleanup(&runtime, sweep).await;
     }
 }
 

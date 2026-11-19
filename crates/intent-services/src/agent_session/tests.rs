@@ -10,8 +10,8 @@ use std::time::Duration;
 use intent_acp::session::{ContentBlock, InitializeResponse};
 use intent_acp::{Connection, ConnectionHooks, IncomingNotification};
 use intent_core::{
-    now_iso, AgentId, AgentSession, AgentStatus, Event, NoteCreate, Workspace, WorkspaceActivity,
-    WorkspaceApi, WorkspaceAttention, WorkspaceId, WorkspaceStatus,
+    now_iso, AgentId, AgentSession, AgentStatus, Event, NoteCreate, Workspace, WorkspaceApi,
+    WorkspaceId,
 };
 use intent_store::Store;
 use serde_json::{json, Value};
@@ -734,7 +734,7 @@ async fn setup() -> (TempDb, Services, EventBus, AgentId, WorkspaceId) {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
-    let services = Services::new(store.clone()).with_event_bus(bus.clone());
+    let services = Services::new_isolated(store.clone()).with_event_bus(bus.clone());
     let workspace_id = WorkspaceId::from("ws-1");
     let agent_id = AgentId::from("agent-1");
     store
@@ -754,102 +754,26 @@ fn workspace(id: &WorkspaceId) -> Workspace {
         id: id.clone(),
         title: "WS".to_string(),
         branch: "main".to_string(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }
 
 fn new_session(agent_id: &AgentId, workspace_id: &WorkspaceId) -> AgentSession {
     let ts = now_iso();
     AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: agent_id.clone(),
         workspace_id: workspace_id.clone(),
-        parent_agent_id: None,
-        backend_session_id: None,
-        acp_session_id: None,
         name: "Builder".to_string(),
-        name_explicitly_set: false,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
         // Pinned explicitly: seeded sessions predate monorepo#3044, when a
         // `None` provider still resolved positionally to auggie; resolution
         // now fails loudly with no provider and no configured default.
         provider: Some("auggie".to_string()),
-        system_prompt: None,
-        specialist: None,
-        status: AgentStatus::Pending,
         is_active: true,
-        messages: Vec::new(),
-        stats: None,
-        task_note_id: None,
-        skip_auto_commit: false,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
         created_at: ts.clone(),
         updated_at: ts,
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
+        ..Default::default()
     }
 }
 
@@ -1355,7 +1279,7 @@ async fn agent_idle_payload_carries_agent_name_and_completion_report() {
     // last turn ends).
     let mut session = services
         .store()
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("load session");
     let saved = now_iso();
@@ -1473,9 +1397,12 @@ async fn structured_notices_survive_resume_replay_drain() {
     drop(tx);
     drain.await;
     assert!(rx.try_recv().is_err());
-    assert!(timeout(Duration::from_millis(50), sub.recv())
-        .await
-        .is_err());
+    assert!(timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(50)),
+        sub.recv()
+    )
+    .await
+    .is_err());
     assert!(bus
         .store()
         .get_agent_messages(&agent_id, None)
@@ -1534,9 +1461,12 @@ async fn resume_replay_burst_is_dropped_then_real_turn_streams() {
 
     // Dropping the replay produced no events and no transcript message.
     assert!(
-        timeout(Duration::from_millis(100), sub.recv())
-            .await
-            .is_err(),
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(100)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
         "no events published for the dropped replay burst"
     );
     assert!(
@@ -1743,9 +1673,12 @@ async fn heavy_tool_output_prestages_mid_turn_and_final_append_adopts() {
         })
     };
     // Wait for the completing update to route: the live transcript's
-    // tool_result block flips to the slim placeholder once staged.
+    // tool_result block flips to the slim placeholder once staged. Both
+    // waits below only bound a hang — staging and the turn-end append each
+    // write a 64 KiB body, which under llvm-cov on a loaded runner outran a
+    // 2 s base budget — so they are generous; a passing run is not slowed.
     let mid = timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
         async {
             loop {
                 if let Some(slot) = services.live_turn(&agent_id) {
@@ -1757,7 +1690,10 @@ async fn heavy_tool_output_prestages_mid_turn_and_final_append_adopts() {
                         break slot.message_id;
                     }
                 }
-                tokio::task::yield_now().await;
+                // Poll, don't spin: each probe clones the live transcript,
+                // and a hot `yield_now` loop competes with the turn task
+                // doing the staging it waits for.
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         },
     )
@@ -1783,7 +1719,7 @@ async fn heavy_tool_output_prestages_mid_turn_and_final_append_adopts() {
     // Release the turn: the final append adopts the staged row.
     release.send(()).expect("mock alive");
     timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        intentd_test_support::test_timeout(Duration::from_secs(15)),
         turn,
     )
     .await
@@ -2571,9 +2507,12 @@ async fn structured_notices_do_not_count_as_output_or_block_silent_redrive() {
     assert!(transcript.blocks.is_empty());
     assert!(transcript.text_block_strings().is_empty());
     assert!(
-        timeout(Duration::from_millis(50), sub.recv())
-            .await
-            .is_err(),
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(50)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
         "no chat or activity events"
     );
 }
@@ -3077,7 +3016,7 @@ async fn turn_end_writes_pending_marker_and_question_free_turn_keeps_it() {
         .clone();
     let session = bus
         .store()
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
     assert_eq!(
@@ -3103,7 +3042,7 @@ async fn turn_end_writes_pending_marker_and_question_free_turn_keeps_it() {
         .expect("turn 2 completes");
     let session = bus
         .store()
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
     assert_eq!(
@@ -3167,7 +3106,7 @@ async fn turn_end_records_pending_proposals_and_proposal_free_turn_keeps_them() 
         .clone();
     let session = bus
         .store()
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
     let pending = session.pending_proposals();
@@ -3191,7 +3130,7 @@ async fn turn_end_records_pending_proposals_and_proposal_free_turn_keeps_them() 
         .expect("turn 2 completes");
     let session = bus
         .store()
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
     assert_eq!(
@@ -3237,9 +3176,12 @@ async fn assert_only_marker_event(sub: &mut crate::events::Subscription, expecte
         .collect();
     assert_eq!(markers, vec![expected]);
     assert!(
-        timeout(Duration::from_millis(300), sub.recv())
-            .await
-            .is_err(),
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(300)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
         "stale marker mutation must not emit a later event"
     );
 }
@@ -3305,7 +3247,11 @@ async fn old_answer_cannot_clear_newer_pending_marker() {
         .unwrap()
         .expect("old answer append succeeds");
 
-    let session = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let session = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         session.pending_questions_message_id(),
         Some(newer_id.as_str())
@@ -3354,7 +3300,11 @@ async fn older_question_completion_cannot_overwrite_newer_marker() {
         .unwrap()
         .expect("older question append succeeds");
 
-    let session = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let session = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         session.pending_questions_message_id(),
         Some(newer_id.as_str())
@@ -3408,7 +3358,7 @@ async fn delayed_question_set_cannot_resurrect_answered_marker() {
         .expect("answer persists while marker is absent");
     assert_eq!(
         bus.store()
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .expect("session before delayed set")
             .pending_questions_message_id(),
@@ -3423,7 +3373,7 @@ async fn delayed_question_set_cannot_resurrect_answered_marker() {
     assert_eq!(asked["message"]["id"], question.id);
     assert_eq!(
         bus.store()
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .expect("session after delayed set")
             .pending_questions_message_id(),
@@ -3432,9 +3382,12 @@ async fn delayed_question_set_cannot_resurrect_answered_marker() {
     );
     assert!(!services.questions_pending(&agent_id).await);
     assert!(
-        timeout(Duration::from_millis(300), sub.recv())
-            .await
-            .is_err(),
+        timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(300)),
+            sub.recv()
+        )
+        .await
+        .is_err(),
         "a rejected delayed set must not emit a marker event"
     );
 }
@@ -3494,6 +3447,7 @@ async fn append_message_op_answer_row_retires_needs_attention() {
         "a plain user row must not resolve the pending Q&A"
     );
     assert!(
+        // fixed-deadline: allow — stays under the 3s WORKSPACE_IDLE_DEBOUNCE_MS idle demotion, which legitimately changes displayStatus
         timeout(Duration::from_millis(300), sub.recv())
             .await
             .is_err(),
@@ -3660,6 +3614,7 @@ async fn append_message_op_without_derivation_change_emits_nothing() {
         .expect("appendMessage succeeds");
 
     assert!(
+        // fixed-deadline: allow — stays under the 3s WORKSPACE_IDLE_DEBOUNCE_MS idle demotion, which legitimately changes displayStatus
         timeout(Duration::from_millis(750), sub.recv())
             .await
             .is_err(),
@@ -3725,53 +3680,6 @@ async fn stale_anonymous_tool_update_is_dropped_not_persisted() {
 }
 
 #[tokio::test]
-async fn antigravity_candidate_commit_preserves_concurrent_session_and_metadata() {
-    for expected_old in [None, Some("stale-id")] {
-        let (_tmp, services, bus, agent_id, ws) = setup().await;
-        if let Some(old) = expected_old {
-            bus.store()
-                .set_acp_session_id(&ws, &agent_id, old)
-                .await
-                .unwrap();
-        }
-        let (conn, _rx, _agent) =
-            connect_with_session_result(claude_shaped_thought_level_session_result());
-        let prepared = services
-            .prepare_acp_session(&conn, &agent_id, "/tmp/ws", Vec::new())
-            .await
-            .unwrap();
-        assert_eq!(
-            bus.store()
-                .get_agent_session(&agent_id)
-                .await
-                .unwrap()
-                .acp_session_id
-                .as_deref(),
-            expected_old,
-            "session/new alone must not persist a candidate"
-        );
-        bus.store()
-            .replace_acp_session_id(&ws, &agent_id, expected_old.unwrap_or(""), "winner-id")
-            .await
-            .unwrap();
-        let winner_levels = vec!["low".to_string(), "high".to_string()];
-        bus.store()
-            .set_agent_effort_levels(&ws, &agent_id, Some(&winner_levels), &now_iso())
-            .await
-            .unwrap();
-        let before = bus.store().get_agent_session(&agent_id).await.unwrap();
-        let result = services
-            .commit_antigravity_acp_session(prepared, expected_old)
-            .await;
-        assert!(matches!(result, Err(intent_core::Error::Conflict { .. })));
-        let after = bus.store().get_agent_session(&agent_id).await.unwrap();
-        assert_eq!(after.acp_session_id.as_deref(), Some("winner-id"));
-        assert_eq!(after.model, before.model);
-        assert_eq!(after.effort_levels, Some(winner_levels));
-    }
-}
-
-#[tokio::test]
 async fn open_acp_session_persists_id() {
     let (_tmp, services, bus, agent_id, _ws) = setup().await;
     let (conn, _rx, _agent) = connect();
@@ -3781,7 +3689,11 @@ async fn open_acp_session_persists_id() {
         .await
         .expect("open session");
     assert_eq!(opened.session_id, ACP_SID);
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.acp_session_id.as_deref(), Some(ACP_SID));
 
     // `session-create` status hint fires ahead of the `session/new` wire call
@@ -3838,7 +3750,11 @@ async fn resume_requires_capability_and_stored_id() {
     assert_eq!(opened.session_id, ACP_SID);
 
     // A successful resume keeps the stored id canonical (no overwrite).
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.acp_session_id.as_deref(), Some(ACP_SID));
 }
 
@@ -3891,7 +3807,11 @@ async fn resume_skips_foreign_session_after_cross_provider_switch() {
         "foreign session/load must be skipped after a committed cross-provider switch"
     );
     // The skip must not destroy the stored id: revert depends on it.
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.acp_session_id.as_deref(), Some(ACP_SID));
 
     // Switch-and-revert before the next message: the identity matches the
@@ -4017,7 +3937,11 @@ async fn recreate_acp_session_replaces_stored_id() {
         .await
         .expect("recreate session");
     assert_eq!(opened.session_id, ACP_SID);
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.acp_session_id.as_deref(), Some(ACP_SID));
 
     // No-clobber: recreating again with a stale expected-old reuses the stored
@@ -4037,7 +3961,11 @@ async fn recreate_acp_session_replaces_stored_id() {
         opened.modes.is_none(),
         "CAS loss must not surface modes captured from a session we didn't own"
     );
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.acp_session_id.as_deref(), Some(ACP_SID));
 }
 
@@ -4248,7 +4176,12 @@ async fn pre_output_transport_death_marks_error_and_suppresses_terminal_events()
     // Only the pre-first-token status hint reached the bus — no agent:failed,
     // no agent:stream:end (the worker owns the terminal decision).
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
@@ -4311,7 +4244,12 @@ async fn post_output_transport_death_keeps_terminal_events() {
     );
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
@@ -4404,7 +4342,11 @@ async fn truncation_cap_exhaustion_logs_terminal_outcome_and_idles() {
     )
     .await
     .expect("mark task in progress");
-    let mut session = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let mut session = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     session.parent_agent_id = Some(AgentId::from("parent-agent"));
     session.task_note_id = Some(note.id);
     bus.store()
@@ -4778,7 +4720,11 @@ async fn streaming_terminal_failure_persists_error_before_publishing_events() {
             }
         }
     }
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.status,
         AgentStatus::Error,
@@ -4867,11 +4813,20 @@ async fn provider_request_size_failure_surfaces_actionable_history_guidance() {
             assert!(message.contains("HTTP 400"));
             assert!(!message.contains("new agent conversation"));
         }
-        let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+        let stored = services
+            .store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .unwrap();
         assert_eq!(stored.status, AgentStatus::Error);
         assert_eq!(stored.stop_reason.as_deref(), Some(message.as_str()));
         let mut events = Vec::new();
-        while let Ok(Some(batch)) = timeout(Duration::from_millis(100), sub.recv()).await {
+        while let Ok(Some(batch)) = timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(100)),
+            sub.recv(),
+        )
+        .await
+        {
             events.extend(batch);
         }
         let failures: Vec<_> = events
@@ -4924,7 +4879,11 @@ async fn streaming_benign_cancel_does_not_persist_error() {
         "the -32800 cancel classifies benign: {err}"
     );
 
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_ne!(
         stored.status,
         AgentStatus::Error,
@@ -5012,7 +4971,11 @@ async fn assert_explicit_cancellation_is_not_recovered(
             .is_empty(),
         "cancelled work must not enroll for wake recovery"
     );
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_ne!(stored.status, AgentStatus::Error);
     assert!(stored.stop_reason.is_none());
     assert!(
@@ -5211,7 +5174,11 @@ async fn assert_output_free_fetch_failure_retries(error_message: &str) {
         "two failed attempts + the succeeding retry"
     );
 
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_ne!(
         stored.status,
         AgentStatus::Error,
@@ -5269,7 +5236,11 @@ async fn transient_provider_fetch_failure_exhausts_bounded_retries() {
         3,
         "1 initial attempt + 2 bounded retries, then terminal"
     );
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.status,
         AgentStatus::Error,
@@ -5318,7 +5289,11 @@ async fn terminal_provider_error_fails_fast_without_retry() {
         1,
         "a terminal error is never retried"
     );
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.status, AgentStatus::Error, "fails fast as today");
 }
 
@@ -5426,7 +5401,11 @@ async fn post_output_transient_fetch_failure_raises_blocker_attention() {
     );
 
     // Terminal classification is unchanged: Error persisted, context stashed.
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.status,
         AgentStatus::Error,
@@ -5485,7 +5464,11 @@ async fn post_output_transient_fetch_failure_raises_blocker_attention() {
     // raise and `agent:failed` then delivers the ordinary completion wake
     // (a grouped parent later gets the aggregate) — that is the existing
     // attention contract, not exercised by this test.
-    let parent = services.store.get_agent_session(&parent_id).await.unwrap();
+    let parent = services
+        .store
+        .get_agent_session_with_transcript(&parent_id)
+        .await
+        .unwrap();
     assert_eq!(
         parent.messages.len(),
         1,
@@ -5561,7 +5544,11 @@ async fn post_output_non_transient_error_raises_no_attention() {
         matches!(&err, intent_core::Error::Internal(msg) if msg.starts_with("session/prompt failed:")),
         "terminal error keeps the wrapper: {err}"
     );
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.status, AgentStatus::Error, "terminal as today");
     assert!(
         stored.attention_request_kind.is_none(),
@@ -5660,7 +5647,11 @@ async fn backoff_late_output_blocker_reason_reports_dispatched_attempt() {
         "exactly one session/prompt dispatched — the retry was abandoned"
     );
 
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.status, AgentStatus::Error);
     assert_eq!(
         stored.attention_request_kind.as_deref(),
@@ -5800,7 +5791,11 @@ async fn transient_fetch_failure_after_client_request_is_not_retried() {
     );
 
     // The side-effect-only path raises the blocker too, naming ITS cause.
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.status, AgentStatus::Error);
     assert_eq!(
         stored.attention_request_kind.as_deref(),
@@ -5948,7 +5943,12 @@ async fn assert_suspend_interrupt_enrolled(error_message: &str) {
     );
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     assert!(
@@ -6062,7 +6062,12 @@ async fn assert_awake_transient_failure(error_message: &str) {
     );
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     assert!(
@@ -6131,7 +6136,12 @@ async fn assert_suspend_rejects_terminal_failure(error_message: &str) {
     );
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     assert!(
@@ -6386,7 +6396,12 @@ async fn idle_timeout_silent_turn_suppresses_agent_failed() {
     );
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
@@ -6461,7 +6476,12 @@ async fn idle_timeout_after_output_flushes_partial_and_marks_streamed() {
     );
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let types: Vec<&str> = events.iter().map(|e| e.event_type.as_str()).collect();
@@ -6762,7 +6782,12 @@ async fn mid_turn_stall_emits_stalled_then_resumed_and_rearms() {
     .expect("worker task")
     .expect("stalls never fail the turn");
     assert_eq!(serde_json::to_value(stop).unwrap(), json!("end_turn"));
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
 
@@ -6956,7 +6981,12 @@ async fn buffered_update_drained_after_stall_still_emits_resumed() {
     .expect("turn settles")
     .expect("worker task")
     .expect_err("abandoned retry surfaces the attempt's error");
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
 
@@ -6996,7 +7026,12 @@ async fn sub_threshold_turn_emits_no_stall_status() {
         .expect("turn ok");
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let phases: Vec<&str> = events
@@ -7186,7 +7221,12 @@ async fn tool_call_in_flight_suppresses_stall_until_closed() {
     .expect("worker task")
     .expect("stalls never fail the turn");
     assert_eq!(serde_json::to_value(stop).unwrap(), json!("end_turn"));
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
 
@@ -7255,7 +7295,12 @@ async fn unclosed_tool_call_below_ceiling_emits_no_stalled() {
     .expect("worker task")
     .expect("suppression never fails the turn");
     assert_eq!(serde_json::to_value(stop).unwrap(), json!("end_turn"));
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
 
@@ -7336,7 +7381,12 @@ async fn unclosed_tool_call_past_ceiling_emits_stalled() {
     .expect("worker task")
     .expect("the ceiling advisory never fails the turn");
     assert_eq!(serde_json::to_value(stop).unwrap(), json!("end_turn"));
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let phases: Vec<&str> = events
@@ -7437,7 +7487,11 @@ async fn open_tool_call_silence_past_terminal_threshold_fails_turn_and_raises_at
         "{msg}"
     );
 
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.status, AgentStatus::Error);
     assert!(
         services.take_pending_terminal_error(&agent_id).is_some(),
@@ -7454,7 +7508,11 @@ async fn open_tool_call_silence_past_terminal_threshold_fails_turn_and_raises_at
             && reason.contains("still open"),
         "reason names the stall and the hung tool call: {reason}"
     );
-    let parent = services.store.get_agent_session(&parent_id).await.unwrap();
+    let parent = services
+        .store
+        .get_agent_session_with_transcript(&parent_id)
+        .await
+        .unwrap();
     assert_eq!(
         parent.messages.len(),
         1,
@@ -7564,7 +7622,11 @@ async fn open_tool_call_stall_with_cancelled_in_label_stays_terminal() {
         "a provider stall is never a benign cancel, whatever the tool label: {msg}"
     );
 
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.status,
         AgentStatus::Error,
@@ -7751,7 +7813,12 @@ async fn streaming_tool_call_past_open_tool_terminal_threshold_is_not_terminated
     .expect("worker task")
     .expect("a streaming tool call is never failed as a provider stall");
     assert_eq!(serde_json::to_value(stop).unwrap(), json!("end_turn"));
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let phases: Vec<&str> = events
@@ -7765,7 +7832,11 @@ async fn streaming_tool_call_past_open_tool_terminal_threshold_is_not_terminated
         "a streaming tool call is neither stalled nor terminated"
     );
     assert!(!events.iter().any(|e| e.event_type == "agent:failed"));
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert!(
         stored.attention_request_kind.is_none(),
         "no attention raise for a streaming tool call: {:?}",
@@ -7856,7 +7927,11 @@ async fn tool_free_provider_stall_past_terminal_threshold_fails_turn_and_raises_
     );
 
     // Ordinary terminal classification: Error persisted, context stashed.
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.status, AgentStatus::Error);
     assert!(
         services.take_pending_terminal_error(&agent_id).is_some(),
@@ -7898,7 +7973,11 @@ async fn tool_free_provider_stall_past_terminal_threshold_fails_turn_and_raises_
         json!("blocker-report")
     );
     // The parent received the direct blocker wake.
-    let parent = services.store.get_agent_session(&parent_id).await.unwrap();
+    let parent = services
+        .store
+        .get_agent_session_with_transcript(&parent_id)
+        .await
+        .unwrap();
     assert_eq!(
         parent.messages.len(),
         1,
@@ -7984,7 +8063,11 @@ async fn raise_stall_blocker_via_failed_turn(
     .expect_err("the provider stall fails the turn");
     services.set_test_busy(agent_id, false);
     let _ = services.take_pending_terminal_error(agent_id);
-    let stored = services.store.get_agent_session(agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.attention_request_kind.as_deref(), Some("blocker"));
     assert!(
         stored
@@ -8068,7 +8151,11 @@ async fn daemon_stall_blocker_clears_after_later_successful_turn() {
         .await
         .expect("the follow-up turn succeeds");
 
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert!(
         stored.attention_request_kind.is_none() && stored.attention_request_reason.is_none(),
         "the stall blocker is cleared after a successful turn: {:?}",
@@ -8105,7 +8192,11 @@ async fn daemon_stall_blocker_clears_after_later_successful_turn() {
     run_follow_up_turn(&services, &agent_id, &workspace_id, connect())
         .await
         .expect("second follow-up succeeds");
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.attention_request_reason.as_deref(),
         Some("agent-owned blocker")
@@ -8124,7 +8215,7 @@ async fn daemon_stall_blocker_survives_later_failed_and_cancelled_turns() {
     raise_stall_blocker_via_failed_turn(&services, &agent_id, &workspace_id).await;
     let stall_reason = services
         .store
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .unwrap()
         .attention_request_reason;
@@ -8148,7 +8239,11 @@ async fn daemon_stall_blocker_survives_later_failed_and_cancelled_turns() {
     .await
     .expect("a cancelled turn resolves");
 
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.attention_request_kind.as_deref(), Some("blocker"));
     assert_eq!(stored.attention_request_reason, stall_reason);
     let events = drain_events(&mut sub).await;
@@ -8162,7 +8257,11 @@ async fn daemon_stall_blocker_survives_later_failed_and_cancelled_turns() {
     run_follow_up_turn(&services, &agent_id, &workspace_id, connect())
         .await
         .expect("the later turn succeeds");
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert!(stored.attention_request_kind.is_none());
 }
 
@@ -8191,7 +8290,11 @@ async fn successful_turn_leaves_agent_blockers_and_discussions_pending() {
     run_follow_up_turn(&services, &agent_id, &workspace_id, connect())
         .await
         .expect("turn succeeds");
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.attention_request_kind.as_deref(), Some("blocker"));
     assert_eq!(
         stored.attention_request_reason.as_deref(),
@@ -8212,7 +8315,11 @@ async fn successful_turn_leaves_agent_blockers_and_discussions_pending() {
     run_follow_up_turn(&services, &agent_id, &workspace_id, connect())
         .await
         .expect("turn succeeds");
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.attention_request_kind.as_deref(), Some("discussion"));
     assert_eq!(
         stored.attention_request_reason.as_deref(),
@@ -8233,7 +8340,11 @@ async fn successful_turn_leaves_agent_blockers_and_discussions_pending() {
     run_follow_up_turn(&services, &agent_id, &workspace_id, connect())
         .await
         .expect("turn succeeds");
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.attention_request_kind.as_deref(), Some("blocker"));
     assert_eq!(
         stored.attention_request_reason.as_deref(),
@@ -8260,14 +8371,18 @@ async fn daemon_stall_blocker_clears_after_restart_on_next_successful_turn() {
     raise_stall_blocker_via_failed_turn(&services, &agent_id, &workspace_id).await;
     let store = services.store.clone();
     drop(services);
-    let restarted = Services::new(store).with_event_bus(bus.clone());
+    let restarted = Services::new_isolated(store).with_event_bus(bus.clone());
     let mut sub = bus.subscribe(SubscriptionFilter::default());
 
     run_follow_up_turn(&restarted, &agent_id, &workspace_id, connect())
         .await
         .expect("the follow-up turn succeeds after restart");
 
-    let stored = restarted.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = restarted
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert!(
         stored.attention_request_kind.is_none(),
         "the persisted stall blocker clears after restart: {:?}",
@@ -8290,7 +8405,7 @@ async fn empty_harness_wake_keeps_stall_blocker_and_nonempty_wake_clears_it() {
     raise_stall_blocker_via_failed_turn(&services, &agent_id, &workspace_id).await;
     let stall_reason = services
         .store
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .unwrap()
         .attention_request_reason;
@@ -8306,7 +8421,11 @@ async fn empty_harness_wake_keeps_stall_blocker_and_nonempty_wake_clears_it() {
         )
         .await;
     assert!(outcome.empty_response, "whitespace-only wake is empty");
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(stored.attention_request_kind.as_deref(), Some("blocker"));
     assert_eq!(
         stored.attention_request_reason, stall_reason,
@@ -8324,7 +8443,11 @@ async fn empty_harness_wake_keeps_stall_blocker_and_nonempty_wake_clears_it() {
         )
         .await;
     assert!(!outcome.empty_response);
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert!(
         stored.attention_request_kind.is_none(),
         "a successful wake clears the stall blocker"
@@ -8353,7 +8476,11 @@ async fn cancelled_stall_blocker_clear_retries_on_next_successful_turn() {
     .await;
     assert!(cancelled.is_err(), "the clear was cancelled on the gate");
     drop(held);
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.attention_request_kind.as_deref(),
         Some("blocker"),
@@ -8363,7 +8490,11 @@ async fn cancelled_stall_blocker_clear_retries_on_next_successful_turn() {
     run_follow_up_turn(&services, &agent_id, &workspace_id, connect())
         .await
         .expect("the follow-up turn succeeds");
-    let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+    let stored = services
+        .store
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert!(
         stored.attention_request_kind.is_none(),
         "the next successful turn clears the blocker after a cancelled clear"
@@ -8403,7 +8534,11 @@ async fn agent_raised_attention_rejects_reserved_stall_prefixes() {
                 "{reason}: {err}"
             );
         }
-        let stored = services.store.get_agent_session(&agent_id).await.unwrap();
+        let stored = services
+            .store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .unwrap();
         assert!(stored.attention_request_kind.is_none());
         services
             .agent_request_attention(
@@ -8594,7 +8729,12 @@ async fn prompt_turn_failure_stamps_turn_id_on_agent_failed() {
         .expect_err("transport death fails the turn");
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let failed = events
@@ -8641,7 +8781,12 @@ async fn prompt_turn_failure_omits_turn_id_when_absent() {
         .expect_err("transport death fails the turn");
 
     let mut events = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let failed = events
@@ -8950,7 +9095,11 @@ async fn open_session_resolves_and_persists_effective_model() {
         .open_acp_session(&conn, &session.id, "/tmp/ws", Vec::new())
         .await
         .expect("open session");
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.model.as_deref(),
         Some("default"),
@@ -8988,7 +9137,11 @@ async fn open_session_never_overwrites_explicit_model() {
         .open_acp_session(&conn, &session.id, "/tmp/ws", Vec::new())
         .await
         .expect("open session");
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.model.as_deref(),
         Some("sonnet"),
@@ -9026,7 +9179,11 @@ async fn open_session_resolves_explicit_bracketed_pick_display_model() {
         .open_acp_session(&conn, &session.id, "/tmp/ws", Vec::new())
         .await
         .expect("open session");
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.model.as_deref(),
         Some("claude-fable-5[1m]"),
@@ -9099,7 +9256,11 @@ async fn open_session_resolves_effective_model_for_null_model() {
         .open_acp_session(&conn, &session.id, "/tmp/ws", Vec::new())
         .await
         .expect("open session");
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     // The session-open fill never pins the adapter's floating `default`
     // alias (no concrete model is known), and never the D13 display name,
     // which stays a stats-only resolution (monorepo#1534).
@@ -9134,7 +9295,11 @@ async fn open_session_without_config_options_keeps_placeholder() {
         .open_acp_session(&conn, &session.id, "/tmp/ws", Vec::new())
         .await
         .expect("open session");
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     assert_eq!(stored.model.as_deref(), Some("default"));
     let (_, resolved, _, _) = bus
         .store()
@@ -9199,7 +9364,11 @@ async fn resume_session_resolves_and_persists_effective_model() {
         .await
         .expect("resume")
         .expect("resume yields opened session");
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     assert_eq!(stored.model.as_deref(), Some("default"));
     let (_, resolved, _, _) = bus
         .store()
@@ -9364,7 +9533,11 @@ async fn session_open_persists_effort_levels_and_emits_on_change_only() {
         .expect("open session");
 
     let expected = ["low", "medium", "high", "max"].map(String::from).to_vec();
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     assert_eq!(stored.effort_levels.as_deref(), Some(expected.as_slice()));
     // The wire projection carries the camelCase field.
     let lite = intent_core::AgentLite::from_session(stored, 0, None, None, None, None, None);
@@ -9446,7 +9619,11 @@ async fn session_open_without_selector_clears_persisted_effort_levels() {
         .open_acp_session(&conn, &session.id, "/tmp/ws", Vec::new())
         .await
         .expect("open session");
-    let stored = bus.store().get_agent_session(&session.id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&session.id)
+        .await
+        .unwrap();
     assert_eq!(stored.effort_levels, None, "cleared on none advertised");
     // The wire projection omits the field entirely.
     let lite = intent_core::AgentLite::from_session(stored, 0, None, None, None, None, None);
@@ -9515,7 +9692,11 @@ async fn cas_losing_recreate_leaves_effort_levels_untouched() {
     );
 
     // The winner's persisted set survives.
-    let stored = bus.store().get_agent_session(&agent_id).await.unwrap();
+    let stored = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
     assert_eq!(
         stored.effort_levels.as_deref(),
         Some(winner_levels.as_slice()),
@@ -10143,7 +10324,7 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
 
     let session = services
         .store
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
     let pending = session.pending_proposals();
@@ -10366,7 +10547,12 @@ async fn activity_throttle_window_is_shared_between_chunk_and_tool_arms() {
         .await;
 
     let mut events: Vec<Event> = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let activities: Vec<&Event> = events
@@ -10509,7 +10695,12 @@ async fn thought_deltas_carry_thinking_block_type_and_skip_live_previews() {
     }
 
     let mut events: Vec<Event> = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let deltas: Vec<&Event> = events
@@ -10746,7 +10937,12 @@ async fn group_opening_text_block_precedes_its_tool_blocks_in_snapshot_and_persi
     // with the snapshot positions: the group-opening chunks all name `m1:0`,
     // and every tool event names a strictly later index.
     let mut events: Vec<Event> = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     let group_deltas: Vec<&Event> = events
@@ -10999,7 +11195,12 @@ fn tool_done_note(id: &str) -> IncomingNotification {
 
 async fn drain_tool_call_events(sub: &mut crate::Subscription) -> Vec<Event> {
     let mut events: Vec<Event> = Vec::new();
-    while let Ok(Some(batch)) = timeout(Duration::from_millis(300), sub.recv()).await {
+    while let Ok(Some(batch)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(300)),
+        sub.recv(),
+    )
+    .await
+    {
         events.extend(batch);
     }
     events.retain(|e| e.event_type == "agent:tool:call");
@@ -11048,10 +11249,11 @@ async fn resolve_session_is_orchestrator_gated_on_provider() {
     let (_tmp, services, _bus, agent_id, _ws) = setup().await;
     let mut stored = services
         .store
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
-    // Historical orchestrator id with no snapshot: the name fallback decides.
+    // A historical bundle without a snapshot still restricts Coordinator.
+    stored.harness_version = "3.5".to_string();
     stored.specialist = Some("spec-writer".to_string());
     assert!(
         services
@@ -11066,6 +11268,14 @@ async fn resolve_session_is_orchestrator_gated_on_provider() {
             "{provider} must skip orchestrator resolution"
         );
     }
+    stored.harness_version = intent_core::CURRENT_HARNESS_VERSION.to_string();
+    stored.specialist = Some("developer".to_string());
+    assert!(
+        !services
+            .resolve_session_is_orchestrator("claude-code", &stored)
+            .await,
+        "Developer retains editing tools"
+    );
     // Plain agents resolve false even on claude-code.
     stored.specialist = None;
     assert!(
@@ -11084,7 +11294,7 @@ async fn resolve_session_is_orchestrator_prefers_frozen_snapshot() {
     let (_tmp, services, _bus, agent_id, _ws) = setup().await;
     let mut stored = services
         .store
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
     stored.specialist = Some("spec-writer".to_string());
@@ -11133,7 +11343,7 @@ async fn resolve_session_is_orchestrator_project_tier_via_repository_path() {
 
     let mut stored = services
         .store
-        .get_agent_session(&agent_id)
+        .get_agent_session_with_transcript(&agent_id)
         .await
         .expect("session");
     stored.workspace_id = ws2;
@@ -11296,7 +11506,15 @@ fn map_acp_session_error_maps_auth_and_demotes_verdict() {
 #[test]
 fn prompt_auth_required_turn_error_matches_mapped_shape() {
     use intent_core::Error;
-    for id in ["auggie", "claude-code", "codex", "opencode", "droid", "pi"] {
+    for id in [
+        "auggie",
+        "claude-code",
+        "codex",
+        "opencode",
+        "droid",
+        "pi",
+        "cursor",
+    ] {
         let msg = format!(
             "session/prompt: {}",
             crate::provider_auth::not_authenticated_message(id)
@@ -11357,7 +11575,15 @@ fn prompt_auth_required_turn_error_matches_mapped_shape() {
 #[test]
 fn load_auth_required_error_matches_mapped_shape() {
     use intent_core::Error;
-    for id in ["auggie", "claude-code", "codex", "opencode", "droid", "pi"] {
+    for id in [
+        "auggie",
+        "claude-code",
+        "codex",
+        "opencode",
+        "droid",
+        "pi",
+        "cursor",
+    ] {
         let msg = format!(
             "session/load: {}",
             crate::provider_auth::not_authenticated_message(id)
@@ -11949,7 +12175,7 @@ mod profile_native_session_tests {
             let stored = self
                 .services
                 .store
-                .get_agent_session(&self.agent_id)
+                .get_agent_session_with_transcript(&self.agent_id)
                 .await
                 .unwrap();
             match stored.acp_session_id {
@@ -11982,7 +12208,7 @@ mod profile_native_session_tests {
             let stored = self
                 .services
                 .store
-                .get_agent_session(&self.agent_id)
+                .get_agent_session_with_transcript(&self.agent_id)
                 .await
                 .unwrap();
             stored

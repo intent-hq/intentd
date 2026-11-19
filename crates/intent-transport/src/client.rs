@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::events::{error_frame, success_frame};
 use crate::host_env::detect_has_display;
 use crate::protocol::PROTOCOL_VERSION;
-use crate::reverse::ReverseClientIdentity;
+use crate::reverse::{ClaimedHello, HelloClaim};
 
 /// A classified `client.hello` request awaiting handling by the connection task.
 pub(crate) struct ClientRequest {
@@ -115,13 +115,21 @@ pub(crate) fn server_json(
     build_commit: Option<&str>,
     is_local: bool,
 ) -> Value {
+    let capabilities = json!({ "desktopControl": 1, "discussionConversations": 1, "discussionMessageActions": 1, "discussionReactions": 1, "discussionAgentMessaging": 1, "discussionAgentActivity": 1, "discussionPrincipalMentions": 1, "discussionManagement": 1, "liveState": true, "eventStreamRecovery": 1, "collaborationIdentity": 1, "hostMembership": 1, "workspaceMembershipEvents": 1, "workspaceGuestRoles": 1, "invitationAccountSearch": 1, "personalPairing": 1, "authenticatedDevices": 1, "agentRetire": 1, "scriptLifecycle": 1, "scriptMonitors": 2, "scriptActiveLists": 1, "repositoryContext": 1, "repositorySelection": 1, "nativeReview": 1, "nativeReviewCompanion": 1, "repositoryResourceRead": 1, "repositoryResourcePages": 1, "gitlabChildGitPolicy": 1, "gitlabCheckout": 1, "gitlabCheckoutRepoConfig": 1, "gitlabCheckoutOwnerAvatar": 1, "submissionCorrelation": 1, "prWorkspaceLookup": 1, "agentWorkers": 1, "noteTruncatedRead": 1, "workspaceLabels": 1, "secretRequests": 1, "workspaceAutoArchiveOptOut": 1, "messageBlockPages": 1, "boundedReads": 1 });
+    let mut capabilities = capabilities;
+    capabilities["remoteAgentSkills"] = json!(1);
+    capabilities["agentPlugins"] = json!(1);
+    // agent.importableSessions.list / agent.importSession (§5.5).
+    capabilities["sessionImport"] = json!(1);
+    // Per-agent CoW sandboxes are retired (protocol 16).
+    capabilities["agentIsolation"] = json!(2);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,
         "osArch": format!("{os}/{arch}"),
         "version": version,
         "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": { "liveState": true, "eventStreamRecovery": 1, "antigravitySetup": 1, "collaborationIdentity": 1, "hostMembership": 1, "workspaceMembershipEvents": 1, "invitationAccountSearch": 1, "personalPairing": 1, "authenticatedDevices": 1, "agentRetire": 1, "scriptLifecycle": 1, "scriptMonitors": 2, "scriptActiveLists": 1, "repositoryContext": 1, "repositorySelection": 1, "nativeReview": 1, "nativeReviewCompanion": 1, "repositoryResourceRead": 1, "repositoryResourcePages": 1, "gitlabChildGitPolicy": 1, "gitlabCheckout": 1, "gitlabCheckoutRepoConfig": 1, "gitlabCheckoutOwnerAvatar": 1, "submissionCorrelation": 1, "prWorkspaceLookup": 1, "agentWorkers": 1, "noteTruncatedRead": 1 },
+        "capabilities": capabilities,
     });
     if let Some(build_commit) = build_commit {
         server
@@ -130,6 +138,64 @@ pub(crate) fn server_json(
             .insert("buildCommit".into(), build_commit.into());
     }
     server
+}
+
+/// Add what depends on the running daemon to a successful hello `frame`:
+/// `server.daemonMode` (`regular` | `node`), `startupStatus: 1` when the full
+/// composition tracks startup, `remoteMachines: 1` when this backend places
+/// agents on exposed machines (the remote feature, not node mode), together
+/// with `remoteInitialAgent: 1`: `workspace.create` accepts
+/// `initialAgent.placement`; `workspaceHomes: 1` on every orchestrator.
+pub(crate) fn with_runtime_capabilities(
+    frame: Option<String>,
+    daemon_mode: intent_core::settings_file::DaemonMode,
+    startup_status: bool,
+    remote_machines: bool,
+) -> Option<String> {
+    frame.map(|frame| {
+        let mut value: Value = serde_json::from_str(&frame).expect("encoded hello");
+        if value.get("result").is_some() {
+            value["result"]["server"]["daemonMode"] =
+                json!(crate::catalog::daemon_mode(daemon_mode));
+            let capabilities = &mut value["result"]["server"]["capabilities"];
+            if startup_status {
+                capabilities["startupStatus"] = json!(1);
+            }
+            if remote_machines {
+                capabilities["remoteMachines"] = json!(1);
+                capabilities["remoteInitialAgent"] = json!(1);
+                // Link traffic capture is served wherever exposed machines
+                // are: never in node mode.
+                capabilities["remoteLinkTraffic"] = json!(1);
+                // Remote agents' saved scripts run on their machines
+                // (nodeProtocol 8): advertised only with `remoteMachines`.
+                capabilities["remoteScripts"] = json!(1);
+                // E2B cloud machines: the backend starts its own machines,
+                // only where it places agents on exposed machines.
+                capabilities["cloudMachines"] = json!(1);
+                // Several named E2B entries, each with its own key.
+                capabilities["cloudMachineEntries"] = json!(1);
+                // Northflank entries next to E2B ones, and the
+                // provider-neutral placement `target: "cloud"`.
+                capabilities["cloudMachineProviders"] = json!(1);
+                // `remoteMachines.models`, the experimental machine model
+                // lookup (and the agents' `ws.agent.machineModels`).
+                capabilities["remoteMachineModels"] = json!(1);
+                // `remoteMachines.claim`: add a machine from an
+                // `intent://node` link.
+                capabilities["remoteMachineClaim"] = json!(1);
+                // `remoteMachines.order` / `setOrder`: the user-ordered
+                // list that placements without a machine walk.
+                capabilities["machineOrder"] = json!(1);
+            }
+            // Workspace homes are part of orchestrator mode
+            // (`Services::workspace_homes`).
+            if daemon_mode == intent_core::settings_file::DaemonMode::Orchestrator {
+                capabilities["workspaceHomes"] = json!(1);
+            }
+        }
+        value.to_string()
+    })
 }
 
 /// A deliberately compiled test host can exercise the real negotiation path.
@@ -164,10 +230,13 @@ fn apply_monitor_test_support(server: &mut Value, enabled: bool) {
 
 /// Result of [`handle`]: the response frame (`None` for a notification) and,
 /// on success, the identity the connection now carries — what the connection
-/// task binds onto its reverse-registry entry (REV-2).
+/// task binds onto its reverse-registry entry (REV-2). It comes from the
+/// hello's [`HelloClaim`], so it names the claimed id: reserved, and so
+/// bindable, only as [`ClaimedHello::Reserved`] — a detached guard's claim
+/// reserves nothing.
 pub(crate) struct HelloOutcome {
     pub frame: Option<String>,
-    pub bound: Option<ReverseClientIdentity>,
+    pub bound: Option<ClaimedHello>,
 }
 
 pub(crate) fn reject_role(req: &ClientRequest) -> Option<String> {
@@ -235,12 +304,20 @@ pub(crate) fn scope_to_caller(raw: ClientId) -> ClientId {
 /// host identification and re-returns the same `server` block (PROTOCOL
 /// §5.17). `version` is the daemon binary's version
 /// ([`crate::SystemControl::daemon_version`]), never this crate's own.
+///
+/// `claim` claims the resolved id for the connection
+/// ([`crate::reverse::PrimaryReverseGuard::claim_hello`]) before the client
+/// row is persisted, so the id is active for the superseded-id rehome
+/// throughout (intent-hq/intent#8045) — a server-generated id too, before the
+/// response reveals it. The claim alone supplies the id this hello persists,
+/// replies with and binds; a failed hello drops it, releasing any reservation.
 pub(crate) async fn handle(
     req: ClientRequest,
     api: &dyn WorkspaceApi,
     client_id: &mut Option<ClientId>,
     is_local: bool,
     version: &str,
+    claim: impl FnOnce(ClientId) -> HelloClaim,
 ) -> HelloOutcome {
     if req.connection_role != ConnectionRole::Ordinary {
         return HelloOutcome {
@@ -265,7 +342,10 @@ pub(crate) async fn handle(
             bound: None,
         };
     }
-    let resolved = scope_to_caller(req.client_id.map(ClientId::from_string).unwrap_or_default());
+    let claim = claim(scope_to_caller(
+        req.client_id.map(ClientId::from_string).unwrap_or_default(),
+    ));
+    let resolved = claim.client_id().clone();
     if let Err(e) = api
         .upsert_client(
             resolved.clone(),
@@ -280,6 +360,22 @@ pub(crate) async fn handle(
             bound: None,
         };
     }
+    let superseded = superseded_client_ids(&resolved);
+    // Rehoming tabs is browser management: it needs the same current host
+    // execution authority as the browser RPCs, not just namespace ownership
+    // (a member demoted to guest keeps its namespace but loses the browser).
+    if !superseded.is_empty() && crate::context::may_manage_workspaces(api).await {
+        if let Err(e) = api
+            .rehome_superseded_browser_tabs(resolved.clone(), superseded)
+            .await
+        {
+            tracing::warn!(
+                client_id = %resolved.as_str(),
+                error = %e,
+                "client.hello: rehoming browser tabs from superseded client ids failed"
+            );
+        }
+    }
     *client_id = Some(resolved.clone());
     let server = connection_server_json(is_local, version);
     HelloOutcome {
@@ -292,13 +388,30 @@ pub(crate) async fn handle(
                 "server": server,
             })),
         ),
-        bound: Some(ReverseClientIdentity {
-            client_id: resolved,
-            name: req.name,
-            capabilities: req.capabilities.unwrap_or_else(|| json!({})),
-            host: req.host,
-        }),
+        bound: Some(claim.complete(
+            req.name,
+            req.capabilities.unwrap_or_else(|| json!({})),
+            req.host,
+        )),
     }
+}
+
+/// Earlier ids of the device that hello'd as `resolved` (intent-hq/intent#8045):
+/// every proper `:`-suffix of `resolved` (for `a:b:c`, `b:c` then `c`) — the
+/// ids it presented before a backend namespaced it ([`scope_to_caller`]) —
+/// kept only when the caller may already act as that id
+/// (`scope_to_caller(id) == id`). The administrator may act as any id; a
+/// collaborator only inside its own `{principalId}:` namespace, so presenting
+/// another member's raw id (resolved to `{principalId}:{raw}`) never reaches
+/// that member's tabs.
+pub(crate) fn superseded_client_ids(resolved: &ClientId) -> Vec<ClientId> {
+    let raw = resolved.as_str();
+    raw.match_indices(':')
+        .map(|(i, _)| &raw[i + 1..])
+        .filter(|tail| !tail.is_empty())
+        .map(|tail| ClientId::from_string(tail.to_string()))
+        .filter(|id| scope_to_caller(id.clone()) == *id)
+        .collect()
 }
 
 /// Build the response frame for a `client.hello` result, or `None` for a

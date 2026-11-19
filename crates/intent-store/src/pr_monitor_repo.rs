@@ -18,11 +18,13 @@ use crate::Store;
 
 mod prepared_write;
 mod registration;
+#[cfg(feature = "postgres")]
+pub(crate) use prepared_write::check_replacement_identity;
 pub use prepared_write::PreparedMonitorWrite;
+#[cfg(feature = "postgres")]
+pub(crate) use registration::check_rearm_compatible;
 
-pub(crate) fn captured_monitor_exists(
-    expected: &QualifiedPrMonitor,
-) -> QueryBuilder<'static, Sqlite> {
+pub(crate) fn captured_monitor_exists(expected: &QualifiedPrMonitor) -> QueryBuilder<Sqlite> {
     let mut query = QueryBuilder::new("SELECT monitor_id FROM pr_monitor");
     prepared_write::captured_condition(&mut query, expected);
     query
@@ -31,7 +33,8 @@ pub(crate) fn captured_monitor_exists(
 #[cfg(test)]
 mod qualification_tests;
 
-const COLUMNS: &str = "monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, \
+pub(crate) const COLUMNS: &str =
+    "monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, \
     state, last_snapshot, baseline_snapshot, pending_changes, pending_since, last_change_at, \
     last_polled_at, last_error, created_at, updated_at";
 
@@ -41,7 +44,7 @@ pub(crate) const TARGET_COLUMNS: &str =
 
 // This is a compatibility boundary, not evidence that an unresolved row is
 // GitHub. Only a later service with original-writer evidence may qualify it.
-const LEGACY_LOOKUP: &str = "((target_provenance = 'unresolved' AND target_provider IS NULL \
+pub(crate) const LEGACY_LOOKUP: &str = "((target_provenance = 'unresolved' AND target_provider IS NULL \
     AND target_instance_base_url IS NULL AND target_project_path IS NULL AND target_kind IS NULL) OR \
     (target_provenance != 'unresolved' AND target_provider = 'github' AND target_instance_base_url = 'https://github.com' \
      AND target_kind = 'pull-request'))";
@@ -56,7 +59,7 @@ pub enum MonitorTargetProvenance {
 }
 
 impl MonitorTargetProvenance {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::CapturedRequest => "captured-request",
             Self::LegacyGithubWriter => "legacy-github-writer",
@@ -95,8 +98,8 @@ pub struct QualifiedPrMonitor {
     target: PersistedMonitorTarget,
     // Preserve raw pending JSON (including malformed or unusually formatted
     // legacy values). The legacy PrMonitor decoder deliberately normalizes it.
-    original_text: Vec<Option<String>>,
-    columns: TargetColumns,
+    pub(crate) original_text: Vec<Option<String>>,
+    pub(crate) columns: TargetColumns,
 }
 
 impl QualifiedPrMonitor {
@@ -137,6 +140,16 @@ impl Store {
         expected: &QualifiedPrMonitor,
         now: &str,
     ) -> Result<bool> {
+        dispatch!(self, backend => backend.cancel_qualified_pr_monitor(expected, now).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn cancel_qualified_pr_monitor(
+        &self,
+        expected: &QualifiedPrMonitor,
+        now: &str,
+    ) -> Result<bool> {
         let mut query =
             QueryBuilder::<Sqlite>::new("UPDATE pr_monitor SET state = 'cancelled', updated_at = ");
         query.push_bind(now.to_owned());
@@ -161,23 +174,23 @@ pub enum MonitorQualificationOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TargetColumns {
-    provider: Option<String>,
-    instance: Option<String>,
-    project: Option<String>,
-    kind: Option<String>,
-    provenance: String,
-    reason: Option<String>,
+pub(crate) struct TargetColumns {
+    pub(crate) provider: Option<String>,
+    pub(crate) instance: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) provenance: String,
+    pub(crate) reason: Option<String>,
 }
 
-fn provider_word(provider: RepositoryProvider) -> &'static str {
+pub(crate) fn provider_word(provider: RepositoryProvider) -> &'static str {
     match provider {
         RepositoryProvider::Github => "github",
         RepositoryProvider::Gitlab => "gitlab",
     }
 }
 
-fn kind_word(kind: RepositoryResourceKind) -> &'static str {
+pub(crate) fn kind_word(kind: RepositoryResourceKind) -> &'static str {
     match kind {
         RepositoryResourceKind::PullRequest => "pull-request",
         RepositoryResourceKind::MergeRequest => "merge-request",
@@ -187,7 +200,7 @@ fn kind_word(kind: RepositoryResourceKind) -> &'static str {
 
 /// Validate storage invariants only. Provider URL/path canonicalization belongs
 /// to the caller's canonical resolver, not a second parser in the Store.
-fn target_number(target: &ReviewTarget) -> Result<i64> {
+pub(crate) fn target_number(target: &ReviewTarget) -> Result<i64> {
     let number = i64::try_from(target.number)
         .ok()
         .filter(|n| *n > 0)
@@ -217,7 +230,7 @@ fn target_number(target: &ReviewTarget) -> Result<i64> {
     Ok(number)
 }
 
-fn validate_monitor_target(
+pub(crate) fn validate_monitor_target(
     monitor: &PrMonitor,
     target: &ReviewTarget,
     provenance: MonitorTargetProvenance,
@@ -260,15 +273,15 @@ fn validate_target_identity(
 
 /// Classify a narrow summary row with the same target decoder as full reads.
 /// Private and unresolved monitors never enter generic agent summaries.
-pub(crate) fn legacy_monitor_summary(row: &SqliteRow) -> Result<bool> {
+pub(crate) fn legacy_monitor_summary(row: &impl MonitorRow) -> Result<bool> {
     let repo = intent_core::RepoRef::new(
-        row.try_get::<String, _>("repo_owner")
+        row.text("repo_owner")
             .map_err(|error| intent_core::Error::Internal(error.to_string()))?,
-        row.try_get::<String, _>("repo_name")
+        row.text("repo_name")
             .map_err(|error| intent_core::Error::Internal(error.to_string()))?,
     );
     let number = row
-        .try_get("pr_number")
+        .int("pr_number")
         .map_err(|error| intent_core::Error::Internal(error.to_string()))?;
     Ok(matches!(
         TargetColumns::from_row(row)?.resolution(&repo, number),
@@ -280,7 +293,7 @@ pub(crate) fn legacy_monitor_summary(row: &SqliteRow) -> Result<bool> {
 }
 
 impl TargetColumns {
-    fn resolved(target: &ReviewTarget, provenance: MonitorTargetProvenance) -> Self {
+    pub(crate) fn resolved(target: &ReviewTarget, provenance: MonitorTargetProvenance) -> Self {
         Self {
             provider: Some(provider_word(target.repository.provider).into()),
             instance: Some(target.repository.instance_base_url.clone()),
@@ -291,9 +304,9 @@ impl TargetColumns {
         }
     }
 
-    fn from_row(row: &SqliteRow) -> Result<Self> {
+    fn from_row(row: &impl MonitorRow) -> Result<Self> {
         let text = |column| {
-            row.try_get(column).map_err(|e| {
+            row.opt_text(column).map_err(|e| {
                 intent_core::Error::Internal(format!("read monitor target {column}: {e}"))
             })
         };
@@ -302,7 +315,7 @@ impl TargetColumns {
             instance: text("target_instance_base_url")?,
             project: text("target_project_path")?,
             kind: text("target_kind")?,
-            provenance: row.try_get("target_provenance").map_err(|e| {
+            provenance: row.text("target_provenance").map_err(|e| {
                 intent_core::Error::Internal(format!("read monitor provenance: {e}"))
             })?,
             reason: text("target_unresolved_reason")?,
@@ -355,7 +368,7 @@ impl TargetColumns {
         decode().unwrap_or_else(|| unresolved(MonitorTargetUnresolvedReason::InvalidTarget))
     }
 
-    fn values(&self) -> [Option<&str>; 6] {
+    pub(crate) fn values(&self) -> [Option<&str>; 6] {
         [
             self.provider.as_deref(),
             self.instance.as_deref(),
@@ -367,7 +380,7 @@ impl TargetColumns {
     }
 }
 
-fn qualified_from_row(row: &SqliteRow) -> Result<QualifiedPrMonitor> {
+pub(crate) fn qualified_from_row(row: &impl MonitorRow) -> Result<QualifiedPrMonitor> {
     let monitor = monitor_from_row(row)?;
     let columns = TargetColumns::from_row(row)?;
     let original_text = COLUMNS
@@ -377,7 +390,7 @@ fn qualified_from_row(row: &SqliteRow) -> Result<QualifiedPrMonitor> {
             if column == "pr_number" {
                 Ok(None)
             } else {
-                row.try_get(column).map_err(|e| {
+                row.opt_text(column).map_err(|e| {
                     intent_core::Error::Internal(format!("capture monitor {column}: {e}"))
                 })
             }
@@ -397,15 +410,7 @@ impl Store {
     /// # Errors
     /// Returns `NotFound` for an absent ID, or `Internal` for a database failure.
     pub async fn get_qualified_pr_monitor(&self, id: &PrMonitorId) -> Result<QualifiedPrMonitor> {
-        let row = sqlx::query(&format!(
-            "SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor WHERE monitor_id = ?"
-        ))
-        .bind(&id.0)
-        .fetch_optional(self.read_pool())
-        .await
-        .map_err(|e| intent_core::Error::Internal(format!("get qualified monitor: {e}")))?
-        .ok_or_else(|| intent_core::Error::NotFound(format!("pr monitor {} not found", id.0)))?;
-        qualified_from_row(&row)
+        dispatch!(self, backend => backend.get_qualified_pr_monitor(id).await)
     }
 
     /// Load active resolved AND unresolved records for recovery/inspection.
@@ -414,10 +419,7 @@ impl Store {
     /// # Errors
     /// Returns `Internal` for a database failure.
     pub async fn load_active_qualified_pr_monitors(&self) -> Result<Vec<QualifiedPrMonitor>> {
-        sqlx::query(&format!("SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor WHERE state = 'active' ORDER BY created_at, monitor_id"))
-            .fetch_all(self.read_pool()).await
-            .map_err(|e| intent_core::Error::Internal(format!("load qualified monitors: {e}")))?
-            .iter().map(qualified_from_row).collect()
+        dispatch!(self, backend => backend.load_active_qualified_pr_monitors().await)
     }
 
     /// List an agent's rows with their original target evidence, including history.
@@ -429,13 +431,106 @@ impl Store {
         &self,
         agent: &AgentId,
     ) -> Result<Vec<QualifiedPrMonitor>> {
-        self.list_qualified_monitors("agent_id", &agent.0).await
+        dispatch!(self, backend => backend.list_qualified_pr_monitors_by_agent(agent).await)
     }
 
     /// List a workspace's rows with target evidence for destination-aware projection.
     ///
     /// # Errors
     /// Returns `Internal` for a database failure or malformed stored row.
+    pub async fn list_qualified_pr_monitors_by_workspace(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> Result<Vec<QualifiedPrMonitor>> {
+        dispatch!(self, backend => backend.list_qualified_pr_monitors_by_workspace(workspace).await)
+    }
+
+    /// Find the active, qualified target owned by this agent. Never uses an
+    /// unresolved legacy slot as a match for a caller's qualified target.
+    ///
+    /// # Errors
+    /// Returns `InvalidParams` for an invalid target or `Internal` on database failure.
+    pub async fn find_active_qualified_pr_monitor(
+        &self,
+        agent: &AgentId,
+        target: &ReviewTarget,
+    ) -> Result<Option<QualifiedPrMonitor>> {
+        dispatch!(self, backend => backend.find_active_qualified_pr_monitor(agent, target).await)
+    }
+
+    /// Owner-agnostic lookup for the existing workspace refusal/adoption boundary.
+    ///
+    /// # Errors
+    /// Returns `InvalidParams` for an invalid target or `Internal` on database failure.
+    pub async fn find_active_qualified_pr_monitor_in_workspace(
+        &self,
+        workspace: &WorkspaceId,
+        target: &ReviewTarget,
+    ) -> Result<Option<QualifiedPrMonitor>> {
+        dispatch!(self, backend => backend.find_active_qualified_pr_monitor_in_workspace(workspace, target).await)
+    }
+
+    /// Insert a canonical target established by trusted application code.
+    /// The caller supplies provenance from actual evidence, never an archive's
+    /// self-asserted label. URL/path canonicalization and admission stay external.
+    ///
+    /// # Errors
+    /// Returns `InvalidParams` for inconsistent data and `Internal` on database failure.
+    /// A uniqueness conflict returns `Ok(false)` without changing the existing owner.
+    pub async fn insert_qualified_pr_monitor(
+        &self,
+        m: &PrMonitor,
+        target: &ReviewTarget,
+        provenance: MonitorTargetProvenance,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.insert_qualified_pr_monitor(m, target, provenance).await)
+    }
+
+    /// Qualify an unresolved row using separately established target evidence.
+    /// Compares all raw old fields plus all prior target fields in one UPDATE;
+    /// changes ONLY target columns. A competing owner/state/poll/qualification
+    /// write cannot be hidden by an unchanged `updated_at`. Resolved rows are not
+    /// retargeted. Repeating the same applied qualification is idempotent.
+    ///
+    /// # Errors
+    /// Returns `InvalidParams` for inconsistent target data and `Internal` on database failure.
+    pub async fn qualify_legacy_pr_monitor_target(
+        &self,
+        expected: &QualifiedPrMonitor,
+        target: &ReviewTarget,
+        provenance: MonitorTargetProvenance,
+    ) -> Result<MonitorQualificationOutcome> {
+        dispatch!(self, backend => backend.qualify_legacy_pr_monitor_target(expected, target, provenance).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn get_qualified_pr_monitor(&self, id: &PrMonitorId) -> Result<QualifiedPrMonitor> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor WHERE monitor_id = ?"
+        )))
+        .bind(&id.0)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(|e| intent_core::Error::Internal(format!("get qualified monitor: {e}")))?
+        .ok_or_else(|| intent_core::Error::NotFound(format!("pr monitor {} not found", id.0)))?;
+        qualified_from_row(&row)
+    }
+
+    pub async fn load_active_qualified_pr_monitors(&self) -> Result<Vec<QualifiedPrMonitor>> {
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor WHERE state = 'active' ORDER BY created_at, monitor_id")))
+            .fetch_all(self.read_pool()).await
+            .map_err(|e| intent_core::Error::Internal(format!("load qualified monitors: {e}")))?
+            .iter().map(qualified_from_row).collect()
+    }
+
+    pub async fn list_qualified_pr_monitors_by_agent(
+        &self,
+        agent: &AgentId,
+    ) -> Result<Vec<QualifiedPrMonitor>> {
+        self.list_qualified_monitors("agent_id", &agent.0).await
+    }
+
     pub async fn list_qualified_pr_monitors_by_workspace(
         &self,
         workspace: &WorkspaceId,
@@ -449,17 +544,12 @@ impl Store {
         scope: &str,
         id: &str,
     ) -> Result<Vec<QualifiedPrMonitor>> {
-        sqlx::query(&format!("SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor WHERE {scope} = ? ORDER BY created_at, monitor_id"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS}, {TARGET_COLUMNS} FROM pr_monitor WHERE {scope} = ? ORDER BY created_at, monitor_id")))
             .bind(id).fetch_all(self.read_pool()).await
             .map_err(|e| intent_core::Error::Internal(format!("list qualified monitors: {e}")))?
             .iter().map(qualified_from_row).collect()
     }
 
-    /// Find the active, qualified target owned by this agent. Never uses an
-    /// unresolved legacy slot as a match for a caller's qualified target.
-    ///
-    /// # Errors
-    /// Returns `InvalidParams` for an invalid target or `Internal` on database failure.
     pub async fn find_active_qualified_pr_monitor(
         &self,
         agent: &AgentId,
@@ -469,10 +559,6 @@ impl Store {
             .await
     }
 
-    /// Owner-agnostic lookup for the existing workspace refusal/adoption boundary.
-    ///
-    /// # Errors
-    /// Returns `InvalidParams` for an invalid target or `Internal` on database failure.
     pub async fn find_active_qualified_pr_monitor_in_workspace(
         &self,
         workspace: &WorkspaceId,
@@ -494,7 +580,7 @@ impl Store {
             AND target_provider = ? AND target_instance_base_url = ? AND target_kind = ? AND pr_number = ? \
             AND CASE WHEN target_provider = 'github' THEN lower(target_project_path) ELSE target_project_path END \
                 = CASE WHEN ? = 'github' THEN lower(?) ELSE ? END");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .bind(provider_word(target.repository.provider))
             .bind(&target.repository.instance_base_url)
@@ -510,13 +596,6 @@ impl Store {
         Ok(found.filter(|m| matches!(m.target, PersistedMonitorTarget::Resolved { .. })))
     }
 
-    /// Insert a canonical target established by trusted application code.
-    /// The caller supplies provenance from actual evidence, never an archive's
-    /// self-asserted label. URL/path canonicalization and admission stay external.
-    ///
-    /// # Errors
-    /// Returns `InvalidParams` for inconsistent data and `Internal` on database failure.
-    /// A uniqueness conflict returns `Ok(false)` without changing the existing owner.
     pub async fn insert_qualified_pr_monitor(
         &self,
         m: &PrMonitor,
@@ -528,7 +607,7 @@ impl Store {
             "INSERT INTO pr_monitor ({COLUMNS}, {TARGET_COLUMNS}) VALUES ({})",
             vec!["?"; 22].join(",")
         );
-        let result = sqlx::query(&sql)
+        let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&m.monitor_id.0)
             .bind(&m.workspace_id.0)
             .bind(&m.agent_id.0)
@@ -567,14 +646,6 @@ impl Store {
         }
     }
 
-    /// Qualify an unresolved row using separately established target evidence.
-    /// Compares all raw old fields plus all prior target fields in one UPDATE;
-    /// changes ONLY target columns. A competing owner/state/poll/qualification
-    /// write cannot be hidden by an unchanged `updated_at`. Resolved rows are not
-    /// retargeted. Repeating the same applied qualification is idempotent.
-    ///
-    /// # Errors
-    /// Returns `InvalidParams` for inconsistent target data and `Internal` on database failure.
     pub async fn qualify_legacy_pr_monitor_target(
         &self,
         expected: &QualifiedPrMonitor,
@@ -649,7 +720,7 @@ impl Store {
     }
 }
 
-fn state_to_db(state: PrMonitorState) -> &'static str {
+pub(crate) fn state_to_db(state: PrMonitorState) -> &'static str {
     match state {
         PrMonitorState::Active => "active",
         PrMonitorState::Completed => "completed",
@@ -676,7 +747,7 @@ fn pending_from_db(raw: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn pending_to_db(pending: &[String]) -> Option<String> {
+pub(crate) fn pending_to_db(pending: &[String]) -> Option<String> {
     if pending.is_empty() {
         return None;
     }
@@ -703,7 +774,7 @@ pub fn pr_monitor_pause_error(until: Option<&str>) -> String {
     }
 }
 
-const PAUSE_UNTIL_SEPARATOR: &str = " until ";
+pub(crate) const PAUSE_UNTIL_SEPARATOR: &str = " until ";
 
 /// The SQL expression for the deadline named by the pause `annotation` (an
 /// expression: the marker, [`PAUSE_UNTIL_SEPARATOR`], an RFC 3339 instant),
@@ -921,6 +992,10 @@ pub struct PrMonitorListEntry {
     pub snapshot_mergeable: Option<bool>,
     /// `$.requirements.isInMergeQueue` of `last_snapshot`.
     pub snapshot_is_in_merge_queue: Option<bool>,
+    /// `$.prUpdatedAt` of `last_snapshot` — the forge's own `updatedAt` for
+    /// the PR as of the last successful poll. `None` on snapshots persisted
+    /// before the field existed.
+    pub snapshot_pr_updated_at: Option<String>,
 }
 
 /// One workspace's PR-monitor inputs for `workspace.get`, read by
@@ -953,7 +1028,8 @@ fn non_cancelled_list_entry_sql(extra_filter: &str) -> String {
          json_extract(snapshot, '$.requirements.state') AS snapshot_state, \
          json_extract(snapshot, '$.requirements.isDraft') AS snapshot_is_draft, \
          json_extract(snapshot, '$.requirements.mergeable') AS snapshot_mergeable, \
-         json_extract(snapshot, '$.requirements.isInMergeQueue') AS snapshot_is_in_merge_queue \
+         json_extract(snapshot, '$.requirements.isInMergeQueue') AS snapshot_is_in_merge_queue, \
+         json_extract(snapshot, '$.prUpdatedAt') AS snapshot_pr_updated_at \
          FROM (SELECT workspace_id, repo_owner, repo_name, pr_number, state, created_at, \
          updated_at, \
          CASE WHEN json_valid(last_snapshot) THEN last_snapshot END AS snapshot \
@@ -986,6 +1062,7 @@ fn workspace_pr_monitor_reads_sql() -> &'static str {
      json_extract(snapshot, '$.requirements.isDraft') AS snapshot_is_draft, \
      json_extract(snapshot, '$.requirements.mergeable') AS snapshot_mergeable, \
      json_extract(snapshot, '$.requirements.isInMergeQueue') AS snapshot_is_in_merge_queue, \
+     json_extract(snapshot, '$.prUpdatedAt') AS snapshot_pr_updated_at, \
      display_row, \
      CASE WHEN display_row THEN last_snapshot END AS display_snapshot \
      FROM (SELECT m.monitor_id, m.agent_id, m.workspace_id, m.repo_owner, m.repo_name, \
@@ -999,17 +1076,51 @@ fn workspace_pr_monitor_reads_sql() -> &'static str {
      ORDER BY created_at"
 }
 
-fn list_entry_from_row(r: &SqliteRow) -> Result<PrMonitorListEntry> {
+/// The column reads both backends' monitor rows share, so one decoder serves
+/// `SQLite` and Postgres alike.
+pub(crate) trait MonitorRow {
+    fn text(&self, column: &str) -> std::result::Result<String, sqlx::Error>;
+    fn opt_text(&self, column: &str) -> std::result::Result<Option<String>, sqlx::Error>;
+    fn int(&self, column: &str) -> std::result::Result<i64, sqlx::Error>;
+    fn boolean(&self, column: &str) -> std::result::Result<bool, sqlx::Error>;
+    fn opt_bool(&self, column: &str) -> std::result::Result<Option<bool>, sqlx::Error>;
+}
+
+macro_rules! monitor_row {
+    ($row:ty) => {
+        impl MonitorRow for $row {
+            fn text(&self, column: &str) -> std::result::Result<String, sqlx::Error> {
+                self.try_get(column)
+            }
+            fn opt_text(&self, column: &str) -> std::result::Result<Option<String>, sqlx::Error> {
+                self.try_get(column)
+            }
+            fn int(&self, column: &str) -> std::result::Result<i64, sqlx::Error> {
+                self.try_get(column)
+            }
+            fn boolean(&self, column: &str) -> std::result::Result<bool, sqlx::Error> {
+                self.try_get(column)
+            }
+            fn opt_bool(&self, column: &str) -> std::result::Result<Option<bool>, sqlx::Error> {
+                self.try_get(column)
+            }
+        }
+    };
+}
+monitor_row!(SqliteRow);
+#[cfg(feature = "postgres")]
+monitor_row!(sqlx::postgres::PgRow);
+
+pub(crate) fn list_entry_from_row(r: &impl MonitorRow) -> Result<PrMonitorListEntry> {
     let err =
         |e: sqlx::Error| intent_core::Error::Internal(format!("read pr monitor list row: {e}"));
-    let get = |col: &str| -> Result<String> { r.try_get::<String, _>(col).map_err(err) };
-    let get_opt =
-        |col: &str| -> Result<Option<String>> { r.try_get::<Option<String>, _>(col).map_err(err) };
+    let get = |col: &str| -> Result<String> { r.text(col).map_err(err) };
+    let get_opt = |col: &str| -> Result<Option<String>> { r.opt_text(col).map_err(err) };
     Ok(PrMonitorListEntry {
         workspace_id: WorkspaceId(get("workspace_id")?),
         repo_owner: get("repo_owner")?,
         repo_name: get("repo_name")?,
-        pr_number: r.try_get::<i64, _>("pr_number").map_err(err)?,
+        pr_number: r.int("pr_number").map_err(err)?,
         state: state_from_db(&get("state")?)?,
         created_at: get("created_at")?,
         updated_at: get("updated_at")?,
@@ -1017,30 +1128,24 @@ fn list_entry_from_row(r: &SqliteRow) -> Result<PrMonitorListEntry> {
         snapshot_title: get_opt("snapshot_title")?,
         snapshot_head_sha: get_opt("snapshot_head_sha")?,
         snapshot_state: get_opt("snapshot_state")?,
-        snapshot_is_draft: r
-            .try_get::<Option<bool>, _>("snapshot_is_draft")
-            .map_err(err)?,
-        snapshot_mergeable: r
-            .try_get::<Option<bool>, _>("snapshot_mergeable")
-            .map_err(err)?,
-        snapshot_is_in_merge_queue: r
-            .try_get::<Option<bool>, _>("snapshot_is_in_merge_queue")
-            .map_err(err)?,
+        snapshot_is_draft: r.opt_bool("snapshot_is_draft").map_err(err)?,
+        snapshot_mergeable: r.opt_bool("snapshot_mergeable").map_err(err)?,
+        snapshot_is_in_merge_queue: r.opt_bool("snapshot_is_in_merge_queue").map_err(err)?,
+        snapshot_pr_updated_at: get_opt("snapshot_pr_updated_at")?,
     })
 }
 
-fn monitor_from_row(r: &SqliteRow) -> Result<PrMonitor> {
+pub(crate) fn monitor_from_row(r: &impl MonitorRow) -> Result<PrMonitor> {
     let err = |e: sqlx::Error| intent_core::Error::Internal(format!("read pr monitor row: {e}"));
-    let get = |col: &str| -> Result<String> { r.try_get::<String, _>(col).map_err(err) };
-    let get_opt =
-        |col: &str| -> Result<Option<String>> { r.try_get::<Option<String>, _>(col).map_err(err) };
+    let get = |col: &str| -> Result<String> { r.text(col).map_err(err) };
+    let get_opt = |col: &str| -> Result<Option<String>> { r.opt_text(col).map_err(err) };
     Ok(PrMonitor {
         monitor_id: PrMonitorId(get("monitor_id")?),
         workspace_id: WorkspaceId(get("workspace_id")?),
         agent_id: AgentId(get("agent_id")?),
         repo_owner: get("repo_owner")?,
         repo_name: get("repo_name")?,
-        pr_number: r.try_get::<i64, _>("pr_number").map_err(err)?,
+        pr_number: r.int("pr_number").map_err(err)?,
         state: state_from_db(&get("state")?)?,
         last_snapshot: get_opt("last_snapshot")?,
         baseline_snapshot: get_opt("baseline_snapshot")?,
@@ -1052,6 +1157,41 @@ fn monitor_from_row(r: &SqliteRow) -> Result<PrMonitor> {
         created_at: get("created_at")?,
         updated_at: get("updated_at")?,
     })
+}
+
+/// Split the [`workspace_pr_monitor_reads_sql`]-shaped rows into the
+/// displayStatus rows and the list entries.
+pub(crate) fn workspace_reads_from_rows(
+    rows: &[impl MonitorRow],
+) -> Result<WorkspacePrMonitorReads> {
+    let err =
+        |e: sqlx::Error| intent_core::Error::Internal(format!("read pr monitor list row: {e}"));
+    let mut reads = WorkspacePrMonitorReads::default();
+    for r in rows {
+        let entry = list_entry_from_row(r)?;
+        if r.boolean("display_row").map_err(err)? {
+            reads.display_rows.push(PrMonitor {
+                monitor_id: PrMonitorId(r.text("monitor_id").map_err(err)?),
+                workspace_id: entry.workspace_id.clone(),
+                agent_id: AgentId(r.text("agent_id").map_err(err)?),
+                repo_owner: entry.repo_owner.clone(),
+                repo_name: entry.repo_name.clone(),
+                pr_number: entry.pr_number,
+                state: entry.state,
+                last_snapshot: r.opt_text("display_snapshot").map_err(err)?,
+                baseline_snapshot: None,
+                pending_changes: Vec::new(),
+                pending_since: None,
+                last_change_at: None,
+                last_polled_at: None,
+                last_error: None,
+                created_at: entry.created_at.clone(),
+                updated_at: entry.updated_at.clone(),
+            });
+        }
+        reads.list_entries.push(entry);
+    }
+    Ok(reads)
 }
 
 impl Store {
@@ -1067,11 +1207,366 @@ impl Store {
     ///
     /// Returns `Error::Internal` if the insert fails for any reason other than a unique-index rejection (which returns `Ok(false)`).
     pub async fn insert_pr_monitor(&self, m: &PrMonitor) -> Result<bool> {
+        dispatch!(self, backend => backend.insert_pr_monitor(m).await)
+    }
+
+    /// Get a PR monitor by id; `NotFound` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the PR monitor does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_pr_monitor(&self, monitor_id: &PrMonitorId) -> Result<PrMonitor> {
+        dispatch!(self, backend => backend.get_pr_monitor(monitor_id).await)
+    }
+
+    /// The ACTIVE monitor an agent already owns for `(owner, name, number)`,
+    /// if any — the idempotent re-register lookup. `owner` / `name` match
+    /// case-insensitively (forge slugs are case-insensitive; migration `0119`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn find_active_pr_monitor(
+        &self,
+        agent_id: &AgentId,
+        repo_owner: &str,
+        repo_name: &str,
+        pr_number: i64,
+    ) -> Result<Option<PrMonitor>> {
+        dispatch!(self, backend => backend.find_active_pr_monitor(agent_id, repo_owner, repo_name, pr_number).await)
+    }
+
+    /// The ACTIVE monitor any agent in `workspace_id` holds for
+    /// `(owner, name, number)`, if any — the workspace-scoped "who already
+    /// monitors this PR" lookup (`idx_pr_monitor_workspace_identity` makes
+    /// it at most one row). Owner-agnostic: compare `agent_id` to tell an
+    /// idempotent re-register from another agent's duplicate. `owner` /
+    /// `name` match case-insensitively.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn find_active_pr_monitor_in_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_owner: &str,
+        repo_name: &str,
+        pr_number: i64,
+    ) -> Result<Option<PrMonitor>> {
+        dispatch!(self, backend => backend.find_active_pr_monitor_in_workspace(workspace_id, repo_owner, repo_name, pr_number).await)
+    }
+
+    /// List every monitor owned by an agent, oldest first (all states — the
+    /// caller filters).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_pr_monitors_by_agent(&self, agent_id: &AgentId) -> Result<Vec<PrMonitor>> {
+        dispatch!(self, backend => backend.list_pr_monitors_by_agent(agent_id).await)
+    }
+
+    /// List every monitor in a workspace, oldest first (all states).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_pr_monitors_by_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<PrMonitor>> {
+        dispatch!(self, backend => backend.list_pr_monitors_by_workspace(workspace_id).await)
+    }
+
+    /// List an agent's ACTIVE monitors only, oldest first — the SQL-filtered
+    /// counterpart to [`Store::list_pr_monitors_by_agent`] for read paths
+    /// that only care about active rows (idle-visibility's
+    /// `waitingOnPrMonitors`), so cost is O(active monitors) rather than
+    /// O(all monitor history for the agent).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_active_pr_monitors_by_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Vec<PrMonitor>> {
+        dispatch!(self, backend => backend.list_active_pr_monitors_by_agent(agent_id).await)
+    }
+
+    /// List a workspace's ACTIVE monitors only, oldest first — the
+    /// SQL-filtered counterpart to [`Store::list_pr_monitors_by_workspace`]
+    /// for `agent.list`/`agent.diagnostics`, so cost is O(active monitors in
+    /// the workspace) rather than O(all monitor history in the workspace).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_active_pr_monitors_by_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<PrMonitor>> {
+        dispatch!(self, backend => backend.list_active_pr_monitors_by_workspace(workspace_id).await)
+    }
+
+    /// List a workspace's ACTIVE monitors plus only its most recently updated
+    /// COMPLETED monitor (`LIMIT 1`), oldest first — the displayStatus
+    /// derivation read (active rows feed the open-PR signals, the latest
+    /// completed row the merged signal, matching linked-PR "latest" step-6
+    /// semantics). Completed rows are retained indefinitely, so the bound
+    /// keeps this hot-path read O(active monitors) instead of O(all monitor
+    /// history in the workspace); cancelled rows are excluded entirely.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_display_status_pr_monitors_by_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<PrMonitor>> {
+        dispatch!(self, backend => backend.list_display_status_pr_monitors_by_workspace(workspace_id).await)
+    }
+
+    /// Display-status monitor rows for every requested workspace in one
+    /// statement: all active rows plus the latest completed row per workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` when the query or row projection fails.
+    pub async fn list_display_status_pr_monitors_by_workspaces(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> Result<Vec<PrMonitor>> {
+        dispatch!(self, backend => backend.list_display_status_pr_monitors_by_workspaces(workspace_ids).await)
+    }
+
+    /// Every `active` monitor across all workspaces, oldest first — the poll
+    /// loop's per-tick read and the boot rehydration read.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn load_active_pr_monitors(&self) -> Result<Vec<PrMonitor>> {
+        dispatch!(self, backend => backend.load_active_pr_monitors().await)
+    }
+
+    /// Every non-cancelled (active or completed) monitor across all
+    /// workspaces, oldest first, as narrow [`PrMonitorListEntry`] projections
+    /// — the single bulk read backing the `workspace.list` /
+    /// `workspace.subscribe` seq-0 PR merge. Completed rows are retained so
+    /// merged PRs stay visible; cancelled rows are excluded (they are removed
+    /// from the UI), matching the services-level per-workspace view
+    /// ([`Services::pr_monitors_for_workspace`]). Unless `include_archived`,
+    /// rows owned by archived workspaces are filtered in SQL so cost tracks
+    /// the workspaces the list call actually returns.
+    ///
+    /// The blob columns are never selected: the few `last_snapshot` scalars
+    /// the merge consumes are `json_extract`ed in SQL (guarded by
+    /// `json_valid` so a malformed blob degrades to NULL scalars instead of
+    /// failing the query), and `baseline_snapshot` / `pending_changes` are
+    /// not touched at all — this read grows with monitor history, and
+    /// hydrating full snapshot JSON per row put it at 1.26s for 440 rows on
+    /// one of the hottest RPCs (intent-hq/monorepo#3878).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn load_non_cancelled_pr_monitor_list_entries(
+        &self,
+        include_archived: bool,
+    ) -> Result<Vec<PrMonitorListEntry>> {
+        dispatch!(self, backend => backend.load_non_cancelled_pr_monitor_list_entries(include_archived).await)
+    }
+
+    /// One workspace's PR-monitor inputs for `workspace.get` in ONE
+    /// statement: every non-cancelled row as the narrow
+    /// [`PrMonitorListEntry`] projection (the PR merge, same shape as
+    /// [`Store::load_non_cancelled_pr_monitor_list_entries`]) plus the
+    /// displayStatus rows — the ACTIVE rows and the single most recently
+    /// updated COMPLETED row, exactly the set
+    /// [`Store::list_display_status_pr_monitors_by_workspace`] returns. The
+    /// `last_snapshot` blob reaches the result only for those displayStatus
+    /// rows (`display_snapshot`, NULL elsewhere) and is read only after the
+    /// per-state ranking — the ranking runs over the narrow monitor identity
+    /// and joins back on the primary key ([`workspace_pr_monitor_reads_sql`]),
+    /// so the window sorter never carries snapshot bytes for the completed
+    /// history. Each non-cancelled row still costs one `last_snapshot` read
+    /// for its `json_extract`ed scalars (the projection covers the whole
+    /// non-cancelled history), so the statement is O(non-cancelled monitors)
+    /// in blob reads but O(displayStatus rows) in blob bytes materialized
+    /// into the result; `baseline_snapshot` / `pending_changes` are never
+    /// selected (`idx_pr_monitor_workspace` SEARCH, then a primary-key
+    /// SEARCH per ranked row). No archived filter: `workspace.get` serves
+    /// archived workspaces too.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn load_workspace_pr_monitor_reads(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<WorkspacePrMonitorReads> {
+        dispatch!(self, backend => backend.load_workspace_pr_monitor_reads(workspace_id).await)
+    }
+
+    /// Set a monitor's lifecycle state. Every legal transition starts from
+    /// `active`, so the update is guarded on it; returns `false` when the row
+    /// is absent or already terminal (a concurrent cancel/complete won) so
+    /// the caller can skip its side effects instead of resurrecting the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn update_pr_monitor_state(
+        &self,
+        monitor_id: &PrMonitorId,
+        state: PrMonitorState,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.update_pr_monitor_state(monitor_id, state, updated_at).await)
+    }
+
+    /// Terminalize an ACTIVE monitor: `completed` plus the cleared pending
+    /// state in ONE statement, guarded like [`Store::update_pr_monitor_poll`]
+    /// on `expected_updated_at`. A single write means no window in which a
+    /// concurrent re-parent (adoption, intent-hq/intent#5079) can land
+    /// between the poll write-back and the state flip and have its row
+    /// completed under it while the final wake goes to the previous owner.
+    /// Returns `false` when the guard fails (the row moved or is already
+    /// terminal) so the caller skips the wake.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn complete_pr_monitor(
+        &self,
+        monitor_id: &PrMonitorId,
+        updated_at: &str,
+        expected_updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.complete_pr_monitor(monitor_id, updated_at, expected_updated_at).await)
+    }
+
+    /// Write back everything one poll can change: the last-poll snapshot, the
+    /// emit-baseline snapshot, the pending changes and their debounce anchors,
+    /// the poll timestamp, and the last forge error. One statement so a reader
+    /// never observes a baseline that moved without its pending changes.
+    ///
+    /// Optimistic-concurrency guarded: the write only lands when the row is
+    /// still `active` AND its `updated_at` still equals
+    /// [`PrMonitorPollUpdate::expected_updated_at`] (the value the caller
+    /// read). Returns `false` when the guard fails — a concurrent
+    /// flush/cancel/re-register/poll moved the row, and the caller must
+    /// discard its stale image (skip emits) rather than clobber.
+    ///
+    /// `last_error` is composed in the statement against the row's current
+    /// value ([`pause_preserving_last_error_sql`]): a rate-limit pause
+    /// annotation the row already carries, with a deadline not before this
+    /// write's `updated_at`, survives the write — the bulk stamp does not
+    /// move `updated_at`, so the guard alone cannot protect it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn update_pr_monitor_poll(
+        &self,
+        monitor_id: &PrMonitorId,
+        update: PrMonitorPollUpdate<'_>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.update_pr_monitor_poll(monitor_id, update).await)
+    }
+
+    /// Annotate `last_error` on EVERY active monitor across all workspaces
+    /// with the global forge rate-limit `pause` (monorepo#2961,
+    /// [`pr_monitor_pause_error`]): the monitors the paused sweeps will not
+    /// reach must not sit under a stale checklist with an empty `lastError`.
+    /// An earlier annotation — bare, or appended to a genuine error as
+    /// `"<error>; <pause>"` — is replaced by `pause`, so re-stamping on a
+    /// deadline extension names the new deadline without stacking; a genuine
+    /// fetch error already on the row is kept and `pause` appended to it; an
+    /// empty `last_error` becomes `pause`. Monotonic: a row already naming a
+    /// deadline LATER than `pause`'s keeps it and is not counted — stamps
+    /// from concurrent sweeps can land out of order, and a delayed earlier
+    /// stamp must not roll an extension back while the gate still holds the
+    /// later deadline.
+    ///
+    /// Deliberately leaves `updated_at` (the optimistic-concurrency token)
+    /// and `last_polled_at` alone: the stamp is an annotation, not a poll, so
+    /// an in-flight poll's guarded write-back still lands — and, composing
+    /// against the row in SQL, lands WITH this annotation whether the stamp
+    /// ran before or after the poll read the row. Returns the number of rows
+    /// touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn annotate_active_pr_monitors_pause(&self, pause: &str) -> Result<u64> {
+        dispatch!(self, backend => backend.annotate_active_pr_monitors_pause(pause).await)
+    }
+
+    /// Strip the rate-limit pause annotation ([`pr_monitor_pause_error`])
+    /// from `last_error` on EVERY active monitor across all workspaces — the
+    /// inverse of [`Store::annotate_active_pr_monitors_pause`], for when the
+    /// pause is no longer in force BEFORE the deadline the annotations name:
+    /// the gate lifted early because the quota recovered, or the daemon
+    /// restarted with an open gate while the rows still name a deadline
+    /// persisted by the previous process. The guarded write-backs keep an
+    /// unexpired annotation on purpose, so without this clear the surfaces
+    /// would report a pause until the stale deadline aged out.
+    ///
+    /// `lifted` is the pause annotation the lift observed on the gate: only
+    /// annotations naming a deadline not LATER than its are stripped, so a
+    /// clear delayed past a NEWER pause's stamp (a lift and a fresh trigger
+    /// from concurrent sweeps) cannot erase that pause while the gate holds
+    /// it. `None` (the gate was found open with no lift of its own — boot)
+    /// strips every annotation. A bare annotation leaves `NULL`, one
+    /// appended to a genuine error leaves the error; rows without an
+    /// annotation, and terminal rows, are untouched. Like the stamp, leaves
+    /// `updated_at` and `last_polled_at` alone — an in-flight write-back
+    /// still lands, and lands WITHOUT the cleared annotation even if it
+    /// captured it (see [`pause_preserving_last_error_sql`]). Returns the
+    /// number of rows cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn clear_active_pr_monitors_pause(&self, lifted: Option<&str>) -> Result<u64> {
+        dispatch!(self, backend => backend.clear_active_pr_monitors_pause(lifted).await)
+    }
+
+    /// Re-parent an ACTIVE monitor from `from_agent_id` to `to_agent_id` and
+    /// re-arm it in the same statement (the [`Store::update_pr_monitor_poll`]
+    /// write-back), so a reader never observes the new owner with the old
+    /// owner's pending changes. Backs orphaned-monitor adoption
+    /// (intent-hq/intent#5079).
+    ///
+    /// Guarded like the poll write-back — the row must still be `active`
+    /// with the caller's `expected_updated_at` — AND still owned by
+    /// `from_agent_id`, so two siblings adopting concurrently cannot both
+    /// win. Returns `false` when the guard fails. `last_error` composes
+    /// against the row like the poll write-back.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn adopt_pr_monitor(
+        &self,
+        monitor_id: &PrMonitorId,
+        from_agent_id: &AgentId,
+        to_agent_id: &AgentId,
+        update: PrMonitorPollUpdate<'_>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.adopt_pr_monitor(monitor_id, from_agent_id, to_agent_id, update).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn insert_pr_monitor(&self, m: &PrMonitor) -> Result<bool> {
         let sql = format!(
             "INSERT INTO pr_monitor ({COLUMNS}) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         );
-        match sqlx::query(&sql)
+        match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&m.monitor_id.0)
             .bind(&m.workspace_id.0)
             .bind(&m.agent_id.0)
@@ -1104,14 +1599,9 @@ impl Store {
         }
     }
 
-    /// Get a PR monitor by id; `NotFound` when absent.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the PR monitor does not exist; `Error::Internal` if the database operation fails.
     pub async fn get_pr_monitor(&self, monitor_id: &PrMonitorId) -> Result<PrMonitor> {
         let sql = format!("SELECT {COLUMNS} FROM pr_monitor WHERE monitor_id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&monitor_id.0)
             .fetch_optional(self.read_pool())
             .await
@@ -1125,13 +1615,6 @@ impl Store {
         }
     }
 
-    /// The ACTIVE monitor an agent already owns for `(owner, name, number)`,
-    /// if any — the idempotent re-register lookup. `owner` / `name` match
-    /// case-insensitively (forge slugs are case-insensitive; migration `0119`).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn find_active_pr_monitor(
         &self,
         agent_id: &AgentId,
@@ -1144,7 +1627,7 @@ impl Store {
              AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE \
              AND pr_number = ? AND state = 'active' AND {LEGACY_LOOKUP}"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&agent_id.0)
             .bind(repo_owner)
             .bind(repo_name)
@@ -1155,16 +1638,6 @@ impl Store {
         row.as_ref().map(monitor_from_row).transpose()
     }
 
-    /// The ACTIVE monitor any agent in `workspace_id` holds for
-    /// `(owner, name, number)`, if any — the workspace-scoped "who already
-    /// monitors this PR" lookup (`idx_pr_monitor_workspace_identity` makes
-    /// it at most one row). Owner-agnostic: compare `agent_id` to tell an
-    /// idempotent re-register from another agent's duplicate. `owner` /
-    /// `name` match case-insensitively.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn find_active_pr_monitor_in_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -1177,7 +1650,7 @@ impl Store {
              AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE \
              AND pr_number = ? AND state = 'active' AND {LEGACY_LOOKUP}"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .bind(repo_owner)
             .bind(repo_name)
@@ -1190,16 +1663,10 @@ impl Store {
         row.as_ref().map(monitor_from_row).transpose()
     }
 
-    /// List every monitor owned by an agent, oldest first (all states — the
-    /// caller filters).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_pr_monitors_by_agent(&self, agent_id: &AgentId) -> Result<Vec<PrMonitor>> {
         let sql =
             format!("SELECT {COLUMNS} FROM pr_monitor WHERE agent_id = ? ORDER BY created_at");
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&agent_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1209,18 +1676,13 @@ impl Store {
         rows.iter().map(monitor_from_row).collect()
     }
 
-    /// List every monitor in a workspace, oldest first (all states).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_pr_monitors_by_workspace(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<PrMonitor>> {
         let sql =
             format!("SELECT {COLUMNS} FROM pr_monitor WHERE workspace_id = ? ORDER BY created_at");
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1230,15 +1692,6 @@ impl Store {
         rows.iter().map(monitor_from_row).collect()
     }
 
-    /// List an agent's ACTIVE monitors only, oldest first — the SQL-filtered
-    /// counterpart to [`Store::list_pr_monitors_by_agent`] for read paths
-    /// that only care about active rows (idle-visibility's
-    /// `waitingOnPrMonitors`), so cost is O(active monitors) rather than
-    /// O(all monitor history for the agent).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_active_pr_monitors_by_agent(
         &self,
         agent_id: &AgentId,
@@ -1247,7 +1700,7 @@ impl Store {
             "SELECT {COLUMNS} FROM pr_monitor WHERE agent_id = ? AND state = 'active' \
              ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&agent_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1259,14 +1712,6 @@ impl Store {
         rows.iter().map(monitor_from_row).collect()
     }
 
-    /// List a workspace's ACTIVE monitors only, oldest first — the
-    /// SQL-filtered counterpart to [`Store::list_pr_monitors_by_workspace`]
-    /// for `agent.list`/`agent.diagnostics`, so cost is O(active monitors in
-    /// the workspace) rather than O(all monitor history in the workspace).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_active_pr_monitors_by_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -1275,7 +1720,7 @@ impl Store {
             "SELECT {COLUMNS} FROM pr_monitor WHERE workspace_id = ? AND state = 'active' \
              ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1287,17 +1732,6 @@ impl Store {
         rows.iter().map(monitor_from_row).collect()
     }
 
-    /// List a workspace's ACTIVE monitors plus only its most recently updated
-    /// COMPLETED monitor (`LIMIT 1`), oldest first — the displayStatus
-    /// derivation read (active rows feed the open-PR signals, the latest
-    /// completed row the merged signal, matching linked-PR "latest" step-6
-    /// semantics). Completed rows are retained indefinitely, so the bound
-    /// keeps this hot-path read O(active monitors) instead of O(all monitor
-    /// history in the workspace); cancelled rows are excluded entirely.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_display_status_pr_monitors_by_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -1309,7 +1743,7 @@ impl Store {
              AND state = 'completed' ORDER BY updated_at DESC LIMIT 1) \
              ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
@@ -1322,12 +1756,6 @@ impl Store {
         rows.iter().map(monitor_from_row).collect()
     }
 
-    /// Display-status monitor rows for every requested workspace in one
-    /// statement: all active rows plus the latest completed row per workspace.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` when the query or row projection fails.
     pub async fn list_display_status_pr_monitors_by_workspaces(
         &self,
         workspace_ids: &[WorkspaceId],
@@ -1345,7 +1773,7 @@ impl Store {
              ) WHERE state = 'active' OR state_rank = 1 \
              ORDER BY workspace_id, created_at"
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -1357,16 +1785,10 @@ impl Store {
         rows.iter().map(monitor_from_row).collect()
     }
 
-    /// Every `active` monitor across all workspaces, oldest first — the poll
-    /// loop's per-tick read and the boot rehydration read.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn load_active_pr_monitors(&self) -> Result<Vec<PrMonitor>> {
         let sql =
             format!("SELECT {COLUMNS} FROM pr_monitor WHERE state = 'active' ORDER BY created_at");
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(self.read_pool())
             .await
             .map_err(|e| {
@@ -1375,27 +1797,6 @@ impl Store {
         rows.iter().map(monitor_from_row).collect()
     }
 
-    /// Every non-cancelled (active or completed) monitor across all
-    /// workspaces, oldest first, as narrow [`PrMonitorListEntry`] projections
-    /// — the single bulk read backing the `workspace.list` /
-    /// `workspace.subscribe` seq-0 PR merge. Completed rows are retained so
-    /// merged PRs stay visible; cancelled rows are excluded (they are removed
-    /// from the UI), matching the services-level per-workspace view
-    /// ([`Services::pr_monitors_for_workspace`]). Unless `include_archived`,
-    /// rows owned by archived workspaces are filtered in SQL so cost tracks
-    /// the workspaces the list call actually returns.
-    ///
-    /// The blob columns are never selected: the few `last_snapshot` scalars
-    /// the merge consumes are `json_extract`ed in SQL (guarded by
-    /// `json_valid` so a malformed blob degrades to NULL scalars instead of
-    /// failing the query), and `baseline_snapshot` / `pending_changes` are
-    /// not touched at all — this read grows with monitor history, and
-    /// hydrating full snapshot JSON per row put it at 1.26s for 440 rows on
-    /// one of the hottest RPCs (intent-hq/monorepo#3878).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn load_non_cancelled_pr_monitor_list_entries(
         &self,
         include_archived: bool,
@@ -1405,39 +1806,17 @@ impl Store {
         } else {
             " AND workspace_id IN (SELECT id FROM workspace WHERE archived = 0)"
         };
-        let rows = sqlx::query(&non_cancelled_list_entry_sql(archived_filter))
-            .fetch_all(self.read_pool())
-            .await
-            .map_err(|e| {
-                intent_core::Error::Internal(format!("load pr monitor list entries failed: {e}"))
-            })?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(non_cancelled_list_entry_sql(
+            archived_filter,
+        )))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(|e| {
+            intent_core::Error::Internal(format!("load pr monitor list entries failed: {e}"))
+        })?;
         rows.iter().map(list_entry_from_row).collect()
     }
 
-    /// One workspace's PR-monitor inputs for `workspace.get` in ONE
-    /// statement: every non-cancelled row as the narrow
-    /// [`PrMonitorListEntry`] projection (the PR merge, same shape as
-    /// [`Store::load_non_cancelled_pr_monitor_list_entries`]) plus the
-    /// displayStatus rows — the ACTIVE rows and the single most recently
-    /// updated COMPLETED row, exactly the set
-    /// [`Store::list_display_status_pr_monitors_by_workspace`] returns. The
-    /// `last_snapshot` blob reaches the result only for those displayStatus
-    /// rows (`display_snapshot`, NULL elsewhere) and is read only after the
-    /// per-state ranking — the ranking runs over the narrow monitor identity
-    /// and joins back on the primary key ([`workspace_pr_monitor_reads_sql`]),
-    /// so the window sorter never carries snapshot bytes for the completed
-    /// history. Each non-cancelled row still costs one `last_snapshot` read
-    /// for its `json_extract`ed scalars (the projection covers the whole
-    /// non-cancelled history), so the statement is O(non-cancelled monitors)
-    /// in blob reads but O(displayStatus rows) in blob bytes materialized
-    /// into the result; `baseline_snapshot` / `pending_changes` are never
-    /// selected (`idx_pr_monitor_workspace` SEARCH, then a primary-key
-    /// SEARCH per ranked row). No archived filter: `workspace.get` serves
-    /// archived workspaces too.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn load_workspace_pr_monitor_reads(
         &self,
         workspace_id: &WorkspaceId,
@@ -1451,46 +1830,9 @@ impl Store {
                     "load pr monitor reads for workspace failed: {e}"
                 ))
             })?;
-        let err =
-            |e: sqlx::Error| intent_core::Error::Internal(format!("read pr monitor list row: {e}"));
-        let mut reads = WorkspacePrMonitorReads::default();
-        for r in &rows {
-            let entry = list_entry_from_row(r)?;
-            if r.try_get::<bool, _>("display_row").map_err(err)? {
-                reads.display_rows.push(PrMonitor {
-                    monitor_id: PrMonitorId(r.try_get::<String, _>("monitor_id").map_err(err)?),
-                    workspace_id: entry.workspace_id.clone(),
-                    agent_id: AgentId(r.try_get::<String, _>("agent_id").map_err(err)?),
-                    repo_owner: entry.repo_owner.clone(),
-                    repo_name: entry.repo_name.clone(),
-                    pr_number: entry.pr_number,
-                    state: entry.state,
-                    last_snapshot: r
-                        .try_get::<Option<String>, _>("display_snapshot")
-                        .map_err(err)?,
-                    baseline_snapshot: None,
-                    pending_changes: Vec::new(),
-                    pending_since: None,
-                    last_change_at: None,
-                    last_polled_at: None,
-                    last_error: None,
-                    created_at: entry.created_at.clone(),
-                    updated_at: entry.updated_at.clone(),
-                });
-            }
-            reads.list_entries.push(entry);
-        }
-        Ok(reads)
+        workspace_reads_from_rows(&rows)
     }
 
-    /// Set a monitor's lifecycle state. Every legal transition starts from
-    /// `active`, so the update is guarded on it; returns `false` when the row
-    /// is absent or already terminal (a concurrent cancel/complete won) so
-    /// the caller can skip its side effects instead of resurrecting the row.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn update_pr_monitor_state(
         &self,
         monitor_id: &PrMonitorId,
@@ -1512,18 +1854,6 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Terminalize an ACTIVE monitor: `completed` plus the cleared pending
-    /// state in ONE statement, guarded like [`Store::update_pr_monitor_poll`]
-    /// on `expected_updated_at`. A single write means no window in which a
-    /// concurrent re-parent (adoption, intent-hq/intent#5079) can land
-    /// between the poll write-back and the state flip and have its row
-    /// completed under it while the final wake goes to the previous owner.
-    /// Returns `false` when the guard fails (the row moved or is already
-    /// terminal) so the caller skips the wake.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn complete_pr_monitor(
         &self,
         monitor_id: &PrMonitorId,
@@ -1544,33 +1874,12 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Write back everything one poll can change: the last-poll snapshot, the
-    /// emit-baseline snapshot, the pending changes and their debounce anchors,
-    /// the poll timestamp, and the last forge error. One statement so a reader
-    /// never observes a baseline that moved without its pending changes.
-    ///
-    /// Optimistic-concurrency guarded: the write only lands when the row is
-    /// still `active` AND its `updated_at` still equals
-    /// [`PrMonitorPollUpdate::expected_updated_at`] (the value the caller
-    /// read). Returns `false` when the guard fails — a concurrent
-    /// flush/cancel/re-register/poll moved the row, and the caller must
-    /// discard its stale image (skip emits) rather than clobber.
-    ///
-    /// `last_error` is composed in the statement against the row's current
-    /// value ([`pause_preserving_last_error_sql`]): a rate-limit pause
-    /// annotation the row already carries, with a deadline not before this
-    /// write's `updated_at`, survives the write — the bulk stamp does not
-    /// move `updated_at`, so the guard alone cannot protect it.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn update_pr_monitor_poll(
         &self,
         monitor_id: &PrMonitorId,
         update: PrMonitorPollUpdate<'_>,
     ) -> Result<bool> {
-        let res = sqlx::query(&UPDATE_PR_MONITOR_POLL_SQL)
+        let res = sqlx::query(sqlx::AssertSqlSafe(UPDATE_PR_MONITOR_POLL_SQL.as_str()))
             .bind(update.last_snapshot)
             .bind(update.baseline_snapshot)
             .bind(pending_to_db(update.pending_changes))
@@ -1590,97 +1899,34 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Annotate `last_error` on EVERY active monitor across all workspaces
-    /// with the global forge rate-limit `pause` (monorepo#2961,
-    /// [`pr_monitor_pause_error`]): the monitors the paused sweeps will not
-    /// reach must not sit under a stale checklist with an empty `lastError`.
-    /// An earlier annotation — bare, or appended to a genuine error as
-    /// `"<error>; <pause>"` — is replaced by `pause`, so re-stamping on a
-    /// deadline extension names the new deadline without stacking; a genuine
-    /// fetch error already on the row is kept and `pause` appended to it; an
-    /// empty `last_error` becomes `pause`. Monotonic: a row already naming a
-    /// deadline LATER than `pause`'s keeps it and is not counted — stamps
-    /// from concurrent sweeps can land out of order, and a delayed earlier
-    /// stamp must not roll an extension back while the gate still holds the
-    /// later deadline.
-    ///
-    /// Deliberately leaves `updated_at` (the optimistic-concurrency token)
-    /// and `last_polled_at` alone: the stamp is an annotation, not a poll, so
-    /// an in-flight poll's guarded write-back still lands — and, composing
-    /// against the row in SQL, lands WITH this annotation whether the stamp
-    /// ran before or after the poll read the row. Returns the number of rows
-    /// touched.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn annotate_active_pr_monitors_pause(&self, pause: &str) -> Result<u64> {
-        let res = sqlx::query(&ANNOTATE_ACTIVE_PR_MONITORS_PAUSE_SQL)
-            .bind(pause)
-            .bind(PR_MONITOR_PAUSE_MARKER)
-            .execute(self.write_pool())
-            .await
-            .map_err(|e| {
-                intent_core::Error::Internal(format!(
-                    "annotate active pr monitors pause failed: {e}"
-                ))
-            })?;
+        let res = sqlx::query(sqlx::AssertSqlSafe(
+            ANNOTATE_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+        ))
+        .bind(pause)
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| {
+            intent_core::Error::Internal(format!("annotate active pr monitors pause failed: {e}"))
+        })?;
         Ok(res.rows_affected())
     }
 
-    /// Strip the rate-limit pause annotation ([`pr_monitor_pause_error`])
-    /// from `last_error` on EVERY active monitor across all workspaces — the
-    /// inverse of [`Store::annotate_active_pr_monitors_pause`], for when the
-    /// pause is no longer in force BEFORE the deadline the annotations name:
-    /// the gate lifted early because the quota recovered, or the daemon
-    /// restarted with an open gate while the rows still name a deadline
-    /// persisted by the previous process. The guarded write-backs keep an
-    /// unexpired annotation on purpose, so without this clear the surfaces
-    /// would report a pause until the stale deadline aged out.
-    ///
-    /// `lifted` is the pause annotation the lift observed on the gate: only
-    /// annotations naming a deadline not LATER than its are stripped, so a
-    /// clear delayed past a NEWER pause's stamp (a lift and a fresh trigger
-    /// from concurrent sweeps) cannot erase that pause while the gate holds
-    /// it. `None` (the gate was found open with no lift of its own — boot)
-    /// strips every annotation. A bare annotation leaves `NULL`, one
-    /// appended to a genuine error leaves the error; rows without an
-    /// annotation, and terminal rows, are untouched. Like the stamp, leaves
-    /// `updated_at` and `last_polled_at` alone — an in-flight write-back
-    /// still lands, and lands WITHOUT the cleared annotation even if it
-    /// captured it (see [`pause_preserving_last_error_sql`]). Returns the
-    /// number of rows cleared.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn clear_active_pr_monitors_pause(&self, lifted: Option<&str>) -> Result<u64> {
-        let res = sqlx::query(&CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL)
-            .bind(PR_MONITOR_PAUSE_MARKER)
-            .bind(lifted)
-            .execute(self.write_pool())
-            .await
-            .map_err(|e| {
-                intent_core::Error::Internal(format!("clear active pr monitors pause failed: {e}"))
-            })?;
+        let res = sqlx::query(sqlx::AssertSqlSafe(
+            CLEAR_ACTIVE_PR_MONITORS_PAUSE_SQL.as_str(),
+        ))
+        .bind(PR_MONITOR_PAUSE_MARKER)
+        .bind(lifted)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| {
+            intent_core::Error::Internal(format!("clear active pr monitors pause failed: {e}"))
+        })?;
         Ok(res.rows_affected())
     }
 
-    /// Re-parent an ACTIVE monitor from `from_agent_id` to `to_agent_id` and
-    /// re-arm it in the same statement (the [`Store::update_pr_monitor_poll`]
-    /// write-back), so a reader never observes the new owner with the old
-    /// owner's pending changes. Backs orphaned-monitor adoption
-    /// (intent-hq/intent#5079).
-    ///
-    /// Guarded like the poll write-back — the row must still be `active`
-    /// with the caller's `expected_updated_at` — AND still owned by
-    /// `from_agent_id`, so two siblings adopting concurrently cannot both
-    /// win. Returns `false` when the guard fails. `last_error` composes
-    /// against the row like the poll write-back.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn adopt_pr_monitor(
         &self,
         monitor_id: &PrMonitorId,
@@ -1688,7 +1934,7 @@ impl Store {
         to_agent_id: &AgentId,
         update: PrMonitorPollUpdate<'_>,
     ) -> Result<bool> {
-        let res = sqlx::query(&ADOPT_PR_MONITOR_SQL)
+        let res = sqlx::query(sqlx::AssertSqlSafe(ADOPT_PR_MONITOR_SQL.as_str()))
             .bind(&to_agent_id.0)
             .bind(update.last_snapshot)
             .bind(update.baseline_snapshot)
@@ -1713,10 +1959,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::Store;
-    use intent_core::{
-        now_iso, AgentSession, AgentStatus, Workspace, WorkspaceActivity, WorkspaceAttention,
-        WorkspaceStatus,
-    };
+    use intent_core::{now_iso, AgentSession, AgentStatus, Workspace, WorkspaceStatus};
     use uuid::Uuid;
 
     /// A unique temp DB path cleaned up on drop (mirrors `crate::tests::TempDb`,
@@ -1747,98 +1990,21 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.to_string(),
             updated_at: ts.to_string(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         }
     }
 
     fn test_session(agent_id: &AgentId, ws_id: &WorkspaceId, ts: &str) -> AgentSession {
         AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: agent_id.clone(),
             workspace_id: ws_id.clone(),
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Owner".to_string(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
             status: AgentStatus::Idle,
-            is_active: false,
-            system_prompt: None,
             created_at: ts.to_string(),
             updated_at: ts.to_string(),
-            messages: vec![],
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            stats: None,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         }
     }
 
@@ -2493,6 +2659,7 @@ mod tests {
             "title": "Monitored PR",
             "url": "https://github.com/o/r/pull/1",
             "headSha": "abc123",
+            "prUpdatedAt": "2026-01-01T12:34:56Z",
             "conversationCount": 0,
             "reviewCommentCount": 0,
             "requirements": {
@@ -2576,6 +2743,10 @@ mod tests {
         assert_eq!(with_snap.snapshot_is_draft, Some(false));
         assert_eq!(with_snap.snapshot_mergeable, Some(true));
         assert_eq!(with_snap.snapshot_is_in_merge_queue, Some(true));
+        assert_eq!(
+            with_snap.snapshot_pr_updated_at.as_deref(),
+            Some("2026-01-01T12:34:56Z")
+        );
 
         // Snapshotless and malformed-snapshot rows read as NULL scalars
         // (mirroring the tolerant serde parse this projection replaced).
@@ -2587,6 +2758,7 @@ mod tests {
             assert_eq!(e.snapshot_is_draft, None, "pr {}", e.pr_number);
             assert_eq!(e.snapshot_mergeable, None, "pr {}", e.pr_number);
             assert_eq!(e.snapshot_is_in_merge_queue, None, "pr {}", e.pr_number);
+            assert_eq!(e.snapshot_pr_updated_at, None, "pr {}", e.pr_number);
         }
 
         let all = store
@@ -2651,6 +2823,11 @@ mod tests {
         );
         assert_eq!(reads.list_entries[1].snapshot_is_in_merge_queue, Some(true));
         assert_eq!(reads.list_entries[0].snapshot_is_in_merge_queue, None);
+        assert_eq!(
+            reads.list_entries[1].snapshot_pr_updated_at.as_deref(),
+            Some("2026-01-01T12:34:56Z")
+        );
+        assert_eq!(reads.list_entries[0].snapshot_pr_updated_at, None);
         let display_1 = &reads.display_rows[0];
         assert_eq!(display_1.workspace_id, ws_id);
         assert_eq!(display_1.agent_id, agent_id);
@@ -2758,7 +2935,7 @@ mod tests {
         let ws = ws_id.0.as_str();
         let pool = store.read_pool();
         let explain = |sql: String| async move {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(ws)
                 .fetch_all(pool)
                 .await
@@ -4376,7 +4553,7 @@ mod tests {
             "idx_pr_monitor_identity",
             "idx_pr_monitor_workspace_identity",
         ] {
-            sqlx::query(&format!("DROP INDEX {idx}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {idx}")))
                 .execute(store.write_pool())
                 .await
                 .expect("drop identity index");

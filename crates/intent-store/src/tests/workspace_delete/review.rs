@@ -65,7 +65,7 @@ async fn stop_counting(store: &Store) {
     conn.lock_handle().await.unwrap().remove_progress_handler();
 }
 
-async fn measure_batch(store: &Store, sql: &str) -> (u64, u64) {
+async fn measure_batch(store: &Store, sql: &'static str) -> (u64, u64) {
     let counter = count_steps(store).await;
     let rows = sqlx::query(sql)
         .bind("doomed")
@@ -80,7 +80,7 @@ async fn measure_batch(store: &Store, sql: &str) -> (u64, u64) {
 
 async fn plan(store: &Store, sql: &str, bindings: &[&str]) -> Vec<String> {
     let explain = format!("EXPLAIN QUERY PLAN {sql}");
-    let mut query = sqlx::query(&explain);
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(explain.as_str()));
     for binding in bindings {
         query = query.bind(*binding);
     }
@@ -205,10 +205,11 @@ async fn deletion_metadata_queries_do_not_scan_unrelated_rows() {
         "advisory_wake_delivery",
         "browser_tab",
     ] {
-        let kept: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(store.read_pool())
-            .await
-            .unwrap();
+        let kept: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(store.read_pool())
+                .await
+                .unwrap();
         assert_eq!(kept, 10_000, "unrelated {table} rows preserved");
     }
     assert!(
@@ -335,7 +336,7 @@ async fn browser_commit_eviction_survives_caller_cancellation() {
             .await
             .expect("retry completes remaining cleanup");
         assert_eq!(
-            store.browser_tab_displayed.len(),
+            store.sqlite().browser_tab_displayed.len(),
             1,
             "retry must not strand the committed batch's overlay"
         );
@@ -371,7 +372,7 @@ async fn cancel_final_transaction(fail_commit: bool) {
         }
         release.send(()).unwrap();
         drain_browser_batch(&store).await;
-        assert_eq!(store.browser_tab_displayed.len(), 1);
+        assert_eq!(store.sqlite().browser_tab_displayed.len(), 1);
 
         // The caller has not consumed the short batch's result. Add a late
         // tab now, so the final transaction must clean its row and overlay.
@@ -404,7 +405,7 @@ async fn cancel_final_transaction(fail_commit: bool) {
         if fail_commit {
             store.get_workspace(&doomed).await.unwrap();
             assert_eq!(tombstones, 0);
-            assert_eq!(store.browser_tab_displayed.len(), 2);
+            assert_eq!(store.sqlite().browser_tab_displayed.len(), 2);
             assert_eq!(
                 store.get_browser_tab(&doomed.0).await.unwrap().unwrap().displayed,
                 Some(true),
@@ -418,7 +419,7 @@ async fn cancel_final_transaction(fail_commit: bool) {
             assert_eq!(tombstones, 1);
             assert!(store.get_browser_tab(&doomed.0).await.unwrap().is_none());
         }
-        assert_eq!(store.browser_tab_displayed.len(), 1);
+        assert_eq!(store.sqlite().browser_tab_displayed.len(), 1);
         assert_eq!(
             store.get_browser_tab(&keeper.0).await.unwrap().unwrap().displayed,
             Some(true)
@@ -451,16 +452,19 @@ async fn deletion_indexes_upgrade_preserves_existing_data() {
         ..sqlx::migrate::Migrator::DEFAULT
     };
     legacy.run(&pool).await.unwrap();
-    let store = Store {
+    let store = Store::from_sqlite(crate::SqliteStore {
         task_event_baselines: std::sync::Arc::default(),
         task_events_enabled: std::sync::Arc::default(),
+        note_write_lanes: std::sync::Arc::default(),
         _daemon_owner: None,
         write_pool: pool.into(),
         read_pool: crate::connect_read(&tmp.path).await.unwrap().into(),
         browser_tab_displayed: crate::browser_tab_repo::DisplayedOverlay::default(),
+        desktop_writes: crate::desktop_repo::DesktopWrites::default(),
+        desktop_delete_barrier: std::sync::Arc::default(),
         export_author_barrier: std::sync::Arc::default(),
         repository_lifecycle: crate::repository_lifecycle::domain_for(&tmp.path).unwrap(),
-    };
+    });
     // This fixture deliberately stops at schema 0130. Current workspace
     // inserts require newer columns, so seed only the historical columns.
     for id in ["doomed", "keeper"] {
@@ -500,10 +504,11 @@ async fn deletion_indexes_upgrade_preserves_existing_data() {
         ("note_version", 6),
         ("comment", 6),
     ] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(store.read_pool())
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(store.read_pool())
+                .await
+                .unwrap();
         assert_eq!(
             count, expected,
             "existing {table} rows preserved by upgrade"

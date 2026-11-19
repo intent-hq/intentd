@@ -211,6 +211,19 @@ pub const GIT_ROOT_REGISTERED: &str = "gitRoot:registered";
 pub const GIT_ROOT_UPDATED: &str = "gitRoot:updated";
 pub const GIT_ROOT_UNREGISTERED: &str = "gitRoot:unregistered";
 
+/// Workspace-wide discussion metadata lifecycle.
+pub const DISCUSSION_CREATED: &str = "discussion:created";
+/// Workspace-wide discussion metadata lifecycle.
+pub const DISCUSSION_UPDATED: &str = "discussion:updated";
+/// Workspace-wide discussion metadata lifecycle.
+pub const DISCUSSION_DELETED: &str = "discussion:deleted";
+/// Versioned activity of an explicitly addressed discussion invocation.
+pub const DISCUSSION_ACTIVITY: &str = "discussion:activity";
+/// A newly persisted discussion message.
+pub const DISCUSSION_MESSAGE: &str = "discussion:message";
+/// Transient committed reaction metadata; never a new message.
+pub const DISCUSSION_REACTION: &str = "discussion:reaction";
+
 // Note events.
 pub const NOTE_CREATED: &str = "note:created";
 pub const NOTE_UPDATED: &str = "note:updated";
@@ -248,10 +261,12 @@ pub(crate) const TERMINAL_COMMAND: &str = "terminal:command";
 // Interactive PTY streaming family (new in intentd; PROTOCOL §5.13/§6.5). The
 // daemon fans live PTY output to subscribers as `terminal:data` (base64 `chunk`)
 // and signals process exit with `terminal:exit`; `terminal:title`/`terminal:cwd`
-// carry detected title / working-directory changes. All payloads are
-// self-sufficient and carry the `terminalId`.
+// carry detected title / working-directory changes, and `terminal:process`
+// carries foreground program changes (`{ terminalId, foregroundProcess,
+// lastProcess }`). All payloads are self-sufficient and carry the `terminalId`.
 pub const TERMINAL_DATA: &str = "terminal:data";
 pub const TERMINAL_EXIT: &str = "terminal:exit";
+pub const TERMINAL_PROCESS: &str = "terminal:process";
 pub(crate) const TERMINAL_TITLE: &str = "terminal:title";
 pub(crate) const TERMINAL_CWD: &str = "terminal:cwd";
 
@@ -328,8 +343,7 @@ pub const WORKSPACE_CLOSED: &str = "workspace:closed";
 // `workspace:setup:completed` `{ workspaceId, ranScript, exitCode? }` fires
 // exactly once per logical create on every terminal path (no script, spawn
 // failure, script exit) — including create paths that never reach the setup
-// stage (`skipWorktree`, no worktree) and `workspace.duplicate`, which runs
-// no setup. Idempotent replays publish nothing (same as `workspace:created`).
+// stage (`skipWorktree`, no worktree). Idempotent replays publish nothing (same as `workspace:created`).
 pub const WORKSPACE_SETUP_STARTED: &str = "workspace:setup:started";
 pub const WORKSPACE_SETUP_COMPLETED: &str = "workspace:setup:completed";
 pub(crate) const WORKSPACE_ACTIVITY: &str = "workspace:activity";
@@ -353,6 +367,16 @@ pub const WORKSPACE_DISPLAY_STATUS_CHANGED: &str = "workspace:displayStatus-chan
 // `{ workspaceId, waiting }` (§6.7) flips the workspace wait indicator with
 // no follow-up fetch.
 pub const WORKSPACE_WAITING_CHANGED: &str = "workspace:waiting-changed";
+// Orthogonal `Workspace.scriptsRunning` flag transition (PROTOCOL §5.1 /
+// §6.5): a command-mode script run entered or left flight. Self-sufficient
+// payload `{ workspaceId, scriptsRunning }` (§6.7).
+pub const WORKSPACE_SCRIPTS_RUNNING_CHANGED: &str = "workspace:scriptsRunning-changed";
+// Orthogonal `Workspace.backgroundTasksRunning` flag transition (PROTOCOL
+// §5.1 / §6.5): an agent of the workspace reported its first, or the
+// workspace lost its last, still-running §5.5b provider background task.
+// Self-sufficient payload `{ workspaceId, backgroundTasksRunning }` (§6.7).
+pub const WORKSPACE_BACKGROUND_TASKS_RUNNING_CHANGED: &str =
+    "workspace:backgroundTasksRunning-changed";
 /// Changed-only authoritative workspace task counts.
 pub const WORKSPACE_TASK_STATS_CHANGED: &str = "workspace:task-stats-changed";
 // Token/credit usage recomputed by the daemon-internal scan job (§5.23 / §19.1).
@@ -439,7 +463,8 @@ pub const DRAFT_CHANGED: &str = "draft:changed";
 
 // Streaming `git.clone` events (new in intentd; PROTOCOL §5.6 / §6.5). The
 // `git.clone` method returns `{ requestId }` promptly, then the daemon streams
-// `git:clone:progress` frames (`data: { requestId, phase, percent, message }`)
+// `git:clone:progress` frames (`data: { requestId, phase, percent, message,
+// transfer? }`; `transfer` carries git's download counters on `receiving`)
 // as parsed from `git clone --progress` stderr, followed by a terminal
 // `git:clone:done` (`data: { requestId, ok, error? }`), all correlated by
 // `requestId`. Payloads never carry the source URL / credentials.
@@ -509,6 +534,22 @@ pub const IDENTITY_AUTH_CHANGED: &str = "identity:auth-changed";
 // change — never on the implicit refresh (the identity lock blocks those).
 // Payload `{ principalId, identity: { provider, host, externalUserId },
 // login? }`; owner-only, like `sourceControl:auth-changed`.
+// Daemon-to-daemon remote agents, backend side: an exposed machine was
+// added, removed, changed state or reported new capabilities. Payload
+// `{ machine: RemoteMachine }` or `{ machineId, removed: true }`; global and
+// owner-only, never the executor token.
+pub const REMOTE_MACHINE_CHANGED: &str = "remoteMachine:changed";
+// Cloud machines (E2B), backend side: the provider was configured or
+// removed, or a cloud machine row or its sandbox changed. Payload
+// `{ provider }`, `{ providerId, removed: true }`, `{ machine }` or
+// `{ machineId, removed: true }`; global, never the E2B key or a token.
+pub const CLOUD_MACHINE_CHANGED: &str = "cloudMachine:changed";
+// Owner-only capture of executor-link traffic: a batch of new records, or
+// (with `records: []`) capture starting or stopping. Payload `{ records:
+// LinkTrafficRecord[], capture: LinkTrafficCapture }`; global, owner-only and
+// never persisted. Records are redacted before they are kept.
+pub const REMOTE_LINK_TRAFFIC_RECORDS: &str = "remoteLinkTraffic:records";
+
 pub const HOST_MEMBERS_CHANGED: &str = "host:members-changed";
 pub const HOST_INVITES_CHANGED: &str = "host:invites-changed";
 pub const HOST_EXECUTION_CONTEXT_CHANGED: &str = "host:execution-context-changed";
@@ -576,7 +617,16 @@ pub fn is_client_event_type(event_type: &str) -> bool {
 
 /// Every canonical event-type string in the taxonomy above. Useful for
 /// validation and the filter/subscription wiring added in later M2 tasks.
+pub const DESKTOP_PERMISSION_REQUESTED: &str = "desktop:permission-requested";
+pub const DESKTOP_PERMISSION_RESOLVED: &str = "desktop:permission-resolved";
+pub const DESKTOP_PERMISSION_CHANGED: &str = "desktop:permission-changed";
+pub const DESKTOP_SESSION_CHANGED: &str = "desktop:session-changed";
+
 pub const ALL_EVENT_TYPES: &[&str] = &[
+    DESKTOP_PERMISSION_REQUESTED,
+    DESKTOP_PERMISSION_RESOLVED,
+    DESKTOP_PERMISSION_CHANGED,
+    DESKTOP_SESSION_CHANGED,
     FILE_CHANGED,
     FILE_CREATED,
     FILE_DELETED,
@@ -637,6 +687,12 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     GIT_ROOT_REGISTERED,
     GIT_ROOT_UPDATED,
     GIT_ROOT_UNREGISTERED,
+    DISCUSSION_MESSAGE,
+    DISCUSSION_CREATED,
+    DISCUSSION_UPDATED,
+    DISCUSSION_DELETED,
+    DISCUSSION_ACTIVITY,
+    DISCUSSION_REACTION,
     NOTE_CREATED,
     NOTE_UPDATED,
     NOTE_DELETED,
@@ -650,6 +706,7 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     TERMINAL_COMMAND,
     TERMINAL_DATA,
     TERMINAL_EXIT,
+    TERMINAL_PROCESS,
     TERMINAL_TITLE,
     TERMINAL_CWD,
     SCRIPT_OUTPUT,
@@ -691,6 +748,8 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     WORKSPACE_ATTENTION_CHANGED,
     WORKSPACE_DISPLAY_STATUS_CHANGED,
     WORKSPACE_WAITING_CHANGED,
+    WORKSPACE_SCRIPTS_RUNNING_CHANGED,
+    WORKSPACE_BACKGROUND_TASKS_RUNNING_CHANGED,
     WORKSPACE_TASK_STATS_CHANGED,
     WORKSPACE_TOKEN_USAGE_CHANGED,
     WORKSPACE_CONTEXT_CHANGED,
@@ -727,6 +786,9 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     HOST_MEMBERS_CHANGED,
     HOST_INVITES_CHANGED,
     HOST_EXECUTION_CONTEXT_CHANGED,
+    REMOTE_MACHINE_CHANGED,
+    CLOUD_MACHINE_CHANGED,
+    REMOTE_LINK_TRAFFIC_RECORDS,
     APP_UI_NAVIGATE,
     APP_UI_HIGHLIGHT,
     APP_WORKSPACE_OPEN,
@@ -801,6 +863,7 @@ pub const EVENT_DISCRIMINATORS: &[EventDiscriminator] = &[
             "archived",
             "archivedAt",
             "attention",
+            "autoArchiveDisabled",
             "autoCommitEnabled",
             "autoUnarchive",
             "baseCommitSha",
@@ -809,6 +872,7 @@ pub const EVENT_DISCRIMINATORS: &[EventDiscriminator] = &[
             "browserClientId",
             "defaultModel",
             "isRemote",
+            "label",
             "lastActivity",
             "mcpServerToggled",
             "members",
@@ -821,6 +885,8 @@ pub const EVENT_DISCRIMINATORS: &[EventDiscriminator] = &[
             "repositoryName",
             "repositoryOwner",
             "repositoryPath",
+            "retiredAt",
+            "revived",
             "scope",
             "setupScript",
             "skipIsolation",
@@ -911,6 +977,16 @@ pub const COLLABORATOR_EVENT_TYPES: &[(&str, &str)] = &[
     (COMMENT_ADDED, "Comment: a comment landed on a note."),
     (COMMENT_DELETED, "Comment: a comment was deleted from a note."),
     (COMMENT_RESOLVED, "Comment: a thread was resolved."),
+    (DESKTOP_PERMISSION_CHANGED, "Desktop authority: only the retained granting principal with workspace access; live and durable delivery also enforce the exact authorized connection incarnation."),
+    (DESKTOP_PERMISSION_REQUESTED, "Desktop authority: only the retained granting principal with workspace access; live and durable delivery also enforce the exact authorized connection incarnation."),
+    (DESKTOP_PERMISSION_RESOLVED, "Desktop authority: only the retained granting principal with workspace access; live and durable delivery also enforce the exact authorized connection incarnation."),
+    (DESKTOP_SESSION_CHANGED, "Desktop authority: only the retained granting principal with workspace access; live and durable delivery also enforce the exact authorized connection incarnation."),
+    (DISCUSSION_ACTIVITY, "Discussion: versioned activity for one explicitly addressed invocation."),
+    (DISCUSSION_CREATED, "Workspace-wide discussion created."),
+    (DISCUSSION_DELETED, "Workspace-wide discussion deleted."),
+    (DISCUSSION_MESSAGE, "Human discussion: authenticated member message in the workspace."),
+    (DISCUSSION_REACTION, "Human discussion: participant-visible reaction metadata update."),
+    (DISCUSSION_UPDATED, "Workspace-wide discussion updated."),
     (DRAFT_CHANGED, "Draft: a client's composer draft exists or was cleared; { workspaceId, agentId, clientId, hasDraft } — never the text."),
     (FILE_CHANGED, "File: a watched file changed; payload paths are workspace-relative (`events::watcher::relative_path`), never absolute."),
     (FILE_CREATED, "File: a watched file was created; workspace-relative path."),
@@ -961,6 +1037,7 @@ pub const COLLABORATOR_EVENT_TYPES: &[(&str, &str)] = &[
     (WORKSPACE_ACTIVITY, "Workspace: activity heartbeat of a workspace the guest is a member of."),
     (WORKSPACE_ACTIVITY_CHANGED, "Workspace: the aggregated activity marker changed (workspace channel delta)."),
     (WORKSPACE_ATTENTION_CHANGED, "Workspace: the attention marker changed (workspace channel delta)."),
+    (WORKSPACE_BACKGROUND_TASKS_RUNNING_CHANGED, "Workspace: the agent-background-tasks-running marker changed (workspace channel delta)."),
     (WORKSPACE_CLOSED, "Workspace: a workspace was closed; id only."),
     (WORKSPACE_CONTEXT_CHANGED, "Workspace: context items (note/link references) changed."),
     (WORKSPACE_CREATED, "Workspace: a workspace row was created (workspace channel delta; rows are membership-filtered in the service layer)."),
@@ -969,6 +1046,7 @@ pub const COLLABORATOR_EVENT_TYPES: &[(&str, &str)] = &[
     (WORKSPACE_DELETED, "Workspace: a workspace row was deleted; id only."),
     (WORKSPACE_DISPLAY_STATUS_CHANGED, "Workspace: the display status changed (workspace channel delta)."),
     (WORKSPACE_OPENED, "Workspace: a workspace was opened; id only."),
+    (WORKSPACE_SCRIPTS_RUNNING_CHANGED, "Workspace: the command-scripts-running marker changed (workspace channel delta)."),
     (WORKSPACE_SETUP_COMPLETED, "Workspace: setup finished; id and outcome."),
     (WORKSPACE_SETUP_STARTED, "Workspace: setup started; id only."),
     (WORKSPACE_TASK_STATS_CHANGED, "Workspace: authoritative task statistics changed."),
@@ -1001,6 +1079,7 @@ pub const MEMBER_EVENT_TYPES: &[&str] = &[
     BROWSER_TAB_UPDATED,
     BUILD_COMPLETED,
     BUILD_STARTED,
+    CLOUD_MACHINE_CHANGED,
     GIT_CLONE_DONE,
     GIT_CLONE_PROGRESS,
     GIT_ROOT_REGISTERED,
@@ -1020,6 +1099,7 @@ pub const MEMBER_EVENT_TYPES: &[&str] = &[
     TERMINAL_CWD,
     TERMINAL_DATA,
     TERMINAL_EXIT,
+    TERMINAL_PROCESS,
     TERMINAL_TITLE,
     TEST_COMPLETED,
     TEST_STARTED,

@@ -14,7 +14,7 @@ use std::time::Duration;
 use intent_sourcecontrol::request_budget::with_admission_tracking;
 use intent_sourcecontrol::traffic::{record_reuse, Operation, Reuse};
 use intent_sourcecontrol::{
-    cache_scope::CacheScope, Error, PrQuery, PrState, PullRequest, RepoRef, Result, SourceControl,
+    cache_scope::CacheScope, Error, PrState, PullRequest, RepoRef, Result, SourceControl,
 };
 use tokio::time::Instant;
 
@@ -139,8 +139,8 @@ struct Key {
     scope: CacheScope,
     repo: RepoRef,
     number: Option<u64>,
-    /// Open PRs of one head branch, forks included: the oversized-repository
-    /// path. Costed and capped like a single record read.
+    /// Open PRs of one head branch in the repository owner's account (other
+    /// forks' same-name heads excluded): the oversized-repository path. Costed and capped like a single record read.
     head: Option<String>,
 }
 
@@ -622,17 +622,9 @@ impl Discovery {
                 let mut seen = HashSet::new();
                 let mut numbers = HashSet::new();
                 for _ in 0..MAX_PAGES {
-                    let page = sc
-                        .list_prs(
-                            &key.repo,
-                            PrQuery {
-                                state: Some(PrState::Open),
-                                limit: Some(100),
-                                cursor: cursor.clone(),
-                                ..PrQuery::default()
-                            },
-                        )
-                        .await?;
+                    // Only the repository owner's heads: another fork's
+                    // same-name branch is not this workspace's (#8010).
+                    let page = sc.list_own_open_prs(&key.repo, cursor.clone()).await?;
                     if page.items.len() > 100 {
                         return Err(unknown("oversized open PR page"));
                     }
@@ -679,6 +671,12 @@ impl Discovery {
         }
         if background_deferred && result.is_err() {
             self.note_deferred_read(&key.repo);
+        }
+        // The record this read just fetched is about to move the workspace
+        // PR pill; hand it to the monitor sweep too, so a monitor on the
+        // same PR cannot keep showing the old lifecycle until its own poll.
+        if let Ok(Value::Record(pr)) = &result {
+            services.observe_pr_record(&key.repo, pr);
         }
         *entry = Some(Entry {
             started,
@@ -796,7 +794,9 @@ impl Services {
         number: u64,
     ) -> Result<PullRequest> {
         let Some(scope) = sc.cache_scope() else {
-            return sc.get_pr(repo, number).await;
+            let pr = sc.get_pr(repo, number).await?;
+            self.observe_pr_record(repo, &pr);
+            return Ok(pr);
         };
         let Value::Record(pr) = self
             .pr_discovery

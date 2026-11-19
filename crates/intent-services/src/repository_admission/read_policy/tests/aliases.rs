@@ -118,7 +118,7 @@ async fn ordinary_github_aliases_need_neither_gitlab_readiness_nor_qualified_pol
                 .unwrap();
             auth.service.as_ref().clone()
         } else {
-            crate::Services::new(git.store.clone())
+            crate::Services::new_isolated(git.store.clone())
         }
         .with_source_control(Arc::new(crate::tests::pr::StubForge::default()));
         assert!(service.gitlab_repository_settled_connection().is_err());
@@ -359,7 +359,7 @@ async fn both_aliases_use_original_tcp_response_admission_and_preserve_completed
             )))
             .await
             .unwrap();
-            let mut socket = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
+            let mut socket = bridge.connect().await.unwrap();
             let code = format!("await ws.workspace.setStatusMessage('completed ordinary effect'); await ws.{namespace}.snapshot(4); return 'constant';");
             let request = crate::repository_read_source::tests::call(&code);
             socket
@@ -432,7 +432,7 @@ async fn mixed_names_and_raw_dispatch_have_one_sixty_four_record_acquisition_bud
             }}
             return 'bounded success';"
         );
-        let reply = run_quota(&endpoint, &code, &control).await;
+        let reply = run_quota(endpoint, &code, &control).await;
         if count == 63 {
             assert!(reply.to_string().contains("bounded success"), "{reply}");
             let records = control.records.lock().unwrap();

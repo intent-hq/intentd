@@ -135,22 +135,40 @@ pub(crate) fn controlled(f: &LiveFixture, c: Arc<Control>) -> WorkspaceMcpServer
         .with_repository_guidance(&f.session, f.owner.guidance_source())
 }
 pub(crate) async fn tcp(server: WorkspaceMcpServer, code: &str) -> Value {
+    tcp_within(
+        server,
+        code,
+        crate::test_support::fixture_timeout(Duration::from_secs(15)),
+    )
+    .await
+}
+/// [`tcp`] for a 63/64 acquisition control: the served server carries the
+/// shared quota script budget and the reply is guarded against its timer.
+pub(crate) async fn quota_tcp(server: WorkspaceMcpServer, code: &str) -> Value {
+    use crate::test_support::quota_script;
+    let server = quota_script::budget(server);
+    let budget = server.workspace_api_timeout();
+    quota_script::guard(
+        "context-output-quota-tcp",
+        budget,
+        tcp_within(server, code, quota_script::QUOTA_TRANSPORT_WAIT),
+    )
+    .await
+}
+async fn tcp_within(server: WorkspaceMcpServer, code: &str, wait: Duration) -> Value {
     let bridge = intent_acp::mcp_bridge::serve_workspace_mcp_tcp(Arc::new(server))
         .await
         .unwrap();
-    let mut stream = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
+    let mut stream = bridge.connect().await.unwrap();
     stream
         .write_all(format!("{}\n", call(code)).as_bytes())
         .await
         .unwrap();
     let mut line = String::new();
-    tokio::time::timeout(
-        crate::test_support::fixture_timeout(Duration::from_secs(15)),
-        BufReader::new(stream).read_line(&mut line),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    tokio::time::timeout(wait, BufReader::new(stream).read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
     drop(bridge);
     serde_json::from_str(&line).unwrap()
 }
@@ -912,6 +930,104 @@ async fn context_output_original_missing_settings_attachment_omits_after_late_in
     owner.drain_jobs().await;
 }
 
+/// A plain-folder workspace (§5.1) gets no per-prompt repository guidance
+/// or facts envelope on the latest harness, while a git workspace on the
+/// same daemon keeps it.
+#[intent_test_macros::daemon_test]
+async fn context_output_plain_folder_session_prepares_no_guidance() {
+    use crate::repository_admission::lifecycle::physical_owner::{
+        RepositoryCreationIntent, RepositoryCreationOwner,
+    };
+    use crate::repository_admission::read_request::RepositoryReadOwner;
+    use crate::repository_admission_source_tests::fixtures::Fixture as GitFixture;
+    let git = GitFixture::new().await;
+    git.git(
+        &git.path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/team/plain.git",
+        ],
+    );
+    let registry = Arc::new(
+        crate::SettingsRegistry::load(git.dir.path().join("context-settings.toml")).unwrap(),
+    );
+    let service = Arc::new(
+        crate::Services::new_repository_fixture(
+            git.store.clone(),
+            intent_core::FileSecretStore::with_path(git.dir.path().join("context-secrets.json")),
+            None,
+        )
+        .with_settings_registry(registry)
+        .with_workspaces_root(git.dir.path().join("workspaces")),
+    );
+    let folder = git.dir.path().join("plain-notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = folder.to_string_lossy().into_owned();
+    let plain = intent_core::Workspace {
+        id: intent_core::WorkspaceId::from("ws-plain-guidance"),
+        title: "Notes".into(),
+        branch: String::new(),
+        path: Some(folder.clone()),
+        repository_path: Some(folder),
+        worktree_path: None,
+        plain_folder: true,
+        created_at: git.workspace.created_at.clone(),
+        updated_at: git.workspace.updated_at.clone(),
+        ..Default::default()
+    };
+    service.store.insert_workspace(&plain).await.unwrap();
+    let lifecycle = service.repository_lifecycle_registry().await.unwrap();
+    for (workspace_id, expect_guidance) in [(git.workspace.id.clone(), true), (plain.id, false)] {
+        let session: intent_core::AgentSession = serde_json::from_value(serde_json::json!({
+            "id": intent_core::AgentId::new(),
+            "workspaceId": workspace_id,
+            "name": "plain-folder-guidance",
+            "status": "active",
+            "harnessVersion": intent_core::CURRENT_HARNESS_VERSION,
+            "createdAt": "2026-11-01T00:00:00Z",
+            "updatedAt": "2026-11-01T00:00:00Z"
+        }))
+        .unwrap();
+        service.store.insert_agent_session(&session).await.unwrap();
+        let physical = RepositoryCreationOwner::allocate(
+            &lifecycle,
+            &service.store,
+            session.workspace_id.clone(),
+            session.id.clone(),
+            RepositoryCreationIntent::FirstSet,
+        )
+        .unwrap()
+        .initialize(&service.store, || async {
+            Ok("scripted ACP initialization".into())
+        })
+        .await
+        .unwrap();
+        let owner = RepositoryContextOwner::bind(
+            service.clone(),
+            RepositoryReadOwner::capture(service.clone())
+                .map(RepositoryReadOwner::with_review_monitoring),
+            &physical,
+        )
+        .unwrap();
+        let caller = Caller::Agent {
+            agent_id: session.id.clone(),
+        };
+        let guidance = intent_core::with_caller(caller, async {
+            owner.capture_prompt().unwrap().prepare().await
+        })
+        .await;
+        assert_eq!(
+            guidance.is_some(),
+            expect_guidance,
+            "{}",
+            session.workspace_id.as_str()
+        );
+        owner.drain_jobs().await;
+    }
+}
+
 #[intent_test_macros::daemon_test]
 async fn context_output_actual_same_binding_refresh_keeps_required_output_and_omits_old_facts() {
     use intent_sourcecontrol::gitlab_token::{EXPIRES_AT_SECRET_ACCOUNT, REFRESH_SECRET_ACCOUNT};
@@ -1091,9 +1207,12 @@ async fn context_output_mixed_original_worktree_locks_omit_only_optional_and_kee
             holder.await.unwrap();
         } else {
             assert!(
-                tokio::time::timeout(Duration::from_millis(80), &mut task)
-                    .await
-                    .is_err(),
+                tokio::time::timeout(
+                    intentd_test_support::test_timeout(Duration::from_millis(80)),
+                    &mut task
+                )
+                .await
+                .is_err(),
                 "shared required lock cannot be bypassed"
             );
             if mode == "shared-retired" {
@@ -1129,7 +1248,7 @@ async fn manager_prompt_worker<T: Send + 'static>(
     services: Arc<crate::Services>,
     body: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {
-    intent_core::spawn_daemon(crate::host_execution::background_execution(
+    intent_core::spawn_daemon(crate::execution_call::background_execution(
         services.as_ref().clone(),
         None,
         body,
@@ -1521,11 +1640,17 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
             .flatten()
             .collect()
     }
-    for version in ["3.0", "3.1", "3.2"] {
+    for version in intent_core::REPOSITORY_GUIDANCE_HARNESS_VERSIONS
+        .iter()
+        .copied()
+    {
         let http = ReadServer::new().await;
         let f = LiveFixture::with_version(&http, version).await;
         let store = &f.base.auth.service.store;
-        let original = store.get_agent_session(&f.session.id).await.unwrap();
+        let original = store
+            .get_agent_session_with_transcript(&f.session.id)
+            .await
+            .unwrap();
         let first = tcp(f.server(), "return 41;").await;
         let first_targets = delivered_targets(&first);
         assert_eq!(first_targets.len(), 1);
@@ -1556,7 +1681,7 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
         assert!(first_text.contains("group/project"), "{first}");
         assert_eq!(
             first_text.contains("Qualified monitoring is prepared but production-disabled"),
-            version == "3.2"
+            intent_core::harness_uses_repository_monitor_guidance(version)
         );
         f.base.git.git(
             &f.base.git.path,
@@ -1603,7 +1728,7 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
             next_text.contains(
                 "Existing watches and restored history keep their original target and account"
             ),
-            version == "3.2"
+            intent_core::harness_uses_repository_monitor_guidance(version)
         );
         let caller = Caller::Agent {
             agent_id: f.session.id.clone(),
@@ -1616,7 +1741,10 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
         assert!(ok);
         assert!(frame.to_string().contains("team/continued"));
         assert!(!frame.to_string().contains("group/project"));
-        let saved = store.get_agent_session(&f.session.id).await.unwrap();
+        let saved = store
+            .get_agent_session_with_transcript(&f.session.id)
+            .await
+            .unwrap();
         assert_eq!(saved.harness_version, original.harness_version);
         assert_eq!(saved.harness_features, original.harness_features);
         assert_eq!(saved.acp_session_id, original.acp_session_id);

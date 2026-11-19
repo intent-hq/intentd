@@ -1,6 +1,6 @@
 [package]
 name = "intent-store"
-version = "0.11.28"
+version = "0.11.252"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -8,11 +8,33 @@ license.workspace = true
 description = "SQLite + file-tree persistence (repositories, migrations, locking)"
 
 [package.metadata.cargo-shear]
-# Compiled separately by tests/store_pool_api.rs to assert rejected pool APIs.
-ignored-paths = ["tests/ui/store_pool_*.rs"]
+# Compiled separately by tests/compile_fail.rs to assert rejected pool,
+# note-write-lock and summary write-back APIs.
+ignored-paths = [
+    "tests/ui/store_pool_*.rs",
+    "tests/ui/note_write_lock_*.rs",
+    "tests/ui/agent_session_summary_*.rs",
+]
+
+[features]
+# Note write-lock observation seams (`Store::note_content_lock_users` /
+# `note_content_locks_idle`) and the raw SQLite pools (`Store::read_pool` /
+# `write_pool`, `StorePool`, `connect_write`) for other crates' tests. Enable only from
+# `[dev-dependencies]`: Cargo then turns it on for builds that also compile
+# test targets (`cargo test`, `--all-targets`), never for release/packaging
+# builds of the daemon.
+test-support = []
+# Multi-tenant Postgres backend (`intent_store::postgres`). Enable only from
+# `[dev-dependencies]` or CI; no shipped crate depends on it, and the
+# `store-postgres` CI job checks that the intentd release graph never
+# includes it.
+# TLS: PlanetScale Neki only accepts TLS connections (rustls + ring, like the
+# rest of the workspace; webpki roots, so no system certificate store).
+postgres = ["sqlx/postgres", "sqlx/tls-rustls-ring-webpki"]
 
 [dependencies]
-intent-core = { path = "../intent-core", version = "0.11.28" }
+intent-core = { workspace = true }
+time = { workspace = true }
 sqlx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -31,8 +53,24 @@ sha2 = "0.10"
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+# Integration tests (`tests/`) build the library without `cfg(test)`; this
+# turns on the test-only raw pools (`Store::read_pool` / `write_pool`) for them.
+intent-store = { path = ".", features = ["test-support"] }
 intentd-test-support = { path = "../intentd-test-support" }
+# The same copy sqlx links (`links = "sqlite3"`): tests/store_open_fsync_stall.rs
+# wraps its VFS and tests/sqlite_version.rs asserts the >= 3.51.3 floor.
+libsqlite3-sys = { workspace = true }
+toml = { workspace = true }
 trybuild = "1"
+# Postgres tenant lint on parsed SQL (tests/support/postgres_ast.rs). No
+# default features: `recursive-protection` pulls in stacker/psm, which
+# compile C and assembly. `visitor` adds a pure-Rust derive macro.
+sqlparser = { version = "0.64", default-features = false, features = ["std", "visitor"] }
+# Postgres lint: finds the SQL each sqlx call runs by parsing `src/postgres`
+# (tests/support/sql_uses.rs). Pure Rust; `span-locations` gives line numbers.
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+quote = { version = "1", default-features = false }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "clone-impls"] }
 tempfile = "3"
 tokio = { workspace = true }
 uuid = { workspace = true }

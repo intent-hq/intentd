@@ -102,7 +102,7 @@ impl Harness {
         let root = WorkspacesRoot::new();
         let store = Store::open(&tmp.path).await.unwrap();
         let bus = EventBus::new(store.clone());
-        let svc = Services::new(store.clone())
+        let svc = Services::new_isolated(store.clone())
             .with_settings_registry(test_registry_with_default_provider(&tmp))
             .with_event_bus(bus)
             .with_workspaces_root(root.path().to_path_buf());
@@ -254,14 +254,6 @@ async fn incremental_delete_refuses_new_producers_after_cleanup_sweeps() {
             None,
         )
         .await;
-    let hook = h
-        .svc
-        .hook_schedule_op(
-            &ws,
-            &agents[2],
-            &json!({"name":"late hook", "delayMs":60000, "code":"return {dispatch:false}"}),
-        )
-        .await;
     let subscription = h
         .svc
         .agent_subscribe(
@@ -281,7 +273,6 @@ async fn incremental_delete_refuses_new_producers_after_cleanup_sweeps() {
         None,
     );
     assert!(note.is_err(), "late history producer admitted: {note:?}");
-    assert!(hook.is_err(), "hook escaped scheduler sweep: {hook:?}");
     assert!(
         subscription.is_err(),
         "subscription escaped sweep: {subscription:?}"
@@ -314,15 +305,13 @@ async fn incremental_delete_refuses_new_producers_after_cleanup_sweeps() {
         panic!("monitor escaped cleanup");
     };
     assert!(error.to_string().contains("being deleted"));
-    let tab: intent_core::BrowserTabInput = serde_json::from_value(json!({
-        "tabId":"late-tab", "workspaceId":ws.0, "url":"http://localhost/"
-    }))
-    .unwrap();
-    let host = intent_core::ClientId::from("test-host");
-    let upsert = h.svc.browser_tab_upsert(host.clone(), tab.clone()).await;
-    let sync = h.svc.browser_tabs_sync(host, vec![tab]).await;
-    assert!(upsert.unwrap_err().to_string().contains("being deleted"));
-    assert!(sync.unwrap_err().to_string().contains("being deleted"));
+    // The runtime's producers (hooks, browser tabs) are admitted through
+    // this same gate; runtime/workspace_delete_tests.rs pins that they
+    // honour it.
+    let Err(gate) = h.svc.feature_workspace_mutations().enter(&ws) else {
+        panic!("a runtime producer would be admitted mid-delete");
+    };
+    assert!(gate.to_string().contains("being deleted"));
     // note.list is a read, but normally recreates Spec. It must not refill
     // a workspace that the incremental note sweep just emptied.
     h.store
@@ -353,11 +342,11 @@ async fn loaded_deletions_allow_unrelated_writes_and_persisted_events_before_com
             "event",
         ),
     ] {
-        sqlx::query(&format!("CREATE TRIGGER probe_{kind} AFTER INSERT ON {table} WHEN {condition} BEGIN \
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER probe_{kind} AFTER INSERT ON {table} WHEN {condition} BEGIN \
             INSERT INTO deletion_probes SELECT '{kind}', COALESCE(MAX(n),0) FROM \
             (SELECT COUNT(*) n FROM agent_message_payload p JOIN agent_session s ON s.id=p.agent_id \
             WHERE s.workspace_id IN ('delete-a','delete-b') GROUP BY s.workspace_id \
-            HAVING COUNT(*) > 0 AND COUNT(*) < {}); END", 3 * ROWS))
+            HAVING COUNT(*) > 0 AND COUNT(*) < {}); END", 3 * ROWS)))
             .execute(h.store.write_pool()).await.unwrap();
     }
     let done = AtomicBool::new(false);
@@ -605,7 +594,7 @@ async fn admitted_chief_wait_finishes_registration_before_queued_target_deletion
         ("child-a", "child-a-ws"),
         ("child-b", "child-b-ws"),
     ] {
-        let session = serde_json::from_value(json!({
+        let session: intent_core::AgentSession = serde_json::from_value(json!({
             "id": id, "workspaceId": ws, "name": id, "status": "active",
             "createdAt": "t0", "updatedAt": "t0"
         }))
@@ -1488,7 +1477,11 @@ async fn equivalent_transcript_writers_reject_closed_admission_without_side_effe
                 .map(|()| json!(null)),
             _ => unreachable!(),
         };
-        let session = h.store.get_agent_session(&agent).await.unwrap();
+        let session = h
+            .store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .unwrap();
         let queue_len = h.svc.queue_snapshot(&agent).len();
         let interrupted = h
             .store
@@ -1567,7 +1560,11 @@ async fn member_removal_overlaps_one_workspace_deletion_without_reopening_or_sto
         deletion.await.unwrap();
         assert!(h.store.get_workspace(&deleting_ws).await.is_err());
         assert!(h.store.get_workspace(&kept_ws).await.is_ok());
-        assert!(h.store.get_agent_session(&kept_agents[0]).await.is_ok());
+        assert!(h
+            .store
+            .get_agent_session_with_transcript(&kept_agents[0])
+            .await
+            .is_ok());
         assert_eq!(h.remaining(&kept_ws).await, ROWS);
     }
 }

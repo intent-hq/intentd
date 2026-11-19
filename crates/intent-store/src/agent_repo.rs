@@ -16,16 +16,16 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::{enum_from_db, enum_to_db, Store};
+use crate::{enum_from_db, enum_to_db, AgentSessionSummary, FullAgentSessionRow, Store};
 
 mod review_context_enrollment;
 pub use review_context_enrollment::{
     ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
 };
 
-mod prepared_monitor_message;
+pub(crate) mod prepared_monitor_message;
 pub use prepared_monitor_message::PreparedMonitorMessage;
-mod monitor_message_provenance;
+pub(crate) mod monitor_message_provenance;
 pub use monitor_message_provenance::MonitorMessageProvenance;
 
 /// Last confirmed turn selection and the provider default to restore after a
@@ -42,14 +42,14 @@ pub struct AgentTurnEffort {
     pub model: Option<String>,
 }
 
-const SESSION_COLUMNS: &str = "id, workspace_id, backend_session_id, acp_session_id, name, \
+pub(crate) const SESSION_COLUMNS: &str = "id, workspace_id, backend_session_id, acp_session_id, name, \
     name_explicitly_set, model, provider, status, is_active, system_prompt, created_at, updated_at, \
     parent_agent_id, specialist, task_note_id, skip_auto_commit, completion_report, \
     completion_report_timestamp, attention_request_kind, attention_request_reason, \
     attention_request_timestamp, delegation_depth, initial_message, context_references, image_blocks, \
-    file_blocks, is_background, metadata, sandbox_id, sandbox_path, sandbox_branch, stop_reason, \
+    file_blocks, is_background, metadata, stop_reason, \
     stop_reason_timestamp, reasoning_effort, effort_levels, task_graph_enabled, harness_version, \
-    harness_features, retired_at, notifications_muted";
+    harness_features, retired_at, notifications_muted, pinned, permission_policy";
 
 /// Session metadata needed by the `AgentLite` summary projection.
 /// `system_prompt`, `image_blocks`, and `initial_message` are intentionally
@@ -60,9 +60,9 @@ pub(crate) const SESSION_SUMMARY_COLUMNS: &str = "id, workspace_id, backend_sess
     name_explicitly_set, model, provider, status, is_active, created_at, updated_at, parent_agent_id, \
     specialist, task_note_id, skip_auto_commit, completion_report, completion_report_timestamp, \
     attention_request_kind, attention_request_reason, attention_request_timestamp, delegation_depth, \
-    context_references, file_blocks, is_background, metadata, sandbox_id, \
-    sandbox_path, sandbox_branch, stop_reason, stop_reason_timestamp, reasoning_effort, \
-    effort_levels, harness_version, harness_features, retired_at, notifications_muted";
+    context_references, file_blocks, is_background, metadata, \
+    stop_reason, stop_reason_timestamp, reasoning_effort, \
+    effort_levels, harness_version, harness_features, retired_at, notifications_muted, pinned, permission_policy";
 
 /// Aggregate SQL behind [`Store::get_agent_session_message_stats`], extracted
 /// so tests can run `EXPLAIN QUERY PLAN` on the exact production statement
@@ -72,6 +72,26 @@ pub(crate) const SESSION_MESSAGE_STATS_SQL: &str = "SELECT s.id AS agent_id, \
     s.message_count, s.assistant_message_count, s.conversation_bytes \
     FROM agent_session s \
     WHERE s.workspace_id = ?";
+
+/// Bounded probe behind [`Store::agent_has_assistant_message`], extracted so
+/// tests can run `EXPLAIN QUERY PLAN` on the exact production statement. It
+/// must stay a single seek of `idx_agent_message_agent_role_seq` (0064): the
+/// per-turn first-turn naming check runs it on every turn, and the
+/// full-transcript read it replaced held read-pool connections for seconds
+/// on long-lived agents.
+pub(crate) const AGENT_HAS_ASSISTANT_MESSAGE_SQL: &str = "SELECT EXISTS(\
+    SELECT 1 FROM agent_message WHERE agent_id = ? AND role = 'assistant')";
+
+/// Bounded probe behind [`Store::agent_has_assistant_after_last_user`]:
+/// whether any `assistant` row follows the agent's latest `user` row. Both
+/// lookups seek `idx_agent_message_agent_role_seq` (0064) — the inner one
+/// reads the highest `user` seq, the outer one tests for a later
+/// `assistant` seq — so the cost does not grow with the transcript. With no
+/// `user` row the inner `MAX` is NULL and the probe is false. Extracted so
+/// tests can run `EXPLAIN QUERY PLAN` on the exact production statement.
+pub(crate) const AGENT_HAS_ASSISTANT_AFTER_LAST_USER_SQL: &str = "SELECT EXISTS(\
+    SELECT 1 FROM agent_message WHERE agent_id = ?1 AND role = 'assistant' AND seq > (\
+    SELECT MAX(seq) FROM agent_message WHERE agent_id = ?1 AND role = 'user'))";
 
 /// Two-phase search SQL behind [`Store::search_agent_messages_fts`],
 /// extracted so the monorepo#4127 plan-shape guard
@@ -386,7 +406,7 @@ pub enum UsageMessageOrigin {
 }
 
 impl UsageMessageOrigin {
-    fn as_db(self) -> &'static str {
+    pub(crate) fn as_db(self) -> &'static str {
         match self {
             Self::Human => "human",
             Self::Agent => "agent",
@@ -395,7 +415,10 @@ impl UsageMessageOrigin {
     }
 }
 
-fn inferred_import_origin(role: &str, metadata: Option<&serde_json::Value>) -> UsageMessageOrigin {
+pub(crate) fn inferred_import_origin(
+    role: &str,
+    metadata: Option<&serde_json::Value>,
+) -> UsageMessageOrigin {
     match role {
         "assistant" => UsageMessageOrigin::Agent,
         "user"
@@ -581,7 +604,7 @@ pub(crate) async fn fetch_agent_usage_rows(
     } else {
         let agent_ids_json = serde_json::to_string(&fallback_agent_ids)
             .map_err(|e| Error::Internal(format!("encode fallback agent ids failed: {e}")))?;
-        sqlx::query(&fallback_message_usage_sql())
+        sqlx::query(sqlx::AssertSqlSafe(fallback_message_usage_sql()))
             .bind(agent_ids_json)
             .fetch_all(&mut *conn)
             .await
@@ -782,6 +805,96 @@ pub struct SessionMessageProjection {
 /// any realistic message.
 pub const PROJECTION_TEXT_BLOCK_CAP: u32 = 4096;
 
+/// Session `metadata` key holding the token of a manual model/provider choice
+/// no turn has started on yet (PROTOCOL §5.54 shared quota state). Written
+/// with the selection by [`Store::set_agent_session_model_choice`] and
+/// removed by [`Store::take_agent_session_manual_choice`]. Internal: never
+/// projected to clients.
+pub const MANUAL_CHOICE_METADATA_KEY: &str = "manualChoice";
+
+/// Session `metadata` key holding the provider return state (PROTOCOL
+/// §5.54 Backup failover). Written only by the single-key writers; internal:
+/// never projected to clients.
+pub const PROVIDER_RETURN_METADATA_KEY: &str = "providerReturn";
+
+/// Session `metadata` key holding the id of the person behind the agent:
+/// the principal that created it, or for a sub-agent its parent's. Written
+/// only at creation, by the daemon; internal: never projected to clients.
+/// `cloud.startedBy` of a sandbox an agent starts names this person.
+pub const CREATED_BY_PRINCIPAL_METADATA_KEY: &str = "createdByPrincipalId";
+
+/// Daemon-owned `metadata` keys: each has dedicated single-key writers, and
+/// whole-document writes ([`Store::update_agent_session`],
+/// [`Store::update_agent_session_metadata`]) never set or clear them, so a
+/// caller's stale snapshot cannot erase a newer value or bring back an old
+/// one (PROTOCOL §5.54 shared quota state).
+pub(crate) const DAEMON_OWNED_METADATA_KEYS: [&str; 4] = [
+    MANUAL_CHOICE_METADATA_KEY,
+    PROVIDER_RETURN_METADATA_KEY,
+    intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY,
+    CREATED_BY_PRINCIPAL_METADATA_KEY,
+];
+
+/// The two binds a whole-document `metadata` write needs (see
+/// [`daemon_owned_preserving_metadata`]): the caller's document without the
+/// daemon-owned keys, as written when the stored row has none of them; and
+/// the same as an object (a non-object document kept under
+/// `priorNonObjectMetadata`, the convention of the single-key writers), into
+/// which the stored daemon-owned keys are merged. Returned as
+/// `(raw, object)`.
+fn whole_metadata_binds(
+    value: Option<&serde_json::Value>,
+) -> Result<(Option<String>, Option<String>)> {
+    let stripped = value.map(|v| match v {
+        serde_json::Value::Object(map) => {
+            let mut map = map.clone();
+            for key in DAEMON_OWNED_METADATA_KEYS {
+                map.remove(key);
+            }
+            serde_json::Value::Object(map)
+        }
+        other => other.clone(),
+    });
+    let object = match &stripped {
+        None => serde_json::json!({}),
+        Some(v @ serde_json::Value::Object(_)) => v.clone(),
+        Some(other) => serde_json::json!({ "priorNonObjectMetadata": other }),
+    };
+    Ok((
+        encode_metadata(stripped.as_ref())?,
+        encode_metadata(Some(&object))?,
+    ))
+}
+
+/// SQL for a whole-document `metadata` write. `object_doc` and `raw_doc`
+/// are expressions over the two [`whole_metadata_binds`] values (`object_doc`
+/// comes first in the statement). When the stored row carries a
+/// daemon-owned key, the stored values are merged into `object_doc` (the
+/// manual-choice token only while `keep_choice_if` holds); otherwise
+/// `raw_doc` is written as is.
+fn daemon_owned_preserving_metadata(
+    object_doc: &str,
+    raw_doc: &str,
+    keep_choice_if: &str,
+) -> String {
+    let [choice, ret, remote, creator] = DAEMON_OWNED_METADATA_KEYS;
+    format!(
+        "CASE WHEN metadata IS NOT NULL AND json_valid(metadata) \
+              AND json_type(metadata) = 'object' \
+              AND (json_type(metadata, '$.{choice}') IS NOT NULL \
+                   OR json_type(metadata, '$.{ret}') IS NOT NULL \
+                   OR json_type(metadata, '$.{remote}') IS NOT NULL \
+                   OR json_type(metadata, '$.{creator}') IS NOT NULL) \
+             THEN json_patch({object_doc}, json_object(\
+                 '{choice}', CASE WHEN ({keep_choice_if}) \
+                                  THEN json(metadata -> '$.{choice}') END, \
+                 '{ret}', json(metadata -> '$.{ret}'), \
+                 '{remote}', json(metadata -> '$.{remote}'), \
+                 '{creator}', json(metadata -> '$.{creator}'))) \
+         ELSE {raw_doc} END"
+    )
+}
+
 /// Applied at message-write time to maintain the persisted
 /// `agent_session.last_assistant_preview` / `last_user_preview` columns
 /// (0066): `None` when `content` is not a JSON array; otherwise the
@@ -819,7 +932,7 @@ fn preview_text_blocks(role: &str, content: &serde_json::Value) -> Option<Vec<St
 /// projection form the read path serves. A winner whose content is not a
 /// JSON array encodes as `"[]"` — the projection maps such winners to zero
 /// text blocks. NULL is reserved for "no message of this role".
-fn preview_col_value(role: &str, content: &serde_json::Value) -> Result<String> {
+pub(crate) fn preview_col_value(role: &str, content: &serde_json::Value) -> Result<String> {
     let blocks = preview_text_blocks(role, content).unwrap_or_default();
     serde_json::to_string(&blocks)
         .map_err(|e| Error::Internal(format!("encode message preview failed: {e}")))
@@ -830,7 +943,7 @@ fn preview_col_value(role: &str, content: &serde_json::Value) -> Result<String> 
 /// content, `None` (NULL) when the content carries no `tool_use` block —
 /// a user/assistant append always overwrites the column (it IS the newest
 /// user/assistant message), so NULL actively clears a stale preview.
-fn last_tool_use_col_value(content: &serde_json::Value) -> Result<Option<String>> {
+pub(crate) fn last_tool_use_col_value(content: &serde_json::Value) -> Result<Option<String>> {
     intent_core::last_tool_use_preview(content)
         .map(|preview| {
             serde_json::to_string(&preview)
@@ -890,14 +1003,16 @@ pub(crate) fn decode_preview_col(raw: Option<String>) -> Option<Vec<String>> {
 /// `last_message_id` (0088) inline with the same newest-user/assistant
 /// definition (ids are minted in-loop) — keep the two in sync if the
 /// transparent-role set ever changes.
-type OwnedBatchMessage = (String, serde_json::Value, Option<serde_json::Value>, String);
-type BatchPreviewColValues = (
+pub(crate) type OwnedBatchMessage = (String, serde_json::Value, Option<serde_json::Value>, String);
+pub(crate) type BatchPreviewColValues = (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
 );
-fn batch_preview_col_values(messages: &[OwnedBatchMessage]) -> Result<BatchPreviewColValues> {
+pub(crate) fn batch_preview_col_values(
+    messages: &[OwnedBatchMessage],
+) -> Result<BatchPreviewColValues> {
     let mut assistant_preview = None;
     let mut user_preview = None;
     let mut last_message_role = None;
@@ -927,7 +1042,7 @@ fn batch_preview_col_values(messages: &[OwnedBatchMessage]) -> Result<BatchPrevi
 
 /// Encode an optional JSON payload column (`context_references` /
 /// `image_blocks`) as its TEXT form, `None` staying NULL.
-fn json_col_to_db(v: Option<&serde_json::Value>) -> Result<Option<String>> {
+pub(crate) fn json_col_to_db(v: Option<&serde_json::Value>) -> Result<Option<String>> {
     v.map(|value| {
         serde_json::to_string(value)
             .map_err(|e| Error::Internal(format!("encode session json column failed: {e}")))
@@ -936,7 +1051,10 @@ fn json_col_to_db(v: Option<&serde_json::Value>) -> Result<Option<String>> {
 }
 
 /// Decode an optional JSON payload column back into its `serde_json::Value`.
-fn json_col_from_db(raw: Option<String>, name: &str) -> Result<Option<serde_json::Value>> {
+pub(crate) fn json_col_from_db(
+    raw: Option<String>,
+    name: &str,
+) -> Result<Option<serde_json::Value>> {
     raw.map(|s| {
         serde_json::from_str(&s)
             .map_err(|e| Error::Internal(format!("decode session column {name} failed: {e}")))
@@ -948,7 +1066,7 @@ fn json_col_from_db(raw: Option<String>, name: &str) -> Result<Option<serde_json
 /// staying NULL. `serde_json` string-array encoding is deterministic, so the
 /// encoded form doubles as the change-detection comparand in
 /// [`Store::set_agent_effort_levels`].
-fn effort_levels_to_db(levels: Option<&Vec<String>>) -> Result<Option<String>> {
+pub(crate) fn effort_levels_to_db(levels: Option<&Vec<String>>) -> Result<Option<String>> {
     levels
         .map(|v| {
             serde_json::to_string(v)
@@ -958,7 +1076,7 @@ fn effort_levels_to_db(levels: Option<&Vec<String>>) -> Result<Option<String>> {
 }
 
 /// Decode the `effort_levels` JSON TEXT column back into its string array.
-fn effort_levels_from_db(raw: Option<String>) -> Result<Option<Vec<String>>> {
+pub(crate) fn effort_levels_from_db(raw: Option<String>) -> Result<Option<Vec<String>>> {
     raw.map(|s| {
         serde_json::from_str(&s)
             .map_err(|e| Error::Internal(format!("decode effort_levels failed: {e}")))
@@ -966,16 +1084,16 @@ fn effort_levels_from_db(raw: Option<String>) -> Result<Option<Vec<String>>> {
     .transpose()
 }
 
-/// Bind the full 40-column `agent_session` insert value list onto `query`, in
+/// Bind the full 43-column `agent_session` insert value list onto `query`, in
 /// [`SESSION_COLUMNS`] order. Shared by [`Store::insert_agent_session`] and
 /// [`Store::insert_agent_session_with_messages`] so the column/bind pairing
 /// lives in one place. The harness stamp (`harness_version` /
 /// `harness_features`) binds from the session struct itself.
 fn bind_session_insert<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     s: &'q AgentSession,
     task_graph_enabled: bool,
-) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>> {
+) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>> {
     Ok(query
         .bind(&s.id.0)
         .bind(&s.workspace_id.0)
@@ -1006,9 +1124,6 @@ fn bind_session_insert<'q>(
         .bind(json_col_to_db(s.file_blocks.as_ref())?)
         .bind(i64::from(s.is_background))
         .bind(encode_metadata(s.metadata.as_ref())?)
-        .bind(&s.sandbox_id)
-        .bind(&s.sandbox_path)
-        .bind(&s.sandbox_branch)
         .bind(&s.stop_reason)
         .bind(&s.stop_reason_timestamp)
         .bind(&s.reasoning_effort)
@@ -1017,7 +1132,41 @@ fn bind_session_insert<'q>(
         .bind(&s.harness_version)
         .bind(json_col_to_db(s.harness_features.as_ref())?)
         .bind(&s.retired_at)
-        .bind(i64::from(s.notifications_muted)))
+        .bind(i64::from(s.notifications_muted))
+        .bind(i64::from(s.pinned))
+        .bind(&s.permission_policy))
+}
+
+/// Per-session boolean user preferences. Each is written only by its narrow
+/// writer or an explicit patch in [`Store::update_agent_session_with_preferences`],
+/// never by the ordinary full-row update.
+#[derive(Clone, Copy)]
+enum SessionPreference {
+    NotificationsMuted,
+    Pinned,
+}
+
+impl SessionPreference {
+    /// Conditional single-column UPDATE binding `(value, id, workspace_id, value)`.
+    const fn update_sql(self) -> &'static str {
+        match self {
+            Self::NotificationsMuted => {
+                "UPDATE agent_session SET notifications_muted=? \
+                 WHERE id=? AND workspace_id=? AND notifications_muted != ?"
+            }
+            Self::Pinned => {
+                "UPDATE agent_session SET pinned=? \
+                 WHERE id=? AND workspace_id=? AND pinned != ?"
+            }
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::NotificationsMuted => "set notifications muted",
+            Self::Pinned => "set pinned",
+        }
+    }
 }
 
 impl Store {
@@ -1027,8 +1176,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns `Error::Internal` if encoding session fields or the insert fails, including when a server-minted agent id collides with an existing session.
-    pub async fn insert_agent_session(&self, s: &AgentSession) -> Result<()> {
-        self.insert_agent_session_with_task_graph(s, false).await
+    pub async fn insert_agent_session(&self, s: &impl FullAgentSessionRow) -> Result<()> {
+        dispatch!(self, backend => backend.insert_agent_session(s).await)
     }
 
     /// Insert a session with the daemon-owned task-graph feature snapshot that
@@ -1039,11 +1188,10 @@ impl Store {
     /// Returns `Error::Internal` if encoding session fields or the insert fails, including when a server-minted agent id collides with an existing session.
     pub async fn insert_agent_session_with_task_graph(
         &self,
-        s: &AgentSession,
+        s: &impl FullAgentSessionRow,
         task_graph_enabled: bool,
     ) -> Result<()> {
-        self.insert_agent_session_with_preferences(s, task_graph_enabled, false)
-            .await
+        dispatch!(self, backend => backend.insert_agent_session_with_task_graph(s, task_graph_enabled).await)
     }
 
     /// Atomically insert a session and optionally remember its manual specialist.
@@ -1052,10 +1200,1602 @@ impl Store {
     /// Returns an error if either write fails; neither write is committed.
     pub async fn insert_agent_session_with_preferences(
         &self,
-        s: &AgentSession,
+        s: &impl FullAgentSessionRow,
         task_graph_enabled: bool,
         remember_specialist: bool,
     ) -> Result<()> {
+        dispatch!(self, backend => backend.insert_agent_session_with_preferences(s, task_graph_enabled, remember_specialist).await)
+    }
+
+    /// Insert an agent-session row together with its full message log in ONE
+    /// write transaction: either the session and every message commit, or
+    /// nothing does. Messages get minted `UUIDv7` ids and 0-based monotonic
+    /// `seq` values in slice order. Built for the legacy-transcript importer,
+    /// whose idempotency check is session-id presence — a partially-persisted
+    /// transcript would otherwise be skipped forever on re-runs. The session's
+    /// last-message preview columns (0066), `last_message_role` (0070), and
+    /// `last_message_id` (0088) are computed from the batch inside
+    /// the same transaction. Uses
+    /// whole-transaction retry to absorb `SQLITE_BUSY` (code 5) during lock
+    /// upgrade (STAB-7).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn insert_agent_session_with_messages(
+        &self,
+        s: &impl FullAgentSessionRow,
+        messages: &[ReplaceMessage<'_>],
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.insert_agent_session_with_messages(s, messages).await)
+    }
+
+    /// Fetch a session by id (with its message log), or `NotFound`.
+    ///
+    /// This reads and hydrates EVERY `agent_message` row (tool payload bodies
+    /// included), so its cost grows with the conversation. Paths that only
+    /// need session columns use [`Store::get_agent_session_without_messages`]
+    /// (every column) or [`Store::get_agent_session_summary`] (no heavy
+    /// columns) instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_with_transcript(&self, id: &AgentId) -> Result<AgentSession> {
+        dispatch!(self, backend => backend.get_agent_session_with_transcript(id).await)
+    }
+
+    /// Every persisted session column (the heavy `system_prompt`,
+    /// `image_blocks` and `initial_message` included) WITHOUT the message
+    /// log (`messages` stays empty), or `NotFound` — the bounded
+    /// `agent.getSession` read, which serves a budgeted transcript page
+    /// instead of hydrating the whole log, and the per-turn session lookup
+    /// (`require_agent_session`), which needs `system_prompt` but never the
+    /// transcript.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_without_messages(&self, id: &AgentId) -> Result<AgentSession> {
+        dispatch!(self, backend => backend.get_agent_session_without_messages(id).await)
+    }
+
+    /// Metadata-only session lookup: the session row WITHOUT its message log
+    /// (`messages` stays empty), or `NotFound` — the single-session shape of
+    /// [`Store::list_agent_session_summaries`]. Used by paths that never read
+    /// message bodies (`agent.get` `AgentLite` projection, workspace scope
+    /// checks — monorepo#958), skipping the full transcript hydration that
+    /// `get_agent_session_with_transcript` performs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_summary(&self, id: &AgentId) -> Result<AgentSessionSummary> {
+        dispatch!(self, backend => backend.get_agent_session_summary(id).await)
+    }
+
+    /// Batched status projection: the persisted [`AgentStatus`] of every id
+    /// in `ids`, in ONE `IN`-list query (the `agent.getSubscriptions`
+    /// `agentStatuses` map — intent-hq/monorepo#3018). Replaces a per-agent
+    /// `get_agent_session_with_transcript` loop that hydrated each agent's full message log
+    /// just to read `status`, so the caller stays at one statement and zero
+    /// transcript bytes regardless of how many agents are present. Ids
+    /// without a session row are simply absent from the result, and a row
+    /// whose stored `status` fails to decode (e.g. a daemon downgrade after
+    /// a newer build persisted a new variant) is skipped with a WARN — both
+    /// best-effort, matching the old loop's skip-on-error behavior; order is
+    /// unspecified. The id list is chunked well under `SQLite`'s 32766
+    /// bind-variable cap (same defense as `bulk_upsert_scripts`), so an
+    /// implausibly large `ids` costs extra statements instead of erroring.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_statuses(&self, ids: &[AgentId]) -> Result<Vec<(AgentId, AgentStatus)>> {
+        dispatch!(self, backend => backend.get_agent_statuses(ids).await)
+    }
+
+    /// Read the daemon-owned task-graph snapshot captured when this agent was
+    /// created. Prefers the whole-harness `harness_features` snapshot's
+    /// `taskGraph` value (0096) and falls back to the legacy
+    /// `task_graph_enabled` column (0095) for pre-snapshot rows — behavior
+    /// identical for every row written before the fold.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_task_graph_enabled(&self, id: &AgentId) -> Result<bool> {
+        dispatch!(self, backend => backend.get_agent_session_task_graph_enabled(id).await)
+    }
+
+    /// Lazy legacy freeze (intent-hq/monorepo#2459): persist `snapshot` as the
+    /// session's `harness_features` ONLY if the column is still NULL — the
+    /// one-time materialization a legacy (pre-0096) row gets at its first
+    /// activation. The `IS NULL` guard makes the write idempotent at the DB
+    /// level (a second activation, or a concurrent one, never rewrites), and
+    /// `updated_at` is deliberately untouched so the freeze is invisible to
+    /// list ordering. Returns the persisted value after the conditional write
+    /// (a lost race returns the winner's snapshot). `NotFound` if the session
+    /// is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn materialize_agent_session_harness_features(
+        &self,
+        id: &AgentId,
+        snapshot: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        dispatch!(self, backend => backend.materialize_agent_session_harness_features(id, snapshot).await)
+    }
+
+    /// Lightweight status-only lookup used by hot paths that just need the
+    /// session's lifecycle status (e.g. the STAB-52 queue-drain gate). Selects
+    /// a single column and skips the full message-log fetch that
+    /// `get_agent_session_with_transcript` performs. `NotFound` if the session is absent,
+    /// matching `get_agent_session_with_transcript`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_status(&self, id: &AgentId) -> Result<AgentStatus> {
+        dispatch!(self, backend => backend.get_agent_session_status(id).await)
+    }
+
+    /// Lightweight timestamp-only lookup for daemon-global active-agent probes.
+    /// Selects no session metadata or transcript content.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_updated_at(&self, id: &AgentId) -> Result<String> {
+        dispatch!(self, backend => backend.get_agent_session_updated_at(id).await)
+    }
+
+    /// Batched `updated_at` projection: the timestamp of every id in `ids`
+    /// in ONE `IN`-list statement (the `agent.listActive` busy-set read —
+    /// intent-hq/intent#5626). Replaces a per-agent
+    /// [`Self::get_agent_session_updated_at`] loop so the caller stays at a
+    /// fixed statement count regardless of how many agents are busy. Ids
+    /// without a session row are simply absent from the map (the caller's
+    /// missing-row skip); an empty `ids` issues no statement. The id list is
+    /// chunked well under `SQLite`'s 32766 bind-variable cap (same defense as
+    /// [`Self::get_agent_statuses`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_updated_at_batch(
+        &self,
+        ids: &[AgentId],
+    ) -> Result<std::collections::HashMap<AgentId, String>> {
+        dispatch!(self, backend => backend.get_agent_session_updated_at_batch(ids).await)
+    }
+
+    /// Lightweight name-only lookup used by hot paths that just need the
+    /// session's display name (e.g. note-version author stamping). Skips the
+    /// full message-log fetch that `get_agent_session_with_transcript` performs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_name(&self, id: &AgentId) -> Result<Option<String>> {
+        dispatch!(self, backend => backend.get_agent_session_name(id).await)
+    }
+
+    /// List a workspace's sessions (each with its message log), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_agent_sessions_with_transcripts(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<AgentSession>> {
+        dispatch!(self, backend => backend.list_agent_sessions_with_transcripts(workspace_id).await)
+    }
+
+    /// List a workspace's sessions WITHOUT message logs, oldest first. Used by hot
+    /// paths (`derive_last_activity`, `enrich_workspace_aggregates`) that only need
+    /// session metadata (name, status, `updated_at`, etc.) and never read the message
+    /// bodies (finding F1: eliminates full agent-message-log hydration from
+    /// `workspace.list` / `workspace.get` emit). Reuses the `list_all_agent_sessions`
+    /// row-mapping pattern (§9.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_agent_session_summaries(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<AgentSessionSummary>> {
+        dispatch!(self, backend => backend.list_agent_session_summaries(workspace_id).await)
+    }
+
+    /// Message-free session summaries for all requested workspaces in one
+    /// statement, grouped by workspace while preserving per-workspace creation
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` when the batch query or row projection fails.
+    pub async fn list_agent_session_summaries_by_workspace(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> Result<std::collections::HashMap<WorkspaceId, Vec<AgentSessionSummary>>> {
+        dispatch!(self, backend => backend.list_agent_session_summaries_by_workspace(workspace_ids).await)
+    }
+
+    /// [`Store::list_agent_session_summaries`] restricted to ACTIVE (not
+    /// soft-retired) sessions — the default `agent.list` read. The filter
+    /// runs in SQL (`retired_at IS NULL`), keeping the handler cost
+    /// O(rows returned) per the RPC cost contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_active_agent_session_summaries(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<AgentSessionSummary>> {
+        dispatch!(self, backend => backend.list_active_agent_session_summaries(workspace_id).await)
+    }
+
+    /// [`Store::list_agent_session_summaries`] restricted to soft-RETIRED
+    /// sessions — the `agent.list { retiredOnly: true }` read (§5.5). The
+    /// filter runs in SQL (`retired_at IS NOT NULL`), keeping the handler
+    /// cost O(rows returned) per the RPC cost contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_retired_agent_session_summaries(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<AgentSessionSummary>> {
+        dispatch!(self, backend => backend.list_retired_agent_session_summaries(workspace_id).await)
+    }
+
+    /// Number of soft-retired sessions in a workspace — the `retiredCount`
+    /// field served on every `agent.list` response variant (§5.5). One SQL
+    /// COUNT answered entirely from the partial covering index
+    /// `idx_agent_workspace_retired` (0104) — an index-only scan over exactly
+    /// the retired entries, O(retired rows) and O(1) for the common empty
+    /// bin, never visiting the workspace's active session rows (RPC cost
+    /// contract; same covering-aggregate shape as 0101). No rows are
+    /// hydrated.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn count_retired_agent_sessions(&self, workspace_id: &WorkspaceId) -> Result<u64> {
+        dispatch!(self, backend => backend.count_retired_agent_sessions(workspace_id).await)
+    }
+
+    /// [`Store::list_agent_session_summaries`] restricted to ONE
+    /// `agent.list { scope }` bin of the non-retired sessions (§5.5) — see
+    /// [`scope_predicate`]. The filter runs in SQL over the same summary
+    /// projection as the retired reads, so the handler cost stays O(rows
+    /// returned) per the RPC cost contract; the row visit is an
+    /// `idx_agent_workspace` (or, parent-narrowed, `idx_agent_parent`) index
+    /// search, never a table scan (plan-shape test below).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_scoped_agent_session_summaries(
+        &self,
+        workspace_id: &WorkspaceId,
+        scope: &AgentListRowScope,
+    ) -> Result<Vec<AgentSessionSummary>> {
+        dispatch!(self, backend => backend.list_scoped_agent_session_summaries(workspace_id, scope).await)
+    }
+
+    /// Per-bin counts of the workspace's non-retired sessions — the
+    /// `scopeCounts` field served on every `agent.list` response variant
+    /// (§5.5). One grouped statement ([`scope_counts_sql`]) over the
+    /// workspace's `idx_agent_workspace` entries — O(workspace sessions),
+    /// the same order as the default rows read it accompanies. No rows are
+    /// hydrated.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn count_agent_sessions_by_scope(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<AgentScopeCounts> {
+        dispatch!(self, backend => backend.count_agent_sessions_by_scope(workspace_id).await)
+    }
+
+    /// Per-parent counts of the workspace's non-retired delegated sessions —
+    /// the `delegatedCounts` field served on every `agent.list` response
+    /// variant (§5.5), including its `orphaned` sub-aggregate (the groups
+    /// whose parent is not a non-retired session of this workspace). One
+    /// grouped statement ([`delegated_counts_sql`]) over the workspace's
+    /// `idx_agent_workspace` entries — O(delegated rows), the same order as
+    /// the default rows read it accompanies. No rows are hydrated. A parent
+    /// with no non-retired children has no entry; keys are the raw
+    /// `parent_agent_id` values, so a cross-workspace parent still appears
+    /// (and its children count as orphaned).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn count_delegated_agent_sessions_by_parent(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<AgentDelegatedCounts> {
+        dispatch!(self, backend => backend.count_delegated_agent_sessions_by_parent(workspace_id).await)
+    }
+
+    /// Get message count, whether any assistant message exists, and the total
+    /// persisted conversation size in bytes for each session in a workspace,
+    /// without hydrating message bodies (finding F1/F3: lightweight
+    /// alternative to full message-log fetch for `agent.diagnostics`). One
+    /// statement over `agent_session` alone: the counts and byte total are
+    /// the trigger-maintained 0103 counter columns, so the read never touches
+    /// `agent_message` — the previous live aggregate scanned every message
+    /// row per call and grew past 3s on message-heavy workspaces
+    /// (intent-hq/monorepo#3587). `conversation_bytes` still means raw stored
+    /// content bytes (`OCTET_LENGTH`, summed at write time by the triggers) so
+    /// coordinators can see session-size pressure before turns start dying
+    /// under context bloat (intent-hq/monorepo#2669). Returns a map keyed
+    /// by `agent_id` with `(message_count, has_assistant, conversation_bytes)`
+    /// tuples.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_message_stats(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<std::collections::HashMap<String, (u64, bool, u64)>> {
+        dispatch!(self, backend => backend.get_agent_session_message_stats(workspace_id).await)
+    }
+
+    /// Per-session `AgentLite` projection inputs for every session in a
+    /// workspace, in one bounded statement (monorepo#958, 0066): the
+    /// trigger-maintained `message_count` counter (0103,
+    /// intent-hq/monorepo#3587 — zero-message sessions carry 0) plus the
+    /// persisted `last_assistant_preview` / `last_user_preview` columns
+    /// maintained at message-write time — read cost no longer scales with
+    /// transcript or message size, and `agent_message` is never touched on
+    /// this path. A NULL or corrupt column degrades to `None`
+    /// ([`decode_preview_col`]) rather than being repaired; it converges the
+    /// next time a message is appended. Returns a map keyed by `agent_id`
+    /// with one entry per session in the workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_message_projections(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<std::collections::HashMap<String, SessionMessageProjection>> {
+        dispatch!(self, backend => backend.get_agent_session_message_projections(workspace_id).await)
+    }
+
+    /// [`Store::get_agent_session_message_projections`] restricted to ACTIVE
+    /// (not soft-retired) sessions — the variant the default `agent.list`
+    /// projection cache loads, so its aggregate cost scales with the rows
+    /// that read returns rather than with every retired session ever kept
+    /// (RPC cost contract). The filter runs in SQL (`retired_at IS NULL`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_active_agent_session_message_projections(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<std::collections::HashMap<String, SessionMessageProjection>> {
+        dispatch!(self, backend => backend.get_active_agent_session_message_projections(workspace_id).await)
+    }
+
+    /// [`Store::get_agent_session_message_projections`] restricted to
+    /// soft-RETIRED sessions — the variant the `agent.list
+    /// { retiredOnly: true }` read loads, so its aggregate cost scales with
+    /// the retired rows that read returns rather than with every active
+    /// session in the workspace (RPC cost contract). The filter runs in SQL
+    /// (`s.retired_at IS NOT NULL`), served from the partial covering index
+    /// `idx_agent_workspace_retired` (0104).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_retired_agent_session_message_projections(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<std::collections::HashMap<String, SessionMessageProjection>> {
+        dispatch!(self, backend => backend.get_retired_agent_session_message_projections(workspace_id).await)
+    }
+
+    /// [`Store::get_agent_session_message_projections`] restricted to ONE
+    /// `agent.list { scope }` bin (§5.5) — the variant the scoped read
+    /// loads, so its aggregate cost scales with the rows that read returns
+    /// rather than with every active session in the workspace (RPC cost
+    /// contract). The filter is [`scope_predicate`], run in SQL.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_scoped_agent_session_message_projections(
+        &self,
+        workspace_id: &WorkspaceId,
+        scope: &AgentListRowScope,
+    ) -> Result<std::collections::HashMap<String, SessionMessageProjection>> {
+        dispatch!(self, backend => backend.get_scoped_agent_session_message_projections(workspace_id, scope).await)
+    }
+
+    /// Bounded `AgentLite` projection inputs for a single session
+    /// (monorepo#981): the per-session variant of
+    /// [`Store::get_agent_session_message_projections`] — one row reading the
+    /// persisted preview columns (0066) plus the trigger-maintained
+    /// `message_count` counter (0103). A session with no messages (or an
+    /// unknown agent id) returns the zero projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_message_projection(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<SessionMessageProjection> {
+        dispatch!(self, backend => backend.get_agent_session_message_projection(agent_id).await)
+    }
+
+    /// Get the `agent_message` watermark for a workspace: the count of messages
+    /// across all agents. This is used by the token-usage scan loop to skip
+    /// workspaces that have not changed since the last scan (finding F2).
+    /// Returns 0 for workspaces with no agents or no messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_workspace_message_watermark(&self, workspace_id: &WorkspaceId) -> Result<u64> {
+        dispatch!(self, backend => backend.get_workspace_message_watermark(workspace_id).await)
+    }
+
+    /// Whether the workspace has any **unread top-level session**: a
+    /// non-deleted, non-background session with no parent whose newest
+    /// user/assistant message is an assistant message the user has not seen
+    /// (`last_message_id` set, `last_message_role = 'assistant'`, and the
+    /// session-metadata seen marker `lastSeenMessageId` absent or different).
+    /// The daemon-side workspace `unread` derivation (§5.1) — one bounded
+    /// EXISTS over the persisted `agent_session` columns (0070/0088 previews
+    /// plus the v4.5 seen marker); message bodies are never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn workspace_has_unread_top_level_session(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.workspace_has_unread_top_level_session(workspace_id).await)
+    }
+
+    /// The set of workspace ids that currently have an unread top-level
+    /// session — the batch form of
+    /// [`Store::workspace_has_unread_top_level_session`] for the
+    /// `workspace.list` / seq-0 snapshot paths: ONE indexed statement for the
+    /// whole list instead of a per-row EXISTS probe, keeping the hot RPC's
+    /// statement count independent of the workspace count (AGENTS.md RPC
+    /// cost contract). Same predicate as the single-workspace probe; message
+    /// bodies are never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn workspaces_with_unread_top_level_sessions(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        dispatch!(self, backend => backend.workspaces_with_unread_top_level_sessions().await)
+    }
+
+    /// The requested workspace ids that currently have an unread top-level
+    /// session. This scoped batch form keeps list-shaped callers from scanning
+    /// unrelated workspaces while retaining one statement for the full batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` when the batch query or row projection fails.
+    pub async fn workspaces_with_unread_top_level_sessions_by_workspace(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> Result<std::collections::HashSet<WorkspaceId>> {
+        dispatch!(self, backend => backend.workspaces_with_unread_top_level_sessions_by_workspace(workspace_ids).await)
+    }
+
+    /// Legacy top-level sessions whose pending-question marker was never
+    /// written, paired with their newest non-system message. List enrichment
+    /// uses this one-statement projection to preserve the pre-upgrade question
+    /// hold fallback without issuing a tail query per session. Soft-retired
+    /// and muted sessions are excluded (a retired agent's stale question must
+    /// not hold the workspace at `needs_attention`, and a muted agent feeds no
+    /// workspace-level attention rung).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` when the query or JSON projection fails.
+    pub async fn list_legacy_question_tail_candidates_by_workspace(
+        &self,
+        workspace_ids: &[WorkspaceId],
+    ) -> Result<Vec<(AgentId, String, String, serde_json::Value)>> {
+        dispatch!(self, backend => backend.list_legacy_question_tail_candidates_by_workspace(workspace_ids).await)
+    }
+
+    /// The workspace's top-level (no parent, non-background, non-deleted)
+    /// sessions whose seen marker trails their newest user/assistant message:
+    /// `(agent_id, last_message_id)` pairs where `last_message_id` is set and
+    /// the session-metadata `lastSeenMessageId` is absent or different — any
+    /// role, so `workspace.markSeen` advances markers on user-last sessions
+    /// too (harmless for the unread derivation, which only counts
+    /// assistant-last). Bounded: persisted columns only, no message bodies.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_top_level_sessions_with_unseen_last_message(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<(String, String)>> {
+        dispatch!(self, backend => backend.list_top_level_sessions_with_unseen_last_message(workspace_id).await)
+    }
+
+    /// Upsert one session's cumulative end-of-turn token-usage snapshot
+    /// (§5.23): the JSON-encoded [`TokenUsageTotals`] REPLACES any previous
+    /// snapshot (ACP end-of-turn counts are cumulative per session, never
+    /// summed). Scoped to `workspace_id` (defense-in-depth — matches the
+    /// pattern of the other `agent_session` update helpers). `NotFound` if
+    /// the session row is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_token_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        snapshot: &TokenUsageTotals,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_token_usage(workspace_id, id, snapshot).await)
+    }
+
+    /// Guarded write of a session's *resolved* display model (D13/D14): the
+    /// display identity resolved against the provider's
+    /// `configOptions[id="model"]` option list at session open — for an
+    /// explicit pick (D14) and for a placeholder/NULL model whose effective
+    /// model the provider reported (D13). This never touches `model` — the
+    /// stored id (or placeholder) keeps driving provider configuration
+    /// (spawn flags / `session/set_config_option`); the resolution is used
+    /// ONLY for usage-stats attribution. `resolved` is written as given,
+    /// `None` included — an id that no longer resolves must overwrite (not
+    /// orphan) a previously persisted resolution, or a stale display name
+    /// would keep mis-attributing stats. Writes only while `model` still
+    /// equals `expected_model` (the value read before the ACP call — `None`
+    /// matches NULL), so a resolution is never attached to a model a
+    /// concurrent `agent.setModel` changed. Returns whether the write
+    /// landed. Scoped to `workspace_id` (defense-in-depth).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_resolved_model(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected_model: Option<&str>,
+        resolved: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_session_resolved_model(workspace_id, id, expected_model, resolved).await)
+    }
+
+    /// Clear a session's resolved display model (D14). Called by
+    /// `agent.setModel` when the stored model changes so a stale resolution
+    /// never mis-attributes stats; the next session open re-resolves against
+    /// the new model. Idempotent: an absent row or an already-NULL column is
+    /// a no-op, not an error — the caller just updated the session, so
+    /// nothing actionable hides behind a zero row count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn clear_agent_session_resolved_model(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.clear_agent_session_resolved_model(workspace_id, id).await)
+    }
+
+    /// Read the model/provider identity of the agent's last committed turn
+    /// (model-change transcript notice): `(last_turn_model, last_turn_provider)`.
+    /// Both are NULL until the agent's first turn commits its identity via
+    /// [`Store::set_agent_session_last_turn_model`]. Scoped to `workspace_id`
+    /// (defense-in-depth). `NotFound` if the session row is absent or the
+    /// workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_last_turn_model(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+    ) -> Result<(Option<String>, Option<String>)> {
+        dispatch!(self, backend => backend.get_agent_session_last_turn_model(workspace_id, id).await)
+    }
+
+    /// Persist the model/provider identity the CURRENT turn runs under
+    /// (model-change transcript notice). Written at turn start once the
+    /// turn's spawn identity is resolved — NOT on `agent.setModel` — so
+    /// picker toggles reverted before any message never commit a "last
+    /// turn" identity. `model` is the spawn-resolved model id (`None` for
+    /// the provider default). Scoped to `workspace_id` (defense-in-depth);
+    /// an absent row is a no-op (the caller just read the session).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_last_turn_model(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        model: Option<&str>,
+        provider: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_last_turn_model(workspace_id, id, model, provider).await)
+    }
+
+    /// Read the last confirmed effort and known provider default. SQL NULL
+    /// means no observed turn, distinct from an observed Auto selection.
+    ///
+    /// # Errors
+    /// Returns `Error::NotFound` for an absent/foreign session, or `Error::Internal` on a store error.
+    pub async fn get_agent_session_last_turn_effort(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+    ) -> Result<Option<AgentTurnEffort>> {
+        dispatch!(self, backend => backend.get_agent_session_last_turn_effort(workspace_id, id).await)
+    }
+
+    /// Commit only effort known to have been applied at the turn boundary.
+    ///
+    /// # Errors
+    /// Returns `Error::Internal` on a store or serialization error.
+    pub async fn set_agent_session_last_turn_effort(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        effort: &AgentTurnEffort,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_last_turn_effort(workspace_id, id, effort).await)
+    }
+
+    /// Metadata of the agent's newest `limit` identity-change system rows
+    /// (the same row set as [`Store::latest_agent_identity_notice`]),
+    /// newest first. The quota failover suppression walks a chain of
+    /// consecutive `provider_failover` hops back to the last committed turn
+    /// identity (PROTOCOL §5.54). Unparseable metadata rows are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn recent_agent_identity_notices(
+        &self,
+        agent_id: &AgentId,
+        limit: u32,
+    ) -> Result<Vec<serde_json::Value>> {
+        dispatch!(self, backend => backend.recent_agent_identity_notices(agent_id, limit).await)
+    }
+
+    /// Metadata of the agent's newest `role: "system"` transcript row that
+    /// records a spawn-identity change — a `model_changed`, a
+    /// `provider_rehomed`, a `provider_failover` or a `provider_returned`
+    /// notice — or `None` when the transcript carries none of them. The model-change notice path reads it to tell a re-home's
+    /// deferred last-turn commit (the newest such row is the
+    /// `provider_rehomed` notice for this very provider hop) from an
+    /// ordinary switch, durably across spawn retries, later turns and
+    /// daemon restarts (intent-hq/intent#5737). Newest-first over the
+    /// `(agent_id, role, seq DESC)` index; system rows are rare, so the
+    /// scan is short. Unparseable metadata reads as `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn latest_agent_identity_notice(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<serde_json::Value>> {
+        dispatch!(self, backend => backend.latest_agent_identity_notice(agent_id).await)
+    }
+
+    /// Read one session's `model`, `resolved_model` (D14 display identity of
+    /// an explicit pick, if any), `provider`, and its persisted cumulative
+    /// end-of-turn `token_usage` snapshot (§5.23) in a single row read. This
+    /// is the pre-turn state the global usage-stats recorder diffs the new
+    /// snapshot against, so it MUST be read BEFORE
+    /// [`set_agent_session_token_usage`](Store::set_agent_session_token_usage)
+    /// replaces the snapshot. The snapshot is scoped to the CURRENT ACP
+    /// session (a recreate folds it into `token_usage_baseline` and clears
+    /// it), which is exactly the baseline a per-turn delta needs. The
+    /// `provider` rides along as the stats model-key fallback for
+    /// placeholder/absent models (D13). Scoped to `workspace_id`
+    /// (defense-in-depth). `NotFound` if the session row is absent or the
+    /// workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_token_usage(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+    ) -> Result<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<TokenUsageTotals>,
+    )> {
+        dispatch!(self, backend => backend.get_agent_session_token_usage(workspace_id, id).await)
+    }
+
+    /// Get lightweight usage data for all agents in a workspace: for each agent,
+    /// returns the `agent_id`, model, the persisted end-of-turn `token_usage`
+    /// snapshot (if any), the persisted `token_usage_baseline` folded from
+    /// prior ACP sessions (if any, monorepo#737), and per-message usage
+    /// metadata (for tallying without full `AgentSession` hydration; finding F2).
+    /// Messages are read ONLY for sessions whose decoded snapshot and baseline
+    /// carry no token report — the tally falls back to message sums for those
+    /// alone (see `agent_token_tally`), so report-backed sessions return an
+    /// empty list (monorepo#738) — and that read is bounded: `SQLite` projects
+    /// each message's usage metadata and drops rows carrying none, so message
+    /// bodies never cross the boundary (monorepo#1571). A malformed
+    /// snapshot/baseline decodes to `None` and therefore stays on the fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_workspace_agent_usage_data(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<AgentUsageRow>> {
+        dispatch!(self, backend => backend.get_workspace_agent_usage_data(workspace_id).await)
+    }
+
+    /// List every persisted session across workspaces, oldest first. Backs the
+    /// daemon-startup stale-session heal: a session left non-terminal across a
+    /// crash has no live worker after restart, so the heal sweeps the whole
+    /// table once before serving. Sessions are returned WITHOUT their message
+    /// logs (the heal does not need them) to keep the sweep O(rows).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_all_agent_sessions(&self) -> Result<Vec<AgentSession>> {
+        dispatch!(self, backend => backend.list_all_agent_sessions().await)
+    }
+
+    /// Update mutable session state, enforcing the `acp_session_id` write-once
+    /// and `provider` immutability invariants (§9.5). Scoped to `workspace_id`
+    /// as a defense-in-depth guard so a caller bound to workspace B cannot
+    /// mutate an `agent_session` row that belongs to workspace A (mirrors the
+    /// post-0022 `note_repo` pattern). `NotFound` if absent or the workspace
+    /// does not match.
+    ///
+    /// Provider immutability is enforced only after the first real use (once
+    /// `acp_session_id` is set), catching accidental provider drift from
+    /// general session writers. The one intentional provider change — a
+    /// cross-provider `agent.setModel` — goes through the narrow
+    /// [`Store::set_agent_session_model`] instead (monorepo#882).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn update_agent_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        s: &impl FullAgentSessionRow,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.update_agent_session(workspace_id, s).await)
+    }
+
+    /// Atomically update a session, optional manual specialist memory, and
+    /// explicitly requested notification-mute / sidebar-pin patches. Ordinary
+    /// row writes omit the patches so stale session snapshots cannot revert
+    /// the user's toggles.
+    /// `explicit_effort` marks the row's `reasoning_effort` as an explicit
+    /// choice: the same UPDATE clears the Auto-pin mark
+    /// (`reasoning_effort_auto`) even when the value is unchanged, so no
+    /// concurrent `agent.setModel` can slip between the value and the mark.
+    /// Otherwise an unchanged value keeps the mark and a changed one clears
+    /// it.
+    ///
+    /// # Errors
+    /// Returns an error if validation or either write fails.
+    pub async fn update_agent_session_with_preferences(
+        &self,
+        workspace_id: &WorkspaceId,
+        s: &impl FullAgentSessionRow,
+        remember_specialist: bool,
+        notifications_muted: Option<bool>,
+        pinned: Option<bool>,
+        explicit_effort: bool,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.update_agent_session_with_preferences(workspace_id, s, remember_specialist, notifications_muted, pinned, explicit_effort).await)
+    }
+
+    /// Set the session's `notifications_muted` flag (0123) — the store side
+    /// of `agent.update { notificationsMuted }`. Returns `true` when the
+    /// stored value actually changed; an already-matching flag is a no-op.
+    /// Notification preferences never advance the activity timestamp. Both this
+    /// narrow writer and explicit patches in mixed updates preserve the toggle:
+    /// the ordinary full-row
+    /// [`Store::update_agent_session`] deliberately excludes it so a concurrent
+    /// `agent.update` on unrelated fields, or a
+    /// long-lived in-memory session persisted at turn end, can never revert
+    /// the user's toggle. Scoped to `workspace_id` (defense-in-depth).
+    /// `NotFound` if the session is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_notifications_muted(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        muted: bool,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_notifications_muted(workspace_id, id, muted).await)
+    }
+
+    /// Set the session's sidebar `pinned` flag (0180) — the store side of
+    /// `agent.update { pinned }`. Same contract as
+    /// [`Store::set_agent_notifications_muted`]: returns `true` when the
+    /// stored value changed, never advances the activity timestamp, and is
+    /// (with explicit patches in mixed updates) the only writer of the column.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_pinned(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        pinned: bool,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_pinned(workspace_id, id, pinned).await)
+    }
+
+    /// Set the session's permission policy override (0190) — the store side
+    /// of `agent.update { permissionPolicy }`. `None` clears the override.
+    /// Same contract as [`Store::set_agent_pinned`]: returns `true` when the
+    /// stored value changed, never advances the activity timestamp, and is
+    /// the only writer of the column.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_permission_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        policy: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_permission_policy(workspace_id, id, policy).await)
+    }
+
+    /// Persist a model switch (`agent.setModel`): a narrow write of `model`,
+    /// `provider`, and `updated_at` only. This is the ONE writer allowed to
+    /// change `provider` after first real use — an intentional cross-provider
+    /// model switch must reconcile `provider` to the explicit providerId so
+    /// the next spawn tears down the old child and runs the new provider's
+    /// binary (monorepo#882). Accidental provider drift from every other
+    /// writer is still rejected by [`Store::update_agent_session`]'s
+    /// immutability guard. Scoped to `workspace_id` (defense-in-depth).
+    /// `NotFound` if the session is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_model(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        model: &str,
+        provider: Option<&str>,
+        updated_at: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_model(workspace_id, id, model, provider, updated_at).await)
+    }
+
+    /// [`Store::set_agent_session_model`] that also records whether the
+    /// write is a manual choice (PROTOCOL §5.54 shared quota state): `Some`
+    /// stores `manual_choice` (a fresh unique token) under
+    /// [`MANUAL_CHOICE_METADATA_KEY`] in the SAME statement as the model and
+    /// provider, `None` removes the key. A reader therefore always sees the
+    /// token of exactly the write that set the selection it read.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_model_choice(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        model: &str,
+        provider: Option<&str>,
+        manual_choice: Option<&str>,
+        updated_at: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_model_choice(workspace_id, id, model, provider, manual_choice, updated_at).await)
+    }
+
+    /// Re-home a session onto another provider at turn start
+    /// (intent-hq/intent#5737): a narrow write of `provider`, `model`,
+    /// `reasoning_effort` (cleared — the old provider's effort vocabulary
+    /// does not carry over) and `updated_at` only. The daemon-initiated
+    /// sibling of [`Store::set_agent_session_model`] for a session whose
+    /// provider was disabled in settings: like that writer it is allowed to
+    /// change `provider` after first real use (the case
+    /// [`Store::update_agent_session`]'s immutability guard rejects), and
+    /// unlike it the model may be `None` (the target provider's CLI default).
+    /// Compare-and-set on the `provider` column: the write lands only while
+    /// the row still carries `expected_provider` (the value the caller read
+    /// and found disabled; `None` matches a NULL column), so a concurrent
+    /// `agent.setModel` that moved the session elsewhere between the
+    /// caller's read and this write is never overwritten — the call then
+    /// returns `Ok(false)` and mutates nothing. Scoped to `workspace_id`
+    /// (defense-in-depth). `NotFound` if the session is absent or the
+    /// workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn rehome_agent_session_provider(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected_provider: Option<&str>,
+        provider: &str,
+        model: Option<&str>,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.rehome_agent_session_provider(workspace_id, id, expected_provider, provider, model, updated_at).await)
+    }
+
+    /// Move a session onto a backup provider profile after a quota failure
+    /// (PROTOCOL §5.54 Backup failover): a narrow write of `provider` and
+    /// `updated_at`, plus — when `metadata_key` is `Some((key, json))` —
+    /// that one `metadata` key, in the same statement. The model id and reasoning effort carry over
+    /// unchanged — a backup is a profile of the same base provider, so the
+    /// write is what `agent.setModel` with the same model would persist.
+    /// Like [`Store::rehome_agent_session_provider`] it may change `provider`
+    /// after first real use, and it is a compare-and-set on the `provider`
+    /// and `model` columns: a concurrent `agent.setModel` that moved the
+    /// session — to another provider, or to another model on the same one —
+    /// between the caller's read and this write is never overwritten
+    /// (`Ok(false)`, nothing mutated), so the notice and `agent:updated`
+    /// never name a stale model. With `yield_to_manual_choice` the write
+    /// also requires that no manual choice token
+    /// ([`MANUAL_CHOICE_METADATA_KEY`]) is pending: an automatic move made
+    /// ahead of a turn never overrides a choice the user just saved, even
+    /// one of the same model and provider. Scoped to `workspace_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn failover_agent_session_provider(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected_provider: &str,
+        expected_model: Option<&str>,
+        provider: &str,
+        metadata_key: Option<(&str, &str)>,
+        yield_to_manual_choice: bool,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.failover_agent_session_provider(workspace_id, id, expected_provider, expected_model, provider, metadata_key, yield_to_manual_choice, updated_at).await)
+    }
+
+    /// Remove the pending manual choice token ([`MANUAL_CHOICE_METADATA_KEY`])
+    /// only while it is still `token` (compare-and-clear): a newer manual
+    /// choice, which wrote a different token, is never cleared by a reader
+    /// that saw an older one. `Ok(false)` when the token differs or the
+    /// session is absent. `updated_at` is not touched (internal bookkeeping).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn take_agent_session_manual_choice(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        token: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.take_agent_session_manual_choice(workspace_id, id, token).await)
+    }
+
+    /// Set one JSON `metadata` key only while the session still carries
+    /// `expected_provider` and `expected_model` (compare-and-set): daemon
+    /// bookkeeping tied to an identity it observed never lands after a
+    /// concurrent `agent.setModel` moved the session. `Ok(false)` on a
+    /// mismatch; `NotFound` when the session is absent. `key` must be a
+    /// trusted constant. With `yield_to_manual_choice` the write also does
+    /// not land while a manual choice token ([`MANUAL_CHOICE_METADATA_KEY`])
+    /// is pending: the caller's read predates that choice, whose selection
+    /// can equal the one it read.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn set_agent_session_metadata_key_json_if_identity(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected_provider: &str,
+        expected_model: Option<&str>,
+        key: &str,
+        value: &str,
+        yield_to_manual_choice: bool,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_session_metadata_key_json_if_identity(workspace_id, id, expected_provider, expected_model, key, value, yield_to_manual_choice, updated_at).await)
+    }
+
+    /// Pin the provider of a legacy session — one whose `provider` column is
+    /// NULL or blank — at turn start. Every create pins its provider, so a
+    /// NULL column only survives on rows written before that rule; pinning it
+    /// stops the session from following later `model.defaultProvider`
+    /// changes. A narrow write of `provider` and `updated_at` only, and a
+    /// compare-and-set on the column still being NULL/blank: a concurrent
+    /// `agent.setModel` that pinned a provider first wins and the call
+    /// returns `Ok(false)` without mutating anything. Scoped to
+    /// `workspace_id` (defense-in-depth).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn pin_agent_session_provider_if_null(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        provider: &str,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.pin_agent_session_provider_if_null(workspace_id, id, provider, updated_at).await)
+    }
+
+    /// Fill a session's `model` / `reasoning_effort` from the identity a turn
+    /// actually ran under, only where the column is still NULL or blank (a
+    /// legacy row, or a create that could not resolve them up front — a cold
+    /// catalog cache, or an effort left to the provider). Values already set
+    /// are never overwritten, so an `agent.setModel` / effort change racing
+    /// the commit wins. `None` arguments leave their column alone. A filled
+    /// effort is the provider's level for an Auto session, so it sets
+    /// `reasoning_effort_auto` (reset on the next real model change by
+    /// [`Store::set_agent_session_model`]). Returns whether any column
+    /// changed. Scoped to `workspace_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn fill_agent_session_identity_if_null(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.fill_agent_session_identity_if_null(workspace_id, id, model, reasoning_effort, updated_at).await)
+    }
+
+    /// Fill a NULL/blank `reasoning_effort` with the level the provider
+    /// confirmed for a turn, marked Auto-pinned (`reasoning_effort_auto`),
+    /// only while the row still carries the provider and model that turn
+    /// started with (`expected_*`, `None` matching NULL). A concurrent
+    /// `agent.setModel` / provider change that landed first therefore never
+    /// inherits the old identity's level. Returns whether the fill landed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn fill_agent_session_effort_if_identity(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        effort: &str,
+        expected_provider: Option<&str>,
+        expected_model: Option<&str>,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.fill_agent_session_effort_if_identity(workspace_id, id, effort, expected_provider, expected_model, updated_at).await)
+    }
+
+    /// Persist the assembled system prompt (the spawn path): a narrow write
+    /// of `system_prompt` only. The spawn path previously persisted its
+    /// long-held session snapshot through the full-row
+    /// [`Store::update_agent_session`], silently reverting a concurrent
+    /// `agent.setModel` that landed between the spawn's session read and the
+    /// prompt persist — the lost update behind the flaky respawn e2e
+    /// (monorepo#1936). Unlike sibling narrow writers, this deliberately does
+    /// NOT bump `updated_at`: that timestamp belongs to the concurrent
+    /// `agent.setModel` write this call must not stomp. Scoped to
+    /// `workspace_id` (defense-in-depth). `NotFound` if the session is absent
+    /// or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_system_prompt(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        system_prompt: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_system_prompt(workspace_id, id, system_prompt).await)
+    }
+
+    /// [`Store::set_agent_session_system_prompt`] that stores the prompt's
+    /// per-section breakdown in the same write. `None` clears any stored
+    /// breakdown, so one never outlives the prompt it describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the breakdown cannot be serialized or the database operation fails.
+    pub async fn set_agent_session_system_prompt_with_breakdown(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        system_prompt: &str,
+        breakdown: Option<&intent_core::prompt_breakdown::PromptBreakdown>,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_system_prompt_with_breakdown(workspace_id, id, system_prompt, breakdown).await)
+    }
+
+    /// The stored prompt breakdown of a session, provided the stored
+    /// `system_prompt` is still `system_prompt` (the prompt the caller read
+    /// with the session row). One statement checks both, so a respawn
+    /// landing between the caller's session read and this read never pairs
+    /// an old prompt with a new breakdown. `None` when none was recorded,
+    /// the prompt moved on, or the stored JSON no longer parses (a breakdown
+    /// is display data and never fails a session read).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_prompt_breakdown(
+        &self,
+        id: &AgentId,
+        system_prompt: Option<&str>,
+    ) -> Result<Option<intent_core::prompt_breakdown::PromptBreakdown>> {
+        dispatch!(self, backend => backend.get_agent_session_prompt_breakdown(id, system_prompt).await)
+    }
+
+    /// Persist a metadata change: a narrow write of `metadata` and
+    /// `updated_at` only. Callers that load a session via the summary
+    /// projection (no `system_prompt` / `image_blocks` / `initial_message` —
+    /// see [`SESSION_SUMMARY_COLUMNS`]) must
+    /// use this instead of [`Store::update_agent_session`], whose full-row
+    /// write would clear every column absent from the summary. Scoped to
+    /// `workspace_id` (defense-in-depth). `NotFound` if the session is absent
+    /// or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn update_agent_session_metadata(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        metadata: Option<&serde_json::Value>,
+        updated_at: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.update_agent_session_metadata(workspace_id, id, metadata, updated_at).await)
+    }
+
+    /// Atomically set ONE key in `agent_session.metadata` in SQL (`json_set`),
+    /// preserving every sibling key — unlike
+    /// [`Store::update_agent_session_metadata`], whose whole-column replacement
+    /// loses keys written concurrently by another metadata writer (e.g.
+    /// `agent.dismissQuestions` racing `agent.markSeen`). A NULL column starts
+    /// from `{}`; a non-object value (should one ever land there) is preserved
+    /// under `priorNonObjectMetadata` (monorepo#751 review), matching the
+    /// service-side defensive shape. `key` must be a trusted compile-time
+    /// constant (it is spliced into the JSON path). `expected` is a three-way
+    /// compare-and-set guard on the key's CURRENT value (same encoding as
+    /// `stop_reason` on [`Store::set_agent_session_status`]): `None` writes
+    /// unconditionally, `Some(None)` writes only when the key is absent,
+    /// `Some(Some(v))` only when it currently equals `v`. Returns `Ok(false)`
+    /// when the guard failed (the session exists but the key's value moved —
+    /// callers re-read and retry); `NotFound` when the session is absent or
+    /// the workspace does not match. `updated_at` is refreshed on a successful
+    /// write only, and only when `Some`: `None` leaves the column untouched
+    /// (same UPDATE, same guard) for writes that are bookkeeping rather than
+    /// activity — the `agent.markSeen` seen marker, whose bump would move the
+    /// derived workspace `lastActivity` (intent-hq/intent#1466).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_metadata_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        expected: Option<Option<&str>>,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_session_metadata_key(workspace_id, id, key, value, expected, updated_at).await)
+    }
+
+    /// Atomically read and remove one string-valued session metadata key:
+    /// `Ok(Some(value))` for exactly one caller per stored value (the removal
+    /// is CAS-guarded on the value just read, so two racing takers never both
+    /// get it), `Ok(None)` when the key is absent, not a string, or was taken
+    /// concurrently, or the session does not exist. `updated_at` is left
+    /// untouched (bookkeeping, not activity). `key` must be a trusted
+    /// compile-time constant.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn take_agent_session_metadata_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+    ) -> Result<Option<String>> {
+        dispatch!(self, backend => backend.take_agent_session_metadata_key(workspace_id, id, key).await)
+    }
+
+    /// [`Store::set_agent_session_metadata_key`] for a JSON-typed value:
+    /// `value` is a serialized JSON document (array/object/scalar) stored
+    /// through `SQLite`'s `json(?)` so it lands as real JSON under the key —
+    /// the string-binding sibling would store it as a JSON string literal.
+    /// Unconditional (no CAS guard): callers serialize competing writers with
+    /// a per-agent lock instead. Same NULL / non-object-column defenses and
+    /// `NotFound` semantics; `key` must be a trusted compile-time constant.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the
+    /// workspace; `Error::Internal` if the database operation fails (including
+    /// a malformed `value` rejected by `json(?)`).
+    pub async fn set_agent_session_metadata_key_json(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        updated_at: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_metadata_key_json(workspace_id, id, key, value, updated_at).await)
+    }
+
+    /// CAS-set one session metadata key unless a later user row already
+    /// answers `question_message_id`. The answer observation and marker write
+    /// share one SQL statement, so a delayed marker set cannot resurrect a
+    /// question after its tagged answer has committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update or session-existence query fails, or
+    /// when the scoped agent session does not exist.
+    pub async fn set_pending_questions_marker_if_unanswered(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected: Option<Option<&str>>,
+        question: &AgentMessage,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_pending_questions_marker_if_unanswered(workspace_id, id, expected, question, updated_at).await)
+    }
+
+    /// Persist the runtime `status` + `is_active` transition for `agent_session`
+    /// without touching the write-once `acp_session_id` / immutable `provider`
+    /// (the broader [`Store::update_agent_session`] enforces those invariants).
+    /// Drives the `pending → active → idle` lifecycle so a hydrated/reloaded
+    /// chat reflects the live state (PROTOCOL §6.5 `agent:status-changed`).
+    /// Scoped to `workspace_id` (defense-in-depth). `updated_at` is refreshed to
+    /// the supplied timestamp. `NotFound` if the session is absent or the
+    /// workspace does not match.
+    ///
+    /// `stop_reason`: `None` leaves the column untouched; `Some(None)` clears it
+    /// to NULL; `Some(Some(reason))` sets the new value. This three-way encoding
+    /// allows callers to set, clear, or leave unchanged across a status update.
+    /// `stop_reason_timestamp` is coupled to `stop_reason`: setting a reason
+    /// stamps the column with `updated_at`, clearing the reason clears it, and
+    /// leaving the reason untouched leaves the timestamp untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        status: AgentStatus,
+        is_active: bool,
+        updated_at: &str,
+        stop_reason: Option<Option<String>>,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_agent_session_status(workspace_id, id, status, is_active, updated_at, stop_reason).await)
+    }
+
+    /// Refresh `updated_at` to the current timestamp whenever a message is
+    /// appended to an agent session (STAB-19 fix). The FE agent-card timestamp
+    /// is derived from `agent_session.updated_at`, so bumping it on every message
+    /// (both user and agent messages, including the dequeued-message path) ensures
+    /// the UI reflects real activity, not just status transitions. Scoped to
+    /// `workspace_id` (defense-in-depth guard — matches the pattern of
+    /// `set_agent_session_status` and `update_agent_session`). `NotFound` if
+    /// the session is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn refresh_agent_session_timestamp(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.refresh_agent_session_timestamp(workspace_id, id, updated_at).await)
+    }
+
+    /// Read `agent_session.retired_at` alone — the cheap inertness probe for
+    /// paths that must not start a turn on a retired session (queue drain,
+    /// retry) without hydrating a whole session row.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_retired_at(&self, id: &AgentId) -> Result<Option<String>> {
+        dispatch!(self, backend => backend.get_agent_session_retired_at(id).await)
+    }
+
+    /// Set or clear `agent_session.retired_at` (soft retire / restore).
+    /// `Some(ts)` marks the session retired at `ts`; `None` restores it to
+    /// active. `updated_at` is refreshed to the same instant so the FE card
+    /// timestamp reflects the transition. Scoped to `workspace_id`
+    /// (defense-in-depth guard — matches `refresh_agent_session_timestamp`).
+    /// `NotFound` if the session is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_retired_at(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        retired_at: Option<&str>,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_session_retired_at(workspace_id, id, retired_at, updated_at).await)
+    }
+
+    /// Clear `completion_report` + `completion_report_timestamp` when a new turn
+    /// begins for a delegated agent that previously called `report_to_parent`.
+    /// Returns `true` if a report was present and cleared, `false` if no report
+    /// was set (the common case — no write, no event). Scoped to `workspace_id`
+    /// (defense-in-depth). `updated_at` is refreshed to the supplied timestamp.
+    /// `NotFound` if the session is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn clear_completion_report(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.clear_completion_report(workspace_id, id, updated_at).await)
+    }
+
+    /// Persist a pending attention request (`attention_request_kind` /
+    /// `..._reason` / `..._timestamp`): a narrow write of the three attention
+    /// columns plus `updated_at` (refreshed to `timestamp`). Together with
+    /// [`Store::clear_attention_request`] this is the ONLY writer of the
+    /// attention columns after insert — the full-row
+    /// [`Store::update_agent_session`] deliberately excludes them so a stale
+    /// in-memory session persisted mid-race can neither resurrect a cleared
+    /// request nor clobber a fresh one. Scoped to `workspace_id`
+    /// (defense-in-depth). `NotFound` if the session is absent or the
+    /// workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_attention_request(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        kind: &str,
+        reason: &str,
+        timestamp: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_attention_request(workspace_id, id, kind, reason, timestamp).await)
+    }
+
+    /// Clear the pending attention request (`attention_request_kind` /
+    /// `..._reason` / `..._timestamp`) when the agent next receives a message.
+    /// Returns `true` if a request was present and cleared, `false` if none
+    /// was set (the common case — no write, no event). Scoped to
+    /// `workspace_id` (defense-in-depth); `updated_at` is refreshed to the
+    /// supplied timestamp. `NotFound` if the session is absent or the
+    /// workspace does not match. Mirrors [`Store::clear_completion_report`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn clear_attention_request(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.clear_attention_request(workspace_id, id, updated_at).await)
+    }
+
+    /// Clear only the blocker observed by the resolver. A replacement request
+    /// (including a discussion) survives this conditional write.
+    ///
+    /// # Errors
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn clear_blocker_request_if_matches(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        reason: &str,
+        timestamp: Option<&str>,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.clear_blocker_request_if_matches(workspace_id, id, reason, timestamp, updated_at).await)
+    }
+
+    /// Replace the session's `effort_levels` wholesale (PROTOCOL §5.5,
+    /// Option C): the levels the provider's `thought_level` option advertised
+    /// at session open, `None` when it advertised none. Returns `true` when
+    /// the stored value actually changed — the write is guarded by an
+    /// `IS NOT` comparison against the deterministic JSON encoding, so an
+    /// unchanged set is a no-op (no write, no `updated_at` bump, no event
+    /// from the caller). The ONLY post-insert mutator of the column (the
+    /// full-row [`Store::update_agent_session`] deliberately excludes it).
+    /// `NotFound` if the session is absent or the workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_effort_levels(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        levels: Option<&[String]>,
+        updated_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_effort_levels(workspace_id, id, levels, updated_at).await)
+    }
+
+    /// Reset all `is_active=1` rows to `is_active=0` unconditionally (Wave B
+    /// post-restart recovery). ACP sessions are process-local and cannot survive
+    /// a daemon restart, so any `is_active=1` flag after boot is stale. Called
+    /// early in startup (before listeners) to ensure no races with live turn
+    /// spawns. Returns the count of rows reset.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn reset_all_active_flags(&self) -> Result<usize> {
+        dispatch!(self, backend => backend.reset_all_active_flags().await)
+    }
+
+    /// Set `acp_session_id` write-once (the provider `session:created` path).
+    /// Scoped to `workspace_id` (defense-in-depth). Errors if it is already set
+    /// to a different value (§9.5). `NotFound` if the session is absent or the
+    /// workspace does not match.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_acp_session_id(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        acp_session_id: &str,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.set_acp_session_id(workspace_id, id, acp_session_id).await)
+    }
+
+    /// Compare-and-swap `acp_session_id` on the resume-impossible fallback: swap
+    /// the stored id for `new_acp_session_id` ONLY when it currently equals
+    /// `expected_old` (the id we just failed to `session/load`). If it has since
+    /// diverged — e.g. a concurrent recreate already swapped it — the stored
+    /// value is left untouched and returned, so the canonical id is never
+    /// clobbered. Scoped to `workspace_id` (defense-in-depth). Returns the
+    /// canonical id after the operation. Unlike [`Store::set_acp_session_id`]
+    /// (strict write-once for the first set), this is the ONLY relaxation,
+    /// scoped to the fallback (§6.5). `NotFound` if the session is absent or
+    /// the workspace does not match.
+    ///
+    /// Both branches that write a new id also fold the current cumulative
+    /// `token_usage` snapshot into `token_usage_baseline` and clear the
+    /// snapshot, atomically with the id swap (see [`Store::write_acp_session_id`],
+    /// monorepo#737): the recreated ACP session restarts its cumulative counts
+    /// from zero, so the old session's totals must be banked first. The
+    /// CAS-loss (diverged) branch writes nothing and therefore never folds;
+    /// the CAS predicate is re-checked inside the write transaction, so a
+    /// swap that races between this read and the write also loses cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist or belongs to a different workspace; `Error::Internal` if the transactional read or write fails.
+    pub async fn replace_acp_session_id(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected_old: &str,
+        new_acp_session_id: &str,
+    ) -> Result<String> {
+        dispatch!(self, backend => backend.replace_acp_session_id(workspace_id, id, expected_old, new_acp_session_id).await)
+    }
+
+    /// Delete an agent session and its message log (the `agent_message` rows
+    /// cascade). Scoped to `workspace_id` (defense-in-depth). Returns whether a
+    /// row was removed (`agent.delete`, §5.5).
+    ///
+    /// A large history makes the single cascading `DELETE FROM agent_session`
+    /// hold the write lock for the whole sweep (intent-hq/intent#3827), so the
+    /// heavy children are pre-deleted in bounded batches first: payload rows
+    /// (including pre-staged orphans, 0109) then `agent_message` rows, each
+    /// batch its own short write transaction with a yield in between so other
+    /// writers interleave. The final `agent_session` delete then cascades only
+    /// the (small) remainder written concurrently mid-sweep. A crash mid-sweep
+    /// leaves a consistent DB: the session row still exists with a truncated
+    /// log, and a retried delete drains the remainder.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn delete_agent_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.delete_agent_session(workspace_id, id).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn insert_agent_session(&self, s: &impl FullAgentSessionRow) -> Result<()> {
+        self.insert_agent_session_with_task_graph(s, false).await
+    }
+
+    pub async fn insert_agent_session_with_task_graph(
+        &self,
+        s: &impl FullAgentSessionRow,
+        task_graph_enabled: bool,
+    ) -> Result<()> {
+        self.insert_agent_session_with_preferences(s, task_graph_enabled, false)
+            .await
+    }
+
+    pub async fn insert_agent_session_with_preferences(
+        &self,
+        s: &impl FullAgentSessionRow,
+        task_graph_enabled: bool,
+        remember_specialist: bool,
+    ) -> Result<()> {
+        let s = s.full_row();
         let mut lifecycle = self.repository_lifecycle_write().await?;
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Agent(s.id.clone())])?;
         let mut tx = if remember_specialist {
@@ -1070,9 +2810,13 @@ impl Store {
         };
         let sql = format!(
             "INSERT INTO agent_session ({SESSION_COLUMNS}) VALUES \
-             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         );
-        let query = bind_session_insert(sqlx::query(&sql), s, task_graph_enabled)?;
+        let query = bind_session_insert(
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str())),
+            s,
+            task_graph_enabled,
+        )?;
         match tx.as_mut() {
             Some(tx) => query.execute(&mut **tx).await,
             None => query.execute(self.write_pool()).await,
@@ -1102,26 +2846,12 @@ impl Store {
         Ok(())
     }
 
-    /// Insert an agent-session row together with its full message log in ONE
-    /// write transaction: either the session and every message commit, or
-    /// nothing does. Messages get minted `UUIDv7` ids and 0-based monotonic
-    /// `seq` values in slice order. Built for the legacy-transcript importer,
-    /// whose idempotency check is session-id presence — a partially-persisted
-    /// transcript would otherwise be skipped forever on re-runs. The session's
-    /// last-message preview columns (0066), `last_message_role` (0070), and
-    /// `last_message_id` (0088) are computed from the batch inside
-    /// the same transaction. Uses
-    /// whole-transaction retry to absorb `SQLITE_BUSY` (code 5) during lock
-    /// upgrade (STAB-7).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn insert_agent_session_with_messages(
         &self,
-        s: &AgentSession,
+        s: &impl FullAgentSessionRow,
         messages: &[ReplaceMessage<'_>],
     ) -> Result<()> {
+        let s = s.full_row();
         let pool = self.write_pool();
         // Clone messages into owned data for the retry closure.
         let owned_messages: Vec<OwnedBatchMessage> = messages
@@ -1148,12 +2878,16 @@ impl Store {
             })?;
             let session_sql = format!(
                 "INSERT INTO agent_session ({SESSION_COLUMNS}) VALUES \
-                 (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                 (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             );
-            bind_session_insert(sqlx::query(&session_sql), s, false)?
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("insert agent session failed: {e}")))?;
+            bind_session_insert(
+                sqlx::query(sqlx::AssertSqlSafe(session_sql.as_str())),
+                s,
+                false,
+            )?
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("insert agent session failed: {e}")))?;
             let (import_model, _) = normalize_compound_model(s.model.clone(), s.provider.clone());
             let import_model = import_model.unwrap_or_else(|| "unknown".to_string());
             let insert_sql = format!(
@@ -1185,7 +2919,7 @@ impl Store {
                     UsageMessageOrigin::Agent => agent_messages += 1,
                     UsageMessageOrigin::Excluded => {}
                 }
-                sqlx::query(&insert_sql)
+                sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()))
                     .bind(&id)
                     .bind(&s.id.0)
                     .bind(i64::try_from(idx).unwrap_or(i64::MAX))
@@ -1243,14 +2977,9 @@ impl Store {
         lifecycle.finish(result).await
     }
 
-    /// Fetch a session by id (with its message log), or `NotFound`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
-    pub async fn get_agent_session(&self, id: &AgentId) -> Result<AgentSession> {
+    pub async fn get_agent_session_with_transcript(&self, id: &AgentId) -> Result<AgentSession> {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM agent_session WHERE id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&id.0)
             .fetch_optional(self.read_pool())
             .await
@@ -1265,19 +2994,22 @@ impl Store {
         }
     }
 
-    /// Metadata-only session lookup: the session row WITHOUT its message log
-    /// (`messages` stays empty), or `NotFound` — the single-session shape of
-    /// [`Store::list_agent_session_summaries`]. Used by paths that never read
-    /// message bodies (`agent.get` `AgentLite` projection, workspace scope
-    /// checks — monorepo#958), skipping the full transcript hydration that
-    /// `get_agent_session` performs.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
-    pub async fn get_agent_session_summary(&self, id: &AgentId) -> Result<AgentSession> {
+    pub async fn get_agent_session_without_messages(&self, id: &AgentId) -> Result<AgentSession> {
+        let sql = format!("SELECT {SESSION_COLUMNS} FROM agent_session WHERE id = ?");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&id.0)
+            .fetch_optional(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("get agent session failed: {e}")))?;
+        match row {
+            Some(r) => map_session_row(&r),
+            None => Err(Error::NotFound(format!("agent session {id}"))),
+        }
+    }
+
+    pub async fn get_agent_session_summary(&self, id: &AgentId) -> Result<AgentSessionSummary> {
         let sql = format!("SELECT {SESSION_SUMMARY_COLUMNS} FROM agent_session WHERE id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&id.0)
             .fetch_optional(self.read_pool())
             .await
@@ -1288,30 +3020,13 @@ impl Store {
         }
     }
 
-    /// Batched status projection: the persisted [`AgentStatus`] of every id
-    /// in `ids`, in ONE `IN`-list query (the `agent.getSubscriptions`
-    /// `agentStatuses` map — intent-hq/monorepo#3018). Replaces a per-agent
-    /// `get_agent_session` loop that hydrated each agent's full message log
-    /// just to read `status`, so the caller stays at one statement and zero
-    /// transcript bytes regardless of how many agents are present. Ids
-    /// without a session row are simply absent from the result, and a row
-    /// whose stored `status` fails to decode (e.g. a daemon downgrade after
-    /// a newer build persisted a new variant) is skipped with a WARN — both
-    /// best-effort, matching the old loop's skip-on-error behavior; order is
-    /// unspecified. The id list is chunked well under `SQLite`'s 32766
-    /// bind-variable cap (same defense as `bulk_upsert_scripts`), so an
-    /// implausibly large `ids` costs extra statements instead of erroring.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_statuses(&self, ids: &[AgentId]) -> Result<Vec<(AgentId, AgentStatus)>> {
         const IDS_PER_STATEMENT: usize = 32_000;
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(IDS_PER_STATEMENT) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!("SELECT id, status FROM agent_session WHERE id IN ({placeholders})");
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -1336,15 +3051,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Read the daemon-owned task-graph snapshot captured when this agent was
-    /// created. Prefers the whole-harness `harness_features` snapshot's
-    /// `taskGraph` value (0096) and falls back to the legacy
-    /// `task_graph_enabled` column (0095) for pre-snapshot rows — behavior
-    /// identical for every row written before the fold.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_task_graph_enabled(&self, id: &AgentId) -> Result<bool> {
         sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(harness_features ->> '$.taskGraph', task_graph_enabled) \
@@ -1358,19 +3064,6 @@ impl Store {
         .ok_or_else(|| Error::NotFound(format!("agent session {id}")))
     }
 
-    /// Lazy legacy freeze (intent-hq/monorepo#2459): persist `snapshot` as the
-    /// session's `harness_features` ONLY if the column is still NULL — the
-    /// one-time materialization a legacy (pre-0096) row gets at its first
-    /// activation. The `IS NULL` guard makes the write idempotent at the DB
-    /// level (a second activation, or a concurrent one, never rewrites), and
-    /// `updated_at` is deliberately untouched so the freeze is invisible to
-    /// list ordering. Returns the persisted value after the conditional write
-    /// (a lost race returns the winner's snapshot). `NotFound` if the session
-    /// is absent.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
     pub async fn materialize_agent_session_harness_features(
         &self,
         id: &AgentId,
@@ -1398,15 +3091,6 @@ impl Store {
         json_col_from_db(raw, "harness_features")
     }
 
-    /// Lightweight status-only lookup used by hot paths that just need the
-    /// session's lifecycle status (e.g. the STAB-52 queue-drain gate). Selects
-    /// a single column and skips the full message-log fetch that
-    /// `get_agent_session` performs. `NotFound` if the session is absent,
-    /// matching `get_agent_session`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_status(&self, id: &AgentId) -> Result<AgentStatus> {
         let row = sqlx::query("SELECT status FROM agent_session WHERE id = ?")
             .bind(&id.0)
@@ -1419,12 +3103,6 @@ impl Store {
         }
     }
 
-    /// Lightweight timestamp-only lookup for daemon-global active-agent probes.
-    /// Selects no session metadata or transcript content.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_updated_at(&self, id: &AgentId) -> Result<String> {
         let row = sqlx::query("SELECT updated_at FROM agent_session WHERE id = ?")
             .bind(&id.0)
@@ -1437,19 +3115,6 @@ impl Store {
         }
     }
 
-    /// Batched `updated_at` projection: the timestamp of every id in `ids`
-    /// in ONE `IN`-list statement (the `agent.listActive` busy-set read —
-    /// intent-hq/intent#5626). Replaces a per-agent
-    /// [`Self::get_agent_session_updated_at`] loop so the caller stays at a
-    /// fixed statement count regardless of how many agents are busy. Ids
-    /// without a session row are simply absent from the map (the caller's
-    /// missing-row skip); an empty `ids` issues no statement. The id list is
-    /// chunked well under `SQLite`'s 32766 bind-variable cap (same defense as
-    /// [`Self::get_agent_statuses`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_updated_at_batch(
         &self,
         ids: &[AgentId],
@@ -1460,7 +3125,7 @@ impl Store {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql =
                 format!("SELECT id, updated_at FROM agent_session WHERE id IN ({placeholders})");
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -1474,13 +3139,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Lightweight name-only lookup used by hot paths that just need the
-    /// session's display name (e.g. note-version author stamping). Skips the
-    /// full message-log fetch that `get_agent_session` performs.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_name(&self, id: &AgentId) -> Result<Option<String>> {
         let row = sqlx::query("SELECT name FROM agent_session WHERE id = ?")
             .bind(&id.0)
@@ -1490,19 +3148,14 @@ impl Store {
         Ok(row.map(|r| r.get::<String, _>("name")))
     }
 
-    /// List a workspace's sessions (each with its message log), oldest first.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
-    pub async fn list_agent_sessions(
+    pub async fn list_agent_sessions_with_transcripts(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Vec<AgentSession>> {
         let sql = format!(
             "SELECT {SESSION_COLUMNS} FROM agent_session WHERE workspace_id = ? ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1516,24 +3169,14 @@ impl Store {
         Ok(sessions)
     }
 
-    /// List a workspace's sessions WITHOUT message logs, oldest first. Used by hot
-    /// paths (`derive_last_activity`, `enrich_workspace_aggregates`) that only need
-    /// session metadata (name, status, `updated_at`, etc.) and never read the message
-    /// bodies (finding F1: eliminates full agent-message-log hydration from
-    /// `workspace.list` / `workspace.get` emit). Reuses the `list_all_agent_sessions`
-    /// row-mapping pattern (§9.1).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_agent_session_summaries(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> Result<Vec<AgentSession>> {
+    ) -> Result<Vec<AgentSessionSummary>> {
         let sql = format!(
             "SELECT {SESSION_SUMMARY_COLUMNS} FROM agent_session WHERE workspace_id = ? ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1541,17 +3184,10 @@ impl Store {
         rows.iter().map(map_session_summary_row).collect()
     }
 
-    /// Message-free session summaries for all requested workspaces in one
-    /// statement, grouped by workspace while preserving per-workspace creation
-    /// order.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` when the batch query or row projection fails.
     pub async fn list_agent_session_summaries_by_workspace(
         &self,
         workspace_ids: &[WorkspaceId],
-    ) -> Result<std::collections::HashMap<WorkspaceId, Vec<AgentSession>>> {
+    ) -> Result<std::collections::HashMap<WorkspaceId, Vec<AgentSessionSummary>>> {
         if workspace_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
@@ -1560,7 +3196,7 @@ impl Store {
             "SELECT {SESSION_SUMMARY_COLUMNS} FROM agent_session \
              WHERE workspace_id IN ({placeholders}) ORDER BY workspace_id, created_at"
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -1577,23 +3213,15 @@ impl Store {
         Ok(out)
     }
 
-    /// [`Store::list_agent_session_summaries`] restricted to ACTIVE (not
-    /// soft-retired) sessions — the default `agent.list` read. The filter
-    /// runs in SQL (`retired_at IS NULL`), keeping the handler cost
-    /// O(rows returned) per the RPC cost contract.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_active_agent_session_summaries(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> Result<Vec<AgentSession>> {
+    ) -> Result<Vec<AgentSessionSummary>> {
         let sql = format!(
             "SELECT {SESSION_SUMMARY_COLUMNS} FROM agent_session \
              WHERE workspace_id = ? AND retired_at IS NULL ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1603,23 +3231,15 @@ impl Store {
         rows.iter().map(map_session_summary_row).collect()
     }
 
-    /// [`Store::list_agent_session_summaries`] restricted to soft-RETIRED
-    /// sessions — the `agent.list { retiredOnly: true }` read (§5.5). The
-    /// filter runs in SQL (`retired_at IS NOT NULL`), keeping the handler
-    /// cost O(rows returned) per the RPC cost contract.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_retired_agent_session_summaries(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> Result<Vec<AgentSession>> {
+    ) -> Result<Vec<AgentSessionSummary>> {
         let sql = format!(
             "SELECT {SESSION_SUMMARY_COLUMNS} FROM agent_session \
              WHERE workspace_id = ? AND retired_at IS NOT NULL ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1629,18 +3249,6 @@ impl Store {
         rows.iter().map(map_session_summary_row).collect()
     }
 
-    /// Number of soft-retired sessions in a workspace — the `retiredCount`
-    /// field served on every `agent.list` response variant (§5.5). One SQL
-    /// COUNT answered entirely from the partial covering index
-    /// `idx_agent_workspace_retired` (0104) — an index-only scan over exactly
-    /// the retired entries, O(retired rows) and O(1) for the common empty
-    /// bin, never visiting the workspace's active session rows (RPC cost
-    /// contract; same covering-aggregate shape as 0101). No rows are
-    /// hydrated.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn count_retired_agent_sessions(&self, workspace_id: &WorkspaceId) -> Result<u64> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_session \
@@ -1653,25 +3261,14 @@ impl Store {
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    /// [`Store::list_agent_session_summaries`] restricted to ONE
-    /// `agent.list { scope }` bin of the non-retired sessions (§5.5) — see
-    /// [`scope_predicate`]. The filter runs in SQL over the same summary
-    /// projection as the retired reads, so the handler cost stays O(rows
-    /// returned) per the RPC cost contract; the row visit is an
-    /// `idx_agent_workspace` (or, parent-narrowed, `idx_agent_parent`) index
-    /// search, never a table scan (plan-shape test below).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_scoped_agent_session_summaries(
         &self,
         workspace_id: &WorkspaceId,
         scope: &AgentListRowScope,
-    ) -> Result<Vec<AgentSession>> {
+    ) -> Result<Vec<AgentSessionSummary>> {
         let sql = scoped_session_summaries_sql(scope);
         let (_, extra_bind) = scope_predicate(scope);
-        let mut query = sqlx::query(&sql).bind(&workspace_id.0);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&workspace_id.0);
         if let Some(bind) = extra_bind {
             query = query.bind(bind);
         }
@@ -1681,16 +3278,6 @@ impl Store {
         rows.iter().map(map_session_summary_row).collect()
     }
 
-    /// Per-bin counts of the workspace's non-retired sessions — the
-    /// `scopeCounts` field served on every `agent.list` response variant
-    /// (§5.5). One grouped statement ([`scope_counts_sql`]) over the
-    /// workspace's `idx_agent_workspace` entries — O(workspace sessions),
-    /// the same order as the default rows read it accompanies. No rows are
-    /// hydrated.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn count_agent_sessions_by_scope(
         &self,
         workspace_id: &WorkspaceId,
@@ -1708,26 +3295,12 @@ impl Store {
         })
     }
 
-    /// Per-parent counts of the workspace's non-retired delegated sessions —
-    /// the `delegatedCounts` field served on every `agent.list` response
-    /// variant (§5.5), including its `orphaned` sub-aggregate (the groups
-    /// whose parent is not a non-retired session of this workspace). One
-    /// grouped statement ([`delegated_counts_sql`]) over the workspace's
-    /// `idx_agent_workspace` entries — O(delegated rows), the same order as
-    /// the default rows read it accompanies. No rows are hydrated. A parent
-    /// with no non-retired children has no entry; keys are the raw
-    /// `parent_agent_id` values, so a cross-workspace parent still appears
-    /// (and its children count as orphaned).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn count_delegated_agent_sessions_by_parent(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<AgentDelegatedCounts> {
         let sql = delegated_counts_sql();
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -1754,24 +3327,6 @@ impl Store {
         Ok(counts)
     }
 
-    /// Get message count, whether any assistant message exists, and the total
-    /// persisted conversation size in bytes for each session in a workspace,
-    /// without hydrating message bodies (finding F1/F3: lightweight
-    /// alternative to full message-log fetch for `agent.diagnostics`). One
-    /// statement over `agent_session` alone: the counts and byte total are
-    /// the trigger-maintained 0103 counter columns, so the read never touches
-    /// `agent_message` — the previous live aggregate scanned every message
-    /// row per call and grew past 3s on message-heavy workspaces
-    /// (intent-hq/monorepo#3587). `conversation_bytes` still means raw stored
-    /// content bytes (`OCTET_LENGTH`, summed at write time by the triggers) so
-    /// coordinators can see session-size pressure before turns start dying
-    /// under context bloat (intent-hq/monorepo#2669). Returns a map keyed
-    /// by `agent_id` with `(message_count, has_assistant, conversation_bytes)`
-    /// tuples.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_message_stats(
         &self,
         workspace_id: &WorkspaceId,
@@ -1799,21 +3354,6 @@ impl Store {
         Ok(stats)
     }
 
-    /// Per-session `AgentLite` projection inputs for every session in a
-    /// workspace, in one bounded statement (monorepo#958, 0066): the
-    /// trigger-maintained `message_count` counter (0103,
-    /// intent-hq/monorepo#3587 — zero-message sessions carry 0) plus the
-    /// persisted `last_assistant_preview` / `last_user_preview` columns
-    /// maintained at message-write time — read cost no longer scales with
-    /// transcript or message size, and `agent_message` is never touched on
-    /// this path. A NULL or corrupt column degrades to `None`
-    /// ([`decode_preview_col`]) rather than being repaired; it converges the
-    /// next time a message is appended. Returns a map keyed by `agent_id`
-    /// with one entry per session in the workspace.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_message_projections(
         &self,
         workspace_id: &WorkspaceId,
@@ -1822,15 +3362,6 @@ impl Store {
             .await
     }
 
-    /// [`Store::get_agent_session_message_projections`] restricted to ACTIVE
-    /// (not soft-retired) sessions — the variant the default `agent.list`
-    /// projection cache loads, so its aggregate cost scales with the rows
-    /// that read returns rather than with every retired session ever kept
-    /// (RPC cost contract). The filter runs in SQL (`retired_at IS NULL`).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_active_agent_session_message_projections(
         &self,
         workspace_id: &WorkspaceId,
@@ -1839,17 +3370,6 @@ impl Store {
             .await
     }
 
-    /// [`Store::get_agent_session_message_projections`] restricted to
-    /// soft-RETIRED sessions — the variant the `agent.list
-    /// { retiredOnly: true }` read loads, so its aggregate cost scales with
-    /// the retired rows that read returns rather than with every active
-    /// session in the workspace (RPC cost contract). The filter runs in SQL
-    /// (`s.retired_at IS NOT NULL`), served from the partial covering index
-    /// `idx_agent_workspace_retired` (0104).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_retired_agent_session_message_projections(
         &self,
         workspace_id: &WorkspaceId,
@@ -1858,15 +3378,6 @@ impl Store {
             .await
     }
 
-    /// [`Store::get_agent_session_message_projections`] restricted to ONE
-    /// `agent.list { scope }` bin (§5.5) — the variant the scoped read
-    /// loads, so its aggregate cost scales with the rows that read returns
-    /// rather than with every active session in the workspace (RPC cost
-    /// contract). The filter is [`scope_predicate`], run in SQL.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_scoped_agent_session_message_projections(
         &self,
         workspace_id: &WorkspaceId,
@@ -1887,7 +3398,7 @@ impl Store {
         extra_bind: Option<&str>,
     ) -> Result<std::collections::HashMap<String, SessionMessageProjection>> {
         let sql = session_message_projections_sql(filter);
-        let mut query = sqlx::query(&sql).bind(&workspace_id.0);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&workspace_id.0);
         if let Some(bind) = extra_bind {
             query = query.bind(bind);
         }
@@ -1916,16 +3427,6 @@ impl Store {
         Ok(projections)
     }
 
-    /// Bounded `AgentLite` projection inputs for a single session
-    /// (monorepo#981): the per-session variant of
-    /// [`Store::get_agent_session_message_projections`] — one row reading the
-    /// persisted preview columns (0066) plus the trigger-maintained
-    /// `message_count` counter (0103). A session with no messages (or an
-    /// unknown agent id) returns the zero projection.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_message_projection(
         &self,
         agent_id: &AgentId,
@@ -1949,14 +3450,6 @@ impl Store {
         })
     }
 
-    /// Get the `agent_message` watermark for a workspace: the count of messages
-    /// across all agents. This is used by the token-usage scan loop to skip
-    /// workspaces that have not changed since the last scan (finding F2).
-    /// Returns 0 for workspaces with no agents or no messages.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_workspace_message_watermark(&self, workspace_id: &WorkspaceId) -> Result<u64> {
         let sql = r"
             SELECT COUNT(*) as count
@@ -1974,24 +3467,12 @@ impl Store {
         Ok(count.cast_unsigned())
     }
 
-    /// Whether the workspace has any **unread top-level session**: a
-    /// non-deleted, non-background session with no parent whose newest
-    /// user/assistant message is an assistant message the user has not seen
-    /// (`last_message_id` set, `last_message_role = 'assistant'`, and the
-    /// session-metadata seen marker `lastSeenMessageId` absent or different).
-    /// The daemon-side workspace `unread` derivation (§5.1) — one bounded
-    /// EXISTS over the persisted `agent_session` columns (0070/0088 previews
-    /// plus the v4.5 seen marker); message bodies are never touched.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn workspace_has_unread_top_level_session(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<bool> {
         let sql = unread_workspace_probe_sql();
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_one(self.read_pool())
             .await
@@ -1999,23 +3480,11 @@ impl Store {
         Ok(col::<i64>(&row, "unread")? != 0)
     }
 
-    /// The set of workspace ids that currently have an unread top-level
-    /// session — the batch form of
-    /// [`Store::workspace_has_unread_top_level_session`] for the
-    /// `workspace.list` / seq-0 snapshot paths: ONE indexed statement for the
-    /// whole list instead of a per-row EXISTS probe, keeping the hot RPC's
-    /// statement count independent of the workspace count (AGENTS.md RPC
-    /// cost contract). Same predicate as the single-workspace probe; message
-    /// bodies are never touched.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn workspaces_with_unread_top_level_sessions(
         &self,
     ) -> Result<std::collections::HashSet<String>> {
         let sql = unread_workspaces_batch_sql();
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(self.read_pool())
             .await
             .map_err(|e| Error::Internal(format!("batch workspace unread probe failed: {e}")))?;
@@ -2024,13 +3493,6 @@ impl Store {
             .collect()
     }
 
-    /// The requested workspace ids that currently have an unread top-level
-    /// session. This scoped batch form keeps list-shaped callers from scanning
-    /// unrelated workspaces while retaining one statement for the full batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` when the batch query or row projection fails.
     pub async fn workspaces_with_unread_top_level_sessions_by_workspace(
         &self,
         workspace_ids: &[WorkspaceId],
@@ -2044,7 +3506,7 @@ impl Store {
              FROM agent_session INDEXED BY {UNREAD_TOP_LEVEL_SESSION_INDEX} \
              WHERE workspace_id IN ({placeholders}) AND {UNREAD_TOP_LEVEL_SESSION_PREDICATE}"
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -2056,17 +3518,6 @@ impl Store {
             .collect()
     }
 
-    /// Legacy top-level sessions whose pending-question marker was never
-    /// written, paired with their newest non-system message. List enrichment
-    /// uses this one-statement projection to preserve the pre-upgrade question
-    /// hold fallback without issuing a tail query per session. Soft-retired
-    /// and muted sessions are excluded (a retired agent's stale question must
-    /// not hold the workspace at `needs_attention`, and a muted agent feeds no
-    /// workspace-level attention rung).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` when the query or JSON projection fails.
     pub async fn list_legacy_question_tail_candidates_by_workspace(
         &self,
         workspace_ids: &[WorkspaceId],
@@ -2090,7 +3541,7 @@ impl Store {
                AND (json_type(s.metadata, '$.pendingQuestionsMessageId') IS NULL \
                     OR json_type(s.metadata, '$.pendingQuestionsMessageId') != 'text')"
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for id in workspace_ids {
             query = query.bind(&id.0);
         }
@@ -2114,17 +3565,6 @@ impl Store {
             .collect()
     }
 
-    /// The workspace's top-level (no parent, non-background, non-deleted)
-    /// sessions whose seen marker trails their newest user/assistant message:
-    /// `(agent_id, last_message_id)` pairs where `last_message_id` is set and
-    /// the session-metadata `lastSeenMessageId` is absent or different — any
-    /// role, so `workspace.markSeen` advances markers on user-last sessions
-    /// too (harmless for the unread derivation, which only counts
-    /// assistant-last). Bounded: persisted columns only, no message bodies.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_top_level_sessions_with_unseen_last_message(
         &self,
         workspace_id: &WorkspaceId,
@@ -2159,16 +3599,6 @@ impl Store {
             .collect()
     }
 
-    /// Upsert one session's cumulative end-of-turn token-usage snapshot
-    /// (§5.23): the JSON-encoded [`TokenUsageTotals`] REPLACES any previous
-    /// snapshot (ACP end-of-turn counts are cumulative per session, never
-    /// summed). Scoped to `workspace_id` (defense-in-depth — matches the
-    /// pattern of the other `agent_session` update helpers). `NotFound` if
-    /// the session row is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_agent_session_token_usage(
         &self,
         workspace_id: &WorkspaceId,
@@ -2367,25 +3797,6 @@ impl Store {
         .await
     }
 
-    /// Guarded write of a session's *resolved* display model (D13/D14): the
-    /// display identity resolved against the provider's
-    /// `configOptions[id="model"]` option list at session open — for an
-    /// explicit pick (D14) and for a placeholder/NULL model whose effective
-    /// model the provider reported (D13). This never touches `model` — the
-    /// stored id (or placeholder) keeps driving provider configuration
-    /// (spawn flags / `session/set_config_option`); the resolution is used
-    /// ONLY for usage-stats attribution. `resolved` is written as given,
-    /// `None` included — an id that no longer resolves must overwrite (not
-    /// orphan) a previously persisted resolution, or a stale display name
-    /// would keep mis-attributing stats. Writes only while `model` still
-    /// equals `expected_model` (the value read before the ACP call — `None`
-    /// matches NULL), so a resolution is never attached to a model a
-    /// concurrent `agent.setModel` changed. Returns whether the write
-    /// landed. Scoped to `workspace_id` (defense-in-depth).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn set_agent_session_resolved_model(
         &self,
         workspace_id: &WorkspaceId,
@@ -2411,10 +3822,10 @@ impl Store {
             })?;
             let res = match expected_model {
                 Some(expected) => {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "UPDATE agent_session SET resolved_model=? \
                          WHERE id=? AND workspace_id=? AND {NORMALIZED_MODEL_SQL} = ?"
-                    ))
+                    )))
                     .bind(resolved)
                     .bind(&id.0)
                     .bind(&workspace_id.0)
@@ -2423,10 +3834,10 @@ impl Store {
                     .await
                 }
                 None => {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "UPDATE agent_session SET resolved_model=? \
                          WHERE id=? AND workspace_id=? AND {NORMALIZED_MODEL_SQL} IS NULL"
-                    ))
+                    )))
                     .bind(resolved)
                     .bind(&id.0)
                     .bind(&workspace_id.0)
@@ -2531,16 +3942,6 @@ impl Store {
         .await
     }
 
-    /// Clear a session's resolved display model (D14). Called by
-    /// `agent.setModel` when the stored model changes so a stale resolution
-    /// never mis-attributes stats; the next session open re-resolves against
-    /// the new model. Idempotent: an absent row or an already-NULL column is
-    /// a no-op, not an error — the caller just updated the session, so
-    /// nothing actionable hides behind a zero row count.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn clear_agent_session_resolved_model(
         &self,
         workspace_id: &WorkspaceId,
@@ -2557,16 +3958,6 @@ impl Store {
         Ok(())
     }
 
-    /// Read the model/provider identity of the agent's last committed turn
-    /// (model-change transcript notice): `(last_turn_model, last_turn_provider)`.
-    /// Both are NULL until the agent's first turn commits its identity via
-    /// [`Store::set_agent_session_last_turn_model`]. Scoped to `workspace_id`
-    /// (defense-in-depth). `NotFound` if the session row is absent or the
-    /// workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_last_turn_model(
         &self,
         workspace_id: &WorkspaceId,
@@ -2591,17 +3982,6 @@ impl Store {
         Ok((model, provider))
     }
 
-    /// Persist the model/provider identity the CURRENT turn runs under
-    /// (model-change transcript notice). Written at turn start once the
-    /// turn's spawn identity is resolved — NOT on `agent.setModel` — so
-    /// picker toggles reverted before any message never commit a "last
-    /// turn" identity. `model` is the spawn-resolved model id (`None` for
-    /// the provider default). Scoped to `workspace_id` (defense-in-depth);
-    /// an absent row is a no-op (the caller just read the session).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn set_agent_session_last_turn_model(
         &self,
         workspace_id: &WorkspaceId,
@@ -2623,11 +4003,6 @@ impl Store {
         Ok(())
     }
 
-    /// Read the last confirmed effort and known provider default. SQL NULL
-    /// means no observed turn, distinct from an observed Auto selection.
-    ///
-    /// # Errors
-    /// Returns `Error::NotFound` for an absent/foreign session, or `Error::Internal` on a store error.
     pub async fn get_agent_session_last_turn_effort(
         &self,
         workspace_id: &WorkspaceId,
@@ -2649,10 +4024,6 @@ impl Store {
             .transpose()
     }
 
-    /// Commit only effort known to have been applied at the turn boundary.
-    ///
-    /// # Errors
-    /// Returns `Error::Internal` on a store or serialization error.
     pub async fn set_agent_session_last_turn_effort(
         &self,
         workspace_id: &WorkspaceId,
@@ -2671,15 +4042,6 @@ impl Store {
         Ok(())
     }
 
-    /// Metadata of the agent's newest `limit` identity-change system rows
-    /// (the same row set as [`Store::latest_agent_identity_notice`]),
-    /// newest first. The quota failover suppression walks a chain of
-    /// consecutive `provider_failover` hops back to the last committed turn
-    /// identity (PROTOCOL §5.54). Unparseable metadata rows are skipped.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn recent_agent_identity_notices(
         &self,
         agent_id: &AgentId,
@@ -2704,20 +4066,6 @@ impl Store {
             .collect())
     }
 
-    /// Metadata of the agent's newest `role: "system"` transcript row that
-    /// records a spawn-identity change — a `model_changed`, a
-    /// `provider_rehomed`, a `provider_failover` or a `provider_returned`
-    /// notice — or `None` when the transcript carries none of them. The model-change notice path reads it to tell a re-home's
-    /// deferred last-turn commit (the newest such row is the
-    /// `provider_rehomed` notice for this very provider hop) from an
-    /// ordinary switch, durably across spawn retries, later turns and
-    /// daemon restarts (intent-hq/intent#5737). Newest-first over the
-    /// `(agent_id, role, seq DESC)` index; system rows are rare, so the
-    /// scan is short. Unparseable metadata reads as `None`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn latest_agent_identity_notice(
         &self,
         agent_id: &AgentId,
@@ -2738,23 +4086,6 @@ impl Store {
             .and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok()))
     }
 
-    /// Read one session's `model`, `resolved_model` (D14 display identity of
-    /// an explicit pick, if any), `provider`, and its persisted cumulative
-    /// end-of-turn `token_usage` snapshot (§5.23) in a single row read. This
-    /// is the pre-turn state the global usage-stats recorder diffs the new
-    /// snapshot against, so it MUST be read BEFORE
-    /// [`set_agent_session_token_usage`](Store::set_agent_session_token_usage)
-    /// replaces the snapshot. The snapshot is scoped to the CURRENT ACP
-    /// session (a recreate folds it into `token_usage_baseline` and clears
-    /// it), which is exactly the baseline a per-turn delta needs. The
-    /// `provider` rides along as the stats model-key fallback for
-    /// placeholder/absent models (D13). Scoped to `workspace_id`
-    /// (defense-in-depth). `NotFound` if the session row is absent or the
-    /// workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_token_usage(
         &self,
         workspace_id: &WorkspaceId,
@@ -2795,22 +4126,6 @@ impl Store {
         Ok((model, resolved_model, provider, snapshot))
     }
 
-    /// Get lightweight usage data for all agents in a workspace: for each agent,
-    /// returns the `agent_id`, model, the persisted end-of-turn `token_usage`
-    /// snapshot (if any), the persisted `token_usage_baseline` folded from
-    /// prior ACP sessions (if any, monorepo#737), and per-message usage
-    /// metadata (for tallying without full `AgentSession` hydration; finding F2).
-    /// Messages are read ONLY for sessions whose decoded snapshot and baseline
-    /// carry no token report — the tally falls back to message sums for those
-    /// alone (see `agent_token_tally`), so report-backed sessions return an
-    /// empty list (monorepo#738) — and that read is bounded: `SQLite` projects
-    /// each message's usage metadata and drops rows carrying none, so message
-    /// bodies never cross the boundary (monorepo#1571). A malformed
-    /// snapshot/baseline decodes to `None` and therefore stays on the fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_workspace_agent_usage_data(
         &self,
         workspace_id: &WorkspaceId,
@@ -2823,76 +4138,41 @@ impl Store {
         fetch_agent_usage_rows(&mut conn, workspace_id).await
     }
 
-    /// List every persisted session across workspaces, oldest first. Backs the
-    /// daemon-startup stale-session heal: a session left non-terminal across a
-    /// crash has no live worker after restart, so the heal sweeps the whole
-    /// table once before serving. Sessions are returned WITHOUT their message
-    /// logs (the heal does not need them) to keep the sweep O(rows).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_all_agent_sessions(&self) -> Result<Vec<AgentSession>> {
         let sql = format!("SELECT {SESSION_COLUMNS} FROM agent_session ORDER BY created_at");
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(self.read_pool())
             .await
             .map_err(|e| Error::Internal(format!("list all agent sessions failed: {e}")))?;
         rows.iter().map(map_session_row).collect()
     }
 
-    /// Update mutable session state, enforcing the `acp_session_id` write-once
-    /// and `provider` immutability invariants (§9.5). Scoped to `workspace_id`
-    /// as a defense-in-depth guard so a caller bound to workspace B cannot
-    /// mutate an `agent_session` row that belongs to workspace A (mirrors the
-    /// post-0022 `note_repo` pattern). `NotFound` if absent or the workspace
-    /// does not match.
-    ///
-    /// Provider immutability is enforced only after the first real use (once
-    /// `acp_session_id` is set), catching accidental provider drift from
-    /// general session writers. The one intentional provider change — a
-    /// cross-provider `agent.setModel` — goes through the narrow
-    /// [`Store::set_agent_session_model`] instead (monorepo#882).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn update_agent_session(
         &self,
         workspace_id: &WorkspaceId,
-        s: &AgentSession,
+        s: &impl FullAgentSessionRow,
     ) -> Result<()> {
-        self.update_agent_session_with_preferences(workspace_id, s, false, None, false)
+        self.update_agent_session_with_preferences(workspace_id, s, false, None, None, false)
             .await
     }
 
-    /// Atomically update a session, optional manual specialist memory, and an
-    /// explicitly requested notification-mute patch. Ordinary row writes omit
-    /// the patch so stale session snapshots cannot revert the user's toggle.
-    /// `explicit_effort` marks the row's `reasoning_effort` as an explicit
-    /// choice: the same UPDATE clears the Auto-pin mark
-    /// (`reasoning_effort_auto`) even when the value is unchanged, so no
-    /// concurrent `agent.setModel` can slip between the value and the mark.
-    /// Otherwise an unchanged value keeps the mark and a changed one clears
-    /// it.
-    ///
-    /// # Errors
-    /// Returns an error if validation or either write fails.
     pub async fn update_agent_session_with_preferences(
         &self,
         workspace_id: &WorkspaceId,
-        s: &AgentSession,
+        s: &impl FullAgentSessionRow,
         remember_specialist: bool,
         notifications_muted: Option<bool>,
+        pinned: Option<bool>,
         explicit_effort: bool,
     ) -> Result<()> {
+        let s = s.full_row();
         let mut lifecycle = self.repository_lifecycle_write().await?;
         // Lightweight invariant check: read only workspace_id, model,
         // provider, acp_session_id (finding F3: no message fetch). Workspace
         // mismatch → NotFound, provider immutable, acp_session_id write-once
         // (§9.5).
         let row = sqlx::query(
-            "SELECT workspace_id, model, provider, acp_session_id, backend_session_id, parent_agent_id, sandbox_id, sandbox_path, sandbox_branch, status FROM agent_session WHERE id = ?",
+            "SELECT workspace_id, model, provider, acp_session_id, backend_session_id, parent_agent_id, status FROM agent_session WHERE id = ?",
         )
         .bind(&s.id.0)
         .fetch_optional(self.read_pool())
@@ -2946,7 +4226,9 @@ impl Store {
         // `notifications_muted` (0123) is excluded for the same reason: it is
         // a user toggle changed only by explicit scoped patches, so a
         // concurrent or long-lived in-memory session persisted here without
-        // such a patch can never revert the user's mute.
+        // such a patch can never revert the user's mute. `pinned` (0180) is
+        // the same kind of user toggle and is excluded on the same grounds,
+        // as is `permission_policy` (0190).
         // The creation-only Assistant marker is monotonic: once absent or
         // invalidated, a stale full-row write cannot resurrect it. Evaluate
         // the stored value in this UPDATE, not in the earlier invariant read.
@@ -2959,15 +4241,12 @@ impl Store {
                 != s.backend_session_id.as_ref().map(AgentId::as_str)
             || row.get::<Option<String>, _>("parent_agent_id").as_deref()
                 != s.parent_agent_id.as_ref().map(AgentId::as_str)
-            || row.get::<Option<String>, _>("sandbox_id") != s.sandbox_id
-            || row.get::<Option<String>, _>("sandbox_path") != s.sandbox_path
-            || row.get::<Option<String>, _>("sandbox_branch") != s.sandbox_branch
             || (row.get::<String, _>("status") == "deleted") != (s.status == AgentStatus::Deleted);
         if binding_changed {
             lifecycle.begin(&[crate::RepositoryLifecycleKey::Agent(s.id.clone())])?;
         }
-        let metadata = encode_metadata(s.metadata.as_ref())?;
-        let mut tx = if remember_specialist || notifications_muted.is_some() {
+        let (metadata_raw, metadata_object) = whole_metadata_binds(s.metadata.as_ref())?;
+        let mut tx = if remember_specialist || notifications_muted.is_some() || pinned.is_some() {
             Some(
                 self.write_pool()
                     .begin()
@@ -2977,58 +4256,81 @@ impl Store {
         } else {
             None
         };
-        let query = sqlx::query(
+        // The daemon-owned keys (the manual-choice token and the return
+        // state, PROTOCOL §5.54) are owned by their dedicated writers: this
+        // whole-document write keeps the stored values and never takes them
+        // from `s`. The token is dropped when this write changes the
+        // selection (it named the old one). SQLite evaluates every SET
+        // expression on the old row, so `model` and `provider` here are the
+        // stored values.
+        let chief = |doc: &str| {
+            format!(
+                "CASE WHEN json_extract(metadata, '$.chiefPromptVersion') IS NULL \
+                 THEN json_remove({doc}, '$.chiefPromptVersion') ELSE {doc} END"
+            )
+        };
+        let metadata_sql = daemon_owned_preserving_metadata(
+            &chief("?"),
+            &chief("?"),
+            "model IS ? AND provider IS ?",
+        );
+        let sql = format!(
             "UPDATE agent_session SET backend_session_id=?, acp_session_id=?, name=?, \
-             name_explicitly_set=?, model=?, provider=?, status=?, is_active=?, system_prompt=?, \
+             name_explicitly_set=?, model=?, provider=?, status=?, is_active=?, \
+             prompt_breakdown=CASE WHEN system_prompt IS ? THEN prompt_breakdown ELSE NULL END, \
+             system_prompt=?, \
              updated_at=?, parent_agent_id=?, specialist=?, task_note_id=?, skip_auto_commit=?, \
              completion_report=?, completion_report_timestamp=?, delegation_depth=?, \
              initial_message=?, context_references=?, image_blocks=?, file_blocks=?, \
-             is_background=?, metadata=CASE \
-                 WHEN json_extract(metadata, '$.chiefPromptVersion') IS NULL \
-                 THEN json_remove(?, '$.chiefPromptVersion') ELSE ? END, \
-             sandbox_id=?, sandbox_path=?, sandbox_branch=?, \
+             is_background=?, metadata={metadata_sql}, \
              stop_reason=?, stop_reason_timestamp=?, \
              reasoning_effort_auto=CASE WHEN ? THEN 0 WHEN reasoning_effort IS ? \
                  THEN reasoning_effort_auto ELSE 0 END, \
              reasoning_effort=? \
-             WHERE id=? AND workspace_id=?",
-        )
-        .bind(s.backend_session_id.as_ref().map(|b| b.0.clone()))
-        .bind(&s.acp_session_id)
-        .bind(&s.name)
-        .bind(i64::from(s.name_explicitly_set))
-        .bind(&s.model)
-        .bind(&s.provider)
-        .bind(enum_to_db(&s.status)?)
-        .bind(i64::from(s.is_active))
-        .bind(&s.system_prompt)
-        .bind(&s.updated_at)
-        .bind(s.parent_agent_id.as_ref().map(|b| b.0.clone()))
-        .bind(&s.specialist)
-        .bind(s.task_note_id.as_ref().map(|n| n.0.clone()))
-        .bind(i64::from(s.skip_auto_commit))
-        .bind(&s.completion_report)
-        .bind(&s.completion_report_timestamp)
-        .bind(s.delegation_depth)
-        .bind(&s.initial_message)
-        .bind(json_col_to_db(s.context_references.as_ref())?)
-        .bind(json_col_to_db(s.image_blocks.as_ref())?)
-        .bind(json_col_to_db(s.file_blocks.as_ref())?)
-        .bind(i64::from(s.is_background))
-        .bind(&metadata)
-        .bind(&metadata)
-        .bind(&s.sandbox_id)
-        .bind(&s.sandbox_path)
-        .bind(&s.sandbox_branch)
-        .bind(&s.stop_reason)
-        .bind(&s.stop_reason_timestamp)
-        // An explicit effort write, or any effort change, clears the daemon's
-        // Auto-pin flag; an unrelated rewrite of the same value keeps it.
-        .bind(explicit_effort)
-        .bind(&s.reasoning_effort)
-        .bind(&s.reasoning_effort)
-        .bind(&s.id.0)
-        .bind(&workspace_id.0);
+             WHERE id=? AND workspace_id=?"
+        );
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(s.backend_session_id.as_ref().map(|b| b.0.clone()))
+            .bind(&s.acp_session_id)
+            .bind(&s.name)
+            .bind(i64::from(s.name_explicitly_set))
+            .bind(&s.model)
+            .bind(&s.provider)
+            .bind(enum_to_db(&s.status)?)
+            .bind(i64::from(s.is_active))
+            // Twice: the breakdown survives only an unchanged prompt.
+            .bind(&s.system_prompt)
+            .bind(&s.system_prompt)
+            .bind(&s.updated_at)
+            .bind(s.parent_agent_id.as_ref().map(|b| b.0.clone()))
+            .bind(&s.specialist)
+            .bind(s.task_note_id.as_ref().map(|n| n.0.clone()))
+            .bind(i64::from(s.skip_auto_commit))
+            .bind(&s.completion_report)
+            .bind(&s.completion_report_timestamp)
+            .bind(s.delegation_depth)
+            .bind(&s.initial_message)
+            .bind(json_col_to_db(s.context_references.as_ref())?)
+            .bind(json_col_to_db(s.image_blocks.as_ref())?)
+            .bind(json_col_to_db(s.file_blocks.as_ref())?)
+            .bind(i64::from(s.is_background))
+            // The object document (twice, in `chief`), keep_choice_if (stored
+            // selection unchanged), then the raw document (twice).
+            .bind(&metadata_object)
+            .bind(&metadata_object)
+            .bind(&s.model)
+            .bind(&s.provider)
+            .bind(&metadata_raw)
+            .bind(&metadata_raw)
+            .bind(&s.stop_reason)
+            .bind(&s.stop_reason_timestamp)
+            // An explicit effort write, or any effort change, clears the daemon's
+            // Auto-pin flag; an unrelated rewrite of the same value keeps it.
+            .bind(explicit_effort)
+            .bind(&s.reasoning_effort)
+            .bind(&s.reasoning_effort)
+            .bind(&s.id.0)
+            .bind(&workspace_id.0);
         let rows = match tx.as_mut() {
             Some(tx) => query.execute(&mut **tx).await,
             None => query.execute(self.write_pool()).await,
@@ -3039,18 +4341,20 @@ impl Store {
             return Err(Error::NotFound(format!("agent session {}", s.id)));
         }
         if let Some(mut tx) = tx {
-            if let Some(muted) = notifications_muted {
-                sqlx::query(
-                    "UPDATE agent_session SET notifications_muted=? \
-                     WHERE id=? AND workspace_id=? AND notifications_muted != ?",
-                )
-                .bind(i64::from(muted))
-                .bind(&s.id.0)
-                .bind(&workspace_id.0)
-                .bind(i64::from(muted))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("set notifications muted failed: {e}")))?;
+            for (column, value) in [
+                (SessionPreference::NotificationsMuted, notifications_muted),
+                (SessionPreference::Pinned, pinned),
+            ] {
+                if let Some(value) = value {
+                    sqlx::query(column.update_sql())
+                        .bind(i64::from(value))
+                        .bind(&s.id.0)
+                        .bind(&workspace_id.0)
+                        .bind(i64::from(value))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Error::Internal(format!("{} failed: {e}", column.label())))?;
+                }
             }
             if remember_specialist {
                 crate::settings_repo::remember_agent_specialist(&mut tx, s).await?;
@@ -3063,39 +4367,83 @@ impl Store {
         Ok(())
     }
 
-    /// Set the session's `notifications_muted` flag (0123) — the store side
-    /// of `agent.update { notificationsMuted }`. Returns `true` when the
-    /// stored value actually changed; an already-matching flag is a no-op.
-    /// Notification preferences never advance the activity timestamp. Both this
-    /// narrow writer and explicit patches in mixed updates preserve the toggle:
-    /// the ordinary full-row
-    /// [`Store::update_agent_session`] deliberately excludes it so a concurrent
-    /// `agent.update` on unrelated fields, or a
-    /// long-lived in-memory session persisted at turn end, can never revert
-    /// the user's toggle. Scoped to `workspace_id` (defense-in-depth).
-    /// `NotFound` if the session is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_agent_notifications_muted(
         &self,
         workspace_id: &WorkspaceId,
         id: &AgentId,
         muted: bool,
     ) -> Result<bool> {
-        let rows = sqlx::query(
-            "UPDATE agent_session SET notifications_muted=? \
-             WHERE id=? AND workspace_id=? AND notifications_muted != ?",
+        self.set_agent_session_preference(
+            workspace_id,
+            id,
+            SessionPreference::NotificationsMuted,
+            muted,
         )
-        .bind(i64::from(muted))
+        .await
+    }
+
+    pub async fn set_agent_pinned(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        pinned: bool,
+    ) -> Result<bool> {
+        self.set_agent_session_preference(workspace_id, id, SessionPreference::Pinned, pinned)
+            .await
+    }
+
+    pub async fn set_agent_permission_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        policy: Option<&str>,
+    ) -> Result<bool> {
+        let rows = sqlx::query(
+            "UPDATE agent_session SET permission_policy=? \
+             WHERE id=? AND workspace_id=? AND permission_policy IS NOT ?",
+        )
+        .bind(policy)
         .bind(&id.0)
         .bind(&workspace_id.0)
-        .bind(i64::from(muted))
+        .bind(policy)
         .execute(self.write_pool())
         .await
-        .map_err(|e| Error::Internal(format!("set notifications muted failed: {e}")))?
+        .map_err(|e| Error::Internal(format!("set permission policy failed: {e}")))?
         .rows_affected();
+        if rows > 0 {
+            return Ok(true);
+        }
+        let exists = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM agent_session WHERE id=? AND workspace_id=?",
+        )
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("verify agent session failed: {e}")))?;
+        if exists.is_none() {
+            return Err(Error::NotFound(format!("agent session {id}")));
+        }
+        Ok(false)
+    }
+
+    /// Narrow writer shared by the per-session user-preference flags.
+    async fn set_agent_session_preference(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        preference: SessionPreference,
+        value: bool,
+    ) -> Result<bool> {
+        let rows = sqlx::query(preference.update_sql())
+            .bind(i64::from(value))
+            .bind(&id.0)
+            .bind(&workspace_id.0)
+            .bind(i64::from(value))
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("{} failed: {e}", preference.label())))?
+            .rows_affected();
         if rows == 0 {
             let exists = sqlx::query_scalar::<_, String>(
                 "SELECT id FROM agent_session WHERE id=? AND workspace_id=?",
@@ -3114,25 +4462,25 @@ impl Store {
         Ok(true)
     }
 
-    /// Persist a model switch (`agent.setModel`): a narrow write of `model`,
-    /// `provider`, and `updated_at` only. This is the ONE writer allowed to
-    /// change `provider` after first real use — an intentional cross-provider
-    /// model switch must reconcile `provider` to the explicit providerId so
-    /// the next spawn tears down the old child and runs the new provider's
-    /// binary (monorepo#882). Accidental provider drift from every other
-    /// writer is still rejected by [`Store::update_agent_session`]'s
-    /// immutability guard. Scoped to `workspace_id` (defense-in-depth).
-    /// `NotFound` if the session is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_agent_session_model(
         &self,
         workspace_id: &WorkspaceId,
         id: &AgentId,
         model: &str,
         provider: Option<&str>,
+        updated_at: &str,
+    ) -> Result<()> {
+        self.set_agent_session_model_choice(workspace_id, id, model, provider, None, updated_at)
+            .await
+    }
+
+    pub async fn set_agent_session_model_choice(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        model: &str,
+        provider: Option<&str>,
+        manual_choice: Option<&str>,
         updated_at: &str,
     ) -> Result<()> {
         let mut lifecycle = self.repository_lifecycle_write().await?;
@@ -3152,7 +4500,21 @@ impl Store {
                                        THEN NULL ELSE reasoning_effort END, \
                reasoning_effort_auto = CASE WHEN reasoning_effort_auto = 1 AND model IS NOT ?1 \
                                             THEN 0 ELSE reasoning_effort_auto END, \
-               model=?1, provider=?2, updated_at=?3 \
+               model=?1, provider=?2, updated_at=?3, \
+               metadata = CASE \
+                   WHEN ?6 IS NOT NULL THEN json_set(\
+                       CASE \
+                           WHEN metadata IS NULL THEN '{}' \
+                           WHEN json_type(metadata) = 'object' THEN metadata \
+                           ELSE json_object('priorNonObjectMetadata', json(metadata)) \
+                       END, \
+                       '$.' || ?7, ?6) \
+                   WHEN metadata IS NOT NULL AND json_valid(metadata) \
+                        AND json_type(metadata) = 'object' \
+                        AND json_type(metadata, '$.' || ?7) IS NOT NULL \
+                       THEN json_remove(metadata, '$.' || ?7) \
+                   ELSE metadata \
+               END \
              WHERE id=?4 AND workspace_id=?5",
         )
         .bind(model)
@@ -3160,6 +4522,8 @@ impl Store {
         .bind(updated_at)
         .bind(&id.0)
         .bind(&workspace_id.0)
+        .bind(manual_choice)
+        .bind(MANUAL_CHOICE_METADATA_KEY)
         .execute(self.write_pool())
         .await
         .map_err(|e| Error::Internal(format!("set agent session model failed: {e}")))?
@@ -3171,27 +4535,6 @@ impl Store {
         Ok(())
     }
 
-    /// Re-home a session onto another provider at turn start
-    /// (intent-hq/intent#5737): a narrow write of `provider`, `model`,
-    /// `reasoning_effort` (cleared — the old provider's effort vocabulary
-    /// does not carry over) and `updated_at` only. The daemon-initiated
-    /// sibling of [`Store::set_agent_session_model`] for a session whose
-    /// provider was disabled in settings: like that writer it is allowed to
-    /// change `provider` after first real use (the case
-    /// [`Store::update_agent_session`]'s immutability guard rejects), and
-    /// unlike it the model may be `None` (the target provider's CLI default).
-    /// Compare-and-set on the `provider` column: the write lands only while
-    /// the row still carries `expected_provider` (the value the caller read
-    /// and found disabled; `None` matches a NULL column), so a concurrent
-    /// `agent.setModel` that moved the session elsewhere between the
-    /// caller's read and this write is never overwritten — the call then
-    /// returns `Ok(false)` and mutates nothing. Scoped to `workspace_id`
-    /// (defense-in-depth). `NotFound` if the session is absent or the
-    /// workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn rehome_agent_session_provider(
         &self,
         workspace_id: &WorkspaceId,
@@ -3243,23 +4586,6 @@ impl Store {
         Ok(false)
     }
 
-    /// Move a session onto a backup provider profile after a quota failure
-    /// (PROTOCOL §5.54 Backup failover): a narrow write of `provider` and
-    /// `updated_at`, plus — when `metadata_key` is `Some((key, json))` —
-    /// that one `metadata` key, in the same statement. The model id and reasoning effort carry over
-    /// unchanged — a backup is a profile of the same base provider, so the
-    /// write is what `agent.setModel` with the same model would persist.
-    /// Like [`Store::rehome_agent_session_provider`] it may change `provider`
-    /// after first real use, and it is a compare-and-set on the `provider`
-    /// and `model` columns: a concurrent `agent.setModel` that moved the
-    /// session — to another provider, or to another model on the same one —
-    /// between the caller's read and this write is never overwritten
-    /// (`Ok(false)`, nothing mutated), so the notice and `agent:updated`
-    /// never name a stale model. Scoped to `workspace_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     #[expect(clippy::too_many_arguments)]
     pub async fn failover_agent_session_provider(
         &self,
@@ -3269,6 +4595,7 @@ impl Store {
         expected_model: Option<&str>,
         provider: &str,
         metadata_key: Option<(&str, &str)>,
+        yield_to_manual_choice: bool,
         updated_at: &str,
     ) -> Result<bool> {
         let mut lifecycle = self.repository_lifecycle_write().await?;
@@ -3284,20 +4611,31 @@ impl Store {
         // statement, so the provider move and its bookkeeping are atomic:
         // a concurrent writer can never observe one without the other.
         let (key, value) = metadata_key.unzip();
+        // Landing also drops a pending manual-choice token: the selection it
+        // was written with is no longer the session's.
         let rows = sqlx::query(
-            "UPDATE agent_session SET provider=?, \
-             metadata = CASE WHEN ? IS NULL THEN metadata ELSE json_set(\
-                 CASE \
-                     WHEN metadata IS NULL THEN '{}' \
-                     WHEN json_type(metadata) = 'object' THEN metadata \
-                     ELSE json_object('priorNonObjectMetadata', json(metadata)) \
-                 END, \
-                 '$.' || ?, json(?)) END, \
-             updated_at=? \
-             WHERE id=? AND workspace_id=? AND provider=? AND model IS ?",
+            "UPDATE agent_session SET provider=?1, \
+             metadata = CASE \
+                 WHEN ?2 IS NULL THEN CASE \
+                     WHEN metadata IS NOT NULL AND json_valid(metadata) \
+                          AND json_type(metadata) = 'object' \
+                          AND json_type(metadata, '$.' || ?10) IS NOT NULL \
+                         THEN json_remove(metadata, '$.' || ?10) \
+                     ELSE metadata END \
+                 ELSE json_set(json_remove(\
+                     CASE \
+                         WHEN metadata IS NULL THEN '{}' \
+                         WHEN json_type(metadata) = 'object' THEN metadata \
+                         ELSE json_object('priorNonObjectMetadata', json(metadata)) \
+                     END, '$.' || ?10), \
+                     '$.' || ?2, json(?3)) END, \
+             updated_at=?4 \
+             WHERE id=?5 AND workspace_id=?6 AND provider=?7 AND model IS ?8 \
+               AND (?9 = 0 OR metadata IS NULL OR NOT json_valid(metadata) \
+                    OR json_type(metadata) != 'object' \
+                    OR json_type(metadata, '$.' || ?10) IS NULL)",
         )
         .bind(provider)
-        .bind(key)
         .bind(key)
         .bind(value)
         .bind(updated_at)
@@ -3305,6 +4643,8 @@ impl Store {
         .bind(&workspace_id.0)
         .bind(expected_provider)
         .bind(expected_model)
+        .bind(i64::from(yield_to_manual_choice))
+        .bind(MANUAL_CHOICE_METADATA_KEY)
         .execute(self.write_pool())
         .await
         .map_err(|e| Error::Internal(format!("failover agent session provider failed: {e}")))?
@@ -3328,16 +4668,29 @@ impl Store {
         Ok(false)
     }
 
-    /// Set one JSON `metadata` key only while the session still carries
-    /// `expected_provider` and `expected_model` (compare-and-set): daemon
-    /// bookkeeping tied to an identity it observed never lands after a
-    /// concurrent `agent.setModel` moved the session. `Ok(false)` on a
-    /// mismatch; `NotFound` when the session is absent. `key` must be a
-    /// trusted constant.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn take_agent_session_manual_choice(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        token: &str,
+    ) -> Result<bool> {
+        let rows = sqlx::query(
+            "UPDATE agent_session SET metadata = json_remove(metadata, '$.' || ?1) \
+             WHERE id = ?2 AND workspace_id = ?3 AND metadata IS NOT NULL \
+               AND json_valid(metadata) AND json_type(metadata) = 'object' \
+               AND json_extract(metadata, '$.' || ?1) = ?4",
+        )
+        .bind(MANUAL_CHOICE_METADATA_KEY)
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .bind(token)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("take manual choice failed: {e}")))?
+        .rows_affected();
+        Ok(rows > 0)
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub async fn set_agent_session_metadata_key_json_if_identity(
         &self,
@@ -3347,6 +4700,7 @@ impl Store {
         expected_model: Option<&str>,
         key: &str,
         value: &str,
+        yield_to_manual_choice: bool,
         updated_at: &str,
     ) -> Result<bool> {
         let rows = sqlx::query(
@@ -3359,7 +4713,10 @@ impl Store {
                  END, \
                  '$.' || ?, json(?)), \
              updated_at = ? \
-             WHERE id = ? AND workspace_id = ? AND provider = ? AND model IS ?",
+             WHERE id = ? AND workspace_id = ? AND provider = ? AND model IS ? \
+               AND (? = 0 OR metadata IS NULL OR NOT json_valid(metadata) \
+                    OR json_type(metadata) != 'object' \
+                    OR json_type(metadata, '$.' || ?) IS NULL)",
         )
         .bind(key)
         .bind(value)
@@ -3368,6 +4725,8 @@ impl Store {
         .bind(&workspace_id.0)
         .bind(expected_provider)
         .bind(expected_model)
+        .bind(i64::from(yield_to_manual_choice))
+        .bind(MANUAL_CHOICE_METADATA_KEY)
         .execute(self.write_pool())
         .await
         .map_err(|e| Error::Internal(format!("guarded session metadata write failed: {e}")))?
@@ -3389,19 +4748,6 @@ impl Store {
         Ok(false)
     }
 
-    /// Pin the provider of a legacy session — one whose `provider` column is
-    /// NULL or blank — at turn start. Every create pins its provider, so a
-    /// NULL column only survives on rows written before that rule; pinning it
-    /// stops the session from following later `model.defaultProvider`
-    /// changes. A narrow write of `provider` and `updated_at` only, and a
-    /// compare-and-set on the column still being NULL/blank: a concurrent
-    /// `agent.setModel` that pinned a provider first wins and the call
-    /// returns `Ok(false)` without mutating anything. Scoped to
-    /// `workspace_id` (defense-in-depth).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn pin_agent_session_provider_if_null(
         &self,
         workspace_id: &WorkspaceId,
@@ -3433,20 +4779,6 @@ impl Store {
         Ok(rows > 0)
     }
 
-    /// Fill a session's `model` / `reasoning_effort` from the identity a turn
-    /// actually ran under, only where the column is still NULL or blank (a
-    /// legacy row, or a create that could not resolve them up front — a cold
-    /// catalog cache, or an effort left to the provider). Values already set
-    /// are never overwritten, so an `agent.setModel` / effort change racing
-    /// the commit wins. `None` arguments leave their column alone. A filled
-    /// effort is the provider's level for an Auto session, so it sets
-    /// `reasoning_effort_auto` (reset on the next real model change by
-    /// [`Store::set_agent_session_model`]). Returns whether any column
-    /// changed. Scoped to `workspace_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn fill_agent_session_identity_if_null(
         &self,
         workspace_id: &WorkspaceId,
@@ -3490,16 +4822,6 @@ impl Store {
         Ok(rows > 0)
     }
 
-    /// Fill a NULL/blank `reasoning_effort` with the level the provider
-    /// confirmed for a turn, marked Auto-pinned (`reasoning_effort_auto`),
-    /// only while the row still carries the provider and model that turn
-    /// started with (`expected_*`, `None` matching NULL). A concurrent
-    /// `agent.setModel` / provider change that landed first therefore never
-    /// inherits the old identity's level. Returns whether the fill landed.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn fill_agent_session_effort_if_identity(
         &self,
         workspace_id: &WorkspaceId,
@@ -3533,73 +4855,38 @@ impl Store {
         Ok(rows > 0)
     }
 
-    /// Persist the assembled system prompt (the spawn path): a narrow write
-    /// of `system_prompt` only. The spawn path previously persisted its
-    /// long-held session snapshot through the full-row
-    /// [`Store::update_agent_session`], silently reverting a concurrent
-    /// `agent.setModel` that landed between the spawn's session read and the
-    /// prompt persist — the lost update behind the flaky respawn e2e
-    /// (monorepo#1936). Unlike sibling narrow writers, this deliberately does
-    /// NOT bump `updated_at`: that timestamp belongs to the concurrent
-    /// `agent.setModel` write this call must not stomp. Scoped to
-    /// `workspace_id` (defense-in-depth). `NotFound` if the session is absent
-    /// or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_agent_session_system_prompt(
         &self,
         workspace_id: &WorkspaceId,
         id: &AgentId,
         system_prompt: &str,
     ) -> Result<()> {
-        let rows =
-            sqlx::query("UPDATE agent_session SET system_prompt=? WHERE id=? AND workspace_id=?")
-                .bind(system_prompt)
-                .bind(&id.0)
-                .bind(&workspace_id.0)
-                .execute(self.write_pool())
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!("set agent session system prompt failed: {e}"))
-                })?
-                .rows_affected();
-        if rows == 0 {
-            return Err(Error::NotFound(format!("agent session {id}")));
-        }
-        Ok(())
+        self.set_agent_session_system_prompt_with_breakdown(workspace_id, id, system_prompt, None)
+            .await
     }
 
-    /// Persist a metadata change: a narrow write of `metadata` and
-    /// `updated_at` only. Callers that load a session via the summary
-    /// projection (no `system_prompt` / `image_blocks` / `initial_message` —
-    /// see [`SESSION_SUMMARY_COLUMNS`]) must
-    /// use this instead of [`Store::update_agent_session`], whose full-row
-    /// write would clear every column absent from the summary. Scoped to
-    /// `workspace_id` (defense-in-depth). `NotFound` if the session is absent
-    /// or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
-    pub async fn update_agent_session_metadata(
+    pub async fn set_agent_session_system_prompt_with_breakdown(
         &self,
         workspace_id: &WorkspaceId,
         id: &AgentId,
-        metadata: Option<&serde_json::Value>,
-        updated_at: &str,
+        system_prompt: &str,
+        breakdown: Option<&intent_core::prompt_breakdown::PromptBreakdown>,
     ) -> Result<()> {
+        let breakdown = breakdown
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("serialize prompt breakdown failed: {e}")))?;
         let rows = sqlx::query(
-            "UPDATE agent_session SET metadata=?, updated_at=? WHERE id=? AND workspace_id=?",
+            "UPDATE agent_session SET system_prompt=?, prompt_breakdown=? \
+             WHERE id=? AND workspace_id=?",
         )
-        .bind(encode_metadata(metadata)?)
-        .bind(updated_at)
+        .bind(system_prompt)
+        .bind(breakdown)
         .bind(&id.0)
         .bind(&workspace_id.0)
         .execute(self.write_pool())
         .await
-        .map_err(|e| Error::Internal(format!("update agent session metadata failed: {e}")))?
+        .map_err(|e| Error::Internal(format!("set agent session system prompt failed: {e}")))?
         .rows_affected();
         if rows == 0 {
             return Err(Error::NotFound(format!("agent session {id}")));
@@ -3607,30 +4894,67 @@ impl Store {
         Ok(())
     }
 
-    /// Atomically set ONE key in `agent_session.metadata` in SQL (`json_set`),
-    /// preserving every sibling key — unlike
-    /// [`Store::update_agent_session_metadata`], whose whole-column replacement
-    /// loses keys written concurrently by another metadata writer (e.g.
-    /// `agent.dismissQuestions` racing `agent.markSeen`). A NULL column starts
-    /// from `{}`; a non-object value (should one ever land there) is preserved
-    /// under `priorNonObjectMetadata` (monorepo#751 review), matching the
-    /// service-side defensive shape. `key` must be a trusted compile-time
-    /// constant (it is spliced into the JSON path). `expected` is a three-way
-    /// compare-and-set guard on the key's CURRENT value (same encoding as
-    /// `stop_reason` on [`Store::set_agent_session_status`]): `None` writes
-    /// unconditionally, `Some(None)` writes only when the key is absent,
-    /// `Some(Some(v))` only when it currently equals `v`. Returns `Ok(false)`
-    /// when the guard failed (the session exists but the key's value moved —
-    /// callers re-read and retry); `NotFound` when the session is absent or
-    /// the workspace does not match. `updated_at` is refreshed on a successful
-    /// write only, and only when `Some`: `None` leaves the column untouched
-    /// (same UPDATE, same guard) for writes that are bookkeeping rather than
-    /// activity — the `agent.markSeen` seen marker, whose bump would move the
-    /// derived workspace `lastActivity` (intent-hq/intent#1466).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn get_agent_session_prompt_breakdown(
+        &self,
+        id: &AgentId,
+        system_prompt: Option<&str>,
+    ) -> Result<Option<intent_core::prompt_breakdown::PromptBreakdown>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT CASE WHEN system_prompt IS ? THEN prompt_breakdown END \
+             FROM agent_session WHERE id=?",
+        )
+        .bind(system_prompt)
+        .bind(&id.0)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("get prompt breakdown failed: {e}")))?;
+        let Some((stored,)) = row else {
+            return Err(Error::NotFound(format!("agent session {id}")));
+        };
+        Ok(stored.and_then(|json| match serde_json::from_str(&json) {
+            Ok(breakdown) => Some(breakdown),
+            Err(e) => {
+                tracing::warn!(agent = %id, error = %e, "stored prompt breakdown does not parse");
+                None
+            }
+        }))
+    }
+
+    pub async fn update_agent_session_metadata(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        metadata: Option<&serde_json::Value>,
+        updated_at: &str,
+    ) -> Result<()> {
+        // The daemon-owned keys are kept as stored (see
+        // `daemon_owned_preserving_metadata`): a caller's snapshot never
+        // erases or restores them.
+        let sql = format!(
+            "UPDATE agent_session SET metadata={}, updated_at=? WHERE id=? AND workspace_id=?",
+            daemon_owned_preserving_metadata("?", "?", "1")
+        );
+        let (metadata_raw, metadata_object) = whole_metadata_binds(metadata)?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&metadata_object)
+            .bind(&metadata_raw)
+            .bind(updated_at)
+            .bind(&id.0)
+            .bind(&workspace_id.0)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("update agent session metadata failed: {e}")))?
+            .rows_affected();
+        if rows == 0 {
+            return Err(Error::NotFound(format!("agent session {id}")));
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "same signature as the public Store method"
+    )]
     pub async fn set_agent_session_metadata_key(
         &self,
         workspace_id: &WorkspaceId,
@@ -3689,19 +5013,45 @@ impl Store {
         Ok(true)
     }
 
-    /// [`Store::set_agent_session_metadata_key`] for a JSON-typed value:
-    /// `value` is a serialized JSON document (array/object/scalar) stored
-    /// through `SQLite`'s `json(?)` so it lands as real JSON under the key —
-    /// the string-binding sibling would store it as a JSON string literal.
-    /// Unconditional (no CAS guard): callers serialize competing writers with
-    /// a per-agent lock instead. Same NULL / non-object-column defenses and
-    /// `NotFound` semantics; `key` must be a trusted compile-time constant.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the
-    /// workspace; `Error::Internal` if the database operation fails (including
-    /// a malformed `value` rejected by `json(?)`).
+    pub async fn take_agent_session_metadata_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+    ) -> Result<Option<String>> {
+        let value: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(metadata, '$.' || ?) FROM agent_session \
+             WHERE id = ? AND workspace_id = ? AND json_valid(metadata) \
+               AND json_type(metadata, '$.' || ?) = 'text'",
+        )
+        .bind(key)
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .bind(key)
+        .fetch_optional(self.read_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("read agent session metadata key failed: {e}")))?
+        .flatten();
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let rows = sqlx::query(
+            "UPDATE agent_session SET metadata = json_remove(metadata, '$.' || ?) \
+             WHERE id = ? AND workspace_id = ? AND json_valid(metadata) \
+               AND json_extract(metadata, '$.' || ?) = ?",
+        )
+        .bind(key)
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .bind(key)
+        .bind(&value)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("take agent session metadata key failed: {e}")))?
+        .rows_affected();
+        Ok((rows > 0).then_some(value))
+    }
+
     pub async fn set_agent_session_metadata_key_json(
         &self,
         workspace_id: &WorkspaceId,
@@ -3744,15 +5094,10 @@ impl Store {
         .await
     }
 
-    /// CAS-set one session metadata key unless a later user row already
-    /// answers `question_message_id`. The answer observation and marker write
-    /// share one SQL statement, so a delayed marker set cannot resurrect a
-    /// question after its tagged answer has committed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the update or session-existence query fails, or
-    /// when the scoped agent session does not exist.
+    #[expect(
+        clippy::option_option,
+        reason = "same signature as the public Store method"
+    )]
     pub async fn set_pending_questions_marker_if_unanswered(
         &self,
         workspace_id: &WorkspaceId,
@@ -3819,25 +5164,10 @@ impl Store {
         Ok(true)
     }
 
-    /// Persist the runtime `status` + `is_active` transition for `agent_session`
-    /// without touching the write-once `acp_session_id` / immutable `provider`
-    /// (the broader [`Store::update_agent_session`] enforces those invariants).
-    /// Drives the `pending → active → idle` lifecycle so a hydrated/reloaded
-    /// chat reflects the live state (PROTOCOL §6.5 `agent:status-changed`).
-    /// Scoped to `workspace_id` (defense-in-depth). `updated_at` is refreshed to
-    /// the supplied timestamp. `NotFound` if the session is absent or the
-    /// workspace does not match.
-    ///
-    /// `stop_reason`: `None` leaves the column untouched; `Some(None)` clears it
-    /// to NULL; `Some(Some(reason))` sets the new value. This three-way encoding
-    /// allows callers to set, clear, or leave unchanged across a status update.
-    /// `stop_reason_timestamp` is coupled to `stop_reason`: setting a reason
-    /// stamps the column with `updated_at`, clearing the reason clears it, and
-    /// leaving the reason untouched leaves the timestamp untouched.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    #[expect(
+        clippy::option_option,
+        reason = "same signature as the public Store method"
+    )]
     pub async fn set_agent_session_status(
         &self,
         workspace_id: &WorkspaceId,
@@ -3901,18 +5231,6 @@ impl Store {
         Ok(())
     }
 
-    /// Refresh `updated_at` to the current timestamp whenever a message is
-    /// appended to an agent session (STAB-19 fix). The FE agent-card timestamp
-    /// is derived from `agent_session.updated_at`, so bumping it on every message
-    /// (both user and agent messages, including the dequeued-message path) ensures
-    /// the UI reflects real activity, not just status transitions. Scoped to
-    /// `workspace_id` (defense-in-depth guard — matches the pattern of
-    /// `set_agent_session_status` and `update_agent_session`). `NotFound` if
-    /// the session is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn refresh_agent_session_timestamp(
         &self,
         workspace_id: &WorkspaceId,
@@ -3936,13 +5254,6 @@ impl Store {
         Ok(())
     }
 
-    /// Read `agent_session.retired_at` alone — the cheap inertness probe for
-    /// paths that must not start a turn on a retired session (queue drain,
-    /// retry) without hydrating a whole session row.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist; `Error::Internal` if the database operation fails.
     pub async fn get_agent_session_retired_at(&self, id: &AgentId) -> Result<Option<String>> {
         let row = sqlx::query("SELECT retired_at FROM agent_session WHERE id = ?")
             .bind(&id.0)
@@ -3953,16 +5264,6 @@ impl Store {
         Ok(row.get::<Option<String>, _>("retired_at"))
     }
 
-    /// Set or clear `agent_session.retired_at` (soft retire / restore).
-    /// `Some(ts)` marks the session retired at `ts`; `None` restores it to
-    /// active. `updated_at` is refreshed to the same instant so the FE card
-    /// timestamp reflects the transition. Scoped to `workspace_id`
-    /// (defense-in-depth guard — matches `refresh_agent_session_timestamp`).
-    /// `NotFound` if the session is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_agent_session_retired_at(
         &self,
         workspace_id: &WorkspaceId,
@@ -3991,10 +5292,10 @@ impl Store {
         } else {
             "retired_at IS NOT NULL"
         };
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE agent_session SET retired_at=?, updated_at=? \
              WHERE id=? AND workspace_id=? AND {guard}"
-        ))
+        )))
         .bind(retired_at)
         .bind(updated_at)
         .bind(&id.0)
@@ -4007,16 +5308,6 @@ impl Store {
         Ok(rows > 0)
     }
 
-    /// Clear `completion_report` + `completion_report_timestamp` when a new turn
-    /// begins for a delegated agent that previously called `report_to_parent`.
-    /// Returns `true` if a report was present and cleared, `false` if no report
-    /// was set (the common case — no write, no event). Scoped to `workspace_id`
-    /// (defense-in-depth). `updated_at` is refreshed to the supplied timestamp.
-    /// `NotFound` if the session is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn clear_completion_report(
         &self,
         workspace_id: &WorkspaceId,
@@ -4024,7 +5315,7 @@ impl Store {
         updated_at: &str,
     ) -> Result<bool> {
         // Conditional UPDATE: only modify rows where completion_report IS NOT NULL.
-        // This avoids the expensive get_agent_session call (which loads the full
+        // This avoids the expensive get_agent_session_with_transcript call (which loads the full
         // message log) at the start of every turn. rows_affected tells us whether
         // a report was present and cleared.
         let rows = sqlx::query(
@@ -4062,20 +5353,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Persist a pending attention request (`attention_request_kind` /
-    /// `..._reason` / `..._timestamp`): a narrow write of the three attention
-    /// columns plus `updated_at` (refreshed to `timestamp`). Together with
-    /// [`Store::clear_attention_request`] this is the ONLY writer of the
-    /// attention columns after insert — the full-row
-    /// [`Store::update_agent_session`] deliberately excludes them so a stale
-    /// in-memory session persisted mid-race can neither resurrect a cleared
-    /// request nor clobber a fresh one. Scoped to `workspace_id`
-    /// (defense-in-depth). `NotFound` if the session is absent or the
-    /// workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_attention_request(
         &self,
         workspace_id: &WorkspaceId,
@@ -4105,17 +5382,6 @@ impl Store {
         Ok(())
     }
 
-    /// Clear the pending attention request (`attention_request_kind` /
-    /// `..._reason` / `..._timestamp`) when the agent next receives a message.
-    /// Returns `true` if a request was present and cleared, `false` if none
-    /// was set (the common case — no write, no event). Scoped to
-    /// `workspace_id` (defense-in-depth); `updated_at` is refreshed to the
-    /// supplied timestamp. `NotFound` if the session is absent or the
-    /// workspace does not match. Mirrors [`Store::clear_completion_report`].
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn clear_attention_request(
         &self,
         workspace_id: &WorkspaceId,
@@ -4152,11 +5418,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Clear only the blocker observed by the resolver. A replacement request
-    /// (including a discussion) survives this conditional write.
-    ///
-    /// # Errors
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn clear_blocker_request_if_matches(
         &self,
         workspace_id: &WorkspaceId,
@@ -4183,19 +5444,6 @@ impl Store {
         Ok(rows != 0)
     }
 
-    /// Replace the session's `effort_levels` wholesale (PROTOCOL §5.5,
-    /// Option C): the levels the provider's `thought_level` option advertised
-    /// at session open, `None` when it advertised none. Returns `true` when
-    /// the stored value actually changed — the write is guarded by an
-    /// `IS NOT` comparison against the deterministic JSON encoding, so an
-    /// unchanged set is a no-op (no write, no `updated_at` bump, no event
-    /// from the caller). The ONLY post-insert mutator of the column (the
-    /// full-row [`Store::update_agent_session`] deliberately excludes it).
-    /// `NotFound` if the session is absent or the workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_agent_effort_levels(
         &self,
         workspace_id: &WorkspaceId,
@@ -4235,15 +5483,6 @@ impl Store {
         Ok(true)
     }
 
-    /// Reset all `is_active=1` rows to `is_active=0` unconditionally (Wave B
-    /// post-restart recovery). ACP sessions are process-local and cannot survive
-    /// a daemon restart, so any `is_active=1` flag after boot is stale. Called
-    /// early in startup (before listeners) to ensure no races with live turn
-    /// spawns. Returns the count of rows reset.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn reset_all_active_flags(&self) -> Result<usize> {
         let rows = sqlx::query("UPDATE agent_session SET is_active=0 WHERE is_active=1")
             .execute(self.write_pool())
@@ -4253,14 +5492,6 @@ impl Store {
         Ok(usize::try_from(rows).unwrap_or(usize::MAX))
     }
 
-    /// Set `acp_session_id` write-once (the provider `session:created` path).
-    /// Scoped to `workspace_id` (defense-in-depth). Errors if it is already set
-    /// to a different value (§9.5). `NotFound` if the session is absent or the
-    /// workspace does not match.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
     pub async fn set_acp_session_id(
         &self,
         workspace_id: &WorkspaceId,
@@ -4268,7 +5499,7 @@ impl Store {
         acp_session_id: &str,
     ) -> Result<()> {
         let mut lifecycle = self.repository_lifecycle_write().await?;
-        let current = self.get_agent_session(id).await?;
+        let current = self.get_agent_session_summary(id).await?;
         if current.workspace_id != *workspace_id {
             return Err(Error::NotFound(format!("agent session {id}")));
         }
@@ -4289,29 +5520,6 @@ impl Store {
         Ok(())
     }
 
-    /// Compare-and-swap `acp_session_id` on the resume-impossible fallback: swap
-    /// the stored id for `new_acp_session_id` ONLY when it currently equals
-    /// `expected_old` (the id we just failed to `session/load`). If it has since
-    /// diverged — e.g. a concurrent recreate already swapped it — the stored
-    /// value is left untouched and returned, so the canonical id is never
-    /// clobbered. Scoped to `workspace_id` (defense-in-depth). Returns the
-    /// canonical id after the operation. Unlike [`Store::set_acp_session_id`]
-    /// (strict write-once for the first set), this is the ONLY relaxation,
-    /// scoped to the fallback (§6.5). `NotFound` if the session is absent or
-    /// the workspace does not match.
-    ///
-    /// Both branches that write a new id also fold the current cumulative
-    /// `token_usage` snapshot into `token_usage_baseline` and clear the
-    /// snapshot, atomically with the id swap (see [`Store::write_acp_session_id`],
-    /// monorepo#737): the recreated ACP session restarts its cumulative counts
-    /// from zero, so the old session's totals must be banked first. The
-    /// CAS-loss (diverged) branch writes nothing and therefore never folds;
-    /// the CAS predicate is re-checked inside the write transaction, so a
-    /// swap that races between this read and the write also loses cleanly.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::NotFound` if the agent session does not exist or belongs to a different workspace; `Error::Internal` if the transactional read or write fails.
     pub async fn replace_acp_session_id(
         &self,
         workspace_id: &WorkspaceId,
@@ -4319,7 +5527,7 @@ impl Store {
         expected_old: &str,
         new_acp_session_id: &str,
     ) -> Result<String> {
-        let current = self.get_agent_session(id).await?;
+        let current = self.get_agent_session_summary(id).await?;
         if current.workspace_id != *workspace_id {
             return Err(Error::NotFound(format!("agent session {id}")));
         }
@@ -4496,23 +5704,6 @@ impl Store {
         })
     }
 
-    /// Delete an agent session and its message log (the `agent_message` rows
-    /// cascade). Scoped to `workspace_id` (defense-in-depth). Returns whether a
-    /// row was removed (`agent.delete`, §5.5).
-    ///
-    /// A large history makes the single cascading `DELETE FROM agent_session`
-    /// hold the write lock for the whole sweep (intent-hq/intent#3827), so the
-    /// heavy children are pre-deleted in bounded batches first: payload rows
-    /// (including pre-staged orphans, 0109) then `agent_message` rows, each
-    /// batch its own short write transaction with a yield in between so other
-    /// writers interleave. The final `agent_session` delete then cascades only
-    /// the (small) remainder written concurrently mid-sweep. A crash mid-sweep
-    /// leaves a consistent DB: the session row still exists with a truncated
-    /// log, and a retried delete drains the remainder.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn delete_agent_session(
         &self,
         workspace_id: &WorkspaceId,
@@ -4522,7 +5713,7 @@ impl Store {
             .await
     }
 
-    /// Only for workspace deletion after its bounded recovery sweep has
+    /// Only for workspace deletion after its recovery and desktop sweeps have
     /// completed, with workspace writers stopped. Keep ownership checks and
     /// all other child sweeps identical to standalone agent deletion.
     pub(super) async fn delete_workspace_agent_session(
@@ -4538,12 +5729,16 @@ impl Store {
         &self,
         workspace_id: &WorkspaceId,
         id: &AgentId,
-        cleanup_recovery: bool,
+        cleanup_scope: bool,
     ) -> Result<bool> {
         let mut lifecycle = self.repository_lifecycle_write().await?;
         // Confirm the session exists under THIS workspace before touching any
         // children — the pre-delete statements are keyed by agent id alone, so
         // a mismatched workspace id must remain a no-op exactly like before.
+        // Not retried: this runs under lifecycle serialization, and a failure
+        // here has no side effects. The sweep steps after
+        // `release_serialization` run in the busy-retry window instead, so a
+        // saturated writer cannot fail the delete half-way (intent-hq/intent#7705).
         let exists: Option<i64> =
             sqlx::query_scalar("SELECT 1 FROM agent_session WHERE id = ? AND workspace_id = ?")
                 .bind(&id.0)
@@ -4578,22 +5773,56 @@ impl Store {
         }
         // Recovery history has no FK cascade. There is at most one row per
         // agent; require both owners so inconsistent metadata is not erased.
-        if cleanup_recovery {
-            sqlx::query("DELETE FROM interrupted_agent WHERE agent_id = ? AND workspace_id = ?")
+        if cleanup_scope {
+            crate::with_write_txn_retry(|| async {
+                sqlx::query("DELETE FROM interrupted_agent WHERE agent_id = ? AND workspace_id = ?")
+                    .bind(&id.0)
+                    .bind(&workspace_id.0)
+                    .execute(self.write_pool())
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("delete agent recovery history failed: {e}"))
+                    })
+            })
+            .await?;
+        }
+        if !cleanup_scope {
+            // Workspace teardown already removed private desktop state before
+            // any session deletion, with runtime writers stopped. Keep this
+            // path batch-aware instead of opening a scope transaction per agent.
+            let result = crate::with_write_txn_retry(|| async {
+                sqlx::query(DELETE_AGENT_SESSION_SQL)
+                    .bind(&id.0)
+                    .bind(&workspace_id.0)
+                    .execute(self.write_pool())
+                    .await
+                    .map_err(|e| Error::Internal(format!("delete agent session failed: {e}")))
+            })
+            .await?;
+            lifecycle.settle_after_retirement().await?;
+            return Ok(result.rows_affected() > 0);
+        }
+        // The private desktop scope and the session row go in one transaction;
+        // a busy or saturated writer retries the whole transaction (#7705).
+        let result = crate::with_write_txn_retry(|| async {
+            let mut tx = self
+                .write_pool()
+                .begin()
+                .await
+                .map_err(|e| Error::Internal(format!("delete agent transaction: {e}")))?;
+            crate::desktop_repo::delete_desktop_scope(&mut tx, workspace_id, Some(id)).await?;
+            let result = sqlx::query(DELETE_AGENT_SESSION_SQL)
                 .bind(&id.0)
                 .bind(&workspace_id.0)
-                .execute(self.write_pool())
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| {
-                    Error::Internal(format!("delete agent recovery history failed: {e}"))
-                })?;
-        }
-        let result = sqlx::query(DELETE_AGENT_SESSION_SQL)
-            .bind(&id.0)
-            .bind(&workspace_id.0)
-            .execute(self.write_pool())
-            .await
-            .map_err(|e| Error::Internal(format!("delete agent session failed: {e}")))?;
+                .map_err(|e| Error::Internal(format!("delete agent session failed: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| Error::Internal(format!("delete agent commit: {e}")))?;
+            Ok(result)
+        })
+        .await?;
         lifecycle.settle_after_retirement().await?;
         Ok(result.rows_affected() > 0)
     }
@@ -4648,6 +5877,13 @@ const DELETE_MESSAGE_BATCH_SQL: &str = "DELETE FROM agent_message WHERE rowid IN
 /// implicit write transaction, and the yield between batches lets other
 /// writers queued on the pool interleave. Returns the number of non-empty
 /// batches executed.
+///
+/// Each batch runs in the busy-retry window ([`crate::with_write_txn_retry`]),
+/// so a write-pool acquire timeout or `SQLITE_BUSY` while another writer holds
+/// the single connection is waited out instead of failing the whole sweep
+/// (intent-hq/intent#7705). A retry is safe: a timed-out acquire ran nothing,
+/// a busy statement rolled back, and a batch only removes up to `batch`
+/// matching rows.
 pub(crate) async fn delete_in_bounded_batches(
     pool: &crate::StorePool,
     sql: &str,
@@ -4656,13 +5892,16 @@ pub(crate) async fn delete_in_bounded_batches(
 ) -> Result<u64> {
     let mut batches = 0u64;
     loop {
-        let removed = sqlx::query(sql)
-            .bind(scope_id)
-            .bind(batch)
-            .execute(pool)
-            .await
-            .map_err(|e| Error::Internal(format!("batched cascade delete failed: {e}")))?
-            .rows_affected();
+        let removed = crate::with_write_txn_retry(|| async {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(scope_id)
+                .bind(batch)
+                .execute(pool)
+                .await
+                .map_err(|e| Error::Internal(format!("batched cascade delete failed: {e}")))
+        })
+        .await?
+        .rows_affected();
         if removed > 0 {
             batches += 1;
         }
@@ -4682,8 +5921,8 @@ fn map_session_row(row: &SqliteRow) -> Result<AgentSession> {
     )
 }
 
-pub(crate) fn map_session_summary_row(row: &SqliteRow) -> Result<AgentSession> {
-    map_session_row_with_heavy_cols(row, None, None, None)
+pub(crate) fn map_session_summary_row(row: &SqliteRow) -> Result<AgentSessionSummary> {
+    map_session_row_with_heavy_cols(row, None, None, None).map(AgentSessionSummary::from_session)
 }
 
 fn map_session_row_with_heavy_cols(
@@ -4705,6 +5944,7 @@ fn map_session_row_with_heavy_cols(
         _ => None,
     };
     let (model, provider) = normalize_compound_model(col(row, "model")?, col(row, "provider")?);
+    // agent-session-literal: allow — the row mapper must read every persisted column; a new field has to fail to compile here until it is mapped
     Ok(AgentSession {
         id: AgentId(col(row, "id")?),
         workspace_id: WorkspaceId(col(row, "workspace_id")?),
@@ -4748,13 +5988,12 @@ fn map_session_row_with_heavy_cols(
         pending_delete_at: None,
         retired_at: col(row, "retired_at")?,
         notifications_muted: col::<i64>(row, "notifications_muted")? != 0,
+        pinned: col::<i64>(row, "pinned")? != 0,
+        permission_policy: col(row, "permission_policy")?,
         harness_version: col(row, "harness_version")?,
         harness_features: json_col_from_db(col(row, "harness_features")?, "harness_features")?,
         created_at: col(row, "created_at")?,
         updated_at: col(row, "updated_at")?,
-        sandbox_id: col(row, "sandbox_id")?,
-        sandbox_path: col(row, "sandbox_path")?,
-        sandbox_branch: col(row, "sandbox_branch")?,
     })
 }
 
@@ -4798,7 +6037,7 @@ pub fn normalize_compound_model(
 /// Encode `agent_session.metadata` for persistence: `None` → SQL `NULL`,
 /// `Some(value)` → the JSON-serialized string. Kept local to this module so
 /// `insert_agent_session` and `update_agent_session` share the same shape.
-fn encode_metadata(value: Option<&serde_json::Value>) -> Result<Option<String>> {
+pub(crate) fn encode_metadata(value: Option<&serde_json::Value>) -> Result<Option<String>> {
     match value {
         None => Ok(None),
         Some(v) => Ok(Some(serde_json::to_string(v).map_err(|e| {
@@ -4886,15 +6125,15 @@ async fn image_dimensions_and_thumbnails(
 
 /// One message content prepared for persistence by
 /// [`content_col_and_payload_rows`].
-struct PreparedContent {
+pub(crate) struct PreparedContent {
     /// The `content` column value.
-    content_json: String,
+    pub(crate) content_json: String,
     /// The `agent_message_payload` rows to insert alongside.
-    payload_rows: Vec<crate::message_payload::PayloadRow>,
+    pub(crate) payload_rows: Vec<crate::message_payload::PayloadRow>,
     /// The caller's content with intrinsic `width`/`height` stamped on its
     /// image blocks — what the column actually holds — or `None` when no
     /// block needed stamping (the caller's value is what was persisted).
-    stamped: Option<serde_json::Value>,
+    pub(crate) stamped: Option<serde_json::Value>,
 }
 
 /// Prepare one message content for persistence: the `content` column value
@@ -4907,7 +6146,9 @@ struct PreparedContent {
 /// keeps the common all-small message free of the clone + thread hop, and
 /// the blocking task consumes the one clone it is handed (`extract_payloads`
 /// takes the value) — no second multi-MB copy.
-async fn content_col_and_payload_rows(content: &serde_json::Value) -> Result<PreparedContent> {
+pub(crate) async fn content_col_and_payload_rows(
+    content: &serde_json::Value,
+) -> Result<PreparedContent> {
     let (stamped, thumbnails_row) = image_dimensions_and_thumbnails(content).await;
     let content = stamped.as_ref().unwrap_or(content);
     let extracted = if crate::message_payload::needs_extraction(content) {
@@ -4939,7 +6180,7 @@ async fn content_col_and_payload_rows(content: &serde_json::Value) -> Result<Pre
 /// [`content_col_and_payload_rows`] for a whole batch, positionally aligned
 /// with `messages`. Awaited before the batch write transaction opens, so a
 /// `SQLITE_BUSY` retry re-runs only the SQL, never the extraction/image work.
-async fn batch_content_cols_and_payload_rows(
+pub(crate) async fn batch_content_cols_and_payload_rows(
     messages: &[OwnedBatchMessage],
 ) -> Result<Vec<PreparedContent>> {
     let mut out = Vec::with_capacity(messages.len());
@@ -5018,6 +6259,41 @@ const MESSAGE_FTS_TEXT_SQL: &str = "CASE \
           WHERE json_type(m.content, je.fullkey || '.text') = 'text'), '') \
     ELSE json(m.content) END";
 
+/// Rebuild `agent_message_fts` (0074) and `agent_message_search_ctx` (0112)
+/// from `agent_message` on `conn`, which must already be inside a write
+/// transaction: delete-all, then re-insert every user/assistant row keyed by
+/// its current rowid. Shared by [`Store::rebuild_agent_message_fts`] and the
+/// offline derived-index repair (`crate::derived_index`).
+pub(crate) async fn rebuild_agent_message_search(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    sqlx::query("INSERT INTO agent_message_fts(agent_message_fts) VALUES('delete-all')")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Internal(format!("fts rebuild delete-all failed: {e}")))?;
+    let backfill = format!(
+        "INSERT INTO agent_message_fts(rowid, text) \
+         SELECT m.rowid, {MESSAGE_FTS_TEXT_SQL} FROM agent_message m \
+         WHERE m.role IN ('user', 'assistant')"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(backfill.as_str()))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Internal(format!("fts rebuild backfill failed: {e}")))?;
+    sqlx::query("DELETE FROM agent_message_search_ctx")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Internal(format!("search ctx rebuild clear failed: {e}")))?;
+    sqlx::query(
+        "INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role) \
+         SELECT m.rowid, m.agent_id, s.workspace_id, m.role \
+         FROM agent_message m JOIN agent_session s ON s.id = m.agent_id \
+         WHERE m.role IN ('user', 'assistant')",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| Error::Internal(format!("search ctx rebuild backfill failed: {e}")))?;
+    Ok(())
+}
+
 /// `search.messages` `preferWorkspaceId` ranking boost, in bm25 units,
 /// subtracted from the bm25 rank (lower = better) of matches owned by the
 /// preferred workspace. Large enough to lift a preferred-workspace match above
@@ -5050,59 +6326,6 @@ pub struct MessageFtsMatch {
 }
 
 impl Store {
-    /// Rebuild the `agent_message_fts` full-text index (0074) and its
-    /// companion `agent_message_search_ctx` ranking-context table (0112)
-    /// from scratch: delete-all, then re-insert the extracted text /
-    /// denormalized context of every user/assistant `agent_message` row
-    /// keyed by its current rowid.
-    ///
-    /// Both tables are trigger-maintained on every message write, so this is
-    /// only needed after an operation that renumbers `agent_message`'s
-    /// implicit rowids — in practice the one-time activation `VACUUM` in
-    /// [`Store::activate_incremental_vacuum`] (`agent_message` has a TEXT
-    /// primary key, so `VACUUM` may reassign its rowids and silently desync
-    /// the rowid-keyed tables). Runs in one write transaction.
-    pub(crate) async fn rebuild_agent_message_fts(&self) -> Result<()> {
-        let pool = self.write_pool();
-        crate::with_write_txn_retry(|| async {
-            let mut tx = pool
-                .begin()
-                .await
-                .map_err(|e| Error::Internal(format!("fts rebuild begin failed: {e}")))?;
-            sqlx::query("INSERT INTO agent_message_fts(agent_message_fts) VALUES('delete-all')")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("fts rebuild delete-all failed: {e}")))?;
-            let backfill = format!(
-                "INSERT INTO agent_message_fts(rowid, text) \
-                 SELECT m.rowid, {MESSAGE_FTS_TEXT_SQL} FROM agent_message m \
-                 WHERE m.role IN ('user', 'assistant')"
-            );
-            sqlx::query(&backfill)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("fts rebuild backfill failed: {e}")))?;
-            sqlx::query("DELETE FROM agent_message_search_ctx")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("search ctx rebuild clear failed: {e}")))?;
-            sqlx::query(
-                "INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role) \
-                 SELECT m.rowid, m.agent_id, s.workspace_id, m.role \
-                 FROM agent_message m JOIN agent_session s ON s.id = m.agent_id \
-                 WHERE m.role IN ('user', 'assistant')",
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::Internal(format!("search ctx rebuild backfill failed: {e}")))?;
-            tx.commit()
-                .await
-                .map_err(|e| Error::Internal(format!("fts rebuild commit failed: {e}")))?;
-            Ok(())
-        })
-        .await
-    }
-
     /// `search.messages` backing query: bm25-ranked hits from the
     /// `agent_message_fts` index (0074), joined back to `agent_message` /
     /// `agent_session` for the ids and result-row context. `match_expr` must
@@ -5177,45 +6400,7 @@ impl Store {
         prefer_workspace_id: Option<&WorkspaceId>,
         limit: Option<i64>,
     ) -> Result<Vec<MessageFtsMatch>> {
-        let sql =
-            search_messages_fts_sql(workspace_id.is_some(), agent_id.is_some(), role.is_some());
-        let mut query = sqlx::query(&sql)
-            .bind(prefer_workspace_id.map(|w| w.0.as_str()))
-            .bind(PREFER_WORKSPACE_BOOST)
-            .bind(ARCHIVED_WORKSPACE_PENALTY)
-            .bind(match_expr);
-        if let Some(ws) = workspace_id {
-            query = query.bind(ws.0.as_str());
-        }
-        if let Some(agent) = agent_id {
-            query = query.bind(agent);
-        }
-        if let Some(role) = role {
-            query = query.bind(role);
-        }
-        let rows = query
-            .bind(limit.map_or(-1, |n| n.max(0)))
-            .fetch_all(self.read_pool())
-            .await
-            .map_err(|e| Error::Internal(format!("search agent messages failed: {e}")))?;
-        rows.iter()
-            .map(|row| {
-                let content: serde_json::Value =
-                    serde_json::from_str(&col::<String>(row, "content")?).map_err(|e| {
-                        Error::Internal(format!("decode message content failed: {e}"))
-                    })?;
-                Ok(MessageFtsMatch {
-                    message_id: col(row, "message_id")?,
-                    agent_id: col(row, "agent_id")?,
-                    workspace_id: col(row, "workspace_id")?,
-                    agent_name: col(row, "agent_name")?,
-                    role: col(row, "role")?,
-                    content,
-                    created_at: col(row, "created_at")?,
-                    rank: col(row, "adjusted_rank")?,
-                })
-            })
-            .collect()
+        dispatch!(self, backend => backend.search_agent_messages_fts(match_expr, workspace_id, agent_id, role, prefer_workspace_id, limit).await)
     }
 
     /// Append a message to an agent's insert-only log, minting a `UUIDv7` id and
@@ -5231,9 +6416,7 @@ impl Store {
         content: &serde_json::Value,
         created_at: &str,
     ) -> Result<AgentMessage> {
-        let id = Uuid::now_v7().to_string();
-        self.append_agent_message_with_id(agent_id, &id, role, content, None, created_at)
-            .await
+        dispatch!(self, backend => backend.append_agent_message(agent_id, role, content, created_at).await)
     }
 
     /// Append a message with a caller-supplied `metadata` payload
@@ -5253,9 +6436,7 @@ impl Store {
         metadata: Option<&serde_json::Value>,
         created_at: &str,
     ) -> Result<AgentMessage> {
-        let id = Uuid::now_v7().to_string();
-        self.append_agent_message_with_id(agent_id, &id, role, content, metadata, created_at)
-            .await
+        dispatch!(self, backend => backend.append_agent_message_with_metadata(agent_id, role, content, metadata, created_at).await)
     }
 
     /// Append a message with a caller-supplied id (the assistant turn mints its
@@ -5301,15 +6482,7 @@ impl Store {
         metadata: Option<&serde_json::Value>,
         created_at: &str,
     ) -> Result<AgentMessage> {
-        let origin = match role {
-            "assistant" => UsageMessageOrigin::Agent,
-            "user" => UsageMessageOrigin::Human,
-            _ => UsageMessageOrigin::Excluded,
-        };
-        self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, false, origin,
-        )
-        .await
+        dispatch!(self, backend => backend.append_agent_message_with_id(agent_id, id, role, content, metadata, created_at).await)
     }
 
     /// Append with daemon-trusted origin provenance. Opaque metadata never
@@ -5330,10 +6503,7 @@ impl Store {
         created_at: &str,
         origin: UsageMessageOrigin,
     ) -> Result<AgentMessage> {
-        self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, false, origin,
-        )
-        .await
+        dispatch!(self, backend => backend.append_agent_message_with_provenance(agent_id, id, role, content, metadata, created_at, origin).await)
     }
 
     /// Stage one completed content block's heavy payload into
@@ -5361,6 +6531,743 @@ impl Store {
     /// Returns `Error::Internal` if encoding the extracted body or the upsert
     /// fails (including the 0109 guard trigger, when an envelope with this id
     /// already exists under a different agent).
+    pub async fn prestage_agent_message_payload(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+        block_ordinal: usize,
+        block: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        dispatch!(self, backend => backend.prestage_agent_message_payload(agent_id, message_id, block_ordinal, block).await)
+    }
+
+    /// [`Store::append_agent_message_with_id`] for a turn that pre-staged its
+    /// heavy payloads via [`Store::prestage_agent_message_payload`] (0109,
+    /// intent-hq/intent#3884 part 2). `content` is the turn's final content
+    /// WITH the placeholder blocks returned by the prestage calls substituted
+    /// in: placeholder blocks extract nothing (their rows are already staged
+    /// under `id` and are adopted by the envelope INSERT), so this writes
+    /// only the delta — the slim content column plus any rows not staged
+    /// mid-turn (late heavy blocks, the thumbnails map). Staged rows the
+    /// final content no longer references (a block re-patched below the
+    /// threshold, or removed) are deleted in the same transaction — a stale
+    /// row would otherwise be spliced over the inline field on hydration. A
+    /// placeholder block with no staged row is logged and left as-is (the
+    /// heavy body is unrecoverable; reads serve the stored preview).
+    ///
+    /// The returned [`AgentMessage`] echoes `content` as passed (placeholders
+    /// included, image blocks stamped with their `width`/`height` like every
+    /// append); full-fidelity read paths hydrate the staged bodies back,
+    /// byte-identical to a one-shot append of the pre-extraction content.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if allocating the next `seq`, encoding the
+    /// message/metadata, reading the staged rows, or the insert transaction
+    /// fails.
+    pub async fn append_agent_message_prestaged(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        role: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+    ) -> Result<AgentMessage> {
+        dispatch!(self, backend => backend.append_agent_message_prestaged(agent_id, id, role, content, metadata, created_at).await)
+    }
+
+    /// Delete `message_id`'s pre-staged `agent_message_payload` rows after an
+    /// in-process turn failure (the envelope will never be appended). Guarded:
+    /// a no-op returning 0 when the owning `agent_message` row exists — a
+    /// persisted message's payload rows are only removed by its own delete
+    /// cascade. Rows staged by a turn the daemon died in (no chance to call
+    /// this) are reaped at [`Store::open_for_daemon`] instead. Returns the number of
+    /// rows deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn delete_prestaged_agent_message_payloads(&self, message_id: &str) -> Result<u64> {
+        dispatch!(self, backend => backend.delete_prestaged_agent_message_payloads(message_id).await)
+    }
+
+    /// Whether `agent_id` has at least one persisted `assistant` message —
+    /// exactly `get_agent_messages(agent_id, None)?.iter().any(|m| m.role ==
+    /// "assistant")`, without reading or decoding the transcript. One seek of
+    /// the `(agent_id, role, seq)` index, so the cost does not grow with the
+    /// conversation; it answers the per-turn "is this the first turn?" check.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn agent_has_assistant_message(&self, agent_id: &AgentId) -> Result<bool> {
+        dispatch!(self, backend => backend.agent_has_assistant_message(agent_id).await)
+    }
+
+    /// Whether an `assistant` message follows `agent_id`'s latest `user`
+    /// message — exactly the transcript test "the last `user` row exists and
+    /// some later row is `assistant`" over `get_agent_messages(agent_id,
+    /// None)`, without reading or decoding the transcript. Two seeks of the
+    /// `(agent_id, role, seq)` index; it answers the quota-failover "was the
+    /// cut-short turn partially answered?" check at turn start.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn agent_has_assistant_after_last_user(&self, agent_id: &AgentId) -> Result<bool> {
+        dispatch!(self, backend => backend.agent_has_assistant_after_last_user(agent_id).await)
+    }
+
+    /// Read an agent's messages in chronological (`seq` ascending) order. When
+    /// `limit` is set, returns the most-recent `limit` messages (still ordered
+    /// oldest→newest), matching `agent.getConversation` (PROTOCOL §5.5).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_messages(
+        &self,
+        agent_id: &AgentId,
+        limit: Option<i64>,
+    ) -> Result<Vec<AgentMessage>> {
+        dispatch!(self, backend => backend.get_agent_messages(agent_id, limit).await)
+    }
+
+    /// Read an agent's whole log shaped for recovery replay (`history_xml`):
+    /// every externalized heavy body — full row or retention-pruned
+    /// `*_replay` row alike — is spliced in as the replay-preview block
+    /// contract (`intent_core::replay_preview`: the heavy field becomes the
+    /// middle-truncated preview string at `replay_chars`, plus the additive
+    /// `inputReplayOriginalChars` / `outputReplayOriginalChars` count), so a
+    /// block renders byte-identically whether or not the sweep has already
+    /// compacted it. Legacy inline-body blocks are returned as stored.
+    ///
+    /// Message SELECT and payload SELECT share one read snapshot like
+    /// [`Store::hydrate_message_payloads`]. Side rows are paged by rowid in
+    /// small batches and each full body is decoded → stringified → truncated
+    /// as soon as it is read, so at most one page of full bodies is ever
+    /// materialized at once — never the whole transcript's. Rows whose
+    /// message is missing from the log (0109 staged rows) are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_messages_for_replay(
+        &self,
+        agent_id: &AgentId,
+        replay_chars: usize,
+    ) -> Result<Vec<AgentMessage>> {
+        dispatch!(self, backend => backend.get_agent_messages_for_replay(agent_id, replay_chars).await)
+    }
+
+    /// Tool-payload retention sweep (`agents.toolPayloadRetentionDays`):
+    /// compact every FULL-body side row (`tool_use_input` /
+    /// `tool_result_output`) whose owning `agent_message.created_at` sorts
+    /// before `cutoff_iso` (RFC 3339 UTC, lexicographic compare like every
+    /// other `created_at` cutoff) into its `*_replay` row — body decoded,
+    /// stringified and middle-truncated to `replay_chars` with the shared
+    /// `intent_core::replay_preview` helpers — and delete the full row.
+    /// The replay row body is the JSON object
+    /// `{"text": <preview>, "originalChars": <N>}`
+    /// ([`crate::message_payload::ReplayPreview`]), `encoding` none|zlib like
+    /// every other row; bodies already under the cap are converted too, so
+    /// every pruned block has the same shape. Returns the number of rows
+    /// compacted.
+    ///
+    /// Work is chunked (≤ 500 rows per scan + one write transaction per
+    /// chunk) so the sweep never holds the write lock for long; the CPU-bound
+    /// decode/truncate of a chunk runs on a blocking thread BEFORE its
+    /// transaction opens. The join on `agent_message` means 0109 staged rows
+    /// (no message row yet) and thumbnails rows are never touched. Delete +
+    /// insert inside one transaction keep the 0108/0109 `conversation_bytes`
+    /// triggers balanced, and a re-run finds nothing left to convert
+    /// (idempotent). A row whose message vanished between scan and write
+    /// (concurrent replace/delete) is skipped, never re-created.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn compact_tool_payloads_before(
+        &self,
+        cutoff_iso: &str,
+        replay_chars: usize,
+    ) -> Result<u64> {
+        dispatch!(self, backend => backend.compact_tool_payloads_before(cutoff_iso, replay_chars).await)
+    }
+
+    /// The newest non-`system` message of an agent's log, hydrated as a
+    /// single row — the pending-questions tail anchor (PROTOCOL §5.5). Trailing
+    /// `system` rows are skipped inside SQL (a backwards walk over the
+    /// `UNIQUE(agent_id, seq)` index), so per-call cost is one statement and
+    /// at most ONE decoded message regardless of transcript size — the
+    /// service-layer alternative pages full rows (content blobs included)
+    /// back until it finds a non-system row. `None` when the log is empty or
+    /// all-system.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_last_non_system_message(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentMessage>> {
+        dispatch!(self, backend => backend.get_last_non_system_message(agent_id).await)
+    }
+
+    /// Queue IDs whose user transcript rows already committed. Shutdown
+    /// recovery uses this narrow metadata projection to avoid replaying an
+    /// append whose acknowledgement was lost to cancellation.
+    ///
+    /// # Errors
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn persisted_queue_message_ids(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<std::collections::HashSet<String>> {
+        dispatch!(self, backend => backend.persisted_queue_message_ids(agent_id).await)
+    }
+
+    /// One message of an agent's log by row id, hydrated as a single row —
+    /// the pending-questions marker resolver (PROTOCOL §5.5). One statement
+    /// over the primary key, at most ONE decoded message regardless of
+    /// transcript size. `None` when the id is unknown or belongs to a
+    /// different agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_message_by_id(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<AgentMessage>> {
+        dispatch!(self, backend => backend.get_agent_message_by_id(agent_id, message_id).await)
+    }
+
+    /// [`Store::get_agent_message_by_id`] plus the message's retention-pruned
+    /// heavy fields, both read from ONE WAL snapshot — the `agent.getMessageBlock`
+    /// read. The pairing matters: a sweep committing between a hydrated read
+    /// and a separate pruned-metadata read would report a `*_replay` row for a
+    /// block whose full body was just served (stamping a full body "pruned",
+    /// flags gone), and a side-row replacement between the reads could apply
+    /// the metadata to another content generation. Three indexed reads inside
+    /// the snapshot — the message row by primary key, the full-payload
+    /// hydration by `message_id`, and the pruned-kind metadata by `message_id`
+    /// (the last two only when the message exists) — at most ONE decoded
+    /// message. `None` when the id is unknown or belongs to a different agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_message_by_id_with_pruned(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<(AgentMessage, Vec<PrunedToolPayload>)>> {
+        dispatch!(self, backend => backend.get_agent_message_by_id_with_pruned(agent_id, message_id).await)
+    }
+
+    /// Count active, unsettled, and legacy-running delegated children.
+    /// Deliberately UNSCOPED by workspace — a Chief parent can delegate into
+    /// another workspace (`agent.delegate` cross-workspace), and
+    /// `parent_agent_id` is globally unique. One aggregate statement forced
+    /// through `idx_agent_parent`, so cost is O(this agent's children), never
+    /// O(workspace sessions). Retired children are inert and never count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn count_child_agents(&self, parent_agent_id: &AgentId) -> Result<ChildAgentCounts> {
+        dispatch!(self, backend => backend.count_child_agents(parent_agent_id).await)
+    }
+
+    /// List the summary rows (no message logs, no prompt/image payloads) of
+    /// every delegated child of `parent_agent_id`. Deliberately UNSCOPED by
+    /// workspace for the same reason as [`Store::count_child_agents`] —
+    /// delegation can cross workspaces and `parent_agent_id` is globally
+    /// unique. Forced through `idx_agent_parent`, so cost is O(this agent's
+    /// children). Used by the retire guard/cascade to walk the descendant
+    /// tree (§5.5).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_child_agent_summaries(
+        &self,
+        parent_agent_id: &AgentId,
+    ) -> Result<Vec<AgentSessionSummary>> {
+        dispatch!(self, backend => backend.list_child_agent_summaries(parent_agent_id).await)
+    }
+
+    /// Compatibility helper for callers that only need the legacy unsettled
+    /// count. New snapshot code uses [`Store::count_child_agents`] so both
+    /// counts come from one indexed aggregate statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn count_unsettled_child_agents(&self, parent_agent_id: &AgentId) -> Result<u64> {
+        dispatch!(self, backend => backend.count_unsettled_child_agents(parent_agent_id).await)
+    }
+
+    /// Total number of messages logged for an agent (`agent.getConversation`
+    /// `totalMessages`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn count_agent_messages(&self, agent_id: &AgentId) -> Result<i64> {
+        dispatch!(self, backend => backend.count_agent_messages(agent_id).await)
+    }
+
+    /// 0-based chronological (`seq` ascending) position of one message within
+    /// an agent's log — the `aroundMessageId` seek anchor for
+    /// `agent.getConversation` (PROTOCOL §5.5). Metadata-only: counts earlier
+    /// rows over the `UNIQUE(agent_id, seq)` index without fetching or
+    /// decoding any `content`. An unknown message id (or a row belonging to a
+    /// different agent) resolves to `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_message_index(
+        &self,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<i64>> {
+        dispatch!(self, backend => backend.get_agent_message_index(agent_id, message_id).await)
+    }
+
+    /// Read one offset window of an agent's messages in chronological (`seq`
+    /// ascending) order — the rows at positions `offset..offset+limit` counted
+    /// from the oldest message, matching a `start..end` window from the
+    /// service-layer pagination contract (`page_window`). Unlike
+    /// [`Store::get_agent_messages`], which hydrates the whole log before the
+    /// caller slices it, this selects and decodes only the requested page.
+    /// Out-of-range windows (offset at/past the end, or an empty log) return
+    /// an empty vec. Negative inputs are clamped to zero.
+    ///
+    /// This is the FULL-FIDELITY page read: externalized heavy bodies (0108)
+    /// are hydrated back. The default-slim conversation path must use
+    /// [`Store::get_agent_messages_page_as_stored`] instead — slimming a
+    /// hydrated page would decompress and materialize every multi-MB body
+    /// only to throw it away.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_messages_page(
+        &self,
+        agent_id: &AgentId,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<AgentMessage>> {
+        dispatch!(self, backend => backend.get_agent_messages_page(agent_id, offset, limit).await)
+    }
+
+    /// [`Store::get_agent_messages_page`] without 0108 payload hydration:
+    /// content is served AS STORED, so a block whose heavy body was
+    /// externalized carries the write-time slim preview +
+    /// `*Truncated`/`*Bytes` flags in the body's position. That stored
+    /// placeholder is byte-identical to what the serve-time slim projection
+    /// produces (`intent_core::slim_heavy_body`, shared transform), which
+    /// makes this the slim-projection page read: zero side-table access,
+    /// zero decompression, cost O(stored page bytes) no matter how many
+    /// multi-MB bodies the page's messages own. NOT for full-fidelity
+    /// serving — hydrated wire shapes come from
+    /// [`Store::get_agent_messages_page`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_messages_page_as_stored(
+        &self,
+        agent_id: &AgentId,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<AgentMessage>> {
+        dispatch!(self, backend => backend.get_agent_messages_page_as_stored(agent_id, offset, limit).await)
+    }
+
+    /// Bounded keyset read for progressive history. Admission includes the row
+    /// crossing the stored-byte budget, so no fetched/enriched suffix is thrown
+    /// away and even an oversized single message makes progress. At most eight
+    /// rows are materialized; no payload side-table bodies are hydrated.
+    /// Returns the trigger-maintained count from the same read snapshot, so an
+    /// append cannot land between the count and newest-row boundary. Reading
+    /// the count never scans the transcript, including on continuation batches.
+    ///
+    /// # Errors
+    /// Returns an error if the database read or row decoding fails.
+    pub async fn get_agent_history_batch(
+        &self,
+        agent_id: &AgentId,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<AgentMessage>, u64)> {
+        dispatch!(self, backend => backend.get_agent_history_batch(agent_id, before_seq, limit).await)
+    }
+
+    /// Read an agent's user-role messages as lightweight index items in
+    /// chronological (`seq` ascending) order — the unpaged
+    /// `agent.listUserMessages` projection (PROTOCOL §5.5). Equivalent to
+    /// [`Self::get_agent_user_message_index_page`] with no page bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation or a row decode
+    /// fails.
+    pub async fn get_agent_user_message_index(
+        &self,
+        agent_id: &AgentId,
+        preview_chars: usize,
+    ) -> Result<Vec<UserMessageIndexItem>> {
+        dispatch!(self, backend => backend.get_agent_user_message_index(agent_id, preview_chars).await)
+    }
+
+    /// Read an agent's user-role messages as lightweight index items in
+    /// chronological (`seq` ascending) order — the `agent.listUserMessages`
+    /// projection (PROTOCOL §5.5). Bounded cost by construction: user rows
+    /// are selected, their plain text extracted ([`MESSAGE_FTS_TEXT_SQL`],
+    /// the same expression the FTS index uses), and the preview truncated to
+    /// `preview_chars` characters (`SQLite` `substr` counts characters, so the
+    /// cut is char-boundary safe) all inside SQL — full `content` blobs are
+    /// never transferred out of the database or decoded. `metadata` is
+    /// projected inside SQL down to the classification fields
+    /// ([`project_user_message_index_metadata`]), so heavy keys such as an
+    /// event notification's `events` payload never leave the database
+    /// either (intent-hq/intent#8278).
+    ///
+    /// With a `page`, only the newest `page.limit` rows strictly older than
+    /// `page.before_seq` (all rows when `None`) are read, still returned
+    /// oldest→newest; [`UserMessageIndexPage::next_before_seq`] is the `seq`
+    /// of the oldest returned row when older rows remain.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation or a row decode
+    /// fails.
+    pub async fn get_agent_user_message_index_page(
+        &self,
+        agent_id: &AgentId,
+        preview_chars: usize,
+        page: Option<UserMessageIndexPageRequest>,
+    ) -> Result<UserMessageIndexPage> {
+        dispatch!(self, backend => backend.get_agent_user_message_index_page(agent_id, preview_chars, page).await)
+    }
+
+    /// Read the persisted image-thumbnail maps (0097) for the message ids in
+    /// `message_ids`, keyed by message id. Only rows with a non-NULL
+    /// `thumbnails` column appear in the result — the common all-text page
+    /// returns an empty map. One bounded SELECT sized by the page (slim reads
+    /// only; the full-fidelity read path never calls this). Each value is the
+    /// stored JSON map `{"<image ordinal>": {"data", "mimeType"}}`; a row
+    /// whose stored JSON fails to decode is skipped with a WARN (slim reads
+    /// then degrade to data-omitted flags, same as a legacy row).
+    ///
+    /// New (0108) maps live in `agent_message_payload` (`kind =
+    /// 'thumbnails'`); the LEFT JOIN keeps serving the legacy 0097 column for
+    /// pre-0108 rows, side-table value winning when both exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_agent_message_thumbnails(
+        &self,
+        agent_id: &AgentId,
+        message_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+        dispatch!(self, backend => backend.get_agent_message_thumbnails(agent_id, message_ids).await)
+    }
+
+    /// Atomically clear the agent's message log and reinsert `messages` under
+    /// fresh 0-based monotonic `seq` values. Row ids are minted here (`UUIDv7`)
+    /// so callers cannot smuggle stale ids across the swap; the returned
+    /// [`AgentMessage`]s carry the new id/`seq` pairing. Used by the FE's
+    /// edit-truncate transcript-mutation path (`agent.replaceMessages`,
+    /// PROTOCOL §5.5). Callers are expected to reject busy sessions before
+    /// invoking this (message-log mutations must not race an in-flight turn).
+    /// Both `agent_session` last-message preview columns (0066),
+    /// `last_message_role` (0070), and `last_message_id` (0088) are
+    /// recomputed from the replacement batch inside the same transaction
+    /// (NULL when the batch has no message of that role / no user/assistant
+    /// message).
+    /// Uses whole-transaction retry to eliminate `SQLITE_BUSY` (code 5) failures
+    /// during lock upgrade under concurrent load (STAB-7).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn replace_agent_messages(
+        &self,
+        agent_id: &AgentId,
+        messages: &[ReplaceMessage<'_>],
+    ) -> Result<Vec<AgentMessage>> {
+        dispatch!(self, backend => backend.replace_agent_messages(agent_id, messages).await)
+    }
+
+    /// Atomically drop every message of `agent_id` with `seq >= first_dropped_seq`
+    /// and leave the rest UNTOUCHED — ids, `seq`, and every
+    /// `agent_message_payload` side row (full-body, retention-pruned
+    /// `*_replay`, thumbnails) of the kept rows survive as stored. Used by the
+    /// `agent.editAndRegenerate` truncation, which keeps a prefix the store
+    /// already holds: reminting it through [`Store::replace_agent_messages`]
+    /// would re-extract the kept content from its hydrated form, and a block
+    /// the sweep has already compacted hydrates to its slim placeholder (the
+    /// `*_replay` row is not a full body), so re-extraction skipped it and the
+    /// cascade dropped the replay preview for good — the next recovery replay
+    /// then rendered the 2 KiB head instead of the marked middle-truncated
+    /// body, and `agent.getMessageBlock` lost its `*Pruned` evidence.
+    /// Returns the number of rows deleted. The dropped rows' side rows go with
+    /// them through the 0109 cascade trigger (`conversation_bytes` stays
+    /// balanced through the stats triggers), and the `agent_session`
+    /// last-message preview columns are recomputed from the surviving newest
+    /// user / assistant rows inside the same transaction (NULL when none is
+    /// left of that role). Callers are expected to reject busy sessions before
+    /// invoking this, like `replace_agent_messages`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn truncate_agent_messages_from(
+        &self,
+        agent_id: &AgentId,
+        first_dropped_seq: i64,
+    ) -> Result<usize> {
+        dispatch!(self, backend => backend.truncate_agent_messages_from(agent_id, first_dropped_seq).await)
+    }
+
+    /// Record an interrupted in-flight agent. Upserts: if a pending row exists
+    /// (daemon restarted before resumption), updates to the latest state. Returns
+    /// `true` if inserted/updated.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the upsert fails.
+    pub async fn insert_interrupted_agent(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        prev_status: &str,
+        interrupted_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.insert_interrupted_agent(agent_id, workspace_id, prev_status, interrupted_at).await)
+    }
+
+    /// Like [`insert_interrupted_agent`], but tags the row with a
+    /// machine-readable interruption `reason` (the `InterruptReason` wire
+    /// string). The wake-resume orchestrator enumerates only `system_suspend`
+    /// rows, so the sleep-induced enrollment path supplies `Some("system_suspend")`
+    /// while the daemon-restart / heal paths pass `None` (untouched by
+    /// auto-resume). The idempotent upsert refreshes the reason too, so a row
+    /// re-enrolled under a new reason carries the latest one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the upsert fails.
+    pub async fn insert_interrupted_agent_with_reason(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        prev_status: &str,
+        interrupted_at: &str,
+        reason: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.insert_interrupted_agent_with_reason(agent_id, workspace_id, prev_status, interrupted_at, reason).await)
+    }
+
+    /// List pending interrupted agents, joined with `agent_session` (name) and
+    /// workspace (title). Sessions deleted since interruption are excluded (INNER JOIN).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_interrupted_agents(&self) -> Result<Vec<InterruptedAgent>> {
+        dispatch!(self, backend => backend.list_interrupted_agents().await)
+    }
+
+    /// Get a single pending interrupted agent by ID. Returns None if not found or not pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn get_interrupted_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<InterruptedAgent>> {
+        dispatch!(self, backend => backend.get_interrupted_agent(agent_id).await)
+    }
+
+    /// Set the resolution (resumed|abandoned) for an interrupted agent. Returns
+    /// `true` if a pending row was updated, `false` if the agent was not found or
+    /// already resolved (caller should fail the operation).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn set_interrupted_resolution(
+        &self,
+        agent_id: &AgentId,
+        resolution: &str,
+        resolved_at: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_interrupted_resolution(agent_id, resolution, resolved_at).await)
+    }
+
+    /// Reset an interrupted agent row back to pending (resolution=NULL, `resolved_at=NULL`).
+    /// Used when a resume attempt claimed the row but failed post-claim, to restore
+    /// retryability. Returns `true` if a row was updated.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn reset_interrupted_resolution(&self, agent_id: &AgentId) -> Result<bool> {
+        dispatch!(self, backend => backend.reset_interrupted_resolution(agent_id).await)
+    }
+}
+
+impl crate::SqliteStore {
+    /// Rebuild the `agent_message_fts` full-text index (0074) and its
+    /// companion `agent_message_search_ctx` ranking-context table (0112)
+    /// from scratch: delete-all, then re-insert the extracted text /
+    /// denormalized context of every user/assistant `agent_message` row
+    /// keyed by its current rowid.
+    ///
+    /// Both tables are trigger-maintained on every message write, so this is
+    /// only needed after an operation that renumbers `agent_message`'s
+    /// implicit rowids — in practice the one-time activation `VACUUM` in
+    /// [`Store::activate_incremental_vacuum`] (`agent_message` has a TEXT
+    /// primary key, so `VACUUM` may reassign its rowids and silently desync
+    /// the rowid-keyed tables). Runs in one write transaction.
+    pub(crate) async fn rebuild_agent_message_fts(&self) -> Result<()> {
+        let pool = self.write_pool();
+        crate::with_write_txn_retry(|| async {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| Error::Internal(format!("fts rebuild begin failed: {e}")))?;
+            rebuild_agent_message_search(&mut tx).await?;
+            tx.commit()
+                .await
+                .map_err(|e| Error::Internal(format!("fts rebuild commit failed: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn search_agent_messages_fts(
+        &self,
+        match_expr: &str,
+        workspace_id: Option<&WorkspaceId>,
+        agent_id: Option<&str>,
+        role: Option<&str>,
+        prefer_workspace_id: Option<&WorkspaceId>,
+        limit: Option<i64>,
+    ) -> Result<Vec<MessageFtsMatch>> {
+        let sql =
+            search_messages_fts_sql(workspace_id.is_some(), agent_id.is_some(), role.is_some());
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(prefer_workspace_id.map(|w| w.0.as_str()))
+            .bind(PREFER_WORKSPACE_BOOST)
+            .bind(ARCHIVED_WORKSPACE_PENALTY)
+            .bind(match_expr);
+        if let Some(ws) = workspace_id {
+            query = query.bind(ws.0.as_str());
+        }
+        if let Some(agent) = agent_id {
+            query = query.bind(agent);
+        }
+        if let Some(role) = role {
+            query = query.bind(role);
+        }
+        let rows = query
+            .bind(limit.map_or(-1, |n| n.max(0)))
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("search agent messages failed: {e}")))?;
+        rows.iter()
+            .map(|row| {
+                let content: serde_json::Value =
+                    serde_json::from_str(&col::<String>(row, "content")?).map_err(|e| {
+                        Error::Internal(format!("decode message content failed: {e}"))
+                    })?;
+                Ok(MessageFtsMatch {
+                    message_id: col(row, "message_id")?,
+                    agent_id: col(row, "agent_id")?,
+                    workspace_id: col(row, "workspace_id")?,
+                    agent_name: col(row, "agent_name")?,
+                    role: col(row, "role")?,
+                    content,
+                    created_at: col(row, "created_at")?,
+                    rank: col(row, "adjusted_rank")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn append_agent_message(
+        &self,
+        agent_id: &AgentId,
+        role: &str,
+        content: &serde_json::Value,
+        created_at: &str,
+    ) -> Result<AgentMessage> {
+        let id = Uuid::now_v7().to_string();
+        self.append_agent_message_with_id(agent_id, &id, role, content, None, created_at)
+            .await
+    }
+
+    pub async fn append_agent_message_with_metadata(
+        &self,
+        agent_id: &AgentId,
+        role: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+    ) -> Result<AgentMessage> {
+        let id = Uuid::now_v7().to_string();
+        self.append_agent_message_with_id(agent_id, &id, role, content, metadata, created_at)
+            .await
+    }
+
+    pub async fn append_agent_message_with_id(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        role: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+    ) -> Result<AgentMessage> {
+        let origin = match role {
+            "assistant" => UsageMessageOrigin::Agent,
+            "user" => UsageMessageOrigin::Human,
+            _ => UsageMessageOrigin::Excluded,
+        };
+        self.append_agent_message_inner(
+            agent_id, id, role, content, metadata, created_at, false, origin,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn append_agent_message_with_provenance(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        role: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+        origin: UsageMessageOrigin,
+    ) -> Result<AgentMessage> {
+        self.append_agent_message_inner(
+            agent_id, id, role, content, metadata, created_at, false, origin,
+        )
+        .await
+    }
+
     pub async fn prestage_agent_message_payload(
         &self,
         agent_id: &AgentId,
@@ -5407,30 +7314,6 @@ impl Store {
         Ok(Some(slim))
     }
 
-    /// [`Store::append_agent_message_with_id`] for a turn that pre-staged its
-    /// heavy payloads via [`Store::prestage_agent_message_payload`] (0109,
-    /// intent-hq/intent#3884 part 2). `content` is the turn's final content
-    /// WITH the placeholder blocks returned by the prestage calls substituted
-    /// in: placeholder blocks extract nothing (their rows are already staged
-    /// under `id` and are adopted by the envelope INSERT), so this writes
-    /// only the delta — the slim content column plus any rows not staged
-    /// mid-turn (late heavy blocks, the thumbnails map). Staged rows the
-    /// final content no longer references (a block re-patched below the
-    /// threshold, or removed) are deleted in the same transaction — a stale
-    /// row would otherwise be spliced over the inline field on hydration. A
-    /// placeholder block with no staged row is logged and left as-is (the
-    /// heavy body is unrecoverable; reads serve the stored preview).
-    ///
-    /// The returned [`AgentMessage`] echoes `content` as passed (placeholders
-    /// included, image blocks stamped with their `width`/`height` like every
-    /// append); full-fidelity read paths hydrate the staged bodies back,
-    /// byte-identical to a one-shot append of the pre-extraction content.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if allocating the next `seq`, encoding the
-    /// message/metadata, reading the staged rows, or the insert transaction
-    /// fails.
     pub async fn append_agent_message_prestaged(
         &self,
         agent_id: &AgentId,
@@ -5451,17 +7334,6 @@ impl Store {
         .await
     }
 
-    /// Delete `message_id`'s pre-staged `agent_message_payload` rows after an
-    /// in-process turn failure (the envelope will never be appended). Guarded:
-    /// a no-op returning 0 when the owning `agent_message` row exists — a
-    /// persisted message's payload rows are only removed by its own delete
-    /// cascade. Rows staged by a turn the daemon died in (no chance to call
-    /// this) are reaped at [`Store::open_for_daemon`] instead. Returns the number of
-    /// rows deleted.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn delete_prestaged_agent_message_payloads(&self, message_id: &str) -> Result<u64> {
         Ok(sqlx::query(
             "DELETE FROM agent_message_payload WHERE message_id = ? \
@@ -5586,7 +7458,7 @@ impl Store {
             && stale_keys.is_empty()
             && origin == UsageMessageOrigin::Excluded
         {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(&agent_id.0)
                 .bind(seq)
@@ -5616,7 +7488,7 @@ impl Store {
                 let mut tx = pool.begin().await.map_err(|e| {
                     Error::Internal(format!("append agent message begin failed: {e}"))
                 })?;
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(id)
                     .bind(&agent_id.0)
                     .bind(seq)
@@ -5645,7 +7517,7 @@ impl Store {
                     })?;
                 }
                 if let (Some((_, value)), Some(update_sql)) = (&preview_update, &update_sql) {
-                    sqlx::query(update_sql)
+                    sqlx::query(sqlx::AssertSqlSafe(update_sql.as_str()))
                         .bind(value.as_str())
                         .bind(role)
                         .bind(id)
@@ -5703,13 +7575,24 @@ impl Store {
         })
     }
 
-    /// Read an agent's messages in chronological (`seq` ascending) order. When
-    /// `limit` is set, returns the most-recent `limit` messages (still ordered
-    /// oldest→newest), matching `agent.getConversation` (PROTOCOL §5.5).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn agent_has_assistant_message(&self, agent_id: &AgentId) -> Result<bool> {
+        let exists: i64 = sqlx::query_scalar(AGENT_HAS_ASSISTANT_MESSAGE_SQL)
+            .bind(&agent_id.0)
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("probe assistant message failed: {e}")))?;
+        Ok(exists != 0)
+    }
+
+    pub async fn agent_has_assistant_after_last_user(&self, agent_id: &AgentId) -> Result<bool> {
+        let exists: i64 = sqlx::query_scalar(AGENT_HAS_ASSISTANT_AFTER_LAST_USER_SQL)
+            .bind(&agent_id.0)
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("probe assistant after last user failed: {e}")))?;
+        Ok(exists != 0)
+    }
+
     pub async fn get_agent_messages(
         &self,
         agent_id: &AgentId,
@@ -5725,7 +7608,7 @@ impl Store {
             ),
         };
         let mut tx = self.begin_read_snapshot().await?;
-        let mut query = sqlx::query(&sql).bind(&agent_id.0);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&agent_id.0);
         if let Some(n) = limit {
             query = query.bind(n);
         }
@@ -5791,7 +7674,7 @@ impl Store {
                 crate::message_payload::KIND_TOOL_USE_INPUT,
                 crate::message_payload::KIND_TOOL_RESULT_OUTPUT
             );
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -5833,25 +7716,6 @@ impl Store {
         Ok(())
     }
 
-    /// Read an agent's whole log shaped for recovery replay (`history_xml`):
-    /// every externalized heavy body — full row or retention-pruned
-    /// `*_replay` row alike — is spliced in as the replay-preview block
-    /// contract (`intent_core::replay_preview`: the heavy field becomes the
-    /// middle-truncated preview string at `replay_chars`, plus the additive
-    /// `inputReplayOriginalChars` / `outputReplayOriginalChars` count), so a
-    /// block renders byte-identically whether or not the sweep has already
-    /// compacted it. Legacy inline-body blocks are returned as stored.
-    ///
-    /// Message SELECT and payload SELECT share one read snapshot like
-    /// [`Store::hydrate_message_payloads`]. Side rows are paged by rowid in
-    /// small batches and each full body is decoded → stringified → truncated
-    /// as soon as it is read, so at most one page of full bodies is ever
-    /// materialized at once — never the whole transcript's. Rows whose
-    /// message is missing from the log (0109 staged rows) are skipped.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_messages_for_replay(
         &self,
         agent_id: &AgentId,
@@ -5862,7 +7726,7 @@ impl Store {
             "SELECT {MESSAGE_COLUMNS} FROM agent_message WHERE agent_id = ? ORDER BY seq ASC"
         );
         let mut tx = self.begin_read_snapshot().await?;
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&agent_id.0)
             .fetch_all(&mut *tx)
             .await
@@ -5889,7 +7753,7 @@ impl Store {
         );
         let mut after_rowid: i64 = 0;
         loop {
-            let rows = sqlx::query(&page_sql)
+            let rows = sqlx::query(sqlx::AssertSqlSafe(page_sql.as_str()))
                 .bind(&agent_id.0)
                 .bind(after_rowid)
                 .bind(ROWS_PER_PAGE)
@@ -5943,33 +7807,6 @@ impl Store {
         Ok(messages)
     }
 
-    /// Tool-payload retention sweep (`agents.toolPayloadRetentionDays`):
-    /// compact every FULL-body side row (`tool_use_input` /
-    /// `tool_result_output`) whose owning `agent_message.created_at` sorts
-    /// before `cutoff_iso` (RFC 3339 UTC, lexicographic compare like every
-    /// other `created_at` cutoff) into its `*_replay` row — body decoded,
-    /// stringified and middle-truncated to `replay_chars` with the shared
-    /// `intent_core::replay_preview` helpers — and delete the full row.
-    /// The replay row body is the JSON object
-    /// `{"text": <preview>, "originalChars": <N>}`
-    /// ([`crate::message_payload::ReplayPreview`]), `encoding` none|zlib like
-    /// every other row; bodies already under the cap are converted too, so
-    /// every pruned block has the same shape. Returns the number of rows
-    /// compacted.
-    ///
-    /// Work is chunked (≤ 500 rows per scan + one write transaction per
-    /// chunk) so the sweep never holds the write lock for long; the CPU-bound
-    /// decode/truncate of a chunk runs on a blocking thread BEFORE its
-    /// transaction opens. The join on `agent_message` means 0109 staged rows
-    /// (no message row yet) and thumbnails rows are never touched. Delete +
-    /// insert inside one transaction keep the 0108/0109 `conversation_bytes`
-    /// triggers balanced, and a re-run finds nothing left to convert
-    /// (idempotent). A row whose message vanished between scan and write
-    /// (concurrent replace/delete) is skipped, never re-created.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn compact_tool_payloads_before(
         &self,
         cutoff_iso: &str,
@@ -5990,7 +7827,7 @@ impl Store {
         let mut total: u64 = 0;
         let mut after_rowid: i64 = 0;
         loop {
-            let rows = sqlx::query(&scan_sql)
+            let rows = sqlx::query(sqlx::AssertSqlSafe(scan_sql.as_str()))
                 .bind(after_rowid)
                 .bind(cutoff_iso)
                 .bind(CHUNK)
@@ -6155,18 +7992,6 @@ impl Store {
         Ok(pruned)
     }
 
-    /// The newest non-`system` message of an agent's log, hydrated as a
-    /// single row — the pending-questions tail anchor (PROTOCOL §5.5). Trailing
-    /// `system` rows are skipped inside SQL (a backwards walk over the
-    /// `UNIQUE(agent_id, seq)` index), so per-call cost is one statement and
-    /// at most ONE decoded message regardless of transcript size — the
-    /// service-layer alternative pages full rows (content blobs included)
-    /// back until it finds a non-system row. `None` when the log is empty or
-    /// all-system.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_last_non_system_message(
         &self,
         agent_id: &AgentId,
@@ -6176,7 +8001,7 @@ impl Store {
              WHERE agent_id = ? AND role != 'system' ORDER BY seq DESC LIMIT 1"
         );
         let mut tx = self.begin_read_snapshot().await?;
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&agent_id.0)
             .fetch_optional(&mut *tx)
             .await
@@ -6192,12 +8017,6 @@ impl Store {
         }
     }
 
-    /// Queue IDs whose user transcript rows already committed. Shutdown
-    /// recovery uses this narrow metadata projection to avoid replaying an
-    /// append whose acknowledgement was lost to cancellation.
-    ///
-    /// # Errors
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn persisted_queue_message_ids(
         &self,
         agent_id: &AgentId,
@@ -6214,15 +8033,6 @@ impl Store {
         .map_err(|e| Error::Internal(format!("read persisted queue message IDs failed: {e}")))
     }
 
-    /// One message of an agent's log by row id, hydrated as a single row —
-    /// the pending-questions marker resolver (PROTOCOL §5.5). One statement
-    /// over the primary key, at most ONE decoded message regardless of
-    /// transcript size. `None` when the id is unknown or belongs to a
-    /// different agent.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_message_by_id(
         &self,
         agent_id: &AgentId,
@@ -6232,21 +8042,6 @@ impl Store {
         Self::get_agent_message_by_id_in(&mut tx, agent_id, message_id).await
     }
 
-    /// [`Store::get_agent_message_by_id`] plus the message's retention-pruned
-    /// heavy fields, both read from ONE WAL snapshot — the `agent.getMessageBlock`
-    /// read. The pairing matters: a sweep committing between a hydrated read
-    /// and a separate pruned-metadata read would report a `*_replay` row for a
-    /// block whose full body was just served (stamping a full body "pruned",
-    /// flags gone), and a side-row replacement between the reads could apply
-    /// the metadata to another content generation. Three indexed reads inside
-    /// the snapshot — the message row by primary key, the full-payload
-    /// hydration by `message_id`, and the pruned-kind metadata by `message_id`
-    /// (the last two only when the message exists) — at most ONE decoded
-    /// message. `None` when the id is unknown or belongs to a different agent.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_message_by_id_with_pruned(
         &self,
         agent_id: &AgentId,
@@ -6269,7 +8064,7 @@ impl Store {
     ) -> Result<Option<AgentMessage>> {
         let sql =
             format!("SELECT {MESSAGE_COLUMNS} FROM agent_message WHERE agent_id = ? AND id = ?");
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&agent_id.0)
             .bind(message_id)
             .fetch_optional(&mut **tx)
@@ -6286,16 +8081,6 @@ impl Store {
         }
     }
 
-    /// Count active, unsettled, and legacy-running delegated children.
-    /// Deliberately UNSCOPED by workspace — a Chief parent can delegate into
-    /// another workspace (`agent.delegate` cross-workspace), and
-    /// `parent_agent_id` is globally unique. One aggregate statement forced
-    /// through `idx_agent_parent`, so cost is O(this agent's children), never
-    /// O(workspace sessions).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn count_child_agents(&self, parent_agent_id: &AgentId) -> Result<ChildAgentCounts> {
         let terminal = [
             AgentStatus::Completed,
@@ -6323,7 +8108,7 @@ impl Store {
                COALESCE(SUM(CASE WHEN status IN (?4, ?5, ?6, ?7) \
                                  THEN 1 ELSE 0 END), 0) AS running \
              FROM agent_session INDEXED BY idx_agent_parent \
-             WHERE parent_agent_id = ?8",
+             WHERE parent_agent_id = ?8 AND retired_at IS NULL",
         )
         .bind(&terminal[0])
         .bind(&terminal[1])
@@ -6343,26 +8128,15 @@ impl Store {
         })
     }
 
-    /// List the summary rows (no message logs, no prompt/image payloads) of
-    /// every delegated child of `parent_agent_id`. Deliberately UNSCOPED by
-    /// workspace for the same reason as [`Store::count_child_agents`] —
-    /// delegation can cross workspaces and `parent_agent_id` is globally
-    /// unique. Forced through `idx_agent_parent`, so cost is O(this agent's
-    /// children). Used by the retire guard/cascade to walk the descendant
-    /// tree (§5.5).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_child_agent_summaries(
         &self,
         parent_agent_id: &AgentId,
-    ) -> Result<Vec<AgentSession>> {
+    ) -> Result<Vec<AgentSessionSummary>> {
         let sql = format!(
             "SELECT {SESSION_SUMMARY_COLUMNS} FROM agent_session INDEXED BY idx_agent_parent \
              WHERE parent_agent_id = ? ORDER BY created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&parent_agent_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -6370,23 +8144,10 @@ impl Store {
         rows.iter().map(map_session_summary_row).collect()
     }
 
-    /// Compatibility helper for callers that only need the legacy unsettled
-    /// count. New snapshot code uses [`Store::count_child_agents`] so both
-    /// counts come from one indexed aggregate statement.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn count_unsettled_child_agents(&self, parent_agent_id: &AgentId) -> Result<u64> {
         Ok(self.count_child_agents(parent_agent_id).await?.unsettled)
     }
 
-    /// Total number of messages logged for an agent (`agent.getConversation`
-    /// `totalMessages`).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn count_agent_messages(&self, agent_id: &AgentId) -> Result<i64> {
         let n: i64 = sqlx::query("SELECT COUNT(*) AS n FROM agent_message WHERE agent_id = ?")
             .bind(&agent_id.0)
@@ -6397,16 +8158,6 @@ impl Store {
         Ok(n)
     }
 
-    /// 0-based chronological (`seq` ascending) position of one message within
-    /// an agent's log — the `aroundMessageId` seek anchor for
-    /// `agent.getConversation` (PROTOCOL §5.5). Metadata-only: counts earlier
-    /// rows over the `UNIQUE(agent_id, seq)` index without fetching or
-    /// decoding any `content`. An unknown message id (or a row belonging to a
-    /// different agent) resolves to `None`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_message_index(
         &self,
         agent_id: &AgentId,
@@ -6425,24 +8176,6 @@ impl Store {
         Ok(row.map(|r| r.get::<i64, _>("idx")))
     }
 
-    /// Read one offset window of an agent's messages in chronological (`seq`
-    /// ascending) order — the rows at positions `offset..offset+limit` counted
-    /// from the oldest message, matching a `start..end` window from the
-    /// service-layer pagination contract (`page_window`). Unlike
-    /// [`Store::get_agent_messages`], which hydrates the whole log before the
-    /// caller slices it, this selects and decodes only the requested page.
-    /// Out-of-range windows (offset at/past the end, or an empty log) return
-    /// an empty vec. Negative inputs are clamped to zero.
-    ///
-    /// This is the FULL-FIDELITY page read: externalized heavy bodies (0108)
-    /// are hydrated back. The default-slim conversation path must use
-    /// [`Store::get_agent_messages_page_as_stored`] instead — slimming a
-    /// hydrated page would decompress and materialize every multi-MB body
-    /// only to throw it away.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_messages_page(
         &self,
         agent_id: &AgentId,
@@ -6457,21 +8190,6 @@ impl Store {
         Ok(messages)
     }
 
-    /// [`Store::get_agent_messages_page`] without 0108 payload hydration:
-    /// content is served AS STORED, so a block whose heavy body was
-    /// externalized carries the write-time slim preview +
-    /// `*Truncated`/`*Bytes` flags in the body's position. That stored
-    /// placeholder is byte-identical to what the serve-time slim projection
-    /// produces (`intent_core::slim_heavy_body`, shared transform), which
-    /// makes this the slim-projection page read: zero side-table access,
-    /// zero decompression, cost O(stored page bytes) no matter how many
-    /// multi-MB bodies the page's messages own. NOT for full-fidelity
-    /// serving — hydrated wire shapes come from
-    /// [`Store::get_agent_messages_page`].
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_messages_page_as_stored(
         &self,
         agent_id: &AgentId,
@@ -6487,16 +8205,6 @@ impl Store {
         rows.iter().map(map_message_row).collect::<Result<_>>()
     }
 
-    /// Bounded keyset read for progressive history. Admission includes the row
-    /// crossing the stored-byte budget, so no fetched/enriched suffix is thrown
-    /// away and even an oversized single message makes progress. At most eight
-    /// rows are materialized; no payload side-table bodies are hydrated.
-    /// Returns the trigger-maintained count from the same read snapshot, so an
-    /// append cannot land between the count and newest-row boundary. Reading
-    /// the count never scans the transcript, including on continuation batches.
-    ///
-    /// # Errors
-    /// Returns an error if the database read or row decoding fails.
     pub async fn get_agent_history_batch(
         &self,
         agent_id: &AgentId,
@@ -6523,7 +8231,7 @@ impl Store {
              SELECT {MESSAGE_COLUMNS} FROM bounded \
              WHERE COALESCE(preceding_bytes, 0) < ? ORDER BY seq DESC"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(agent_id.as_str())
             .bind(before_seq.unwrap_or(i64::MAX))
             .bind(i64::try_from(limit.clamp(1, 8)).unwrap_or(8))
@@ -6549,7 +8257,7 @@ impl Store {
             "SELECT {MESSAGE_COLUMNS} FROM agent_message WHERE agent_id = ? \
              ORDER BY seq ASC LIMIT ? OFFSET ?"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&agent_id.0)
             .bind(limit.max(0))
             .bind(offset.max(0))
@@ -6558,28 +8266,35 @@ impl Store {
             .map_err(|e| Error::Internal(format!("get agent messages page failed: {e}")))
     }
 
-    /// Read an agent's user-role messages as lightweight index items in
-    /// chronological (`seq` ascending) order — the `agent.listUserMessages`
-    /// projection (PROTOCOL §5.5). Bounded cost by construction: user rows
-    /// are selected, their plain text extracted ([`MESSAGE_FTS_TEXT_SQL`],
-    /// the same expression the FTS index uses), and the preview truncated to
-    /// `preview_chars` characters (`SQLite` `substr` counts characters, so the
-    /// cut is char-boundary safe) all inside SQL — full `content` blobs are
-    /// never transferred out of the database or decoded. `metadata` is
-    /// passed through verbatim when present.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation or a row decode
-    /// fails.
     pub async fn get_agent_user_message_index(
         &self,
         agent_id: &AgentId,
         preview_chars: usize,
     ) -> Result<Vec<UserMessageIndexItem>> {
+        Ok(self
+            .get_agent_user_message_index_page(agent_id, preview_chars, None)
+            .await?
+            .items)
+    }
+
+    pub async fn get_agent_user_message_index_page(
+        &self,
+        agent_id: &AgentId,
+        preview_chars: usize,
+        page: Option<UserMessageIndexPageRequest>,
+    ) -> Result<UserMessageIndexPage> {
+        let metadata_sql = user_message_index_metadata_sql();
+        let (before_sql, order_sql) = match page {
+            Some(UserMessageIndexPageRequest {
+                before_seq: Some(_),
+                ..
+            }) => ("AND m.seq < ?", "ORDER BY m.seq DESC LIMIT ?"),
+            Some(_) => ("", "ORDER BY m.seq DESC LIMIT ?"),
+            None => ("", "ORDER BY m.seq ASC"),
+        };
         let sql = format!(
-            "SELECT m.id, substr({MESSAGE_FTS_TEXT_SQL}, 1, ?) AS preview, \
-                    m.metadata, m.created_at, \
+            "SELECT m.id, m.seq, substr({MESSAGE_FTS_TEXT_SQL}, 1, ?) AS preview, \
+                    {metadata_sql} AS metadata, m.created_at, \
                     (COALESCE(json_extract(m.metadata, '$.type') = 'pr_monitor_wake' \
                       AND (json_type(m.metadata, '$.resource') IS NOT NULL \
                         OR json_type(m.metadata, '$.availability') IS NOT NULL), 0) \
@@ -6590,50 +8305,60 @@ impl Store {
                            OR json_type(m.content, block.fullkey || '.messageMetadata.availability') IS NOT NULL)\
                      ) ELSE 0 END) AS qualified_monitor \
              FROM agent_message m \
-             WHERE m.agent_id = ? AND m.role = 'user' ORDER BY m.seq ASC"
+             WHERE m.agent_id = ? AND m.role = 'user' {before_sql} {order_sql}"
         );
-        let rows = sqlx::query(&sql)
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(i64::try_from(preview_chars).unwrap_or(i64::MAX))
-            .bind(&agent_id.0)
+            .bind(&agent_id.0);
+        if let Some(page) = page {
+            if let Some(before_seq) = page.before_seq {
+                query = query.bind(before_seq);
+            }
+            // One extra row tells whether older history remains.
+            query = query.bind(i64::try_from(page.limit).unwrap_or(i64::MAX - 1) + 1);
+        }
+        let rows = query
             .fetch_all(self.read_pool())
             .await
             .map_err(|e| Error::Internal(format!("get agent user message index failed: {e}")))?;
-        rows.iter()
-            .map(|row| {
-                let metadata: Option<serde_json::Value> =
-                    match col::<Option<String>>(row, "metadata")? {
-                        Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| {
-                            Error::Internal(format!("decode message metadata failed: {e}"))
-                        })?),
-                        None => None,
-                    };
-                Ok(UserMessageIndexItem {
-                    qualified_monitor: col(row, "qualified_monitor")?,
-                    id: col(row, "id")?,
-                    preview: col::<Option<String>>(row, "preview")?.unwrap_or_default(),
-                    metadata,
-                    created_at: col(row, "created_at")?,
-                })
-            })
-            .collect()
+        let mut items = Vec::with_capacity(rows.len());
+        let mut seqs = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let metadata = match col::<Option<String>>(row, "metadata")? {
+                Some(raw) => {
+                    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                        Error::Internal(format!("decode message metadata failed: {e}"))
+                    })?;
+                    project_user_message_index_metadata(&value)
+                }
+                None => None,
+            };
+            let seq = col::<i64>(row, "seq")?;
+            seqs.push(seq);
+            items.push(UserMessageIndexItem {
+                qualified_monitor: col(row, "qualified_monitor")?,
+                seq,
+                id: col(row, "id")?,
+                preview: col::<Option<String>>(row, "preview")?.unwrap_or_default(),
+                metadata,
+                created_at: col(row, "created_at")?,
+            });
+        }
+        let mut next_before_seq = None;
+        if let Some(page) = page {
+            if items.len() > page.limit {
+                items.truncate(page.limit);
+                seqs.truncate(page.limit);
+                next_before_seq = seqs.last().copied();
+            }
+            items.reverse();
+        }
+        Ok(UserMessageIndexPage {
+            items,
+            next_before_seq,
+        })
     }
 
-    /// Read the persisted image-thumbnail maps (0097) for the message ids in
-    /// `message_ids`, keyed by message id. Only rows with a non-NULL
-    /// `thumbnails` column appear in the result — the common all-text page
-    /// returns an empty map. One bounded SELECT sized by the page (slim reads
-    /// only; the full-fidelity read path never calls this). Each value is the
-    /// stored JSON map `{"<image ordinal>": {"data", "mimeType"}}`; a row
-    /// whose stored JSON fails to decode is skipped with a WARN (slim reads
-    /// then degrade to data-omitted flags, same as a legacy row).
-    ///
-    /// New (0108) maps live in `agent_message_payload` (`kind =
-    /// 'thumbnails'`); the LEFT JOIN keeps serving the legacy 0097 column for
-    /// pre-0108 rows, side-table value winning when both exist.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_agent_message_thumbnails(
         &self,
         agent_id: &AgentId,
@@ -6651,7 +8376,7 @@ impl Store {
                AND m.id IN ({placeholders})",
             crate::message_payload::KIND_THUMBNAILS
         );
-        let mut query = sqlx::query(&sql).bind(&agent_id.0);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&agent_id.0);
         for id in message_ids {
             query = query.bind(id);
         }
@@ -6687,24 +8412,6 @@ impl Store {
         Ok(map)
     }
 
-    /// Atomically clear the agent's message log and reinsert `messages` under
-    /// fresh 0-based monotonic `seq` values. Row ids are minted here (`UUIDv7`)
-    /// so callers cannot smuggle stale ids across the swap; the returned
-    /// [`AgentMessage`]s carry the new id/`seq` pairing. Used by the FE's
-    /// edit-truncate transcript-mutation path (`agent.replaceMessages`,
-    /// PROTOCOL §5.5). Callers are expected to reject busy sessions before
-    /// invoking this (message-log mutations must not race an in-flight turn).
-    /// Both `agent_session` last-message preview columns (0066),
-    /// `last_message_role` (0070), and `last_message_id` (0088) are
-    /// recomputed from the replacement batch inside the same transaction
-    /// (NULL when the batch has no message of that role / no user/assistant
-    /// message).
-    /// Uses whole-transaction retry to eliminate `SQLITE_BUSY` (code 5) failures
-    /// during lock upgrade under concurrent load (STAB-7).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn replace_agent_messages(
         &self,
         agent_id: &AgentId,
@@ -6899,7 +8606,7 @@ impl Store {
                         _ => Some("excluded"),
                     }
                 };
-                sqlx::query(&insert_sql)
+                sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()))
                     .bind(&id)
                     .bind(&agent_id.0)
                     .bind(seq)
@@ -6964,29 +8671,6 @@ impl Store {
         .await
     }
 
-    /// Atomically drop every message of `agent_id` with `seq >= first_dropped_seq`
-    /// and leave the rest UNTOUCHED — ids, `seq`, and every
-    /// `agent_message_payload` side row (full-body, retention-pruned
-    /// `*_replay`, thumbnails) of the kept rows survive as stored. Used by the
-    /// `agent.editAndRegenerate` truncation, which keeps a prefix the store
-    /// already holds: reminting it through [`Store::replace_agent_messages`]
-    /// would re-extract the kept content from its hydrated form, and a block
-    /// the sweep has already compacted hydrates to its slim placeholder (the
-    /// `*_replay` row is not a full body), so re-extraction skipped it and the
-    /// cascade dropped the replay preview for good — the next recovery replay
-    /// then rendered the 2 KiB head instead of the marked middle-truncated
-    /// body, and `agent.getMessageBlock` lost its `*Pruned` evidence.
-    /// Returns the number of rows deleted. The dropped rows' side rows go with
-    /// them through the 0109 cascade trigger (`conversation_bytes` stays
-    /// balanced through the stats triggers), and the `agent_session`
-    /// last-message preview columns are recomputed from the surviving newest
-    /// user / assistant rows inside the same transaction (NULL when none is
-    /// left of that role). Callers are expected to reject busy sessions before
-    /// invoking this, like `replace_agent_messages`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn truncate_agent_messages_from(
         &self,
         agent_id: &AgentId,
@@ -7048,7 +8732,7 @@ impl Store {
             // body — no payload hydration needed here.
             let mut newest: Vec<AgentMessage> = Vec::with_capacity(2);
             for role in ["assistant", "user"] {
-                let row = sqlx::query(&newest_of_role_sql)
+                let row = sqlx::query(sqlx::AssertSqlSafe(newest_of_role_sql.as_str()))
                     .bind(&agent_id.0)
                     .bind(role)
                     .fetch_optional(&mut *tx)
@@ -7098,13 +8782,6 @@ impl Store {
         .await
     }
 
-    /// Record an interrupted in-flight agent. Upserts: if a pending row exists
-    /// (daemon restarted before resumption), updates to the latest state. Returns
-    /// `true` if inserted/updated.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the upsert fails.
     pub async fn insert_interrupted_agent(
         &self,
         agent_id: &AgentId,
@@ -7122,17 +8799,6 @@ impl Store {
         .await
     }
 
-    /// Like [`insert_interrupted_agent`], but tags the row with a
-    /// machine-readable interruption `reason` (the `InterruptReason` wire
-    /// string). The wake-resume orchestrator enumerates only `system_suspend`
-    /// rows, so the sleep-induced enrollment path supplies `Some("system_suspend")`
-    /// while the daemon-restart / heal paths pass `None` (untouched by
-    /// auto-resume). The idempotent upsert refreshes the reason too, so a row
-    /// re-enrolled under a new reason carries the latest one.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the upsert fails.
     pub async fn insert_interrupted_agent_with_reason(
         &self,
         agent_id: &AgentId,
@@ -7162,12 +8828,6 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
-    /// List pending interrupted agents, joined with `agent_session` (name) and
-    /// workspace (title). Sessions deleted since interruption are excluded (INNER JOIN).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_interrupted_agents(&self) -> Result<Vec<InterruptedAgent>> {
         let sql = "SELECT ia.agent_id, ia.workspace_id, ia.prev_status, ia.interrupted_at, \
                           ia.reason, ag.name AS agent_name, w.title AS workspace_name \
@@ -7194,11 +8854,6 @@ impl Store {
             .collect()
     }
 
-    /// Get a single pending interrupted agent by ID. Returns None if not found or not pending.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn get_interrupted_agent(
         &self,
         agent_id: &AgentId,
@@ -7228,13 +8883,6 @@ impl Store {
         }
     }
 
-    /// Set the resolution (resumed|abandoned) for an interrupted agent. Returns
-    /// `true` if a pending row was updated, `false` if the agent was not found or
-    /// already resolved (caller should fail the operation).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn set_interrupted_resolution(
         &self,
         agent_id: &AgentId,
@@ -7253,13 +8901,6 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Reset an interrupted agent row back to pending (resolution=NULL, `resolved_at=NULL`).
-    /// Used when a resume attempt claimed the row but failed post-claim, to restore
-    /// retryability. Returns `true` if a row was updated.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn reset_interrupted_resolution(&self, agent_id: &AgentId) -> Result<bool> {
         let sql = "UPDATE interrupted_agent SET resolution = 'pending', resolved_at = NULL \
                    WHERE agent_id = ?";
@@ -7284,17 +8925,153 @@ pub struct ReplaceMessage<'a> {
 
 /// One row of the `agent.listUserMessages` index
 /// ([`Store::get_agent_user_message_index`]): the message id, a bounded
-/// plain-text preview, the verbatim metadata (when present), and the
-/// creation timestamp — never the full content blob.
+/// plain-text preview, the projected classification metadata
+/// ([`project_user_message_index_metadata`], when any field survives), and
+/// the creation timestamp — never the full content blob.
 #[derive(Debug, Clone)]
 pub struct UserMessageIndexItem {
     /// Whole-envelope classification only, never authorization. Kept internal
     /// to Store consumers; public index DTOs must not serialize this field.
     pub qualified_monitor: bool,
+    /// The row's transcript `seq`: the cursor a byte-trimmed page resumes
+    /// below (`agent.listUserMessages` `nextToken`).
+    pub seq: i64,
     pub id: String,
     pub preview: String,
     pub metadata: Option<serde_json::Value>,
     pub created_at: String,
+}
+
+/// A page bound for [`Store::get_agent_user_message_index_page`]: the newest
+/// `limit` user rows whose `seq` is strictly below `before_seq` (no bound
+/// when `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserMessageIndexPageRequest {
+    pub limit: usize,
+    pub before_seq: Option<i64>,
+}
+
+/// The result of [`Store::get_agent_user_message_index_page`]: the items
+/// oldest→newest and, when a paged read left older rows unread, the `seq`
+/// to pass as the next page's `before_seq`.
+#[derive(Debug, Clone)]
+pub struct UserMessageIndexPage {
+    pub items: Vec<UserMessageIndexItem>,
+    pub next_before_seq: Option<i64>,
+}
+
+/// Top-level string metadata fields `agent.listUserMessages` serves: the
+/// authorship markers clients use to tell human rows from automated ones
+/// (PROTOCOL §5.5).
+const USER_MESSAGE_INDEX_STRING_KEYS: [&str; 4] =
+    ["type", "source", "fromAgentId", "fromPrincipalId"];
+
+/// `queueInfo` sub-fields `agent.listUserMessages` serves, with the JSON
+/// type each must have: the dequeue-wait note markers clients strip from
+/// previews.
+const USER_MESSAGE_INDEX_QUEUE_INFO_KEYS: [(&str, IndexValueKind); 3] = [
+    ("queuedAt", IndexValueKind::String),
+    ("waitedMs", IndexValueKind::Number),
+    ("batchId", IndexValueKind::String),
+];
+
+#[derive(Debug, Clone, Copy)]
+enum IndexValueKind {
+    String,
+    Number,
+}
+
+impl IndexValueKind {
+    fn admits(self, value: &serde_json::Value) -> bool {
+        match self {
+            Self::String => value.is_string(),
+            Self::Number => value.is_number(),
+        }
+    }
+
+    fn sql_types(self) -> &'static str {
+        match self {
+            Self::String => "('text')",
+            Self::Number => "('integer','real')",
+        }
+    }
+}
+
+/// Project persisted user-row metadata down to what `agent.listUserMessages`
+/// serves (PROTOCOL §5.5, intent-hq/intent#8278): the string-valued `type`,
+/// `source`, `fromAgentId` and `fromPrincipalId`, plus `queueInfo` narrowed
+/// to a string `queuedAt`, a numeric `waitedMs` and a string `batchId`.
+/// Every other key — notably an event notification's `events` payload — is
+/// dropped. `None` when nothing survives (including non-object metadata).
+#[must_use]
+pub fn project_user_message_index_metadata(
+    metadata: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let source = metadata.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in USER_MESSAGE_INDEX_STRING_KEYS {
+        if let Some(value) = source.get(key).filter(|v| v.is_string()) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(queue_info) = source
+        .get("queueInfo")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut projected = serde_json::Map::new();
+        for (key, kind) in USER_MESSAGE_INDEX_QUEUE_INFO_KEYS {
+            if let Some(value) = queue_info.get(key).filter(|v| kind.admits(v)) {
+                projected.insert(key.to_string(), value.clone());
+            }
+        }
+        if !projected.is_empty() {
+            out.insert(
+                "queueInfo".to_string(),
+                serde_json::Value::Object(projected),
+            );
+        }
+    }
+    (!out.is_empty()).then_some(serde_json::Value::Object(out))
+}
+
+/// SQL expression pre-trimming `m.metadata` to the same fields as
+/// [`project_user_message_index_metadata`], so only the small projection
+/// leaves `SQLite`. Absent fields come out as JSON `null`; the Rust
+/// projection then drops them, so it stays the single source of truth.
+fn user_message_index_metadata_sql() -> String {
+    let field = |path: &str, types: &str| {
+        format!(
+            "CASE WHEN json_type(m.metadata, '{path}') IN {types} \
+             THEN json_extract(m.metadata, '{path}') END"
+        )
+    };
+    let mut args: Vec<String> = USER_MESSAGE_INDEX_STRING_KEYS
+        .iter()
+        .map(|key| {
+            format!(
+                "'{key}', {}",
+                field(&format!("$.{key}"), IndexValueKind::String.sql_types())
+            )
+        })
+        .collect();
+    let queue_args: Vec<String> = USER_MESSAGE_INDEX_QUEUE_INFO_KEYS
+        .iter()
+        .map(|(key, kind)| {
+            format!(
+                "'{key}', {}",
+                field(&format!("$.queueInfo.{key}"), kind.sql_types())
+            )
+        })
+        .collect();
+    args.push(format!(
+        "'queueInfo', CASE WHEN json_type(m.metadata, '$.queueInfo') = 'object' \
+         THEN json_object({}) END",
+        queue_args.join(", ")
+    ));
+    format!(
+        "CASE WHEN m.metadata IS NULL THEN NULL ELSE json_object({}) END",
+        args.join(", ")
+    )
 }
 
 fn map_message_row(row: &SqliteRow) -> Result<AgentMessage> {
@@ -7400,7 +9177,7 @@ mod tests {
                 ),
             ),
         ] {
-            let details: Vec<String> = sqlx::query(&sql)
+            let details: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind("ws-plan")
                 .fetch_all(store.read_pool())
                 .await
@@ -7478,7 +9255,7 @@ mod tests {
         }
         for (label, sql, bind) in statements {
             let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
-            let mut plan = sqlx::query(&plan_sql).bind("ws-plan");
+            let mut plan = sqlx::query(sqlx::AssertSqlSafe(plan_sql.as_str())).bind("ws-plan");
             if let Some(bind) = &bind {
                 plan = plan.bind(bind);
             }
@@ -7712,7 +9489,7 @@ mod tests {
             parent_agent_id: None,
             orphaned_only: false,
         };
-        let ids = |rows: &[AgentSession]| -> std::collections::BTreeSet<String> {
+        let ids = |rows: &[AgentSessionSummary]| -> std::collections::BTreeSet<String> {
             rows.iter().map(|s| s.id.0.clone()).collect()
         };
         let orphan_rows = store
@@ -8011,8 +9788,8 @@ mod tests {
         ] {
             let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
             let bytecode_sql = format!("EXPLAIN {sql}");
-            let mut plan = sqlx::query(&plan_sql);
-            let mut bytecode = sqlx::query(&bytecode_sql);
+            let mut plan = sqlx::query(sqlx::AssertSqlSafe(plan_sql.as_str()));
+            let mut bytecode = sqlx::query(sqlx::AssertSqlSafe(bytecode_sql.as_str()));
             if bind {
                 plan = plan.bind("ws-plan");
                 bytecode = bytecode.bind("ws-plan");
@@ -8076,19 +9853,20 @@ mod tests {
             .replace("'$.lastSeenMessageId'", "'$.lastSeenMessageId')");
         assert_ne!(control_sql, unread_workspaces_batch_sql());
         let control_bytecode_sql = format!("EXPLAIN {control_sql}");
-        let ops: Vec<(String, i64, i64)> = sqlx::query(&control_bytecode_sql)
-            .fetch_all(store.read_pool())
-            .await
-            .expect("explain control bytecode")
-            .iter()
-            .map(|row| {
-                (
-                    row.get::<String, _>("opcode"),
-                    row.get::<i64, _>("p1"),
-                    row.get::<i64, _>("p2"),
-                )
-            })
-            .collect();
+        let ops: Vec<(String, i64, i64)> =
+            sqlx::query(sqlx::AssertSqlSafe(control_bytecode_sql.as_str()))
+                .fetch_all(store.read_pool())
+                .await
+                .expect("explain control bytecode")
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<String, _>("opcode"),
+                        row.get::<i64, _>("p1"),
+                        row.get::<i64, _>("p2"),
+                    )
+                })
+                .collect();
         let opcodes: Vec<&str> = ops.iter().map(|(op, _, _)| op.as_str()).collect();
         assert!(
             opcodes.contains(&"Function"),
@@ -8307,7 +10085,10 @@ mod tests {
                     .expect("set mute"),
                 changed
             );
-            let stored = store.get_agent_session(&agent).await.expect("reload");
+            let stored = store
+                .get_agent_session_with_transcript(&agent)
+                .await
+                .expect("reload");
             assert_eq!(stored.notifications_muted, muted);
             assert_eq!(
                 stored.updated_at, old,
@@ -8324,7 +10105,10 @@ mod tests {
                 .await,
             Err(Error::NotFound(_))
         ));
-        let stored = store.get_agent_session(&agent).await.expect("reload");
+        let stored = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .expect("reload");
         assert!(!stored.notifications_muted);
         assert_eq!(stored.updated_at, old);
     }
@@ -8345,7 +10129,10 @@ mod tests {
         let agent = AgentId("agent-muted-race".to_string());
         seed_unread_top_level_session(&store, &ws, &agent, &ts).await;
 
-        let stale = store.get_agent_session(&agent).await.expect("load session");
+        let stale = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .expect("load session");
         assert!(!stale.notifications_muted);
 
         assert!(store
@@ -8366,7 +10153,10 @@ mod tests {
             .update_agent_session(&ws, &stale)
             .await
             .expect("stale full-row update");
-        let after = store.get_agent_session(&agent).await.expect("reload");
+        let after = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .expect("reload");
         assert!(
             after.notifications_muted,
             "full-row update must not clobber notifications_muted"
@@ -8378,7 +10168,7 @@ mod tests {
             .expect("unmute"));
         assert!(
             !store
-                .get_agent_session(&agent)
+                .get_agent_session_with_transcript(&agent)
                 .await
                 .expect("reload")
                 .notifications_muted
@@ -8389,6 +10179,95 @@ mod tests {
                 .await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    /// `set_agent_pinned` (0180) follows the mute contract: it reports whether
+    /// the flag changed, never advances the activity timestamp, is scoped to
+    /// the workspace, and a stale full-row `update_agent_session` carrying the
+    /// pre-toggle flag leaves the persisted pin untouched. An explicit patch in
+    /// a mixed update writes it alongside the row.
+    #[tokio::test]
+    async fn pinned_is_a_preference_that_survives_stale_full_row_update() {
+        let tmp = TempDb::new("test-agent-pinned");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ws = WorkspaceId("ws-pinned".to_string());
+        insert_test_workspace(&store, &ws).await;
+        let agent = AgentId("agent-pinned".to_string());
+        let old = "2020-01-01T00:00:00.000Z";
+        seed_unread_top_level_session(&store, &ws, &agent, old).await;
+
+        let stale = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .expect("load session");
+        assert!(!stale.pinned, "new sessions are unpinned");
+
+        for (pinned, changed) in [(true, true), (true, false)] {
+            assert_eq!(
+                store
+                    .set_agent_pinned(&ws, &agent, pinned)
+                    .await
+                    .expect("set pinned"),
+                changed
+            );
+            let stored = store
+                .get_agent_session_with_transcript(&agent)
+                .await
+                .expect("reload");
+            assert!(stored.pinned);
+            assert_eq!(stored.updated_at, old, "a pin is not agent activity");
+        }
+
+        store
+            .update_agent_session(&ws, &stale)
+            .await
+            .expect("stale full-row update");
+        assert!(
+            store
+                .get_agent_session_with_transcript(&agent)
+                .await
+                .expect("reload")
+                .pinned,
+            "full-row update must not clobber pinned"
+        );
+
+        let mut mixed = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .expect("reload");
+        mixed.name = "Renamed".to_string();
+        mixed.pinned = false;
+        store
+            .update_agent_session_with_preferences(&ws, &mixed, false, None, Some(false), false)
+            .await
+            .expect("mixed update with pin patch");
+        let after = store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .expect("reload");
+        assert!(!after.pinned, "explicit patch unpins");
+        assert_eq!(after.name, "Renamed");
+        assert!(!after.notifications_muted, "mute untouched by a pin patch");
+
+        assert!(matches!(
+            store
+                .set_agent_pinned(&WorkspaceId("wrong-workspace".to_string()), &agent, true)
+                .await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .set_agent_pinned(&ws, &AgentId("agent-missing".to_string()), true)
+                .await,
+            Err(Error::NotFound(_))
+        ));
+        assert!(
+            !store
+                .get_agent_session_with_transcript(&agent)
+                .await
+                .expect("reload")
+                .pinned
+        );
     }
 
     /// A muted session (`notifications_muted = 1`) never counts as unread:
@@ -8526,9 +10405,7 @@ mod tests {
     /// error — and must not surface the retired "supply a fresh id" guidance.
     #[tokio::test]
     async fn insert_agent_session_duplicate_id_is_internal_error() {
-        use intent_core::{
-            now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus,
-        };
+        use intent_core::{now_iso, Workspace};
 
         use uuid::Uuid;
         let tmp = TempDb::new("test-agent-repo");
@@ -8539,99 +10416,22 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         store
             .insert_workspace(&workspace)
             .await
             .expect("insert workspace");
         let session = AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId(format!("agent-{}", Uuid::new_v4())),
             workspace_id: ws_id,
-            backend_session_id: None,
-            acp_session_id: None,
             name: "First".to_string(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
             status: AgentStatus::Idle,
-            is_active: false,
-            system_prompt: None,
             created_at: ts.clone(),
             updated_at: ts,
-            messages: vec![],
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            stats: None,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         };
         store.insert_agent_session(&session).await.expect("insert");
         let err = store
@@ -8652,9 +10452,7 @@ mod tests {
     /// session id maps to `NotFound`.
     #[tokio::test]
     async fn token_usage_snapshot_roundtrip_and_replace() {
-        use intent_core::{
-            now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus,
-        };
+        use intent_core::{now_iso, Workspace};
 
         use uuid::Uuid;
         let tmp = TempDb::new("test-agent-repo");
@@ -8665,49 +10463,9 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         store
             .insert_workspace(&workspace)
@@ -8715,50 +10473,14 @@ mod tests {
             .expect("insert workspace");
         let agent_id = AgentId(format!("agent-{}", Uuid::new_v4()));
         let session = AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: agent_id.clone(),
             workspace_id: ws_id.clone(),
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Usage".to_string(),
-            name_explicitly_set: false,
             model: Some("opus-4.8".to_string()),
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
             status: AgentStatus::Idle,
-            is_active: false,
-            system_prompt: None,
             created_at: ts.clone(),
             updated_at: ts,
-            messages: vec![],
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            stats: None,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         };
         store.insert_agent_session(&session).await.expect("insert");
 
@@ -9435,54 +11157,14 @@ mod tests {
 
     /// Minimal workspace literal for the baseline-fold tests below.
     fn baseline_test_workspace(ws_id: &WorkspaceId, ts: &str) -> intent_core::Workspace {
-        use intent_core::{Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus};
+        use intent_core::Workspace;
         Workspace {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.to_string(),
             updated_at: ts.to_string(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         }
     }
 
@@ -9494,50 +11176,15 @@ mod tests {
         acp_session_id: Option<&str>,
     ) -> AgentSession {
         AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: agent_id.clone(),
             workspace_id: ws_id.clone(),
-            backend_session_id: None,
             acp_session_id: acp_session_id.map(str::to_string),
             name: "Baseline".to_string(),
-            name_explicitly_set: false,
             model: Some("opus-4.8".to_string()),
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
             status: AgentStatus::Idle,
-            is_active: false,
-            system_prompt: None,
             created_at: ts.to_string(),
             updated_at: ts.to_string(),
-            messages: vec![],
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            stats: None,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         }
     }
 
@@ -10834,11 +12481,13 @@ mod tests {
     }
 
     async fn count_rows(store: &Store, table: &str, agent_id: &AgentId) -> i64 {
-        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE agent_id = ?"))
-            .bind(&agent_id.0)
-            .fetch_one(store.read_pool())
-            .await
-            .expect("count rows")
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {table} WHERE agent_id = ?"
+        )))
+        .bind(&agent_id.0)
+        .fetch_one(store.read_pool())
+        .await
+        .expect("count rows")
     }
 
     /// intent-hq/intent#3827: deleting a session with a history far larger
@@ -11543,7 +13192,10 @@ mod tests {
             .await
             .expect("swap");
         assert_eq!(canonical, "acp-2");
-        let sess = store.get_agent_session(&agent_id).await.expect("get");
+        let sess = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(sess.acp_session_id.as_deref(), Some("acp-2"));
         let rows = store
             .get_workspace_agent_usage_data(&ws_id)
@@ -11700,7 +13352,10 @@ mod tests {
             .set_acp_session_id(&ws_id, &first_set, "acp-first")
             .await
             .expect("first set");
-        let sess = store.get_agent_session(&first_set).await.expect("get");
+        let sess = store
+            .get_agent_session_with_transcript(&first_set)
+            .await
+            .expect("get");
         assert_eq!(sess.acp_session_id.as_deref(), Some("acp-first"));
 
         // Replace with nothing stored: sets the id and folds the snapshot.
@@ -11881,6 +13536,7 @@ mod tests {
         // Simulate a caller whose CAS read saw "acp-stale" before a
         // concurrent recreate stored "acp-winner".
         let canonical = store
+            .sqlite()
             .write_acp_session_id(&ws_id, &agent_id, Some("acp-stale"), "acp-loser")
             .await
             .expect("recheck loss returns canonical id");
@@ -11935,6 +13591,7 @@ mod tests {
             .expect("set snapshot");
 
         let canonical = store
+            .sqlite()
             .write_acp_session_id(&ws_id, &agent_id, Some("acp-stale"), "acp-x")
             .await
             .expect("cas loss returns canonical id");
@@ -11954,7 +13611,10 @@ mod tests {
             .expect("commit probe txn");
         drop(conn);
 
-        let sess = store.get_agent_session(&agent_id).await.expect("get");
+        let sess = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(sess.acp_session_id.as_deref(), Some("acp-current"));
         let rows = store
             .get_workspace_agent_usage_data(&ws_id)
@@ -12195,7 +13855,7 @@ mod tests {
             .is_none());
         assert_eq!(
             store
-                .get_agent_session(&id)
+                .get_agent_session_with_transcript(&id)
                 .await
                 .unwrap()
                 .reasoning_effort
@@ -12225,7 +13885,10 @@ mod tests {
         session.reasoning_effort = Some("high".to_string());
         store.insert_agent_session(&session).await.expect("insert");
 
-        let full = store.get_agent_session(&agent_id).await.expect("get");
+        let full = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(full.reasoning_effort.as_deref(), Some("high"));
         let summary = store
             .get_agent_session_summary(&agent_id)
@@ -12238,7 +13901,10 @@ mod tests {
             .update_agent_session(&ws_id, &session)
             .await
             .expect("update");
-        let cleared = store.get_agent_session(&agent_id).await.expect("get");
+        let cleared = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(cleared.reasoning_effort, None, "cleared on update");
     }
 
@@ -12267,7 +13933,10 @@ mod tests {
         session.effort_levels = Some(levels.clone());
         store.insert_agent_session(&session).await.expect("insert");
 
-        let full = store.get_agent_session(&agent_id).await.expect("get");
+        let full = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(full.effort_levels.as_deref(), Some(levels.as_slice()));
         let summary = store
             .get_agent_session_summary(&agent_id)
@@ -12287,7 +13956,10 @@ mod tests {
             .await
             .expect("set changed");
         assert!(changed, "different set must report a change");
-        let read = store.get_agent_session(&agent_id).await.expect("get");
+        let read = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(read.effort_levels.as_deref(), Some(with_max.as_slice()));
 
         // The full-row update excludes the column — a stale in-memory session
@@ -12296,7 +13968,10 @@ mod tests {
             .update_agent_session(&ws_id, &session)
             .await
             .expect("full-row update");
-        let preserved = store.get_agent_session(&agent_id).await.expect("get");
+        let preserved = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(
             preserved.effort_levels.as_deref(),
             Some(with_max.as_slice()),
@@ -12309,7 +13984,10 @@ mod tests {
             .await
             .expect("clear");
         assert!(cleared, "clearing a present set is a change");
-        let read = store.get_agent_session(&agent_id).await.expect("get");
+        let read = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(read.effort_levels, None);
         let cleared_again = store
             .set_agent_effort_levels(&ws_id, &agent_id, None, &now_iso())
@@ -12405,7 +14083,10 @@ mod tests {
 
         let store = Store::open(&tmp).await.expect("reopen applies 0080");
         for (id, (model, _, expected_model, expected_effort)) in ids.iter().zip(&cases) {
-            let session = store.get_agent_session(id).await.expect("get");
+            let session = store
+                .get_agent_session_with_transcript(id)
+                .await
+                .expect("get");
             assert_eq!(
                 session.model.as_deref(),
                 Some(*expected_model),
@@ -12644,13 +14325,16 @@ mod tests {
 
         // Full-row hydration (0113 already ran on the empty table, so only
         // the backstop can split this row).
-        let read = store.get_agent_session(&agent_id).await.expect("get");
+        let read = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(read.model.as_deref(), Some("claude-opus-4"));
         assert_eq!(read.provider.as_deref(), Some("anthropic"));
 
         // Summary hydration goes through the same mapping.
         let listed = store
-            .list_agent_sessions(&ws_id)
+            .list_agent_sessions_with_transcripts(&ws_id)
             .await
             .expect("list")
             .into_iter()
@@ -12744,7 +14428,10 @@ mod tests {
 
         // Round trip: reads surface the split identity; persisting it back
         // must pass the guard even though the raw row is still compound.
-        let mut read = store.get_agent_session(&agent_id).await.expect("get");
+        let mut read = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(read.provider.as_deref(), Some("anthropic"));
         read.name = "Renamed".to_string();
         store
@@ -12977,7 +14664,7 @@ mod tests {
             .filter(|row| !intent_core::token_usage_reported(row.3.as_ref(), row.2.as_ref()))
             .map(|row| row.0.as_str())
             .collect::<Vec<_>>();
-        let fetched_ids = sqlx::query(&fallback_message_usage_sql())
+        let fetched_ids = sqlx::query(sqlx::AssertSqlSafe(fallback_message_usage_sql()))
             .bind(serde_json::to_string(&fallback_ids).unwrap())
             .fetch_all(store.read_pool())
             .await
@@ -13124,7 +14811,7 @@ mod tests {
         // a plan that scans agent_message loads and parses every body, which is
         // exactly the cost this read is supposed to avoid.
         let plan_sql = format!("EXPLAIN QUERY PLAN {}", fallback_message_usage_sql());
-        let plan: String = sqlx::query(&plan_sql)
+        let plan: String = sqlx::query(sqlx::AssertSqlSafe(plan_sql.as_str()))
             .bind(serde_json::to_string(&[&cost_only.0]).unwrap())
             .fetch_all(store.read_pool())
             .await
@@ -13250,9 +14937,7 @@ mod tests {
 
     #[tokio::test]
     async fn re_interruption_resets_resolution() {
-        use intent_core::{
-            now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus,
-        };
+        use intent_core::{now_iso, Workspace};
 
         let tmp = TempDb::new("test-agent-repo");
         let store = Store::open(&tmp).await.expect("create test store");
@@ -13265,49 +14950,9 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts,
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         store
             .insert_workspace(&workspace)
@@ -13385,9 +15030,7 @@ mod tests {
 
     #[tokio::test]
     async fn double_claim_race() {
-        use intent_core::{
-            now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus,
-        };
+        use intent_core::{now_iso, Workspace};
 
         let tmp = TempDb::new("test-agent-repo");
         let store = Store::open(&tmp).await.expect("create test store");
@@ -13400,49 +15043,9 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts,
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         store
             .insert_workspace(&workspace)
@@ -13472,10 +15075,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_agent_session_summaries_excludes_messages() {
-        use intent_core::{
-            now_iso, AgentSession, AgentStatus, Workspace, WorkspaceActivity, WorkspaceAttention,
-            WorkspaceStatus,
-        };
+        use intent_core::{now_iso, AgentSession, AgentStatus, Workspace};
 
         let tmp = TempDb::new("test-summaries");
         let store = Store::open(&tmp).await.expect("create test store");
@@ -13487,49 +15087,9 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         store
             .insert_workspace(&workspace)
@@ -13543,50 +15103,16 @@ mod tests {
             {"type": "image", "data": "A".repeat(4096), "mimeType": "image/png"}
         ]);
         let session = AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: agent_id.clone(),
             workspace_id: ws_id.clone(),
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Test Agent".to_string(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
             status: AgentStatus::Idle,
-            is_active: false,
             system_prompt: Some(system_prompt.clone()),
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            messages: vec![],
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            stats: None,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
             initial_message: Some("spawn-time first message".repeat(1024)),
-            context_references: None,
             image_blocks: Some(image_blocks.clone()),
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         };
         store
             .insert_agent_session(&session)
@@ -13604,11 +15130,11 @@ mod tests {
             .await
             .expect("append message");
 
-        // list_agent_sessions should include messages
+        // list_agent_sessions_with_transcripts should include messages
         let full = store
-            .list_agent_sessions(&ws_id)
+            .list_agent_sessions_with_transcripts(&ws_id)
             .await
-            .expect("list_agent_sessions");
+            .expect("list_agent_sessions_with_transcripts");
         assert_eq!(full.len(), 1, "should have one session");
         assert_eq!(
             full[0].system_prompt.as_deref(),
@@ -13627,7 +15153,7 @@ mod tests {
         assert_eq!(
             full[0].messages.len(),
             1,
-            "list_agent_sessions should include messages"
+            "list_agent_sessions_with_transcripts should include messages"
         );
 
         // list_agent_session_summaries should exclude messages
@@ -13671,10 +15197,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_agent_session_invariants_without_messages() {
-        use intent_core::{
-            now_iso, AgentSession, AgentStatus, Workspace, WorkspaceActivity, WorkspaceAttention,
-            WorkspaceStatus,
-        };
+        use intent_core::{now_iso, AgentSession, AgentStatus, Workspace};
 
         let tmp = TempDb::new("test-update-inv");
         let store = Store::open(&tmp).await.expect("create test store");
@@ -13688,49 +15211,9 @@ mod tests {
                 id: id.clone(),
                 title: "Test".to_string(),
                 branch: "main".to_string(),
-                base_ref: None,
-                base_commit_sha: None,
-                status: WorkspaceStatus::Active,
-                status_message: None,
-                status_image_asset_id: None,
-                activity: WorkspaceActivity::Idle,
-                attention: WorkspaceAttention::None,
                 created_at: ts.clone(),
                 updated_at: ts.clone(),
-                last_activity: None,
-                last_content_activity: None,
-                tags: vec![],
-                path: None,
-                repository_path: None,
-                repository_owner: None,
-                repository_name: None,
-                worktree_path: None,
-                scope: None,
-                skip_worktree: false,
-                setup_script: None,
-                is_remote: false,
-                default_model: None,
-                pr_number: None,
-                pr_url: None,
-                pr_status: None,
-                active_pull_request: None,
-                pull_requests: None,
-                context_links: None,
-                archived: false,
-                archived_at: None,
-                task_stats: None,
-                agent_summary: None,
-                diff_summary: None,
-                token_usage: None,
-                cow_supported: None,
-                browser_client_id: None,
-                pull_requests_total: None,
-                display_status: None,
-                waiting: false,
-                checkout_mode: None,
-                disk_usage: None,
-                pending_delete_at: None,
-                membership: None,
+                ..Default::default()
             };
             store.insert_workspace(&workspace).await.expect("insert");
         }
@@ -13738,50 +15221,15 @@ mod tests {
         // Insert agent session with provider and acp_session_id
         let agent_id = AgentId("agent-inv-test".to_string());
         let mut session = AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: agent_id.clone(),
             workspace_id: ws_id.clone(),
-            backend_session_id: None,
             acp_session_id: Some("acp-123".to_string()),
             name: "Test Agent".to_string(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
             provider: Some("auggie".to_string()),
             status: AgentStatus::Idle,
-            is_active: false,
-            system_prompt: None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            messages: vec![],
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            stats: None,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         };
         store.insert_agent_session(&session).await.expect("insert");
 
@@ -13875,7 +15323,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_agent_session(&agent_id)
+                .get_agent_session_with_transcript(&agent_id)
                 .await
                 .unwrap()
                 .reasoning_effort,
@@ -13906,9 +15354,12 @@ mod tests {
             }
         };
         assert_eq!(auto(&store).await, 1, "a landed fill is Auto-pinned");
-        let mut row = store.get_agent_session(&agent_id).await.unwrap();
+        let mut row = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .unwrap();
         store
-            .update_agent_session_with_preferences(&ws_id, &row, false, None, false)
+            .update_agent_session_with_preferences(&ws_id, &row, false, None, None, false)
             .await
             .unwrap();
         assert_eq!(
@@ -13918,7 +15369,7 @@ mod tests {
         );
         row.reasoning_effort = Some("low".into());
         store
-            .update_agent_session_with_preferences(&ws_id, &row, false, None, true)
+            .update_agent_session_with_preferences(&ws_id, &row, false, None, None, true)
             .await
             .unwrap();
         assert_eq!(
@@ -13997,7 +15448,10 @@ mod tests {
             )
             .await
             .unwrap());
-        let got = store.get_agent_session(&agent_id).await.unwrap();
+        let got = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .unwrap();
         assert_eq!(got.provider.as_deref(), Some("codex"));
         assert_eq!(got.model.as_deref(), Some("gpt-5"), "set model kept");
         assert_eq!(got.reasoning_effort.as_deref(), Some("medium"));
@@ -14042,7 +15496,10 @@ mod tests {
             .expect_err("cross-workspace write must not mutate");
         assert!(matches!(err, Error::NotFound(_)), "got: {err:?}");
         // The read backstop splits the seeded compound id on read.
-        let unchanged = store.get_agent_session(&agent_id).await.expect("get");
+        let unchanged = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(unchanged.model.as_deref(), Some("default"));
         assert_eq!(unchanged.provider.as_deref(), Some("mock"));
 
@@ -14058,7 +15515,10 @@ mod tests {
             )
             .await
             .expect("intentional cross-provider switch");
-        let after = store.get_agent_session(&agent_id).await.expect("get after");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get after");
         assert_eq!(after.model.as_deref(), Some("grok-4-fast"));
         assert_eq!(after.provider.as_deref(), Some("grok"));
         assert_eq!(after.updated_at, updated_at);
@@ -14110,7 +15570,10 @@ mod tests {
             .await
             .expect_err("cross-workspace write must not mutate");
         assert!(matches!(err, Error::NotFound(_)), "got: {err:?}");
-        let unchanged = store.get_agent_session(&agent_id).await.expect("get");
+        let unchanged = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(unchanged.provider.as_deref(), Some("auggie"));
         assert_eq!(unchanged.model.as_deref(), Some("opus4.7"));
         assert_eq!(unchanged.reasoning_effort.as_deref(), Some("high"));
@@ -14128,7 +15591,10 @@ mod tests {
             .await
             .expect("stale expected provider is not an error");
         assert!(!landed, "compare-and-set must not land on a mismatch");
-        let unchanged = store.get_agent_session(&agent_id).await.expect("get");
+        let unchanged = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(unchanged.provider.as_deref(), Some("auggie"));
         assert_eq!(unchanged.reasoning_effort.as_deref(), Some("high"));
 
@@ -14145,7 +15611,10 @@ mod tests {
             .await
             .expect("re-home after first real use");
         assert!(landed);
-        let after = store.get_agent_session(&agent_id).await.expect("get after");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get after");
         assert_eq!(after.provider.as_deref(), Some("codex"));
         assert_eq!(after.model, None, "target CLI default clears the model");
         assert_eq!(after.reasoning_effort, None, "effort never carries over");
@@ -14165,7 +15634,10 @@ mod tests {
             .await
             .expect("re-home with a settings default model");
         assert!(landed);
-        let with_model = store.get_agent_session(&agent_id).await.expect("get");
+        let with_model = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(with_model.provider.as_deref(), Some("mock"));
         assert_eq!(with_model.model.as_deref(), Some("m-1"));
 
@@ -14199,7 +15671,10 @@ mod tests {
                 .expect("NULL column re-home"),
             "None matches a NULL column"
         );
-        let after = store.get_agent_session(&null_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&null_id)
+            .await
+            .expect("get");
         assert_eq!(after.provider.as_deref(), Some("mock"));
     }
 
@@ -14236,6 +15711,7 @@ mod tests {
                 Some("opus"),
                 "claude-code@pbackup",
                 None,
+                false,
                 &now_iso(),
             )
             .await
@@ -14250,12 +15726,16 @@ mod tests {
                 Some("opus"),
                 "claude-code@pbackup",
                 None,
+                false,
                 &now_iso(),
             )
             .await
             .expect("stale expected provider is not an error");
         assert!(!landed, "compare-and-set must not land on a mismatch");
-        let unchanged = store.get_agent_session(&agent_id).await.expect("get");
+        let unchanged = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(unchanged.provider.as_deref(), Some("claude-code"));
 
         // Same provider, but the model moved since the caller's read: no
@@ -14268,12 +15748,16 @@ mod tests {
                 Some("sonnet"),
                 "claude-code@pbackup",
                 None,
+                false,
                 &now_iso(),
             )
             .await
             .expect("stale expected model is not an error");
         assert!(!landed, "compare-and-set covers the model too");
-        let unchanged = store.get_agent_session(&agent_id).await.expect("get");
+        let unchanged = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(unchanged.provider.as_deref(), Some("claude-code"));
 
         let updated_at = now_iso();
@@ -14285,18 +15769,547 @@ mod tests {
                 Some("opus"),
                 "claude-code@pbackup",
                 None,
+                false,
                 &updated_at,
             )
             .await
             .expect("failover after first real use");
         assert!(landed);
-        let after = store.get_agent_session(&agent_id).await.expect("get after");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get after");
         assert_eq!(after.provider.as_deref(), Some("claude-code@pbackup"));
         assert_eq!(after.model.as_deref(), Some("opus"), "model id unchanged");
         assert_eq!(after.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(after.updated_at, updated_at);
         assert_eq!(after.acp_session_id.as_deref(), Some("acp-live"));
         assert_eq!(after.name, "Baseline", "unrelated columns untouched");
+    }
+
+    /// A manual choice token (PROTOCOL §5.54 shared quota state) lands with
+    /// the selection, is cleared only by the reader holding that exact
+    /// token, survives a value-equal later choice (a new token), is dropped
+    /// by an automatic selection write and by a landed failover, and makes
+    /// a yielding failover a no-op.
+    #[tokio::test]
+    async fn manual_choice_token_lifecycle() {
+        use intent_core::now_iso;
+
+        use uuid::Uuid;
+        let tmp = TempDb::new("test-agent-repo");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-manual-choice".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let agent_id = AgentId(format!("agent-{}", Uuid::new_v4()));
+        let mut session = baseline_test_session(&agent_id, &ws_id, &ts, None);
+        session.provider = Some("claude-code".to_string());
+        session.model = Some("opus".to_string());
+        session.metadata = Some(serde_json::json!({ "keep": 1 }));
+        store.insert_agent_session(&session).await.expect("insert");
+        let token = |store: &Store| {
+            let store = store.clone();
+            let agent_id = agent_id.clone();
+            async move {
+                store
+                    .get_agent_session_with_transcript(&agent_id)
+                    .await
+                    .expect("get")
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get(MANUAL_CHOICE_METADATA_KEY)
+                            .and_then(|t| t.as_str().map(str::to_owned))
+                    })
+            }
+        };
+        let choose = |store: &Store, model: &'static str, t: &'static str| {
+            let store = store.clone();
+            let agent_id = agent_id.clone();
+            let ws_id = ws_id.clone();
+            async move {
+                store
+                    .set_agent_session_model_choice(
+                        &ws_id,
+                        &agent_id,
+                        model,
+                        Some("claude-code"),
+                        Some(t),
+                        &now_iso(),
+                    )
+                    .await
+                    .expect("choose");
+            }
+        };
+
+        choose(&store, "opus", "t1").await;
+        assert_eq!(token(&store).await.as_deref(), Some("t1"));
+        let row = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
+        assert_eq!(row.metadata.as_ref().unwrap()["keep"], 1, "other keys kept");
+        // M1 -> M2 -> M1: the stale t1 reader clears nothing.
+        choose(&store, "sonnet", "t2").await;
+        choose(&store, "opus", "t3").await;
+        assert!(!store
+            .take_agent_session_manual_choice(&ws_id, &agent_id, "t1")
+            .await
+            .expect("take"));
+        assert_eq!(token(&store).await.as_deref(), Some("t3"));
+        // A yielding failover does not move a pending choice.
+        assert!(!store
+            .failover_agent_session_provider(
+                &ws_id,
+                &agent_id,
+                "claude-code",
+                Some("opus"),
+                "claude-code@b1",
+                None,
+                true,
+                &now_iso(),
+            )
+            .await
+            .expect("yielding failover"));
+        // The holder of t3 clears it, once.
+        assert!(store
+            .take_agent_session_manual_choice(&ws_id, &agent_id, "t3")
+            .await
+            .expect("take"));
+        assert!(!store
+            .take_agent_session_manual_choice(&ws_id, &agent_id, "t3")
+            .await
+            .expect("take"));
+        assert_eq!(token(&store).await, None);
+        // An automatic selection write drops a pending token.
+        choose(&store, "opus", "t4").await;
+        store
+            .set_agent_session_model(&ws_id, &agent_id, "opus", Some("claude-code"), &now_iso())
+            .await
+            .expect("automatic write");
+        assert_eq!(token(&store).await, None);
+        // A landed (non-yielding) failover drops it too.
+        choose(&store, "opus", "t5").await;
+        assert!(store
+            .failover_agent_session_provider(
+                &ws_id,
+                &agent_id,
+                "claude-code",
+                Some("opus"),
+                "claude-code@b1",
+                Some(("providerReturn", "{\"home\":\"claude-code\"}")),
+                false,
+                &now_iso(),
+            )
+            .await
+            .expect("failover"));
+        let row = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
+        let metadata = row.metadata.expect("metadata");
+        assert!(metadata.get(MANUAL_CHOICE_METADATA_KEY).is_none());
+        assert_eq!(metadata["providerReturn"]["home"], "claude-code");
+        assert_eq!(metadata["keep"], 1);
+    }
+
+    /// Remote launch: the `remotePlacement` projection mirror is daemon-owned.
+    /// A whole-document metadata write (`agent.update` and friends) can
+    /// neither erase it nor forge one.
+    #[tokio::test]
+    async fn whole_document_writes_cannot_set_or_clear_remote_placement() {
+        use intent_core::now_iso;
+        use intent_core::remote_launch::REMOTE_PLACEMENT_METADATA_KEY;
+        let tmp = TempDb::new("test-agent-repo");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-remote-placement".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let placed = AgentId("agent-placed".to_string());
+        let local = AgentId("agent-local".to_string());
+        for id in [&placed, &local] {
+            store
+                .insert_agent_session(&baseline_test_session(id, &ws_id, &ts, None))
+                .await
+                .expect("insert");
+        }
+        store
+            .set_agent_session_metadata_key_json(
+                &ws_id,
+                &placed,
+                REMOTE_PLACEMENT_METADATA_KEY,
+                r#"{"nodeId":"node-1"}"#,
+                &now_iso(),
+            )
+            .await
+            .expect("set view");
+        let forged =
+            serde_json::json!({ "keep": 1, REMOTE_PLACEMENT_METADATA_KEY: { "nodeId": "forged" } });
+        for id in [&placed, &local] {
+            store
+                .update_agent_session_metadata(&ws_id, id, Some(&forged), &now_iso())
+                .await
+                .expect("whole write");
+        }
+        let placed_meta = store
+            .get_agent_session_with_transcript(&placed)
+            .await
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(
+            placed_meta[REMOTE_PLACEMENT_METADATA_KEY]["nodeId"],
+            "node-1"
+        );
+        assert_eq!(placed_meta["keep"], 1);
+        let local_meta = store
+            .get_agent_session_with_transcript(&local)
+            .await
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert!(local_meta.get(REMOTE_PLACEMENT_METADATA_KEY).is_none());
+        assert_eq!(local_meta["keep"], 1);
+    }
+
+    /// Review of intentd#2624: whole-document writes keep the daemon-owned
+    /// keys (the manual-choice token and the return state) as stored, for
+    /// every document shape a stale snapshot can carry (JSON null, array,
+    /// scalar, object), and never bring back stale values.
+    #[tokio::test]
+    async fn whole_document_writes_keep_daemon_owned_keys_for_any_shape() {
+        use intent_core::now_iso;
+
+        use uuid::Uuid;
+        let tmp = TempDb::new("test-agent-repo");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-daemon-owned".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let shapes = [
+            serde_json::json!(null),
+            serde_json::json!([1, 2]),
+            serde_json::json!("legacy"),
+            serde_json::json!(7),
+        ];
+        for shape in shapes {
+            for full_row in [true, false] {
+                let case = format!("{shape} full_row={full_row}");
+                let agent_id = AgentId(format!("agent-{}", Uuid::new_v4()));
+                let mut session = baseline_test_session(&agent_id, &ws_id, &ts, None);
+                session.provider = Some("claude-code".to_string());
+                session.model = Some("opus".to_string());
+                store.insert_agent_session(&session).await.expect("insert");
+                let mut stale = store
+                    .get_agent_session_with_transcript(&agent_id)
+                    .await
+                    .expect("get");
+                stale.metadata = Some(shape.clone());
+                store
+                    .set_agent_session_model_choice(
+                        &ws_id,
+                        &agent_id,
+                        "opus",
+                        Some("claude-code"),
+                        Some("t1"),
+                        &now_iso(),
+                    )
+                    .await
+                    .expect("choose");
+                store
+                    .set_agent_session_metadata_key_json(
+                        &ws_id,
+                        &agent_id,
+                        PROVIDER_RETURN_METADATA_KEY,
+                        r#"{"home":"claude-code@new"}"#,
+                        &now_iso(),
+                    )
+                    .await
+                    .expect("return state");
+                if full_row {
+                    store
+                        .update_agent_session(&ws_id, &stale)
+                        .await
+                        .expect("update");
+                } else {
+                    store
+                        .update_agent_session_metadata(
+                            &ws_id,
+                            &agent_id,
+                            stale.metadata.as_ref(),
+                            &now_iso(),
+                        )
+                        .await
+                        .expect("metadata write");
+                }
+                let metadata = store
+                    .get_agent_session_with_transcript(&agent_id)
+                    .await
+                    .expect("get")
+                    .metadata
+                    .expect("metadata");
+                assert_eq!(metadata[MANUAL_CHOICE_METADATA_KEY], "t1", "{case}");
+                assert_eq!(
+                    metadata[PROVIDER_RETURN_METADATA_KEY]["home"], "claude-code@new",
+                    "{case}"
+                );
+                assert_eq!(metadata["priorNonObjectMetadata"], shape, "{case}");
+            }
+        }
+
+        // Stale object documents: stored values win, absent ones stay absent.
+        let agent_id = AgentId(format!("agent-{}", Uuid::new_v4()));
+        let mut session = baseline_test_session(&agent_id, &ws_id, &ts, None);
+        session.provider = Some("claude-code".to_string());
+        session.model = Some("opus".to_string());
+        store.insert_agent_session(&session).await.expect("insert");
+        let mut stale = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
+        stale.metadata = Some(serde_json::json!({
+            "keep": 1,
+            MANUAL_CHOICE_METADATA_KEY: "old",
+            PROVIDER_RETURN_METADATA_KEY: { "home": "claude-code@old", "returning": "timer" },
+        }));
+        for full_row in [true, false] {
+            if full_row {
+                store
+                    .update_agent_session(&ws_id, &stale)
+                    .await
+                    .expect("update");
+            } else {
+                store
+                    .update_agent_session_metadata(
+                        &ws_id,
+                        &agent_id,
+                        stale.metadata.as_ref(),
+                        &now_iso(),
+                    )
+                    .await
+                    .expect("metadata write");
+            }
+            let metadata = store
+                .get_agent_session_with_transcript(&agent_id)
+                .await
+                .expect("get")
+                .metadata
+                .unwrap();
+            assert_eq!(metadata["keep"], 1);
+            assert!(
+                metadata.get(MANUAL_CHOICE_METADATA_KEY).is_none(),
+                "full_row={full_row}"
+            );
+            assert!(
+                metadata.get(PROVIDER_RETURN_METADATA_KEY).is_none(),
+                "full_row={full_row}"
+            );
+        }
+        store
+            .set_agent_session_metadata_key_json(
+                &ws_id,
+                &agent_id,
+                PROVIDER_RETURN_METADATA_KEY,
+                r#"{"home":"claude-code@new"}"#,
+                &now_iso(),
+            )
+            .await
+            .expect("return state");
+        store
+            .update_agent_session(&ws_id, &stale)
+            .await
+            .expect("update");
+        let metadata = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get")
+            .metadata
+            .unwrap();
+        assert_eq!(
+            metadata[PROVIDER_RETURN_METADATA_KEY],
+            serde_json::json!({ "home": "claude-code@new" }),
+            "replaced as a whole, never merged with the stale state"
+        );
+        assert!(metadata.get(MANUAL_CHOICE_METADATA_KEY).is_none());
+        assert_eq!(metadata["keep"], 1);
+    }
+
+    /// Review of intentd#2624: the stored manual-choice token is
+    /// authoritative against whole-document writers. A stale snapshot
+    /// (without the token, or with an older one) neither erases a newer
+    /// choice nor restores a used one; a write that changes the selection
+    /// drops it; the yielding identity-guarded writer does not land while it
+    /// is pending.
+    #[tokio::test]
+    async fn stale_full_writes_keep_the_stored_manual_choice() {
+        use intent_core::now_iso;
+
+        use uuid::Uuid;
+        let tmp = TempDb::new("test-agent-repo");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-manual-choice-stale".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let agent_id = AgentId(format!("agent-{}", Uuid::new_v4()));
+        let mut session = baseline_test_session(&agent_id, &ws_id, &ts, None);
+        session.provider = Some("claude-code".to_string());
+        session.model = Some("opus".to_string());
+        session.metadata = Some(serde_json::json!({ "keep": 1 }));
+        store.insert_agent_session(&session).await.expect("insert");
+        let get = || {
+            let store = store.clone();
+            let agent_id = agent_id.clone();
+            async move {
+                store
+                    .get_agent_session_with_transcript(&agent_id)
+                    .await
+                    .expect("get")
+            }
+        };
+        let token_in = |s: &AgentSession| {
+            s.metadata.as_ref().and_then(|m| {
+                m.get(MANUAL_CHOICE_METADATA_KEY)
+                    .and_then(|t| t.as_str().map(str::to_owned))
+            })
+        };
+        let choose = |model: &'static str, t: &'static str| {
+            let store = store.clone();
+            let agent_id = agent_id.clone();
+            let ws_id = ws_id.clone();
+            async move {
+                store
+                    .set_agent_session_model_choice(
+                        &ws_id,
+                        &agent_id,
+                        model,
+                        Some("claude-code"),
+                        Some(t),
+                        &now_iso(),
+                    )
+                    .await
+                    .expect("choose");
+            }
+        };
+
+        let stale_none = get().await;
+        choose("opus", "t1").await;
+        let stale_t1 = get().await;
+        choose("sonnet", "t2").await;
+        choose("opus", "t3").await;
+
+        // A stale rename-style full-row write, without the token.
+        let mut renamed = stale_none.clone();
+        renamed.name = "renamed".to_string();
+        store
+            .update_agent_session(&ws_id, &renamed)
+            .await
+            .expect("update");
+        let row = get().await;
+        assert_eq!(row.name, "renamed");
+        assert_eq!(token_in(&row).as_deref(), Some("t3"));
+        assert_eq!(row.metadata.as_ref().unwrap()["keep"], 1);
+        // With an older token: the stored one wins.
+        store
+            .update_agent_session(&ws_id, &stale_t1)
+            .await
+            .expect("update");
+        assert_eq!(token_in(&get().await).as_deref(), Some("t3"));
+        store
+            .update_agent_session_metadata(
+                &ws_id,
+                &agent_id,
+                stale_t1.metadata.as_ref(),
+                &now_iso(),
+            )
+            .await
+            .expect("metadata write");
+        assert_eq!(token_in(&get().await).as_deref(), Some("t3"));
+        store
+            .update_agent_session_metadata(&ws_id, &agent_id, None, &now_iso())
+            .await
+            .expect("metadata write");
+        assert_eq!(token_in(&get().await).as_deref(), Some("t3"));
+
+        // The yielding identity-guarded writer waits for the pending choice.
+        assert!(!store
+            .set_agent_session_metadata_key_json_if_identity(
+                &ws_id,
+                &agent_id,
+                "claude-code",
+                Some("opus"),
+                "providerReturn",
+                "{}",
+                true,
+                &now_iso(),
+            )
+            .await
+            .expect("yielding write"));
+        assert!(get()
+            .await
+            .metadata
+            .unwrap()
+            .get("providerReturn")
+            .is_none());
+
+        // Once used, a stale document never brings a token back.
+        assert!(store
+            .take_agent_session_manual_choice(&ws_id, &agent_id, "t3")
+            .await
+            .expect("take"));
+        store
+            .update_agent_session(&ws_id, &stale_t1)
+            .await
+            .expect("update");
+        assert_eq!(token_in(&get().await), None);
+        store
+            .update_agent_session_metadata(
+                &ws_id,
+                &agent_id,
+                stale_t1.metadata.as_ref(),
+                &now_iso(),
+            )
+            .await
+            .expect("metadata write");
+        assert_eq!(token_in(&get().await), None);
+        assert!(store
+            .set_agent_session_metadata_key_json_if_identity(
+                &ws_id,
+                &agent_id,
+                "claude-code",
+                Some("opus"),
+                "providerReturn",
+                "{}",
+                true,
+                &now_iso(),
+            )
+            .await
+            .expect("yielding write, nothing pending"));
+
+        // A full-row write that changes the selection drops the token: it
+        // named the previous selection.
+        choose("opus", "t4").await;
+        let mut moved = get().await;
+        moved.model = Some("sonnet".to_string());
+        store
+            .update_agent_session(&ws_id, &moved)
+            .await
+            .expect("update");
+        let row = get().await;
+        assert_eq!(row.model.as_deref(), Some("sonnet"));
+        assert_eq!(token_in(&row), None);
     }
 
     /// The failover writer can carry one metadata key in the same statement
@@ -14332,11 +16345,15 @@ mod tests {
                 Some("opus"),
                 "claude-code@pb",
                 Some(("providerReturn", state)),
+                false,
                 &now_iso(),
             )
             .await
             .unwrap());
-        let after = store.get_agent_session(&agent_id).await.unwrap();
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .unwrap();
         assert_eq!(after.provider.as_deref(), Some("claude-code@pb"));
         let metadata = after.metadata.unwrap();
         assert_eq!(metadata["providerReturn"]["awayOn"], "claude-code@pb");
@@ -14361,6 +16378,7 @@ mod tests {
                 Some("opus"),
                 "providerReturn",
                 state,
+                false,
                 &now_iso(),
             )
             .await
@@ -14373,12 +16391,13 @@ mod tests {
                 Some("opus"),
                 "providerReturn",
                 "null",
+                false,
                 &now_iso(),
             )
             .await
             .unwrap());
         let cleared = store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap()
             .metadata
@@ -14529,6 +16548,126 @@ mod tests {
         );
     }
 
+    /// The prompt breakdown is written with the prompt it describes and
+    /// never outlives it: a prompt rewrite without a breakdown (the narrow
+    /// write or a full-row write with a different prompt) clears it, while a
+    /// full-row write that keeps the prompt keeps the breakdown.
+    #[tokio::test]
+    async fn prompt_breakdown_follows_the_stored_system_prompt() {
+        use intent_core::now_iso;
+        use intent_core::prompt_breakdown::{
+            est_tokens, PromptBreakdown, PromptSection, SectionLocation, SectionOwner,
+        };
+        use uuid::Uuid;
+
+        let tmp = TempDb::new("test-agent-repo");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-breakdown".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let agent_id = AgentId(format!("agent-{}", Uuid::new_v4()));
+        let session = baseline_test_session(&agent_id, &ws_id, &ts, None);
+        store.insert_agent_session(&session).await.expect("insert");
+        assert_eq!(
+            store
+                .get_agent_session_prompt_breakdown(&agent_id, None)
+                .await
+                .expect("read"),
+            None,
+            "a new session has no breakdown"
+        );
+
+        let breakdown = PromptBreakdown::new(
+            intent_core::NEWEST_HARNESS_VERSION,
+            ts.clone(),
+            vec![PromptSection {
+                id: "doctrine".into(),
+                label: "Intent instructions".into(),
+                owner: SectionOwner::Intent,
+                location: SectionLocation::SystemPrompt,
+                chars: 6,
+                est_tokens: est_tokens(6),
+                control_hint: None,
+            }],
+            vec![],
+        );
+        store
+            .set_agent_session_system_prompt_with_breakdown(
+                &ws_id,
+                &agent_id,
+                "prompt",
+                Some(&breakdown),
+            )
+            .await
+            .expect("persist");
+        let read = || async {
+            let prompt = store
+                .get_agent_session_with_transcript(&agent_id)
+                .await
+                .expect("get")
+                .system_prompt;
+            store
+                .get_agent_session_prompt_breakdown(&agent_id, prompt.as_deref())
+                .await
+                .expect("read")
+        };
+        assert_eq!(read().await.as_ref(), Some(&breakdown));
+        assert_eq!(
+            store
+                .get_agent_session_prompt_breakdown(&agent_id, Some("an older prompt"))
+                .await
+                .expect("read"),
+            None,
+            "a reader holding another prompt never gets this breakdown"
+        );
+
+        let mut full = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
+        full.name = "renamed".into();
+        store
+            .update_agent_session(&ws_id, &full)
+            .await
+            .expect("update");
+        assert_eq!(
+            read().await.as_ref(),
+            Some(&breakdown),
+            "a full-row write with the same prompt keeps the breakdown"
+        );
+
+        full.system_prompt = Some("hand-edited prompt".into());
+        store
+            .update_agent_session(&ws_id, &full)
+            .await
+            .expect("update");
+        assert_eq!(read().await, None, "a different prompt clears it");
+
+        store
+            .set_agent_session_system_prompt_with_breakdown(
+                &ws_id,
+                &agent_id,
+                "prompt",
+                Some(&breakdown),
+            )
+            .await
+            .expect("persist");
+        store
+            .set_agent_session_system_prompt(&ws_id, &agent_id, "respawned prompt")
+            .await
+            .expect("persist");
+        assert_eq!(read().await, None, "a narrow rewrite without one clears it");
+
+        let missing = store
+            .get_agent_session_prompt_breakdown(&AgentId("agent-missing".into()), None)
+            .await
+            .expect_err("unknown session");
+        assert!(matches!(missing, Error::NotFound(_)), "got: {missing:?}");
+    }
+
     /// monorepo#1936 regression: the spawn path's system-prompt persist is a
     /// narrow write, so an `agent.setModel` that lands between the spawn's
     /// session read and the prompt persist survives — the prompt write must
@@ -14562,7 +16701,10 @@ mod tests {
             .await
             .expect_err("cross-workspace write must not mutate");
         assert!(matches!(err, Error::NotFound(_)), "got: {err:?}");
-        let unchanged = store.get_agent_session(&agent_id).await.expect("get");
+        let unchanged = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(unchanged.system_prompt, None);
 
         // A model switch lands mid-spawn (after the spawn path read its
@@ -14585,7 +16727,10 @@ mod tests {
             .set_agent_session_system_prompt(&ws_id, &agent_id, "assembled prompt")
             .await
             .expect("persist system prompt");
-        let after = store.get_agent_session(&agent_id).await.expect("get after");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get after");
         assert_eq!(after.system_prompt.as_deref(), Some("assembled prompt"));
         // The read backstop splits the compound id; the prefix wins over the
         // stored provider column.
@@ -14601,10 +16746,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_agent_session_message_stats() {
-        use intent_core::{
-            now_iso, AgentSession, AgentStatus, Workspace, WorkspaceActivity, WorkspaceAttention,
-            WorkspaceStatus,
-        };
+        use intent_core::{now_iso, AgentSession, AgentStatus, Workspace};
 
         let tmp = TempDb::new("test-msg-stats");
         let store = Store::open(&tmp).await.expect("create test store");
@@ -14616,49 +16758,9 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         store.insert_workspace(&workspace).await.expect("insert");
 
@@ -14668,50 +16770,13 @@ mod tests {
 
         for agent_id in [&agent1, &agent2] {
             let session = AgentSession {
-                harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-                harness_features: None,
                 id: agent_id.clone(),
                 workspace_id: ws_id.clone(),
-                backend_session_id: None,
-                acp_session_id: None,
                 name: format!("Agent {}", agent_id.0),
-                name_explicitly_set: false,
-                model: None,
-                reasoning_effort: None,
-                effort_levels: None,
-                provider: None,
                 status: AgentStatus::Idle,
-                is_active: false,
-                system_prompt: None,
                 created_at: ts.clone(),
                 updated_at: ts.clone(),
-                messages: vec![],
-                parent_agent_id: None,
-                specialist: None,
-                task_note_id: None,
-                skip_auto_commit: false,
-                stats: None,
-                completion_report: None,
-                completion_report_timestamp: None,
-                attention_request_kind: None,
-                attention_request_reason: None,
-                attention_request_timestamp: None,
-                delegation_depth: None,
-                initial_message: None,
-                context_references: None,
-                image_blocks: None,
-                file_blocks: None,
-                is_background: false,
-                metadata: None,
-                sandbox_id: None,
-                sandbox_path: None,
-                sandbox_branch: None,
-                stop_reason: None,
-                stop_reason_timestamp: None,
-                session_corrupted: false,
-                pending_delete_at: None,
-                retired_at: None,
-                notifications_muted: false,
+                ..Default::default()
             };
             store.insert_agent_session(&session).await.expect("insert");
         }
@@ -14795,7 +16860,7 @@ mod tests {
             ),
         ];
         for (name, sql) in statements {
-            let plan_rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            let plan_rows = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .bind("ws-any")
                 .fetch_all(store.read_pool())
                 .await
@@ -14810,6 +16875,271 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The per-turn first-turn probe must stay one index seek: a plan that
+    /// scans `agent_message` (or reads its rows instead of the covering
+    /// index) would bring back the per-turn cost that grew with the transcript.
+    #[tokio::test]
+    async fn agent_has_assistant_message_is_a_covering_index_seek() {
+        let tmp = TempDb::new("test-assistant-probe-plan");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let plan_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {AGENT_HAS_ASSISTANT_MESSAGE_SQL}"
+        )))
+        .bind("agent-any")
+        .fetch_all(store.read_pool())
+        .await
+        .expect("explain query plan");
+        let details: Vec<String> = plan_rows.iter().map(|row| row.get("detail")).collect();
+        let message_steps: Vec<&String> = details
+            .iter()
+            .filter(|detail| detail.contains("agent_message"))
+            .collect();
+        assert!(!message_steps.is_empty(), "plan: {details:?}");
+        for detail in message_steps {
+            assert!(
+                detail.starts_with("SEARCH")
+                    && detail.contains("COVERING INDEX idx_agent_message_agent_role_seq"),
+                "probe must seek the (agent_id, role, seq) covering index, got {detail:?} \
+                 (plan: {details:?})"
+            );
+        }
+    }
+
+    /// `agent_has_assistant_message` agrees with the full-transcript check it
+    /// replaced across every write path: append, the `agent.replaceMessages`
+    /// swap, the `agent.editAndRegenerate` truncation, and a direct role
+    /// UPDATE — and is scoped to one agent.
+    #[tokio::test]
+    async fn agent_has_assistant_message_tracks_transcript_writes() {
+        use intent_core::now_iso;
+        let tmp = TempDb::new("test-assistant-probe");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-assistant-probe".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let agent = AgentId("agent-assistant-probe".to_string());
+        let other = AgentId("agent-assistant-probe-other".to_string());
+        for id in [&agent, &other] {
+            store
+                .insert_agent_session(&baseline_test_session(id, &ws_id, &ts, None))
+                .await
+                .expect("insert session");
+        }
+        let full_check = |store: &Store, id: &AgentId| {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                store
+                    .get_agent_messages(&id, None)
+                    .await
+                    .expect("full read")
+                    .iter()
+                    .any(|m| m.role == "assistant")
+            }
+        };
+        let text = |t: &str| serde_json::json!([{"type": "text", "text": t}]);
+
+        assert!(!store.agent_has_assistant_message(&agent).await.unwrap());
+
+        let user = store
+            .append_agent_message(&agent, "user", &text("q1"), &ts)
+            .await
+            .expect("append user");
+        assert!(!store.agent_has_assistant_message(&agent).await.unwrap());
+        assert!(!full_check(&store, &agent).await);
+
+        store
+            .append_agent_message(&agent, "assistant", &text("a1"), &ts)
+            .await
+            .expect("append assistant");
+        let user2 = store
+            .append_agent_message(&agent, "user", &text("q2"), &ts)
+            .await
+            .expect("append user 2");
+        store
+            .append_agent_message(&agent, "assistant", &text("a2"), &ts)
+            .await
+            .expect("append assistant 2");
+        assert!(store.agent_has_assistant_message(&agent).await.unwrap());
+        assert!(full_check(&store, &agent).await);
+        assert!(
+            !store.agent_has_assistant_message(&other).await.unwrap(),
+            "another agent's assistant rows do not count"
+        );
+
+        // Truncation that keeps an earlier assistant reply.
+        store
+            .truncate_agent_messages_from(&agent, user2.seq)
+            .await
+            .expect("truncate after first reply");
+        assert!(store.agent_has_assistant_message(&agent).await.unwrap());
+        assert!(full_check(&store, &agent).await);
+
+        // Truncation back to the first user message drops every reply.
+        store
+            .truncate_agent_messages_from(&agent, user.seq + 1)
+            .await
+            .expect("truncate to first prompt");
+        assert!(!store.agent_has_assistant_message(&agent).await.unwrap());
+        assert!(!full_check(&store, &agent).await);
+
+        // The replaceMessages swap.
+        let reply = text("swapped");
+        store
+            .replace_agent_messages(
+                &agent,
+                &[ReplaceMessage {
+                    role: "assistant",
+                    content: &reply,
+                    metadata: None,
+                    created_at: &ts,
+                }],
+            )
+            .await
+            .expect("replace");
+        assert!(store.agent_has_assistant_message(&agent).await.unwrap());
+        assert!(full_check(&store, &agent).await);
+
+        // A direct role UPDATE.
+        sqlx::query("UPDATE agent_message SET role = 'user' WHERE agent_id = ?")
+            .bind(&agent.0)
+            .execute(store.write_pool())
+            .await
+            .expect("direct update");
+        assert!(!store.agent_has_assistant_message(&agent).await.unwrap());
+        assert!(!full_check(&store, &agent).await);
+    }
+
+    /// The quota-failover partial-turn probe must stay index seeks: both
+    /// the `MAX(seq)` user lookup and the later-assistant test read only the
+    /// `(agent_id, role, seq)` covering index, never `agent_message` rows.
+    #[tokio::test]
+    async fn agent_has_assistant_after_last_user_is_a_covering_index_seek() {
+        let tmp = TempDb::new("test-assistant-after-user-plan");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let plan_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {AGENT_HAS_ASSISTANT_AFTER_LAST_USER_SQL}"
+        )))
+        .bind("agent-any")
+        .fetch_all(store.read_pool())
+        .await
+        .expect("explain query plan");
+        let details: Vec<String> = plan_rows.iter().map(|row| row.get("detail")).collect();
+        let message_steps: Vec<&String> = details
+            .iter()
+            .filter(|detail| detail.contains("agent_message"))
+            .collect();
+        assert_eq!(message_steps.len(), 2, "plan: {details:?}");
+        for detail in message_steps {
+            assert!(
+                detail.starts_with("SEARCH")
+                    && detail.contains("COVERING INDEX idx_agent_message_agent_role_seq"),
+                "probe must seek the (agent_id, role, seq) covering index, got {detail:?} \
+                 (plan: {details:?})"
+            );
+        }
+    }
+
+    /// `agent_has_assistant_after_last_user` agrees with the transcript scan
+    /// it replaced: no rows, a trailing user row, an answered turn, system
+    /// rows interleaved after the user row, truncation, and per-agent scope.
+    #[tokio::test]
+    async fn agent_has_assistant_after_last_user_matches_transcript_scan() {
+        use intent_core::now_iso;
+        let tmp = TempDb::new("test-assistant-after-user");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-assistant-after-user".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let agent = AgentId("agent-assistant-after-user".to_string());
+        let other = AgentId("agent-assistant-after-user-other".to_string());
+        for id in [&agent, &other] {
+            store
+                .insert_agent_session(&baseline_test_session(id, &ws_id, &ts, None))
+                .await
+                .expect("insert session");
+        }
+        let scan = |store: &Store, id: &AgentId| {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                let messages = store
+                    .get_agent_messages(&id, None)
+                    .await
+                    .expect("full read");
+                messages
+                    .iter()
+                    .rposition(|m| m.role == "user")
+                    .is_some_and(|i| messages[i + 1..].iter().any(|m| m.role == "assistant"))
+            }
+        };
+        let check = |expected: bool| {
+            let store = store.clone();
+            let agent = agent.clone();
+            async move {
+                assert_eq!(
+                    store
+                        .agent_has_assistant_after_last_user(&agent)
+                        .await
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(scan(&store, &agent).await, expected);
+            }
+        };
+        let text = |t: &str| serde_json::json!([{"type": "text", "text": t}]);
+
+        check(false).await;
+        store
+            .append_agent_message(&agent, "assistant", &text("greeting"), &ts)
+            .await
+            .expect("append assistant with no user");
+        check(false).await;
+        let user = store
+            .append_agent_message(&agent, "user", &text("q1"), &ts)
+            .await
+            .expect("append user");
+        check(false).await;
+        store
+            .append_agent_message(&agent, "system", &text("model changed"), &ts)
+            .await
+            .expect("append system");
+        check(false).await;
+        store
+            .append_agent_message(&agent, "assistant", &text("partial"), &ts)
+            .await
+            .expect("append assistant");
+        check(true).await;
+        assert!(
+            !store
+                .agent_has_assistant_after_last_user(&other)
+                .await
+                .unwrap(),
+            "another agent's rows do not count"
+        );
+        store
+            .append_agent_message(&agent, "user", &text("q2"), &ts)
+            .await
+            .expect("append user 2");
+        check(false).await;
+        store
+            .append_agent_message(&agent, "assistant", &text("a2"), &ts)
+            .await
+            .expect("append assistant 2");
+        check(true).await;
+        store
+            .truncate_agent_messages_from(&agent, user.seq + 1)
+            .await
+            .expect("truncate to first prompt");
+        check(false).await;
     }
 
     /// Recompute one session's stats live from `agent_message` — the ground
@@ -15112,7 +17442,7 @@ mod tests {
 
     /// `get_agent_user_message_index` (`agent.listUserMessages`, §5.5)
     /// returns only user-role rows, oldest→newest, with previews bounded to
-    /// the requested char count and metadata passed through verbatim; other
+    /// the requested char count and metadata projected; other
     /// roles are excluded in SQL and an empty/unknown agent yields an empty
     /// index.
     #[tokio::test]
@@ -15273,8 +17603,8 @@ mod tests {
         );
         assert_eq!(
             items[1].metadata,
-            Some(serde_json::json!({"automated": true, "source": "hook"})),
-            "metadata passes through verbatim"
+            Some(serde_json::json!({"source": "hook"})),
+            "metadata is projected to the classification fields"
         );
         assert_eq!(
             items[2].preview.chars().count(),
@@ -15301,6 +17631,186 @@ mod tests {
             .await
             .expect("empty index")
             .is_empty());
+    }
+
+    /// Regression for intent-hq/intent#8278: a busy coordinator's
+    /// event-notification rows carry whole event payloads in
+    /// `metadata.events`, which made the index ~20 MB. The index serves only
+    /// the classification fields, trimmed inside SQL, and the SQL pre-trim
+    /// agrees with the Rust projection on every shape.
+    #[tokio::test]
+    async fn get_agent_user_message_index_projects_heavy_metadata() {
+        let tmp = TempDb::new("index-metadata-projection");
+        let store = Store::open(&tmp).await.unwrap();
+        let ts = intent_core::now_iso();
+        let ws = WorkspaceId("ws-index-projection".into());
+        let agent = AgentId("agent-index-projection".into());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws, &ts))
+            .await
+            .unwrap();
+        store
+            .insert_agent_session(&baseline_test_session(&agent, &ws, &ts, None))
+            .await
+            .unwrap();
+        let report = "r".repeat(64 * 1024);
+        let cases = [
+            (
+                serde_json::json!({
+                    "type": "event_notification",
+                    "events": [{"type": "agent:reportToParent", "report": report}],
+                    "queueInfo": {
+                        "queuedAt": "2026-11-01T07:01:11Z",
+                        "waitedMs": 6200,
+                        "batchId": "b-1",
+                        "queuedMessageId": "q-1",
+                        "extra": {"big": report},
+                    },
+                }),
+                Some(serde_json::json!({
+                    "type": "event_notification",
+                    "queueInfo": {"queuedAt": "2026-11-01T07:01:11Z", "waitedMs": 6200, "batchId": "b-1"},
+                })),
+            ),
+            (
+                serde_json::json!({"fromAgentId": "agent-a", "source": "system", "fromPrincipalId": "p-1", "model": "m"}),
+                Some(
+                    serde_json::json!({"fromAgentId": "agent-a", "source": "system", "fromPrincipalId": "p-1"}),
+                ),
+            ),
+            (
+                serde_json::json!({"type": 7, "source": {"nested": true}, "queueInfo": {"queuedAt": 1, "waitedMs": "x"}}),
+                None,
+            ),
+            (
+                serde_json::json!({"queueInfo": {"queuedMessageId": "q-2"}}),
+                None,
+            ),
+            (serde_json::json!({"userAppMessageId": "app-1"}), None),
+            (
+                serde_json::json!({"queueInfo": {"waitedMs": 1.5}}),
+                Some(serde_json::json!({"queueInfo": {"waitedMs": 1.5}})),
+            ),
+            (serde_json::json!(["not", "an", "object"]), None),
+            (serde_json::json!("string metadata"), None),
+        ];
+        for (metadata, _) in &cases {
+            store
+                .append_agent_message_with_metadata(
+                    &agent,
+                    "user",
+                    &serde_json::json!([{"type": "text", "text": "row"}]),
+                    Some(metadata),
+                    &ts,
+                )
+                .await
+                .unwrap();
+        }
+        let index = store
+            .get_agent_user_message_index(&agent, 10)
+            .await
+            .unwrap();
+        assert_eq!(index.len(), cases.len());
+        for (item, (metadata, expected)) in index.iter().zip(&cases) {
+            assert_eq!(&item.metadata, expected, "projection of {metadata}");
+            assert_eq!(
+                &project_user_message_index_metadata(metadata),
+                expected,
+                "Rust projection of {metadata}"
+            );
+        }
+        let encoded =
+            serde_json::to_string(&index.iter().map(|i| i.metadata.clone()).collect::<Vec<_>>())
+                .unwrap();
+        assert!(
+            encoded.len() < 1024,
+            "heavy keys never leave the store: {encoded}"
+        );
+    }
+
+    /// A paged index read serves the newest `limit` rows oldest→newest, and
+    /// its `next_before_seq` walks older pages to the start without gaps or
+    /// repeats.
+    #[tokio::test]
+    async fn get_agent_user_message_index_page_walks_newest_first() {
+        let tmp = TempDb::new("index-paging");
+        let store = Store::open(&tmp).await.unwrap();
+        let ts = intent_core::now_iso();
+        let ws = WorkspaceId("ws-index-paging".into());
+        let agent = AgentId("agent-index-paging".into());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws, &ts))
+            .await
+            .unwrap();
+        store
+            .insert_agent_session(&baseline_test_session(&agent, &ws, &ts, None))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for n in 0..7 {
+            let row = store
+                .append_agent_message(
+                    &agent,
+                    "user",
+                    &serde_json::json!([{"type": "text", "text": format!("user {n}")}]),
+                    &ts,
+                )
+                .await
+                .unwrap();
+            ids.push(row.id);
+            store
+                .append_agent_message(
+                    &agent,
+                    "assistant",
+                    &serde_json::json!([{"type": "text", "text": "reply"}]),
+                    &ts,
+                )
+                .await
+                .unwrap();
+        }
+        let page = |before_seq| UserMessageIndexPageRequest {
+            limit: 3,
+            before_seq,
+        };
+        let first = store
+            .get_agent_user_message_index_page(&agent, 300, Some(page(None)))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+            ids[4..].to_vec(),
+            "newest rows, oldest→newest"
+        );
+        let mut walked: Vec<String> = first.items.iter().map(|i| i.id.clone()).collect();
+        let mut cursor = first.next_before_seq;
+        let mut pages = 1;
+        while let Some(before_seq) = cursor {
+            let next = store
+                .get_agent_user_message_index_page(&agent, 300, Some(page(Some(before_seq))))
+                .await
+                .unwrap();
+            let mut older: Vec<String> = next.items.iter().map(|i| i.id.clone()).collect();
+            older.append(&mut walked);
+            walked = older;
+            cursor = next.next_before_seq;
+            pages += 1;
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(walked, ids, "pages cover every user row exactly once");
+
+        let exact = store
+            .get_agent_user_message_index_page(
+                &agent,
+                300,
+                Some(UserMessageIndexPageRequest {
+                    limit: 7,
+                    before_seq: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.items.len(), 7);
+        assert_eq!(exact.next_before_seq, None, "no older rows remain");
     }
 
     /// The SQL preview extraction (`MESSAGE_FTS_TEXT_SQL` + `substr`) shapes:
@@ -15376,7 +17886,7 @@ mod tests {
 
     /// `get_agent_session_summary` returns the session row with `messages`
     /// empty even when a transcript exists, and maps an unknown id to
-    /// `NotFound` (matching `get_agent_session`).
+    /// `NotFound` (matching `get_agent_session_with_transcript`).
     #[tokio::test]
     async fn get_agent_session_summary_excludes_messages() {
         use intent_core::now_iso;
@@ -15424,6 +17934,83 @@ mod tests {
             Err(Error::NotFound(_)) => {}
             other => panic!("expected NotFound, got {other:?}"),
         }
+    }
+
+    /// A summary omits `system_prompt` (and the other heavy columns), and the
+    /// only way to persist a change found through one is to re-read the full
+    /// row: `AgentSessionSummary` cannot reach `update_agent_session` (pinned
+    /// at compile time by `tests/compile_fail.rs`). This guards
+    /// the runtime half: the full-row re-read keeps `system_prompt`, so the
+    /// write-back cannot clear it.
+    #[tokio::test]
+    async fn summary_lacks_heavy_columns_and_full_row_write_back_keeps_system_prompt() {
+        use intent_core::now_iso;
+
+        use uuid::Uuid;
+        let tmp = TempDb::new("test-agent-repo");
+        let store = Store::open(&tmp).await.expect("create test store");
+        let ts = now_iso();
+        let ws_id = WorkspaceId("ws-summary-write".to_string());
+        store
+            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
+            .await
+            .expect("insert workspace");
+        let agent_id = AgentId(format!("agent-{}", Uuid::new_v4()));
+        let mut session = baseline_test_session(&agent_id, &ws_id, &ts, None);
+        session.system_prompt = Some("keep me".to_string());
+        session.initial_message = Some("first".to_string());
+        store
+            .insert_agent_session(&session)
+            .await
+            .expect("insert session");
+
+        let summary = store
+            .get_agent_session_summary(&agent_id)
+            .await
+            .expect("summary");
+        assert_eq!(summary.system_prompt, None, "summary omits system_prompt");
+        assert_eq!(
+            summary.initial_message, None,
+            "summary omits initial_message"
+        );
+
+        let mut full = store
+            .get_agent_session_without_messages(&agent_id)
+            .await
+            .expect("full row");
+        full.name = "Renamed".to_string();
+        store
+            .update_agent_session(&ws_id, &full)
+            .await
+            .expect("update");
+
+        let stored = store
+            .get_agent_session_without_messages(&agent_id)
+            .await
+            .expect("re-read");
+        assert_eq!(stored.name, "Renamed");
+        assert_eq!(stored.system_prompt.as_deref(), Some("keep me"));
+        assert_eq!(stored.initial_message.as_deref(), Some("first"));
+    }
+
+    /// `AgentSessionSummary::from_session` strips the heavy columns and the
+    /// message log, so a summary built from a full row has the same shape as
+    /// a summary read.
+    #[test]
+    fn summary_from_session_strips_heavy_columns() {
+        let ts = intent_core::now_iso();
+        let ws_id = WorkspaceId("ws-summary-shape".to_string());
+        let agent_id = AgentId("agent-summary-shape".to_string());
+        let mut session = baseline_test_session(&agent_id, &ws_id, &ts, None);
+        session.system_prompt = Some("prompt".to_string());
+        session.initial_message = Some("first".to_string());
+        session.image_blocks = Some(serde_json::json!([{"type": "image"}]));
+        let summary = AgentSessionSummary::from_session(session);
+        assert_eq!(summary.system_prompt, None);
+        assert_eq!(summary.initial_message, None);
+        assert_eq!(summary.image_blocks, None);
+        assert!(summary.messages.is_empty());
+        assert_eq!(summary.into_read_only_session().id, agent_id);
     }
 
     /// `get_agent_statuses` returns every requested id's persisted status in
@@ -15579,7 +18166,10 @@ mod tests {
             .await
             .expect("update metadata");
 
-        let after = store.get_agent_session(&agent_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(after.metadata, Some(metadata.clone()));
         assert_eq!(after.updated_at, later);
         assert_eq!(
@@ -15658,7 +18248,10 @@ mod tests {
                 .remove(&ws)
                 .unwrap(),
         ];
-        let full = store.list_agent_sessions(&ws).await.unwrap();
+        let full = store
+            .list_agent_sessions_with_transcripts(&ws)
+            .await
+            .unwrap();
         let mut individual = Vec::new();
         for session in &full {
             individual.push(store.get_agent_session_summary(&session.id).await.unwrap());
@@ -15670,7 +18263,15 @@ mod tests {
                 let original = full.iter().find(|s| s.id == row.id).unwrap();
                 assert_eq!(row.metadata, original.metadata);
                 let expected = original.metadata.as_ref().and_then(chief_prompt_version);
-                let lite = AgentLite::from_session(row, 0, None, None, None, None, None);
+                let lite = AgentLite::from_session(
+                    row.into_read_only_session(),
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 assert_eq!(lite.metadata.chief_prompt_version, expected);
                 assert_eq!(
                     serde_json::to_value(lite).unwrap()["metadata"]
@@ -15701,7 +18302,7 @@ mod tests {
         store.update_agent_session(&ws, &stale).await.unwrap();
         assert_eq!(
             store
-                .get_agent_session(&id)
+                .get_agent_session_with_transcript(&id)
                 .await
                 .unwrap()
                 .metadata
@@ -15722,7 +18323,7 @@ mod tests {
         stale.name = "Renamed by stale writer".into();
         stale.metadata.as_mut().unwrap()["unrelated"] = json!("preserved");
         store.update_agent_session(&ws, &stale).await.unwrap();
-        let after = store.get_agent_session(&id).await.unwrap();
+        let after = store.get_agent_session_with_transcript(&id).await.unwrap();
         assert_eq!(after.name, stale.name);
         assert_eq!(
             after.metadata,
@@ -15784,7 +18385,10 @@ mod tests {
             .await
             .expect("sibling write");
         assert!(wrote);
-        let after = store.get_agent_session(&agent_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         let metadata = after.metadata.as_ref().expect("metadata");
         assert_eq!(metadata["lastSeenMessageId"], serde_json::json!("msg-1"));
         assert_eq!(
@@ -15810,7 +18414,10 @@ mod tests {
             .await
             .expect("guard miss is not an error");
         assert!(!wrote, "stale expected value must not write");
-        let after = store.get_agent_session(&agent_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(
             after.metadata.as_ref().expect("metadata")["lastSeenMessageId"],
             serde_json::json!("msg-1"),
@@ -15830,7 +18437,10 @@ mod tests {
             .await
             .expect("guard hit");
         assert!(wrote);
-        let after = store.get_agent_session(&agent_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         let metadata = after.metadata.as_ref().expect("metadata");
         assert_eq!(metadata["lastSeenMessageId"], serde_json::json!("msg-2"));
         assert_eq!(
@@ -15859,7 +18469,10 @@ mod tests {
             .await
             .expect("legacy write");
         assert!(wrote);
-        let after = store.get_agent_session(&legacy).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&legacy)
+            .await
+            .expect("get");
         let metadata = after.metadata.as_ref().expect("metadata");
         assert_eq!(metadata["lastSeenMessageId"], serde_json::json!("msg-1"));
         assert_eq!(
@@ -15938,7 +18551,10 @@ mod tests {
             .await
             .expect("no-touch write");
         assert!(wrote);
-        let after = store.get_agent_session(&agent_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(
             after.metadata.as_ref().expect("metadata")["lastSeenMessageId"],
             serde_json::json!("msg-1")
@@ -15961,7 +18577,10 @@ mod tests {
             .await
             .expect("guard miss is not an error");
         assert!(!wrote);
-        let after = store.get_agent_session(&agent_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(after.updated_at, pinned);
 
         // Default variant: `Some(ts)` still refreshes the column.
@@ -15978,7 +18597,10 @@ mod tests {
             .await
             .expect("stamping write");
         assert!(wrote);
-        let after = store.get_agent_session(&agent_id).await.expect("get");
+        let after = store
+            .get_agent_session_with_transcript(&agent_id)
+            .await
+            .expect("get");
         assert_eq!(
             after.updated_at, later,
             "updated_at: Some(ts) must refresh the column"
@@ -16876,10 +19498,12 @@ mod tests {
         // migration added), then re-run the migration file verbatim via
         // raw_sql — no statement re-parsing (PR #742 review).
         for column in ["last_assistant_preview", "last_user_preview"] {
-            sqlx::query(&format!("ALTER TABLE agent_session DROP COLUMN {column}"))
-                .execute(store.write_pool())
-                .await
-                .expect("drop preview column");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE agent_session DROP COLUMN {column}"
+            )))
+            .execute(store.write_pool())
+            .await
+            .expect("drop preview column");
         }
         sqlx::raw_sql(include_str!(
             "../migrations/0066_agent_session_last_message_previews.sql"
@@ -17555,7 +20179,7 @@ mod tests {
             .expect("insert seeded session");
         let stamped = read_id_column(&store, &seeded).await;
         let persisted = store
-            .get_agent_session(&seeded)
+            .get_agent_session_with_transcript(&seeded)
             .await
             .expect("reload seeded session");
         assert_eq!(persisted.messages.len(), 3);
@@ -18885,7 +21509,10 @@ mod tests {
         session.harness_features = Some(snapshot.clone());
         store.insert_agent_session(&session).await.expect("insert");
 
-        let full = store.get_agent_session(&session.id).await.expect("get");
+        let full = store
+            .get_agent_session_with_transcript(&session.id)
+            .await
+            .expect("get");
         assert_eq!(full.harness_version, "2.3");
         assert_eq!(full.harness_features, Some(snapshot.clone()));
         let summary = store
@@ -18921,7 +21548,10 @@ mod tests {
         .await
         .expect("raw legacy insert");
 
-        let full = store.get_agent_session(&session.id).await.expect("get");
+        let full = store
+            .get_agent_session_with_transcript(&session.id)
+            .await
+            .expect("get");
         assert_eq!(full.harness_version, "1.0", "backfill pins 1.0");
         assert_eq!(full.harness_features, None, "legacy rows carry no snapshot");
         let summary = store
@@ -18979,48 +21609,11 @@ mod tests {
         AgentSession {
             id: AgentId(format!("agent-{}", uuid::Uuid::new_v4())),
             workspace_id: ws_id.clone(),
-            parent_agent_id: None,
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Harness".to_string(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
-            system_prompt: None,
-            specialist: None,
             status: AgentStatus::Idle,
-            is_active: false,
-            messages: vec![],
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             created_at: ts.clone(),
             updated_at: ts,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
+            ..Default::default()
         }
     }
 
@@ -19191,57 +21784,15 @@ mod tests {
 
     /// Insert a minimal workspace row so agent-session FKs resolve.
     async fn insert_test_workspace(store: &Store, ws_id: &WorkspaceId) {
-        use intent_core::{
-            now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus,
-        };
+        use intent_core::{now_iso, Workspace};
         let ts = now_iso();
         let workspace = Workspace {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts,
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         store
             .insert_workspace(&workspace)
@@ -19474,7 +22025,7 @@ mod tests {
             "EXPLAIN QUERY PLAN {}",
             search_messages_fts_sql(true, true, true)
         );
-        let plan: Vec<String> = sqlx::query(&sql)
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind("ws-plan")
             .bind(PREFER_WORKSPACE_BOOST)
             .bind(ARCHIVED_WORKSPACE_PENALTY)

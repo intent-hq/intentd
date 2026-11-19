@@ -1003,3 +1003,151 @@ async fn monitor_continuation_queue_copy_failure_rolls_back_receipt() {
     assert_eq!(recovered[0].turn_id, "receipt-only-turn");
     assert_eq!(recovered[0].payload["content"], "receipt-only warning");
 }
+
+#[tokio::test]
+async fn hook_or_script_monitor_waiting_lookup_is_one_union_over_both_tables() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+    let (hooked, hook_agent) = seed(&store, "hooked").await;
+    let (monitored, monitor_agent) = seed(&store, "monitored").await;
+    let (settled, settled_agent) = seed(&store, "settled").await;
+    let (both, both_agent) = seed(&store, "both").await;
+    let (idle, _) = seed(&store, "idle").await;
+    store
+        .insert_hook(&sample_hook(
+            &HookId("hook-hooked".into()),
+            &hooked,
+            &hook_agent,
+            "h",
+        ))
+        .await
+        .unwrap();
+    store
+        .insert_hook(&sample_hook(
+            &HookId("hook-both".into()),
+            &both,
+            &both_agent,
+            "h",
+        ))
+        .await
+        .unwrap();
+    store
+        .insert_script_monitor(&monitor(&monitored, &monitor_agent, "active"))
+        .await
+        .unwrap();
+    store
+        .insert_script_monitor(&monitor(&both, &both_agent, "both-active"))
+        .await
+        .unwrap();
+    let done = monitor(&settled, &settled_agent, "done");
+    store.insert_script_monitor(&done).await.unwrap();
+    store
+        .settle_script_monitor(&triggered(&done))
+        .await
+        .unwrap();
+
+    let ids = [
+        hooked.clone(),
+        monitored.clone(),
+        settled.clone(),
+        both.clone(),
+        idle.clone(),
+    ];
+    let waiting = store
+        .workspaces_with_active_hooks_or_script_monitors(&ids)
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting,
+        [hooked, monitored, both]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+    );
+    assert!(store
+        .workspaces_with_active_hooks_or_script_monitors(&[])
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// A machine-run wake (`remoteAgentId`) has no notification job: the message
+/// and queue fences let it through as an ordinary message, while a home-run
+/// wake with no job stays fenced.
+#[tokio::test]
+async fn machine_run_wakes_pass_the_message_and_queue_fences() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+    let (ws, agent) = seed(&store, "machine").await;
+    let blocks = json!([{"type":"text","text":"wake"}]);
+    let machine = json!({
+        "type": "script_monitor_wake",
+        "monitorId": "machine-monitor",
+        "workspaceId": ws,
+        "remoteAgentId": agent,
+        "nodeId": "mac",
+    });
+    let home = json!({"type":"script_monitor_wake","monitorId":"home-monitor","workspaceId":ws});
+    store
+        .append_agent_message_with_provenance(
+            &agent,
+            "machine-wake",
+            "user",
+            &blocks,
+            Some(&machine),
+            &now_iso(),
+            crate::UsageMessageOrigin::Excluded,
+        )
+        .await
+        .expect("a machine-run wake persists");
+    let refused = store
+        .append_agent_message_with_provenance(
+            &agent,
+            "home-wake",
+            "user",
+            &blocks,
+            Some(&home),
+            &now_iso(),
+            crate::UsageMessageOrigin::Excluded,
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a home-run wake without a job stays fenced"
+    );
+
+    let row = |id: &str, md: &serde_json::Value| crate::AgentQueueRow {
+        id: id.into(),
+        agent_id: agent.clone(),
+        position: 0,
+        payload: json!({"id":id,"turnId":id,"messageMetadata":md}),
+        created_at: now_iso(),
+        turn_id: id.into(),
+    };
+    store
+        .replace_agent_queue(&agent, &[row("machine-q", &machine)])
+        .await
+        .unwrap();
+    store
+        .replace_agent_queue(
+            &agent,
+            &[row("machine-q", &machine), {
+                let mut r = row("home-q", &home);
+                r.position = 1;
+                r
+            }],
+        )
+        .await
+        .unwrap();
+    let ids: Vec<String> = store
+        .load_all_agent_queues()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["machine-q".to_owned()],
+        "only the home wake is dropped"
+    );
+}

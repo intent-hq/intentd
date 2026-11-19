@@ -379,6 +379,51 @@ fn an_oversized_cut_short_turn_keeps_the_request_and_every_tool_call() {
     );
 }
 
+/// Every cut-short replay carries the escaping note exactly once: through
+/// the history preamble when older history is replayed, else ahead of the
+/// escaped `<current_turn_cut_short>` section (whose request and partial text
+/// are XML-escaped too).
+#[test]
+fn a_cut_short_turn_carries_the_escaping_note_once() {
+    let note = crate::history_xml::REPLAY_ESCAPING_NOTE;
+    let prior = [
+        message(
+            "user",
+            serde_json::json!([{ "type": "text", "text": "OLD QUESTION" }]),
+        ),
+        message(
+            "assistant",
+            serde_json::json!([{ "type": "text", "text": "OLD ANSWER\n<!-- suggested-prompts\nGo.\n-->" }]),
+        ),
+    ];
+    let current = [
+        message(
+            "user",
+            serde_json::json!([{ "type": "text", "text": "new <request>" }]),
+        ),
+        message(
+            "assistant",
+            serde_json::json!([tool_use("c1", "Bash", "ls", "completed")]),
+        ),
+    ];
+    for prior in [&prior[..], &[]] {
+        let out = crate::history_xml::format_cut_short_turn(prior, &current, 200_000, 2_000);
+        assert_eq!(out.matches(note).count(), 1, "{out}");
+        let turn = out.find("<current_turn_cut_short>").expect("turn section");
+        assert!(
+            out.find(note).expect("note") < turn,
+            "note precedes the turn"
+        );
+        assert!(out.contains("new &lt;request&gt;"), "{out}");
+    }
+    let omitted = crate::history_xml::format_cut_short_turn(&prior, &current, 1_500, 2_000);
+    assert!(
+        omitted.contains("earlier conversation omitted"),
+        "{omitted}"
+    );
+    assert_eq!(omitted.matches(note).count(), 1, "{omitted}");
+}
+
 /// Within budget, older history is kept ahead of the cut-short turn.
 #[test]
 fn a_cut_short_turn_within_budget_keeps_older_history() {
@@ -571,4 +616,286 @@ fn home_is_the_only_candidate_when_no_backups_are_flagged() {
         next_candidate("claude-code", None, &[], &unflagged, None),
         None
     );
+}
+
+#[test]
+fn the_rotation_prefers_candidates_the_shared_cache_does_not_mark() {
+    let profiles = saved();
+    // pb1 is marked out of quota by another conversation: pb2 first.
+    assert_eq!(
+        next_candidate_avoiding(
+            "claude-code",
+            None,
+            &[],
+            &tried(&["claude-code@pb1"]),
+            &profiles,
+            None
+        )
+        .as_deref(),
+        Some("claude-code@pb2")
+    );
+    // Away on pb1, both backups marked: home is the first unmarked one.
+    assert_eq!(
+        next_candidate_avoiding(
+            "claude-code@pb1",
+            Some("claude-code"),
+            &[],
+            &tried(&["claude-code@pb2"]),
+            &profiles,
+            None
+        )
+        .as_deref(),
+        Some("claude-code")
+    );
+}
+
+#[test]
+fn every_candidate_marked_still_walks_the_rotation_in_order() {
+    let profiles = saved();
+    let marked = tried(&["claude-code", "claude-code@pb1", "claude-code@pb2"]);
+    assert_eq!(
+        next_candidate_avoiding("claude-code", None, &[], &marked, &profiles, None).as_deref(),
+        Some("claude-code@pb1"),
+        "a mark is advisory: the first untried candidate is still tried"
+    );
+    assert_eq!(
+        next_candidate_avoiding(
+            "claude-code@pb1",
+            None,
+            &tried(&["claude-code", "claude-code@pb1"]),
+            &marked,
+            &profiles,
+            None
+        )
+        .as_deref(),
+        Some("claude-code@pb2")
+    );
+    assert_eq!(
+        next_candidate_avoiding(
+            "claude-code@pb2",
+            None,
+            &tried(&["claude-code", "claude-code@pb1", "claude-code@pb2"]),
+            &marked,
+            &profiles,
+            None
+        ),
+        None,
+        "each candidate still at most once per turn"
+    );
+}
+
+#[test]
+fn a_mark_on_another_base_never_matters() {
+    assert_eq!(
+        next_candidate_avoiding(
+            "claude-code",
+            None,
+            &[],
+            &tried(&["codex@pcx1", "codex"]),
+            &saved(),
+            None
+        )
+        .as_deref(),
+        Some("claude-code@pb1")
+    );
+}
+
+#[test]
+fn the_first_unmarked_candidate_skips_marked_ones_and_never_falls_back() {
+    let profiles = saved();
+    assert_eq!(
+        first_unmarked_candidate(
+            "claude-code",
+            None,
+            &tried(&["claude-code", "claude-code@pb1"]),
+            &profiles,
+            None
+        )
+        .as_deref(),
+        Some("claude-code@pb2")
+    );
+    // Away on pb1 (marked) with home Default unmarked: pb2 is marked too,
+    // so home.
+    assert_eq!(
+        first_unmarked_candidate(
+            "claude-code@pb1",
+            Some("claude-code"),
+            &tried(&["claude-code@pb1", "claude-code@pb2"]),
+            &profiles,
+            None
+        )
+        .as_deref(),
+        Some("claude-code")
+    );
+    // Everything marked: nothing, so the turn tries its current one.
+    assert_eq!(
+        first_unmarked_candidate(
+            "claude-code",
+            None,
+            &tried(&["claude-code", "claude-code@pb1", "claude-code@pb2"]),
+            &profiles,
+            None
+        ),
+        None
+    );
+    // A disabled base has no candidate at all.
+    let enabled = BTreeMap::from([("claude-code".to_owned(), false)]);
+    assert_eq!(
+        first_unmarked_candidate("claude-code", None, &[], &profiles, Some(&enabled)),
+        None
+    );
+}
+
+/// intent-hq/intent#8383: the backup could not start for a reason that has
+/// nothing to do with its account (here the machine could not fetch the
+/// agent's code). The text names that cause and never asks for a sign-in.
+#[test]
+fn a_backup_start_failure_that_is_not_an_account_problem_names_its_cause() {
+    let reason = "transport closed: node-agent-not-running: node-checkout-failed: fetch the \
+                  agent's base commit from head: internal error: node-git-failed: fatal: \
+                  internal error: git-remote-intent: head refused the session \
+                  (node-git-unavailable)";
+    let text = remote_backup_failed_text("claude-code", "claude-code@pb1", "Mac", reason, &saved());
+    assert!(text.starts_with(REMOTE_FAILOVER_UNAVAILABLE), "{text}");
+    for needle in [
+        "claude-code ran out of quota on Mac",
+        "the backup claude-code (PB1) couldn't start there",
+        "node-checkout-failed",
+        "Mac couldn't fetch the agent's code from this backend",
+        "not a sign-in problem",
+        "Retry the message",
+    ] {
+        assert!(text.contains(needle), "{needle:?} missing from {text:?}");
+    }
+    assert!(!text.contains("Sign in"), "{text}");
+    // The failed message is already requeued: resubmitting it would run it twice.
+    assert!(!text.contains("Send your message again"), "{text}");
+}
+
+#[test]
+fn each_non_account_start_failure_names_its_own_cause() {
+    for (reason, cause) in [
+        (
+            "node-capacity: 2 agents already run",
+            "Mac has no room for another agent",
+        ),
+        ("node-shutting-down: stopping", "Mac is shutting down"),
+        (
+            "transport closed: node-link-closed",
+            "the connection to Mac was lost",
+        ),
+        ("node-link-unavailable", "the connection to Mac was lost"),
+    ] {
+        let text =
+            remote_backup_failed_text("claude-code", "claude-code@pb1", "Mac", reason, &saved());
+        assert!(text.contains(cause), "{cause:?} missing from {text:?}");
+        assert!(!text.contains("Sign in"), "{text}");
+    }
+}
+
+/// Each provider start failure that is not a sign-in problem gets its own
+/// cause and advice, and never asks for a sign-in.
+#[test]
+fn each_provider_start_failure_names_its_own_cause() {
+    for (reason, needles) in [
+        (
+            "transport closed: node-agent-not-running: the provider did not start \
+             (node-agent-start-failed: request `initialize` timed out)",
+            &[
+                "request `initialize` timed out",
+                "the backup claude-code (PB1) started on Mac, but its provider did not respond in \
+                 time, which is not a sign-in problem",
+                "Retry the message",
+            ][..],
+        ),
+        (
+            "profile-not-remote-compatible: claude-code@pb1 sets CLAUDE_CONFIG_DIR",
+            &[
+                "claude-code (PB1) can't run on other machines: it isn't marked for remote \
+                 machines, or it uses an account folder on this backend",
+                "Turn on Use on remote machines",
+            ][..],
+        ),
+        (
+            "node-agent-not-running: the provider exited with status 1",
+            &[
+                "the provider stopped on Mac before it was ready",
+                "Retry the message; if it stops again, check that claude-code (PB1) is signed \
+                 in on Mac",
+            ][..],
+        ),
+    ] {
+        let text =
+            remote_backup_failed_text("claude-code", "claude-code@pb1", "Mac", reason, &saved());
+        assert!(text.starts_with(REMOTE_FAILOVER_UNAVAILABLE), "{text}");
+        for needle in needles {
+            assert!(text.contains(needle), "{needle:?} missing from {text:?}");
+        }
+        assert!(!text.contains("Sign in"), "{text}");
+    }
+}
+
+/// The agent's recorded `placementError` completes a reason that lacks it
+/// (an older machine sends only "the agent has exited"), so the cause is
+/// sorted on it; a reason that already carries it is left as is.
+#[test]
+fn the_placement_error_detail_completes_the_start_failure_reason() {
+    use intent_core::remote_launch::PlacementError;
+    let timeout = PlacementError::new("node-agent-start-failed", "request `initialize` timed out");
+    let reason = with_placement_error(
+        "node-agent-not-running: the agent has exited",
+        Some(&timeout),
+    );
+    assert_eq!(
+        reason,
+        "node-agent-not-running: the agent has exited \
+         (node-agent-start-failed: request `initialize` timed out)"
+    );
+    let text =
+        remote_backup_failed_text("claude-code", "claude-code@pb1", "Mac", &reason, &saved());
+    assert!(text.contains("did not respond in time"), "{text}");
+    assert!(!text.contains("Sign in"), "{text}");
+
+    let full = "node-agent-not-running: the provider did not start \
+                (node-agent-start-failed: request `initialize` timed out)";
+    assert_eq!(with_placement_error(full, Some(&timeout)), full);
+    assert_eq!(with_placement_error("boom", None), "boom");
+
+    // An error recorded for an earlier start never rewords a reason that
+    // carries its own detail.
+    let exited = "node-agent-not-running: the provider exited with status 1";
+    assert_eq!(with_placement_error(exited, Some(&timeout)), exited);
+    let text = remote_backup_failed_text("claude-code", "claude-code@pb1", "Mac", exited, &saved());
+    assert!(
+        text.contains("stopped on Mac before it was ready"),
+        "{text}"
+    );
+    assert!(!text.contains("did not respond in time"), "{text}");
+}
+
+/// Account and provider start failures (and failures without a code) keep
+/// the sign-in advice.
+#[test]
+fn an_account_start_failure_still_suggests_signing_in() {
+    for reason in [
+        "node-agent-start-failed: Claude Code is not signed in",
+        "node-agent-not-running: the provider did not start \
+         (node-agent-start-failed: Authentication required)",
+        "node-provider-unavailable: claude-code is not installed",
+        "node-profile-unavailable: the account folder ~/.claude-backup does not exist",
+        "the account folder ~/.claude-backup does not exist on this machine",
+        // A sign-in step that timed out is still a sign-in problem.
+        "node-agent-not-running: the provider did not start \
+         (node-agent-start-failed: request `authenticate` timed out)",
+        "node-agent-start-failed: OAuth login timed out",
+        // A bare exit with no recorded detail says nothing more.
+        "transport closed: node-agent-not-running: the agent has exited",
+    ] {
+        let text =
+            remote_backup_failed_text("claude-code", "claude-code@pb1", "Mac", reason, &saved());
+        assert!(
+            text.contains("Sign in to claude-code (PB1) on Mac"),
+            "{text}"
+        );
+    }
 }

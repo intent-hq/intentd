@@ -24,6 +24,23 @@ pub(super) fn observed(previous: &Value, fresh: &Value) -> Value {
             }
         }
     }
+    // An unreadable thread read omits the count: keep the last known one so
+    // the diff stays quiet unless a recovered count differs from it.
+    if result
+        .pointer("/requirements/threads/unresolved")
+        .is_none_or(Value::is_null)
+    {
+        if let (Some(count), Some(threads)) = (
+            previous
+                .pointer("/requirements/threads/unresolved")
+                .filter(|v| v.is_i64()),
+            result
+                .pointer_mut("/requirements/threads")
+                .and_then(Value::as_object_mut),
+        ) {
+            threads.insert("unresolved".into(), count.clone());
+        }
+    }
     if fresh["requirements"]["checks"]["items"].is_null()
         && previous["headSha"] == result["headSha"]
         && !previous["headSha"].is_null()
@@ -110,6 +127,9 @@ pub(super) fn diff(old: &Value, new: &Value) -> Vec<String> {
             }
         }
     }
+    // Counts compare the carried last known count (see `observed`): an
+    // unreadable read is silent, and only a count never known before
+    // reports as "readable again".
     match (
         old["requirements"]["threads"]["unresolved"].as_i64(),
         new["requirements"]["threads"]["unresolved"].as_i64(),
@@ -122,9 +142,6 @@ pub(super) fn diff(old: &Value, new: &Value) -> Vec<String> {
                 "thread(s) unresolved/opened"
             }
         )),
-        (Some(_), None) => {
-            changes.push("review threads unreadable (resolution state unavailable)".into());
-        }
         (None, Some(b)) => changes.push(format!("review threads readable again: {b} unresolved")),
         _ => {}
     }
@@ -193,6 +210,11 @@ fn diff_checks(old: &Value, new: &Value) -> Vec<String> {
     }
     let empty = Vec::new();
     let previous = before["items"].as_array().unwrap_or(&empty);
+    // A baseline persisted before skipped checks were told apart has no
+    // `skipped` key and recorded them as `passed`: not a transition.
+    let legacy_skipped = before
+        .as_object()
+        .is_some_and(|c| !c.contains_key("skipped"));
     let mut changes = Vec::new();
     for item in items {
         let (Some(name), Some(status)) = (item["name"].as_str(), item["status"].as_str()) else {
@@ -200,7 +222,10 @@ fn diff_checks(old: &Value, new: &Value) -> Vec<String> {
         };
         if let Some(prior) = previous.iter().find(|p| p["name"] == name) {
             if let Some(was) = prior["status"].as_str() {
-                if was != status && !(was == "pending" && status == "passed") {
+                if was != status
+                    && !(was == "pending" && matches!(status, "passed" | "skipped"))
+                    && !(legacy_skipped && was == "passed" && status == "skipped")
+                {
                     changes.push(format!("check {name}: {was} → {status}"));
                 }
             }
@@ -216,7 +241,7 @@ fn diff_checks(old: &Value, new: &Value) -> Vec<String> {
                     }
                 }
             }
-        } else if status != "passed" {
+        } else if !matches!(status, "passed" | "skipped") {
             changes.push(format!("check started: {name} ({status})"));
         }
     }
@@ -234,11 +259,10 @@ fn diff_checks(old: &Value, new: &Value) -> Vec<String> {
             after["failed"].as_i64(),
         ) {
             if total > 0 {
-                changes.push(if failed == 0 {
-                    format!("all checks passed ({total})")
-                } else {
-                    format!("all checks completed: {passed} passed, {failed} failed")
-                });
+                let skipped = crate::harness::review_wake::skipped_names(&after["items"]);
+                changes.push(crate::harness::review_wake::checks_completed(
+                    total, passed, failed, &skipped,
+                ));
             }
         }
     }
@@ -276,6 +300,58 @@ mod tests {
     }
 
     #[test]
+    fn qualified_diff_completion_names_skipped_checks() {
+        let item = |name: &str, status: &str| json!({"name":name,"status":status,"required":true});
+        let with = |items: Vec<Value>, passed: i64, skipped: i64, pending: i64| {
+            json!({"state":"open","isDraft":false,"headSha":"abc","requirements":{"checks":{
+                "items":items,"requiredKnown":true,"total":3,"passed":passed,"skipped":skipped,
+                "failed":0,"pending":pending}}})
+        };
+        let before = with(
+            vec![
+                item("build", "pending"),
+                item("coverage-all", "pending"),
+                item("coverage-e2e", "pending"),
+            ],
+            0,
+            0,
+            3,
+        );
+        let after = with(
+            vec![
+                item("build", "passed"),
+                item("coverage-all", "skipped"),
+                item("coverage-e2e", "skipped"),
+            ],
+            1,
+            2,
+            0,
+        );
+        assert_eq!(
+            diff(&before, &after),
+            vec!["all checks completed: 1 passed, 2 skipped (coverage-all, coverage-e2e)"]
+        );
+    }
+
+    #[test]
+    fn qualified_diff_legacy_baseline_skipped_encoding_is_not_a_transition() {
+        let mut legacy = snapshot("passed");
+        legacy["requirements"]["checks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("skipped");
+        let mut skipped = snapshot("skipped");
+        skipped["requirements"]["checks"]["skipped"] = json!(1);
+        assert!(diff(&legacy, &skipped).is_empty());
+        let mut current = snapshot("passed");
+        current["requirements"]["checks"]["skipped"] = json!(0);
+        assert_eq!(
+            diff(&current, &skipped),
+            vec!["check build: passed → skipped"]
+        );
+    }
+
+    #[test]
     fn qualified_diff_restricted_checks_never_report_success() {
         let before = snapshot("pending");
         let mut restricted = before.clone();
@@ -294,19 +370,33 @@ mod tests {
         );
     }
 
+    /// An unreadable thread read is silent and carries the last known count,
+    /// so a recovery reports only a count that differs from it. Only a count
+    /// never known before reports as "readable again", never as `n → 0`.
     #[test]
     fn qualified_diff_threads_report_availability_without_zero() {
         let mut before = snapshot("passed");
         before["requirements"]["threads"] = json!({"unresolved":2});
-        let mut after = before.clone();
-        after["requirements"]["threads"] = json!({});
+        let mut unreadable = before.clone();
+        unreadable["requirements"]["threads"] = json!({});
+        assert!(diff(&before, &unreadable).is_empty());
         assert_eq!(
-            diff(&before, &after),
-            vec!["review threads unreadable (resolution state unavailable)"]
-        );
-        assert_eq!(
-            diff(&after, &before),
+            diff(&unreadable, &before),
             vec!["review threads readable again: 2 unresolved"]
+        );
+
+        let carried = observed(&before, &unreadable);
+        assert_eq!(carried["requirements"]["threads"]["unresolved"], 2);
+        assert!(unreadable["requirements"]["threads"]["unresolved"].is_null());
+        assert!(diff(&before, &carried).is_empty());
+        let still = observed(&carried, &unreadable);
+        assert!(diff(&carried, &still).is_empty());
+        assert!(diff(&still, &observed(&still, &before)).is_empty());
+        let mut resolved = before.clone();
+        resolved["requirements"]["threads"] = json!({"unresolved":1});
+        assert_eq!(
+            diff(&still, &observed(&still, &resolved)),
+            vec!["thread(s) resolved: 2 → 1 unresolved"]
         );
     }
 

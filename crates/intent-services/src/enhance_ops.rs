@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use intent_core::ansi::strip_ansi;
 use intent_core::{Error, Result, WorkspaceId};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
@@ -58,29 +59,6 @@ pub(crate) fn build_enhancement_prompt(input: &str) -> String {
          ### END RESPONSE ###\n\n\
          Here is my original instruction:\n\n{input}"
     )
-}
-
-/// Remove ANSI SGR escape sequences (`ESC [ … m`), the FE `removeAnsiCodes`.
-fn strip_ansi(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'm' {
-                i = j + 1;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().expect("in-bounds char");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 /// ASCII-case-insensitive substring search starting at `from` (byte offset).
@@ -291,13 +269,21 @@ impl Services {
         // settings, which resolve the gate closed rather than falling through to
         // the first registered provider — return a typed unavailable response so
         // the FE can hide the affordance gracefully without an error crash.
-        let effective_provider =
-            crate::agent_session::derived_default_provider(&self.effective_settings());
+        let settings = self.effective_settings();
+        let effective_provider = crate::agent_session::derived_default_provider(&settings);
         if effective_provider.as_deref() != Some("auggie") {
             return Ok(json!({
                 "available": false,
                 "reason": "enhance-prompt requires auggie as the effective default provider"
             }));
+        }
+
+        if let Err(error) = crate::agent_ops::ensure_provider_enabled(
+            "agent.enhancePrompt",
+            "auggie",
+            settings.providers.enabled.as_ref(),
+        ) {
+            return Ok(json!({ "available": false, "reason": error.to_string() }));
         }
 
         // Optional cwd pin: unknown workspace surfaces as -32602 (NotFound);
@@ -311,42 +297,75 @@ impl Services {
             }
             None => None,
         };
+        if !self.may_spawn_provider_locally() {
+            return self
+                .enhance_prompt_on_machine(prompt, mode, model, workspace_id, timeout_ms)
+                .await;
+        }
         let auggie = match &self.auggie_bin {
             Some(bin) => bin.clone(),
             None => intent_context::discovery::find_auggie()
                 .ok_or_else(|| Error::Internal("auggie CLI not found".to_string()))?,
         };
+        let timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
+        let enhanced = enhance_with_auggie(
+            &auggie,
+            &prompt,
+            &mode,
+            model.as_deref(),
+            cwd.as_deref(),
+            timeout,
+        )
+        .await?;
+        Ok(json!({ "enhanced": enhanced, "original": prompt, "mode": mode }))
+    }
+}
+
+/// Run the enhancement (or layout) prompt through `auggie --print` and
+/// return the enhanced text: the extracted payload in `enhance` mode, the
+/// cleaned reply in `layout` mode.
+///
+/// # Errors
+///
+/// The CLI's failure, or an `enhance` reply without the tagged payload.
+pub(crate) async fn enhance_with_auggie(
+    auggie: &std::path::Path,
+    prompt: &str,
+    mode: &str,
+    model: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    timeout: u64,
+) -> Result<String> {
+    {
         let system = if mode == "layout" {
             LAYOUT_SYSTEM_PROMPT
         } else {
             ENHANCE_SYSTEM_PROMPT
         };
         let message = if mode == "enhance" {
-            build_enhancement_prompt(&prompt)
+            build_enhancement_prompt(prompt)
         } else {
-            prompt.clone()
+            prompt.to_owned()
         };
         // `System: <system>\n\n<message>` mirrors the FE streamChat composition.
         let full_prompt = format!("System: {system}\n\n{message}");
-        let timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
         let stdout = run_auggie_print(
-            &auggie,
-            model.as_deref(),
-            cwd.as_deref(),
+            auggie,
+            model,
+            cwd,
             &full_prompt,
             timeout,
             "Prompt enhancement",
         )
         .await?;
         let cleaned = clean_agent_message(&stdout);
-        let enhanced = if mode == "enhance" {
+        if mode == "enhance" {
             extract_enhanced_prompt(&cleaned).ok_or_else(|| {
                 Error::Internal("Failed to parse enhanced prompt from response".to_string())
-            })?
+            })
         } else {
-            cleaned
-        };
-        Ok(json!({ "enhanced": enhanced, "original": prompt, "mode": mode }))
+            Ok(cleaned)
+        }
     }
 }
 
@@ -448,7 +467,7 @@ mod tests {
                 serde_json::json!("auggie"),
             )])
             .expect("set model.defaultProvider");
-        let services = Services::new(store)
+        let services = Services::new_isolated(store)
             .with_auggie_bin(bin)
             .with_settings_registry(registry);
         (tmp, services)
@@ -487,8 +506,8 @@ mod tests {
         // `model.defaultProvider` unset.
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
-        let services =
-            Services::new(store).with_auggie_bin(PathBuf::from("/nonexistent/intentd-test/auggie"));
+        let services = Services::new_isolated(store)
+            .with_auggie_bin(PathBuf::from("/nonexistent/intentd-test/auggie"));
         let v = services
             .agent_enhance_prompt_op("improve me".into(), "enhance".into(), None, None, None)
             .await
@@ -581,7 +600,9 @@ mod tests {
         std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let prompt = "x".repeat(4 * 1024 * 1024);
-        let started = std::time::Instant::now();
+        // The child never exits or drains stdin, so the call can only return
+        // through the 200 ms budget; a budget that started after the write
+        // never starts and the hang guard below fails instead.
         let result = tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(10)),
             run_auggie_print(&bin, None, None, &prompt, 200, "One-shot completion"),
@@ -593,11 +614,6 @@ mod tests {
             err.to_string()
                 .contains("One-shot completion timed out after 200ms"),
             "got {err:?}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "not bounded by the budget: {:?}",
-            started.elapsed()
         );
     }
 

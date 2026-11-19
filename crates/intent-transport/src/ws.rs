@@ -15,6 +15,8 @@
 //! serves plain `ws://` with no TLS acceptor and no bearer-token enforcement;
 //! it is the only path in this module that ever bypasses those checks.
 
+mod claim;
+mod executor;
 mod startup;
 
 use std::collections::HashMap;
@@ -416,6 +418,9 @@ pub(crate) struct WsInner {
     /// ([`MAX_INVITE_CONNECTIONS`]); a permit is acquired before the `101`
     /// and travels with the connection task.
     pub invite_permits: Arc<Semaphore>,
+    /// Admission permits for `/node/claim` connections
+    /// ([`MAX_INVITE_CONNECTIONS`]), held from before the `101` to the close.
+    pub claim_permits: Arc<Semaphore>,
     /// Listener-wide rate limit over the `/invite` requests that hash a
     /// secret ([`crate::invite::RedeemThrottle`]); shared by every `/invite`
     /// connection so a reconnect never resets it.
@@ -423,6 +428,9 @@ pub(crate) struct WsInner {
     /// Guest connection admission ([`GuestConnectionLimits`]): seats are
     /// taken before the `101` and travel with the connection task.
     pub guests: Arc<GuestRegistry>,
+    /// The executor link served on `/node/link` and `/node/git`; `None`
+    /// answers those paths with `404`.
+    pub executor_links: Option<Arc<crate::node_link::ExecutorLinks>>,
 }
 
 /// The HTTPS+WSS listener. Cheap to clone (`Arc` inside); `start()`/`stop()` are
@@ -480,8 +488,10 @@ impl WsApiServer {
             heartbeat_gate: options.heartbeat_gate,
             recovery_bulk_gate: options.recovery_bulk_gate,
             invite_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
+            claim_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
+            executor_links: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -527,8 +537,10 @@ impl WsApiServer {
             heartbeat_gate: options.heartbeat_gate,
             recovery_bulk_gate: options.recovery_bulk_gate,
             invite_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
+            claim_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
+            executor_links: None,
         };
         Self {
             inner: Arc::new(inner),
@@ -568,8 +580,10 @@ impl WsApiServer {
             heartbeat_gate: options.heartbeat_gate,
             recovery_bulk_gate: options.recovery_bulk_gate,
             invite_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
+            claim_permits: Arc::new(Semaphore::new(MAX_INVITE_CONNECTIONS)),
             redeem_throttle: crate::invite::new_redeem_throttle(),
             guests: GuestRegistry::new(options.guest_limits),
+            executor_links: None,
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -638,6 +652,20 @@ impl WsApiServer {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("WsApiServer inner not yet shared before install_pairing_info");
         inner.dispatch.services_mut().server_pairing_info = Some(server_pairing_info);
+    }
+
+    /// Serve the daemon-to-daemon executor link on `/node/link` and
+    /// `/node/git`. Uses the same `Arc::get_mut` pattern as
+    /// `install_registry`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner state is already shared (called after `start`
+    /// published clones).
+    pub fn install_executor_links(&mut self, links: Arc<crate::node_link::ExecutorLinks>) {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("WsApiServer inner not yet shared before install_executor_links");
+        inner.executor_links = Some(links);
     }
 
     /// Start the listener, returning the bound port (single-flight).
@@ -755,14 +783,18 @@ impl WsInner {
                             tracing::info!(failures, "ws accept recovered");
                         }
                         let me = self.clone();
+                        // Taken at accept, before `stop()` can advance it, so
+                        // an executor connection accepted before a stop can
+                        // never bind after it.
+                        let epoch = me.executor_links.as_ref().map_or(0, |l| l.epoch());
                         tokio::spawn(async move {
                             let _ = tcp.set_nodelay(true);
                             let result = match me.acceptor.clone() {
                                 Some(acceptor) => match acceptor.accept(tcp).await {
-                                    Ok(tls) => me.handle_conn(tls).await,
+                                    Ok(tls) => me.handle_conn(tls, epoch).await,
                                     Err(e) => Err(e),
                                 },
-                                None => me.handle_conn(tcp).await,
+                                None => me.handle_conn(tcp, epoch).await,
                             };
                             if let Err(e) = result {
                                 tracing::debug!(error = %e, "ws connection setup failed");
@@ -833,7 +865,7 @@ impl WsInner {
     /// Parse the HTTP head from an established stream (TLS or plain TCP), and
     /// either answer `/health`, reject a bad `/ws` upgrade (401/403/404), or
     /// perform the WebSocket handshake and start the connection loop.
-    async fn handle_conn<S>(self: Arc<Self>, mut stream: S) -> std::io::Result<()>
+    async fn handle_conn<S>(self: Arc<Self>, mut stream: S, epoch: u64) -> std::io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -848,9 +880,20 @@ impl WsInner {
         let target = req.path.unwrap_or("");
         let path = target.split('?').next().unwrap_or(target);
         let (mut origin, mut authorization, mut ws_key) = (None, None, None);
+        let mut has_origin = false;
+        let mut binding_headers: Vec<(String, String)> = Vec::new();
         let mut ws_extensions: Vec<String> = Vec::new();
         for h in req.headers.iter() {
+            if h.name
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-intent-"))
+            {
+                if let Some(v) = header_str(h.value) {
+                    binding_headers.push((h.name.to_owned(), v));
+                }
+            }
             if h.name.eq_ignore_ascii_case("origin") {
+                has_origin = true;
                 origin = header_str(h.value);
             } else if h.name.eq_ignore_ascii_case("authorization") {
                 authorization = header_str(h.value);
@@ -867,6 +910,40 @@ impl WsInner {
         if method.eq_ignore_ascii_case("GET") && path == "/health" {
             return self.write_health(&mut stream).await;
         }
+        // Readiness is read once per upgrade: the node-mode decision and the
+        // bootstrap/ordinary split below must see the same dispatch, or
+        // startup finishing between two reads would let a refused path take
+        // an ordinary connection.
+        let (ready, node_mode) = match self.dispatch.ready() {
+            Some(ready) => (true, ready.api.node_mode()),
+            None => (false, false),
+        };
+        // Node mode serves only `NODE_MODE_HTTP_PATHS` (health, the JSON-RPC
+        // socket and the executor link); the guest invite endpoint and the
+        // preview tunnel belong to the orchestration node mode turns off. One
+        // gate ahead of every route. A not-yet-ready upgrade goes to the
+        // bootstrap seat, which serves only `/ws` with the startup status.
+        if node_mode && !crate::catalog::node_mode_serves_path(path) {
+            return reject(&mut stream, 403, "Forbidden").await;
+        }
+        if path == intent_core::node_invite::CLAIM_PATH {
+            return self.claim_upgrade(stream, has_origin, ws_key).await;
+        }
+        if path == crate::node_link::LINK_PATH || path == crate::node_link::GIT_PATH {
+            return self
+                .executor_upgrade(
+                    stream,
+                    executor::ExecutorRequest {
+                        path,
+                        authorization: authorization.as_deref(),
+                        has_origin,
+                        key: ws_key,
+                        headers: &binding_headers,
+                        epoch,
+                    },
+                )
+                .await;
+        }
         if path != "/ws" && path != "/tunnel" && path != INVITE_PATH {
             return reject(&mut stream, 404, "Not Found").await;
         }
@@ -878,7 +955,7 @@ impl WsInner {
         if !is_allowed_origin(origin.as_deref()) {
             return reject(&mut stream, 403, "Forbidden").await;
         }
-        if self.dispatch.ready().is_none() {
+        if !ready {
             return self
                 .bootstrap_upgrade(stream, path, target, authorization.as_deref(), ws_key)
                 .await;
@@ -1375,6 +1452,7 @@ impl WsInner {
             true,
             caller.clone(),
             credential_binding.clone(),
+            None,
             async {
                 if credential_binding.is_some() {
                     crate::context::ReadConnectionGuard::bind(
@@ -1538,15 +1616,7 @@ impl WsInner {
                             crate::context::may_manage_workspaces(self.api.as_ref()),
                         )
                         .await;
-                        reverse.set_browser_member(allowed);
-                        if allowed {
-                            if let Some(identity) = subs.hello_identity.clone() {
-                                reverse_guard.bind(identity);
-                            }
-                        } else {
-                            reverse_guard.unbind();
-                        }
-                        reverse_guard.refresh_devices();
+                        subs.apply_browser_authority(&reverse, &reverse_guard, allowed);
                     }
                     Input::Incoming(incoming) => match incoming {
                         Some(Err(e)) => {
@@ -1574,30 +1644,33 @@ impl WsInner {
                             // Wrap in connection context (is_tcp=true for WSS) so server.*
                             // RPCs gate on real origin, not the locality flag (§5.2), and
                             // bind the caller resolved at upgrade (multiplayer w1).
-                            let frame_ok = intent_core::caller::with_wire_credential(
-                                credential_binding.clone(),
-                                crate::context::with_request_context(
-                                    true,
-                                    caller.clone(),
-                                    read_connection.run(async {
-                                        crate::context::with_repository_frame(&text, || {
-                                            conn::process_frame(
-                                                &text,
-                                                &self.api,
-                                                &self.bus,
-                                                &app_tx,
-                                                &mut subs,
-                                                &reverse,
-                                                &reverse_guard,
-                                                self.control.as_ref(),
-                                                self.server_pairing_info.as_ref(),
-                                                &mut client_id,
-                                                self.locality_is_local,
-                                                &self.rpc_limiter,
-                                            )
-                                        })
-                                        .await
-                                    }),
+                            let frame_ok = intent_core::desktop::with_connection(
+                                reverse_guard.desktop_connection(),
+                                intent_core::caller::with_wire_credential(
+                                    credential_binding.clone(),
+                                    crate::context::with_request_context(
+                                        true,
+                                        caller.clone(),
+                                        read_connection.run(async {
+                                            crate::context::with_repository_frame(&text, || {
+                                                conn::process_frame(
+                                                    &text,
+                                                    &self.api,
+                                                    &self.bus,
+                                                    &app_tx,
+                                                    &mut subs,
+                                                    &reverse,
+                                                    &reverse_guard,
+                                                    self.control.as_ref(),
+                                                    self.server_pairing_info.as_ref(),
+                                                    &mut client_id,
+                                                    self.locality_is_local,
+                                                    &self.rpc_limiter,
+                                                )
+                                            })
+                                            .await
+                                        }),
+                                    ),
                                 ),
                             )
                             .await;

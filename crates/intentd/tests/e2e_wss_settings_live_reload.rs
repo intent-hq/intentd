@@ -25,10 +25,11 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
+use intentd_test_support::GuardedChild;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,17 +53,17 @@ const TOKEN: &str = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefe
 /// only has to outlast a genuine wedge (fs-event registration/delivery
 /// stalls under full-suite parallel load), never a passing run. Negative
 /// assertions keep their short bounds.
+// fixed-deadline: allow — stays fixed: already past nextest's 180 s kill, so scaling it would change nothing; clamping it below the kill is a separate change
 const LIVENESS: Duration = Duration::from_secs(300);
 
 struct Daemon {
-    child: Child,
+    child: GuardedChild,
     data_dir: PathBuf,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.kill_tree();
         let log_path = self.data_dir.join("daemon.log");
         if let Ok(log) = std::fs::read_to_string(&log_path) {
             eprintln!("=== DAEMON LOG ===\n{log}\n=== END LOG ===");
@@ -74,7 +75,7 @@ fn temp_data_dir() -> tempfile::TempDir {
     common::test_tempdir_in("/tmp", "itd-wss-livereload-")
 }
 
-fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
+fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> GuardedChild {
     let log = std::fs::File::create(data_dir.join("daemon.log")).expect("create daemon log");
     let workspaces_dir = data_dir.join("workspaces");
     std::fs::create_dir_all(&workspaces_dir).expect("mkdir hermetic workspaces dir");
@@ -101,7 +102,7 @@ fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
         cmd.env(k, v);
     }
     common::hermetic_fixture_identity(&mut cmd, data_dir);
-    cmd.spawn().expect("spawn intentd serve")
+    GuardedChild::spawn(&mut cmd).expect("spawn intentd serve")
 }
 
 async fn await_uds(socket: &Path) -> bool {
@@ -254,7 +255,8 @@ async fn next_settings_event(ws: &mut Wss) -> Value {
 /// within `secs` (bounded negative wait; covers the 300ms watcher debounce
 /// with a wide margin).
 async fn assert_no_settings_event(ws: &mut Wss, secs: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let deadline =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(secs));
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match timeout(remaining, ws.next()).await {
@@ -917,13 +919,16 @@ async fn background_agents_table_migrates_to_quick_actions_over_wss() {
     let config_path = data_dir.join("config.toml");
     std::fs::write(
         &config_path,
-        "[backgroundAgents]\ndefaultModel = \"auggie:haiku\"\ntypeOverrides = { commit = \"auggie:fast\" }\n",
+        "[providers]\nactive = \"auggie\"\n\n[backgroundAgents]\ndefaultModel = \"auggie:haiku\"\ntypeOverrides = { commit = \"auggie:fast\" }\n",
     )
     .expect("seed legacy config.toml");
 
     let (_daemon, mut rpc, _sub) = boot_with_wss(&data_dir).await;
 
     // The legacy values landed on the renamed keys, read back over the wire.
+    // The carried-over shared model is then retired: `providers.active` has
+    // become the default provider by then, so its own-provider compound value
+    // is copied into each action as a bare id.
     let get = wss_rpc(
         &mut rpc,
         10,
@@ -931,7 +936,7 @@ async fn background_agents_table_migrates_to_quick_actions_over_wss() {
         json!({ "path": "quickActions.defaultModel" }),
     )
     .await;
-    assert_eq!(get["result"]["value"], json!("auggie:haiku"), "{get}");
+    assert_eq!(get["result"]["value"], Value::Null, "{get}");
     let get = wss_rpc(
         &mut rpc,
         11,
@@ -941,7 +946,9 @@ async fn background_agents_table_migrates_to_quick_actions_over_wss() {
     .await;
     assert_eq!(
         get["result"]["value"],
-        json!({ "commit": "auggie:fast" }),
+        json!({
+            "commit": "auggie:fast", "pr": "haiku", "review": "haiku", "walkthrough": "haiku"
+        }),
         "{get}"
     );
 
@@ -993,7 +1000,7 @@ async fn background_agents_table_migrates_to_quick_actions_over_wss() {
     .await;
     assert_eq!(
         get["result"]["value"],
-        json!("auggie:haiku"),
+        Value::Null,
         "an ignored retired write must not change the renamed key: {get}"
     );
 }
@@ -1175,27 +1182,27 @@ async fn quick_action_effort_persists_emits_changes_and_resets_over_wss() {
     let (daemon, mut rpc, mut sub) = boot_with_wss(dir.path()).await;
     await_config_watcher_ready(dir.path()).await;
     let paths = [
-        "quickActions.defaultReasoningEffort",
         "quickActions.typeReasoningEffortOverrides",
         "quickActions.providerSettings",
     ];
     let initial = settings_snapshot(&mut rpc, &paths).await;
-    assert_eq!(initial[0]["value"], Value::Null);
-    assert_eq!(initial[1]["value"], json!({}));
+    assert_eq!(initial[0]["value"], json!({}));
     let revision = initial[0]["revision"].as_u64().unwrap();
     let values = [
-        json!(" High "),
         json!({"commit":"low"}),
-        json!({
-            "codex":{"defaultReasoningEffort":"high","typeReasoningEffortOverrides":{"commit":"low"}},
-            "claude-code":{"defaultModel":"old-snapshot"}
-        }),
+        json!({"codex":{"typeReasoningEffortOverrides":{"commit":"low"}}}),
     ];
-    let changes: Vec<Value> = paths
-        .iter()
-        .zip(&values)
-        .map(|(path, value)| json!({"path":path,"value":value}))
-        .collect();
+    // A released client still sends the deprecated shared effort in the same
+    // batch; it is ignored and the rest of the batch applies.
+    let mut changes: Vec<Value> = vec![json!({
+        "path":"quickActions.defaultReasoningEffort","value":" High "
+    })];
+    changes.extend(
+        paths
+            .iter()
+            .zip(&values)
+            .map(|(path, value)| json!({"path":path,"value":value})),
+    );
     let update = wss_rpc(&mut rpc, 20, "settings.update", json!({"changes":changes})).await;
     let applied: Vec<Value> = paths
         .iter()
@@ -1210,58 +1217,144 @@ async fn quick_action_effort_persists_emits_changes_and_resets_over_wss() {
     drop(sub);
     drop(rpc);
     drop(daemon);
-    let (restarted_daemon, mut rpc, mut sub) = boot_with_wss(dir.path()).await;
+    let (_restarted_daemon, mut rpc, mut sub) = boot_with_wss(dir.path()).await;
     await_config_watcher_ready(dir.path()).await;
     let reloaded = settings_snapshot(&mut rpc, &paths).await;
     for (got, value) in reloaded.iter().zip(&values) {
         assert_eq!(got["value"], *value);
     }
+    let shared = settings_snapshot(&mut rpc, &["quickActions.defaultReasoningEffort"]).await;
+    assert_eq!(shared[0]["value"], Value::Null);
     let revision = reloaded[0]["revision"].as_u64().unwrap();
     let reset = wss_rpc(&mut rpc, 21, "settings.reset", json!({"path":paths[0]})).await;
-    assert_eq!(
-        reset,
-        json!({"jsonrpc":"2.0","id":21,"result":{"path":paths[0],"value":null,"origin":"default","revision":revision+1}})
-    );
+    assert_eq!(reset["result"]["origin"], json!("default"), "{reset}");
+    assert_eq!(reset["result"]["revision"], json!(revision + 1), "{reset}");
     assert_settings_change(
         &mut sub,
-        &json!([{"path":paths[0],"value":null,"origin":"default"}]),
+        &json!([{"path":paths[0],"value":reset["result"]["value"],"origin":"default"}]),
         revision + 1,
     )
     .await;
     let after = settings_snapshot(&mut rpc, &paths).await;
-    assert_eq!(after[0]["value"], Value::Null);
+    assert_eq!(after[0]["value"], json!({}));
     assert_eq!(after[1]["value"], values[1]);
-    assert_eq!(after[2]["value"], values[2]);
     for invalid in [json!({"commit":false}), json!({"commit":null})] {
         let rejected = wss_rpc(
             &mut rpc,
             22,
             "settings.update",
-            json!({"changes":[{"path":paths[1],"value":invalid}]}),
+            json!({"changes":[{"path":paths[0],"value":invalid}]}),
         )
         .await;
         assert_eq!(rejected["error"]["code"], -32602);
     }
-    // Blank writes read as unset immediately and after a daemon restart.
-    for blank in ["", "   "] {
-        let updated = wss_rpc(
+}
+
+/// `workspace.purgeArchivedAfterDays` (§5.12) over WSS: advertised as an
+/// optional number with `min: 1` and no `defaultValue`, reads `null` (off)
+/// until set, persists a positive integer to config.toml with a
+/// `settings:changed` event, rejects zero / negative / fractional days with
+/// `-32602`, and `null` turns it off again by removing the key. Its
+/// deprecated predecessor `workspace.autoRetireArchivedAfterDays` is no
+/// longer advertised, and `workspace.autoArchiveIdleAfterDays` is advertised
+/// with `min: 0` and `defaultValue: 0` (off by default).
+#[tokio::test]
+async fn purge_setting_validates_persists_and_clears_over_wss() {
+    let dir = temp_data_dir();
+    let (_daemon, mut rpc, mut sub) = boot_with_wss(dir.path()).await;
+    await_config_watcher_ready(dir.path()).await;
+    let path = "workspace.purgeArchivedAfterDays";
+
+    let list = wss_rpc(&mut rpc, 30, "settings.list", json!({})).await;
+    let def = list["result"]["settings"]
+        .as_array()
+        .expect("settings array")
+        .iter()
+        .find(|d| d["path"] == json!(path))
+        .cloned()
+        .unwrap_or_else(|| panic!("{path} not advertised: {list}"));
+    assert_eq!(def["type"], json!("number"), "{def}");
+    assert_eq!(def["min"], json!(1.0), "{def}");
+    assert!(def.get("defaultValue").is_none(), "{def}");
+    assert_eq!(def["value"], Value::Null, "{def}");
+    let settings = list["result"]["settings"]
+        .as_array()
+        .expect("settings array");
+    assert!(
+        !settings
+            .iter()
+            .any(|d| d["path"] == json!("workspace.autoRetireArchivedAfterDays")),
+        "the deprecated key is not advertised: {list}"
+    );
+    let auto_archive = settings
+        .iter()
+        .find(|d| d["path"] == json!("workspace.autoArchiveIdleAfterDays"))
+        .unwrap_or_else(|| panic!("auto-archive not advertised: {list}"));
+    assert_eq!(auto_archive["type"], json!("number"), "{auto_archive}");
+    assert_eq!(auto_archive["min"], json!(0.0), "{auto_archive}");
+    assert_eq!(auto_archive["defaultValue"], json!(0.0), "{auto_archive}");
+    assert_eq!(
+        auto_archive["value"],
+        json!(0.0),
+        "off by default: {auto_archive}"
+    );
+
+    let initial = settings_snapshot(&mut rpc, &[path]).await;
+    assert_eq!(initial[0]["value"], Value::Null);
+    assert_eq!(initial[0]["origin"], json!("default"));
+    let revision = initial[0]["revision"].as_u64().unwrap();
+
+    let update = wss_rpc(
+        &mut rpc,
+        31,
+        "settings.update",
+        json!({"changes":[{"path":path,"value":7}]}),
+    )
+    .await;
+    let applied = json!([{"path":path,"value":7.0,"origin":"file"}]);
+    assert_eq!(
+        update,
+        json!({"jsonrpc":"2.0","id":31,"result":{"applied":applied,"revision":revision+1}})
+    );
+    assert_settings_change(&mut sub, &applied, revision + 1).await;
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("config.toml");
+    assert!(
+        text.lines()
+            .any(|l| l.trim() == "purgeArchivedAfterDays = 7"),
+        "{text}"
+    );
+
+    for invalid in [json!(0), json!(-1), json!(1.5)] {
+        let rejected = wss_rpc(
             &mut rpc,
-            23,
+            32,
             "settings.update",
-            json!({"changes":[{"path":paths[0],"value":blank}]}),
+            json!({"changes":[{"path":path,"value":invalid}]}),
         )
         .await;
-        assert!(updated.get("error").is_none(), "{updated}");
-        assert_eq!(
-            settings_snapshot(&mut rpc, &paths).await[0]["value"],
-            Value::Null
-        );
+        assert_eq!(rejected["error"]["code"], -32602, "{invalid}: {rejected}");
     }
-    drop(sub);
-    drop(rpc);
-    drop(restarted_daemon);
-    let (_blank_restart, mut rpc, _sub) = boot_with_wss(dir.path()).await;
-    let blank_reloaded = settings_snapshot(&mut rpc, &paths).await;
-    assert_eq!(blank_reloaded[0]["value"], Value::Null);
-    assert_eq!(blank_reloaded[1]["value"], values[1]);
+    assert_eq!(
+        settings_snapshot(&mut rpc, &[path]).await[0]["value"],
+        json!(7.0)
+    );
+
+    let cleared = wss_rpc(
+        &mut rpc,
+        33,
+        "settings.update",
+        json!({"changes":[{"path":path,"value":null}]}),
+    )
+    .await;
+    assert!(cleared.get("error").is_none(), "{cleared}");
+    let after = settings_snapshot(&mut rpc, &[path]).await;
+    assert_eq!(after[0]["value"], Value::Null);
+    assert_eq!(after[0]["origin"], json!("default"));
+    let text = std::fs::read_to_string(dir.path().join("config.toml")).expect("config.toml");
+    assert!(
+        !text
+            .lines()
+            .any(|l| l.trim_start().starts_with("purgeArchivedAfterDays")),
+        "{text}"
+    );
 }

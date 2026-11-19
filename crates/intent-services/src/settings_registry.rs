@@ -49,6 +49,9 @@ use crate::source_control_auth_ops::repository_owner::{
 /// [`SettingsFile`] schema leaf-for-leaf (maps such as `providers.paths` are
 /// single leaves — their dynamic children are not individually addressable).
 pub(crate) const KNOWN_PATHS: &[&str] = &[
+    "remoteAgents.permission",
+    "remoteAgents.allowHomes",
+    "daemon.mode",
     "providers.active",
     "providers.enabled",
     "providers.paths",
@@ -68,7 +71,9 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "workspace.worktreesLocation",
     "workspace.sshKeyPath",
     "workspace.defaultShell",
-    "workspace.cowIsolation",
+    "workspace.autoArchiveIdleAfterDays",
+    "workspace.purgeArchivedAfterDays",
+    "workspace.autoRetireArchivedAfterDays",
     "git.autoCommit",
     "mcp.enableUserServers",
     "mcp.disabledServers",
@@ -77,6 +82,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "notifications.soundOnlyWhenUnfocused",
     "notifications.volume",
     "rtk.enabled",
+    "push.relayEnabled",
     "server.socketPath",
     "server.bindAddress",
     "server.port",
@@ -120,6 +126,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "agents.historyReplayToolContentChars",
     "agents.toolPayloadRetentionDays",
     "agents.resumeInterruptedOnStart",
+    "agents.permissionPolicy",
     "events.streamRetentionHours",
     "scripts.outputRetentionHours",
     "scripts.outputMaxBytesPerRun",
@@ -130,8 +137,10 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "agentFeatures.scripts",
     "agentFeatures.terminalAccess",
     "agentFeatures.browserAutomation",
+    "agentFeatures.desktopControl",
     "agentFeatures.richChatBlocks",
     "agentFeatures.structuredQuestions",
+    "agentFeatures.secretRequests",
     "agentFeatures.attentionRequests",
     "agentFeatures.stateSnapshot",
     "agentFeatures.prMonitor",
@@ -1592,6 +1601,35 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("# deliberate reset"));
+    }
+
+    #[test]
+    fn desktop_control_persists_resets_and_reloads() {
+        let (_dir, path) = temp_config(Some(""));
+        let reg = SettingsRegistry::load(&path).unwrap();
+        let key = "agentFeatures.desktopControl";
+        assert_eq!(reg.get(key), Some(json!(true)));
+        reg.apply(&set(key, json!(false))).unwrap();
+        assert_eq!(reg.get(key), Some(json!(false)));
+        assert_eq!(
+            SettingsRegistry::load(&path).unwrap().get(key),
+            Some(json!(false))
+        );
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(reg.apply(&set(key, json!("false"))).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        reg.apply(&set(key, Value::Null)).unwrap();
+        assert_eq!(reg.get(key), Some(json!(true)));
+        assert_eq!(reg.origin(key), Some(SettingOrigin::Default));
+        assert_eq!(
+            SettingsRegistry::load(&path).unwrap().get(key),
+            Some(json!(true))
+        );
+        reg.reload("[agentFeatures]\ndesktopControl = false\n")
+            .unwrap();
+        assert_eq!(reg.get(key), Some(json!(false)));
+        reg.reload("[agentFeatures]\n").unwrap();
+        assert_eq!(reg.get(key), Some(json!(true)));
     }
 
     #[test]

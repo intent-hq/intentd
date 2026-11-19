@@ -194,12 +194,17 @@ print('HTTP/2.0 ' + str(response.status) + ' response\n' + headers + '\n' + json
     def test_gate_and_protected_events_stay_unchanged(self):
         ci = workflow('ci.yml')
         self.assertEqual(set(ci[True]), {'push', 'pull_request', 'merge_group'})
+        # Merge-queue runs are never cancelled by ci.yml's concurrency (this
+        # workflow owns their retirement); main-push runs get per-run groups
+        # (ci.yml's `supersede` job retires them by ancestry).
         self.assertEqual(ci['concurrency']['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}")
+        self.assertEqual(ci['concurrency']['group'], "${{ github.workflow }}-${{ github.ref }}"
+                         "${{ github.event_name == 'push' && format('-{0}', github.run_id) || '' }}")
         self.assertEqual(set(ci['jobs']['gate']['needs']), {
-            'route', 'pr-static', 'release-fast-path', 'cache-smoke',
-            'daemon-lifecycle', 'check', 'build', 'windows-lint', 'windows', 'macos-services-runtime', 'coverage-e2e', 'coverage-all',
-            'coverage-changed', 'pr-title', 'conflict-markers', 'monorepo-consumer-checks',
-            'deb-packaging', 'release-scripts', 'install-ps1', 'pi-session-paths'})
+            'route', 'pr-static', 'release-fast-path', 'supersede', 'cache-smoke',
+            'daemon-lifecycle', 'check', 'windows-cross-lint', 'macos-cross-lint', 'build', 'windows', 'coverage-e2e', 'coverage-all',
+            'coverage-changed', 'pr-title', 'docs-pr-scope', 'conflict-markers', 'monorepo-consumer-checks',
+            'deb-packaging', 'release-scripts', 'install-ps1', 'pi-session-paths', 'store-postgres'})
         commands = '\n'.join(s.get('run', '') for s in ci['jobs']['release-scripts']['steps'])
         self.assertIn('python3 -B scripts/test-hosted-runners.py', commands)
         for test in ('test-retire-obsolete-merge-runs.py', 'test-retire-obsolete-merge-runs-caller.py',

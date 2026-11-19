@@ -70,6 +70,7 @@ use crate::agent_session::{
     InterruptedBy, ThoughtLevelOption,
 };
 use crate::events::EventBus;
+use crate::stack_frame::boxed_await;
 use crate::Services;
 
 /// The initialized transport and its captured prompt authority travel together.
@@ -107,6 +108,7 @@ impl OriginalTurn {
 
 mod monitor_wake;
 mod repository_origin;
+pub(crate) mod scratch_adapter;
 use crate::repository_admission::lifecycle::physical_owner::RepositoryCreationIntent;
 pub(crate) use monitor_wake::QueuedMonitorTurn;
 pub(crate) use repository_origin::callback_delivery::RepositoryPromptInput;
@@ -145,6 +147,32 @@ pub(crate) fn dequeue_wait_note(queued_at: &str, waited: &str) -> String {
     crate::harness::latest().dequeue_wait_note(queued_at, waited)
 }
 
+/// Preemption-attribution note (intent-hq/intent#9430): appended to a
+/// non-user interrupt-priority delivery that actually cut the recipient's
+/// in-flight turn, so the model does not mistake the provider's
+/// user-worded cancel text for a human stop. Wording owned by the harness.
+pub(crate) fn preemption_attribution_note() -> String {
+    crate::harness::latest().preemption_attribution_note()
+}
+
+/// Append [`preemption_attribution_note`] after `content`, leaving any
+/// leading single-line sender header first (the FE strips it with a
+/// single-line regex and the sender-attribution idempotency guard keys on
+/// it). Idempotent by exact trailing match: only content that already ENDS
+/// with the note is skipped, so a body that merely quotes the note (or its
+/// prefix) still gets the genuine one.
+fn annotate_preemption_attribution(content: &mut String) {
+    let note = preemption_attribution_note();
+    if content.ends_with(&note) {
+        return;
+    }
+    if content.is_empty() {
+        *content = note;
+    } else {
+        *content = format!("{content}\n\n{note}");
+    }
+}
+
 /// Stable prefix of [`dequeue_wait_note`], used to keep the annotation
 /// idempotent when an already-annotated entry is requeued and drained again
 /// (the original wait deliberately stays — a terminal-failure requeue keeps
@@ -171,6 +199,48 @@ pub(crate) const AUTO_UNARCHIVE_NOTICE_TEXT: &str =
 /// wording). Never replayed on later turns.
 pub(crate) const AUTO_UNARCHIVE_PROMPT_NOTICE: &str =
     "[SYSTEM NOTICE] This workspace was archived; it has been automatically unarchived because this message was sent.";
+
+/// Transcript text of the `workspace_revived` system row persisted when a turn
+/// start revives a RETIRED workspace (PROTOCOL §5.1 "Revive").
+pub(crate) const WORKSPACE_REVIVED_NOTICE_TEXT: &str =
+    "The workspace folder was purged while the workspace was archived. It has been unarchived as a fresh, blank checkout because a message was sent to this agent. Files, uncommitted changes, and local git state from before were lost; conversations and notes were kept.";
+
+/// Trailing prompt block telling the model a retired ("purged") workspace
+/// was revived: all prior on-disk state is gone. Names the kept old branch
+/// (its committed work is still in the repository) and the fresh branch.
+/// Injected into the SAME turn that revived the workspace, and left pending
+/// ([`intent_core::PENDING_WORKSPACE_PURGE_NOTICE_KEY`]) for every other
+/// agent's next turn.
+pub(crate) fn workspace_revived_prompt_notice(previous_branch: &str, branch: &str) -> String {
+    format!(
+        "[SYSTEM NOTICE] This workspace's folder was purged to free disk space while the \
+         workspace was archived, and the workspace has since been unarchived. All files, \
+         uncommitted changes, and local git state from before are gone; you are now in a fresh, \
+         blank checkout of the repository's default branch on the new branch `{branch}`. \
+         Commits on the previous branch `{previous_branch}` are kept in the repository. \
+         Conversation history and notes were kept."
+    )
+}
+
+/// Trailing prompt block telling the model the workspace's `archiveScript`
+/// ran while it was archived (intent-hq/intent#8850), so resources the
+/// setup created may be gone. Left pending
+/// ([`intent_core::PENDING_ARCHIVE_SCRIPT_NOTICE_KEY`]) for every agent's next
+/// turn, which starts only once the workspace is unarchived.
+pub(crate) fn archive_script_prompt_notice(failure: Option<&str>) -> String {
+    let outcome = match failure {
+        Some(failure) => format!("It did not finish cleanly: {failure}"),
+        None => "It finished successfully.".to_string(),
+    };
+    format!(
+        "[SYSTEM NOTICE] When this workspace was archived, Intent ran the repository's \
+         `archiveScript` from `.intent/config.json` in this folder to clean up what the \
+         workspace used (for example a database or containers). {outcome} The workspace has \
+         since been unarchived, and its setup script was not run again. Before you rely on \
+         those resources, read `.intent/config.json` and rerun the steps of its `setupScript` \
+         if the workspace needs to be set up again."
+    )
+}
 
 /// Queued-message size (chars) above which a turn failing with a
 /// context-size error (HTTP 413, [`crate::is_context_size_error`]) is
@@ -222,7 +292,7 @@ pub(crate) fn format_wait_duration(secs: i64) -> String {
 /// persisted-entry / unparseable-`queued_at` / sub-threshold skips above
 /// cover the stamp too.
 fn annotate_dequeue_wait(msg: &mut QueuedMessage) {
-    if crate::script_monitor::monitor_id(msg.message_metadata.as_ref()).is_some() {
+    if crate::feature_ports::monitor_id(msg.message_metadata.as_ref()).is_some() {
         return;
     }
     if msg.persisted || msg.content.contains(DEQUEUE_WAIT_NOTE_PREFIX) {
@@ -286,7 +356,7 @@ fn annotate_dequeue_wait(msg: &mut QueuedMessage) {
 /// row names its entry.
 pub(crate) fn stamp_queued_message_id(msg: &mut QueuedMessage) {
     msg.stamp_correlation();
-    if crate::script_monitor::monitor_id(msg.message_metadata.as_ref()).is_some() {
+    if crate::feature_ports::monitor_id(msg.message_metadata.as_ref()).is_some() {
         return;
     }
     if msg.persisted {
@@ -381,6 +451,9 @@ async fn annotate_unblocked_hints(
     entries: &mut [QueuedMessage],
 ) {
     use crate::agent_ops::ready_delta;
+    for entry in entries.iter_mut() {
+        services.desktop_refresh_wake(agent_id, entry).await;
+    }
     let candidates: Vec<usize> = entries
         .iter()
         .enumerate()
@@ -458,6 +531,13 @@ fn is_cancel_transport_closed(e: &intent_acp::AcpError) -> bool {
 /// abandon: a timed-out `mpsc` send enqueues nothing.
 const SESSION_CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long after the daemon writes `session/cancel` an output-free provider
+/// `cancelled` still counts as that cancel arriving late (see
+/// [`AgentManager::stale_cancels`]). Adapters apply a cancel within
+/// milliseconds to seconds; the bound only stops a stale mark from excusing
+/// an unrelated cancel much later.
+const STALE_CANCEL_WINDOW: Duration = Duration::from_secs(60);
+
 /// Settle a hung `session/prompt` after the idle timeout WITHOUT killing the
 /// child: send `session/cancel` so the agent resolves/abandons the hung turn
 /// server-side (its in-flight prompt already had its client-side pending-map
@@ -509,8 +589,9 @@ async fn cancel_and_settle_idle_prompt(
 /// Per-turn prompt-assembly hints threaded through `agent.sendMessage`
 /// (PROTOCOL §5.5). `stdin_context` is prepended verbatim to the outbound
 /// prompt as a `Context:` block (reference-parity `acp-provider.ts`);
-/// `note_ids` and `context_references` are carried forward for downstream
-/// note-image / context-reference resolution and are otherwise inert today.
+/// `note_ids` each add a by-reference note notice (title, id and embedded
+/// image URLs; no content or image bytes), and `context_references` are
+/// carried forward for downstream context-reference resolution.
 ///
 /// Only the FIRST turn triggered by a `sendMessage` call carries these
 /// options; queue-drained follow-up turns run with [`TurnOptions::default`]
@@ -1307,7 +1388,8 @@ pub struct ProcessSample {
     pub parent_pid: u32,
     /// Short process name (Linux: the 15-char `comm`).
     pub name: String,
-    /// Full command line joined with single spaces; empty when unreadable.
+    /// Full command line joined with single spaces, secret values redacted
+    /// by the sampler; empty when unreadable.
     pub cmdline: String,
     /// Resident bytes.
     pub memory_bytes: u64,
@@ -1352,6 +1434,44 @@ pub struct AgentMemorySnapshot {
     /// Every process in each registered agent's subtree, bucketed by agent.
     /// Empty for probes that don't attribute.
     pub processes: HashMap<AgentId, Vec<ProcessSample>>,
+    /// The agents this machine runs for other backends (the executor), each
+    /// with its subtree from the same sweep. They have no session row here,
+    /// so they carry what their launch said.
+    pub remote: Vec<RemoteAgentMemory>,
+}
+
+/// The backend an agent this machine runs for it belongs to: its executor
+/// credential's `backendId` / `backendName` (`remoteOwner`, §5.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteOwner {
+    pub backend_id: String,
+    pub backend_name: String,
+}
+
+/// An agent this machine runs for another backend, as its launch described
+/// it, with its provider process's pid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAgentRoot {
+    /// The backend's agent id.
+    pub agent_id: AgentId,
+    /// The backend's workspace id.
+    pub workspace_id: WorkspaceId,
+    pub provider: String,
+    pub model: Option<String>,
+    /// The launch's display labels (`agentName`, `workspaceTitle`), absent
+    /// from an older backend's launch. Display only.
+    pub agent_name: Option<String>,
+    pub workspace_title: Option<String>,
+    pub owner: RemoteOwner,
+    pub root_pid: u32,
+}
+
+/// One executor-run agent's processes from a sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAgentMemory {
+    pub agent: RemoteAgentRoot,
+    /// Every process in the agent's subtree; they sum to its bytes.
+    pub processes: Vec<ProcessSample>,
 }
 
 /// What the manager knows about a live agent's spawned child, for
@@ -1666,6 +1786,54 @@ impl ProcessRegistry {
                 kill,
             },
         );
+    }
+
+    /// Admit a remote (executor) agent against the same slot cap and memory
+    /// budget as local spawns, or refuse it at once: a remote launch is never
+    /// queued and never evicts a local process, so the backend's model decides
+    /// what to do next. The admitted entry is marked active, so no local spawn
+    /// or reap evicts it; [`Self::deregister`] releases it. The budget's
+    /// refusal wins when both limits bind, as in [`Self::acquire`].
+    ///
+    /// # Errors
+    ///
+    /// The [`CapacityRefusal`](intent_core::placement::CapacityRefusal) that
+    /// denied the launch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned (a prior panic while holding the lock).
+    pub fn try_admit(
+        &self,
+        agent_id: &AgentId,
+    ) -> std::result::Result<(), intent_core::placement::CapacityRefusal> {
+        use intent_core::placement::CapacityRefusal;
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(denial) = self.budget_denies(&mut inner) {
+            let budget = self.memory.get().map_or(0, |b| b.budget_bytes);
+            return Err(CapacityRefusal::Memory {
+                charged_memory_bytes: denial.charged,
+                memory_budget_bytes: budget,
+            });
+        }
+        let used = inner.entries.len();
+        if used >= self.cap {
+            return Err(CapacityRefusal::Count {
+                running_agents: u32::try_from(used).unwrap_or(u32::MAX),
+                agent_cap: u32::try_from(self.cap).unwrap_or(u32::MAX),
+            });
+        }
+        self.budget_adjust(&mut inner, 1);
+        let kill: KillFn = Arc::new(|| Box::pin(async {}));
+        inner.entries.insert(
+            agent_id.clone(),
+            ProcessEntry {
+                last_active_ms: now_ms(),
+                is_active: true,
+                kill,
+            },
+        );
+        Ok(())
     }
 
     /// Remove a process and wake the next queued spawn, if any. When a waiter is
@@ -2592,12 +2760,17 @@ impl PiExtensionDelivery {
         &self,
         extra_env: &mut BTreeMap<String, String>,
         bridge_connect_addr: String,
+        bridge_token: &str,
     ) {
         extra_env.insert(
             PI_ACP_PI_COMMAND_ENV.to_string(),
             self.wrapper.path.to_string_lossy().into_owned(),
         );
         extra_env.insert(INTENTD_MCP_BRIDGE_ADDR_ENV.to_string(), bridge_connect_addr);
+        extra_env.insert(
+            intent_acp::BRIDGE_TOKEN_ENV.to_string(),
+            bridge_token.to_string(),
+        );
         #[cfg(windows)]
         {
             extra_env.insert(
@@ -2653,7 +2826,6 @@ struct AppliedEffort {
 struct AgentHandle {
     execution: RuntimeHandle,
     repository_origin: Arc<RepositoryOrigin>,
-    antigravity_profile: Option<crate::antigravity::SessionProfile>,
     /// MCP servers (workspace bridge + user servers) delivered via the ACP
     /// `session/new` / `session/load` `mcpServers` field for providers that
     /// consume them there (claude-code, codex, droid, grok). Empty for providers
@@ -2670,6 +2842,10 @@ struct AgentHandle {
     /// provider id, or the named profile reference whose overlay it carries.
     /// A different selection never reuses this child (PROTOCOL §5.54).
     spawned_selection: String,
+    /// The permission policy the child's request handler answers with: the
+    /// agent's override at spawn, else the manager default. A different
+    /// effective policy at the next turn respawns the child (PROTOCOL §8).
+    spawned_policy: PermissionPolicy,
     /// Activation registration of a child started under a named profile
     /// (the saved settings fingerprint it read at start); dropping the
     /// handle unregisters it (PROTOCOL §5.54 activation).
@@ -2746,7 +2922,7 @@ type Handles = Arc<Mutex<HashMap<AgentId, AgentHandle>>>;
 /// it — after which the rows are gone and a spawn attempt fails `NotFound`
 /// on its own store read.
 #[must_use = "dropping the fence immediately re-opens the lazy-spawn paths"]
-pub(crate) struct TeardownFence {
+pub struct TeardownFence {
     stopping: Arc<Mutex<HashSet<AgentId>>>,
     ids: Vec<AgentId>,
 }
@@ -2775,6 +2951,9 @@ enum TryBeginOutcome {
     Started(TurnAdmission),
     Busy,
     ReapClaimed,
+    /// The claim won, but the workspace is Retired and its revive failed:
+    /// the slot was released again and no turn started.
+    ReviveFailed,
 }
 
 /// Identity of a claimed slot. Teardown invalidates it, so an admitted send
@@ -2833,7 +3012,9 @@ pub struct AgentManager {
     handles: Handles,
     sink: Arc<dyn EventSink>,
     permissions: Arc<PermissionRegistry>,
-    policy: PermissionPolicy,
+    /// Daemon-wide override of the `agents.permissionPolicy` setting
+    /// (`INTENTD_PERMISSION_POLICY`); `None` reads the setting.
+    policy: Option<PermissionPolicy>,
     mcp_bridge_exe: PathBuf,
     /// Root the per-agent stderr capture files live under (STAB-53), laid out
     /// as `<root>/<agent-id>/<YYYY-MM-DD>.log`. The composition root wires
@@ -2845,8 +3026,13 @@ pub struct AgentManager {
     /// and sweeps leftovers at startup; `None` (tests / bare wiring) falls
     /// back to the OS temp dir.
     agent_config_root: Option<PathBuf>,
-    /// Persistent Antigravity conversation profiles, never startup-swept.
-    antigravity_state_root: Option<PathBuf>,
+    /// Per-daemon root of each launch's private temp folder
+    /// (`intent_core::agent_tmp`), exported to the child as `TMPDIR` /
+    /// `TMP` / `TEMP` so agents never share fixed temp file names. The
+    /// composition root wires `intent_core::agent_tmp_root(data_dir)` and
+    /// sweeps it at startup; `None` (tests / bare wiring) leaves the child's
+    /// temp variables as inherited.
+    agent_tmp_root: Option<PathBuf>,
     /// Dedicated, daemon-owned, empty spawn cwd for chief provider children
     /// (STAB-50). The composition root wires `<data_dir>/chief-cwd`; `None`
     /// (tests / bare wiring) falls back to the temp dir.
@@ -2862,7 +3048,8 @@ pub struct AgentManager {
     turn_admissions: Mutex<HashMap<AgentId, TurnAdmission>>,
     next_admission: AtomicUsize,
     /// Claimed startup side effects must finish before retirement detaches.
-    turn_start_gates: crate::agent_ops::AgentRetirementGates,
+    turn_start_gates: crate::agent_ops::TurnStartGates,
+    active_discussion_turns: Mutex<HashMap<AgentId, String>>,
     /// Start of the current stretch with no turn in flight: `Some(boot)`
     /// initially, cleared on the `busy` empty → non-empty edge and re-armed
     /// on the non-empty → empty edge. Every access — the two writers AND the
@@ -2897,6 +3084,10 @@ pub struct AgentManager {
     /// `<supervisor>` XML so the fresh session has context, then clears the flag
     /// (parity: TS `sessionWasRecreated`).
     recreated: Arc<Mutex<HashSet<AgentId>>>,
+    /// Whether each remote agent's live run launched on its machine's own
+    /// sign-in. A turn that reuses the run keeps that account, whatever the
+    /// settings say now (intent-hq/intent#9100).
+    remote_machine_sign_in: Arc<Mutex<HashMap<AgentId, bool>>>,
     /// Agents already told that their workspace's setup script `failed`
     /// (§6.5): the failure notice is prepended to exactly one turn per agent,
     /// the first that starts after the failure. In-memory like the setup
@@ -2914,6 +3105,16 @@ pub struct AgentManager {
     /// prompt). Consumed by [`AgentManager::build_turn_prompt`] so the block
     /// fires exactly once per fresh session and re-fires after a recreate.
     prepend_pending: Arc<Mutex<HashSet<AgentId>>>,
+    /// When the daemon last wrote `session/cancel` for each agent (the
+    /// keep-alive interrupt and the idle-timeout settle). ACP cancels are
+    /// notifications the adapter may apply late, after the NEXT prompt has
+    /// started. The turn worker takes the mark before each attempt: an
+    /// output-free `cancelled` on an attempt that took a fresh mark is that
+    /// stale cancel, and the worker redrives the prompt once (see
+    /// [`crate::agent_session::PROMPT_SPURIOUS_CANCEL_PREFIX`]). Taking it on
+    /// every attempt keeps the redrive one-shot and stops an old mark from
+    /// excusing a later, provider-initiated cancel.
+    stale_cancels: Arc<Mutex<HashMap<AgentId, Instant>>>,
     /// Most recent interrupt-priority `messageId` delivered per agent
     /// (PROTOCOL §5.5). [`AgentManager::interrupt_send_message`] records the
     /// client-supplied id under this lock BEFORE preempting, so the SAME
@@ -3012,7 +3213,9 @@ pub struct AgentManager {
     /// turns. A claim that never builds a prompt (harness wake turns) has the
     /// stale flag cleared by [`AgentManager::release_slot_sync`] when the
     /// slot is released. In-memory only, same gap as `recreated`.
-    auto_unarchived: Arc<Mutex<HashSet<AgentId>>>,
+    /// The value is the prompt block to inject (the auto-unarchive or the
+    /// workspace-revived notice).
+    auto_unarchived: Arc<Mutex<HashMap<AgentId, String>>>,
     /// Slot holders that published the terminal `agent:idle` of a completed
     /// turn and have dequeued no new work since. `agent:idle` precedes the
     /// worker's post-turn tail and its `end_turn`, so busy-slot membership
@@ -3061,6 +3264,22 @@ fn spawn_unsloth_status_publisher(
     status_tx
 }
 
+/// The overlay a local agent launch of `provider_id` runs a resolved profile
+/// with: a Codex API key profile signs in in its own home under `home`. The
+/// machine-side counterpart is the node runner's `node_profile`; the parity
+/// test in `intentd`'s executor runner tests keeps the two in step.
+pub(crate) fn local_launch_profile(
+    provider_id: &str,
+    profile: Arc<intent_acp::ProfileEnv>,
+    home: Option<&Path>,
+) -> Arc<intent_acp::ProfileEnv> {
+    if provider_id == "codex" {
+        Arc::new((*profile).clone().with_codex_api_key_home(home))
+    } else {
+        profile
+    }
+}
+
 impl AgentManager {
     /// Wire a manager over the services surface and a concrete event sink, with
     /// a global concurrency `cap`.
@@ -3077,8 +3296,8 @@ impl AgentManager {
                 // workspaces, so when the session row is missing (mid-create or already
                 // deleted) swallow the lookup error and skip the publish rather than
                 // blocking the registry path. The tracing log still fires above.
-                let workspace_id = match services.store.get_agent_session(&agent_id).await {
-                    Ok(session) => session.workspace_id,
+                let workspace_id = match services.store.get_agent_session_summary(&agent_id).await {
+                    Ok(session) => session.workspace_id.clone(),
                     Err(_) => return,
                 };
                 services
@@ -3112,35 +3331,31 @@ impl AgentManager {
             handles: Arc::new(Mutex::new(HashMap::new())),
             sink,
             permissions: Arc::new(PermissionRegistry::new()),
-            // Shipped default (§6.7/M3.5): `AllowAll` for reference parity with
-            // the TS acp-provider — [`start_session`] additionally attempts
-            // `session/set_mode bypassPermissions` on providers that advertise
-            // set-mode (auggie today), and the local `AllowAll` auto-approve
-            // handles anything the provider still surfaces. An FE-attached
-            // deployment selects `Interactive` via `with_policy()` (wired from
-            // `INTENTD_PERMISSION_POLICY`) to drive the
-            // `agent.respondPermission` / `agent.pendingPermissions` RPCs;
-            // `AutoByRisk` / `DenyAll` remain selectable via the same env var.
-            policy: PermissionPolicy::AllowAll,
+            // No override: [`Self::policy`] reads the live
+            // `agents.permissionPolicy` setting (default `AllowAll`, §6.7/M3.5).
+            policy: None,
             mcp_bridge_exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("intentd")),
             agent_log_root: None,
             agent_config_root: None,
-            antigravity_state_root: None,
+            agent_tmp_root: None,
             chief_cwd_root: None,
             busy: Arc::new(Mutex::new(HashSet::new())),
             admission_closed: Mutex::new(false),
             shutdown_retirement: Mutex::new(()),
             turn_admissions: Mutex::new(HashMap::new()),
             next_admission: AtomicUsize::new(0),
-            turn_start_gates: crate::agent_ops::AgentRetirementGates::default(),
+            turn_start_gates: crate::agent_ops::TurnStartGates::default(),
+            active_discussion_turns: Mutex::default(),
             idle_since: Arc::new(Mutex::new(Some(Instant::now()))),
             reap_claims: Arc::new(Mutex::new(HashSet::new())),
             agent_ws: Arc::new(Mutex::new(HashMap::new())),
             workers: Arc::new(Mutex::new(HashMap::new())),
             finishing_workers: Mutex::new(Vec::new()),
             recreated: Arc::new(Mutex::new(HashSet::new())),
+            remote_machine_sign_in: Arc::new(Mutex::new(HashMap::new())),
             setup_failure_notified: Arc::new(Mutex::new(HashSet::new())),
             prepend_pending: Arc::new(Mutex::new(HashSet::new())),
+            stale_cancels: Arc::new(Mutex::new(HashMap::new())),
             interrupt_ids: Arc::new(Mutex::new(HashMap::new())),
             active_delivery_groups: Arc::new(Mutex::new(HashMap::new())),
             stop_redelivery: Arc::new(Mutex::new(HashMap::new())),
@@ -3150,7 +3365,7 @@ impl AgentManager {
             retired: Arc::new(Mutex::new(HashSet::new())),
             unsloth: Arc::new(crate::unsloth_server::UnslothServerManager::default()),
             tree_probe: std::sync::OnceLock::new(),
-            auto_unarchived: Arc::new(Mutex::new(HashSet::new())),
+            auto_unarchived: Arc::new(Mutex::new(HashMap::new())),
             settled_turns: Mutex::new(HashSet::new()),
             pending_idle_writes: Mutex::new(HashMap::new()),
             next_idle_write: AtomicU64::new(0),
@@ -3169,9 +3384,18 @@ impl AgentManager {
         }
     }
 
-    /// Override the permission policy used by spawned agents' client handlers.
+    /// Pin the default permission policy, overriding the
+    /// `agents.permissionPolicy` setting (`INTENTD_PERMISSION_POLICY`).
     #[must_use]
     pub fn with_policy(mut self, policy: PermissionPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// [`Self::with_policy`] when `policy` is set; `None` keeps reading the
+    /// `agents.permissionPolicy` setting.
+    #[must_use]
+    pub fn with_policy_override(mut self, policy: Option<PermissionPolicy>) -> Self {
         self.policy = policy;
         self
     }
@@ -3197,9 +3421,27 @@ impl AgentManager {
         }
     }
 
-    /// The active permission policy (headless `AutoByRisk` unless overridden).
+    /// The daemon-default permission policy: the [`Self::with_policy`]
+    /// override (`INTENTD_PERMISSION_POLICY`), else the live
+    /// `agents.permissionPolicy` setting (default `AllowAll`).
     pub fn policy(&self) -> PermissionPolicy {
-        self.policy
+        self.policy.unwrap_or_else(|| {
+            let setting = self.services.settings_registry().map_or_else(
+                intent_core::settings_file::AgentPermissionPolicy::default,
+                |registry| registry.snapshot().effective.agents.permission_policy,
+            );
+            PermissionPolicy::from_wire(setting.as_str()).unwrap_or(PermissionPolicy::AllowAll)
+        })
+    }
+
+    /// The policy `session`'s next spawn answers permission prompts with: its
+    /// `agent.update { permissionPolicy }` override, else [`Self::policy`].
+    pub(crate) fn permission_policy_for(&self, session: &AgentSession) -> PermissionPolicy {
+        session
+            .permission_policy
+            .as_deref()
+            .and_then(PermissionPolicy::from_wire)
+            .unwrap_or_else(|| self.policy())
     }
 
     /// Override the executable used as the generated `--mcp-config` bridge
@@ -3231,11 +3473,98 @@ impl AgentManager {
         self
     }
 
-    /// Set the private persistent root for Antigravity conversation state.
+    /// Set the per-daemon root under which every provider launch gets its own
+    /// temp folder (`TMPDIR` / `TMP` / `TEMP`). The composition root passes
+    /// `intent_core::agent_tmp_root(&config.data_dir)` after sweeping it; the
+    /// root is (re)validated right before each spawn.
     #[must_use]
-    pub fn with_antigravity_state_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.antigravity_state_root = Some(root.into());
+    pub fn with_agent_tmp_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.agent_tmp_root = Some(root.into());
         self
+    }
+
+    /// The validated agent temp root for the next spawn, created on demand
+    /// (the OS may clean the temp dir while the daemon runs). `None` when no
+    /// root is wired or it cannot be used — the launch then inherits the
+    /// daemon's temp dir rather than failing.
+    fn agent_tmp_root(&self) -> Option<PathBuf> {
+        let root = self.agent_tmp_root.as_ref()?;
+        if let Err(e) = intent_core::prepare_agent_tmp_root(root) {
+            tracing::warn!(
+                error = %e,
+                path = %root.display(),
+                "agent temp root unusable; agents inherit the daemon's temp dir"
+            );
+            return None;
+        }
+        Some(root.clone())
+    }
+
+    /// Remove the private temp folders of deleted, retired or archived
+    /// agents. Call after their runtimes are stopped; a folder a live process
+    /// still holds goes when that holder drops.
+    pub async fn remove_agent_tmp_dirs(
+        &self,
+        agent_ids: &[AgentId],
+        reason: intent_core::AgentTmpRemoval,
+    ) {
+        let Some(root) = self.agent_tmp_root.clone() else {
+            return;
+        };
+        let keys: Vec<String> = agent_ids.iter().map(|id| id.0.clone()).collect();
+        let removed = tokio::task::spawn_blocking(move || {
+            for key in &keys {
+                intent_core::remove_agent_tmp_dir(&root, key, reason);
+            }
+        })
+        .await;
+        if let Err(e) = removed {
+            tracing::warn!(error = %e, "agent temp folder removal task failed");
+        }
+    }
+
+    /// Move the agents' unheld temp folders aside (a held one goes when its
+    /// process ends) and return them for [`Self::discard_agent_tmp_dirs`]:
+    /// renames only, cheap enough to run under a lock.
+    pub fn detach_agent_tmp_dirs(
+        &self,
+        agent_ids: &[AgentId],
+        reason: intent_core::AgentTmpRemoval,
+    ) -> Vec<PathBuf> {
+        let Some(root) = self.agent_tmp_root.as_deref() else {
+            return Vec::new();
+        };
+        agent_ids
+            .iter()
+            .filter_map(|id| intent_core::detach_agent_tmp_dir(root, &id.0, reason))
+            .collect()
+    }
+
+    /// Delete folders [`Self::detach_agent_tmp_dirs`] moved aside.
+    pub async fn discard_agent_tmp_dirs(paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let removed = tokio::task::spawn_blocking(move || {
+            for path in &paths {
+                intent_core::discard_agent_tmp_dir(path);
+            }
+        })
+        .await;
+        if let Err(e) = removed {
+            tracing::warn!(error = %e, "agent temp folder removal task failed");
+        }
+    }
+
+    /// Cancel the `reason` removal deferred for restored or unarchived
+    /// agents' temp folders (see [`Self::remove_agent_tmp_dirs`]).
+    pub fn keep_agent_tmp_dirs(&self, agent_ids: &[AgentId], reason: intent_core::AgentTmpRemoval) {
+        let Some(root) = self.agent_tmp_root.as_deref() else {
+            return;
+        };
+        for id in agent_ids {
+            intent_core::keep_agent_tmp_dir(root, &id.0, reason);
+        }
     }
 
     /// Set the dedicated spawn cwd for chief provider children (STAB-50).
@@ -3447,6 +3776,13 @@ impl AgentManager {
         cwd: PathBuf,
         opts: &SpawnOptions<'_>,
     ) -> Result<()> {
+        self.services
+            .refuse_in_node_mode("starting a local agent")?;
+        // One gate for every local provider spawn (nodes.md "Orchestrator
+        // mode"): an orchestrator's agents run only on other machines.
+        if !self.services.may_spawn_provider_locally() {
+            return Err(Error::OrchestratorMode("starting a local agent".into()));
+        }
         let cleanup_lease = {
             let closed = self.admission_closed.lock().unwrap();
             if *closed {
@@ -3471,7 +3807,11 @@ impl AgentManager {
         // by the caller before `create_agent` runs, so propagate any store
         // error rather than silently defaulting to top-level (which would
         // mis-scope both surfaces and hide DB failures).
-        let session = self.services.store.get_agent_session(&agent_id).await?;
+        let session = self
+            .services
+            .store
+            .get_agent_session_without_messages(&agent_id)
+            .await?;
         // Sub-agent gating: delegated children (`parent_agent_id` set) and
         // background workers (`is_background`) — the same derivation the
         // prompt assembly uses. Captured once here, at bridge creation:
@@ -3507,15 +3847,31 @@ impl AgentManager {
             .services
             .specialist_model_options_for_workspace(&workspace_id)
             .await;
+        // Plain-folder workspaces (§5.1) get a `workspace_api` description
+        // without the git and forge surfaces.
+        let plain_folder = self.services.is_plain_folder(&workspace_id).await;
+        // Platform discovery for remote placement; `None` (the default
+        // description) unless an execution node is configured.
+        let surfaces = crate::session_surfaces::SessionSurfaces::new(&session, opts.provider);
+        let remote_placement_help = self
+            .services
+            .feature_remote_launch_port()
+            .placement_help(&self.services, &workspace_id, surfaces.placement_help())
+            .await;
         let server_blueprint = {
             let workspace_id = workspace_id.clone();
             let agent_id = agent_id.clone();
             let agent_type = agent_type.to_string();
             let attachments = self.services.turn_attachments();
             let features = agent_features.clone();
-            let compact = opts.provider.truncates_tool_descriptions;
+            let remote_placement_help = remote_placement_help.clone();
             ServerBlueprint::new(read_owner, move || {
-                WorkspaceMcpServer::for_agent_type(api.clone(), workspace_id.clone(), &agent_type)
+                surfaces.configure(
+                    WorkspaceMcpServer::for_agent_type(
+                        api.clone(),
+                        workspace_id.clone(),
+                        &agent_type,
+                    )
                     .with_caller_agent_id(Some(agent_id.clone()))
                     .with_turn_attachments(Some(attachments.clone()))
                     .with_agent_features(features.clone())
@@ -3539,7 +3895,9 @@ impl AgentManager {
                             })
                             .collect(),
                     )
-                    .with_compact_tool_descriptions(compact)
+                    .with_plain_folder(plain_folder)
+                    .with_remote_placement_help(remote_placement_help.clone()),
+                )
             })
             .with_original_services(original_services, session.clone())
         };
@@ -3551,30 +3909,6 @@ impl AgentManager {
             server = server.with_request_context(Arc::new(context));
         }
         let server = Arc::new(server);
-        let antigravity_profile = if opts.provider.id == "antigravity" {
-            let root = self.antigravity_state_root.as_deref().ok_or_else(|| {
-                Error::InvalidInput(
-                    "Antigravity persistent state directory is not configured on this daemon"
-                        .into(),
-                )
-            })?;
-            Some(
-                crate::antigravity::SessionProfile::new(
-                    root,
-                    &format!("{}\0{}", workspace_id.0, agent_id.0),
-                    &self.mcp_bridge_exe,
-                    server.available_tool_names().into_iter().map(str::to_owned),
-                    &opts.tools_to_remove,
-                )
-                .map_err(|err| {
-                    Error::InvalidInput(format!(
-                        "Cannot prepare private Antigravity configuration: {err}"
-                    ))
-                })?,
-            )
-        } else {
-            None
-        };
         let bridge = serve_workspace_mcp_tcp(Arc::clone(&server))
             .await
             .map_err(|e| Error::Internal(format!("mcp bridge bind failed: {e}")))?;
@@ -3583,6 +3917,7 @@ impl AgentManager {
         // `<data_dir>/agent-configs` when wired (swept at startup so a killed
         // daemon's leftovers don't accumulate, monorepo#1302), else temp dir.
         let config_dir = self.agent_config_dir();
+        let agent_tmp_root = self.agent_tmp_root();
 
         // Generated MCP config (auggie format) pointing at the bridge
         // subcommand, written only for providers that consume an MCP-config flag.
@@ -3593,7 +3928,8 @@ impl AgentManager {
             let path = config_dir.join(format!("intentd-mcp-{}.json", Uuid::new_v4()));
             let bytes = serde_json::to_vec_pretty(&config)
                 .map_err(|e| Error::Internal(format!("serialize mcp config failed: {e}")))?;
-            std::fs::write(&path, bytes)
+            // The config carries the bridge secret: owner-only permissions.
+            intent_core::write_private(&path, &bytes)
                 .map_err(|e| Error::Internal(format!("write mcp config failed: {e}")))?;
             mcp_config_path = Some(path.to_string_lossy().into_owned());
             mcp_config = Some(TempConfigFile { path });
@@ -3605,7 +3941,10 @@ impl AgentManager {
         // same bridge endpoint.
         let mut env_mcp_config: Option<String> = None;
         if opts.provider.injection_mechanism == InjectionMechanism::EnvConfig {
-            env_mcp_config = Some(self.opencode_env_mcp_config(bridge.connect_addr()).await?);
+            env_mcp_config = Some(
+                self.opencode_env_mcp_config(bridge.connect_addr(), bridge.auth_token())
+                    .await?,
+            );
         }
 
         // For pi, MCP delivery rides a bundled pi extension: pi-acp has no
@@ -3624,6 +3963,29 @@ impl AgentManager {
                 .map_err(|e| Error::Internal(format!("pi CLI probe task failed: {e}")))?;
             crate::pi_cli::check_pi_cli_for_spawn(&status)?;
         }
+        // Refuse the Grok agent host channel posing as `cursor-agent` (its
+        // `--version` answers `grok …`). Blocking probe (≤3s), off the runtime.
+        if opts.provider.id == "cursor" {
+            // A `providers.paths.cursor` override that is the Grok agent host
+            // is refused with the discovery row's reason — never replaced by
+            // another `cursor-agent` found on PATH.
+            let override_path = self
+                .services
+                .effective_settings()
+                .providers
+                .paths
+                .get("cursor")
+                .cloned();
+            crate::cursor_cli::check_cursor_override_for_spawn(override_path.as_deref())?;
+            let binary = opts.provider_binary.map(Path::to_path_buf);
+            let status = tokio::task::spawn_blocking(move || match binary {
+                Some(path) => crate::cursor_cli::probe_cursor_cli_at(Some(path)),
+                None => crate::cursor_cli::probe_cursor_cli(override_path.as_deref()),
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("Cursor CLI probe task failed: {e}")))?;
+            crate::cursor_cli::check_cursor_cli_for_spawn(&status)?;
+        }
         let pi_extension = pi_extension_delivery(opts.provider, &config_dir)?;
 
         // For providers that consume MCP servers from the ACP session setup
@@ -3634,7 +3996,9 @@ impl AgentManager {
         // every session-open branch.
         let mut session_mcp_servers: Vec<McpServer> = Vec::new();
         if opts.provider.supports_session_mcp_servers {
-            let servers = self.normalized_mcp_servers(bridge.connect_addr()).await?;
+            let servers = self
+                .normalized_mcp_servers(bridge.connect_addr(), bridge.auth_token())
+                .await?;
             if let Some(blueprint) = servers.get("workspace-mcp").and_then(|original| {
                 EndpointBlueprint::from_original(server_blueprint, original, &bridge.connect_addr())
             }) {
@@ -3681,11 +4045,21 @@ impl AgentManager {
             // unconditionally, so a caller-supplied rules file would leave
             // its "Workspace API Reference" pointer dangling (ws.help() as
             // the only fallback).
-            let workspace_api_docs = opts
-                .provider
-                .truncates_tool_descriptions
-                .then(|| server.condensed_workspace_api_description());
-            if let Some(prompt) = crate::rules::assemble_system_prompt(
+            let workspace_api_docs = server.workspace_api_prompt_reference();
+            // Harness 3.10+ skips rule files the provider loads by itself,
+            // which depends on the CLI this spawn will run.
+            let rule_executor = if crate::harness::resolve_entry(&session.harness_version)
+                .context
+                .repo_rules_reads_executor
+            {
+                crate::native_rules::local_executor(opts.provider.id, opts.profile_env, &cwd).await
+            } else {
+                None
+            };
+            let skills_environment = self
+                .skill_environment(agent_type, &cwd, opts.profile_env.cloned())
+                .await;
+            if let Some(mut assembled) = crate::rules::assemble_system_prompt_sections(
                 &self.services.store,
                 Some(&cwd),
                 agent_type,
@@ -3697,9 +4071,24 @@ impl AgentManager {
                 workspace.as_ref(),
                 Some(&session),
                 workspace_api_docs.as_deref(),
+                &skills_environment,
+                rule_executor.as_ref(),
             )
             .await
             {
+                assembled.append(&crate::rules::provider_note_tag(), |prompt| {
+                    crate::rules::with_provider_prompt_note(prompt, opts.provider)
+                });
+                // The per-section breakdown (3.10+), stored in the same
+                // write as the prompt it describes.
+                let breakdown = spawn_prompt_breakdown(
+                    &session,
+                    &assembled,
+                    &server.workspace_api_tool_description(),
+                    server.remote_placement_help(),
+                    workspace_api_docs.is_some(),
+                );
+                let prompt = assembled.prompt;
                 let path = config_dir.join(format!("intentd-rules-{}.md", Uuid::new_v4()));
                 std::fs::write(&path, prompt.as_bytes())
                     .map_err(|e| Error::Internal(format!("write rules file failed: {e}")))?;
@@ -3715,7 +4104,12 @@ impl AgentManager {
                 if let Err(e) = self
                     .services
                     .store
-                    .set_agent_session_system_prompt(&workspace_id, &agent_id, &prompt)
+                    .set_agent_session_system_prompt_with_breakdown(
+                        &workspace_id,
+                        &agent_id,
+                        &prompt,
+                        breakdown.as_ref(),
+                    )
                     .await
                 {
                     tracing::warn!(agent = %agent_id, error = %e, "failed to persist system_prompt on session");
@@ -3740,6 +4134,18 @@ impl AgentManager {
         if spawn_opts.npx_launch_root.is_none() {
             spawn_opts.npx_launch_root = Some(config_dir.as_path());
         }
+        // Each agent gets a private temp folder under the per-daemon root
+        // (`TMPDIR` / `TMP` / `TEMP`), so two agents writing the same fixed
+        // temp file name never overwrite each other. It is keyed by the agent,
+        // so a relaunch (idle reap, memory pressure, model switch, restart)
+        // finds the files the previous turn left. A caller-supplied root
+        // (tests / embedders) wins.
+        if spawn_opts.agent_tmp_root.is_none() {
+            spawn_opts.agent_tmp_root = agent_tmp_root.as_deref();
+        }
+        if spawn_opts.agent_tmp_key.is_none() {
+            spawn_opts.agent_tmp_key = Some(agent_id.0.as_str());
+        }
         // `agents.acpNodeMaxOldSpaceMb` is read live per spawn (not pinned at
         // boot), so a settings change applies to the next spawned/respawned
         // provider process without a daemon restart (intent-hq/intent#4330).
@@ -3752,16 +4158,12 @@ impl AgentManager {
                 .acp_node_max_old_space_mb;
         }
         if let Some(delivery) = &pi_extension {
-            delivery.apply_spawn_env(&mut spawn_opts.extra_env, bridge.connect_addr());
+            delivery.apply_spawn_env(
+                &mut spawn_opts.extra_env,
+                bridge.connect_addr(),
+                bridge.auth_token(),
+            );
         }
-        if let Some(profile) = &antigravity_profile {
-            spawn_opts.extra_env.extend(profile.env().map_err(|err| {
-                Error::InvalidInput(format!(
-                    "Cannot configure unattended Antigravity launch: {err}"
-                ))
-            })?);
-        }
-
         let (req_tx, mut req_rx) = mpsc::unbounded_channel::<IncomingRequest>();
         let (note_tx, note_rx) = mpsc::unbounded_channel::<IncomingNotification>();
         // §5.5b: worker reports bypass the turn router (and the idle wake
@@ -3769,8 +4171,6 @@ impl AgentManager {
         let (worker_tx, worker_rx) = mpsc::unbounded_channel::<intent_acp::workers::WorkerFrame>();
         let hooks = ConnectionHooks {
             workers: Some(worker_tx),
-            auth_required_stdout_marker: (opts.provider.id == "antigravity")
-                .then_some(crate::antigravity::AUTH_REQUIRED_MARKER),
             requests: Some(req_tx),
             notifications: Some(note_tx),
             auth_error_patterns: opts
@@ -3843,7 +4243,7 @@ impl AgentManager {
             spawn_provider(&spawn_opts, hooks)
         }
         .map_err(|e| Error::Internal(format!("spawn provider failed: {e}")))?;
-        let (child, connection, npx_launch_dir) = spawned.into_parts();
+        let (child, connection, npx_launch_dir, agent_tmp_dir) = spawned.into_parts();
         // Pin the spawned child's pid for the exit watcher armed below: the
         // watcher stands down when the handle's child no longer matches it
         // (a respawn installed a newer child with its own watcher).
@@ -3852,12 +4252,12 @@ impl AgentManager {
         let worker_connection = Arc::downgrade(&connection);
 
         let terminal_host: Arc<dyn intent_acp::TerminalHost> =
-            Arc::new(crate::PtyTerminalHost::with_shell_mode(
-                self.services.pty(),
-                self.services.settings_registry(),
+            self.services.ports.runtime().agent_terminal_host(
+                &self.services,
                 opts.provider.terminal_requires_shell,
                 Some(cwd.clone()),
-            ));
+            );
+        let spawned_policy = opts.permission_policy.unwrap_or_else(|| self.policy());
         let handler = Arc::new(
             ClientRequestHandler::new(
                 workspace_id.clone(),
@@ -3865,10 +4265,15 @@ impl AgentManager {
                 agent_name.into(),
                 FileService::new(cwd),
                 self.permissions.clone(),
-                self.policy,
+                spawned_policy,
                 self.sink.clone(),
             )
-            .with_terminal_host(terminal_host),
+            .with_terminal_host(terminal_host)
+            .with_auto_allow_once(opts.provider.auto_allow_once)
+            .with_allow_always_scopes(opts.provider.allow_always_scopes)
+            // Commands the daemon runs for the agent (ACP `terminal/create`)
+            // share the agent process's private temp folder.
+            .with_terminal_env_defaults(agent_tmp_env(agent_tmp_dir.as_ref())),
         );
         let serve_conn = connection.clone();
         let serve_task = intent_core::spawn_daemon(async move {
@@ -3890,6 +4295,16 @@ impl AgentManager {
                 )
                 .await
             }
+            // A Default configuration with no saved overrides is tracked
+            // too, so a later edit reports it as running on earlier settings.
+            None if crate::provider_profiles::is_default_config_ref(opts.provider.id) => {
+                Box::pin(self.services.register_default_process(
+                    &workspace_id,
+                    &agent_id,
+                    opts.provider.id,
+                ))
+                .await
+            }
             None => None,
         };
         let handle = AgentHandle {
@@ -3905,12 +4320,12 @@ impl AgentManager {
                 _rules_config: rules_config,
                 _pi_extension: pi_extension,
                 npx_launch_dir,
+                agent_tmp_dir,
                 preparation_guard,
                 cleanup_lease: Some(cleanup_lease),
                 #[cfg(test)]
                 cleanup_services: Some(self.services.clone()),
             }),
-            antigravity_profile,
             session_mcp_servers,
             spawned_model: opts.model.map(std::string::ToString::to_string),
             spawned_provider: opts.provider.command.to_string(),
@@ -3918,6 +4333,7 @@ impl AgentManager {
                 .profile_env
                 .map_or(opts.provider.id, intent_acp::ProfileEnv::provider_ref)
                 .to_string(),
+            spawned_policy,
             _activation: activation,
             thought_level: None,
             config_options: None,
@@ -4025,7 +4441,9 @@ impl AgentManager {
     /// Build the generated `--mcp-config` (auggie `{ mcpServers }` shape) from
     /// the normalized spawn server set ([`Self::normalized_mcp_servers`]).
     async fn generate_mcp_config(&self, bridge: &McpBridge) -> Result<serde_json::Value> {
-        let servers = self.normalized_mcp_servers(bridge.connect_addr()).await?;
+        let servers = self
+            .normalized_mcp_servers(bridge.connect_addr(), bridge.auth_token())
+            .await?;
         Ok(to_auggie_mcp_config(&servers))
     }
 
@@ -4033,8 +4451,8 @@ impl AgentManager {
     /// `mcp` block, merged into `OPENCODE_CONFIG_CONTENT` at spawn for
     /// env-config providers. The bridge entry points at the same endpoint the
     /// auggie `--mcp-config` path uses.
-    async fn opencode_env_mcp_config(&self, connect_addr: String) -> Result<String> {
-        let servers = self.normalized_mcp_servers(connect_addr).await?;
+    async fn opencode_env_mcp_config(&self, connect_addr: String, token: &str) -> Result<String> {
+        let servers = self.normalized_mcp_servers(connect_addr, token).await?;
         serde_json::to_string(&to_opencode_mcp_config(&servers))
             .map_err(|e| Error::Internal(format!("serialize opencode mcp config failed: {e}")))
     }
@@ -4048,7 +4466,11 @@ impl AgentManager {
     /// transports — injects an `Authorization` header from the persisted OAuth
     /// token bag when the catalog entry does not already set one.
     /// `workspace-mcp` is reserved and never overridden.
-    async fn normalized_mcp_servers(&self, connect_addr: String) -> Result<NormalizedMcpServers> {
+    async fn normalized_mcp_servers(
+        &self,
+        connect_addr: String,
+        token: &str,
+    ) -> Result<NormalizedMcpServers> {
         let mut servers = NormalizedMcpServers::new();
         // A whitespace-containing bridge path breaks provider launchers that
         // shell-split the stdio command (monorepo#1049): emit the basename and
@@ -4061,6 +4483,9 @@ impl AgentManager {
         if let Some(path) = path_override {
             env.insert("PATH".to_string(), path);
         }
+        // The listener refuses any connection that does not present this
+        // per-agent secret; it rides in the child env, never argv.
+        env.insert(intent_acp::BRIDGE_TOKEN_ENV.to_string(), token.to_string());
         servers.insert(
             "workspace-mcp".to_string(),
             NormalizedMcpServer::Stdio {
@@ -4078,6 +4503,43 @@ impl AgentManager {
         Ok(apply_baseline_env_to_stdio_servers(&servers, &baseline))
     }
 
+    /// The provider and the MCP servers Intent delivers, which decide the
+    /// skills an agent's prompt lists.
+    async fn skill_environment(
+        &self,
+        agent_type: &str,
+        cwd: &std::path::Path,
+        profile_env: Option<intent_acp::ProfileEnv>,
+    ) -> crate::skill_catalog::SkillEnvironment {
+        let settings = self.services.effective_settings();
+        let configs = crate::mcp_servers::read_all_configs(
+            &self.services.secrets,
+            &crate::mcp_servers::disabled_servers(&settings),
+        )
+        .await;
+        let mut environment = crate::skill_catalog::SkillEnvironment::new(
+            agent_type,
+            Some(crate::skill_catalog::intent_mcp_servers(
+                &settings, &configs,
+            )),
+        );
+        if let Some(cli) = intent_providers::installed_cli::InstalledCli::for_provider(agent_type) {
+            if let Ok(context) =
+                crate::installed_cli::InstalledContext::discover_for(cli, profile_env.map(Arc::new))
+                    .await
+            {
+                let (config_file, cwd) = (context.mcp_config_file(), cwd.to_path_buf());
+                let provider_servers = tokio::task::spawn_blocking(move || {
+                    crate::skill_catalog::provider_mcp_servers(cli, config_file.as_deref(), &cwd)
+                })
+                .await
+                .unwrap_or_default();
+                environment.add_provider_servers(provider_servers);
+            }
+        }
+        environment
+    }
+
     /// Fold user-configured MCP servers (sensitive `mcp.servers` secret) into
     /// `out`, honouring the `mcp.enableUserServers` gate and the global
     /// `mcp.disabledServers` list, and injecting an `Authorization` header from
@@ -4089,7 +4551,11 @@ impl AgentManager {
         if !crate::mcp_servers::enable_user_servers(&settings) {
             return Ok(());
         }
-        let configs = crate::mcp_servers::read_configs(&self.services.secrets).await;
+        let configs = crate::mcp_servers::read_all_configs(
+            &self.services.secrets,
+            &crate::mcp_servers::disabled_servers(&settings),
+        )
+        .await;
         if configs.is_empty() {
             return Ok(());
         }
@@ -4242,7 +4708,7 @@ impl AgentManager {
         provider: &ProviderConfig,
     ) -> Result<StartedSession> {
         // Boxed: keeps the caller's session-open future frame unchanged.
-        let started = Box::pin(self.start_session_opened(agent_id, cwd, provider)).await?;
+        let started = boxed_await(|| self.start_session_opened(agent_id, cwd, provider)).await?;
         let workers = self.services.agent_workers();
         if let Some(generation) = started
             .turn
@@ -4311,7 +4777,7 @@ impl AgentManager {
             repository_origin,
             session_mcp_servers,
             wake_gate,
-            antigravity_profile,
+            spawned_policy,
         ) = {
             let map = self.handles.lock().unwrap();
             let handle = map
@@ -4326,7 +4792,7 @@ impl AgentManager {
                 handle.repository_origin.clone(),
                 handle.session_mcp_servers.clone(),
                 handle.wake_gate.clone(),
-                handle.antigravity_profile.clone(),
+                handle.spawned_policy,
             )
         };
         // Pause the idle wake listener for the whole session-open (monorepo#855):
@@ -4338,35 +4804,44 @@ impl AgentManager {
         // Load the agent session record once and reuse both `workspace_id` (for
         // the pre-handshake status hint) and `acp_session_id` (for the resume
         // branch decision below) from the same struct.
-        let session_record = self.services.store.get_agent_session(agent_id).await?;
+        let session_record = boxed_await(|| {
+            self.services
+                .store
+                .get_agent_session_without_messages(agent_id)
+        })
+        .await?;
         // Pre-first-token turn-startup hint: the ACP `initialize` handshake is
         // about to run for this agent (STAT-1 / PROTOCOL §7). The status payload
         // carries `workspaceId` (the FE routes hints per-agent but callers key
         // the timeline on it).
-        self.services
-            .publish_status_event(
+        boxed_await(|| {
+            self.services.publish_status_event(
                 &session_record.workspace_id,
                 agent_id,
                 "init",
                 "Initializing protocol\u{2026}",
                 "info",
             )
-            .await;
+        })
+        .await;
         let callback_offer = repository_origin.callback_offer(&session_record, provider);
         #[cfg(feature = "repository-test-fixtures")]
         let negotiated = if repository_origin.review_runtime_fixture() {
-            intent_acp::handshake::handshake_with_review_monitoring(
-                conn.clone(),
-                provider,
-                callback_offer,
-                intent_acp::review_monitoring::ReviewMonitoringOffer::V1,
-            )
+            boxed_await(|| {
+                intent_acp::handshake::handshake_with_review_monitoring(
+                    conn.clone(),
+                    provider,
+                    callback_offer,
+                    intent_acp::review_monitoring::ReviewMonitoringOffer::V1,
+                )
+            })
             .await
         } else {
-            handshake_with_callbacks(conn.clone(), provider, callback_offer).await
+            boxed_await(|| handshake_with_callbacks(conn.clone(), provider, callback_offer)).await
         };
         #[cfg(not(feature = "repository-test-fixtures"))]
-        let negotiated = handshake_with_callbacks(conn.clone(), provider, callback_offer).await;
+        let negotiated =
+            boxed_await(|| handshake_with_callbacks(conn.clone(), provider, callback_offer)).await;
         let negotiated =
             negotiated.map_err(|e| Error::Internal(format!("handshake failed: {e}")))?;
         let callbacks = negotiated.callbacks;
@@ -4405,23 +4880,6 @@ impl AgentManager {
             })
             .collect();
 
-        if let Some(profile) = &antigravity_profile {
-            let names = session_mcp_servers
-                .iter()
-                .filter_map(|server| match server {
-                    McpServer::Stdio(server) => Some(server.name.clone()),
-                    McpServer::Http(server) => Some(server.name.clone()),
-                    McpServer::Sse(server) => Some(server.name.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            profile.configure_servers(&names).map_err(|err| {
-                Error::InvalidInput(format!(
-                    "Cannot enforce Antigravity MCP restrictions: {err}"
-                ))
-            })?;
-        }
-
         // The persisted model (a bare id) feeds the post-session model
         // application for providers whose adapter takes the model over ACP —
         // `session/set_model` (grok) or `session/set_config_option`
@@ -4446,11 +4904,15 @@ impl AgentManager {
         // A failed or unavailable load must not replace it with a new session.
         // The Store also refuses malformed or missing known-private enrollment.
         let private_history = if let Some(session_id) = &stored_id {
-            self.services
-                .store
-                .get_review_context_enrollment(&session_record.workspace_id, agent_id, session_id)
-                .await?
-                .is_some()
+            boxed_await(|| {
+                self.services.store.get_review_context_enrollment(
+                    &session_record.workspace_id,
+                    agent_id,
+                    session_id,
+                )
+            })
+            .await?
+            .is_some()
         } else {
             false
         };
@@ -4473,8 +4935,8 @@ impl AgentManager {
                 session_id: session_id.clone(),
             })
         }) {
-            self.services
-                .resume_repository_acp_session(
+            boxed_await(|| {
+                self.services.resume_repository_acp_session(
                     (conn.as_ref(), callbacks.as_ref()),
                     &handshake.initialize,
                     agent_id,
@@ -4482,21 +4944,23 @@ impl AgentManager {
                     session_mcp_servers.clone(),
                     creation,
                 )
-                .await
-                .map(|opened| {
-                    opened.map(|outcome| repository_origin.accept_session(attempt, &conn, outcome))
-                })
+            })
+            .await
+            .map(|opened| {
+                opened.map(|outcome| repository_origin.accept_session(attempt, &conn, outcome))
+            })
         } else {
-            self.services
-                .resume_acp_session(
+            boxed_await(|| {
+                self.services.resume_acp_session(
                     conn.as_ref(),
                     &handshake.initialize,
                     agent_id,
                     cwd.clone(),
                     session_mcp_servers.clone(),
                 )
-                .await
-                .map(|opened| opened.map(|response| (response, None)))
+            })
+            .await
+            .map(|opened| opened.map(|response| (response, None)))
         } {
             Ok(Some((opened, delivery))) => {
                 // `session/load` replays the prior conversation as a buffered
@@ -4507,47 +4971,54 @@ impl AgentManager {
                 // new/recreate sessions have no buffered replay.
                 {
                     let mut guard = notes.lock().await;
-                    Services::drain_replay_notifications(
-                        &mut guard,
-                        agent_id,
-                        Some(&session_record.workspace_id),
-                    )
+                    let (guard_mut, ws) = (&mut guard, &session_record.workspace_id);
+                    boxed_await(move || {
+                        Services::drain_replay_notifications(guard_mut, agent_id, Some(ws))
+                    })
                     .await;
                 }
-                self.maybe_bypass_permissions(
-                    conn.as_ref(),
-                    provider,
-                    &opened.session_id,
-                    opened.modes.as_ref(),
-                )
+                boxed_await(|| {
+                    Self::maybe_bypass_permissions(
+                        conn.as_ref(),
+                        provider,
+                        &opened.session_id,
+                        opened.modes.as_ref(),
+                        spawned_policy,
+                    )
+                })
                 .await;
-                let model_response = self
-                    .maybe_apply_session_model(
+                let model_response = boxed_await(|| {
+                    self.maybe_apply_session_model(
                         conn.as_ref(),
                         agent_id,
                         provider,
                         &opened.session_id,
                         stored_model.as_deref(),
+                        opened.config_options.as_ref(),
                     )
-                    .await?;
-                let default = self
-                    .resumed_effort_default(
+                })
+                .await?;
+                let default = boxed_await(|| {
+                    self.resumed_effort_default(
                         agent_id,
                         &session_record.workspace_id,
                         provider,
                         model_response.as_ref(),
                     )
-                    .await;
-                self.install_and_apply_thought_level(
-                    conn.as_ref(),
-                    &session_record,
-                    &opened,
-                    model_response,
-                    stored_effort.as_deref(),
-                    Some(&default),
-                )
+                })
                 .await;
-                let captured = deliver_captured(delivery).await;
+                boxed_await(|| {
+                    self.install_and_apply_thought_level(
+                        conn.as_ref(),
+                        &session_record,
+                        &opened,
+                        model_response,
+                        stored_effort.as_deref(),
+                        Some(&default),
+                    )
+                })
+                .await;
+                let captured = boxed_await(|| deliver_captured(delivery)).await;
                 return Ok(StartedSession {
                     session_id: opened.session_id,
                     turn: OriginalTurn {
@@ -4580,103 +5051,6 @@ impl AgentManager {
             }
         }
 
-        // Antigravity requires mode/model confirmation before a candidate
-        // becomes resumable. A failed attempt leaves the prior stored ID and
-        // transcript intact, including across a daemon restart.
-        if provider.id == "antigravity" {
-            let creation = repository_origin.begin_session(RepositoryCreationIntent::Replace {
-                // Preserve the legacy first-set empty expectation without
-                // claiming that it was a strict NULL-to-value winner.
-                expected: Some(stored_id.clone().unwrap_or_default()),
-            });
-            let prepare = || async {
-                let prepared = self
-                    .services
-                    .prepare_acp_session_with_callbacks(
-                        conn.as_ref(),
-                        callbacks.as_ref(),
-                        agent_id,
-                        cwd,
-                        session_mcp_servers,
-                    )
-                    .await?;
-                let model_response = self
-                    .maybe_apply_session_model(
-                        conn.as_ref(),
-                        agent_id,
-                        provider,
-                        &prepared.response.session_id.0,
-                        stored_model.as_deref(),
-                    )
-                    .await?;
-                let candidate = prepared.response.session_id.0.to_string();
-                if candidate.is_empty() {
-                    return Err(Error::InvalidParams(
-                        "Antigravity returned an empty session ID".into(),
-                    ));
-                }
-                Ok::<_, Error>((candidate, (prepared, model_response)))
-            };
-            let ((opened, delivery), model_response) = if let Some((creation, attempt)) = creation {
-                let outcome = creation.initialize_compatible(prepare).await;
-                let (mut prepared, model_response) = outcome.producer?;
-                let query = prepared.query.take();
-                let canonical = crate::agent_session::compatibility_session_id(outcome.result?);
-                let opened = self
-                    .services
-                    .finish_antigravity_acp_session(prepared, stored_id.as_deref(), canonical)
-                    .await?;
-                (
-                    repository_origin.accept_session(
-                        attempt,
-                        &conn,
-                        crate::agent_session::RepositorySessionOutcome {
-                            response: opened,
-                            owner: outcome.owner,
-                            query,
-                        },
-                    ),
-                    model_response,
-                )
-            } else {
-                let (_, (prepared, model_response)) = prepare().await?;
-                (
-                    (
-                        self.services
-                            .commit_antigravity_acp_session(prepared, stored_id.as_deref())
-                            .await?,
-                        None,
-                    ),
-                    model_response,
-                )
-            };
-            self.force_recreate.lock().unwrap().remove(agent_id);
-            if stored_id.is_some() {
-                self.recreated.lock().unwrap().insert(agent_id.clone());
-            }
-            self.arm_first_turn_prepend(agent_id, provider);
-            self.install_and_apply_thought_level(
-                conn.as_ref(),
-                &session_record,
-                &opened,
-                model_response,
-                stored_effort.as_deref(),
-                None,
-            )
-            .await;
-            let captured = deliver_captured(delivery).await;
-            return Ok(StartedSession {
-                session_id: opened.session_id,
-                turn: OriginalTurn {
-                    runtime,
-                    connection: Some(conn),
-                    notifications: notes,
-                    origin: repository_origin,
-                    prompt: captured,
-                },
-            });
-        }
-
         // 2) Resume impossible but a session existed → recreate + flag for resend.
         // The fresh `session/new` runs on the child just spawned for this turn
         // (the lost session's child, if any, was already reaped before the
@@ -4692,8 +5066,8 @@ impl AgentManager {
                 repository_origin.accept_session(
                     attempt,
                     &conn,
-                    self.services
-                        .create_repository_acp_session(
+                    boxed_await(|| {
+                        self.services.create_repository_acp_session(
                             (conn.as_ref(), callbacks.as_ref()),
                             agent_id,
                             cwd,
@@ -4701,51 +5075,60 @@ impl AgentManager {
                             creation,
                             true,
                         )
-                        .await?,
+                    })
+                    .await?,
                 )
             } else {
                 (
-                    self.services
-                        .recreate_acp_session(
+                    boxed_await(|| {
+                        self.services.recreate_acp_session(
                             conn.as_ref(),
                             agent_id,
                             &expected_old,
                             cwd,
                             session_mcp_servers.clone(),
                         )
-                        .await?,
+                    })
+                    .await?,
                     None,
                 )
             };
             self.force_recreate.lock().unwrap().remove(agent_id);
             self.recreated.lock().unwrap().insert(agent_id.clone());
             self.arm_first_turn_prepend(agent_id, provider);
-            self.maybe_bypass_permissions(
-                conn.as_ref(),
-                provider,
-                &opened.session_id,
-                opened.modes.as_ref(),
-            )
+            boxed_await(|| {
+                Self::maybe_bypass_permissions(
+                    conn.as_ref(),
+                    provider,
+                    &opened.session_id,
+                    opened.modes.as_ref(),
+                    spawned_policy,
+                )
+            })
             .await;
-            let model_response = self
-                .maybe_apply_session_model(
+            let model_response = boxed_await(|| {
+                self.maybe_apply_session_model(
                     conn.as_ref(),
                     agent_id,
                     provider,
                     &opened.session_id,
                     stored_model.as_deref(),
+                    opened.config_options.as_ref(),
                 )
-                .await?;
-            self.install_and_apply_thought_level(
-                conn.as_ref(),
-                &session_record,
-                &opened,
-                model_response,
-                stored_effort.as_deref(),
-                None,
-            )
+            })
+            .await?;
+            boxed_await(|| {
+                self.install_and_apply_thought_level(
+                    conn.as_ref(),
+                    &session_record,
+                    &opened,
+                    model_response,
+                    stored_effort.as_deref(),
+                    None,
+                )
+            })
             .await;
-            let captured = deliver_captured(delivery).await;
+            let captured = boxed_await(|| deliver_captured(delivery)).await;
             return Ok(StartedSession {
                 session_id: opened.session_id,
                 turn: OriginalTurn {
@@ -4765,8 +5148,8 @@ impl AgentManager {
             repository_origin.accept_session(
                 attempt,
                 &conn,
-                self.services
-                    .create_repository_acp_session(
+                boxed_await(|| {
+                    self.services.create_repository_acp_session(
                         (conn.as_ref(), callbacks.as_ref()),
                         agent_id,
                         cwd,
@@ -4774,44 +5157,58 @@ impl AgentManager {
                         creation,
                         false,
                     )
-                    .await?,
+                })
+                .await?,
             )
         } else {
             (
-                self.services
-                    .open_acp_session(conn.as_ref(), agent_id, cwd, session_mcp_servers)
-                    .await?,
+                boxed_await(|| {
+                    self.services.open_acp_session(
+                        conn.as_ref(),
+                        agent_id,
+                        cwd,
+                        session_mcp_servers,
+                    )
+                })
+                .await?,
                 None,
             )
         };
         self.force_recreate.lock().unwrap().remove(agent_id);
         self.arm_first_turn_prepend(agent_id, provider);
-        self.maybe_bypass_permissions(
-            conn.as_ref(),
-            provider,
-            &opened.session_id,
-            opened.modes.as_ref(),
-        )
+        boxed_await(|| {
+            Self::maybe_bypass_permissions(
+                conn.as_ref(),
+                provider,
+                &opened.session_id,
+                opened.modes.as_ref(),
+                spawned_policy,
+            )
+        })
         .await;
-        let model_response = self
-            .maybe_apply_session_model(
+        let model_response = boxed_await(|| {
+            self.maybe_apply_session_model(
                 conn.as_ref(),
                 agent_id,
                 provider,
                 &opened.session_id,
                 stored_model.as_deref(),
+                opened.config_options.as_ref(),
             )
-            .await?;
-        self.install_and_apply_thought_level(
-            conn.as_ref(),
-            &session_record,
-            &opened,
-            model_response,
-            stored_effort.as_deref(),
-            None,
-        )
+        })
+        .await?;
+        boxed_await(|| {
+            self.install_and_apply_thought_level(
+                conn.as_ref(),
+                &session_record,
+                &opened,
+                model_response,
+                stored_effort.as_deref(),
+                None,
+            )
+        })
         .await;
-        let captured = deliver_captured(delivery).await;
+        let captured = boxed_await(|| deliver_captured(delivery)).await;
         Ok(StartedSession {
             session_id: opened.session_id,
             turn: OriginalTurn {
@@ -5144,9 +5541,8 @@ impl AgentManager {
     /// provider (a stale id from a pre-spawn provider switch must not be
     /// sent); bare ids are treated as provider-local. The `default` sentinel
     /// and empty ids are no-ops. Codex rejection fails startup and discards
-    /// the child so a retry cannot reuse its default model. Antigravity
-    /// requires default permission mode and exact model confirmation,
-    /// including after cold load. Other providers retain best-effort behavior.
+    /// the child so a retry cannot reuse its default model. Other providers
+    /// retain best-effort behavior.
     /// Retain the config-option response so thinking choices can follow the
     /// selected model before applying the stored reasoning effort.
     async fn maybe_apply_session_model(
@@ -5156,45 +5552,18 @@ impl AgentManager {
         provider: &ProviderConfig,
         acp_session_id: &str,
         stored_model: Option<&str>,
+        advertised_options: Option<&Value>,
     ) -> Result<Option<Value>> {
-        if provider.id == "antigravity" {
-            intent_acp::handshake::set_session_mode(conn, acp_session_id, "default")
-                .await
-                .map_err(|error| {
-                    antigravity_setup_error(
-                        "session/set_mode",
-                        &error,
-                        "Antigravity could not enter default permission mode; no prompt was sent"
-                            .into(),
-                    )
-                })?;
-            let raw = stored_model.unwrap_or_default();
-            let bare = raw.strip_prefix("antigravity:").unwrap_or(raw);
-            if bare.is_empty() || bare.eq_ignore_ascii_case("default") {
-                return Ok(None);
-            }
-            let model = Self::provider_local_model_target(provider, stored_model).ok_or_else(|| {
-                Error::InvalidInput("Invalid Antigravity model ID. Refresh models and select an available Antigravity model.".into())
-            })?;
-            let result = intent_acp::session::set_session_config_option_response(conn, acp_session_id, "model", model)
-                .await.map_err(|error| antigravity_setup_error("session/set_config_option", &error, format!(
-                    "Antigravity rejected model {model}. Refresh models and select an available model; no prompt was sent."
-                )))?;
-            let confirmed = result
-                .get("configOptions")
-                .and_then(Value::as_array)
-                .is_some_and(|options| {
-                    options.iter().any(|option| {
-                        option.get("id").and_then(Value::as_str) == Some("model")
-                            && option.get("currentValue").and_then(Value::as_str) == Some(model)
-                    })
-                });
-            if !confirmed {
-                return Err(Error::InvalidInput(format!(
-                    "Antigravity did not confirm model {model}; no prompt was sent. Refresh models and retry."
-                )));
-            }
-            return Ok(Some(result));
+        if provider.id == "cursor" {
+            return self
+                .apply_cursor_session_model(
+                    conn,
+                    agent_id,
+                    acp_session_id,
+                    stored_model,
+                    advertised_options,
+                )
+                .await;
         }
         if let Some(model_id) = Self::set_model_target(provider, stored_model) {
             match intent_acp::session::set_session_model(conn, acp_session_id, model_id).await {
@@ -5236,15 +5605,16 @@ impl AgentManager {
                     return Ok(Some(response));
                 }
                 Err(e) => {
-                    // Codex is the only production provider with this
-                    // capability. Its explicit selection must succeed before
-                    // any prompt (or successful model-change notice) is sent.
-                    if provider.config_option_model_strips_effort {
+                    // Codex and Antigravity: an explicit selection must
+                    // succeed before any prompt (or successful model-change
+                    // notice) is sent.
+                    if provider.config_option_model_required {
                         self.kill_child_only(agent_id).await;
                         return Err(match &e {
                             intent_acp::AcpError::Rpc(rpc) if rpc.code == -32602 => {
                                 Error::InvalidParams(format!(
-                                    "Could not apply Codex model '{model_id}': {e}. Select a supported model and retry."
+                                    "Could not apply {} model '{model_id}': {e}. Select a supported model and retry.",
+                                    provider.short_name
                                 ))
                             }
                             // Preserve the ACP detail for the existing spawn
@@ -5266,6 +5636,57 @@ impl AgentManager {
             }
         }
         Ok(None)
+    }
+
+    /// Cursor: map the stored base model (`cursor/list_available_models`
+    /// ids; `default` = Auto) onto this session's own `model` option variant
+    /// and apply it with `session/set_config_option`. No stored model applies
+    /// Auto (skipped only when the session offers no Auto option). A model the session does not offer,
+    /// or one Cursor rejects, fails setup with an actionable error before
+    /// any prompt is sent. Cursor also saves the applied model as the
+    /// user's CLI default (accepted product behavior).
+    async fn apply_cursor_session_model(
+        &self,
+        conn: &Connection,
+        agent_id: &AgentId,
+        acp_session_id: &str,
+        stored_model: Option<&str>,
+        advertised_options: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        let explicit = stored_model
+            .map(|m| m.strip_prefix("cursor:").unwrap_or(m).trim())
+            .filter(|m| !m.is_empty());
+        // No stored model means Auto, not whatever the user's Cursor CLI
+        // default became after an earlier pick (every applied pick is saved
+        // as that default), so API and delegated agents never inherit it.
+        let pick = explicit.unwrap_or(intent_providers::cursor::CURSOR_AUTO_MODEL);
+        let Some(value) = advertised_options.and_then(|options| {
+            intent_providers::cursor::cursor_session_model_value(options, pick)
+        }) else {
+            if explicit.is_none() {
+                return Ok(None);
+            }
+            self.kill_child_only(agent_id).await;
+            return Err(Error::InvalidInput(format!(
+                "Cursor does not offer model '{pick}' for this account. Refresh the Cursor model list and pick an available model; no prompt was sent."
+            )));
+        };
+        match intent_acp::session::set_session_config_option_response(
+            conn,
+            acp_session_id,
+            "model",
+            &value,
+        )
+        .await
+        {
+            Ok(response) => Ok(Some(response)),
+            Err(error) => {
+                self.kill_child_only(agent_id).await;
+                Err(Error::InvalidInput(format!(
+                    "Cursor rejected model '{pick}' ({value}): {error}. Refresh the Cursor model list and pick another model; no prompt was sent."
+                )))
+            }
+        }
     }
 
     /// Resolve the model id `maybe_apply_session_model` should send via
@@ -5309,7 +5730,11 @@ impl AgentManager {
     /// Legacy Codex slash ids retain their existing parsing. Bracket ids
     /// split only for recognized catalog effort levels; arbitrary/malformed
     /// brackets must reach the adapter unchanged and be rejected there.
-    pub(crate) fn split_codex_model_effort(model: &str) -> (&str, Option<&str>) {
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub fn split_codex_model_effort(model: &str) -> (&str, Option<&str>) {
         if let Some((base, effort)) = model.split_once('/') {
             return (base, Some(effort));
         }
@@ -5329,7 +5754,7 @@ impl AgentManager {
     /// The explicit field is canonical. Embedded legacy Codex effort is a
     /// fallback only when that field is absent/empty, both at startup and
     /// when reusing a child; otherwise reuse would reset suffix-only effort.
-    pub(crate) fn session_model_effort(
+    pub fn session_model_effort(
         provider: &ProviderConfig,
         model: Option<&str>,
         explicit: Option<&str>,
@@ -5382,16 +5807,16 @@ impl AgentManager {
     /// triggering a `-32602`; every other policy is a no-op so Interactive /
     /// `AutoByRisk` / `DenyAll` decisions stay authoritative.
     async fn maybe_bypass_permissions(
-        &self,
         conn: &Connection,
         provider: &ProviderConfig,
         acp_session_id: &str,
         modes: Option<&SessionModeState>,
+        policy: PermissionPolicy,
     ) {
         intent_acp::codex_sandbox::configure(conn, provider.id, acp_session_id, modes);
         // Codex already reports its INITIAL_AGENT_MODE. Never replace an
         // explicit stricter choice or a retained policy fallback with bypass.
-        if provider.id == "codex" || self.policy != PermissionPolicy::AllowAll {
+        if provider.id == "codex" || policy != PermissionPolicy::AllowAll {
             return;
         }
         try_bypass_permissions_mode(conn, provider, acp_session_id, modes).await;
@@ -5432,7 +5857,12 @@ impl AgentManager {
         if !self.prepend_pending.lock().unwrap().contains(agent_id) {
             return None;
         }
-        let session = match self.services.store.get_agent_session(agent_id).await {
+        let session = match self
+            .services
+            .store
+            .get_agent_session_without_messages(agent_id)
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(
@@ -5450,6 +5880,122 @@ impl AgentManager {
             return None;
         }
         Some(crate::harness::latest().first_turn_prepend_block(prompt))
+    }
+
+    /// The one-time handoff for an agent created by `agent.importSession`
+    /// (`metadata.importedSession.handoffPending`): a `<system>` block that
+    /// tells the agent its session was moved into Intent (provider CLI,
+    /// source folder → checkout, workspace, Intent instructions win, `ws.*`
+    /// tools, uncommitted changes not copied) and, for a provider that
+    /// delivers the system prompt on the first turn (`FirstTurnPrepend`),
+    /// carries the assembled system prompt too: a resumed session never
+    /// opened with it. It replaces `prepend` (the ordinary first-turn block,
+    /// built from the same persisted prompt) so the turn gets one block.
+    ///
+    /// Building never clears the flag: a preparation failure, a deferred
+    /// admission or a retry rebuilds the same single block. It is cleared by
+    /// [`Self::clear_import_handoff`] only once the provider accepted the
+    /// prompt that carried it.
+    async fn apply_import_handoff(
+        &self,
+        agent_id: &AgentId,
+        prepend: Option<String>,
+    ) -> Option<String> {
+        let session = match self
+            .services
+            .store
+            .get_agent_session_without_messages(agent_id)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "import handoff: session lookup failed");
+                return prepend;
+            }
+        };
+        let imported = session
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("importedSession"))
+            .filter(|i| i.get("handoffPending").and_then(Value::as_bool) == Some(true))?
+            .clone();
+        let workspace = self
+            .services
+            .store
+            .get_workspace(&session.workspace_id)
+            .await
+            .ok();
+        let checkout = workspace
+            .as_ref()
+            .and_then(crate::git_ops::worktree_path)
+            .map(|p| p.display().to_string());
+        let provider_id = imported
+            .get("provider")
+            .and_then(Value::as_str)
+            .or(session.provider.as_deref())
+            .unwrap_or_default()
+            .to_owned();
+        let provider =
+            intent_providers::provider_config(intent_providers::base_provider_id(&provider_id));
+        let note = crate::session_import::import_handoff_note(
+            provider.display_name,
+            imported.get("sourceCwd").and_then(Value::as_str),
+            checkout.as_deref(),
+            workspace.as_ref().map(|w| w.title.as_str()),
+        );
+        let system_prompt = session
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .filter(|_| {
+                prepend.is_some()
+                    || provider.injection_mechanism == InjectionMechanism::FirstTurnPrepend
+            });
+        let body = match system_prompt {
+            Some(prompt) => format!("{prompt}\n\n{note}"),
+            None => note,
+        };
+        Some(crate::harness::latest().first_turn_prepend_block(&body))
+    }
+
+    /// Clear `importedSession.handoffPending` after the provider accepted a
+    /// prompt. A no-op unless it is still pending, in which case that prompt
+    /// was built with the handoff block ([`Self::apply_import_handoff`]
+    /// reads the same flag; nothing sets it again after the import).
+    async fn clear_import_handoff(&self, agent_id: &AgentId) {
+        let Ok(session) = self
+            .services
+            .store
+            .get_agent_session_without_messages(agent_id)
+            .await
+        else {
+            return;
+        };
+        let pending = session
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("importedSession"))
+            .and_then(|i| i.get("handoffPending"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !pending {
+            return;
+        }
+        if let Err(e) = self
+            .services
+            .store
+            .set_agent_session_metadata_key_json(
+                &session.workspace_id,
+                agent_id,
+                "importedSession.handoffPending",
+                "false",
+                &session.updated_at,
+            )
+            .await
+        {
+            tracing::warn!(agent = %agent_id, error = %e, "import handoff: could not clear the pending flag");
+        }
     }
 
     /// The workspace setup-stage notice for a turn starting now (§6.5),
@@ -5509,16 +6055,25 @@ impl AgentManager {
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
     ) -> Option<String> {
-        let messages = self
+        // Runs on every turn: probe the `(agent_id, role, seq)` index instead
+        // of loading (and hydrating) the whole transcript, which held
+        // read-pool connections for seconds per turn on long-lived agents.
+        if self
             .services
             .store
-            .get_agent_messages(agent_id, None)
+            .agent_has_assistant_message(agent_id)
             .await
-            .ok()?;
-        if messages.iter().any(|m| m.role == "assistant") {
+            .ok()?
+        {
             return None;
         }
-        let session = self.services.store.get_agent_session(agent_id).await;
+        // Metadata-only lookup: `get_agent_session_with_transcript` also loads and hydrates
+        // the whole transcript, which this per-turn check never reads.
+        let session = self
+            .services
+            .store
+            .get_agent_session_summary(agent_id)
+            .await;
         let workspace = self.services.store.get_workspace(workspace_id).await.ok();
         let workspace_path = workspace.as_ref().and_then(crate::git_ops::worktree_path);
         let needs_agent_name = session.as_ref().is_ok_and(|s| {
@@ -5564,7 +6119,7 @@ impl AgentManager {
         });
         let workspace_tool_ref = needs_workspace_title.then(|| {
             provider_id.as_deref().map_or(
-                GENERIC_NAMING_TOOL_REFERENCE,
+                GENERIC_AGENT_NAMING_TOOL_REFERENCE,
                 workspace_naming_tool_reference,
             )
         });
@@ -5787,6 +6342,12 @@ impl AgentManager {
         // `session/new` (brand-new or recreate, never `session/load` resume)
         // and consumed here so it fires exactly once per fresh session.
         let prepend = self.build_first_turn_prepend(agent_id).await;
+        // An imported session's first turn: one block with the import note
+        // (and the system prompt the resumed session never received).
+        let prepend = match self.apply_import_handoff(agent_id, prepend.clone()).await {
+            Some(handoff) => Some(handoff),
+            None => prepend,
+        };
         let prompt_text =
             crate::harness::latest().compose_turn_prompt(&crate::harness::TurnEnvelopeParams {
                 first_turn_prepend: prepend.as_deref(),
@@ -5848,13 +6409,12 @@ impl AgentManager {
             )
             .await?;
         }
-        // Resolve `noteIds` to `workspace-asset://` image content blocks
-        // (Fidelity B, PROTOCOL §5.5): each note is scanned for markdown
-        // image references whose URL is a workspace-asset in the current
-        // workspace; the referenced bytes are loaded and appended as ACP
-        // `image` content blocks. A single system text block is added when
-        // any images are resolved so the agent knows they are inlined for
-        // direct viewing (parity with the FE notice).
+        // Attach `noteIds` by reference (Fidelity B, PROTOCOL §5.5): one
+        // notice per note naming its id/title and embedded workspace-asset
+        // image URLs. No content or image bytes ride the prompt, so a note
+        // full of screenshots cannot overflow the provider image budget and
+        // fail every turn while it is in context; the agent reads what it
+        // needs with `ws.note.read` / `ws.note.readAsset`.
         if let Some(ids_json) = options.note_ids.as_ref() {
             let ids: Vec<String> = ids_json
                 .as_array()
@@ -5865,21 +6425,13 @@ impl AgentManager {
                 })
                 .unwrap_or_default();
             if !ids.is_empty() {
-                let images = self
-                    .services
-                    .load_note_image_blocks(workspace_id, &ids)
-                    .await;
-                if !images.is_empty() {
-                    for (data, mime) in &images {
-                        if let Ok(img) = serde_json::from_value::<ContentBlock>(json!({
-                            "type": "image",
-                            "data": data,
-                            "mimeType": mime,
-                        })) {
-                            blocks.push(img);
-                        }
-                    }
-                    let notice = note_images_notice(images.len());
+                for note in self.services.load_note_references(workspace_id, &ids).await {
+                    let notice = note_reference_notice(
+                        &note.title,
+                        &note.id,
+                        &note.image_urls,
+                        note.omitted,
+                    );
                     blocks.extend(text_prompt(&notice));
                 }
             }
@@ -5891,8 +6443,78 @@ impl AgentManager {
         // here so only the triggering turn carries it — the persisted
         // `auto_unarchived` system row stays excluded from history replay
         // like every system row.
-        if self.auto_unarchived.lock().unwrap().remove(agent_id) {
-            blocks.extend(text_prompt(AUTO_UNARCHIVE_PROMPT_NOTICE));
+        let notice = self.auto_unarchived.lock().unwrap().remove(agent_id);
+        // Folder-purged notice left pending by a revive this agent did not
+        // trigger (a manual unarchive, or another agent's turn): taken
+        // exactly once. When this turn already carries its own revive
+        // notice the pending copy is dropped, never sent twice.
+        let pending = match self
+            .services
+            .store
+            .take_agent_session_metadata_key(
+                workspace_id,
+                agent_id,
+                intent_core::PENDING_WORKSPACE_PURGE_NOTICE_KEY,
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "pending purge notice read failed");
+                None
+            }
+        };
+        // A revive notice already carries the purge warning, so a pending copy
+        // is dropped. An ordinary auto-unarchive notice does not (the folder
+        // was purged by an EARLIER revive this agent has not heard about yet),
+        // so the pending notice follows it.
+        let revive_now = notice
+            .as_deref()
+            .is_some_and(|text| text != AUTO_UNARCHIVE_PROMPT_NOTICE);
+        // Archive-script notice (intent-hq/intent#8850): left by the script
+        // run at archive or purge time, taken once by the first turn after
+        // the unarchive.
+        let archive_script = match self
+            .services
+            .store
+            .take_agent_session_metadata_key(
+                workspace_id,
+                agent_id,
+                intent_core::PENDING_ARCHIVE_SCRIPT_NOTICE_KEY,
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "pending archive script notice read failed");
+                None
+            }
+        };
+        // Home-moved notice: left by the start that gave this agent a
+        // checkout of its own after the home it shared moved away.
+        let home_moved = match self
+            .services
+            .store
+            .take_agent_session_metadata_key(
+                workspace_id,
+                agent_id,
+                intent_core::PENDING_HOME_MOVED_NOTICE_KEY,
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "pending home-moved notice read failed");
+                None
+            }
+        };
+        for text in notice
+            .into_iter()
+            .chain(pending.filter(|_| !revive_now))
+            .chain(archive_script)
+            .chain(home_moved)
+        {
+            blocks.extend(text_prompt(&text));
         }
         Ok(blocks)
     }
@@ -6057,9 +6679,9 @@ impl AgentManager {
                 && self
                     .services
                     .store
-                    .get_agent_messages(agent_id, None)
+                    .agent_has_assistant_after_last_user(agent_id)
                     .await
-                    .is_ok_and(|messages| partial_turn_follows_last_user(&messages))
+                    .unwrap_or(false)
             {
                 return (
                     crate::quota_failover::QUOTA_FAILOVER_CONTINUATION.to_string(),
@@ -6274,6 +6896,34 @@ impl AgentManager {
         turn_id: Option<&str>,
         original: OriginalTurn,
     ) -> Result<StopReason> {
+        self.run_turn_owned_with(
+            agent_id,
+            workspace_id,
+            acp_session_id,
+            prompt,
+            turn_id,
+            original,
+            false,
+        )
+        .await
+    }
+
+    /// [`AgentManager::run_turn_owned`] for the turn worker, the only caller
+    /// that can redrive: with `redrive_spurious_cancel` a prompt ended by a
+    /// stale daemon cancel returns a [`spurious_cancel_error`] instead of
+    /// settling the turn (see
+    /// [`crate::agent_session::PROMPT_SPURIOUS_CANCEL_PREFIX`]).
+    #[expect(clippy::too_many_arguments)]
+    async fn run_turn_owned_with(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        acp_session_id: &str,
+        prompt: crate::provider_images::PreparedPrompt,
+        turn_id: Option<&str>,
+        original: OriginalTurn,
+        redrive_spurious_cancel: bool,
+    ) -> Result<StopReason> {
         let OriginalTurn {
             runtime,
             connection: conn,
@@ -6299,6 +6949,7 @@ impl AgentManager {
                         captured,
                         required: None,
                     }),
+                redrive_spurious_cancel,
             )
             .await;
         self.active_delivery_groups.lock().unwrap().remove(agent_id);
@@ -6357,7 +7008,11 @@ impl AgentManager {
     /// concurrent `agent.sendMessage` racing the teardown cannot respawn a
     /// child that would outlive its deleted session as a ghost process.
     #[must_use = "hold the fence until the swept agents' session rows are deleted"]
-    pub(crate) async fn stop_many(&self, agent_ids: &[AgentId]) -> TeardownFence {
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn stop_many(&self, agent_ids: &[AgentId]) -> TeardownFence {
         // Arm the fence BEFORE the first detach: from here on, every lazy
         // spawn for a swept agent is refused (`ensure_started` fast-fail +
         // the `create_agent` install fence), so no replacement child can
@@ -6454,7 +7109,21 @@ impl AgentManager {
             self.retain_finishing_worker(worker);
         }
         if sync_store && !self.is_shutting_down() {
-            self.services.settle_script_monitor_worker(agent_id).await;
+            let discussion_turn = self
+                .active_discussion_turns
+                .lock()
+                .unwrap()
+                .remove(agent_id);
+            if let Some(turn) = discussion_turn {
+                self.services
+                    .set_discussion_activity(&turn, "stopped", None)
+                    .await;
+            }
+            self.services
+                .ports
+                .runtime()
+                .settle_script_monitor_worker(&self.services, agent_id)
+                .await;
         }
         self.services
             .flush_pinned_turn_on_interruption(agent_id, InterruptReason::AgentStopped, None)
@@ -6529,6 +7198,25 @@ impl AgentManager {
     /// no live session is available to interrupt (no handle / no `acpSessionId`),
     /// the Rust analog of TS reserving the kill for `killProcess: true`. Returns
     /// whether an agent was found.
+    /// Record that the daemon just wrote `session/cancel` for `agent_id`
+    /// (see [`AgentManager::stale_cancels`]).
+    pub(crate) fn arm_stale_cancel(&self, agent_id: &AgentId) {
+        self.stale_cancels
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), Instant::now());
+    }
+
+    /// Take the agent's stale-cancel mark: `true` when the daemon wrote a
+    /// `session/cancel` within [`STALE_CANCEL_WINDOW`]. Always clears it.
+    pub(crate) fn take_stale_cancel(&self, agent_id: &AgentId) -> bool {
+        self.stale_cancels
+            .lock()
+            .unwrap()
+            .remove(agent_id)
+            .is_some_and(|at| at.elapsed() <= STALE_CANCEL_WINDOW)
+    }
+
     pub async fn interrupt(&self, agent_id: &AgentId) -> bool {
         self.interrupt_inner(agent_id, InterruptReason::UserStop, None)
             .await
@@ -6589,7 +7277,12 @@ impl AgentManager {
         // Resolve the persisted session for the workspace (terminal event) + the
         // `acpSessionId` to cancel. Without an `acpSessionId` there is no
         // in-flight turn to interrupt, so fall back to the kill path.
-        let session = self.services.store.get_agent_session(agent_id).await.ok();
+        let session = self
+            .services
+            .store
+            .get_agent_session_summary(agent_id)
+            .await
+            .ok();
         if !repository_origin::is_current(&self.handles, agent_id, &repository_origin) {
             repository_origin.retire();
             return InterruptOutcome {
@@ -6633,7 +7326,21 @@ impl AgentManager {
             worker.abort();
             self.retain_finishing_worker(worker);
         }
-        self.services.settle_script_monitor_worker(agent_id).await;
+        let discussion_turn = self
+            .active_discussion_turns
+            .lock()
+            .unwrap()
+            .remove(agent_id);
+        if let Some(turn) = discussion_turn {
+            self.services
+                .set_discussion_activity(&turn, "stopped", None)
+                .await;
+        }
+        self.services
+            .ports
+            .runtime()
+            .settle_script_monitor_worker(&self.services, agent_id)
+            .await;
         // The abort may have landed between the streaming path's terminal-
         // error stash and the handler's take (monorepo#2050); the orphaned
         // context describes the aborted turn, so it must not survive into a
@@ -6732,7 +7439,7 @@ impl AgentManager {
         // the idle sweep to hold.
         match tokio::time::timeout(SESSION_CANCEL_WRITE_TIMEOUT, conn.cancel(&acp_session_id)).await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => self.arm_stale_cancel(agent_id),
             Ok(Err(e)) if is_cancel_transport_closed(&e) => {
                 // Child already dead — expected race when cancelling a dead
                 // turn; the run_turn branch surfaces the real failure.
@@ -6959,7 +7666,9 @@ impl AgentManager {
                 // settlement idle in `run_prompt_turn` (omitted when the
                 // agent owns no active hook).
                 self.services
-                    .annotate_waiting_on_hooks(agent_id, &mut data)
+                    .ports
+                    .runtime()
+                    .annotate_waiting_on_hooks(&self.services, agent_id, &mut data)
                     .await;
                 // Idle-visibility (unified external-wait): same
                 // `waitingOnPrMonitors` stamp as the settlement idle
@@ -7228,13 +7937,31 @@ impl AgentManager {
     ) -> TryBeginOutcome {
         let gate = self.turn_start_gates.for_agent(agent_id);
         let _starting = gate.lock().await;
+        // Archived / Retired workspace: take the archive fence BEFORE the
+        // claim so a retirement teardown (whose `stop_many` releases slots)
+        // can neither clear this admission nor interleave before the revive.
+        let fence = if auto_unarchive {
+            boxed_await(|| self.services.turn_start_archive_fence(workspace_id)).await
+        } else {
+            None
+        };
         match self.claim_slot_sync(agent_id, workspace_id, || {
             Ok::<(), std::convert::Infallible>(())
         }) {
             Ok(((), admission)) => {
-                self.begin_turn_side_effects(agent_id, workspace_id, auto_unarchive)
-                    .await;
-                TryBeginOutcome::Started(admission)
+                if boxed_await(|| {
+                    self.begin_turn_side_effects(agent_id, workspace_id, auto_unarchive, fence)
+                })
+                .await
+                {
+                    TryBeginOutcome::Started(admission)
+                } else {
+                    // Retired workspace whose revive failed: give the slot
+                    // back; the caller treats it as "not started" and keeps
+                    // the message queued.
+                    self.release_slot_sync(agent_id);
+                    TryBeginOutcome::ReviveFailed
+                }
             }
             Err(SlotClaimLoss::Busy) => TryBeginOutcome::Busy,
             Err(SlotClaimLoss::ReapClaimed) => TryBeginOutcome::ReapClaimed,
@@ -7262,6 +7989,7 @@ impl AgentManager {
     ) -> Option<((QueuedMessage, DrainingGuard), TurnAdmission)> {
         let gate = self.turn_start_gates.for_agent(agent_id);
         let _starting = gate.lock().await;
+        let fence = boxed_await(|| self.services.turn_start_archive_fence(workspace_id)).await;
         let claimed = self.claim_slot_sync(agent_id, workspace_id, || {
             match self.services.claim_parked_recovery_send(agent_id) {
                 RecoverySendClaim::Drained(popped) => Ok(*popped),
@@ -7271,9 +7999,19 @@ impl AgentManager {
         });
         match claimed {
             Ok(popped) => {
-                self.begin_turn_side_effects(agent_id, workspace_id, true)
-                    .await;
-                Some(popped)
+                if boxed_await(|| self.begin_turn_side_effects(agent_id, workspace_id, true, fence))
+                    .await
+                {
+                    Some(popped)
+                } else {
+                    // Retired workspace whose revive failed: release the
+                    // slot and put the popped entry back at the queue head.
+                    let ((message, draining), _) = popped;
+                    self.release_slot_sync(agent_id);
+                    self.services.requeue_front(agent_id, message);
+                    drop(draining);
+                    None
+                }
             }
             Err(SlotClaimLoss::Busy | SlotClaimLoss::ReapClaimed) => {
                 // The slot holder's exit re-check probes the marker after
@@ -7414,7 +8152,8 @@ impl AgentManager {
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
         auto_unarchive: bool,
-    ) {
+        archive_fence: Option<crate::ArchiveFenceGuard>,
+    ) -> bool {
         #[cfg(test)]
         {
             let pause = self.turn_start_pause.lock().unwrap().take();
@@ -7434,20 +8173,66 @@ impl AgentManager {
             // triggers this. Suppressed (`auto_unarchive = false`) only by
             // the worker's raced re-claim, whose own post-claim archived
             // re-check parks instead of un-archiving (monorepo#2513).
-            if auto_unarchive
-                && self
-                    .services
-                    .auto_unarchive_on_turn_start(workspace_id, agent_id)
-                    .await
-            {
-                // The flip actually persisted: record the `auto_unarchived`
-                // system transcript row and arm the one-shot prompt-notice
-                // flag so THIS turn's outbound prompt tells the model the
-                // workspace was auto-unarchived. Both best-effort — never
-                // block the turn.
-                self.persist_auto_unarchive_notice(agent_id, workspace_id)
+            let outcome = if auto_unarchive {
+                match boxed_await(|| {
+                    self.services.auto_unarchive_on_turn_start_fenced(
+                        workspace_id,
+                        agent_id,
+                        archive_fence,
+                    )
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    // A RETIRED workspace whose revive failed has no
+                    // checkout: the turn must not start. No side effect
+                    // has run yet; the caller releases the claim.
+                    Err(_) => return false,
+                }
+            } else {
+                drop(archive_fence);
+                None
+            };
+            // The flip actually persisted: record the system transcript row
+            // (`auto_unarchived`, or `workspace_revived` for a retired
+            // workspace) and arm the one-shot prompt-notice flag so THIS
+            // turn's outbound prompt tells the model. Both best-effort —
+            // never block the turn.
+            match outcome {
+                Some(crate::UnarchiveOutcome::Unarchived) => {
+                    boxed_await(|| {
+                        self.persist_auto_unarchive_notice(
+                            agent_id,
+                            workspace_id,
+                            AUTO_UNARCHIVE_NOTICE_TEXT,
+                            "auto_unarchived",
+                        )
+                    })
                     .await;
-                self.arm_auto_unarchive_flag_if_slot_held(agent_id);
+                    self.arm_auto_unarchive_flag_if_slot_held(
+                        agent_id,
+                        AUTO_UNARCHIVE_PROMPT_NOTICE.to_string(),
+                    );
+                }
+                Some(crate::UnarchiveOutcome::Revived {
+                    previous_branch,
+                    branch,
+                }) => {
+                    boxed_await(|| {
+                        self.persist_auto_unarchive_notice(
+                            agent_id,
+                            workspace_id,
+                            WORKSPACE_REVIVED_NOTICE_TEXT,
+                            "workspace_revived",
+                        )
+                    })
+                    .await;
+                    self.arm_auto_unarchive_flag_if_slot_held(
+                        agent_id,
+                        workspace_revived_prompt_notice(&previous_branch, &branch),
+                    );
+                }
+                None => {}
             }
             // Pre-upgrade pending-questions marker (PROTOCOL §5.5): a session
             // whose marker key was never written derives pendingness from the
@@ -7497,6 +8282,7 @@ impl AgentManager {
             )
             .await;
         }
+        true
     }
 
     /// Release the in-flight slot without persisting agent status (used when
@@ -7550,7 +8336,10 @@ impl AgentManager {
         if self.is_shutting_down() || !self.owns_admission(agent_id, admission) {
             return;
         }
-        self.services.track_script_monitor_worker(agent_id, None);
+        self.services
+            .ports
+            .runtime()
+            .track_script_monitor_worker(&self.services, agent_id, None);
         self.clear_worker(agent_id);
         self.end_turn(agent_id).await;
         drop(starting);
@@ -7577,7 +8366,9 @@ impl AgentManager {
             }
             match self
                 .services
-                .admit_script_monitor_turn(agent_id, metadata)
+                .ports
+                .runtime()
+                .admit_script_monitor_turn(&self.services, agent_id, metadata)
                 .await
             {
                 Ok(allowed) => return allowed,
@@ -7701,13 +8492,13 @@ impl AgentManager {
     /// `busy` while inserting closes the window: either this claim still owns
     /// the slot (insert precedes the release's clear) or the slot is gone
     /// (insert is skipped entirely).
-    fn arm_auto_unarchive_flag_if_slot_held(&self, agent_id: &AgentId) {
+    fn arm_auto_unarchive_flag_if_slot_held(&self, agent_id: &AgentId, notice: String) {
         let busy = self.busy.lock().unwrap();
         if busy.contains(agent_id) {
             self.auto_unarchived
                 .lock()
                 .unwrap()
-                .insert(agent_id.clone());
+                .insert(agent_id.clone(), notice);
         }
     }
 
@@ -7893,7 +8684,12 @@ impl AgentManager {
     /// delivered report queryable. Fail open: session-lookup or timestamp
     /// parse failures treat the message as fresh (today's behavior).
     async fn annotate_stale_redrive(&self, agent_id: &AgentId, msg: &mut QueuedMessage) -> bool {
-        let session = match self.services.store.get_agent_session(agent_id).await {
+        let session = match self
+            .services
+            .store
+            .get_agent_session_summary(agent_id)
+            .await
+        {
             Ok(session) => session,
             Err(e) => {
                 tracing::warn!(
@@ -7907,7 +8703,7 @@ impl AgentManager {
         if session.parent_agent_id.is_none() {
             return false;
         }
-        let Some(report_ts) = session.completion_report_timestamp else {
+        let Some(report_ts) = session.completion_report_timestamp.clone() else {
             return false;
         };
         let (Some(queued), Some(reported)) = (parse_iso(&msg.queued_at), parse_iso(&report_ts))
@@ -8146,6 +8942,8 @@ impl AgentManager {
         message_id: Option<String>,
         mut options: TurnOptions,
     ) -> Result<Value> {
+        self.services
+            .refuse_in_node_mode("sending to a local agent")?;
         crate::agent_ops::validate_submission_id(message_id.as_deref())?;
         if options.reject_on_shutdown && self.is_shutting_down() {
             return Err(Error::Internal("daemon is shutting down".into()));
@@ -8247,7 +9045,12 @@ impl AgentManager {
             // parked message with no drainer. Re-poll and kick the drain if
             // the session is no longer poisoned; the STAB-52 Error gate in
             // `try_drain_queue` makes this a no-op while still quarantined.
-            if let Ok(current) = self.services.store.get_agent_session(&agent_id).await {
+            if let Ok(current) = self
+                .services
+                .store
+                .get_agent_session_summary(&agent_id)
+                .await
+            {
                 if !self.services.session_poisoned(&current) {
                     self.clone()
                         .try_drain_queue(agent_id.clone(), workspace_id.clone())
@@ -8517,7 +9320,7 @@ impl AgentManager {
                 if self
                     .services
                     .store
-                    .get_agent_session(&agent_id)
+                    .get_agent_session_summary(&agent_id)
                     .await
                     .is_err()
                 {
@@ -8792,7 +9595,12 @@ impl AgentManager {
                     );
                     return;
                 }
-                match self.services.store.get_agent_session(&agent_id).await {
+                match self
+                    .services
+                    .store
+                    .get_agent_session_summary(&agent_id)
+                    .await
+                {
                     Ok(session) if !self.services.session_poisoned(&session) => {}
                     Ok(_) => {
                         tracing::debug!(
@@ -9615,17 +10423,32 @@ impl AgentManager {
                     Ok(ws) if ws.archived
                 )
             {
-                return self
-                    .send_message(agent_id, workspace_id, content, message_id, options)
-                    .await;
+                return Box::pin(self.send_message(
+                    agent_id,
+                    workspace_id,
+                    content,
+                    message_id,
+                    options,
+                ))
+                .await;
             }
-            self.preempt_busy_turn(&agent_id, &mut options).await;
+            let mut content = content;
+            // intent-hq/intent#9430: the provider words the cancel it just
+            // emitted as a USER interrupt ("[Request interrupted by user]",
+            // or a tool rejection telling the model to stop and wait for the
+            // user). When a non-user delivery cut the turn, say so in the
+            // delivery itself; a user-origin interrupt keeps that wording.
+            if self.preempt_busy_turn(&agent_id, &mut options).await && !options.origin.is_user() {
+                annotate_preemption_attribution(&mut content);
+            }
             // The slot was just released (or was never held): the send path claims
             // it and streams the interrupt message right away rather than queueing.
             // If a concurrent send wins the race the message queues instead — it is
             // still delivered by that worker's drain loop, never dropped.
-            self.send_message(agent_id, workspace_id, content, message_id, options)
-                .await
+            // The send can synchronously drain its append-failure fallback. Keep
+            // its large future out of this interrupt frame so the nested drain
+            // also fits on the default thread stack under coverage instrumentation.
+            Box::pin(self.send_message(agent_id, workspace_id, content, message_id, options)).await
         })
         .await
     }
@@ -9640,9 +10463,16 @@ impl AgentManager {
     /// `session/new` / `session/load`, including the relaunch of an evicted
     /// child) where the keep-alive interrupt would have nothing to cancel —
     /// the caller's send then queues behind the starting turn instead.
-    async fn preempt_busy_turn(self: &Arc<Self>, agent_id: &AgentId, options: &mut TurnOptions) {
+    /// Returns `true` only when a live turn was actually cut
+    /// (`interrupt_inner`'s `preempted`), so the caller can attribute the
+    /// cancel to its delivery (intent-hq/intent#9430).
+    async fn preempt_busy_turn(
+        self: &Arc<Self>,
+        agent_id: &AgentId,
+        options: &mut TurnOptions,
+    ) -> bool {
         if !self.is_busy(agent_id) {
-            return;
+            return false;
         }
         // Preempt only when a cancellable turn is live: the live-turn slot
         // is registered by `run_prompt_turn` immediately before
@@ -9670,19 +10500,19 @@ impl AgentManager {
             .live_turn(agent_id)
             .map(|live| !live.blocks.is_empty())
         else {
-            return;
+            return false;
         };
         let cancellable = self.contains(agent_id)
             && self
                 .services
                 .store
-                .get_agent_session(agent_id)
+                .get_agent_session_summary(agent_id)
                 .await
                 .ok()
-                .and_then(|s| s.acp_session_id)
+                .and_then(|s| s.acp_session_id.clone())
                 .is_some();
         if !cancellable {
-            return;
+            return false;
         }
 
         // Snapshot before cancellation/cleanup removes the live payload.
@@ -9735,7 +10565,7 @@ impl AgentManager {
             )
             .await;
         if !outcome.preempted {
-            return;
+            return false;
         }
         let interrupted_row_id = outcome.interrupted_row_id;
 
@@ -9766,6 +10596,48 @@ impl AgentManager {
                 }
             }
         }
+        true
+    }
+
+    fn track_discussion_turn(&self, agent: &AgentId, options: &TurnOptions) {
+        let mut active = self.active_discussion_turns.lock().unwrap();
+        if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
+            if let Some(turn) = &options.turn_id {
+                active.insert(agent.clone(), turn.clone());
+            }
+        } else {
+            active.remove(agent);
+        }
+    }
+
+    fn clear_discussion_turn(&self, agent: &AgentId, options: &TurnOptions) {
+        let mut active = self.active_discussion_turns.lock().unwrap();
+        if active.get(agent) == options.turn_id.as_ref() {
+            active.remove(agent);
+        }
+    }
+
+    /// Fence new admissions, then abort only the worker owning this invocation.
+    pub(crate) async fn stop_discussion_turn(&self, agent: &AgentId, turn: &str) {
+        let gate = self.turn_start_gates.for_agent(agent);
+        let _admission = gate.lock().await;
+        {
+            let mut active = self.active_discussion_turns.lock().unwrap();
+            if active.get(agent).map(String::as_str) != Some(turn) {
+                return;
+            }
+            self.services.pin_live_turn(agent);
+            if let Some(worker) = self.workers.lock().unwrap().remove(agent) {
+                worker.abort();
+                self.retain_finishing_worker(worker);
+            }
+            active.remove(agent);
+        }
+        self.interrupt_inner(agent, InterruptReason::UserStop, None)
+            .await;
+        // Explicit stopped invocations can only be resumed with Retry.
+        self.stop_redelivery.lock().unwrap().remove(agent);
+        self.sync_stop_redelivery(agent).await;
     }
 
     /// Spawn (and track) the background turn worker for an agent. The caller must
@@ -9797,8 +10669,12 @@ impl AgentManager {
         if options.turn_id.is_none() {
             options.turn_id = Some(new_message_id());
         }
-        self.services
-            .track_script_monitor_worker(&agent_id, options.message_metadata.as_ref());
+        self.track_discussion_turn(&agent_id, &options);
+        self.services.ports.runtime().track_script_monitor_worker(
+            &self.services,
+            &agent_id,
+            options.message_metadata.as_ref(),
+        );
         // Consume a pending zero-output stop redelivery
         // (intent-hq/monorepo#1757): the stopped turn's user message (text +
         // attachments) is merged into this turn's `prepend_*` options so the
@@ -9821,7 +10697,9 @@ impl AgentManager {
         // flush rebuilds the same aggregate order as this turn (entry
         // prepends in entry order, then the stop redelivery) instead of
         // losing it with the discarded aggregate prepend.
-        let armed = if options.monitor_turn.is_none() {
+        let armed = if options.monitor_turn.is_none()
+            && !crate::discussion_activity::is_discussion(options.message_metadata.as_ref())
+        {
             self.stop_redelivery.lock().unwrap().remove(&agent_id)
         } else {
             None
@@ -9853,7 +10731,7 @@ impl AgentManager {
         let id = agent_id.clone();
         let execution = mgr.services.clone();
         let principal = intent_core::lift_from_principal_id(options.message_metadata.as_ref());
-        let handle = intent_core::spawn_daemon(crate::host_execution::background_execution(
+        let handle = intent_core::spawn_daemon(crate::execution_call::background_execution(
             execution,
             principal,
             async move {
@@ -9866,15 +10744,17 @@ impl AgentManager {
                 if consumed_redelivery {
                     mgr.sync_stop_redelivery(&id).await;
                 }
-                run_message_worker(
-                    mgr,
-                    id,
-                    workspace_id,
-                    content,
-                    options,
-                    user_persisted,
-                    admission,
-                )
+                boxed_await(move || {
+                    run_message_worker(
+                        mgr,
+                        id,
+                        workspace_id,
+                        content,
+                        options,
+                        user_persisted,
+                        admission,
+                    )
+                })
                 .await;
             },
         ));
@@ -9900,7 +10780,9 @@ impl AgentManager {
     ) -> Option<TurnAdmission> {
         match self.try_begin_outcome(agent_id, workspace_id, true).await {
             TryBeginOutcome::Started(admission) => Some(admission),
-            TryBeginOutcome::Busy | TryBeginOutcome::ReapClaimed => None,
+            TryBeginOutcome::Busy
+            | TryBeginOutcome::ReapClaimed
+            | TryBeginOutcome::ReviveFailed => None,
         }
     }
 
@@ -10093,7 +10975,9 @@ impl AgentManager {
             // notification instead — it is the tail of the dying child's
             // output and would have died with the handle's buffer had the
             // kill won the race to it.
-            TryBeginOutcome::ReapClaimed => return true,
+            // No checkout to run the wake in: drop the notification like a
+            // reap loss.
+            TryBeginOutcome::ReapClaimed | TryBeginOutcome::ReviveFailed => return true,
         };
         // Drive the turn in its own task registered in `workers`, so
         // `interrupt` / `interrupt_send_message` / `stop` abort an open wake
@@ -10213,7 +11097,11 @@ impl AgentManager {
         _workspace_id: WorkspaceId,
     ) -> Result<Value> {
         // Fetch current session status
-        let session = self.services.store.get_agent_session(&agent_id).await?;
+        let session = self
+            .services
+            .store
+            .get_agent_session_summary(&agent_id)
+            .await?;
 
         // Soft-retire inertness: a retired session must not be redriven —
         // `agent.restore` is the deliberate return-to-service path.
@@ -10393,6 +11281,16 @@ impl AgentManager {
     /// as dead; a handle without an owned child trusts the connection probe
     /// alone, and an errored `try_wait` probe is treated as live so a
     /// transient wait failure never forces a spurious respawn.
+    /// The provider (as stored) and model the agent's current run was
+    /// launched with, if it has one.
+    pub(crate) fn spawned_identity(&self, agent_id: &AgentId) -> Option<(String, Option<String>)> {
+        self.handles
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .map(|h| (h.spawned_provider.clone(), h.spawned_model.clone()))
+    }
+
     fn handle_is_live(&self, agent_id: &AgentId) -> bool {
         let mut handles = self.handles.lock().unwrap();
         let Some(handle) = handles.get_mut(agent_id) else {
@@ -10871,16 +11769,24 @@ impl AgentManager {
     /// confirmed flip, never on the suppressed re-claim or an unarchive
     /// failure). The row is `role: "system"` — excluded from supervisor-XML
     /// history replay like the model-change notice — with metadata
-    /// `{ type: "auto_unarchived", reason: "agent_activity" }`. Emits
+    /// `{ type: <kind>, reason: "agent_activity" }` — `kind` is
+    /// `auto_unarchived`, or `workspace_revived` when the turn start revived
+    /// a retired workspace (PROTOCOL §5.1 "Revive"). Emits
     /// `agent:message` so clients update live. Entirely best-effort: an
     /// append/publish failure is logged and the turn proceeds.
-    async fn persist_auto_unarchive_notice(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) {
+    async fn persist_auto_unarchive_notice(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        text: &str,
+        kind: &str,
+    ) {
         let content = json!([{
             "type": "text",
-            "text": AUTO_UNARCHIVE_NOTICE_TEXT,
+            "text": text,
         }]);
         let metadata = json!({
-            "type": "auto_unarchived",
+            "type": kind,
             "reason": "agent_activity",
         });
         match self
@@ -10954,7 +11860,11 @@ impl AgentManager {
             .pin_agent_session_provider_if_null(workspace_id, agent_id, &provider, &now_iso())
             .await?;
         if !landed {
-            return self.services.store.get_agent_session(agent_id).await;
+            return self
+                .services
+                .store
+                .get_agent_session_without_messages(agent_id)
+                .await;
         }
         tracing::info!(
             agent_id = %agent_id,
@@ -11089,7 +11999,11 @@ impl AgentManager {
                 agent_id = %agent_id,
                 "session provider changed concurrently; skipping the re-home"
             );
-            let fresh = self.services.store.get_agent_session(agent_id).await?;
+            let fresh = self
+                .services
+                .store
+                .get_agent_session_without_messages(agent_id)
+                .await?;
             return Ok((fresh, false));
         }
         // Same follow-through as `agent.setModel`: the persisted display
@@ -11200,7 +12114,7 @@ impl AgentManager {
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
     ) -> Result<String> {
-        self.ensure_started_owned(agent_id, workspace_id)
+        boxed_await(|| self.ensure_started_owned(agent_id, workspace_id))
             .await
             .map(|started| started.session_id)
     }
@@ -11226,24 +12140,30 @@ impl AgentManager {
                 "agent session {agent_id} is being deleted"
             )));
         }
-        // A delegate with CoW isolation provisions the sandbox in a background
-        // task, off the delegate critical path (monorepo#871). Await
-        // settlement BEFORE reading the session so the child never spawns
-        // against a half-copied sandbox (the spawn cwd is
-        // `session.sandbox_path`) and the session read below observes the
-        // settled sandbox fields. No-op when no provisioning is in flight —
-        // the common case for every turn after the first.
-        self.services.await_sandbox_provisioning(agent_id).await;
-        let mut session = self.services.require_agent_session(agent_id).await?;
+        let mut session = boxed_await(|| self.services.require_agent_session(agent_id)).await?;
+        // A remote agent runs on its execution node, never here: an agent
+        // created with a remote placement carries the daemon-owned
+        // `remotePlacement` view, and its turns use the node's runtime.
+        if intent_core::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref())
+            .is_some()
+        {
+            return boxed_await(|| self.ensure_remote_started(agent_id, workspace_id, &session))
+                .await;
+        }
         // Lazy legacy feature freeze (intent-hq/monorepo#2459): a pre-0096
         // row still carrying harness_features = NULL gets its snapshot
         // materialized at this activation choke point — every turn (first
         // spawn, resume, respawn, wake) funnels through here. One-time and
         // idempotent; a no-op for stamped rows.
-        self.services
-            .materialize_legacy_harness_features(&mut session)
-            .await;
-        let workspace = self.services.store.get_workspace(workspace_id).await.ok();
+        let session_mut = &mut session;
+        boxed_await(move || {
+            self.services
+                .materialize_legacy_harness_features(session_mut)
+        })
+        .await;
+        let workspace = boxed_await(|| self.services.store.get_workspace(workspace_id))
+            .await
+            .ok();
         let settings = self.services.effective_settings();
         // Legacy provider repair: every session pins its provider at create,
         // so a NULL column is a pre-pin row. Pin it once onto the provider its
@@ -11253,16 +12173,18 @@ impl AgentManager {
         // Boxed: keeps the repair's state off `ensure_started`'s future (the
         // deep send/interrupt paths otherwise overflow the test stack).
         let session =
-            Box::pin(self.pin_legacy_session_provider(agent_id, workspace_id, session)).await?;
+            boxed_await(|| self.pin_legacy_session_provider(agent_id, workspace_id, session))
+                .await?;
         // Disabled-provider gate (intent-hq/intent#5737): a session pinned to
         // a provider the user switched off in Settings > Agents never spawns
         // it — re-home onto the usable default (persisted before
         // `resolve_spawn`, so the respawn branch below sees the new identity)
         // or fail the turn with the same "not enabled" rejection the create
         // front doors raise.
-        let (session, rehomed) = self
-            .rehome_if_provider_disabled(agent_id, workspace_id, session, &settings)
-            .await?;
+        let (session, rehomed) = boxed_await(|| {
+            self.rehome_if_provider_disabled(agent_id, workspace_id, session, &settings)
+        })
+        .await?;
         let mut resolved = resolve_spawn(
             &session,
             workspace.as_ref(),
@@ -11275,7 +12197,10 @@ impl AgentManager {
             agent_id,
             &resolved.selection,
             session.model.as_deref(),
+            false,
         );
+
+        let permission_policy = self.permission_policy_for(&session);
 
         // Check if the agent's model/provider has changed (via agent.setModel).
         // If so, tear down the existing child and force a respawn with the new model.
@@ -11285,13 +12210,16 @@ impl AgentManager {
                 if let Some(handle) = handles.get(agent_id) {
                     // Compare the session's currently-resolved model/provider against
                     // the values the child was spawned with. A mismatch means
-                    // agent.setModel was called while the child was live.
+                    // agent.setModel was called while the child was live. A
+                    // changed permission policy (`agent.update
+                    // { permissionPolicy }`) also respawns: the handler and the
+                    // provider's bypass mode are fixed at spawn.
                     spawn_identity_changed(
                         handle.spawned_model.as_deref(),
                         &handle.spawned_provider,
                         &handle.spawned_selection,
                         &resolved,
-                    )
+                    ) || handle.spawned_policy != permission_policy
                 } else {
                     false
                 }
@@ -11315,7 +12243,7 @@ impl AgentManager {
                 // start_session can try session/load for providers that support it).
                 // This is narrower than stop() — only kills the child/handle, no
                 // worker/busy-flag touch, matching the retry-spawn teardown path.
-                self.kill_child_only(agent_id).await;
+                boxed_await(|| self.kill_child_only(agent_id)).await;
             } else if let Some(acp) = session.acp_session_id.clone() {
                 if self.handle_is_live(agent_id) {
                     let original = self.capture_turn(agent_id)?;
@@ -11323,8 +12251,10 @@ impl AgentManager {
                     // session. The notice/commit still runs: the live child may
                     // predate a same-provider model change the reuse tolerates,
                     // and an unchanged identity is a cheap no-op read.
-                    self.maybe_persist_model_change_notice(agent_id, workspace_id, &resolved)
-                        .await;
+                    boxed_await(|| {
+                        self.maybe_persist_model_change_notice(agent_id, workspace_id, &resolved)
+                    })
+                    .await;
                     // A `reasoningEffort` change needs no respawn: re-apply it
                     // on the live session through the `thought_level` config
                     // option discovered at session open, so it takes effect
@@ -11337,26 +12267,39 @@ impl AgentManager {
                             session.model.as_deref(),
                             session.reasoning_effort.as_deref(),
                         );
-                        self.apply_thought_level(conn.as_ref(), agent_id, &acp, effort.as_deref())
-                            .await;
-                    }
-                    self.maybe_persist_effort_change_notice(agent_id, workspace_id, &resolved)
+                        boxed_await(|| {
+                            self.apply_thought_level(
+                                conn.as_ref(),
+                                agent_id,
+                                &acp,
+                                effort.as_deref(),
+                            )
+                        })
                         .await;
-                    Box::pin(self.fill_confirmed_effort(
-                        agent_id,
-                        workspace_id,
-                        &resolved,
-                        session.provider.as_deref(),
-                        session.model.as_deref(),
-                    ))
+                    }
+                    boxed_await(|| {
+                        self.maybe_persist_effort_change_notice(agent_id, workspace_id, &resolved)
+                    })
                     .await;
-                    self.apply_fast_mode(
-                        agent_id,
-                        &acp,
-                        resolved.provider.id,
-                        &resolved.selection,
-                        &original,
-                    )
+                    boxed_await(|| {
+                        self.fill_confirmed_effort(
+                            agent_id,
+                            workspace_id,
+                            &resolved,
+                            session.provider.as_deref(),
+                            session.model.as_deref(),
+                        )
+                    })
+                    .await;
+                    boxed_await(|| {
+                        self.apply_fast_mode(
+                            agent_id,
+                            &acp,
+                            resolved.provider.id,
+                            &resolved.selection,
+                            &original,
+                        )
+                    })
                     .await?;
                     return Ok(StartedSession {
                         session_id: acp,
@@ -11369,7 +12312,7 @@ impl AgentManager {
                 // child and resumes via `session/load` (or the recreate
                 // fallback in `start_session`).
                 tracing::warn!(agent_id = %agent_id, "cached agent child is dead; respawning before turn");
-                self.kill_child_only(agent_id).await;
+                boxed_await(|| self.kill_child_only(agent_id)).await;
             }
         }
         // auggie version gate (monorepo#1045): before a fresh child spawns,
@@ -11397,6 +12340,15 @@ impl AgentManager {
             .map_err(|e| Error::Internal(format!("auggie version probe task failed: {e}")))??;
             resolved.provider_binary = Some(selected);
         }
+        // `agy acp` needs agy `MIN_VERSION`+; a fresh spawn updates an older
+        // agy first, as the Codex/Claude minimum does at launch.
+        if resolved.provider.id == "antigravity" && !self.contains(agent_id) {
+            if let Some(binary) = resolved.provider_binary.clone() {
+                crate::agy_cli::ensure_current(&binary)
+                    .await
+                    .map_err(Error::InvalidParams)?;
+            }
+        }
         // npx version gate (intent-hq/intent#5725): before a fresh child spawns
         // through npx (npx-only providers and optional npx fallbacks), reject
         // an npm-6 npx with an actionable error instead of three doomed
@@ -11406,7 +12358,7 @@ impl AgentManager {
         // (blocking subprocess, ≤3s on a cache miss).
         if let Some(npx) = resolved.npx_fallback_binary.clone() {
             if !self.contains(agent_id) {
-                crate::npx_cli::check_npx_version(&npx).await?;
+                boxed_await(|| crate::npx_cli::check_npx_version(&npx)).await?;
             }
         }
         // unsloth spawn gate (spec "Proposed design" §4): before the child
@@ -11450,15 +12402,15 @@ impl AgentManager {
             // managed-server lifecycle shells out to (NOT the opencode ACP
             // primary, which `resolve_spawn` keys on "opencode").
             let unsloth_cli_override = read_provider_path_setting(&settings, "unsloth");
-            let endpoint = self
-                .unsloth
-                .ensure_endpoint(
+            let endpoint = boxed_await(|| {
+                self.unsloth.ensure_endpoint(
                     &repo_id,
                     unsloth_cli_override.as_deref(),
                     attached_agents,
                     &status_cb,
                 )
-                .await?;
+            })
+            .await?;
             resolved.unsloth_endpoint = Some(endpoint);
         }
         // Bare-command launch is the last-resort tier: nothing resolved a
@@ -11491,11 +12443,20 @@ impl AgentManager {
         // A named profile's saved overlay, read fresh for this new process
         // (it re-checks the profile still exists and its base is enabled).
         // Boxed: keeps this turn-start future's stack frame unchanged.
-        let profile_env = if crate::provider_profiles::is_qualified_ref(&resolved.selection) {
-            Box::pin(self.services.resolve_selected_profile(&resolved.selection)).await?
+        let profile_env = if crate::provider_profiles::may_have_overlay(&resolved.selection) {
+            boxed_await(|| self.services.resolve_selected_profile(&resolved.selection))
+                .await?
+                .overlay
         } else {
             None
         };
+        // A Codex API key profile signs in in its own home. Derived before
+        // the command is built, so a login-shell `CODEX_HOME` never fills in
+        // over it.
+        let profile_env = profile_env.map(|profile| {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            local_launch_profile(resolved.provider.id, profile, home.as_deref())
+        });
         let mut opts = SpawnOptions::new(&resolved.provider);
         opts.profile_env = profile_env.as_deref();
         opts.cwd = Some(&resolved.cwd);
@@ -11506,6 +12467,7 @@ impl AgentManager {
         opts.npx_fallback_package = resolved.npx_fallback_package;
         opts.extra_env = resolved.extra_env.clone();
         opts.unsloth_endpoint = resolved.unsloth_endpoint.as_ref();
+        opts.permission_policy = Some(permission_policy);
         // monorepo#884 Phase 2.2: offer the daemon-backed
         // `intentd git-credential` helper to the provider child as a
         // github.com-scoped credential helper — no token bytes in the child
@@ -11534,11 +12496,15 @@ impl AgentManager {
             .unwrap()
             .insert(agent_id.clone(), resolved.selection.clone());
         let private_history = if let Some(session_id) = &session.acp_session_id {
-            self.services
-                .store
-                .get_review_context_enrollment(workspace_id, agent_id, session_id)
-                .await?
-                .is_some()
+            boxed_await(|| {
+                self.services.store.get_review_context_enrollment(
+                    workspace_id,
+                    agent_id,
+                    session_id,
+                )
+            })
+            .await?
+            .is_some()
         } else {
             false
         };
@@ -11561,20 +12527,23 @@ impl AgentManager {
                 derive_is_orchestrator(&self.services, &session, workspace.as_ref()),
                 &agent_type,
             );
-            self.create_agent(
-                agent_id.clone(),
-                workspace_id.clone(),
-                session.name.clone(),
-                &agent_type,
-                resolved.cwd.clone(),
-                &opts,
-            )
+            boxed_await(|| {
+                self.create_agent(
+                    agent_id.clone(),
+                    workspace_id.clone(),
+                    session.name.clone(),
+                    &agent_type,
+                    resolved.cwd.clone(),
+                    &opts,
+                )
+            })
             .await?;
         }
         let original_attempt = repository_origin::capture(&self.handles, agent_id);
-        let session_result = self
-            .start_session_owned(agent_id, resolved.cwd.clone(), &resolved.provider)
-            .await;
+        let session_result = boxed_await(|| {
+            self.start_session_owned(agent_id, resolved.cwd.clone(), &resolved.provider)
+        })
+        .await;
         let acp_session_id = match session_result {
             Ok(id) => id,
             Err(error) => {
@@ -11583,13 +12552,8 @@ impl AgentManager {
                     // child. Retire only this captured attempt so a later
                     // original-account recovery must load on a fresh child.
                     if let Some(original) = &original_attempt {
-                        self.kill_original_child(agent_id, original).await;
+                        boxed_await(|| self.kill_original_child(agent_id, original)).await;
                     }
-                } else if resolved.provider.id == "antigravity" {
-                    // Never let the next turn reuse an unverified child
-                    // through the fast path. Fresh candidates are not committed
-                    // until confirmation; a failed load keeps its prior ID.
-                    self.kill_child_only(agent_id).await;
                 }
                 return Err(error);
             }
@@ -11599,14 +12563,18 @@ impl AgentManager {
         // id (`fill_identity_from_session_open`). The child runs exactly that
         // model, so adopt it as the resolved identity: the notice/commit
         // below and the next turn's respawn comparison see the same id.
-        let filled_model = Box::pin(self.adopt_filled_model(
-            agent_id,
-            workspace_id,
-            &session,
-            workspace.as_ref(),
-            &settings,
-            &mut resolved,
-        ))
+        let (session_ref, workspace_ref, settings_ref, resolved_ref) =
+            (&session, workspace.as_ref(), &settings, &mut resolved);
+        let filled_model = boxed_await(move || {
+            self.adopt_filled_model(
+                agent_id,
+                workspace_id,
+                session_ref,
+                workspace_ref,
+                settings_ref,
+                resolved_ref,
+            )
+        })
         .await;
         // Backup failover: a turn that started on the provider default now
         // runs under the filled model, which the session row also carries.
@@ -11622,30 +12590,334 @@ impl AgentManager {
         // never blocks the turn. A re-home commits the identity but skips the
         // row (the `provider_rehomed` notice already landed) — detected from
         // the transcript, so it holds on a retry after a failed first spawn.
-        self.maybe_persist_model_change_notice(agent_id, workspace_id, &resolved)
+        boxed_await(|| self.maybe_persist_model_change_notice(agent_id, workspace_id, &resolved))
             .await;
-        self.maybe_persist_effort_change_notice(agent_id, workspace_id, &resolved)
+        boxed_await(|| self.maybe_persist_effort_change_notice(agent_id, workspace_id, &resolved))
             .await;
         // The row now carries the session-open fill (if one landed) instead
         // of the turn-start NULL model.
-        Box::pin(self.fill_confirmed_effort(
-            agent_id,
-            workspace_id,
-            &resolved,
-            session.provider.as_deref(),
-            filled_model.as_deref().or(session.model.as_deref()),
-        ))
+        boxed_await(|| {
+            self.fill_confirmed_effort(
+                agent_id,
+                workspace_id,
+                &resolved,
+                session.provider.as_deref(),
+                filled_model.as_deref().or(session.model.as_deref()),
+            )
+        })
         .await;
-        self.apply_fast_mode(
-            agent_id,
-            &acp_session_id.session_id,
-            resolved.provider.id,
-            &resolved.selection,
-            &acp_session_id.turn,
-        )
+        boxed_await(|| {
+            self.apply_fast_mode(
+                agent_id,
+                &acp_session_id.session_id,
+                resolved.provider.id,
+                &resolved.selection,
+                &acp_session_id.turn,
+            )
+        })
         .await?;
         self.spawn_attempt_provider.lock().unwrap().remove(agent_id);
         Ok(acp_session_id)
+    }
+
+    /// [`Self::ensure_started_owned`] for a remote agent: reuse its live
+    /// runtime, or ask the remote-launch feature for one (which starts the
+    /// agent on its node when it is not running there) and install it like
+    /// a local agent's. There is no local process, MCP bridge or ACP session
+    /// on head; the session id is a stable placeholder the runtime ignores.
+    async fn ensure_remote_started(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        session: &AgentSession,
+    ) -> Result<StartedSession> {
+        let session_id = format!("remote:{agent_id}");
+        // Backup failover (PROTOCOL §5.54): the identity this attempt starts
+        // with — a quota failure only fails over while the session still
+        // carries it.
+        let selection = crate::provider_profiles::canonical_selection(
+            session.provider.as_deref().unwrap_or_default(),
+        );
+        let machine_sign_in = self
+            .services
+            .runs_on_machine_sign_in(session, &selection)
+            .await;
+        self.services.note_quota_failover_attempt(
+            agent_id,
+            &selection,
+            session.model.as_deref(),
+            machine_sign_in,
+        );
+        // The node runs the identity the agent was launched with. A switch
+        // `agent.setModel` accepted (checked against the machine's report)
+        // replaces the run with one on the new identity, and the fresh
+        // provider session gets the Intent history first; so does a quota
+        // switch onto a backup (intent-hq/intent#8317). Any other change of
+        // identity stops the old run rather than keep using it silently.
+        // Kept until the new run produces output or completes a turn (the
+        // node starts it asynchronously, so an installed run may still exit
+        // before starting): until then every fresh launch, including one
+        // after a failed start or for a switch made while the agent had no
+        // run, opens with the history.
+        let switched = self.services.remote_model_switch_pending(agent_id, session);
+        let identity_changed = self.handles.lock().unwrap().get(agent_id).is_some_and(|h| {
+            Some(h.spawned_provider.as_str()) != session.provider.as_deref()
+                || h.spawned_model != session.model
+        });
+        if identity_changed {
+            boxed_await(|| self.kill_child_only(agent_id)).await;
+            if !switched && !self.services.remote_failover_pending(agent_id, session) {
+                return Err(Error::InvalidParams(
+                    "remote-model-change-unsupported: the remote agent's provider or model changed after launch; create a new agent to use another".into(),
+                ));
+            }
+        }
+        if self.handle_is_live(agent_id) {
+            let live = self
+                .remote_machine_sign_in
+                .lock()
+                .unwrap()
+                .get(agent_id)
+                .copied();
+            if let Some(live) = live {
+                self.services
+                    .set_quota_failover_attempt_machine_sign_in(agent_id, live);
+            }
+            return Ok(StartedSession {
+                session_id,
+                turn: self.capture_turn(agent_id)?,
+            });
+        }
+        if self.contains(agent_id) {
+            boxed_await(|| self.kill_child_only(agent_id)).await;
+        }
+        // The node opens the provider session with no prompt injection, so
+        // the agent's instructions (base prompt, specialist body or explicit
+        // `behaviorPrompt`, rules) ride its first prompt as the
+        // `FirstTurnPrepend` `<system>` block, as for local providers without
+        // native injection. Prepared before the node starts anything: a
+        // failure fails this turn, and the next one prepares again.
+        let started = async {
+            boxed_await(|| self.prepare_remote_system_prompt(agent_id, workspace_id, session))
+                .await?;
+            self.services
+                .feature_remote_launch_port()
+                .runtime(&self.services, agent_id)
+                .await
+        };
+        let runtime = match started.await {
+            Ok(runtime) => runtime,
+            // A quota switch onto a backup the node cannot start is undone
+            // and the agent fails with what to do; nothing retries.
+            Err(e) => {
+                let reason = match &e {
+                    Error::InvalidParams(message) => message.clone(),
+                    e => e.to_string(),
+                };
+                return Err(boxed_await(|| {
+                    self.services
+                        .fail_remote_failover(workspace_id, agent_id, &reason)
+                })
+                .await
+                .unwrap_or(e));
+            }
+        };
+        let origin = RepositoryOrigin::unavailable();
+        let provider = session.provider.clone().unwrap_or_default();
+        let handle = AgentHandle {
+            execution: RuntimeHandle::custom(runtime),
+            repository_origin: origin.clone(),
+            session_mcp_servers: Vec::new(),
+            spawned_model: session.model.clone(),
+            session_open_filled_model: None,
+            spawned_provider: provider.clone(),
+            spawned_selection: provider,
+            spawned_policy: PermissionPolicy::AllowAll,
+            _activation: None,
+            thought_level: None,
+            config_options: None,
+            confirmed_effort: None,
+            wake_gate: Arc::new(AtomicUsize::new(0)),
+            wake_listener: None,
+        };
+        // Same teardown fence as a local install: a stop or workspace
+        // teardown that armed first wins, and the runtime is stopped.
+        let refused = {
+            let closed = self.admission_closed.lock().unwrap();
+            let retired = self.retired.lock().unwrap();
+            let stopping = self.stopping.lock().unwrap();
+            if *closed || retired.contains(agent_id) || stopping.contains(agent_id) {
+                Some(handle)
+            } else {
+                let mut slots = self.handles.lock().unwrap();
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    slots.entry(agent_id.clone())
+                {
+                    entry.insert(handle);
+                    self.registry.register(
+                        agent_id.clone(),
+                        self.make_original_kill(agent_id.clone(), Arc::downgrade(&origin)),
+                    );
+                    None
+                } else {
+                    Some(handle)
+                }
+            }
+        };
+        if let Some(mut handle) = refused {
+            handle.repository_origin.retire();
+            if let Some(teardown) = RuntimeTeardown::take(&mut handle) {
+                teardown.kill_tree().await;
+            }
+            return Err(Error::NotFound(format!(
+                "agent session {agent_id} is being deleted"
+            )));
+        }
+        // The account the run really uses: the one its launch recorded,
+        // which a run reattached after a restart keeps. A run with none
+        // recorded (launched by an older daemon) runs on an unknown account,
+        // so it leaves this backend's quota marks alone.
+        let launched = self
+            .services
+            .store
+            .get_agent_session_summary(agent_id)
+            .await
+            .ok()
+            .and_then(|s| {
+                intent_core::remote_launch::RemotePlacementView::from_metadata(s.metadata.as_ref())
+            })
+            .and_then(|view| view.launched_machine_sign_in)
+            .unwrap_or(true);
+        self.services
+            .set_quota_failover_attempt_machine_sign_in(agent_id, launched);
+        self.remote_machine_sign_in
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), launched);
+        // Output the node streams between turns becomes implicit turns, as
+        // for a local agent.
+        let listener = self.spawn_wake_listener(agent_id.clone(), workspace_id.clone());
+        match self.handles.lock().unwrap().get_mut(agent_id) {
+            Some(h) => h.wake_listener = Some(listener),
+            None => listener.abort(),
+        }
+        if switched {
+            self.recreated.lock().unwrap().insert(agent_id.clone());
+        }
+        Ok(StartedSession {
+            session_id,
+            turn: self.capture_turn(agent_id)?,
+        })
+    }
+
+    /// Assemble a remote agent's system prompt the way `create_agent` does
+    /// for a local one, persist it on the session, and arm the first-turn
+    /// prepend that delivers it with the next prompt.
+    ///
+    /// It matches what the agent's machine serves: a provider that truncates
+    /// tool descriptions gets the condensed `workspace_api` reference (the
+    /// machine serves the compact description that points at it); the
+    /// skills catalog is left out (its paths are on this host). The private
+    /// `$TMPDIR` promise stays: the machine gives each agent its own. A
+    /// machine from before that (no nodeProtocol marks it) shares its temp
+    /// folder; the instructions' `mktemp` advice still applies there.
+    ///
+    /// # Errors
+    ///
+    /// When the prompt cannot be stored: the turn fails rather than start a
+    /// run without its instructions.
+    async fn prepare_remote_system_prompt(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        session: &AgentSession,
+    ) -> Result<()> {
+        let workspace = self.services.store.get_workspace(workspace_id).await.ok();
+        let cwd = workspace.as_ref().and_then(crate::git_ops::worktree_path);
+        let specialist = self
+            .services
+            .agent_specialist_injection(agent_id, cwd.as_deref())
+            .await;
+        let agent_type = derive_agent_type(&self.services, session, workspace.as_ref());
+        let is_sub_agent = session.parent_agent_id.is_some() || session.is_background;
+        let settings = self.services.effective_settings();
+        let auto_commit_enabled = self.services.effective_auto_commit(workspace_id).await;
+        let agent_features = self.services.session_agent_features(session);
+        let bridge = remote_workspace_api_bridge(
+            &self.services,
+            workspace_id,
+            session,
+            &agent_features,
+            is_sub_agent,
+        );
+        let workspace_api_docs = bridge
+            .as_ref()
+            .and_then(WorkspaceMcpServer::workspace_api_prompt_reference);
+        let Some(mut assembled) = crate::rules::assemble_remote_system_prompt(
+            &self.services.store,
+            cwd.as_deref(),
+            &agent_type,
+            specialist.as_ref(),
+            is_sub_agent,
+            auto_commit_enabled,
+            settings.rtk.enabled,
+            &agent_features,
+            workspace.as_ref(),
+            Some(session),
+            workspace_api_docs.as_deref(),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        if let Some(provider) = session
+            .provider
+            .as_deref()
+            .and_then(|p| intent_providers::find_provider(intent_providers::base_provider_id(p)))
+        {
+            assembled.append(&crate::rules::provider_note_tag(), |prompt| {
+                crate::rules::with_provider_prompt_note(prompt, provider)
+            });
+        }
+        if let Some(notice) = self
+            .services
+            .feature_remote_launch_port()
+            .mcp_servers_notice(&self.services, agent_id)
+            .await
+        {
+            assembled.append(
+                &crate::prompt_sections::LayerTag::intent("mcp-servers", "MCP servers notice")
+                    .hint(
+                        intent_core::prompt_breakdown::ControlHintKind::McpSettings,
+                        "Change MCP servers in Intent's MCP settings",
+                    ),
+                |mut prompt| {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&notice);
+                    prompt
+                },
+            );
+        }
+        // No breakdown for a remote agent: its machine serves the
+        // `workspace_api` description from its own build, so the backend
+        // cannot size what the agent actually receives. Storing `None`
+        // clears any earlier one; `agent.getSession` reports
+        // `not-recorded`.
+        let prompt = assembled.prompt;
+        self.services
+            .store
+            .set_agent_session_system_prompt(workspace_id, agent_id, &prompt)
+            .await
+            .map_err(|e| {
+                Error::Internal(format!(
+                    "remote agent: could not store its instructions before starting it: {e}"
+                ))
+            })?;
+        self.prepend_pending
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone());
+        Ok(())
     }
 
     /// Close admission before the composition root performs any teardown await.
@@ -11714,6 +12986,18 @@ impl AgentManager {
         // to spawn. Include those workers, not only installed handles, or their
         // resolved interruption row would be lost at this shutdown.
         let in_flight = self.list_busy();
+        // Agents whose provider still runs a background worker (§5.5b): the
+        // teardown after this checkpoint kills the provider tree and the
+        // worker with it, so its completion report never arrives. Capture them
+        // before any await so the restart resume tells each agent its work was
+        // lost — including agents that ended their turn and are idle, which
+        // the in-flight capture below would otherwise skip.
+        let with_workers = self.services.agent_workers().running_worker_agents();
+        let worker_ids: HashSet<&AgentId> = with_workers.iter().map(|(id, _)| id).collect();
+        // Agents the in-flight capture below took responsibility for, whether
+        // or not its row write succeeded: the idle capture must never record
+        // a mid-turn agent as idle.
+        let mut captured_mid_turn: HashSet<AgentId> = HashSet::new();
         // Pin every live slot before aborting any worker: dropping its future
         // drops the LiveTurnGuard, which would otherwise erase partial output.
         for (id, _) in &in_flight {
@@ -11731,7 +13015,7 @@ impl AgentManager {
         for worker in finishing {
             let _ = worker.await;
         }
-        self.services.persist_shutdown_drains().await;
+        self.services.persist_shutdown_queues().await;
         // Finish `end_turn` writes aborted after their release: the agent is
         // outside `in_flight`, and a persisted `Active` would make the next
         // startup heal record its completed turn as a crash. Only a status
@@ -11788,9 +13072,10 @@ impl AgentManager {
             // work is only finishing post-turn bookkeeping: recording it would
             // make the next startup deliver a second continuation.
             if self.turn_settled(id) && !self.services.has_ready_to_send(id) {
-                tracing::debug!(agent_id = %id, "graceful shutdown: turn already settled, no interrupted_agent row");
+                tracing::debug!(agent_id = %id, "graceful shutdown: turn already settled, no in-flight interrupted_agent row");
                 continue;
             }
+            captured_mid_turn.insert(id.clone());
             // Read the current persisted status BEFORE end_turn settles it to RuntimeIdle.
             // Use get_agent_session_status (lightweight, skips message log).
             // RACE: try_begin inserts into busy BEFORE persist_status(Active) completes, so
@@ -11838,13 +13123,69 @@ impl AgentManager {
             // Insert the interrupted_agent row (idempotent upsert: if a prior crash captured
             // this agent and the daemon was restarted without the FE resolving it, the row
             // is refreshed to the latest state).
+            let reason = worker_ids
+                .contains(id)
+                .then_some(crate::agent_workers::INTERRUPTED_WITH_WORKERS_REASON);
             if let Err(e) = self
                 .services
                 .store
-                .insert_interrupted_agent(id, workspace_id, &prev_str, &now)
+                .insert_interrupted_agent_with_reason(id, workspace_id, &prev_str, &now, reason)
                 .await
             {
                 tracing::warn!(agent_id = %id, workspace_id = %workspace_id, error = %e, "graceful shutdown: failed to insert interrupted_agent row");
+            }
+        }
+        // Agents outside a turn whose background workers this shutdown kills
+        // (intent-hq/intent#7658). The row's prev_status is the agent's own
+        // (idle) status; the reason tag drives the resume wording. None of
+        // these is mid-turn (busy, unsettled agents were captured above), so
+        // an in-flight status is a post-turn idle write that has not landed
+        // yet and is recorded as idle. Finished agents are left alone: a
+        // deleted, retired or completed agent, or a delegated child that
+        // already reported (its parent owns the follow-up, and a pending row
+        // would hold its delegation group open).
+        for (id, workspace_id) in &with_workers {
+            if captured_mid_turn.contains(id) {
+                continue;
+            }
+            let session = match self.services.store.get_agent_session_summary(id).await {
+                Ok(session) => session,
+                Err(e) => {
+                    tracing::warn!(agent_id = %id, error = %e, "graceful shutdown: could not read an agent with running workers");
+                    continue;
+                }
+            };
+            let finished = matches!(
+                session.status,
+                AgentStatus::Deleted | AgentStatus::Completed
+            ) || session.retired_at.is_some()
+                || (session.parent_agent_id.is_some() && session.completion_report.is_some());
+            if finished {
+                tracing::debug!(agent_id = %id, status = ?session.status, "graceful shutdown: finished agent with running workers, no interrupted_agent row");
+                continue;
+            }
+            let prev_status = if crate::is_stale_in_flight_status(session.status) {
+                AgentStatus::RuntimeIdle
+            } else {
+                session.status
+            };
+            let Ok(serde_json::Value::String(prev_str)) = serde_json::to_value(prev_status) else {
+                tracing::warn!(agent_id = %id, status = ?prev_status, "graceful shutdown: status did not encode to a string, skipping interrupted_agent row");
+                continue;
+            };
+            if let Err(e) = self
+                .services
+                .store
+                .insert_interrupted_agent_with_reason(
+                    id,
+                    workspace_id,
+                    &prev_str,
+                    &now,
+                    Some(crate::agent_workers::INTERRUPTED_WITH_WORKERS_REASON),
+                )
+                .await
+            {
+                tracing::warn!(agent_id = %id, workspace_id = %workspace_id, error = %e, "graceful shutdown: failed to insert interrupted_agent row for an agent with running workers");
             }
         }
     }
@@ -12128,8 +13469,8 @@ impl AgentManager {
                     if !services.has_ready_to_send(&id) {
                         return;
                     }
-                    if let Ok(session) = services.store.get_agent_session(&id).await {
-                        mgr.try_drain_queue(id, session.workspace_id).await;
+                    if let Ok(session) = services.store.get_agent_session_summary(&id).await {
+                        mgr.try_drain_queue(id, session.workspace_id.clone()).await;
                     }
                 });
             }
@@ -12146,9 +13487,9 @@ impl AgentManager {
             if !self.services.has_ready_to_send(&id) {
                 continue;
             }
-            if let Ok(session) = self.services.store.get_agent_session(&id).await {
+            if let Ok(session) = self.services.store.get_agent_session_summary(&id).await {
                 Arc::clone(self)
-                    .try_drain_queue(id, session.workspace_id)
+                    .try_drain_queue(id, session.workspace_id.clone())
                     .await;
             }
         }
@@ -12324,18 +13665,14 @@ impl AgentManager {
                     let mut hint = None;
                     if let Some(dir) = &stderr_dir {
                         if let Some(conn) = &dead_conn {
-                            conn.await_stderr_settled(stderr_settle_timeout()).await;
-                            if conn.stderr_captured() && stderr_capture_dir_populated(dir) {
-                                hint = Some(dir);
-                            }
+                            hint = StderrCaptureHint::after_settle(conn, dir.clone()).await;
                         }
                     }
-                    if let Some(dir) = hint {
+                    if let Some(hint) = hint {
                         tracing::warn!(
                             agent = %agent_id,
                             exit_status = %status,
-                            "idle agent child exited unexpectedly; handle reaped (agent stderr captured at {})",
-                            dir.display()
+                            "idle agent child exited unexpectedly; handle reaped ({hint})"
                         );
                     } else {
                         tracing::warn!(
@@ -12545,10 +13882,22 @@ async fn kill_child_trees(children: Vec<(Child, Option<u32>)>) {
     // Phase 2: ONE shared grace window over the whole batch. Handles that
     // don't finish in time are kept so they can be awaited again after the
     // SIGKILL sweep.
-    let deadline = tokio::time::Instant::now() + PROCESS_GROUP_TERM_GRACE;
+    let grace = shared_grace_window(tokio::time::Instant::now() + PROCESS_GROUP_TERM_GRACE);
+    tokio::pin!(grace);
+    let mut grace_over = false;
     let mut pending = Vec::new();
     for mut w in waits {
-        if tokio::time::timeout_at(deadline, &mut w).await.is_err() {
+        let exited = w.is_finished()
+            || (!grace_over
+                && tokio::select! {
+                    biased;
+                    _ = &mut w => true,
+                    () = &mut grace => {
+                        grace_over = true;
+                        false
+                    }
+                });
+        if !exited {
             pending.push(w);
         }
     }
@@ -12571,6 +13920,89 @@ async fn kill_child_trees(children: Vec<(Child, Option<u32>)>) {
     sweep_escaped_descendants(&descendants).await;
 }
 
+/// The shared grace window of [`kill_child_trees`]: ends at `deadline`, or —
+/// in a test that installed a [`term_grace_gate`] — only when the test opens
+/// the gate, so a test can observe every group inside the window.
+#[cfg(unix)]
+async fn shared_grace_window(deadline: tokio::time::Instant) {
+    #[cfg(test)]
+    if let Some(gate) = term_grace_gate::current() {
+        gate.opened().await;
+        return;
+    }
+    tokio::time::sleep_until(deadline).await;
+}
+
+/// Test-only replacement for the [`PROCESS_GROUP_TERM_GRACE`] timer of
+/// [`kill_child_trees`]: a sweep run under [`term_grace_gate::scope`] holds
+/// its shared grace window open until the test opens the gate,
+/// so a test can check that every group got SIGTERM before any is killed —
+/// a serialized sweep never reaches the second group and hangs into the
+/// test's hang guard instead of passing slowly.
+#[cfg(all(test, unix))]
+pub(crate) mod term_grace_gate {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::sync::watch;
+
+    tokio::task_local! { static GATE: TermGraceGate; }
+
+    /// The gate; clones share it and its window count.
+    #[derive(Clone)]
+    pub(crate) struct TermGraceGate {
+        open: watch::Sender<bool>,
+        windows: Arc<AtomicUsize>,
+    }
+
+    impl TermGraceGate {
+        pub(crate) fn new() -> Self {
+            Self {
+                open: watch::Sender::new(false),
+                windows: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        /// End every grace window held by this gate.
+        pub(crate) fn open(&self) {
+            self.open.send_replace(true);
+        }
+
+        /// How many grace windows sweeps under this gate have started. Once
+        /// the gate is open every later window ends at once, so a sweep that
+        /// waits one window per child would still finish: count them.
+        pub(crate) fn windows(&self) -> usize {
+            self.windows.load(Ordering::SeqCst)
+        }
+
+        pub(super) async fn opened(&self) {
+            self.windows.fetch_add(1, Ordering::SeqCst);
+            let _ = self.open.subscribe().wait_for(|open| *open).await;
+        }
+    }
+
+    /// Run `future` with `gate` holding its kill sweeps' grace windows.
+    pub(crate) async fn scope<F: Future>(gate: TermGraceGate, future: F) -> F::Output {
+        GATE.scope(gate, future).await
+    }
+
+    /// Carry the caller's gate into a future spawned on another task.
+    pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
+        let gate = current();
+        async move {
+            match gate {
+                Some(gate) => GATE.scope(gate, future).await,
+                None => future.await,
+            }
+        }
+    }
+
+    pub(super) fn current() -> Option<TermGraceGate> {
+        GATE.try_with(Clone::clone).ok()
+    }
+}
+
 /// Non-unix fallback: no process groups, so kill each direct child; the kills
 /// are signal-only (no grace waits), so the sweep is already time-bounded.
 #[cfg(not(unix))]
@@ -12582,9 +14014,9 @@ async fn kill_child_trees(children: Vec<(Child, Option<u32>)>) {
 
 #[cfg(all(test, unix))]
 mod kill_sweep_tests {
-    //! Timing proof for the parallel shutdown kill sweep: N children that
-    //! ignore SIGTERM must tear down in ~ONE shared grace window, not N
-    //! sequential ones.
+    //! The parallel shutdown kill sweep: N children that survive SIGTERM
+    //! must all be signalled inside ONE shared grace window, not one window
+    //! each.
 
     use super::*;
 
@@ -12640,41 +14072,122 @@ mod kill_sweep_tests {
         assert!(confirm_tree_exit(&mut leader, pgid, &[other_pid], grace).await);
     }
 
+    /// Children that survive SIGTERM, each its own process-group leader:
+    /// child `i` creates `<dir>/ready-<i>` once its TERM trap is installed and
+    /// `<dir>/term-<i>` when a SIGTERM arrives, then keeps running, so only
+    /// SIGKILL ends it. Returns the children with their pids.
+    pub(super) fn spawn_term_recording_children(dir: &Path, n: usize) -> Vec<(Child, u32)> {
+        (0..n)
+            .map(|i| {
+                let mut cmd = tokio::process::Command::new("sh");
+                // The group-wide SIGTERM also ends the loop's `sleep`; the
+                // trap records it and the loop starts another.
+                cmd.args([
+                    "-c",
+                    r#"trap 'touch "$1"' TERM; touch "$2"; while :; do sleep 1; done"#,
+                    "sh",
+                ])
+                .arg(dir.join(format!("term-{i}")))
+                .arg(dir.join(format!("ready-{i}")));
+                cmd.process_group(0);
+                cmd.kill_on_drop(true);
+                let child = cmd.spawn().expect("spawn TERM-recording child");
+                let pid = child.id().expect("live child has a pid");
+                (child, pid)
+            })
+            .collect()
+    }
+
+    /// Wait (under a hang guard) until `<dir>/<prefix>-<i>` exists for every
+    /// `i < n`.
+    pub(super) async fn wait_for_markers(dir: &Path, prefix: &str, n: usize) {
+        let all = || (0..n).all(|i| dir.join(format!("{prefix}-{i}")).exists());
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(30)),
+            async {
+                while !all() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|_| {
+            let seen: Vec<usize> = (0..n)
+                .filter(|i| dir.join(format!("{prefix}-{i}")).exists())
+                .collect();
+            panic!("only {prefix} markers {seen:?} of {n} appeared");
+        });
+    }
+
+    /// Wait (under a hang guard) until `pid` is gone — a `SIGKILLed` child
+    /// stays signal-0-visible as a zombie until its wait task reaps it.
+    pub(super) async fn wait_until_reaped(pid: u32) {
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        let alive = || {
+            matches!(
+                kill(Pid::from_raw(pid.cast_signed()), None),
+                Ok(()) | Err(nix::errno::Errno::EPERM)
+            )
+        };
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(30)),
+            async {
+                while alive() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("child {pid} was never killed and reaped"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn slow_children_tear_down_in_one_shared_grace_window() {
         const N: usize = 4;
-        let mut children = Vec::with_capacity(N);
-        for _ in 0..N {
-            let mut cmd = tokio::process::Command::new("sh");
-            // Ignore SIGTERM so each child only dies on the SIGKILL sweep,
-            // forcing the full grace window to elapse.
-            cmd.args(["-c", "trap '' TERM; sleep 30"]);
-            cmd.process_group(0);
-            cmd.kill_on_drop(true);
-            children.push((cmd.spawn().expect("spawn slow child"), None));
+        let dir = crate::test_support::test_tempdir("kill-sweep");
+        let spawned = spawn_term_recording_children(dir.path(), N);
+        wait_for_markers(dir.path(), "ready", N).await;
+        let pids: Vec<u32> = spawned.iter().map(|(_, pid)| *pid).collect();
+        let children = spawned
+            .into_iter()
+            .map(|(child, pid)| (child, Some(pid)))
+            .collect();
+
+        // The gate holds the grace window open: every group must get its
+        // SIGTERM inside one window. A sweep that spends a window per child
+        // never signals the second one, and the wait below hangs into its
+        // guard instead of passing slowly.
+        let gate = term_grace_gate::TermGraceGate::new();
+        let sweep = intent_core::spawn_daemon(term_grace_gate::scope(
+            gate.clone(),
+            kill_child_trees(children),
+        ));
+        wait_for_markers(dir.path(), "term", N).await;
+        assert!(
+            !sweep.is_finished(),
+            "the sweep returned while its grace window was still open"
+        );
+        for &pid in &pids {
+            assert!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.cast_signed()), None).is_ok(),
+                "child {pid} survived SIGTERM, so it is still running inside the window"
+            );
         }
-        // Let each sh install its trap before SIGTERM arrives.
-        tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let start = std::time::Instant::now();
-        kill_child_trees(children).await;
-        let elapsed = start.elapsed();
-
-        // Serial teardown would take ~N * grace (8s for 4 children); the
-        // shared window must finish in ~one grace period (<4s total).
-        assert!(
-            elapsed < PROCESS_GROUP_TERM_GRACE * 2,
-            "parallel sweep took {elapsed:?}, expected ~one {PROCESS_GROUP_TERM_GRACE:?} grace window"
-        );
-        // The children ignored SIGTERM, so the full shared grace must have
-        // elapsed (proves the window ran once, not that children died early).
-        assert!(
-            elapsed
-                >= PROCESS_GROUP_TERM_GRACE
-                    .checked_sub(Duration::from_millis(500))
-                    .unwrap(),
-            "sweep returned after {elapsed:?}, before the shared grace window elapsed"
-        );
+        // Ending the window sends the SIGKILL sweep to every group.
+        gate.open();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(30)),
+            sweep,
+        )
+        .await
+        .expect("the sweep finishes once its grace window ends")
+        .expect("sweep task");
+        assert_eq!(gate.windows(), 1, "the whole batch shares one grace window");
+        for &pid in &pids {
+            wait_until_reaped(pid).await;
+        }
     }
 }
 
@@ -12765,7 +14278,10 @@ fn redelivery_prepend(
     if messages
         .iter()
         .rfind(|message| message.role == "user")
-        .is_some_and(crate::agent_ops::is_qualified_monitor_message)
+        .is_some_and(|message| {
+            crate::agent_ops::is_qualified_monitor_message(message)
+                || crate::discussion_activity::is_discussion(message.metadata.as_ref())
+        })
     {
         return None;
     }
@@ -13044,10 +14560,17 @@ fn push_image_blocks(blocks: &mut Vec<ContentBlock>, image_blocks: Option<&Value
     }
 }
 
-/// The system notice appended after note-referenced images are inlined
-/// (Fidelity B, PROTOCOL §5.5). Wording owned by the harness (H6).
-pub(crate) fn note_images_notice(n: usize) -> String {
-    crate::harness::latest().note_images_notice(n)
+/// The by-reference notice for one `noteIds` entry (Fidelity B, PROTOCOL
+/// §5.5): id, title and embedded image URLs plus the `ws.note.read` /
+/// `ws.note.readAsset` retrieval instructions. Wording owned by the harness
+/// (H6).
+pub(crate) fn note_reference_notice(
+    title: &str,
+    id: &str,
+    image_urls: &[String],
+    omitted: usize,
+) -> String {
+    crate::harness::latest().note_reference_notice(title, id, image_urls, omitted)
 }
 
 /// The attachment-reference notice (PROTOCOL §5.5): metadata plus the
@@ -13191,8 +14714,13 @@ struct ResolvedSpawn {
 }
 
 /// Exercise the real first-turn resolver without starting a provider process.
-#[cfg(test)]
-pub(crate) fn imported_spawn_selection_for_test(
+#[cfg(any(test, feature = "test-hooks"))]
+#[expect(
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn imported_spawn_selection_for_test(
     session: &AgentSession,
     settings: &intent_core::settings_file::SettingsFile,
 ) -> (String, Option<String>, Option<String>) {
@@ -13265,12 +14793,9 @@ fn session_provider_id(session: &AgentSession, configured_default: Option<&str>)
     crate::agent_session::resolve_provider_id(session.provider.as_deref(), configured_default)
 }
 
-/// Fallback phrasing for the workspace-naming nudge when the provider's MCP
-/// tool naming convention is unknown (or its workspace-MCP wiring hasn't
-/// landed yet). Wording owned by the harness (H5).
-pub(crate) use crate::harness::v1::{
-    GENERIC_AGENT_NAMING_TOOL_REFERENCE, GENERIC_NAMING_TOOL_REFERENCE,
-};
+/// Fallback phrasing for the naming nudges when the provider's MCP tool
+/// naming convention is unknown. Wording owned by the harness (H5).
+pub(crate) use crate::harness::v1::GENERIC_AGENT_NAMING_TOOL_REFERENCE;
 
 /// Generated UI names use a display name plus an optional collision number;
 /// daemon-created General agents use `Agent` plus six hexadecimal characters.
@@ -13317,8 +14842,8 @@ pub(crate) fn agent_naming_tool_reference(provider_id: &str) -> &'static str {
 }
 
 /// Provider-correct spelling of the workspace-MCP rename tool for the naming
-/// nudge (e.g. auggie → `set_workspace_title_workspace-mcp`, opencode →
-/// `workspace-mcp_set_workspace_title`). Wording owned by the harness (H5).
+/// nudge (e.g. auggie → `workspace_api_workspace-mcp`, opencode →
+/// `workspace-mcp_workspace_api`). Wording owned by the harness (H5).
 pub(crate) fn workspace_naming_tool_reference(provider_id: &str) -> &'static str {
     crate::harness::latest().naming_tool_reference(provider_id)
 }
@@ -13389,8 +14914,6 @@ fn resolve_spawn(
     // data dir spawns fine; a creation failure falls through to the temp-dir
     // catch-all rather than blocking the spawn.
     //
-    // Task 3: If the session has a sandbox_path (CoW isolation), use it as the cwd.
-    //
     // Workspace chain (TS agent-factory parity): `path` → `worktree_path` →
     // `repository_path`. Each candidate is `is_dir()`-checked individually so
     // a stale entry (e.g. an obsolete `path` on a legacy row) never suppresses
@@ -13398,23 +14921,17 @@ fn resolve_spawn(
     // without a persisted checkout path (legacy `isNewRepo` rows,
     // skip-worktree workspaces) so their agents spawn in the repository
     // folder, never the temp dir (intent-hq/monorepo#2611).
-    let cwd = session
-        .sandbox_path
-        .clone()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .or_else(|| {
-            workspace.and_then(|w| {
-                [
-                    w.path.as_deref(),
-                    w.worktree_path.as_deref(),
-                    w.repository_path.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .map(PathBuf::from)
-                .find(|p| p.is_dir())
-            })
+    let cwd = workspace
+        .and_then(|w| {
+            [
+                w.path.as_deref(),
+                w.worktree_path.as_deref(),
+                w.repository_path.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .find(|p| p.is_dir())
         })
         .or_else(|| {
             workspace
@@ -13433,7 +14950,27 @@ fn resolve_spawn(
                 .filter(|p| p.is_dir())
         })
         .unwrap_or_else(std::env::temp_dir);
+    resolve_spawn_parts(
+        &provider_id,
+        selection,
+        model,
+        reasoning_effort.as_deref(),
+        cwd,
+        settings,
+    )
+}
 
+/// The provider half of [`resolve_spawn`]: launch configuration and binaries
+/// for `provider_id` (a base id), shared with the scratch adapter that
+/// lists and imports sessions without an agent.
+fn resolve_spawn_parts(
+    provider_id: &str,
+    selection: String,
+    model: Option<String>,
+    reasoning_effort: Option<&str>,
+    cwd: PathBuf,
+    settings: &intent_core::settings_file::SettingsFile,
+) -> Result<ResolvedSpawn> {
     let mut extra_env = BTreeMap::new();
     if provider_id == "mock" {
         let script = std::env::var("MOCK_AGENT_SCRIPT_PATH").map_err(|_| {
@@ -13482,6 +15019,7 @@ fn resolve_spawn(
             supports_session_mcp_servers: session_mcp,
             supports_config_option_model: config_option_model,
             config_option_model_strips_effort: config_option_model && strips_effort,
+            config_option_model_required: config_option_model && strips_effort,
             supports_set_model: set_model,
             ..*base
         };
@@ -13501,12 +15039,9 @@ fn resolve_spawn(
         });
     }
 
-    let provider = *intent_providers::provider_config(&provider_id);
-    let reasoning_effort = AgentManager::session_model_effort(
-        &provider,
-        model.as_deref(),
-        reasoning_effort.as_deref(),
-    );
+    let provider = *intent_providers::provider_config(provider_id);
+    let reasoning_effort =
+        AgentManager::session_model_effort(&provider, model.as_deref(), reasoning_effort);
     let model = model.map(|model| {
         if provider.config_option_model_strips_effort {
             AgentManager::split_codex_model_effort(&model).0.to_string()
@@ -13544,6 +15079,29 @@ fn resolve_spawn(
         }
     }
 
+    let (provider_binary, npx_fallback_binary, npx_fallback_package) =
+        resolve_launch_binaries(&provider, provider_id, settings)?;
+    Ok(ResolvedSpawn {
+        provider,
+        selection,
+        model,
+        reasoning_effort,
+        cwd,
+        provider_binary,
+        extra_env,
+        npx_fallback_binary,
+        npx_fallback_package,
+        unsloth_endpoint,
+    })
+}
+
+/// The executable a provider launches with, by `resolve_spawn`'s precedence:
+/// `(provider_binary, npx_fallback_binary, npx_fallback_package)`.
+fn resolve_launch_binaries(
+    provider: &ProviderConfig,
+    provider_id: &str,
+    settings: &intent_core::settings_file::SettingsFile,
+) -> Result<(Option<PathBuf>, Option<PathBuf>, Option<&'static str>)> {
     // npx-only providers (claude-code, codex, pi) are spawned via
     // `npx -y <pinned package>`; auto-discovery (managed bin / PATH scan) is
     // skipped entirely. For providers that opt in
@@ -13552,27 +15110,16 @@ fn resolve_spawn(
     // directly in place of the pinned npx spawn (monorepo#4352); otherwise
     // any override is ignored. Tests use `test_support::provider_installed`.
     if provider.npx_only_package.is_some() {
-        let explicit_path = read_provider_path_setting(settings, &provider_id);
+        let explicit_path = read_provider_path_setting(settings, provider_id);
         if let Some(binary) =
-            intent_providers::resolve_npx_only_override(&provider, explicit_path.as_deref())
+            intent_providers::resolve_npx_only_override(provider, explicit_path.as_deref())
         {
             tracing::info!(
                 provider_id = provider_id,
                 binary = ?binary,
                 "providers.paths override honored: spawning adapter binary in place of pinned npx"
             );
-            return Ok(ResolvedSpawn {
-                selection: selection.clone(),
-                provider,
-                model,
-                reasoning_effort,
-                cwd,
-                provider_binary: Some(binary),
-                extra_env,
-                npx_fallback_binary: None,
-                npx_fallback_package: None,
-                unsloth_endpoint,
-            });
+            return Ok((Some(binary), None, None));
         }
         let npx = if provider.id == "codex" {
             intent_providers::find_codex_npx()
@@ -13590,19 +15137,8 @@ fn resolve_spawn(
             )
             .then(|| std::path::PathBuf::from("npx"))
         });
-        let (npx_binary, npx_package) = resolve_npx_only(&provider, npx)?;
-        return Ok(ResolvedSpawn {
-            selection: selection.clone(),
-            provider,
-            model,
-            reasoning_effort,
-            cwd,
-            provider_binary: None,
-            extra_env,
-            npx_fallback_binary: Some(npx_binary),
-            npx_fallback_package: Some(npx_package),
-            unsloth_endpoint,
-        });
+        let (npx_binary, npx_package) = resolve_npx_only(provider, npx)?;
+        return Ok((None, Some(npx_binary), Some(npx_package)));
     }
 
     // Resolve provider binary using the precedence: setting → native
@@ -13616,7 +15152,7 @@ fn resolve_spawn(
     let explicit_path = read_provider_path_setting(settings, binary_provider_id);
     let (provider_binary, npx_fallback_binary, npx_fallback_package) =
         match intent_providers::discover::resolve_fallback_launch(
-            &provider,
+            provider,
             explicit_path.as_deref(),
         ) {
             intent_providers::discover::ProviderLaunch::Local(binary) => {
@@ -13630,17 +15166,123 @@ fn resolve_spawn(
             intent_providers::discover::ProviderLaunch::Bare { .. } => (None, None, None),
         };
 
-    Ok(ResolvedSpawn {
+    Ok((provider_binary, npx_fallback_binary, npx_fallback_package))
+}
+
+/// How this machine launches a provider for a remote (executor) agent: the
+/// same configuration and executable a local agent of that provider spawns
+/// with (`providers.paths` override → installed binary → npx).
+#[derive(Debug, Clone)]
+pub struct ProviderLaunchSpec {
+    pub provider: ProviderConfig,
+    pub provider_binary: Option<PathBuf>,
+    pub npx_fallback_binary: Option<PathBuf>,
+    pub npx_fallback_package: Option<&'static str>,
+    pub extra_env: BTreeMap<String, String>,
+}
+
+/// The condensed `workspace_api` reference for a remote agent whose
+/// provider truncates tool descriptions, assembled as its machine's
+/// workspace server describes the tool (the session's feature gates; no
+/// specialist model options or placement help, which the machine does not
+/// add). `None` for every other provider, which reads the full description.
+/// The `workspace_api` bridge a remote agent's surfaces are rendered from:
+/// its prompt reference and tool description. `None` without a known
+/// provider.
+fn remote_workspace_api_bridge(
+    services: &Services,
+    workspace_id: &WorkspaceId,
+    session: &AgentSession,
+    agent_features: &intent_core::settings_file::AgentFeaturesSettings,
+    is_sub_agent: bool,
+) -> Option<WorkspaceMcpServer> {
+    let provider = intent_providers::find_provider(intent_providers::base_provider_id(
+        session.provider.as_deref()?,
+    ))?;
+    let surfaces = crate::session_surfaces::SessionSurfaces::new(session, provider);
+    let api: Arc<dyn WorkspaceApi> = Arc::new(services.clone());
+    Some(
+        surfaces.configure(
+            WorkspaceMcpServer::new(api, workspace_id.clone())
+                .with_agent_features(agent_features.clone())
+                .with_sub_agent(is_sub_agent),
+        ),
+    )
+}
+
+/// The prompt breakdown a spawn records for `session`: `None` before
+/// harness 3.10, so older sessions never get one.
+fn spawn_prompt_breakdown(
+    session: &AgentSession,
+    assembled: &crate::prompt_sections::AssembledPrompt,
+    tool_description: &str,
+    placement_help: Option<&str>,
+    reference_in_prompt: bool,
+) -> Option<intent_core::prompt_breakdown::PromptBreakdown> {
+    if !intent_core::prompt_breakdown::harness_records_prompt_breakdown(&session.harness_version) {
+        return None;
+    }
+    Some(assembled.breakdown(
+        &session.harness_version,
+        intent_core::now_iso(),
+        crate::prompt_sections::tool_description_sections(
+            tool_description,
+            placement_help,
+            reference_in_prompt,
+        ),
+    ))
+}
+
+/// Resolve `provider_id` (a base provider or a profile of one) the way a
+/// local spawn does, for a remote agent.
+///
+/// # Errors
+///
+/// `NotFound` for a provider this build does not know (or a disabled one);
+/// the npx-only resolution's `InvalidInput` when npx is missing.
+pub fn resolve_provider_launch(
+    provider_id: &str,
+    settings: &intent_core::settings_file::SettingsFile,
+) -> Result<ProviderLaunchSpec> {
+    let provider_id = intent_providers::base_provider_id(provider_id);
+    let mut extra_env = BTreeMap::new();
+    if provider_id == "mock" {
+        let script = std::env::var("MOCK_AGENT_SCRIPT_PATH").map_err(|_| {
+            Error::NotFound("mock provider requires MOCK_AGENT_SCRIPT_PATH".to_string())
+        })?;
+        // Bounded to the mock (E2E-only) path, as in `resolve_spawn`.
+        let script: &'static str = Box::leak(script.into_boxed_str());
+        let base_args: &'static [&'static str] = Box::leak(vec![script].into_boxed_slice());
+        if let Ok(behavior) = std::env::var("MOCK_AGENT_BEHAVIOR") {
+            extra_env.insert("MOCK_AGENT_BEHAVIOR".to_string(), behavior);
+        }
+        let base = intent_providers::find_provider("mock")
+            .ok_or_else(|| Error::NotFound("mock provider missing from registry".to_string()))?;
+        return Ok(ProviderLaunchSpec {
+            provider: ProviderConfig {
+                command: "node",
+                base_args,
+                ..*base
+            },
+            provider_binary: None,
+            npx_fallback_binary: None,
+            npx_fallback_package: None,
+            extra_env,
+        });
+    }
+    let provider = *intent_providers::find_provider(provider_id)
+        .filter(|p| {
+            !crate::agent_ops::provider_is_disabled(p.id, settings.providers.enabled.as_ref())
+        })
+        .ok_or_else(|| Error::NotFound(format!("provider {provider_id:?}")))?;
+    let (provider_binary, npx_fallback_binary, npx_fallback_package) =
+        resolve_launch_binaries(&provider, provider_id, settings)?;
+    Ok(ProviderLaunchSpec {
         provider,
-        selection,
-        model,
-        reasoning_effort,
-        cwd,
         provider_binary,
-        extra_env,
         npx_fallback_binary,
         npx_fallback_package,
-        unsloth_endpoint,
+        extra_env,
     })
 }
 
@@ -13752,7 +15394,21 @@ fn rebuild_spawn_opts<'a>(
     spawn_opts.node_max_old_space_mb = opts.node_max_old_space_mb;
     spawn_opts.npx_launch_root = opts.npx_launch_root;
     spawn_opts.profile_env = opts.profile_env;
+    spawn_opts.agent_tmp_root = opts.agent_tmp_root;
+    spawn_opts.agent_tmp_key = opts.agent_tmp_key;
+    spawn_opts.permission_policy = opts.permission_policy;
     spawn_opts
+}
+
+/// The `(name, value)` temp variables pointing at `dir`, for commands the
+/// daemon runs on the agent's behalf; empty without a folder.
+fn agent_tmp_env(dir: Option<&intent_core::AgentTempDir>) -> Vec<(String, String)> {
+    dir.map(|dir| {
+        dir.env()
+            .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned()))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Append the github.com-scoped daemon-backed credential-helper env pair
@@ -13838,8 +15494,9 @@ fn dequeue_worker_raced_tail(
 ) -> Option<(Vec<QueuedMessage>, DrainingGuard)> {
     // The head was popped before the slot reclaim, so queue selectors can no
     // longer see its monitor identity. Never attach unrelated work to its wake.
-    if next.monitor_turn.is_some()
-        || crate::script_monitor::monitor_id(next.message_metadata.as_ref()).is_some()
+    if crate::discussion_activity::is_discussion(next.message_metadata.as_ref())
+        || next.monitor_turn.is_some()
+        || crate::feature_ports::monitor_id(next.message_metadata.as_ref()).is_some()
     {
         return None;
     }
@@ -13898,36 +15555,77 @@ async fn run_message_worker(
     // nudge, a stale or requeued redelivery): no timed return home there.
     let mut continuation_turn = false;
     'outer: loop {
+        mgr.track_discussion_turn(&agent_id, &options);
+        if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
+            let turn = options.turn_id.as_deref().expect("discussion turn id");
+            match boxed_await(|| {
+                mgr.services
+                    .store
+                    .discussion_invocation_allowed(turn, &agent_id)
+            })
+            .await
+            {
+                Ok(true) => {
+                    boxed_await(|| mgr.services.set_discussion_activity(turn, "working", None))
+                        .await;
+                }
+                Ok(false) => {
+                    mgr.clear_discussion_turn(&agent_id, &options);
+                    boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission))
+                        .await;
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "retrying discussion admission");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue 'outer;
+                }
+            }
+        }
         if let Some(owner) = options.monitor_turn.take() {
             if let Some(turn) = owner.take() {
                 // Keep the qualified turn future out of the ordinary worker frame.
-                if let Err(error) = Box::pin(turn.run(&mgr, admission)).await {
+                if let Err(error) = boxed_await(|| turn.run(&mgr, admission)).await {
                     tracing::debug!(agent = %agent_id, ?error, "original monitor delivery withheld");
                 }
             }
-            mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)
-                .await;
+            boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)).await;
             return;
         }
-        mgr.services
-            .track_script_monitor_worker(&agent_id, options.message_metadata.as_ref());
-        if mgr.services.defer_script_monitor_for_export(
+        mgr.services.ports.runtime().track_script_monitor_worker(
+            &mgr.services,
             &agent_id,
-            &content,
             options.message_metadata.as_ref(),
-        ) {
-            mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)
-                .await;
+        );
+        if mgr
+            .services
+            .ports
+            .runtime()
+            .defer_script_monitor_for_export(
+                &mgr.services,
+                &agent_id,
+                &content,
+                options.message_metadata.as_ref(),
+            )
+        {
+            boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)).await;
             return;
         }
-        match mgr
-            .services
-            .script_monitor_delivery_allowed(&agent_id, options.message_metadata.as_ref())
-            .await
+        match boxed_await(|| {
+            mgr.services
+                .ports
+                .runtime()
+                .script_monitor_delivery_allowed(
+                    &mgr.services,
+                    &agent_id,
+                    options.message_metadata.as_ref(),
+                )
+        })
+        .await
         {
             Ok(true) => {}
             Ok(false) => {
-                mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)
+                boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission))
                     .await;
                 return;
             }
@@ -13954,25 +15652,32 @@ async fn run_message_worker(
             // admission variant's `release` spawns its own drain kick, so the
             // kick survives this (abortable) worker being dropped mid-kill.
             let (try_claim, release) = mgr.admission_claim_fns();
-            mgr.registry
-                .acquire_turn_start(&agent_id, try_claim, release)
-                .await;
+            boxed_await(|| {
+                mgr.registry
+                    .acquire_turn_start(&agent_id, try_claim, release)
+            })
+            .await;
         }
-        if mgr.services.defer_script_monitor_for_export(
-            &agent_id,
-            &content,
-            options.message_metadata.as_ref(),
-        ) {
-            mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)
-                .await;
+        if mgr
+            .services
+            .ports
+            .runtime()
+            .defer_script_monitor_for_export(
+                &mgr.services,
+                &agent_id,
+                &content,
+                options.message_metadata.as_ref(),
+            )
+        {
+            boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)).await;
             return;
         }
-        if !mgr
-            .retry_script_monitor_admission(&agent_id, options.message_metadata.as_ref())
-            .await
+        if !boxed_await(|| {
+            mgr.retry_script_monitor_admission(&agent_id, options.message_metadata.as_ref())
+        })
+        .await
         {
-            mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)
-                .await;
+            boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)).await;
             return;
         }
         let redrive = std::mem::take(&mut keep_failover_chain);
@@ -13988,17 +15693,17 @@ async fn run_message_worker(
             mgr.services.cancel_provider_return_announcement(&agent_id);
             // Boxed: keeps the return check's state off the worker's future
             // (the deep send/interrupt paths overflow the test stack).
-            Box::pin(mgr.services.begin_provider_return(&workspace_id, &agent_id)).await;
+            boxed_await(|| mgr.services.begin_provider_return(&workspace_id, &agent_id)).await;
         } else if !redrive {
             // A replay or continuation never starts a timed switch, but an
             // owed return already persisted on home (e.g. a retry resumed
             // after a daemon restart lost the in-memory mark) is re-armed so
             // home's first output still announces it and clears the state.
-            Box::pin(mgr.services.rearm_provider_return_if_home(&agent_id)).await;
+            boxed_await(|| mgr.services.rearm_provider_return_if_home(&agent_id)).await;
         }
         // Keep the large session-start future off the worker's inline state;
         // it is still polled and cancelled by this same worker.
-        match Box::pin(retry_spawn_owned(&mgr, &agent_id, &workspace_id)).await {
+        match boxed_await(|| retry_spawn_owned(&mgr, &agent_id, &workspace_id)).await {
             Ok(StartedSession {
                 session_id: acp_session_id,
                 turn,
@@ -14012,8 +15717,10 @@ async fn run_message_worker(
                 // already-delivered report stays queryable via `agent.get` — a
                 // genuine re-report still overwrites it through `reportToParent`.
                 if !options.suppress_report_clear {
-                    mgr.clear_completion_report_if_present(&agent_id, &workspace_id)
-                        .await;
+                    boxed_await(|| {
+                        mgr.clear_completion_report_if_present(&agent_id, &workspace_id)
+                    })
+                    .await;
                 }
                 // A pending attention request retires on a USER-ORIGIN
                 // delivery (sendMessage front door, sendQueuedMessageNow,
@@ -14029,7 +15736,9 @@ async fn run_message_worker(
                 // user has not seen. Fail closed on a session-load error
                 // (leave the request pending).
                 let clear_attention = options.origin.is_user()
-                    || match mgr.services.store.get_agent_session(&agent_id).await {
+                    || match boxed_await(|| mgr.services.store.get_agent_session_summary(&agent_id))
+                        .await
+                    {
                         Ok(s) => s.parent_agent_id.is_some() || s.is_background,
                         Err(e) => {
                             tracing::warn!(
@@ -14041,8 +15750,10 @@ async fn run_message_worker(
                         }
                     };
                 if clear_attention {
-                    mgr.clear_attention_request_if_present(&agent_id, &workspace_id)
-                        .await;
+                    boxed_await(|| {
+                        mgr.clear_attention_request_if_present(&agent_id, &workspace_id)
+                    })
+                    .await;
                 }
                 // Session establishment may arm both flags. Assembly consumes
                 // them, but a rejected prompt has delivered neither context.
@@ -14057,12 +15768,12 @@ async fn run_message_worker(
                         mgr.recreated.lock().unwrap().insert(agent_id.clone());
                     }
                 };
-                let prepared = async {
+                let prepared = boxed_await(|| async {
                     let prompt = mgr
                         .build_turn_prompt(&agent_id, &workspace_id, &content, &options)
                         .await?;
                     crate::provider_images::PreparedPrompt::new(prompt).await
-                }
+                })
                 .await;
                 let prompt = match prepared {
                     Ok(prompt) => prompt,
@@ -14075,69 +15786,122 @@ async fn run_message_worker(
                         // options (including image references and turn id) feed
                         // the normal durable failure/retry path unchanged.
                         mgr.active_delivery_groups.lock().unwrap().remove(&agent_id);
-                        handle_terminal_turn_failure(
-                            &mgr,
-                            &agent_id,
-                            &workspace_id,
-                            &content,
-                            &options,
-                            user_persisted,
-                            &e,
-                        )
+                        boxed_await(|| {
+                            handle_terminal_turn_failure(
+                                &mgr,
+                                &agent_id,
+                                &workspace_id,
+                                &content,
+                                &options,
+                                user_persisted,
+                                &e,
+                            )
+                        })
                         .await;
                         mgr.release_in_flight_slot(&agent_id);
                         break 'outer;
                     }
                 };
-                if mgr.services.defer_script_monitor_for_export(
-                    &agent_id,
-                    &content,
-                    options.message_metadata.as_ref(),
-                ) {
-                    restore_undelivered_context();
-                    mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)
-                        .await;
-                    return;
-                }
-                if !mgr
-                    .retry_script_monitor_admission(&agent_id, options.message_metadata.as_ref())
-                    .await
+                if mgr
+                    .services
+                    .ports
+                    .runtime()
+                    .defer_script_monitor_for_export(
+                        &mgr.services,
+                        &agent_id,
+                        &content,
+                        options.message_metadata.as_ref(),
+                    )
                 {
                     restore_undelivered_context();
-                    mgr.finish_monitor_worker(&agent_id, &workspace_id, admission)
+                    boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission))
                         .await;
                     return;
                 }
-                match mgr
-                    .run_turn_owned(
+                if !boxed_await(|| {
+                    mgr.retry_script_monitor_admission(&agent_id, options.message_metadata.as_ref())
+                })
+                .await
+                {
+                    restore_undelivered_context();
+                    boxed_await(|| mgr.finish_monitor_worker(&agent_id, &workspace_id, admission))
+                        .await;
+                    return;
+                }
+                // A fresh stale-cancel mark (the daemon wrote `session/cancel`
+                // just before this attempt) lets an output-free `cancelled`
+                // be redriven. Taken before EVERY attempt, so the redrive is
+                // one-shot and an old mark cannot excuse a later
+                // provider-initiated cancel.
+                let stale_cancel = mgr.take_stale_cancel(&agent_id);
+                match boxed_await(|| {
+                    mgr.run_turn_owned_with(
                         &agent_id,
                         &workspace_id,
                         &acp_session_id,
                         prompt,
                         options.turn_id.as_deref(),
                         turn,
+                        stale_cancel,
                     )
-                    .await
+                })
+                .await
                 {
-                    Ok(_stop_reason) => {
+                    Ok(stop_reason) => {
+                        // The provider accepted the prompt: an imported
+                        // session's one-time handoff block was delivered.
+                        boxed_await(|| mgr.clear_import_handoff(&agent_id)).await;
+                        mgr.clear_discussion_turn(&agent_id, &options);
+                        boxed_await(|| {
+                            mgr.services.settle_discussion_options(
+                                &options,
+                                if stop_reason == StopReason::Cancelled {
+                                    "stopped"
+                                } else {
+                                    "completed"
+                                },
+                                None,
+                            )
+                        })
+                        .await;
                         if let Some(id) =
-                            crate::script_monitor::monitor_id(options.message_metadata.as_ref())
+                            crate::feature_ports::monitor_id(options.message_metadata.as_ref())
                         {
-                            mgr.services
-                                .complete_script_monitor_delivery(&agent_id, id)
-                                .await;
+                            boxed_await(|| {
+                                mgr.services
+                                    .ports
+                                    .runtime()
+                                    .complete_script_monitor_delivery(&mgr.services, &agent_id, id)
+                            })
+                            .await;
                         }
                         // A successful turn resets the identical-failure
                         // streak (monorepo#840): the session is provably not
                         // poisoned.
                         mgr.services.clear_failure_streak(&agent_id);
-                        // A turn that went back to the home provider and
-                        // completed there is home (PROTOCOL §5.54).
-                        Box::pin(
-                            mgr.services
-                                .complete_provider_return(&workspace_id, &agent_id),
-                        )
-                        .await;
+                        // A turn the provider completed proves its quota to
+                        // every conversation (PROTOCOL §5.54 shared quota
+                        // state); a user stop proves nothing.
+                        if stop_reason != StopReason::Cancelled {
+                            mgr.services.note_provider_working(&agent_id);
+                            // A remote agent's automatic switch, or one its
+                            // user made, is confirmed by a completed turn on
+                            // its new configuration; a stopped one stays
+                            // pending (a final stop may end it unrun).
+                            mgr.services.confirm_remote_model_switch(&agent_id);
+                            boxed_await(|| {
+                                mgr.services
+                                    .complete_remote_failover(&workspace_id, &agent_id)
+                            })
+                            .await;
+                            // A turn that went back to the home provider and
+                            // completed there is home (PROTOCOL §5.54).
+                            boxed_await(|| {
+                                mgr.services
+                                    .complete_provider_return(&workspace_id, &agent_id)
+                            })
+                            .await;
+                        }
                         // A completed turn also resets the consecutive
                         // idle-timeout streak (warn-and-continue).
                         consecutive_idle_timeouts = 0;
@@ -14161,17 +15925,19 @@ async fn run_message_worker(
                             let nudge = crate::harness::latest().truncation_redrive_nudge();
                             let nudge_turn_id = new_message_id();
                             let nudge_metadata = json!({ "type": "auto_redrive" });
-                            user_persisted = persist_user(
-                                &mgr,
-                                &agent_id,
-                                &workspace_id,
-                                &nudge,
-                                None,
-                                None,
-                                Some(&nudge_metadata),
-                                Some(&nudge_turn_id),
-                                false,
-                            )
+                            user_persisted = boxed_await(|| {
+                                persist_user(
+                                    &mgr,
+                                    &agent_id,
+                                    &workspace_id,
+                                    &nudge,
+                                    None,
+                                    None,
+                                    Some(&nudge_metadata),
+                                    Some(&nudge_turn_id),
+                                    false,
+                                )
+                            })
                             .await;
                             content = nudge;
                             continuation_turn = true;
@@ -14186,13 +15952,15 @@ async fn run_message_worker(
                             // Fail closed (#547): a nudge row that never
                             // reached the transcript must not drive a turn.
                             if !user_persisted {
-                                handle_drain_persist_failure(
-                                    &mgr,
-                                    &agent_id,
-                                    &workspace_id,
-                                    &content,
-                                    &options,
-                                )
+                                boxed_await(|| {
+                                    handle_drain_persist_failure(
+                                        &mgr,
+                                        &agent_id,
+                                        &workspace_id,
+                                        &content,
+                                        &options,
+                                    )
+                                })
                                 .await;
                                 mgr.release_in_flight_slot(&agent_id);
                                 break 'outer;
@@ -14201,19 +15969,58 @@ async fn run_message_worker(
                         }
                     }
                     Err(e) => {
+                        if spurious_cancel_error(&e) {
+                            // Stale daemon cancel (see
+                            // `PROMPT_SPURIOUS_CANCEL_PREFIX`): the daemon
+                            // wrote `session/cancel` moments ago (typically for
+                            // the turn this message preempted) and the adapter
+                            // applied it to THIS prompt before any output or
+                            // client request. `run_prompt_turn` persisted
+                            // nothing and emitted no terminal event, so re-send
+                            // the SAME content/options on the live child. The
+                            // user row is already durable and is not re-
+                            // persisted. One-shot: this attempt consumed the
+                            // stale-cancel mark, so a second empty cancel
+                            // settles normally. The provider received the
+                            // prompt, so its one-shot context is NOT restored.
+                            keep_failover_chain = true;
+                            tracing::warn!(
+                                agent = %agent_id,
+                                "prompt cancelled before output by a stale daemon cancel — redriving it once on the live child"
+                            );
+                            continue 'outer;
+                        }
                         if is_benign_turn_error(&e) {
-                            if let Some(id) =
-                                crate::script_monitor::monitor_id(options.message_metadata.as_ref())
-                            {
+                            mgr.clear_discussion_turn(&agent_id, &options);
+                            boxed_await(|| {
                                 mgr.services
-                                    .complete_script_monitor_delivery(&agent_id, id)
-                                    .await;
+                                    .settle_discussion_options(&options, "stopped", None)
+                            })
+                            .await;
+                            if let Some(id) =
+                                crate::feature_ports::monitor_id(options.message_metadata.as_ref())
+                            {
+                                boxed_await(|| {
+                                    mgr.services
+                                        .ports
+                                        .runtime()
+                                        .complete_script_monitor_delivery(
+                                            &mgr.services,
+                                            &agent_id,
+                                            id,
+                                        )
+                                })
+                                .await;
                             }
                             // Concurrent stop/cancel won the turn — not a failure.
                             // Keep draining: any queued message re-spawns lazily.
                             tracing::warn!(agent = %agent_id, error = %e, "agent turn ended (benign)");
                             consecutive_idle_timeouts = 0;
-                        } else if prompt_idle_timeout_error(&e) {
+                        } else if prompt_idle_timeout_error(&e)
+                            && !crate::discussion_activity::is_discussion(
+                                options.message_metadata.as_ref(),
+                            )
+                        {
                             // Warn-and-continue: the turn went the whole idle
                             // window silent. `run_prompt_turn` already flushed
                             // the partial transcript and emitted a NORMAL
@@ -14249,11 +16056,20 @@ async fn run_message_worker(
                                 let since = conn.as_ref().map(|c| c.response_seq());
                                 let settled = match conn.as_deref() {
                                     Some(c) => {
-                                        cancel_and_settle_idle_prompt(c, &agent_id, &acp_session_id)
-                                            .await
+                                        boxed_await(|| {
+                                            cancel_and_settle_idle_prompt(
+                                                c,
+                                                &agent_id,
+                                                &acp_session_id,
+                                            )
+                                        })
+                                        .await
                                     }
                                     None => false,
                                 };
+                                if settled {
+                                    mgr.arm_stale_cancel(&agent_id);
+                                }
                                 // STAB-124 for the idle-timeout path:
                                 // attribution on the turn-less
                                 // `session/update` channel is positional,
@@ -14308,15 +16124,19 @@ async fn run_message_worker(
                                         .map(|h| h.execution.runtime.notifications());
                                     if let Some(notes) = notes {
                                         let mut guard = notes.lock().await;
-                                        Services::drain_replay_notifications(
-                                            &mut guard,
-                                            &agent_id,
-                                            Some(&workspace_id),
-                                        )
+                                        let (guard_mut, agent, ws) =
+                                            (&mut guard, &agent_id, &workspace_id);
+                                        boxed_await(move || {
+                                            Services::drain_replay_notifications(
+                                                guard_mut,
+                                                agent,
+                                                Some(ws),
+                                            )
+                                        })
                                         .await;
                                     }
                                 } else {
-                                    mgr.kill_child_only(&agent_id).await;
+                                    boxed_await(|| mgr.kill_child_only(&agent_id)).await;
                                 }
                                 tracing::warn!(
                                     agent = %agent_id,
@@ -14335,42 +16155,45 @@ async fn run_message_worker(
                                     intent_acp::session::prompt_idle_timeout(),
                                 );
                                 let warning_turn_id = new_message_id();
-                                user_persisted = persist_user(
-                                    &mgr,
-                                    &agent_id,
-                                    &workspace_id,
-                                    &warning,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(&warning_turn_id),
-                                    false,
-                                )
+                                user_persisted = boxed_await(|| {
+                                    persist_user(
+                                        &mgr,
+                                        &agent_id,
+                                        &workspace_id,
+                                        &warning,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(&warning_turn_id),
+                                        false,
+                                    )
+                                })
                                 .await;
                                 if user_persisted {
-                                    if let Some(id) = crate::script_monitor::monitor_id(
+                                    if let Some(id) = crate::feature_ports::monitor_id(
                                         options.message_metadata.as_ref(),
                                     ) {
-                                        if let Err(error) = mgr
-                                            .services
-                                            .store
-                                            .continue_script_notification(
+                                        if let Err(error) = boxed_await(|| {
+                                            mgr.services.store.continue_script_notification(
                                                 &agent_id,
                                                 id,
                                                 &warning_turn_id,
                                                 &warning,
                                             )
-                                            .await
+                                        })
+                                        .await
                                         {
-                                            handle_terminal_turn_failure(
-                                                &mgr,
-                                                &agent_id,
-                                                &workspace_id,
-                                                &content,
-                                                &options,
-                                                true,
-                                                &error,
-                                            )
+                                            boxed_await(|| {
+                                                handle_terminal_turn_failure(
+                                                    &mgr,
+                                                    &agent_id,
+                                                    &workspace_id,
+                                                    &content,
+                                                    &options,
+                                                    true,
+                                                    &error,
+                                                )
+                                            })
                                             .await;
                                             mgr.release_in_flight_slot(&agent_id);
                                             break 'outer;
@@ -14391,13 +16214,15 @@ async fn run_message_worker(
                                 // Fail closed (#547): a warning row that never
                                 // reached the transcript must not drive a turn.
                                 if !user_persisted {
-                                    handle_drain_persist_failure(
-                                        &mgr,
-                                        &agent_id,
-                                        &workspace_id,
-                                        &content,
-                                        &options,
-                                    )
+                                    boxed_await(|| {
+                                        handle_drain_persist_failure(
+                                            &mgr,
+                                            &agent_id,
+                                            &workspace_id,
+                                            &content,
+                                            &options,
+                                        )
+                                    })
                                     .await;
                                     mgr.release_in_flight_slot(&agent_id);
                                     break 'outer;
@@ -14424,12 +16249,15 @@ async fn run_message_worker(
                             // persisted Error. `handle_terminal_turn_failure` below
                             // reuses the stash (streak recorded / status written
                             // exactly once, monorepo#840).
-                            let persist = persist_terminal_error_status(
-                                &mgr,
-                                &agent_id,
-                                &workspace_id,
-                                &e.to_string(),
-                            )
+                            let error_text = e.to_string();
+                            let persist = boxed_await(|| {
+                                persist_terminal_error_status(
+                                    &mgr,
+                                    &agent_id,
+                                    &workspace_id,
+                                    &error_text,
+                                )
+                            })
                             .await;
                             mgr.services
                                 .stash_pending_terminal_error(&agent_id, persist);
@@ -14438,23 +16266,26 @@ async fn run_message_worker(
                             if let Some(tid) = options.turn_id.as_deref() {
                                 data["turnId"] = json!(tid);
                             }
-                            mgr.services
-                                .publish_agent_event(
+                            boxed_await(|| {
+                                mgr.services.publish_agent_event(
                                     &workspace_id,
                                     &agent_id,
                                     intent_core::events::AGENT_FAILED,
                                     data,
                                 )
-                                .await;
-                            handle_terminal_turn_failure(
-                                &mgr,
-                                &agent_id,
-                                &workspace_id,
-                                &content,
-                                &options,
-                                user_persisted,
-                                &e,
-                            )
+                            })
+                            .await;
+                            boxed_await(|| {
+                                handle_terminal_turn_failure(
+                                    &mgr,
+                                    &agent_id,
+                                    &workspace_id,
+                                    &content,
+                                    &options,
+                                    user_persisted,
+                                    &e,
+                                )
+                            })
                             .await;
                             mgr.release_in_flight_slot(&agent_id);
                             break 'outer;
@@ -14492,7 +16323,7 @@ async fn run_message_worker(
                             // handle here forces the resume to spawn a fresh
                             // child and reload the persisted session via
                             // `session/load` (or the recreate fallback).
-                            mgr.kill_child_only(&agent_id).await;
+                            boxed_await(|| mgr.kill_child_only(&agent_id)).await;
                             // Do NOT `end_turn` + `break 'outer` here
                             // (intent-hq/intent#4972): the enrollment's
                             // self-heal (and the wake sweep) deliver the
@@ -14524,12 +16355,13 @@ async fn run_message_worker(
                             // `retry_spawn` with the SAME content/options.
                             silent_redrive_used = true;
                             keep_failover_chain = true;
-                            tracing::warn!(
-                                agent = %agent_id,
-                                error = %e,
-                                "transport closed before output — redriving the prompt once on a fresh child"
-                            );
-                            mgr.kill_child_only(&agent_id).await;
+                            let message = "transport closed before output — redriving the prompt once on a fresh child";
+                            if silent_redrive_log_level(&e) == tracing::Level::INFO {
+                                tracing::info!(agent = %agent_id, error = %e, "{message}");
+                            } else {
+                                tracing::warn!(agent = %agent_id, error = %e, "{message}");
+                            }
+                            boxed_await(|| mgr.kill_child_only(&agent_id)).await;
                             continue 'outer;
                         } else if crate::quota_failover::is_quota_failover_error(&e) {
                             // Backup failover (PROTOCOL §5.54): `run_prompt_turn`
@@ -14546,31 +16378,32 @@ async fn run_message_worker(
                                 error = %e,
                                 "provider quota exhausted — redriving the turn on a backup profile"
                             );
-                            mgr.kill_child_only(&agent_id).await;
+                            boxed_await(|| mgr.kill_child_only(&agent_id)).await;
                             continue 'outer;
                         } else {
                             // STAB-53: on a child-death failure, point at the
                             // captured stderr file so the crash is diagnosable.
-                            match stderr_capture_hint(&mgr, &agent_id, &e).await {
-                                Some(log) => tracing::warn!(
+                            match boxed_await(|| stderr_capture_hint(&mgr, &agent_id, &e)).await {
+                                Some(hint) => tracing::warn!(
                                     agent = %agent_id,
                                     error = %e,
-                                    "agent turn failed terminally (agent stderr captured at {})",
-                                    log.display()
+                                    "agent turn failed terminally ({hint})"
                                 ),
                                 None => {
                                     tracing::warn!(agent = %agent_id, error = %e, "agent turn failed terminally");
                                 }
                             }
-                            handle_terminal_turn_failure(
-                                &mgr,
-                                &agent_id,
-                                &workspace_id,
-                                &content,
-                                &options,
-                                user_persisted,
-                                &e,
-                            )
+                            boxed_await(|| {
+                                handle_terminal_turn_failure(
+                                    &mgr,
+                                    &agent_id,
+                                    &workspace_id,
+                                    &content,
+                                    &options,
+                                    user_persisted,
+                                    &e,
+                                )
+                            })
                             .await;
                             // Release the in-flight slot without overwriting the
                             // Error status just persisted, so `agent.retry` (or a
@@ -14599,47 +16432,60 @@ async fn run_message_worker(
                     .unwrap()
                     .get(&agent_id)
                     .cloned();
-                if intent_acp::message_is_quota_exceeded(&e.to_string())
-                    && mgr
-                        .services
-                        .try_quota_failover(
+                let error_text = e.to_string();
+                // A remote agent's failed failover already failed with its
+                // actionable message: never fail it over again.
+                let outcome = if intent_acp::message_is_quota_exceeded(&error_text)
+                    && !crate::quota_failover::is_remote_failover_unavailable(&e)
+                {
+                    boxed_await(|| {
+                        mgr.services.try_quota_failover(
                             &workspace_id,
                             &agent_id,
                             attempted.as_deref(),
-                            &e.to_string(),
+                            &error_text,
                         )
-                        .await
-                {
-                    mgr.spawn_attempt_provider.lock().unwrap().remove(&agent_id);
-                    tracing::warn!(
+                    })
+                    .await
+                } else {
+                    crate::quota_failover::QuotaFailoverOutcome::Terminal
+                };
+                let e = match outcome {
+                    crate::quota_failover::QuotaFailoverOutcome::Refused(refusal) => refusal,
+                    crate::quota_failover::QuotaFailoverOutcome::Terminal => e,
+                    crate::quota_failover::QuotaFailoverOutcome::Switched => {
+                        mgr.spawn_attempt_provider.lock().unwrap().remove(&agent_id);
+                        tracing::warn!(
+                            agent = %agent_id,
+                            error = %e,
+                            "provider quota exhausted at session setup — retrying on a backup profile"
+                        );
+                        keep_failover_chain = true;
+                        boxed_await(|| mgr.kill_child_only(&agent_id)).await;
+                        continue 'outer;
+                    }
+                };
+                match boxed_await(|| stderr_capture_hint(&mgr, &agent_id, &e)).await {
+                    Some(hint) => tracing::warn!(
                         agent = %agent_id,
                         error = %e,
-                        "provider quota exhausted at session setup — retrying on a backup profile"
-                    );
-                    keep_failover_chain = true;
-                    mgr.kill_child_only(&agent_id).await;
-                    continue 'outer;
-                }
-                match stderr_capture_hint(&mgr, &agent_id, &e).await {
-                    Some(log) => tracing::warn!(
-                        agent = %agent_id,
-                        error = %e,
-                        "agent spawn failed after all retries (agent stderr captured at {})",
-                        log.display()
+                        "agent spawn failed after all retries ({hint})"
                     ),
                     None => {
                         tracing::warn!(agent = %agent_id, error = %e, "agent spawn failed after all retries");
                     }
                 }
-                handle_terminal_spawn_failure(
-                    &mgr,
-                    &agent_id,
-                    &workspace_id,
-                    &content,
-                    &options,
-                    user_persisted,
-                    &e,
-                )
+                boxed_await(|| {
+                    handle_terminal_spawn_failure(
+                        &mgr,
+                        &agent_id,
+                        &workspace_id,
+                        &content,
+                        &options,
+                        user_persisted,
+                        &e,
+                    )
+                })
                 .await;
                 // Release the in-flight slot without overwriting the Error status
                 // that handle_terminal_spawn_failure just persisted. This allows
@@ -14666,7 +16512,7 @@ async fn run_message_worker(
         // redelivery call mirrors the empty-queue exit arm below (no-op
         // unless the queue is empty and an interim-skipped idle is marked).
         if !workspace_id.is_chief() {
-            match mgr.services.store.get_workspace(&workspace_id).await {
+            match boxed_await(|| mgr.services.store.get_workspace(&workspace_id)).await {
                 Ok(ws) if ws.archived => {
                     tracing::debug!(
                         agent = %agent_id,
@@ -14686,10 +16532,12 @@ async fn run_message_worker(
                     // the turn-end attention raise: the queue parked, the
                     // agent did not finish its work.
                     mgr.clear_worker(&agent_id);
-                    mgr.end_turn(&agent_id).await;
-                    mgr.services
-                        .redeliver_completion_after_queue_mutation(&agent_id)
-                        .await;
+                    boxed_await(|| mgr.end_turn(&agent_id)).await;
+                    boxed_await(|| {
+                        mgr.services
+                            .redeliver_completion_after_queue_mutation(&agent_id)
+                    })
+                    .await;
                     // Close the unarchive strand window (PR #1244 review): an
                     // unarchive that persisted between this gate's row read
                     // and the `end_turn` above had its drain kick bounce off
@@ -14700,9 +16548,11 @@ async fn run_message_worker(
                     // the window → drains), and an unarchive persisting after
                     // ITS row read finds the slot free, so its own kick
                     // proceeds — the window is closed from both sides.
-                    mgr.clone()
-                        .try_drain_queue(agent_id.clone(), workspace_id.clone())
-                        .await;
+                    boxed_await(|| {
+                        mgr.clone()
+                            .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                    })
+                    .await;
                     return;
                 }
                 Ok(_) => {}
@@ -14721,9 +16571,7 @@ async fn run_message_worker(
         // already-running provider turn above. Removal either sweeps first or
         // waits for this instruction to become admitted work.
         let instruction_authority = mgr.services.human_instruction_authority.read().await;
-        if mgr
-            .services
-            .discard_revoked_instructions(&agent_id)
+        if boxed_await(|| mgr.services.discard_revoked_instructions(&agent_id))
             .await
             .is_err()
         {
@@ -14742,7 +16590,11 @@ async fn run_message_worker(
                 .dequeue_ready_batch_draining(&agent_id, false, 2)
             {
                 mgr.clear_turn_settled(&agent_id);
-                match prepare_flush_turn(&mgr, &agent_id, &workspace_id, batch, draining).await {
+                match boxed_await(|| {
+                    prepare_flush_turn(&mgr, &agent_id, &workspace_id, batch, draining)
+                })
+                .await
+                {
                     FlushPrep::Turn {
                         content: c,
                         options: o,
@@ -14767,27 +16619,34 @@ async fn run_message_worker(
             // Durable shrink now; the shrunk `agent:queue:updated` is
             // published only after the user row below is persisted (§6.5
             // drain ordering).
-            mgr.services.persist_queue_snapshot(&agent_id).await;
+            boxed_await(|| mgr.services.persist_queue_snapshot(&agent_id)).await;
             // Stale-redrive check (#576) BEFORE the transcript append so the
             // annotated content reaches both the persisted user row and the
             // provider prompt. Runs before the next iteration's report clear,
             // so `completion_report_timestamp` is still visible here.
-            let stale = mgr.annotate_stale_redrive(&agent_id, &mut next).await;
+            let (worker, agent, next_mut) = (&mgr, &agent_id, &mut next);
+            let stale = boxed_await(move || worker.annotate_stale_redrive(agent, next_mut)).await;
             // Dequeue-wait note: same placement contract as the stale check.
             annotate_dequeue_wait(&mut next);
             // Identity link: same placement as the single-entry drain arm.
             stamp_queued_message_id(&mut next);
             // Delivery-time unblocked hints (monorepo#2044): resolved at
             // render time, same placement as the single-entry drain arm.
-            annotate_unblocked_hints(&mgr.services, &agent_id, std::slice::from_mut(&mut next))
-                .await;
+            let (services, agent, next_mut) =
+                (&mgr.services, &agent_id, std::slice::from_mut(&mut next));
+            boxed_await(move || annotate_unblocked_hints(services, agent, next_mut)).await;
             // Drain-start signal (monorepo#1022): covers redrives that skip
             // the user-row append below. Emitted AFTER the stale-redrive
             // annotation so the payload's `content` matches what is
             // persisted/sent to the provider.
-            mgr.services
-                .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&next))
-                .await;
+            boxed_await(|| {
+                mgr.services.publish_queue_processing(
+                    &agent_id,
+                    &workspace_id,
+                    std::slice::from_ref(&next),
+                )
+            })
+            .await;
             let next_image_blocks = next.image_blocks.clone();
             let next_file_blocks = next.file_blocks.clone();
             // A terminal-failure requeue whose user row already reached the
@@ -14799,17 +16658,19 @@ async fn run_message_worker(
             user_persisted = if next.monitor_turn.is_some() || next.persisted {
                 true
             } else {
-                persist_user(
-                    &mgr,
-                    &agent_id,
-                    &workspace_id,
-                    &next.content,
-                    next_image_blocks.as_ref(),
-                    next_file_blocks.as_ref(),
-                    next.message_metadata.as_ref(),
-                    Some(&next.turn_id),
-                    next.user_origin,
-                )
+                boxed_await(|| {
+                    persist_user(
+                        &mgr,
+                        &agent_id,
+                        &workspace_id,
+                        &next.content,
+                        next_image_blocks.as_ref(),
+                        next_file_blocks.as_ref(),
+                        next.message_metadata.as_ref(),
+                        Some(&next.turn_id),
+                        next.user_origin,
+                    )
+                })
                 .await
             };
             let queued_submission_ids = next.submission_ids();
@@ -14844,15 +16705,19 @@ async fn run_message_worker(
             // Fail closed (#547): a persist failure that survived the bounded
             // retry parks the agent in Error instead of running the turn.
             if !user_persisted {
-                handle_drain_persist_failure(&mgr, &agent_id, &workspace_id, &content, &options)
-                    .await;
+                boxed_await(|| {
+                    handle_drain_persist_failure(&mgr, &agent_id, &workspace_id, &content, &options)
+                })
+                .await;
                 mgr.release_in_flight_slot(&agent_id);
                 break 'outer;
             }
             drop(draining);
-            mgr.services
-                .publish_queue_updated_after_drain_persist(&agent_id, &workspace_id)
-                .await;
+            boxed_await(|| {
+                mgr.services
+                    .publish_queue_updated_after_drain_persist(&agent_id, &workspace_id)
+            })
+            .await;
             continue;
         }
         // Queue drained: release the slot, then re-check for a message that
@@ -14864,7 +16729,7 @@ async fn run_message_worker(
         // hands it back unchanged (`requeue_front_batch`); its draining guard
         // (§6.5 drain ordering) rides in `raced_draining` and retires the
         // entry from queue snapshots at every exit of this arm.
-        mgr.end_turn(&agent_id).await;
+        boxed_await(|| mgr.end_turn(&agent_id)).await;
         // Provisional pop (intent-hq/intent#4962): it precedes the re-claim
         // below and the lost-claim arm hands the entry back undelivered, so
         // a parked recovery-send marker on it is committed only once the
@@ -14888,13 +16753,15 @@ async fn run_message_worker(
             // interleaving, and the delivery pass's own post-skip re-check
             // covers the complementary ordering (marker recorded after this
             // hook ran ⇒ that re-check observes the released slot).
-            mgr.services
-                .redeliver_completion_after_queue_mutation(&agent_id)
-                .await;
+            boxed_await(|| {
+                mgr.services
+                    .redeliver_completion_after_queue_mutation(&agent_id)
+            })
+            .await;
             break 'outer;
         }
         if let TryBeginOutcome::Started(next_admission) =
-            mgr.try_begin_outcome(&agent_id, &workspace_id, false).await
+            boxed_await(|| mgr.try_begin_outcome(&agent_id, &workspace_id, false)).await
         {
             admission = next_admission;
             // Archived re-check on the raced pop (intent-hq/monorepo#2513):
@@ -14921,7 +16788,7 @@ async fn run_message_worker(
             // error, matching the auto-unarchive's own error path (turn
             // proceeds, workspace stays as-is).
             if !workspace_id.is_chief() {
-                match mgr.services.store.get_workspace(&workspace_id).await {
+                match boxed_await(|| mgr.services.store.get_workspace(&workspace_id)).await {
                     Ok(ws) if ws.archived => {
                         tracing::debug!(
                             agent = %agent_id,
@@ -14933,11 +16800,13 @@ async fn run_message_worker(
                         // same teardown order and rationale as the
                         // pre-release archived arm above.
                         mgr.clear_worker(&agent_id);
-                        mgr.end_turn(&agent_id).await;
+                        boxed_await(|| mgr.end_turn(&agent_id)).await;
                         drop(instruction_authority);
-                        mgr.clone()
-                            .try_drain_queue(agent_id.clone(), workspace_id.clone())
-                            .await;
+                        boxed_await(|| {
+                            mgr.clone()
+                                .try_drain_queue(agent_id.clone(), workspace_id.clone())
+                        })
+                        .await;
                         return;
                     }
                     Ok(_) => {}
@@ -14961,7 +16830,11 @@ async fn run_message_worker(
             if let Some((mut batch, extra_draining)) = extra_batch {
                 batch.insert(0, next);
                 draining.merge(extra_draining);
-                match prepare_flush_turn(&mgr, &agent_id, &workspace_id, batch, draining).await {
+                match boxed_await(|| {
+                    prepare_flush_turn(&mgr, &agent_id, &workspace_id, batch, draining)
+                })
+                .await
+                {
                     FlushPrep::Turn {
                         content: c,
                         options: o,
@@ -14983,25 +16856,32 @@ async fn run_message_worker(
             // Durable shrink now; the shrunk `agent:queue:updated` is
             // published only after the user row below is persisted (§6.5
             // drain ordering).
-            mgr.services.persist_queue_snapshot(&agent_id).await;
+            boxed_await(|| mgr.services.persist_queue_snapshot(&agent_id)).await;
             // Stale-redrive check (#576): same contract as the pre-release
             // drain arm. Runs only after the slot is re-claimed so a message
             // handed back via `requeue_front` below is never annotated here.
-            let stale = mgr.annotate_stale_redrive(&agent_id, &mut next).await;
+            let (worker, agent, next_mut) = (&mgr, &agent_id, &mut next);
+            let stale = boxed_await(move || worker.annotate_stale_redrive(agent, next_mut)).await;
             // Dequeue-wait note: same placement contract as the stale check.
             annotate_dequeue_wait(&mut next);
             // Identity link: same contract as the pre-release drain arm.
             stamp_queued_message_id(&mut next);
             // Delivery-time unblocked hints (monorepo#2044): same contract
             // as the pre-release drain arm.
-            annotate_unblocked_hints(&mgr.services, &agent_id, std::slice::from_mut(&mut next))
-                .await;
+            let (services, agent, next_mut) =
+                (&mgr.services, &agent_id, std::slice::from_mut(&mut next));
+            boxed_await(move || annotate_unblocked_hints(services, agent, next_mut)).await;
             // Drain-start signal (monorepo#1022): same contract as the
             // pre-release drain arm — emitted AFTER the stale-redrive
             // annotation so the payload's `content` matches the turn.
-            mgr.services
-                .publish_queue_processing(&agent_id, &workspace_id, std::slice::from_ref(&next))
-                .await;
+            boxed_await(|| {
+                mgr.services.publish_queue_processing(
+                    &agent_id,
+                    &workspace_id,
+                    std::slice::from_ref(&next),
+                )
+            })
+            .await;
             let next_image_blocks = next.image_blocks.clone();
             let next_file_blocks = next.file_blocks.clone();
             // A stale or already-persisted (requeued) entry replays an
@@ -15010,17 +16890,19 @@ async fn run_message_worker(
             user_persisted = if next.monitor_turn.is_some() || next.persisted {
                 true
             } else {
-                persist_user(
-                    &mgr,
-                    &agent_id,
-                    &workspace_id,
-                    &next.content,
-                    next_image_blocks.as_ref(),
-                    next_file_blocks.as_ref(),
-                    next.message_metadata.as_ref(),
-                    Some(&next.turn_id),
-                    next.user_origin,
-                )
+                boxed_await(|| {
+                    persist_user(
+                        &mgr,
+                        &agent_id,
+                        &workspace_id,
+                        &next.content,
+                        next_image_blocks.as_ref(),
+                        next_file_blocks.as_ref(),
+                        next.message_metadata.as_ref(),
+                        Some(&next.turn_id),
+                        next.user_origin,
+                    )
+                })
                 .await
             };
             let queued_submission_ids = next.submission_ids();
@@ -15053,15 +16935,19 @@ async fn run_message_worker(
             silent_redrive_used = false;
             // Fail closed (#547): same contract as the pre-release drain arm.
             if !user_persisted {
-                handle_drain_persist_failure(&mgr, &agent_id, &workspace_id, &content, &options)
-                    .await;
+                boxed_await(|| {
+                    handle_drain_persist_failure(&mgr, &agent_id, &workspace_id, &content, &options)
+                })
+                .await;
                 mgr.release_in_flight_slot(&agent_id);
                 break 'outer;
             }
             drop(draining);
-            mgr.services
-                .publish_queue_updated_after_drain_persist(&agent_id, &workspace_id)
-                .await;
+            boxed_await(|| {
+                mgr.services
+                    .publish_queue_updated_after_drain_persist(&agent_id, &workspace_id)
+            })
+            .await;
             continue 'outer;
         }
         // A concurrent send won the slot; hand the message(s) back to it in
@@ -15088,18 +16974,18 @@ async fn run_message_worker(
     // runs AFTER `clear_worker` so the worker it spawns is not deregistered
     // by this exit. A no-op on every other exit (marker absent, entry
     // already drained, slot re-claimed by a concurrent send).
-    mgr.redrive_parked_recovery_send(&agent_id, &workspace_id)
-        .await;
+    boxed_await(|| mgr.redrive_parked_recovery_send(&agent_id, &workspace_id)).await;
     // The agent finished its work (queue drained, slot released): raise the
     // server-owned `attention` blue dot so every client surfaces it (§9.9) —
     // but only for TOP-LEVEL FOREGROUND agents (monorepo#1781): a delegated
     // child or background agent's completion is surfaced to its
     // parent/coordinator, not the user.
-    if should_raise_turn_end_unread(&mgr.services, &agent_id).await {
-        if let Err(e) = mgr
-            .services
-            .raise_attention(&workspace_id, WorkspaceAttention::Unread)
-            .await
+    if boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await {
+        if let Err(e) = boxed_await(|| {
+            mgr.services
+                .raise_attention(&workspace_id, WorkspaceAttention::Unread)
+        })
+        .await
         {
             tracing::warn!(agent = %agent_id, error = %e, "failed to raise attention");
         }
@@ -15431,12 +17317,14 @@ async fn persist_user(
             pause.resume.notified().await;
         }
     }
-    if let Some(id) = crate::script_monitor::wake_id(message_metadata) {
+    if let Some(id) = crate::feature_ports::wake_id(message_metadata) {
         // A suppressed wake is successfully discarded, not a failed user send.
         // The worker independently fences delivery before starting a turn.
         match mgr
             .services
-            .script_monitor_delivery_allowed(agent_id, message_metadata)
+            .ports
+            .runtime()
+            .script_monitor_delivery_allowed(&mgr.services, agent_id, message_metadata)
             .await
         {
             Ok(true) => {}
@@ -15482,8 +17370,7 @@ async fn persist_user(
     // Bounded retry (#547): initial attempt + one retry per backoff delay.
     let backoff = persist_retry_backoff_ms();
     let mut attempt = 0usize;
-    let message_id =
-        crate::script_monitor::wake_id(message_metadata).unwrap_or_else(new_message_id);
+    let message_id = crate::feature_ports::wake_id(message_metadata).unwrap_or_else(new_message_id);
     let message = loop {
         match mgr
             .services
@@ -15500,7 +17387,7 @@ async fn persist_user(
             .await
         {
             Ok(message) => {
-                if let Some(id) = crate::script_monitor::wake_id(message_metadata) {
+                if let Some(id) = crate::feature_ports::wake_id(message_metadata) {
                     mgr.services.commit_queue_history(agent_id, &id);
                 }
 
@@ -15515,10 +17402,16 @@ async fn persist_user(
                 break message;
             }
             Err(e) => {
-                if let Some(id) = crate::script_monitor::wake_id(message_metadata) {
+                if let Some(id) = crate::feature_ports::wake_id(message_metadata) {
                     if matches!(
                         mgr.services
-                            .script_monitor_delivery_allowed(agent_id, message_metadata)
+                            .ports
+                            .runtime()
+                            .script_monitor_delivery_allowed(
+                                &mgr.services,
+                                agent_id,
+                                message_metadata
+                            )
                             .await,
                         Ok(false)
                     ) {
@@ -15735,36 +17628,6 @@ fn persist_retry_backoff_ms() -> Vec<u64> {
     )
 }
 
-fn antigravity_setup_error(method: &str, error: &intent_acp::AcpError, rejection: String) -> Error {
-    use intent_acp::AcpError;
-    // Do not forward provider-controlled error text into logs, public errors,
-    // or the string-based spawn retry classifier.
-    match error {
-        AcpError::Timeout(_) => Error::Internal(format!(
-            "Antigravity {method} timed out; no prompt was sent"
-        )),
-        AcpError::Transport(_) => Error::Internal(format!(
-            "Antigravity setup transport closed: {method}; no prompt was sent"
-        )),
-        // The local ACP reader emits this exact sentinel when stdout closes.
-        AcpError::Rpc(rpc)
-            if rpc.code == 0 && rpc.message == "agent stdout closed" && rpc.data.is_none() =>
-        {
-            Error::Internal(format!(
-                "Antigravity {method}: agent stdout closed; no prompt was sent"
-            ))
-        }
-        AcpError::Auth(_) => crate::host_execution::ai_authorization_error(
-            Error::InvalidParams(crate::provider_auth::not_authenticated_message(
-                "antigravity",
-            )),
-            "antigravity",
-            intent_core::execution::ExecutionAuthorizationReason::Rejected,
-        ),
-        _ => Error::InvalidParams(rejection),
-    }
-}
-
 /// Classify whether an error from `ensure_started` is retryable. Retryable
 /// errors include session/new or session/load timeouts and handshake failures
 /// (e.g., "agent stdout closed" when the child dies immediately). Non-retryable
@@ -15788,7 +17651,6 @@ fn is_retryable_spawn_error(err: &Error) -> bool {
         || msg.contains("handshake failed")
         || msg.contains("agent stdout closed")
         || msg.contains("timed out")
-        || msg.starts_with("internal error: Antigravity setup transport closed:")
     {
         return true;
     }
@@ -15849,7 +17711,7 @@ async fn retry_spawn_owned(
         // Boxed: the turn-start future (spawn, session open, identity
         // repairs) is large; inlining it into the turn worker's future
         // overflows the stack on deep send/interrupt paths.
-        match Box::pin(mgr.ensure_started_owned(agent_id, workspace_id)).await {
+        match boxed_await(|| mgr.ensure_started_owned(agent_id, workspace_id)).await {
             Ok(session_id) => return Ok(session_id),
             Err(e) => {
                 let retryable = is_retryable_spawn_error(&e);
@@ -15867,24 +17729,24 @@ async fn retry_spawn_owned(
                 let will_retry = retryable
                     && attempt < MAX_SPAWN_ATTEMPTS
                     && !(intent_acp::message_is_quota_exceeded(&error_msg)
-                        && mgr
-                            .services
-                            .has_quota_failover_candidate(agent_id, attempted.as_deref())
-                            .await);
+                        && boxed_await(|| {
+                            mgr.services
+                                .has_quota_failover_candidate(agent_id, attempted.as_deref())
+                        })
+                        .await);
                 let captured = if will_retry {
-                    stderr_capture_hint(mgr, agent_id, &e).await
+                    boxed_await(|| stderr_capture_hint(mgr, agent_id, &e)).await
                 } else {
                     None
                 };
-                if let Some(log) = captured {
+                if let Some(hint) = captured {
                     tracing::warn!(
                         agent = %agent_id,
                         attempt = attempt,
                         max = MAX_SPAWN_ATTEMPTS,
                         retryable = retryable,
                         error = %e,
-                        "agent spawn attempt failed (agent stderr captured at {})",
-                        log.display()
+                        "agent spawn attempt failed ({hint})"
                     );
                 } else {
                     tracing::warn!(
@@ -15908,7 +17770,7 @@ async fn retry_spawn_owned(
                 // (narrower than full stop() — only kills child/handle, no
                 // worker/busy-flag touch). A no-op when the hint above
                 // already swept it.
-                mgr.kill_child_only(agent_id).await;
+                boxed_await(|| mgr.kill_child_only(agent_id)).await;
 
                 // Publish retry status hint with the actual failure kind
                 let retry_num = attempt;
@@ -15925,15 +17787,16 @@ async fn retry_spawn_owned(
                     retry_num + 1,
                     MAX_SPAWN_ATTEMPTS
                 );
-                mgr.services
-                    .publish_status_event(
+                boxed_await(|| {
+                    mgr.services.publish_status_event(
                         workspace_id,
                         agent_id,
                         "spawn-retry",
                         &message,
                         "warning",
                     )
-                    .await;
+                })
+                .await;
 
                 // Backoff before retry — jittered unless the env override
                 // pinned exact delays.
@@ -16329,6 +18192,15 @@ async fn publish_error_status_and_requeue(
     persisted: bool,
     error: PersistedTerminalError,
 ) {
+    mgr.clear_discussion_turn(agent_id, options);
+    if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
+        mgr.services
+            .settle_discussion_options(options, "failed", Some(&error.error_text))
+            .await;
+        publish_terminal_error_status_via_services(&mgr.services, agent_id, workspace_id, &error)
+            .await;
+        return;
+    }
     publish_terminal_error_status_via_services(&mgr.services, agent_id, workspace_id, &error).await;
     let PersistedTerminalError {
         error_text,
@@ -16826,11 +18698,16 @@ fn is_benign_turn_error(err: &Error) -> bool {
 /// same per-agent dir from turning a silent child into a misleading "stderr
 /// captured at …" claim; a child that never wrote stderr gets the plain WARN
 /// instead.
+///
+/// intent-hq/intent#8145 follow-up: when the settle bound expires after this
+/// child forwarded stderr lines but before the background writer created the
+/// capture file (slow disk), the dir is still named, marked as possibly still
+/// saving — see [`StderrCaptureHint::decide`].
 async fn stderr_capture_hint(
     mgr: &AgentManager,
     agent_id: &AgentId,
     err: &Error,
-) -> Option<std::path::PathBuf> {
+) -> Option<StderrCaptureHint> {
     if !matches!(err, Error::Internal(msg) if msg.contains("agent stdout closed")) {
         return None;
     }
@@ -16855,10 +18732,59 @@ async fn stderr_capture_hint(
     // `handle_terminal_turn_failure`'s own later `kill_child_only` degrades
     // to a no-op (the handle is already gone).
     mgr.kill_child_only(agent_id).await;
-    connection
-        .await_stderr_settled(stderr_settle_timeout())
-        .await;
-    (connection.stderr_captured() && stderr_capture_dir_populated(&dir)).then_some(dir)
+    StderrCaptureHint::after_settle(&connection, dir).await
+}
+
+/// The "agent stderr captured at …" clause of a child-death WARN
+/// (monorepo#3570). `still_saving` marks a capture whose settle bound expired
+/// after this child forwarded stderr lines but before the capture file
+/// existed: the dir is named rather than hidden (intent-hq/intent#8145
+/// follow-up), but it may not hold the lines yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StderrCaptureHint {
+    dir: std::path::PathBuf,
+    still_saving: bool,
+}
+
+impl StderrCaptureHint {
+    /// Bounded-await `connection`'s stderr settle (no extra latency beyond
+    /// [`stderr_settle_timeout`]), then decide the hint for `dir`.
+    async fn after_settle(connection: &Connection, dir: std::path::PathBuf) -> Option<Self> {
+        let settled = connection
+            .await_stderr_settled(stderr_settle_timeout())
+            .await;
+        let still_saving = Self::decide(
+            settled,
+            connection.stderr_captured(),
+            stderr_capture_dir_populated(&dir),
+        )?;
+        Some(Self { dir, still_saving })
+    }
+
+    /// `None` = claim nothing; `Some(still_saving)` = name the dir.
+    /// - No stderr from THIS child → nothing (stale files never count).
+    /// - A capture file exists → named, unchanged wording (settled or not).
+    /// - No capture file, settled (EOF + flush done) → nothing: the capture
+    ///   itself failed.
+    /// - No capture file, bound expired → named, marked still saving (the
+    ///   background writer may not have created the file yet).
+    fn decide(settled: bool, captured: bool, populated: bool) -> Option<bool> {
+        match (captured, populated, settled) {
+            (false, _, _) | (true, false, true) => None,
+            (true, true, _) => Some(false),
+            (true, false, false) => Some(true),
+        }
+    }
+}
+
+impl std::fmt::Display for StderrCaptureHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "agent stderr captured at {}", self.dir.display())?;
+        if self.still_saving {
+            f.write_str("; capture may still be saving")?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether the stderr capture dir exists and holds at least one entry —
@@ -16928,6 +18854,13 @@ mod first_attempt_stderr_hint_tests {
         let tmp = crate::tests::test_tempdir("intentd-first-attempt-hint-");
         let attempt_file = tmp.path().join("attempts.txt");
         let attempt_file = attempt_file.to_string_lossy().into_owned();
+        // intent-hq/intent#8145: the hint names the dir only if the capture
+        // file exists when the settle wait ends. The production 2s bound is a
+        // diagnostic budget; on a loaded runner the capture can land after it
+        // and the WARN underclaims. Stretch it like any other hang guard.
+        let settle_ms = intentd_test_support::test_timeout(Duration::from_secs(10))
+            .as_millis()
+            .to_string();
         let _env = EnvGuard::apply(&[
             ("MOCK_AGENT_SCRIPT_PATH", Some(script.as_str())),
             (
@@ -16936,6 +18869,7 @@ mod first_attempt_stderr_hint_tests {
             ),
             ("MOCK_AGENT_ATTEMPT_FILE", Some(attempt_file.as_str())),
             ("INTENTD_SPAWN_RETRY_BACKOFF_MS", Some("0,0")),
+            ("INTENTD_STDERR_SETTLE_TIMEOUT_MS", Some(settle_ms.as_str())),
         ]);
         let (mgr, _seeded, _db) = manager_with(None, None).await;
         let log_root = tmp.path().join("agent-logs");
@@ -17043,7 +18977,10 @@ mod first_attempt_stderr_hint_tests {
         drop(stderr_w);
         assert_eq!(
             stderr_capture_hint(&mgr, &agent_id, &err).await,
-            Some(dir.clone()),
+            Some(StderrCaptureHint {
+                dir: dir.clone(),
+                still_saving: false,
+            }),
             "child that wrote stderr names its capture dir"
         );
 
@@ -17061,6 +18998,230 @@ mod first_attempt_stderr_hint_tests {
             "a non-child-death error never carries the hint"
         );
         mgr.kill_child_only(&agent_id).await;
+    }
+
+    /// intent-hq/intent#8145 mechanism: the hint is dropped exactly when the
+    /// settle bound expires before this child's stderr reaches the capture
+    /// file, and a bound that outlasts the same schedule names the dir. A
+    /// late EOF alone does not drop it (once a line is on disk the dir is
+    /// named even if settle times out), so the schedule delays the line
+    /// itself — the same observable state as a capture-file create/flush
+    /// starved past the bound on a loaded runner.
+    #[tokio::test]
+    async fn hint_is_dropped_iff_capture_lands_after_the_bound() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // fixed-deadline: allow — a schedule, not a wait: the stderr line
+        // lands this long into the long bound's wait.
+        const LATE_LINE_DELAY: Duration = Duration::from_secs(1);
+        let tmp = crate::tests::test_tempdir("intentd-late-settle-hint-");
+        let log_root = tmp.path().join("agent-logs");
+        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let mgr = mgr.with_agent_log_root(log_root.clone());
+        let agent_id = AgentId::from("agent-late-settle");
+        let dir = log_root.join(&agent_id.0);
+        let err = Error::Internal(STDOUT_CLOSED.to_string());
+
+        // `line_after_hint`: the line is written only once the hint has
+        // returned (the bound certainly expired first); otherwise it lands
+        // LATE_LINE_DELAY into the hint's wait.
+        let run = |bound_ms: String, line_after_hint: bool| {
+            let mgr = &mgr;
+            let agent_id = &agent_id;
+            let dir = dir.clone();
+            let err = &err;
+            async move {
+                let _env = EnvGuard::apply(&[(
+                    "INTENTD_STDERR_SETTLE_TIMEOUT_MS",
+                    Some(bound_ms.as_str()),
+                )]);
+                let (c2a_client, _c2a_agent) = tokio::io::duplex(4096);
+                let (_a2c_agent, a2c_client) = tokio::io::duplex(4096);
+                let (mut stderr_w, stderr_r) = tokio::io::duplex(4096);
+                let hooks = ConnectionHooks {
+                    stderr_log_dir: Some(dir),
+                    ..ConnectionHooks::default()
+                };
+                let conn = Arc::new(Connection::new(
+                    c2a_client,
+                    a2c_client,
+                    Some(Box::new(stderr_r)),
+                    hooks,
+                ));
+                install_handle_with_connection(mgr, agent_id, None, conn);
+                // Same-task concurrency (no spawn): the writer and the hint
+                // are polled together.
+                let (hint_done_tx, hint_done_rx) = tokio::sync::oneshot::channel::<()>();
+                let writer = async move {
+                    if line_after_hint {
+                        let _ = hint_done_rx.await;
+                    } else {
+                        tokio::time::sleep(LATE_LINE_DELAY).await;
+                    }
+                    stderr_w.write_all(b"dying words\n").await.unwrap();
+                    stderr_w.flush().await.unwrap();
+                    drop(stderr_w);
+                };
+                let hint = async {
+                    let hint = stderr_capture_hint(mgr, agent_id, err).await;
+                    let _ = hint_done_tx.send(());
+                    hint
+                };
+                let (hint, ()) = tokio::join!(hint, writer);
+                hint
+            }
+        };
+
+        // fixed-deadline: allow — any bound works: the line is withheld
+        // until the hint returns.
+        let short = run("200".to_string(), true).await;
+        assert!(
+            short.is_none(),
+            "a bound that expires before the capture lands drops the hint: {short:?}"
+        );
+        let long_ms = intentd_test_support::test_timeout(Duration::from_secs(10))
+            .as_millis()
+            .to_string();
+        assert_eq!(
+            run(long_ms, false).await,
+            Some(StderrCaptureHint {
+                dir: dir.clone(),
+                still_saving: false,
+            }),
+            "a bound that outlasts the same capture schedule names the dir"
+        );
+    }
+
+    /// intent-hq/intent#8145 follow-up (option a): this child forwarded a
+    /// stderr line, but the settle bound expires before the capture file
+    /// exists. The dir is still named, marked as possibly still saving,
+    /// instead of being dropped. "File not created yet" is pinned
+    /// deterministically by a capture dir whose parent is a regular file
+    /// (creation never lands) and stderr held open past the bound (no EOF,
+    /// so settle times out). The same shape with no stderr line claims
+    /// nothing.
+    #[tokio::test]
+    async fn forwarded_stderr_without_capture_file_names_dir_as_still_saving() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let tmp = crate::tests::test_tempdir("intentd-still-saving-hint-");
+        let log_root = tmp.path().join("agent-logs");
+        std::fs::write(&log_root, "not a dir\n").unwrap();
+        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let mgr = mgr.with_agent_log_root(log_root.clone());
+        let agent_id = AgentId::from("agent-still-saving");
+        let dir = log_root.join(&agent_id.0);
+        let err = Error::Internal(STDOUT_CLOSED.to_string());
+        // fixed-deadline: allow — the bound must expire: stderr stays open.
+        let _env = EnvGuard::apply(&[("INTENTD_STDERR_SETTLE_TIMEOUT_MS", Some("200"))]);
+
+        let connect = || {
+            let (c2a_client, c2a_agent) = tokio::io::duplex(4096);
+            let (a2c_agent, a2c_client) = tokio::io::duplex(4096);
+            let (stderr_w, stderr_r) = tokio::io::duplex(4096);
+            let hooks = ConnectionHooks {
+                stderr_log_dir: Some(dir.clone()),
+                ..ConnectionHooks::default()
+            };
+            let conn = Arc::new(Connection::new(
+                c2a_client,
+                a2c_client,
+                Some(Box::new(stderr_r)),
+                hooks,
+            ));
+            (conn, stderr_w, (c2a_agent, a2c_agent))
+        };
+
+        // No stderr line, stderr held open past the bound → no claim.
+        let (conn, stderr_w, _ends) = connect();
+        install_handle_with_connection(&mgr, &agent_id, None, conn);
+        assert!(
+            stderr_capture_hint(&mgr, &agent_id, &err).await.is_none(),
+            "a child that forwarded no stderr claims nothing when the bound expires"
+        );
+        drop(stderr_w);
+
+        // A forwarded line, no capture file, bound expires → still named.
+        let (conn, mut stderr_w, _ends) = connect();
+        install_handle_with_connection(&mgr, &agent_id, None, Arc::clone(&conn));
+        stderr_w.write_all(b"dying words\n").await.unwrap();
+        stderr_w.flush().await.unwrap();
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            async {
+                while !conn.stderr_captured() {
+                    tokio::task::yield_now().await;
+                }
+            },
+        )
+        .await
+        .expect("the stderr drain forwards the line to the capture writer");
+        drop(conn);
+        let hint = stderr_capture_hint(&mgr, &agent_id, &err).await;
+        assert!(
+            !stderr_capture_dir_populated(&dir),
+            "the capture file must not exist for this case"
+        );
+        assert_eq!(
+            hint,
+            Some(StderrCaptureHint {
+                dir: dir.clone(),
+                still_saving: true,
+            }),
+            "forwarded stderr with no capture file yet still names the dir"
+        );
+        let rendered = hint.unwrap().to_string();
+        assert_eq!(
+            rendered,
+            format!(
+                "agent stderr captured at {}; capture may still be saving",
+                dir.display()
+            )
+        );
+        drop(stderr_w);
+    }
+}
+
+#[cfg(test)]
+mod stderr_capture_hint_decision_tests {
+    use super::StderrCaptureHint;
+
+    #[test]
+    fn decision_table() {
+        let d = StderrCaptureHint::decide;
+        // No stderr from this child: never claimed, settled or not.
+        assert_eq!(d(true, false, true), None);
+        assert_eq!(d(false, false, true), None);
+        assert_eq!(d(false, false, false), None);
+        assert_eq!(d(true, false, false), None);
+        // Capture file exists: named with today's wording, settled or not.
+        assert_eq!(d(true, true, true), Some(false));
+        assert_eq!(d(false, true, true), Some(false));
+        // No capture file after a full flush: the capture failed, no claim.
+        assert_eq!(d(true, true, false), None);
+        // No capture file yet and the bound expired: named, still saving.
+        assert_eq!(d(false, true, false), Some(true));
+    }
+
+    #[test]
+    fn display_marks_still_saving_only_when_set() {
+        let dir = std::path::PathBuf::from("/tmp/agent-logs/a1");
+        let done = StderrCaptureHint {
+            dir: dir.clone(),
+            still_saving: false,
+        };
+        assert_eq!(
+            done.to_string(),
+            "agent stderr captured at /tmp/agent-logs/a1"
+        );
+        let saving = StderrCaptureHint {
+            dir,
+            still_saving: true,
+        };
+        assert_eq!(
+            saving.to_string(),
+            "agent stderr captured at /tmp/agent-logs/a1; capture may still be saving"
+        );
     }
 }
 
@@ -17114,6 +19275,33 @@ fn pre_output_transport_failure(err: &Error) -> bool {
         err,
         Error::Internal(msg)
             if msg.starts_with(crate::agent_session::PROMPT_PRE_OUTPUT_TRANSPORT_PREFIX)
+    )
+}
+
+/// The level to log a silent redrive at: INFO when the machine started again
+/// from its disk (expected, the relaunch reloads the session), WARN otherwise.
+/// The reason ends the error chain, so a provider message that only quotes it
+/// keeps WARN.
+fn silent_redrive_log_level(err: &Error) -> tracing::Level {
+    match err {
+        Error::Internal(msg)
+            if msg.ends_with(intent_core::node_link::DISK_RESUME_TRANSPORT_CLOSED) =>
+        {
+            tracing::Level::INFO
+        }
+        _ => tracing::Level::WARN,
+    }
+}
+
+/// Whether a `run_turn` error carries the spurious-cancel marker from
+/// `run_prompt_turn` ([`crate::agent_session::PROMPT_SPURIOUS_CANCEL_PREFIX`]):
+/// a stale daemon cancel ended the prompt before any output, and the worker
+/// should redrive it once.
+fn spurious_cancel_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Internal(msg)
+            if msg.starts_with(crate::agent_session::PROMPT_SPURIOUS_CANCEL_PREFIX)
     )
 }
 
@@ -17207,6 +19395,7 @@ async fn handle_terminal_turn_failure(
     persisted: bool,
     error: &Error,
 ) {
+    mgr.services.desktop_terminate_agent(agent_id).await;
     // Tear down the (likely dead) child so the retry path spawns fresh. Safe
     // from within the worker: only kills child/handle, no worker/busy touch.
     mgr.kill_child_only(agent_id).await;
@@ -18085,7 +20274,7 @@ mod role_reminder_tests {
 
     use super::*;
     use crate::events::EventBus;
-    use intent_core::{AgentStatus, Workspace, WorkspaceActivity, WorkspaceStatus};
+    use intent_core::Workspace;
     use intent_store::Store;
 
     /// Seed a hermetic specialists dir under temp with one `<id>.md`. Keep the
@@ -18102,49 +20291,9 @@ mod role_reminder_tests {
             id: id.clone(),
             title: "WS".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts,
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         }
     }
 
@@ -18155,50 +20304,15 @@ mod role_reminder_tests {
     ) -> AgentSession {
         let ts = now_iso();
         AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: agent_id.clone(),
             workspace_id: workspace_id.clone(),
-            parent_agent_id: None,
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Builder".to_string(),
             name_explicitly_set: true,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
-            system_prompt: None,
             specialist: specialist.map(str::to_string),
-            status: AgentStatus::Pending,
             is_active: true,
-            messages: Vec::new(),
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
             created_at: ts.clone(),
             updated_at: ts,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         }
     }
 
@@ -18213,7 +20327,7 @@ mod role_reminder_tests {
         let path = db_dir.path().join("store.db");
         let store = Store::open(&path).await.expect("open store");
         let bus = EventBus::new(store.clone());
-        let services = Services::new(store.clone())
+        let services = Services::new_isolated(store.clone())
             .with_event_bus(bus.clone())
             .with_specialist_dirs(
                 specialists_dir,
@@ -18251,7 +20365,7 @@ mod role_reminder_tests {
         let mut session = mgr
             .services
             .store
-            .get_agent_session(agent_id)
+            .get_agent_session_with_transcript(agent_id)
             .await
             .expect("session");
         session.name = name.to_string();
@@ -18316,7 +20430,7 @@ mod role_reminder_tests {
             let mut session = mgr
                 .services
                 .store
-                .get_agent_session(&agent_id)
+                .get_agent_session_with_transcript(&agent_id)
                 .await
                 .expect("session");
             session.provider = Some(provider.to_string());
@@ -18359,21 +20473,21 @@ mod role_reminder_tests {
 
     #[tokio::test]
     async fn specialist_placeholder_naming_instruction_covers_titles_and_providers() {
-        for name in ["Implementor", "Implementor 2", "Implementor 12"] {
+        for name in ["Developer", "Developer 2", "Developer 12"] {
             for title in ["", "Existing workspace title"] {
                 for (provider, tool) in [
                     ("auggie", "workspace_api_workspace-mcp"),
                     ("opencode", "workspace-mcp_workspace_api"),
                     ("codex", "workspace_api"),
                 ] {
-                    let (mgr, agent_id, _db) = manager_with(Some("implementor"), None).await;
+                    let (mgr, agent_id, _db) = manager_with(Some("developer"), None).await;
                     let workspace_id = WorkspaceId::from("ws-1");
-                    configure_agent_name(&mgr, &agent_id, name, false, Some("implementor")).await;
+                    configure_agent_name(&mgr, &agent_id, name, false, Some("developer")).await;
                     set_workspace_title(&mgr, &workspace_id, title).await;
                     let mut session = mgr
                         .services
                         .store
-                        .get_agent_session(&agent_id)
+                        .get_agent_session_with_transcript(&agent_id)
                         .await
                         .unwrap();
                     session.provider = Some(provider.to_string());
@@ -18405,11 +20519,11 @@ mod role_reminder_tests {
     async fn explicit_and_task_names_do_not_receive_agent_naming_instruction() {
         for (name, explicitly_set, specialist) in [
             ("User Choice", true, None),
-            ("Implementor", true, Some("implementor")),
-            ("Implementor 2", true, Some("implementor")),
-            ("Fix the sidebar", false, Some("implementor")),
-            ("Implementor for authentication", false, Some("implementor")),
-            ("Implementor 0", false, Some("implementor")),
+            ("Developer", true, Some("developer")),
+            ("Developer 2", true, Some("developer")),
+            ("Fix the sidebar", false, Some("developer")),
+            ("Developer for authentication", false, Some("developer")),
+            ("Developer 0", false, Some("developer")),
             ("Fix the sidebar", false, None),
         ] {
             let (mgr, agent_id, _db) = manager_with(specialist, None).await;
@@ -18437,7 +20551,7 @@ mod role_reminder_tests {
         let mut session = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         session.metadata = Some(serde_json::json!({"specialistName": "Custom Builder"}));
@@ -18493,8 +20607,8 @@ mod role_reminder_tests {
 
     #[tokio::test]
     async fn agent_naming_instruction_is_first_turn_only() {
-        let (mgr, agent_id, _db) = manager_with(Some("implementor"), None).await;
-        configure_agent_name(&mgr, &agent_id, "Implementor", false, Some("implementor")).await;
+        let (mgr, agent_id, _db) = manager_with(Some("developer"), None).await;
+        configure_agent_name(&mgr, &agent_id, "Developer", false, Some("developer")).await;
         let workspace_id = WorkspaceId::from("ws-1");
         let first = prompt_text(
             &mgr.build_turn_prompt(&agent_id, &workspace_id, "first", &TurnOptions::default())
@@ -18519,6 +20633,145 @@ mod role_reminder_tests {
         );
         assert!(!later.contains("ws.workspace.setAgentName"));
         assert!(later.ends_with("later"));
+    }
+
+    /// The first-turn check runs on every turn, so it must not read the
+    /// transcript: loading and hydrating every message of a long-lived agent
+    /// held read-pool connections for seconds per turn. A prior message whose
+    /// stored content cannot be decoded makes any full transcript read fail
+    /// (and the old check then skipped naming); the probe never decodes
+    /// content, so naming still fires.
+    #[tokio::test]
+    async fn first_turn_naming_check_does_not_read_the_transcript() {
+        let (mgr, agent_id, _db) = manager_with(Some("developer"), None).await;
+        configure_agent_name(&mgr, &agent_id, "Developer", false, Some("developer")).await;
+        let workspace_id = WorkspaceId::from("ws-1");
+        mgr.services
+            .store
+            .append_agent_message(
+                &agent_id,
+                "user",
+                &serde_json::json!([{ "type": "text", "text": "first" }]),
+                &now_iso(),
+            )
+            .await
+            .expect("user message");
+        sqlx::query("UPDATE agent_message SET content = 'not json' WHERE agent_id = ?")
+            .bind(&agent_id.0)
+            .execute(mgr.services.store.write_pool())
+            .await
+            .expect("corrupt stored content");
+        assert!(
+            mgr.services
+                .store
+                .get_agent_messages(&agent_id, None)
+                .await
+                .is_err(),
+            "fixture: a full transcript read must fail on the undecodable row"
+        );
+        let instruction = mgr
+            .build_first_turn_naming_instruction(&agent_id, &workspace_id)
+            .await
+            .expect("first turn still names the agent without reading the transcript");
+        assert!(instruction.contains("ws.workspace.setAgentName"));
+    }
+
+    /// The specialist role reminder is resolved on every turn too, so it must
+    /// use the metadata-only session lookup: `get_agent_session_with_transcript` loads and
+    /// hydrates the whole transcript, and fails on an undecodable row.
+    #[tokio::test]
+    async fn role_reminder_does_not_read_the_transcript() {
+        let (mgr, agent_id, _db) = manager_with(Some("developer"), None).await;
+        assert!(
+            mgr.services.agent_role_reminder(&agent_id).await.is_some(),
+            "fixture: the developer specialist has a role reminder"
+        );
+        mgr.services
+            .store
+            .append_agent_message(
+                &agent_id,
+                "user",
+                &serde_json::json!([{ "type": "text", "text": "first" }]),
+                &now_iso(),
+            )
+            .await
+            .expect("user message");
+        sqlx::query("UPDATE agent_message SET content = 'not json' WHERE agent_id = ?")
+            .bind(&agent_id.0)
+            .execute(mgr.services.store.write_pool())
+            .await
+            .expect("corrupt stored content");
+        assert!(
+            mgr.services
+                .store
+                .get_agent_session_with_transcript(&agent_id)
+                .await
+                .is_err(),
+            "fixture: a full session read must fail on the undecodable row"
+        );
+        assert!(
+            mgr.services.agent_role_reminder(&agent_id).await.is_some(),
+            "the role reminder resolves without reading the transcript"
+        );
+    }
+
+    /// Naming follows the persisted transcript: an `agent.editAndRegenerate`
+    /// truncation that keeps an assistant reply stays past the first turn,
+    /// and one that drops every reply is a first turn again (unchanged from
+    /// the full-transcript check this probe replaced).
+    #[tokio::test]
+    async fn first_turn_naming_follows_transcript_truncation() {
+        let (mgr, agent_id, _db) = manager_with(Some("developer"), None).await;
+        configure_agent_name(&mgr, &agent_id, "Developer", false, Some("developer")).await;
+        let workspace_id = WorkspaceId::from("ws-1");
+        let store = &mgr.services.store;
+        let text = |t: &str| serde_json::json!([{ "type": "text", "text": t }]);
+        let first = store
+            .append_agent_message(&agent_id, "user", &text("q1"), &now_iso())
+            .await
+            .unwrap();
+        assert!(mgr
+            .build_first_turn_naming_instruction(&agent_id, &workspace_id)
+            .await
+            .is_some());
+        store
+            .append_agent_message(&agent_id, "assistant", &text("a1"), &now_iso())
+            .await
+            .unwrap();
+        let second = store
+            .append_agent_message(&agent_id, "user", &text("q2"), &now_iso())
+            .await
+            .unwrap();
+        store
+            .append_agent_message(&agent_id, "assistant", &text("a2"), &now_iso())
+            .await
+            .unwrap();
+        assert!(mgr
+            .build_first_turn_naming_instruction(&agent_id, &workspace_id)
+            .await
+            .is_none());
+
+        store
+            .truncate_agent_messages_from(&agent_id, second.seq)
+            .await
+            .unwrap();
+        assert!(
+            mgr.build_first_turn_naming_instruction(&agent_id, &workspace_id)
+                .await
+                .is_none(),
+            "an earlier assistant reply survives the truncation"
+        );
+
+        store
+            .truncate_agent_messages_from(&agent_id, first.seq + 1)
+            .await
+            .unwrap();
+        assert!(
+            mgr.build_first_turn_naming_instruction(&agent_id, &workspace_id)
+                .await
+                .is_some(),
+            "no assistant reply is left, so the next turn is a first turn"
+        );
     }
 
     /// Seed an Assistant (chief) chat session alongside the default fixture.
@@ -19071,7 +21324,7 @@ mod role_reminder_tests {
         let mut s = mgr
             .services
             .store
-            .get_agent_session(agent_id)
+            .get_agent_session_with_transcript(agent_id)
             .await
             .expect("session");
         let ws = s.workspace_id.clone();
@@ -19120,6 +21373,60 @@ mod role_reminder_tests {
             !text.contains("<system>\nYou are helpful."),
             "prepend repeated on second turn: {text:?}"
         );
+    }
+
+    /// An imported session's handoff block survives an undelivered prompt:
+    /// building never clears `handoffPending`, so a retry after a failed
+    /// preparation or deferred admission rebuilds exactly one block (with
+    /// the system prompt even with no armed prepend, since the mock is a
+    /// `FirstTurnPrepend` provider), and only the post-acceptance clear ends it.
+    #[tokio::test]
+    async fn import_handoff_survives_undelivered_prompts_until_accepted() {
+        let (mgr, _first, _db) = manager_with(None, None).await;
+        let agent_id = insert_session_with_metadata(
+            &mgr,
+            "agent-imported",
+            None,
+            serde_json::json!({ "importedSession": {
+                "provider": "mock", "sourceCwd": "/src/app", "handoffPending": true
+            }}),
+        )
+        .await;
+        set_system_prompt(&mgr, &agent_id, "You are helpful.").await;
+        let build = || async {
+            prompt_text(
+                &mgr.build_turn_prompt(
+                    &agent_id,
+                    &WorkspaceId::from("ws-1"),
+                    "continue",
+                    &TurnOptions::default(),
+                )
+                .await
+                .unwrap(),
+            )
+        };
+        for attempt in 0..2 {
+            let text = build().await;
+            assert!(
+                text.starts_with("<system>\nYou are helpful.\n\n"),
+                "attempt {attempt}: {text:?}"
+            );
+            assert_eq!(
+                text.matches("<system>").count(),
+                1,
+                "attempt {attempt}: {text:?}"
+            );
+            assert!(text.contains("has been imported into Intent"), "{text:?}");
+            assert!(text.ends_with("continue"), "{text:?}");
+        }
+        // With the ordinary prepend armed too, still one block.
+        let mock = intent_providers::find_provider("mock").unwrap();
+        mgr.arm_first_turn_prepend(&agent_id, mock);
+        assert_eq!(build().await.matches("<system>").count(), 1);
+        mgr.clear_import_handoff(&agent_id).await;
+        let text = build().await;
+        assert!(!text.contains("<system>"), "{text:?}");
+        assert!(!text.contains("imported into Intent"), "{text:?}");
     }
 
     #[tokio::test]
@@ -19201,7 +21508,7 @@ mod role_reminder_tests {
             crate::SettingsRegistry::load(config_dir.path().join("config.toml"))
                 .expect("load registry"),
         );
-        let services = Services::new(store.clone())
+        let services = Services::new_isolated(store.clone())
             .with_event_bus(bus.clone())
             .with_settings_registry(registry);
         let workspace_id = WorkspaceId::from("ws-1");
@@ -19478,224 +21785,6 @@ mod role_reminder_tests {
             text, "turn",
             "captured-off session stays gated after the live setting flips back on"
         );
-    }
-
-    #[test]
-    fn antigravity_setup_errors_preserve_safe_retry_classification() {
-        use intent_acp::{AcpError, JsonRpcError};
-        for method in ["session/set_mode", "session/set_config_option"] {
-            for (error, retryable) in [
-                (AcpError::Timeout("secret-url".into()), true),
-                (AcpError::Transport("secret-url".into()), true),
-                (
-                    AcpError::Rpc(JsonRpcError {
-                        code: 0,
-                        message: "agent stdout closed".into(),
-                        data: None,
-                    }),
-                    true,
-                ),
-                (
-                    AcpError::Rpc(JsonRpcError {
-                        code: -32602,
-                        message: "secret-url timed out".into(),
-                        data: None,
-                    }),
-                    false,
-                ),
-                (
-                    AcpError::Rpc(JsonRpcError {
-                        code: -32603,
-                        message: "secret-url agent stdout closed".into(),
-                        data: None,
-                    }),
-                    false,
-                ),
-                (AcpError::Auth("secret-url".into()), false),
-                (AcpError::Protocol("secret-url timed out".into()), false),
-            ] {
-                let mapped = antigravity_setup_error(
-                    method,
-                    &error,
-                    "Selection was rejected; no prompt was sent".into(),
-                );
-                assert_eq!(is_retryable_spawn_error(&mapped), retryable, "{mapped}");
-                assert!(!mapped.to_string().contains("secret-url"));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn antigravity_mode_and_model_connection_timeouts_are_retryable() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let (mgr, agent_id, _db) = manager_with(None, None).await;
-        tokio::time::pause();
-        for stalled_method in ["session/set_mode", "session/set_config_option"] {
-            let (client_write, agent_read) = tokio::io::duplex(4096);
-            let (mut agent_write, client_read) = tokio::io::duplex(4096);
-            let responder = tokio::spawn(async move {
-                let mut lines = BufReader::new(agent_read).lines();
-                while let Some(line) = lines.next_line().await.unwrap() {
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    if request["method"] == stalled_method {
-                        // Keep stdout open: this must be a timeout, not EOF.
-                        std::future::pending::<()>().await;
-                    }
-                    let response = json!({"jsonrpc":"2.0","id":request["id"],"result":{}});
-                    agent_write
-                        .write_all(format!("{response}\n").as_bytes())
-                        .await
-                        .unwrap();
-                }
-            });
-            let conn = Connection::new(client_write, client_read, None, ConnectionHooks::default());
-            let error = mgr
-                .maybe_apply_session_model(
-                    &conn,
-                    &agent_id,
-                    intent_providers::provider_config("antigravity"),
-                    "candidate",
-                    Some("model-a"),
-                )
-                .await
-                .unwrap_err();
-            assert!(is_retryable_spawn_error(&error));
-            assert!(error
-                .to_string()
-                .contains(&format!("{stalled_method} timed out")));
-            responder.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn antigravity_session_setup_requires_default_mode_and_exact_model_ack() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let (mgr, agent_id, _db) = manager_with(None, None).await;
-        for (provider_id, model, mode_error, model_reply, succeeds, expected_calls) in [
-            (
-                "antigravity",
-                "antigravity:gemini-3.7-flash-low",
-                false,
-                json!({"configOptions":[{"id":"model","currentValue":"gemini-3.7-flash-low"}]}),
-                true,
-                2,
-            ),
-            (
-                "antigravity",
-                "gemini-3.7-flash-low",
-                false,
-                json!({"configOptions":[{"id":"model","currentValue":"different"}]}),
-                false,
-                2,
-            ),
-            (
-                "antigravity",
-                "gemini-3.7-flash-low",
-                false,
-                json!(null),
-                false,
-                2,
-            ),
-            (
-                "antigravity",
-                "gemini-3.7-flash-low",
-                false,
-                json!({}),
-                false,
-                2,
-            ),
-            (
-                "antigravity",
-                "gemini-3.7-flash-low",
-                true,
-                json!({}),
-                false,
-                1,
-            ),
-            ("antigravity", "codex:gpt-5", false, json!({}), false, 1),
-            (
-                "antigravity",
-                "antigravity:Gemini Flash",
-                false,
-                json!({}),
-                false,
-                1,
-            ),
-            (
-                "antigravity",
-                "antigravity:default",
-                false,
-                json!({}),
-                true,
-                1,
-            ),
-            (
-                "claude-code",
-                "claude-code:sonnet",
-                false,
-                json!(null),
-                true,
-                1,
-            ),
-        ] {
-            let (writer, requests) = tokio::io::duplex(4096);
-            let (mut replies, reader) = tokio::io::duplex(4096);
-            let connection = Connection::new(writer, reader, None, ConnectionHooks::default());
-            let responder = tokio::spawn(async move {
-                let mut lines = BufReader::new(requests).lines();
-                let mut calls = Vec::new();
-                for _ in 0..expected_calls {
-                    let line = lines.next_line().await.unwrap().unwrap();
-                    let call: Value = serde_json::from_str(&line).unwrap();
-                    let mode = call["method"] == "session/set_mode";
-                    let mut response = json!({"jsonrpc":"2.0", "id":call["id"]});
-                    if (mode && mode_error) || (!mode && model_reply.is_null()) {
-                        response["error"] =
-                            json!({"code":-32602,"message":"rejected: timed out secret-url"});
-                    } else {
-                        response["result"] = if mode { json!({}) } else { model_reply.clone() };
-                    }
-                    replies
-                        .write_all(format!("{response}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    calls.push(call);
-                }
-                calls
-            });
-            let outcome = tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(2)),
-                mgr.maybe_apply_session_model(
-                    &connection,
-                    &agent_id,
-                    intent_providers::find_provider(provider_id).unwrap(),
-                    "sid",
-                    Some(model),
-                ),
-            )
-            .await
-            .expect("bounded model setup");
-            assert_eq!(
-                outcome.is_ok(),
-                succeeds,
-                "{provider_id}/{model}: {outcome:?}"
-            );
-            if provider_id == "antigravity" {
-                if let Err(error) = &outcome {
-                    assert!(!is_retryable_spawn_error(error));
-                    assert!(!error.to_string().contains("secret-url"));
-                }
-            }
-            let calls = responder.await.unwrap();
-            if provider_id == "antigravity" {
-                assert_eq!(calls[0]["method"], "session/set_mode");
-                assert_eq!(calls[0]["params"]["modeId"], "default");
-                if calls.len() == 2 {
-                    assert_eq!(calls[1]["method"], "session/set_config_option");
-                    assert_eq!(calls[1]["params"]["value"], "gemini-3.7-flash-low");
-                }
-            }
-        }
     }
 
     #[test]
@@ -20008,15 +22097,16 @@ mod dead_child_respawn_tests {
                 _rules_config: None,
                 _pi_extension: None,
                 npx_launch_dir,
+                agent_tmp_dir: None,
                 preparation_guard: None,
                 cleanup_lease: None,
                 cleanup_services: None,
             }),
-            antigravity_profile: None,
             session_mcp_servers: Vec::new(),
             spawned_model: None,
             spawned_provider: "node".to_string(),
             spawned_selection: crate::agent_manager::test_selection_for_command("node"),
+            spawned_policy: PermissionPolicy::AllowAll,
             _activation: None,
             thought_level: None,
             config_options: None,
@@ -20222,7 +22312,7 @@ mod disabled_provider_rehome_tests {
             crate::SettingsRegistry::load(config_dir.path().join("config.toml"))
                 .expect("load registry"),
         );
-        let services = Services::new(store.clone())
+        let services = Services::new_isolated(store.clone())
             .with_event_bus(bus.clone())
             .with_settings_registry(registry);
         store
@@ -20262,8 +22352,11 @@ mod disabled_provider_rehome_tests {
 
     async fn drain(sub: &mut crate::events::Subscription) -> Vec<intent_core::Event> {
         let mut events = Vec::new();
-        while let Ok(Some(batch)) =
-            tokio::time::timeout(Duration::from_millis(300), sub.recv()).await
+        while let Ok(Some(batch)) = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(300)),
+            sub.recv(),
+        )
+        .await
         {
             events.extend(batch);
         }
@@ -20297,7 +22390,7 @@ mod disabled_provider_rehome_tests {
         let row = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert_eq!(
@@ -20450,7 +22543,7 @@ mod disabled_provider_rehome_tests {
         let row = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert_eq!(row.provider.as_deref(), Some("mock"));
@@ -20605,7 +22698,7 @@ mod disabled_provider_rehome_tests {
         let row = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert_eq!(row.provider.as_deref(), Some("mock"));
@@ -20631,7 +22724,7 @@ mod disabled_provider_rehome_tests {
         let stale = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         // ...and the user's newer pick landing before the re-home write.
@@ -20687,14 +22780,14 @@ mod disabled_provider_rehome_tests {
             .expect_err("disabled provider without a default must not spawn");
         assert!(
             matches!(&err, Error::InvalidParams(m)
-                if m.starts_with("session/prompt:") && m.contains("\"codex\"") && m.contains("not enabled") && m.contains("Settings > Agents")),
+                if m.starts_with("session/prompt:") && m.contains("\"codex\"") && m.contains("not enabled") && m.contains("Settings > Providers")),
             "distinct not-enabled rejection: {err:?}"
         );
         assert!(!mgr.contains(&agent_id), "no child spawned");
         let row = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert_eq!(row.provider.as_deref(), Some("codex"));
@@ -20769,7 +22862,7 @@ mod disabled_provider_rehome_tests {
         let row = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert_eq!(row.provider.as_deref(), Some("mock"));
@@ -21009,7 +23102,7 @@ mod legacy_feature_freeze_tests {
             crate::SettingsRegistry::load(config_dir.path().join("config.toml"))
                 .expect("load registry"),
         );
-        let services = Services::new(store.clone())
+        let services = Services::new_isolated(store.clone())
             .with_event_bus(bus.clone())
             .with_settings_registry(registry);
         store
@@ -21063,7 +23156,7 @@ mod legacy_feature_freeze_tests {
     async fn stored_features(mgr: &AgentManager, agent_id: &AgentId) -> Option<serde_json::Value> {
         mgr.services
             .store
-            .get_agent_session(agent_id)
+            .get_agent_session_with_transcript(agent_id)
             .await
             .expect("session exists")
             .harness_features
@@ -21099,7 +23192,7 @@ mod legacy_feature_freeze_tests {
         let session = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert!(
@@ -21157,7 +23250,7 @@ mod legacy_feature_freeze_tests {
         let session = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert!(session.harness_features.is_none(), "row stays NULL");
@@ -21167,7 +23260,7 @@ mod legacy_feature_freeze_tests {
         let session = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .unwrap();
         assert!(session.harness_features.is_none(), "row still NULL");
@@ -21226,6 +23319,165 @@ mod legacy_feature_freeze_tests {
             "a stamped row is never rewritten"
         );
         mgr.stop(&agent_id).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod transcript_free_turn_start_tests {
+    //! The turn-start path reads session metadata on every turn, so it must
+    //! never load the transcript: hydrating every message (and tool payload)
+    //! of a long-lived agent held read-pool connections for seconds per turn
+    //! and slowed concurrent RPCs. Each test corrupts a stored message so any
+    //! full transcript read fails, then drives the per-turn path.
+
+    use super::dead_child_respawn_tests::{
+        install_fake_handle, mock_agent_script, mock_env, seed_mock_session,
+    };
+    use super::role_reminder_tests::manager_with;
+    use super::*;
+
+    /// Append one user message for `agent_id`, then make its stored content
+    /// undecodable so `get_agent_messages(.., None)` and `get_agent_session_with_transcript`
+    /// fail.
+    async fn corrupt_transcript(mgr: &AgentManager, agent_id: &AgentId) {
+        mgr.services
+            .store
+            .append_agent_message(
+                agent_id,
+                "user",
+                &serde_json::json!([{ "type": "text", "text": "first" }]),
+                &now_iso(),
+            )
+            .await
+            .expect("user message");
+        sqlx::query("UPDATE agent_message SET content = 'not json' WHERE agent_id = ?")
+            .bind(&agent_id.0)
+            .execute(mgr.services.store.write_pool())
+            .await
+            .expect("corrupt stored content");
+        assert!(
+            mgr.services
+                .store
+                .get_agent_session_with_transcript(agent_id)
+                .await
+                .is_err(),
+            "fixture: a full session read must fail on the undecodable row"
+        );
+    }
+
+    /// `ensure_started` (every turn's choke point) reuses a live child
+    /// without reading the transcript.
+    #[tokio::test]
+    async fn turn_start_does_not_read_the_transcript() {
+        let script = mock_agent_script();
+        let _env = mock_env(&script);
+        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let agent_id = AgentId::from("agent-turn-start");
+        seed_mock_session(&mgr, &agent_id, "acp-live").await;
+        let _ends = install_fake_handle(&mgr, &agent_id, None);
+        corrupt_transcript(&mgr, &agent_id).await;
+
+        let acp = mgr
+            .ensure_started(&agent_id, &WorkspaceId::from("ws-1"))
+            .await
+            .expect("turn start succeeds without reading the transcript");
+        assert_eq!(acp, "acp-live");
+        mgr.stop(&agent_id).await;
+    }
+
+    /// The shared send / queue / turn-start lookup keeps every session
+    /// column (`system_prompt` included) and the retired and unknown-id
+    /// gates, but never loads the transcript.
+    #[tokio::test]
+    async fn require_agent_session_does_not_read_the_transcript() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let workspace_id = WorkspaceId::from("ws-1");
+        let mut session = mgr
+            .services
+            .store
+            .get_agent_session_without_messages(&agent_id)
+            .await
+            .unwrap();
+        session.system_prompt = Some("stored system prompt".to_string());
+        mgr.services
+            .store
+            .update_agent_session(&workspace_id, &session)
+            .await
+            .unwrap();
+        corrupt_transcript(&mgr, &agent_id).await;
+
+        let session = mgr
+            .services
+            .require_agent_session(&agent_id)
+            .await
+            .expect("lookup succeeds without reading the transcript");
+        assert_eq!(
+            session.system_prompt.as_deref(),
+            Some("stored system prompt")
+        );
+        assert!(session.messages.is_empty(), "the transcript is not loaded");
+
+        let unknown = mgr
+            .services
+            .require_agent_session(&AgentId::from("agent-missing"))
+            .await;
+        assert!(
+            matches!(unknown, Err(Error::InvalidParams(ref m)) if m.contains("unknown agent id")),
+            "{unknown:?}"
+        );
+        mgr.services
+            .store
+            .set_agent_session_retired_at(&workspace_id, &agent_id, Some(&now_iso()), &now_iso())
+            .await
+            .unwrap();
+        let retired = mgr.services.require_agent_session(&agent_id).await;
+        assert!(
+            matches!(retired, Err(Error::InvalidParams(ref m)) if m.contains("retired")),
+            "{retired:?}"
+        );
+    }
+
+    /// After a quota failover onto a resumed session, the turn body decides
+    /// between the continuation and the message with a bounded probe of the
+    /// role index, not a transcript read: an assistant row after the last
+    /// user row means the cut-short turn was partially answered.
+    #[tokio::test]
+    async fn quota_failover_continuation_does_not_read_the_transcript() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let store = &mgr.services.store;
+        let text = |t: &str| serde_json::json!([{ "type": "text", "text": t }]);
+        store
+            .append_agent_message(&agent_id, "user", &text("request"), &now_iso())
+            .await
+            .unwrap();
+        mgr.services
+            .quota_failover_replays
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone());
+        assert_eq!(
+            mgr.build_turn_body(&agent_id, "request", None).await,
+            "request",
+            "no reply after the last user row: the message is sent as is"
+        );
+        store
+            .append_agent_message(&agent_id, "assistant", &text("partial"), &now_iso())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_message SET content = 'not json' WHERE agent_id = ?")
+            .bind(&agent_id.0)
+            .execute(store.write_pool())
+            .await
+            .expect("corrupt stored content");
+        assert!(
+            store.get_agent_messages(&agent_id, None).await.is_err(),
+            "fixture: a full transcript read must fail on the undecodable rows"
+        );
+        assert_eq!(
+            mgr.build_turn_body(&agent_id, "request", None).await,
+            crate::quota_failover::QUOTA_FAILOVER_CONTINUATION,
+            "a partially answered turn continues without reading the transcript"
+        );
     }
 }
 
@@ -21365,10 +23617,10 @@ mod v1_turn_envelope_goldens {
             rest,
             "Context:\nrepo: demo\n\n---\n\n\
              <system>\n\
-             This workspace needs a title. As your first action, call the \
-             `set_workspace_title_workspace-mcp` tool with a short 3–5 word sentence-case \
-             title describing the task. This can be called in parallel with \
-             information-gathering.\n\
+             This workspace needs a title. As your first action, call \
+             `ws.workspace.setTitle` through the `workspace_api_workspace-mcp` tool with a \
+             short 3–5 word sentence-case title describing the task. This can be called in \
+             parallel with information-gathering.\n\
              </system>\n\n\
              [Role Reminder: You are a Implementor. Stay in scope.]\n\n\
              start the task"
@@ -21535,7 +23787,7 @@ mod thought_level_tests {
             let record = mgr
                 .services
                 .store
-                .get_agent_session(&agent_id)
+                .get_agent_session_with_transcript(&agent_id)
                 .await
                 .unwrap();
             let opened = AcpSessionOpened {
@@ -21565,7 +23817,7 @@ mod thought_level_tests {
             let stored = mgr
                 .services
                 .store
-                .get_agent_session(&agent_id)
+                .get_agent_session_with_transcript(&agent_id)
                 .await
                 .unwrap();
             assert_eq!(stored.effort_levels, Some(option("medium").values));
@@ -21585,7 +23837,7 @@ mod thought_level_tests {
             let record = mgr
                 .services
                 .store
-                .get_agent_session(&agent_id)
+                .get_agent_session_with_transcript(&agent_id)
                 .await
                 .unwrap();
             let opened = AcpSessionOpened {
@@ -21621,7 +23873,7 @@ mod thought_level_tests {
             let stored = mgr
                 .services
                 .store
-                .get_agent_session(&agent_id)
+                .get_agent_session_with_transcript(&agent_id)
                 .await
                 .unwrap();
             assert!(
@@ -21994,7 +24246,7 @@ mod pi_extension_delivery_tests {
     fn apply_spawn_env_sets_wrapper_and_bridge_addr() {
         let delivery = PiExtensionDelivery::write("pi", &std::env::temp_dir()).unwrap();
         let mut extra_env = BTreeMap::new();
-        delivery.apply_spawn_env(&mut extra_env, "127.0.0.1:9999".to_string());
+        delivery.apply_spawn_env(&mut extra_env, "127.0.0.1:9999".to_string(), "t0ken");
         assert_eq!(
             extra_env.get(PI_ACP_PI_COMMAND_ENV),
             Some(&delivery.wrapper.path.to_string_lossy().into_owned())
@@ -22004,6 +24256,12 @@ mod pi_extension_delivery_tests {
                 .get(INTENTD_MCP_BRIDGE_ADDR_ENV)
                 .map(String::as_str),
             Some("127.0.0.1:9999")
+        );
+        assert_eq!(
+            extra_env
+                .get(intent_acp::BRIDGE_TOKEN_ENV)
+                .map(String::as_str),
+            Some("t0ken")
         );
     }
 
@@ -22325,7 +24583,7 @@ mod retry_tests {
     #[test]
     fn provider_not_found_is_not_retryable_and_keeps_its_classification() {
         let spawn = intent_acp::AcpError::ProviderNotFound {
-            command: "antigravity-acp".to_string(),
+            command: "agy".to_string(),
             launch: intent_acp::LaunchMode::BareCommand,
         };
         let err = Error::Internal(format!("spawn provider failed: {spawn}"));
@@ -22785,10 +25043,7 @@ mod agent_retry_tests {
     use super::*;
     use crate::events::EventBus;
     use crate::BusEventSink;
-    use intent_core::{
-        AgentSession, AgentStatus, Workspace, WorkspaceActivity, WorkspaceAttention,
-        WorkspaceStatus,
-    };
+    use intent_core::{AgentSession, AgentStatus, Workspace};
     use intent_store::Store;
     use std::sync::Arc;
 
@@ -22798,99 +25053,25 @@ mod agent_retry_tests {
             id: id.clone(),
             title: "Test WS".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            pull_requests: None,
-            context_links: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            archived: false,
-            archived_at: None,
-            active_pull_request: None,
-            pr_number: None,
-            pr_status: None,
-            pr_url: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
-            task_stats: None,
+            ..Default::default()
         }
     }
 
     fn session(agent_id: &AgentId, ws: &WorkspaceId, status: AgentStatus) -> AgentSession {
         let ts = now_iso();
         AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: agent_id.clone(),
             workspace_id: ws.clone(),
-            parent_agent_id: None,
-            backend_session_id: None,
             acp_session_id: Some("session-1".to_string()),
             name: "Agent".to_string(),
-            name_explicitly_set: false,
             model: Some("model-1".to_string()),
-            reasoning_effort: None,
-            effort_levels: None,
             provider: Some("provider-1".to_string()),
-            system_prompt: None,
-            specialist: None,
             status,
-            is_active: false,
-            messages: Vec::new(),
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
             created_at: ts.clone(),
             updated_at: ts,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         }
     }
 
@@ -22911,7 +25092,31 @@ mod agent_retry_tests {
             .await
             .expect("insert session");
         let bus = EventBus::new(db.clone());
-        let services = Services::new(db).with_event_bus(bus.clone());
+        let services = Services::new_isolated(db).with_event_bus(bus.clone());
+        let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus));
+        (Arc::new(AgentManager::new(services, sink, 8)), db_dir)
+    }
+
+    /// [`manager_with_session`] with the runtime test double as the
+    /// manager's runtime port.
+    async fn manager_with_session_fake_runtime(
+        agent_id: &AgentId,
+        ws: &WorkspaceId,
+        status: AgentStatus,
+    ) -> (Arc<AgentManager>, tempfile::TempDir) {
+        let db_dir = crate::tests::test_tempdir("intentd-retry-");
+        let path = db_dir.path().join("store.db");
+        let db = Store::open(&path).await.expect("temp store");
+        db.insert_workspace(&workspace(ws))
+            .await
+            .expect("insert workspace");
+        db.insert_agent_session(&session(agent_id, ws, status))
+            .await
+            .expect("insert session");
+        let bus = EventBus::new(db.clone());
+        let services = crate::test_support::fake_runtime::FakeRuntime::install(
+            Services::new_isolated(db).with_event_bus(bus.clone()),
+        );
         let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus));
         (Arc::new(AgentManager::new(services, sink, 8)), db_dir)
     }
@@ -22926,7 +25131,8 @@ mod agent_retry_tests {
         ] {
             let agent = AgentId::from("recover-monitor-owner");
             let ws = WorkspaceId::from("recover-monitor-workspace");
-            let (mgr, db_dir) = manager_with_session(&agent, &ws, AgentStatus::RuntimeIdle).await;
+            let (mgr, db_dir) =
+                manager_with_session_fake_runtime(&agent, &ws, AgentStatus::RuntimeIdle).await;
             let row: intent_core::ScriptMonitor = serde_json::from_value(json!({
                 "monitorId":"recover", "workspaceId":ws, "agentId":agent,
                 "scriptId":"script", "runId":"run", "scriptName":"Script", "mode":"command",
@@ -23011,7 +25217,9 @@ mod agent_retry_tests {
             if boundary == "after-accept" {
                 assert!(mgr
                     .services
-                    .admit_script_monitor_turn(&agent, Some(&job.metadata))
+                    .ports
+                    .runtime()
+                    .admit_script_monitor_turn(&mgr.services, &agent, Some(&job.metadata))
                     .await
                     .unwrap());
             }
@@ -23024,7 +25232,9 @@ mod agent_retry_tests {
                 assert!(store.admit_script_notification(&durable).await.unwrap());
             }
             let bus = EventBus::new(store.clone());
-            let services = Services::new(store.clone()).with_event_bus(bus.clone());
+            let services = crate::test_support::fake_runtime::FakeRuntime::install(
+                Services::new_isolated(store.clone()).with_event_bus(bus.clone()),
+            );
             let mgr = Arc::new(AgentManager::new(
                 services,
                 Arc::new(BusEventSink::new(bus)),
@@ -23056,7 +25266,13 @@ mod agent_retry_tests {
             );
             assert!(mgr
                 .services
-                .admit_script_monitor_turn(&agent, restored.message_metadata.as_ref())
+                .ports
+                .runtime()
+                .admit_script_monitor_turn(
+                    &mgr.services,
+                    &agent,
+                    restored.message_metadata.as_ref()
+                )
                 .await
                 .unwrap());
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_message WHERE id=?")
@@ -23072,7 +25288,9 @@ mod agent_retry_tests {
                 .unwrap();
             assert!(!mgr
                 .services
-                .admit_script_monitor_turn(&agent, Some(&job.metadata))
+                .ports
+                .runtime()
+                .admit_script_monitor_turn(&mgr.services, &agent, Some(&job.metadata))
                 .await
                 .unwrap());
             assert!(store.load_all_agent_queues().await.unwrap().is_empty());
@@ -23096,7 +25314,8 @@ mod agent_retry_tests {
             for exporting in [false, true] {
                 let agent = AgentId::from("monitor-raced-owner");
                 let ws = WorkspaceId::from("monitor-raced-workspace");
-                let (mgr, _db) = manager_with_session(&agent, &ws, AgentStatus::RuntimeIdle).await;
+                let (mgr, _db) =
+                    manager_with_session_fake_runtime(&agent, &ws, AgentStatus::RuntimeIdle).await;
                 let (head, _) = mgr.services.enqueue_message(
                 &agent, "monitor head".into(), None, None,
                 Some(json!({"type":"script_monitor_wake","monitorId":"raced-monitor","workspaceId":ws})),
@@ -23171,7 +25390,7 @@ mod agent_retry_tests {
         assert_eq!(
             mgr.services
                 .store
-                .get_agent_session(&agent)
+                .get_agent_session_with_transcript(&agent)
                 .await
                 .unwrap()
                 .status,
@@ -23181,17 +25400,9 @@ mod agent_retry_tests {
     }
 
     fn park_monitor_export(mgr: &AgentManager, ws: &WorkspaceId) {
-        mgr.services.transfer_exports.lock().unwrap().insert(
-            "monitor-worker-export".into(),
-            crate::transfer_export::ExportSession {
-                initiator: None,
-                workspace_id: ws.clone(),
-                staging_dir: std::env::temp_dir(),
-                state: crate::transfer_export::ExportState::Building { aborted: false },
-                wip_paths: vec![],
-                max_chunk_bytes: 100,
-            },
-        );
+        mgr.services
+            .feature_transfer_port()
+            .park_building_export_for_test("monitor-worker-export", ws, None, std::env::temp_dir());
     }
 
     async fn monitor_worker_exit_releases_slot(exporting: bool) {
@@ -23225,7 +25436,7 @@ mod agent_retry_tests {
         assert_eq!(
             mgr.services
                 .store
-                .get_agent_session(&agent)
+                .get_agent_session_with_transcript(&agent)
                 .await
                 .unwrap()
                 .status,
@@ -23269,7 +25480,7 @@ mod agent_retry_tests {
         let session = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .expect("session");
         assert_eq!(session.status, AgentStatus::RuntimeIdle);
@@ -23353,7 +25564,7 @@ mod agent_retry_tests {
             let session = mgr
                 .services
                 .store
-                .get_agent_session(&agent_id)
+                .get_agent_session_with_transcript(&agent_id)
                 .await
                 .expect("session");
             assert!(
@@ -23621,7 +25832,7 @@ mod agent_retry_tests {
         let session = mgr
             .services
             .store
-            .get_agent_session(agent_id)
+            .get_agent_session_with_transcript(agent_id)
             .await
             .expect("session row");
         (session.status, session.is_active, session.stop_reason)
@@ -24322,7 +26533,7 @@ mod agent_retry_tests {
         let session = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .expect("session");
         assert_eq!(session.status, AgentStatus::Pending);
@@ -24344,7 +26555,7 @@ mod agent_retry_tests {
         let session = mgr
             .services
             .store
-            .get_agent_session(&agent_id)
+            .get_agent_session_with_transcript(&agent_id)
             .await
             .expect("session");
         assert_eq!(session.status, AgentStatus::Active);
@@ -24363,6 +26574,11 @@ mod legacy_identity_tests;
 #[path = "agent_manager/fast_mode_tests.rs"]
 mod fast_mode_tests;
 
+#[cfg(test)]
+mod desktop_lifecycle_tests;
+#[cfg(test)]
+#[path = "agent_manager/node_mode_tests.rs"]
+mod node_mode_tests;
 // Unix-only like its shared mock-agent helpers (`dead_child_respawn_tests`).
 #[cfg(all(test, unix))]
 #[path = "agent_manager/quota_failover_tests.rs"]

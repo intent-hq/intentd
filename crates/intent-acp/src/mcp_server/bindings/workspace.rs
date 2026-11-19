@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use intent_core::placement::{AgentPlacement, PlacementTarget};
 use intent_core::{
     AgentId, AgentStatus, ConversationProjection, Error, GitRemoteUrl, RepoRef, WorkspaceApi,
     WorkspaceCreate, WorkspaceCreateOrigin, WorkspaceId, WorkspaceStatus, WorkspaceUpdate,
@@ -17,14 +18,15 @@ use intent_core::{
 use serde_json::{json, Value};
 
 use super::app::proposal::PROPOSAL_RESOURCE_MIME_TYPE;
-use super::{map_err, req_str, strip_agent_hidden_fields};
+use super::{map_err, opt_strict_bool, req_str, strip_agent_hidden_fields};
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
     ws.workspace = {
         info: () => host({ method: 'workspace.info' }),
         details: () => host({ method: 'workspace.details' }),
-        setTitle: (title) => host({ method: 'workspace.setTitle', args: { title } }),
+        setTitle: (title, opts) =>
+            host({ method: 'workspace.setTitle', args: { ...(opts || {}), title } }),
         setStatusMessage: (statusMessage) =>
             host({ method: 'workspace.setStatusMessage', args: { statusMessage } }),
         setStatusImage: (image) =>
@@ -75,7 +77,7 @@ pub(crate) async fn dispatch(
         "setAgentName" => set_agent_name(api, caller_agent_id, args).await,
         "archive" => archive(api, ws, caller_agent_id).await,
         "unarchive" => unarchive(api, ws).await,
-        "proposeSibling" => propose_sibling(api, ws, args).await,
+        "proposeSibling" => propose_sibling(api, ws, caller_agent_id, args).await,
         "applyProposal" => apply_proposal(api, ws, caller_agent_id, args).await,
         "context" => {
             Err("ws.workspace.context is not yet available in this daemon port".to_string())
@@ -180,9 +182,45 @@ fn github_https_url(repo: &RepoRef) -> String {
     format!("https://github.com/{}/{}", repo.owner, repo.name)
 }
 
+/// Where the caller runs, as the closed placement object a proposal stamps
+/// (PROTOCOL §5.1 "Proposer placement"): the backend, its machine, or a new
+/// sandbox from its E2B entry. `None` without `remoteInitialAgent`, for an
+/// unknown caller, or a remote caller not yet bound to a machine.
+async fn proposer_placement(
+    api: &Arc<dyn WorkspaceApi>,
+    workspace_id: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+) -> Option<AgentPlacement> {
+    if !api.remote_machines_capability() {
+        return None;
+    }
+    let lite = api
+        .agent_get(caller_agent_id?.clone(), Some(workspace_id.clone()))
+        .await
+        .ok()?;
+    let node_id = lite.node_id.filter(|id| !id.is_empty());
+    match lite.placement {
+        Some(placed) if placed.target == Some(PlacementTarget::E2b) => Some(AgentPlacement {
+            target: Some(PlacementTarget::E2b),
+            cloud_machine_id: placed.cloud_machine_id,
+            ..AgentPlacement::default()
+        }),
+        placed if placed.is_some() || node_id.is_some() => node_id.map(|id| AgentPlacement {
+            target: Some(PlacementTarget::Remote),
+            node_id: Some(id),
+            ..AgentPlacement::default()
+        }),
+        _ => Some(AgentPlacement {
+            target: Some(PlacementTarget::Local),
+            ..AgentPlacement::default()
+        }),
+    }
+}
+
 async fn propose_sibling(
     api: &Arc<dyn WorkspaceApi>,
     workspace_id: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
     args: &Value,
 ) -> Result<Value, String> {
     let params = args
@@ -347,14 +385,25 @@ async fn propose_sibling(
     if !warnings.is_empty() {
         preview.insert("warnings".to_string(), json!(warnings));
     }
-    let proposal = json!({
+    // A unique card id: the identity rule is `applyToolCallId ??
+    // preview.title`, and a title-keyed card shares its pending entry,
+    // resolution and created-workspace link with every same-titled follow-up
+    // card this agent proposes.
+    let mut proposal = json!({
         "kind": "workspace-create",
+        "applyToolCallId": format!("workspace-create-{}", uuid::Uuid::new_v4()),
         "payload": {
             "operation": "workspace.create",
             "params": create_params,
         },
         "preview": preview,
     });
+    // Outside `payload.params`, so a client that does not know the stamp
+    // still creates a local initial agent.
+    if let Some(placement) = proposer_placement(api, workspace_id, caller_agent_id).await {
+        proposal["placement"] = serde_json::to_value(placement)
+            .map_err(|error| format!("Could not encode the proposer placement: {error}"))?;
+    }
     let mut result = super::app::workspaces::proposal_result(&proposal)?;
     // Surface the stable handle applyProposal accepts across resolution
     // (additive): the idempotencyKey only addresses the proposal while pending.
@@ -381,6 +430,81 @@ async fn propose_sibling(
         }
     }
     Ok(result)
+}
+
+/// `error.data` of a structured create failure (placement, model, machine
+/// and provider-profile refusals, and the post-commit `launch-failed`).
+fn structured_error_data(error: &Error) -> Option<Value> {
+    match error {
+        Error::PlacementUnavailable(failure) => Some(failure.data()),
+        Error::ModelUnavailable(failure) => Some(failure.data()),
+        Error::MachineUpdateRequired(failure) => Some(failure.data()),
+        Error::RemoteMachine(failure) | Error::ProviderProfile(failure) => {
+            Some(failure.data.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The agent-facing text of a failed `applyProposal` create. A refusal
+/// before any effect leaves the card pending and names its `data.code`. A
+/// `launch-failed` after the workspace committed resolves the proposal
+/// `applied`, since a retry with the same key only replays the error.
+async fn apply_create_failure(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller: &AgentId,
+    proposal_id: &str,
+    title: &str,
+    error: Error,
+) -> String {
+    let data = structured_error_data(&error);
+    let code = data
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let message = map_err(error);
+    let Some(code) = code else {
+        return message;
+    };
+    let data = data.unwrap_or_default();
+    let workspace_id = data
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    let (Some(workspace_id), "launch-failed") = (workspace_id, code.as_str()) else {
+        return match data.get("reason").and_then(Value::as_str) {
+            Some(reason) => format!("{code} ({reason}): {message}"),
+            None => format!("{code}: {message}"),
+        };
+    };
+    let cause_code = data
+        .pointer("/cause/code")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let resolved = api
+        .agent_resolve_proposal(
+            ws.clone(),
+            caller.clone(),
+            proposal_id.to_string(),
+            PROPOSAL_OUTCOME_APPLIED.to_string(),
+            Some(format!(
+                "Created workspace {workspace_id}; its first agent failed to start: {cause_code}"
+            )),
+            Some(WorkspaceId::from_string(workspace_id)),
+        )
+        .await;
+    let resolution = match resolved {
+        Ok(_) => "the proposal is marked applied".to_string(),
+        Err(e) => format!("the proposal could not be marked applied: {e}"),
+    };
+    let (_, markdown_link) = super::workspace_links(workspace_id, title);
+    format!(
+        "launch-failed ({cause_code}): {message} Workspace {workspace_id} was created and \
+         {resolution}, but its first agent did not start. Do not apply this proposal again; \
+         tell the user and link the workspace as {markdown_link}."
+    )
 }
 
 const APPLY_PROPOSAL_ALLOWED_KEYS: &[&str] = &["userRequested", "title", "initialPrompt"];
@@ -545,6 +669,34 @@ async fn apply_proposal(
             }
         }
     }
+    // (c) the `preview.title` of exactly one pending proposal — follow-up
+    // cards were title-keyed before they carried a unique `applyToolCallId`,
+    // so an agent may still address a pending card by its title.
+    if matched.is_none() {
+        let mut by_title: Vec<(String, Value)> = Vec::new();
+        for entry in pending {
+            let found = proposals_in_message(api, ws, &caller, &entry.message_id)
+                .await?
+                .into_iter()
+                .find(|p| {
+                    proposal_identity(p) == Some(entry.proposal_id.as_str())
+                        && p.get("preview")
+                            .and_then(|preview| preview.get("title"))
+                            .and_then(Value::as_str)
+                            == Some(proposal_ref.as_str())
+                });
+            if let Some(proposal) = found {
+                by_title.push((entry.proposal_id.clone(), proposal));
+            }
+        }
+        if by_title.len() > 1 {
+            return Err(format!(
+                "{} pending proposals are titled `{proposal_ref}`; apply one by the `proposalId` from its proposeSibling result",
+                by_title.len()
+            ));
+        }
+        matched = by_title.pop();
+    }
     let Some((proposal_id, proposal)) = matched else {
         return match resolutions.get(&proposal_ref).and_then(Value::as_str) {
             Some(PROPOSAL_OUTCOME_APPLIED) => Ok(json!({
@@ -603,6 +755,14 @@ async fn apply_proposal(
         };
         initial_agent.insert("prompt".to_string(), json!(prompt));
     }
+    if let Some(stamp) = proposal.get("placement").filter(|p| p.is_object()) {
+        if let Some(initial_agent) = params
+            .get_mut("initialAgent")
+            .and_then(Value::as_object_mut)
+        {
+            initial_agent.insert("placement".to_string(), stamp.clone());
+        }
+    }
     if params
         .get("initialAgent")
         .and_then(|a| a.get("agentId"))
@@ -616,16 +776,22 @@ async fn apply_proposal(
     let mut input: WorkspaceCreate = serde_json::from_value(Value::Object(params))
         .map_err(|e| format!("invalid proposal params: {e}"))?;
     // Lets clients open the new workspace as a background tab beside the
-    // conversation that proposed it (`workspace:created` `data.origin`).
+    // conversation that proposed it (`workspace:created` `data.origin`). A
+    // wire `origin` carried in the proposal params never names another card:
+    // this binding resolves its own proposal below.
+    input.origin_request = None;
     input.origin = Some(WorkspaceCreateOrigin::Proposal {
         proposal_id: proposal_id.clone(),
         agent_id: caller.clone(),
         source_workspace_id: ws.clone(),
     });
-    let created = api
-        .create_workspace(input, Some(idempotency_key))
-        .await
-        .map_err(map_err)?;
+    let title = input.title.clone().unwrap_or_default();
+    let created = match api.create_workspace(input, Some(idempotency_key)).await {
+        Ok(created) => created,
+        Err(error) => {
+            return Err(apply_create_failure(api, ws, &caller, &proposal_id, &title, error).await);
+        }
+    };
 
     let override_note = match (title_override.is_some(), prompt_override.is_some()) {
         (true, true) => " with overridden title and prompt",
@@ -648,6 +814,7 @@ async fn apply_proposal(
             proposal_id.clone(),
             PROPOSAL_OUTCOME_APPLIED.to_string(),
             Some(detail),
+            Some(created.workspace.id.clone()),
         )
         .await
     {
@@ -658,7 +825,7 @@ async fn apply_proposal(
                     "workspace {} exists (it was created by this call), but the proposal had \
                      already been resolved '{persisted}' from the UI while it was being created; \
                      that resolution was kept and the card does not show applied — tell the user \
-                     the workspace exists",
+                     the workspace exists, linking it with `workspace.markdownLink`",
                     created.workspace.id.as_str()
                 )),
             ),
@@ -667,7 +834,8 @@ async fn apply_proposal(
         Err(e) => (
             PROPOSAL_OUTCOME_APPLIED.to_string(),
             Some(format!(
-                "workspace {} was created but the proposal could not be marked applied: {e}",
+                "workspace {} was created but the proposal could not be marked applied: {e}; \
+                 link it for the user with `workspace.markdownLink`",
                 created.workspace.id.as_str()
             )),
         ),
@@ -684,6 +852,7 @@ async fn apply_proposal(
             "path": created.workspace.effective_path(),
         },
     });
+    super::insert_workspace_links(&mut out["workspace"]);
     if let Some(mut agent) = created.initial_agent {
         strip_agent_hidden_fields(&mut agent);
         out["initialAgent"] = agent;
@@ -714,12 +883,12 @@ async fn info(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value, St
 }
 
 async fn details(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value, String> {
-    // Daemon-owned, in-memory setup-stage state (§6.5): `unknown` when no
-    // record exists in this daemon lifetime. Agent-facing only — never part
-    // of the wire `Workspace` row.
-    let setup_status = api.workspace_setup_status(ws);
+    // Daemon-owned setup-stage state (§6.5), rebuilt from the persisted
+    // setup events after a restart; `unknown` only when neither exists.
+    // Agent-facing only — never part of the wire `Workspace` row.
     match api.get_workspace(ws.clone()).await {
         Ok(w) => {
+            let setup_status = api.workspace_setup_status_resolved(ws.clone()).await;
             let title = w.title.trim();
             let has_title = !title.is_empty() && title != w.id.as_str();
             // Legacy rows persisted before the services-layer clear
@@ -734,7 +903,7 @@ async fn details(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value,
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or(Value::Null, |s| Value::String(s.to_string()));
-            Ok(json!({
+            let mut out = json!({
                 "id": w.id.as_str(),
                 "title": if title.is_empty() { "(untitled)" } else { title },
                 "hasTitle": has_title,
@@ -745,7 +914,14 @@ async fn details(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value,
                 "repositoryName": w.repository_name,
                 "tags": w.tags,
                 "setupStatus": setup_status,
-            }))
+            });
+            // A plain-folder workspace has no branch (§5.1): omit the key.
+            if w.plain_folder {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.remove("branch");
+                }
+            }
+            Ok(out)
         }
         Err(Error::NotFound(_)) => Ok(json!({
             "id": ws.as_str(),
@@ -757,11 +933,14 @@ async fn details(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value,
             "branch": Value::Null,
             "repositoryName": Value::Null,
             "tags": Vec::<String>::new(),
-            "setupStatus": setup_status,
+            "setupStatus": api.workspace_setup_status(ws),
         })),
         Err(e) => Err(e.to_string()),
     }
 }
+
+const SET_TITLE_ALLOWED_KEYS: &[&str] = &["title", "userRequested"];
+const SET_TITLE_SKIPPED_HINT: &str = "The workspace already has a title. Only if the user explicitly asked to rename it, call setTitle(title, { userRequested: true }).";
 
 async fn set_title(
     api: &Arc<dyn WorkspaceApi>,
@@ -773,14 +952,28 @@ async fn set_title(
     if trimmed.is_empty() {
         return Err("title is required".to_string());
     }
+    // `userRequested: true` attests that the user explicitly asked for this
+    // rename (the `ws.git.commit` convention). Without it a named workspace
+    // keeps its title, so first-turn auto-naming never overwrites one. An
+    // unknown key (a `userRequest` typo) is refused rather than ignored.
+    if let Some(key) = args.as_object().and_then(|o| {
+        o.keys()
+            .find(|k| !SET_TITLE_ALLOWED_KEYS.contains(&k.as_str()))
+    }) {
+        return Err(format!(
+            "unknown setTitle option `{key}`; the only option is userRequested"
+        ));
+    }
+    let user_requested = opt_strict_bool(args, "userRequested")?.unwrap_or(false);
     let existing = api.get_workspace(ws.clone()).await.map_err(map_err)?;
     let existing_title = existing.title.trim();
-    if !existing_title.is_empty() && existing_title != existing.id.as_str() {
+    if !user_requested && !existing_title.is_empty() && existing_title != existing.id.as_str() {
         return Ok(json!({
             "ok": true,
             "skipped": true,
             "title": existing_title,
             "branch": existing.branch,
+            "hint": SET_TITLE_SKIPPED_HINT,
         }));
     }
     let update = WorkspaceUpdate {

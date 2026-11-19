@@ -7,10 +7,6 @@
 //! `base_ref` and hard-resets tracked files to that base. Untracked files are
 //! deliberately preserved — carrying `node_modules`/`target`-style artifacts
 //! into the checkout for free is the point of `CoW`.
-//!
-//! [`provision_local_clone_checkout`] is the non-CoW standalone sibling: a
-//! plain local clone of an arbitrary source checkout, used when the filesystem
-//! cannot CoW-clone.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,16 +14,16 @@ use std::time::{Duration, Instant};
 use git2::{BranchType, Repository};
 use intent_core::{Error, Result};
 
-use crate::cow::cow_clone_with_excludes;
+use crate::cow::cow_clone;
 use crate::map_git_err;
-use crate::repo_cache::{provision_plain_clone_checkout, remove_remote_local_only, OriginTarget};
+use crate::repo_cache::remove_remote_local_only;
 
 /// How many of the slowest fast-path subtree clones to name in the
 /// provisioning summary log.
 const SLOWEST_SUBTREES_LOGGED: usize = 5;
 
 /// Phase timings and clone statistics for one `CoW` checkout provisioning, so a
-/// slow `workspace.create`/`workspace.duplicate` is attributable from logs.
+/// slow `workspace.create` is attributable from logs.
 #[derive(Debug, Default)]
 pub(crate) struct CowProvisionTimings {
     /// Wall-clock duration of the whole provisioning call.
@@ -40,8 +36,6 @@ pub(crate) struct CowProvisionTimings {
     /// sorted slowest-first (root-relative path, duration). Empty for
     /// whole-tree clones and walks without a subtree fast path.
     pub slowest_subtrees: Vec<(PathBuf, Duration)>,
-    /// Directories skipped because they matched a `cowCloneExclude` entry.
-    pub skipped_excluded: u64,
     /// Duration of stripping `.git/worktrees` registrations from the clone.
     pub strip_registrations: Duration,
     /// Duration of branch creation + checkout + hard reset in the clone.
@@ -94,8 +88,8 @@ impl CowProvisionTimings {
 /// submodule step degrades to a warning on failure; none fails provisioning.
 ///
 /// The clone inherits the source's `origin` remote verbatim (fetch URL and
-/// any `remote.origin.pushurl` alike), so both are resolved the same way as
-/// in [`provision_local_clone_checkout`] ([`resolve_source_origin`]): a
+/// any `remote.origin.pushurl` alike), so both are resolved with
+/// [`resolve_source_origin`]: a
 /// relative local path is absolutized against the SOURCE repository so it
 /// still names the same upstream, a local path resolving to the source
 /// checkout itself is removed, and network URLs / already-absolute local
@@ -117,23 +111,15 @@ pub fn provision_cow_checkout(
     branch: &str,
     base_ref: Option<&str>,
     remote: &str,
-    clone_excludes: &[String],
 ) -> Result<String> {
-    let (sha, timings) = provision_cow_checkout_timed(
-        repo_path,
-        checkout_path,
-        branch,
-        base_ref,
-        remote,
-        clone_excludes,
-    )?;
+    let (sha, timings) =
+        provision_cow_checkout_timed(repo_path, checkout_path, branch, base_ref, remote)?;
     tracing::info!(
         checkout = %checkout_path.display(),
         total_ms = u64::try_from(timings.total.as_millis()).unwrap_or(u64::MAX),
         cow_clone_ms = u64::try_from(timings.cow_clone.as_millis()).unwrap_or(u64::MAX),
         whole_tree_clone = timings.whole_tree_clone,
         slowest_subtrees = %timings.slowest_subtrees_display(),
-        skipped_excluded = timings.skipped_excluded,
         strip_registrations_ms = u64::try_from(timings.strip_registrations.as_millis()).unwrap_or(u64::MAX),
         checkout_ms = u64::try_from(timings.checkout.as_millis()).unwrap_or(u64::MAX),
         reset_fast_path = timings.reset_fast_path,
@@ -151,7 +137,6 @@ pub(crate) fn provision_cow_checkout_timed(
     branch: &str,
     base_ref: Option<&str>,
     remote: &str,
-    clone_excludes: &[String],
 ) -> Result<(String, CowProvisionTimings)> {
     let started = Instant::now();
     let mut timings = CowProvisionTimings::default();
@@ -181,10 +166,9 @@ pub(crate) fn provision_cow_checkout_timed(
     }
 
     let clone_started = Instant::now();
-    let clone_stats = cow_clone_with_excludes(repo_path, checkout_path, clone_excludes)?;
+    let clone_stats = cow_clone(repo_path, checkout_path)?;
     timings.cow_clone = clone_started.elapsed();
     timings.whole_tree_clone = clone_stats.whole_tree;
-    timings.skipped_excluded = clone_stats.skipped_excluded;
     let mut subtrees = clone_stats.subtree_timings;
     subtrees.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     subtrees.truncate(SLOWEST_SUBTREES_LOGGED);
@@ -654,61 +638,6 @@ fn cli_stat_trusting_reset(checkout_path: &Path, sha: &str) -> Result<()> {
     )))
 }
 
-/// Provision a **standalone** plain-clone checkout from an arbitrary local
-/// source repository — the non-CoW fallback for `workspace.duplicate` of a
-/// standalone (`cow`/`direct`) source (intent-hq/monorepo#1560).
-///
-/// A duplicate of a standalone workspace must never hold a live filesystem
-/// reference into the source workspace's directory (a linked worktree rooted
-/// there is orphaned when the source is deleted, and deleting the duplicate
-/// mutates the source). This produces a self-contained repository instead:
-///
-/// 1. `git clone <source_repo> <checkout_path>` — a plain local clone
-///    (hardlinked objects where the filesystem allows). Committed state only;
-///    uncommitted/untracked work in the source is not carried over.
-/// 2. Overlay the source's own remote-tracking refs
-///    (`+refs/remotes/origin/*:refs/remotes/origin/*`) so `base_ref`
-///    resolution sees every upstream branch, not just the source's local ones.
-/// 3. Create + check out `branch` from `base_ref` via [`checkout_in_clone`]
-///    (same base-ref resolution and branch-reuse semantics as the `CoW` path)
-///    and hard-reset to it.
-/// 4. Retarget `origin` at the source's own `origin` URL, resolved so it is
-///    valid from the duplicate's directory ([`resolve_source_origin`]). When
-///    the source has no usable `origin` (e.g. an `isNewRepo` local-only repo,
-///    or an `origin` that is the source checkout itself), the clone's `origin`
-///    remote is **removed** so no config value references the source path.
-///
-/// Returns the SHA the checkout lands on. On failure after the clone, the
-/// partially provisioned `checkout_path` is removed best-effort. Blocking —
-/// callers run it on the blocking pool.
-///
-/// # Errors
-///
-/// Returns [`Error::BaseRefUnresolvable`] if `base_ref` does not resolve; `Error::Internal` for clone or checkout failures.
-pub fn provision_local_clone_checkout(
-    source_repo: &Path,
-    checkout_path: &Path,
-    branch: &str,
-    base_ref: Option<&str>,
-) -> Result<String> {
-    // Read the source's upstream URL before cloning: the clone's own `origin`
-    // points at `source_repo`, so it cannot answer this question itself.
-    let source = Repository::open(source_repo).map_err(map_git_err)?;
-    let source_origin_url = source
-        .find_remote("origin")
-        .ok()
-        .and_then(|r| r.url().map(str::to_owned).ok());
-    drop(source);
-    let resolved_origin = source_origin_url
-        .as_deref()
-        .and_then(|url| resolve_source_origin(source_repo, url));
-    let origin = match resolved_origin.as_deref() {
-        Some(url) => OriginTarget::Url(url),
-        None => OriginTarget::Remove,
-    };
-    provision_plain_clone_checkout(source_repo, checkout_path, &origin, branch, base_ref)
-}
-
 /// The local filesystem path a remote URL denotes, or `None` when the URL is
 /// network-addressed (and therefore location-independent).
 ///
@@ -735,17 +664,17 @@ fn local_origin_path(url: &str) -> Option<&str> {
 }
 
 /// Resolve the source's `origin` URL into a value that still means the same
-/// thing from the duplicate's own directory, or `None` when `origin` must be
+/// thing from the clone's own directory, or `None` when `origin` must be
 /// dropped instead.
 ///
 /// A network URL, and a local path that is already absolute, are carried over
 /// verbatim. The two cases that cannot be:
 ///
 /// - A **relative** local path (`../upstream`) resolves against the repository
-///   holding it, so verbatim it would re-resolve against the duplicate's
+///   holding it, so verbatim it would re-resolve against the clone's
 ///   directory and name something else entirely. It is absolutized.
 /// - A local path resolving to `source_repo` itself means the source checkout
-///   *is* the upstream; keeping it would leave the duplicate depending on a
+///   *is* the upstream; keeping it would leave the clone depending on a
 ///   directory that disappears with the source workspace (monorepo#1560), so
 ///   the remote is dropped.
 fn resolve_source_origin(source_repo: &Path, url: &str) -> Option<String> {
@@ -834,9 +763,8 @@ mod tests {
 
         let checkout = unique_checkout("base");
         let _cleanup = Cleanup(checkout.clone());
-        let sha =
-            provision_cow_checkout(dir.path(), &checkout, "cow-ws", Some("base"), "origin", &[])
-                .unwrap();
+        let sha = provision_cow_checkout(dir.path(), &checkout, "cow-ws", Some("base"), "origin")
+            .unwrap();
         assert_eq!(sha, base_sha);
 
         let clone = Repository::open(&checkout).unwrap();
@@ -866,15 +794,7 @@ mod tests {
 
         let checkout = unique_checkout("dirty");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(
-            dir.path(),
-            &checkout,
-            "cow-ws",
-            Some(&branch),
-            "origin",
-            &[],
-        )
-        .unwrap();
+        provision_cow_checkout(dir.path(), &checkout, "cow-ws", Some(&branch), "origin").unwrap();
 
         // Tracked file is reset to the base commit; untracked artifact survives.
         assert_eq!(
@@ -983,8 +903,7 @@ mod tests {
         let checkout = unique_checkout("reuse");
         let _cleanup = Cleanup(checkout.clone());
         let sha =
-            provision_cow_checkout(dir.path(), &checkout, "cow-ws", Some(&base), "origin", &[])
-                .unwrap();
+            provision_cow_checkout(dir.path(), &checkout, "cow-ws", Some(&base), "origin").unwrap();
         assert_eq!(sha, pinned_sha, "existing branch is reused, not recreated");
     }
 
@@ -1060,9 +979,8 @@ mod tests {
 
         let checkout = unique_checkout("gitfile-dst");
         let _cleanup = Cleanup(checkout.clone());
-        let err =
-            provision_cow_checkout(&wt_path, &checkout, "cow-ws", Some(&branch), "origin", &[])
-                .unwrap_err();
+        let err = provision_cow_checkout(&wt_path, &checkout, "cow-ws", Some(&branch), "origin")
+            .unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)), "got: {err:?}");
         assert!(!checkout.exists(), "nothing is cloned for a gitfile source");
         // The source worktree is untouched.
@@ -1104,7 +1022,7 @@ mod tests {
         // worktree; without the strip, git refuses ("already checked out").
         let checkout = unique_checkout("strip-dst");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(dir.path(), &checkout, "busy", Some(&base), "origin", &[]).unwrap();
+        provision_cow_checkout(dir.path(), &checkout, "busy", Some(&base), "origin").unwrap();
 
         let clone = Repository::open(&checkout).unwrap();
         assert_eq!(clone.head().unwrap().shorthand().unwrap(), "busy");
@@ -1131,85 +1049,12 @@ mod tests {
             "cow-ws",
             Some("no-such-ref"),
             "origin",
-            &[],
         )
         .unwrap_err();
         assert!(
             matches!(err, Error::BaseRefUnresolvable { ref base_ref } if base_ref == "no-such-ref")
         );
         assert!(!checkout.exists(), "partial checkout is removed on failure");
-    }
-
-    #[test]
-    fn clone_excludes_skip_untracked_directories() {
-        let dir = init_repo("cowchk-exclude");
-        commit_file(dir.path(), "a.txt", "x\n");
-        if !cow_available(dir.path()) {
-            return;
-        }
-        let branch = head_branch(&dir);
-        // Untracked heavy directories: one excluded, one kept.
-        write_file(dir.path(), "node_modules/pkg/index.js", "js\n");
-        write_file(dir.path(), "vendor/keep.txt", "keep\n");
-
-        let checkout = unique_checkout("exclude");
-        let _cleanup = Cleanup(checkout.clone());
-        let (_, timings) = provision_cow_checkout_timed(
-            dir.path(),
-            &checkout,
-            "cow-ws",
-            Some(&branch),
-            "origin",
-            &["node_modules".to_string()],
-        )
-        .unwrap();
-
-        assert!(
-            !checkout.join("node_modules").exists(),
-            "excluded directory is absent from the checkout"
-        );
-        assert_eq!(
-            std::fs::read_to_string(checkout.join("vendor/keep.txt")).unwrap(),
-            "keep\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(checkout.join("a.txt")).unwrap(),
-            "x\n"
-        );
-        assert_eq!(timings.skipped_excluded, 1);
-        assert!(
-            !timings.whole_tree_clone,
-            "exclusions force the best-effort walk"
-        );
-        // The source repo keeps its directory.
-        assert!(dir.path().join("node_modules/pkg/index.js").exists());
-    }
-
-    #[test]
-    fn git_exclusion_is_ignored_and_clone_stays_valid() {
-        let dir = init_repo("cowchk-gitexclude");
-        commit_file(dir.path(), "a.txt", "x\n");
-        if !cow_available(dir.path()) {
-            return;
-        }
-        let branch = head_branch(&dir);
-
-        let checkout = unique_checkout("gitexclude");
-        let _cleanup = Cleanup(checkout.clone());
-        let (_, timings) = provision_cow_checkout_timed(
-            dir.path(),
-            &checkout,
-            "cow-ws",
-            Some(&branch),
-            "origin",
-            &[".git".to_string(), ".git/objects".to_string()],
-        )
-        .unwrap();
-
-        // `.git` exclusions are ignored: the clone is a working repository.
-        assert_eq!(timings.skipped_excluded, 0);
-        let clone = Repository::open(&checkout).unwrap();
-        assert_eq!(clone.head().unwrap().shorthand().unwrap(), "cow-ws");
     }
 
     #[test]
@@ -1223,15 +1068,9 @@ mod tests {
 
         let checkout = unique_checkout("timing");
         let _cleanup = Cleanup(checkout.clone());
-        let (sha, timings) = provision_cow_checkout_timed(
-            dir.path(),
-            &checkout,
-            "cow-ws",
-            Some(&branch),
-            "origin",
-            &[],
-        )
-        .unwrap();
+        let (sha, timings) =
+            provision_cow_checkout_timed(dir.path(), &checkout, "cow-ws", Some(&branch), "origin")
+                .unwrap();
 
         assert!(!sha.is_empty());
         assert!(timings.total >= timings.cow_clone);
@@ -1280,7 +1119,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-relorigin");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin").unwrap();
 
         let clone = Repository::open(&checkout).unwrap();
         let origin = clone.find_remote("origin").unwrap();
@@ -1313,7 +1152,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-selforigin");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin").unwrap();
 
         let clone = Repository::open(&checkout).unwrap();
         assert!(
@@ -1343,7 +1182,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-selforigin-prune");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin").unwrap();
 
         let clone = Repository::open(&checkout).unwrap();
         assert!(
@@ -1386,7 +1225,6 @@ mod tests {
             "cow-ws",
             Some("only-remote"),
             "origin",
-            &[],
         )
         .unwrap();
 
@@ -1420,7 +1258,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-neturl");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin").unwrap();
 
         let clone = Repository::open(&checkout).unwrap();
         assert_eq!(
@@ -1461,7 +1299,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-pushrel");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin").unwrap();
 
         let clone = Repository::open(&checkout).unwrap();
         let origin = clone.find_remote("origin").unwrap();
@@ -1504,7 +1342,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-selfpush");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        provision_cow_checkout(source.path(), &checkout, "cow-ws", None, "origin").unwrap();
 
         let clone = Repository::open(&checkout).unwrap();
         let origin = clone.find_remote("origin").unwrap();
@@ -1562,262 +1400,6 @@ mod tests {
                 "config value {value:?} still references the source path"
             );
         }
-    }
-
-    /// Duplicating a standalone source with an `origin`: the clone is a
-    /// self-contained repo on the workspace branch with `origin` retargeted at
-    /// the source's own upstream URL, never the source path.
-    #[test]
-    fn local_clone_retargets_origin_to_the_source_upstream() {
-        let upstream = init_repo("localclone-upstream");
-        commit_file(upstream.path(), "a.txt", "one\n");
-        let source = init_repo("localclone-src");
-        let upstream_url = format!("file://{}", upstream.path().display());
-        {
-            let repo = Repository::open(source.path()).unwrap();
-            repo.remote("origin", &upstream_url).unwrap();
-        }
-        commit_file(source.path(), "a.txt", "one\n");
-        let source_sha = head_sha(&source);
-
-        let checkout = unique_checkout("localclone-origin");
-        let _cleanup = Cleanup(checkout.clone());
-        let sha = provision_local_clone_checkout(source.path(), &checkout, "dup-ws", None).unwrap();
-
-        assert_eq!(sha, source_sha);
-        let clone = Repository::open(&checkout).unwrap();
-        assert!(!clone.is_worktree(), "duplicate is a standalone repo");
-        assert_eq!(clone.head().unwrap().shorthand().unwrap(), "dup-ws");
-        assert_eq!(
-            clone.find_remote("origin").unwrap().url().unwrap(),
-            upstream_url.as_str()
-        );
-        assert_eq!(
-            std::fs::read_to_string(checkout.join("a.txt")).unwrap(),
-            "one\n"
-        );
-        assert_self_contained(&checkout, source.path());
-    }
-
-    /// A **relative** local-path `origin` (`../upstream`) resolves against the
-    /// repository holding it, so carrying it over verbatim would re-resolve it
-    /// against the duplicate's directory. It is absolutized so it still names
-    /// the same upstream, and stays fetchable from the duplicate.
-    #[test]
-    fn local_clone_absolutizes_a_relative_local_origin() {
-        // `<tmp>/<parent>/{upstream,source}`, so `../upstream` is meaningful
-        // from the source but not from the duplicate's own directory.
-        let parent = unique_checkout("localclone-relparent");
-        let _cleanup_parent = Cleanup(parent.clone());
-        std::fs::create_dir_all(&parent).unwrap();
-        let upstream = parent.join("upstream");
-        init_repo_at(&upstream);
-        commit_file(&upstream, "a.txt", "one\n");
-        let source = parent.join("source");
-        init_repo_at(&source);
-        {
-            let repo = Repository::open(&source).unwrap();
-            repo.remote("origin", "../upstream").unwrap();
-        }
-        commit_file(&source, "a.txt", "one\n");
-
-        let checkout = unique_checkout("localclone-relorigin");
-        let _cleanup = Cleanup(checkout.clone());
-        provision_local_clone_checkout(&source, &checkout, "dup-ws", None).unwrap();
-
-        let clone = Repository::open(&checkout).unwrap();
-        let origin = clone.find_remote("origin").unwrap();
-        let url = std::path::Path::new(origin.url().unwrap());
-        assert!(url.is_absolute(), "relative origin must be absolutized");
-        assert_eq!(
-            std::fs::canonicalize(url).unwrap(),
-            std::fs::canonicalize(&upstream).unwrap(),
-            "absolutized origin still names the same upstream"
-        );
-        assert_self_contained(&checkout, &source);
-    }
-
-    /// A local-path `origin` that resolves to the source checkout ITSELF (so
-    /// the source is its own upstream): the remote is dropped rather than
-    /// pinning the duplicate to a directory that dies with the source.
-    #[test]
-    fn local_clone_removes_origin_pointing_at_the_source_itself() {
-        let source = init_repo("localclone-selforigin");
-        commit_file(source.path(), "a.txt", "one\n");
-        {
-            let repo = Repository::open(source.path()).unwrap();
-            repo.remote("origin", &source.path().display().to_string())
-                .unwrap();
-        }
-
-        let checkout = unique_checkout("localclone-selforigin");
-        let _cleanup = Cleanup(checkout.clone());
-        provision_local_clone_checkout(source.path(), &checkout, "dup-ws", None).unwrap();
-
-        let clone = Repository::open(&checkout).unwrap();
-        assert!(
-            clone.find_remote("origin").is_err(),
-            "an origin naming the source checkout must be removed"
-        );
-        assert_self_contained(&checkout, source.path());
-    }
-
-    /// Duplicating a source with no `origin` (an `isNewRepo` local-only repo):
-    /// the clone's `origin` is removed rather than left pointing at the source.
-    #[test]
-    fn local_clone_removes_origin_when_source_has_none() {
-        let source = init_repo("localclone-noorigin");
-        commit_file(source.path(), "a.txt", "one\n");
-
-        let checkout = unique_checkout("localclone-noorigin");
-        let _cleanup = Cleanup(checkout.clone());
-        let sha = provision_local_clone_checkout(source.path(), &checkout, "dup-ws", None).unwrap();
-
-        assert_eq!(sha, head_sha(&source));
-        let clone = Repository::open(&checkout).unwrap();
-        assert!(
-            clone.find_remote("origin").is_err(),
-            "origin must be removed when the source has no upstream"
-        );
-        assert_self_contained(&checkout, source.path());
-    }
-
-    /// A `base_ref` naming a source branch starts the workspace branch there,
-    /// not at the source's HEAD.
-    #[test]
-    fn local_clone_branches_from_base_ref() {
-        let source = init_repo("localclone-base");
-        commit_file(source.path(), "a.txt", "one\n");
-        let base_sha = head_sha(&source);
-        crate::testutil::create_branch(source.path(), "base");
-        commit_file(source.path(), "a.txt", "two\n");
-
-        let checkout = unique_checkout("localclone-base");
-        let _cleanup = Cleanup(checkout.clone());
-        let sha = provision_local_clone_checkout(source.path(), &checkout, "dup-ws", Some("base"))
-            .unwrap();
-
-        assert_eq!(sha, base_sha);
-        assert_eq!(
-            std::fs::read_to_string(checkout.join("a.txt")).unwrap(),
-            "one\n",
-            "tracked files match the base ref, not the source HEAD"
-        );
-        assert_self_contained(&checkout, source.path());
-    }
-
-    /// intent-hq/intent#5326: with `remote.origin.prune=true` inherited from
-    /// the global config, removing the clone's self-referencing `origin` must
-    /// still succeed, edit only the clone's local config, and leave the
-    /// inherited entry in place. Plain clone, so it runs on any filesystem.
-    #[test]
-    fn local_clone_removes_self_origin_under_global_prune() {
-        let home = crate::testutil::install_global_remote_prune_config();
-        let source = init_repo("localclone-selforigin-prune");
-        commit_file(source.path(), "a.txt", "one\n");
-        {
-            let repo = Repository::open(source.path()).unwrap();
-            repo.remote("origin", &source.path().display().to_string())
-                .unwrap();
-        }
-
-        let checkout = unique_checkout("localclone-selforigin-prune");
-        let _cleanup = Cleanup(checkout.clone());
-        provision_local_clone_checkout(source.path(), &checkout, "dup-ws", None).unwrap();
-
-        let clone = Repository::open(&checkout).unwrap();
-        assert!(
-            clone.find_remote("origin").is_err(),
-            "an origin naming the source checkout must be removed"
-        );
-        assert_self_contained(&checkout, source.path());
-        let local = git2::Config::open(&checkout.join(".git").join("config")).unwrap();
-        assert!(
-            local.get_string("remote.origin.prune").is_err(),
-            "removal must not copy the inherited prune entry into the clone"
-        );
-        assert_global_prune_preserved(home.path());
-    }
-
-    /// intent-hq/intent#5326: the overlay fetch of `refs/remotes/origin/*`
-    /// must not honor an inherited `remote.origin.prune=true` — the source
-    /// has no remote-tracking refs of its own, so pruning would delete every
-    /// copied branch ref and `base_ref` would no longer resolve.
-    #[test]
-    fn local_clone_branches_from_base_ref_under_global_prune() {
-        let _home = crate::testutil::install_global_remote_prune_config();
-        let source = init_repo("localclone-base-prune");
-        commit_file(source.path(), "a.txt", "one\n");
-        let base_sha = head_sha(&source);
-        crate::testutil::create_branch(source.path(), "base");
-        commit_file(source.path(), "a.txt", "two\n");
-
-        let checkout = unique_checkout("localclone-base-prune");
-        let _cleanup = Cleanup(checkout.clone());
-        let sha = provision_local_clone_checkout(source.path(), &checkout, "dup-ws", Some("base"))
-            .unwrap();
-
-        assert_eq!(sha, base_sha);
-        assert_eq!(
-            std::fs::read_to_string(checkout.join("a.txt")).unwrap(),
-            "one\n",
-            "tracked files match the base ref, not the source HEAD"
-        );
-        assert_self_contained(&checkout, source.path());
-    }
-
-    /// A branch name the clone already carries (the source's default branch)
-    /// is reused rather than recreated — `provision_worktree` parity.
-    #[test]
-    fn local_clone_reuses_an_existing_branch_name() {
-        let source = init_repo("localclone-reuse");
-        commit_file(source.path(), "a.txt", "one\n");
-        let branch = head_branch(&source);
-        commit_file(source.path(), "a.txt", "two\n");
-        let tip_sha = head_sha(&source);
-
-        let checkout = unique_checkout("localclone-reuse");
-        let _cleanup = Cleanup(checkout.clone());
-        let sha = provision_local_clone_checkout(source.path(), &checkout, &branch, Some(&branch))
-            .unwrap();
-
-        assert_eq!(sha, tip_sha, "reused branch keeps its own tip");
-        let clone = Repository::open(&checkout).unwrap();
-        assert_eq!(clone.head().unwrap().shorthand().unwrap(), branch);
-        assert_self_contained(&checkout, source.path());
-    }
-
-    /// An unresolvable `base_ref` surfaces the typed error and removes the
-    /// partially provisioned checkout.
-    #[test]
-    fn local_clone_rejects_unresolvable_base_ref_and_cleans_up() {
-        let source = init_repo("localclone-badref");
-        commit_file(source.path(), "a.txt", "one\n");
-
-        let checkout = unique_checkout("localclone-badref");
-        let _cleanup = Cleanup(checkout.clone());
-        let err = provision_local_clone_checkout(source.path(), &checkout, "dup-ws", Some("nope"))
-            .unwrap_err();
-
-        assert!(
-            matches!(err, Error::BaseRefUnresolvable { ref base_ref } if base_ref == "nope"),
-            "got: {err:?}"
-        );
-        assert!(!checkout.exists(), "partial checkout is removed on failure");
-    }
-
-    /// A source path that is not a repository fails before any clone work.
-    #[test]
-    fn local_clone_rejects_non_repository_source() {
-        let source = std::env::temp_dir().join("localclone-not-a-repo");
-        std::fs::create_dir_all(&source).unwrap();
-        let _cleanup_src = Cleanup(source.clone());
-        let checkout = unique_checkout("localclone-nonrepo");
-        let _cleanup = Cleanup(checkout.clone());
-
-        let err = provision_local_clone_checkout(&source, &checkout, "dup-ws", None).unwrap_err();
-        assert!(matches!(err, Error::Internal(_)), "got: {err:?}");
-        assert!(!checkout.exists());
     }
 
     /// `git clone --recurse-submodules` of `origin` into a fresh temp dir —
@@ -1881,7 +1463,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-sub-dst");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(&source, &checkout, "cow-ws", Some("base"), "origin", &[]).unwrap();
+        provision_cow_checkout(&source, &checkout, "cow-ws", Some("base"), "origin").unwrap();
 
         assert_eq!(
             sub_head(&checkout),
@@ -1924,8 +1506,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-subdeg-dst");
         let _cleanup = Cleanup(checkout.clone());
-        let sha =
-            provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        let sha = provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin").unwrap();
 
         assert!(!sha.is_empty(), "provisioning succeeds despite the anomaly");
         let clone = Repository::open(&checkout).unwrap();
@@ -1960,7 +1541,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-orph-dst");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(&source, &checkout, "cow-ws", Some("base"), "origin", &[]).unwrap();
+        provision_cow_checkout(&source, &checkout, "cow-ws", Some("base"), "origin").unwrap();
 
         assert!(
             !checkout.join("sub").exists(),
@@ -2024,7 +1605,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-nestorph-dst");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(&source, &checkout, "cow-ws", Some("base"), "origin", &[]).unwrap();
+        provision_cow_checkout(&source, &checkout, "cow-ws", Some("base"), "origin").unwrap();
 
         assert!(
             checkout.join("sub").join("c.txt").exists(),
@@ -2100,7 +1681,7 @@ mod tests {
 
         let checkout = unique_checkout("cowchk-url-dst");
         let _cleanup = Cleanup(checkout.clone());
-        provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin", &[]).unwrap();
+        provision_cow_checkout(&source, &checkout, "cow-ws", None, "origin").unwrap();
 
         let gitmodules_url = git2::Config::open(&checkout.join(".gitmodules"))
             .unwrap()
@@ -2195,7 +1776,7 @@ mod tests {
         let run_before = |tag: &str| -> Duration {
             let checkout = bench_checkout(tag);
             let _cleanup = Cleanup(checkout.clone());
-            cow_clone_with_excludes(&repo_path, &checkout, &[]).unwrap();
+            cow_clone(&repo_path, &checkout).unwrap();
             strip_worktree_registrations(&checkout).unwrap();
             let started = Instant::now();
             let (_, fast) = checkout_in_clone_impl(
@@ -2226,7 +1807,6 @@ mod tests {
                 "cow-bench",
                 Some(&branch),
                 "origin",
-                &[],
             )
             .unwrap();
             assert!(

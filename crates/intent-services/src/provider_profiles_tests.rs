@@ -17,6 +17,18 @@ use crate::{Services, SettingsRegistry};
 
 const SECRET: &str = "sk-very-secret-value-1234";
 
+#[path = "provider_profiles_default_tests.rs"]
+mod default_overrides;
+
+#[path = "provider_profiles_guest_tests.rs"]
+mod guest_catalog;
+#[path = "provider_profiles_quota_tests.rs"]
+mod quota_state;
+#[path = "provider_profiles_remote_choice_tests.rs"]
+mod remote_choice;
+#[path = "provider_profiles_remote_tests.rs"]
+mod remote_launch;
+
 struct Fixture {
     _db: TempDb,
     root: tempfile::TempDir,
@@ -44,7 +56,7 @@ impl Fixture {
         std::fs::create_dir_all(&bundled).unwrap();
         let registry =
             Arc::new(SettingsRegistry::load(data.join("config.toml")).expect("load registry"));
-        let svc = Services::new(store)
+        let svc = Services::new_isolated(store)
             .with_event_bus(bus.clone())
             .with_settings_registry(registry)
             .with_secret_store(secrets.clone())
@@ -523,7 +535,8 @@ async fn create_reports_every_field_error_and_writes_nothing() {
     );
     assert!(!fx.profiles_file().exists());
     let list = fx.svc.provider_profiles_list_impl(None).await.unwrap();
-    assert_eq!(list, json!({ "profiles": [], "revision": 0 }));
+    assert_eq!(list["profiles"], json!([]));
+    assert_eq!(list["revision"], 0);
 
     fx.create("codex", "Work", json!([])).await;
     let dup = fx
@@ -1929,4 +1942,105 @@ async fn failed_reorder_response_read_changes_nothing() {
     let ev = recv_profiles_event(&mut sub).await;
     assert_eq!(ev["data"]["change"], "created");
     assert_eq!(ev["data"]["revision"], revision + 1);
+}
+
+#[intent_test_macros::daemon_test]
+async fn folder_path_values_are_read_back_as_stored_and_everything_else_stays_masked() {
+    let fx = Fixture::new().await;
+    let created = fx
+        .create(
+            "claude-code",
+            "Work",
+            json!([
+                { "key": "claude_config_dir", "kind": "set", "value": "~/.claude-work" },
+                { "key": "ANTHROPIC_API_KEY", "kind": "set", "value": SECRET },
+                { "key": "CODEX_HOME", "kind": "set", "value": "/accounts/codex" },
+                { "key": "OTHER_DIR", "kind": "set", "value": "/accounts/other" },
+            ]),
+        )
+        .await;
+    let id = created["profile"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["profile"]["env"],
+        json!([
+            { "key": "claude_config_dir", "kind": "set", "value": "~/.claude-work" },
+            { "key": "ANTHROPIC_API_KEY", "kind": "set", "value": MASK },
+            { "key": "CODEX_HOME", "kind": "set", "value": "/accounts/codex" },
+            { "key": "OTHER_DIR", "kind": "set", "value": MASK },
+        ])
+    );
+    assert!(!created.to_string().contains(SECRET));
+
+    let codex = fx
+        .create(
+            "codex",
+            "Work",
+            json!([
+                { "key": "Codex_Home", "kind": "set", "value": "~" },
+                { "key": "OPENAI_API_KEY", "kind": "set", "value": SECRET },
+            ]),
+        )
+        .await;
+    assert_eq!(
+        codex["profile"]["env"],
+        json!([
+            { "key": "Codex_Home", "kind": "set", "value": "~" },
+            { "key": "OPENAI_API_KEY", "kind": "set", "value": MASK },
+        ])
+    );
+
+    // Update: a kept folder value and a new one both read back as stored.
+    let updated = fx
+        .svc
+        .provider_profiles_update_impl(
+            id.clone(),
+            json!({ "env": [
+                { "key": "CLAUDE_CONFIG_DIR", "kind": "set", "value": "~/.claude-team" },
+                { "key": "ANTHROPIC_API_KEY", "kind": "keep" },
+                { "key": "CODEX_HOME", "kind": "keep" },
+            ] }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["profile"]["env"],
+        json!([
+            { "key": "CLAUDE_CONFIG_DIR", "kind": "set", "value": "~/.claude-team" },
+            { "key": "ANTHROPIC_API_KEY", "kind": "set", "value": MASK },
+            { "key": "CODEX_HOME", "kind": "set", "value": "/accounts/codex" },
+        ])
+    );
+
+    // List reads the same unexpanded values; the secret never appears.
+    let list = fx.svc.provider_profiles_list_impl(None).await.unwrap();
+    let rows = list["profiles"].as_array().unwrap();
+    let row = rows.iter().find(|p| p["id"] == id.as_str()).unwrap();
+    assert_eq!(row["env"], updated["profile"]["env"]);
+    let codex_row = rows
+        .iter()
+        .find(|p| p["baseProviderId"] == "codex")
+        .unwrap();
+    assert_eq!(codex_row["env"], codex["profile"]["env"]);
+    assert!(!list.to_string().contains(SECRET));
+}
+
+#[test]
+fn folder_path_keys_match_only_the_two_account_variables_ignoring_case() {
+    for key in [
+        "CLAUDE_CONFIG_DIR",
+        "claude_config_dir",
+        "CODEX_HOME",
+        "codex_home",
+    ] {
+        assert!(is_folder_path_key(key), "{key}");
+    }
+    for key in [
+        "HOME",
+        "CODEX_HOMES",
+        "CLAUDE_CONFIG",
+        "XDG_CONFIG_HOME",
+        "OPENAI_API_KEY",
+    ] {
+        assert!(!is_folder_path_key(key), "{key}");
+    }
 }

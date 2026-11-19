@@ -15,7 +15,7 @@ pub struct MonitorMessageProvenance {
     pub envelope_sha256: [u8; 32],
 }
 
-pub(super) fn envelope_digest(
+pub(crate) fn envelope_digest(
     message: &AgentMessage,
     workspace: &WorkspaceId,
     binding: &ReviewMonitorBinding,
@@ -61,6 +61,16 @@ impl Store {
     ///
     /// # Errors
     /// Returns database or message decoding errors. Neither permits disclosure.
+    pub async fn get_monitor_message_provenance(
+        &self,
+        agent: &AgentId,
+        message_id: &str,
+    ) -> Result<Option<MonitorMessageProvenance>> {
+        dispatch!(self, backend => backend.get_monitor_message_provenance(agent, message_id).await)
+    }
+}
+
+impl crate::SqliteStore {
     pub async fn get_monitor_message_provenance(
         &self,
         agent: &AgentId,

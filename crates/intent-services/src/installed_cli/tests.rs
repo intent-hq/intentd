@@ -177,6 +177,45 @@ async fn installed_cli_version_uses_final_environment_and_cwd() {
     assert_eq!(context.observe(&cmd).await.unwrap().1, version);
 }
 
+/// The installed-CLI `--version` check stays at the daemon's priority: a
+/// demoted 3s check can time out on a busy machine, and a failed check
+/// blocks the agent launch.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn installed_cli_version_check_runs_at_daemon_priority() {
+    let version = current(InstalledCli::Claude);
+    let record = tempfile::tempdir().unwrap();
+    let nice_file = record.path().join("cli.nice");
+    let (root, context) = fixture(
+        InstalledCli::Claude,
+        &format!(
+            "#!/bin/sh\ncut -d' ' -f19 /proc/$$/stat > '{}'\nprintf '{version}\\n'\n",
+            nice_file.display()
+        ),
+    );
+    assert_eq!(
+        context
+            .observe(&launch(&context, root.path()))
+            .await
+            .unwrap()
+            .1,
+        version
+    );
+    let nice: i32 = std::fs::read_to_string(&nice_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The daemon's own nice: the expectation with no increment.
+    let own = intent_acp::AgentPriority {
+        nice_increment: 0,
+        ..intent_acp::AgentPriority::from_env()
+    }
+    .expected_nice()
+    .unwrap();
+    assert_eq!(nice, own, "CLI version check must not be demoted");
+}
+
 #[test]
 fn installed_cli_env_namespace_custom_credentials_os_values_and_policy_precedence() {
     let (root, context) = fixture(InstalledCli::Codex, "#!/bin/sh\nexit 0\n");
@@ -1658,6 +1697,44 @@ async fn installed_cli_preparation_retains_actual_directories_on_owner_failure()
     }
 }
 
+// Kernels without /proc/<pid>/task/<tid>/children (e.g. NVIDIA Jetson L4T)
+// cannot confirm teardown. A version the CLI already reported must survive.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn installed_cli_version_survives_unconfirmed_cleanup() {
+    use crate::codex_diagnostics::process::test_control::{Control, Stage};
+    let root = crate::test_support::test_tempdir("installed-version-cleanup");
+    let context = owner_failure_context(root.path());
+    let mut command = Command::new(context.runtime.path());
+    command
+        .arg("--version")
+        .env_clear()
+        .env("HOME", root.path())
+        .env("CODEX_HOME", root.path())
+        .current_dir(root.path());
+    let (control, mut events) = Control::new(Stage::AdapterVersion, true);
+    control.release();
+    let bytes = control
+        .scope(version_output(command, None))
+        .await
+        .expect("a reported version is kept when only cleanup is unconfirmed");
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap().trim(),
+        current(InstalledCli::Codex)
+    );
+    let injected = crate::codex_diagnostics::process::test_control::next(
+        &mut events,
+        Stage::AdapterVersion,
+        true,
+    )
+    .await;
+    assert!(
+        injected.home.is_dir(),
+        "unconfirmed cleanup still retains the probe directory"
+    );
+    std::fs::remove_dir_all(&injected.home).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) async fn cancel_version_owner(operation: tokio::task::JoinHandle<()>, root: &Path) {
     tokio::time::timeout(
@@ -2048,6 +2125,45 @@ fn profile_overlay_beats_inherited_and_captured_before_home_lookup() {
 }
 
 #[test]
+fn mcp_config_file_follows_the_profile_overlay() {
+    let root = tempfile::tempdir().unwrap();
+    let personal = root.path().join("personal");
+    let work = root.path().join("work");
+    let codex = conflicting_context(InstalledCli::Codex, root.path(), "#!/bin/sh\n");
+    assert_eq!(codex.mcp_config_file(), Some(personal.join("config.toml")));
+    let codex = codex.with_profile(Some(profile(
+        "codex@work",
+        "f1",
+        &[("CODEX_HOME", Some(work.to_str().unwrap()))],
+    )));
+    assert_eq!(codex.mcp_config_file(), Some(work.join("config.toml")));
+
+    let claude = conflicting_context(InstalledCli::Claude, root.path(), "#!/bin/sh\n");
+    assert_eq!(
+        claude.mcp_config_file(),
+        Some(personal.join(".claude.json"))
+    );
+    let claude_work = claude.clone().with_profile(Some(profile(
+        "claude-code@work",
+        "f1",
+        &[("CLAUDE_CONFIG_DIR", Some(work.to_str().unwrap()))],
+    )));
+    assert_eq!(
+        claude_work.mcp_config_file(),
+        Some(work.join(".claude.json"))
+    );
+    let claude_unset = claude.with_profile(Some(profile(
+        "claude-code@default-home",
+        "f1",
+        &[("CLAUDE_CONFIG_DIR", None)],
+    )));
+    assert_eq!(
+        claude_unset.mcp_config_file(),
+        Some(root.path().join(".claude.json"))
+    );
+}
+
+#[test]
 fn profile_cannot_override_enforced_executable_or_policy() {
     let root = tempfile::tempdir().unwrap();
     let context = conflicting_context(InstalledCli::Codex, root.path(), "#!/bin/sh\n")
@@ -2307,4 +2423,78 @@ fn profile_path_consumes_captured_shell_credentials_like_default() {
         env(&probe, "ANTHROPIC_API_KEY"),
         Some("personal-captured".into())
     );
+}
+
+#[test]
+fn missing_cli_discovery_is_classified_as_cli_missing() {
+    use intent_providers::installed_cli::InstalledCli;
+    for cli in [InstalledCli::Codex, InstalledCli::Claude] {
+        let Err(err) = InstalledContext::classify(cli.resolve_in_dirs(&[], false)) else {
+            panic!("no search dirs ⇒ missing CLI");
+        };
+        assert!(err.cli_missing, "{cli:?}");
+        let expected = cli.resolve_in_dirs(&[], false).unwrap_err().to_string();
+        assert_eq!(err.message, expected, "warning text is unchanged");
+        assert_eq!(String::from(err), expected);
+    }
+}
+
+#[test]
+fn codex_api_key_profile_runs_in_its_own_home_and_signs_in_with_the_key() {
+    let root = tempfile::tempdir().unwrap();
+    let base = conflicting_context(InstalledCli::Codex, root.path(), "#!/bin/sh\n");
+    let personal = root.path().join("personal");
+    std::fs::create_dir_all(&personal).unwrap();
+    std::fs::write(personal.join("auth.json"), "personal-login").unwrap();
+    let context = base.with_profile(Some(profile(
+        "codex@work",
+        "f1",
+        &[
+            ("CODEX_API_KEY", Some("sk-work")),
+            ("CODEX_ACCESS_TOKEN", None),
+            ("OPENAI_API_KEY", None),
+        ],
+    )));
+    assert!(context.signs_in_with_codex_api_key());
+    let home = context.codex_home().unwrap();
+    assert!(home.starts_with(root.path().join(".intent/codex-api-key")));
+    assert!(home.is_dir());
+    let command = launch(&context, root.path());
+    assert_eq!(env(&command, "CODEX_HOME"), Some(home.into_os_string()));
+    assert_eq!(
+        env(&command, "DEFAULT_AUTH_REQUEST"),
+        Some(r#"{"methodId":"api-key"}"#.into())
+    );
+    assert_eq!(env(&command, "CODEX_API_KEY"), Some("sk-work".into()));
+    let mut isolated = Command::new("unused-adapter");
+    context.apply_isolated(&mut isolated);
+    assert_eq!(
+        env(&isolated, "DEFAULT_AUTH_REQUEST"),
+        Some(r#"{"methodId":"api-key"}"#.into())
+    );
+    assert_eq!(
+        std::fs::read_to_string(personal.join("auth.json")).unwrap(),
+        "personal-login"
+    );
+}
+
+#[test]
+fn codex_profiles_without_an_api_key_keep_their_account_home() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    for entries in [
+        vec![("CODEX_ACCESS_TOKEN", Some("a.b.c"))],
+        vec![
+            ("CODEX_HOME", Some(work.to_str().unwrap())),
+            ("CODEX_API_KEY", Some("sk-work")),
+        ],
+        vec![("CODEX_API_KEY", Some(""))],
+    ] {
+        let context = conflicting_context(InstalledCli::Codex, root.path(), "#!/bin/sh\n")
+            .with_profile(Some(profile("codex@work", "f1", &entries)));
+        let command = launch(&context, root.path());
+        assert_eq!(env(&command, "DEFAULT_AUTH_REQUEST"), None, "{entries:?}");
+        assert!(!context.signs_in_with_codex_api_key(), "{entries:?}");
+    }
+    assert!(!root.path().join(".intent").exists());
 }

@@ -54,6 +54,14 @@ pub(crate) const REDACTED_PLACEHOLDER: &str = "********";
 /// and stripping remain supported independently of settings writes.
 pub(crate) const RETIRED_WORKSPACE_OVERRIDES_PATH: &str = "model.workspaceOverrides";
 
+/// The retired `CoW` workspace-checkout preference. Local-repository creates
+/// always provision a linked worktree; `CoW` is used only to hydrate from the
+/// repo cache. No catalog entry remains: `settings.get`/`settings.reset`
+/// reject it as unknown, old clients still writing it via `settings.update`
+/// are tolerated-and-ignored, [`cleanup_retired_settings`] deletes its stale
+/// `SQLite` row on boot, and the config.toml key is stripped as a legacy key.
+pub(crate) const RETIRED_COW_ISOLATION_PATH: &str = "workspace.cowIsolation";
+
 /// The retired `backgroundAgents.*` paths, renamed to `quickActions.*`
 /// (monorepo#1729). No catalog entry remains: `settings.get`/`settings.reset`
 /// reject them as unknown, but old clients still writing them via
@@ -73,6 +81,18 @@ pub(crate) const RETIRED_BACKGROUND_AGENT_PATHS: &[&str] = &[
 /// the key after [`migrate_active_provider_setting`] removed it from
 /// `config.toml`.
 pub(crate) const DEPRECATED_ACTIVE_PROVIDER_PATH: &str = "providers.active";
+
+/// The shared quick action model and effort, superseded by the per-action
+/// `quickActions.typeOverrides` / `typeReasoningEffortOverrides`. Like
+/// `providers.active` they keep a read-only catalog entry during the
+/// deprecation window (released clients read them from `settings.list` and
+/// write them in every quick action batch), `settings.update` tolerates and
+/// ignores writes, and [`migrate_quick_action_shared_default`] folds a stored
+/// value into each action once at boot. The one-shot chain never reads them.
+pub(crate) const DEPRECATED_QUICK_ACTION_SHARED_PATHS: &[&str] = &[
+    "quickActions.defaultModel",
+    "quickActions.defaultReasoningEffort",
+];
 
 /// Settings path of the user-editable transcription vocabulary (§5.12).
 pub(crate) const VOICE_VOCABULARY_PATH: &str = "voice.vocabulary";
@@ -208,7 +228,7 @@ type MutationHook<T> = Arc<Mutex<Option<Box<dyn FnOnce() -> T + Send>>>>;
 /// most one blocking-pool thread total (not one per request). Cache entries are
 /// invalidated on successful writes and expire on TTL.
 #[derive(Clone)]
-pub(crate) struct AsyncSecretStore {
+pub struct AsyncSecretStore {
     paired_gitlab: Option<std::path::PathBuf>,
     repository_gate: Arc<OnceLock<GitlabCredentialGate>>,
     repository_write: Option<Arc<RepositorySettingsWrite>>,
@@ -485,7 +505,12 @@ impl AsyncSecretStore {
     /// `Err` on timeout / backing-error. Concurrent callers for the same `account`
     /// are coalesced into a single `spawn_blocking`; a cached result is served
     /// without touching the backing store until it expires.
-    pub(crate) async fn load(&self, account: &str) -> Result<Option<String>> {
+    #[expect(
+        clippy::missing_errors_doc,
+        clippy::missing_panics_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub async fn load(&self, account: &str) -> Result<Option<String>> {
         let action = {
             let mut state = self.state.lock().unwrap();
             match state.entries.get(account) {
@@ -1235,10 +1260,27 @@ impl SettingDefinition {
         if self.sensitive {
             m.insert("sensitive".into(), json!(true));
         }
+        // Always present (unlike the presence-detected flags above): a client
+        // reads its absence as an older daemon, not as "proposable".
+        m.insert("proposable".into(), json!(self.proposable()));
         if let Some(impact) = self.token_impact {
             m.insert("tokenImpact".into(), json!(impact));
         }
         Value::Object(m)
+    }
+
+    /// Whether an Assistant chat settings-change card may change this setting
+    /// (`proposable` on the wire, §5.12). Secrets, read-only keys and the
+    /// security-relevant families in [`PROPOSAL_EXCLUDED_PREFIXES`] /
+    /// [`PROPOSAL_EXCLUDED_PATHS`] are never proposable; clients refuse a card
+    /// change to a daemon setting unless this flag is `true`.
+    pub(crate) fn proposable(&self) -> bool {
+        !self.sensitive
+            && !self.read_only
+            && !PROPOSAL_EXCLUDED_PATHS.contains(&self.path)
+            && !PROPOSAL_EXCLUDED_PREFIXES
+                .iter()
+                .any(|prefix| self.path.starts_with(prefix))
     }
 
     /// Attach an approximate token-impact annotation (`tokenImpact` on the
@@ -1291,10 +1333,17 @@ impl SettingDefinition {
                     ))
                 }
             },
+            // A nullable number (no default) accepts `null` as "unset".
+            SettingType::Number { .. } if value.is_null() && self.default_value.is_none() => {}
             SettingType::Number { min, max } => {
                 let Some(n) = value.as_f64() else {
                     return invalid(format!("{}: expected a number", self.path));
                 };
+                if WHOLE_DAY_PATHS.contains(&self.path)
+                    && (n.fract() != 0.0 || n > f64::from(u32::MAX))
+                {
+                    return invalid(format!("{}: expected a whole number of days", self.path));
+                }
                 if let Some(min) = min {
                     if n < min {
                         return invalid(format!("{}: must be >= {min}", self.path));
@@ -1310,6 +1359,47 @@ impl SettingDefinition {
         Ok(())
     }
 }
+
+/// Setting families an Assistant chat card must never change, even though
+/// they are neither sensitive nor read-only: the listener, auth and tunnel
+/// (`server.`), guest access (`sharing.`), forge endpoints, OAuth clients and
+/// credential routing (`sourceControl.`), account companions of stored
+/// secrets (`accounts.`), and running agents for other daemons
+/// (`remoteAgents.`). Users change these in Settings.
+const PROPOSAL_EXCLUDED_PREFIXES: &[&str] = &[
+    "server.",
+    "sharing.",
+    "sourceControl.",
+    "accounts.",
+    "remoteAgents.",
+    "push.",
+];
+
+/// Individual settings an Assistant chat card must never change: the primary
+/// identity key, the Git SSH key, executables the daemon runs (provider CLIs,
+/// auggie, the terminal shell), data/workspace locations, the command
+/// permission rules, the prompt rules injected into every agent's system
+/// prompt, opaque client/daemon state blobs and the daemon's mode.
+const PROPOSAL_EXCLUDED_PATHS: &[&str] = &[
+    "identity.provider",
+    "userRules",
+    "workspaceRules",
+    "workspace.sshKeyPath",
+    "providers.paths",
+    "context.auggiePath",
+    "workspace.defaultShell",
+    "storage.dataDir",
+    "workspaces.root",
+    "workspace.worktreesLocation",
+    "permissions.rules",
+    "quickActions.providerSettings",
+    "repos.known",
+    "workspace.changeHistory",
+    "workspaceInitializer.state",
+    "hardwareConsole.state",
+    "daemon.mode",
+    "agents.permissionPolicy",
+];
 
 /// Look up a definition by dotted `path`, or `None` when unknown.
 pub(crate) fn find_definition(path: &str) -> Option<SettingDefinition> {
@@ -1693,7 +1783,28 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         None,
     );
     providers_active.read_only = true;
-    let mut definitions = vec![
+    // Deprecated like `providers.active`: superseded by the per-action keys
+    // and folded into them once at boot.
+    let mut quick_action_shared_model = string(
+        "quickActions.defaultModel",
+        "Shared quick action model (deprecated)",
+        "Deprecated: superseded by quickActions.typeOverrides (copied into each action and \
+         removed from config.toml once at startup; never consulted; read-only on the wire)",
+        "providers",
+        None,
+    );
+    quick_action_shared_model.read_only = true;
+    let mut quick_action_shared_effort = string(
+        "quickActions.defaultReasoningEffort",
+        "Shared quick action effort (deprecated)",
+        "Deprecated: superseded by quickActions.typeReasoningEffortOverrides (copied into each \
+         action and removed from config.toml once at startup; never consulted; read-only on \
+         the wire)",
+        "providers",
+        None,
+    );
+    quick_action_shared_effort.read_only = true;
+    vec![
         // --- Group A: providers / agents -----------------------------------
         providers_active,
         object(
@@ -1745,31 +1856,19 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "providers",
             None,
         ),
-        string(
-            "quickActions.defaultModel",
-            "Default quick action model",
-            "Model for single-shot quick actions (commit messages, PR descriptions, quick tasks); never applied to agent sessions",
-            "providers",
-            None,
-        ),
+        quick_action_shared_model,
         object(
             "quickActions.typeOverrides",
             "Quick action model overrides",
-            "Per-quick-action model overrides (commit, pr, review, fast)",
+            "Model per quick action (commit, pr, review, walkthrough); blank or absent uses the provider default",
             "providers",
             Some(json!({})),
         ),
-        string(
-            "quickActions.defaultReasoningEffort",
-            "Default quick action effort",
-            "Reasoning effort for quick actions; blank uses the provider default",
-            "providers",
-            None,
-        ),
+        quick_action_shared_effort,
         object(
             "quickActions.typeReasoningEffortOverrides",
             "Quick action effort overrides",
-            "Per-action reasoning effort; blank or absent inherits the shared quick action effort",
+            "Per-action reasoning effort; blank or absent uses the provider default",
             "providers",
             Some(json!({})),
         ),
@@ -1824,13 +1923,31 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "git",
             true,
         ),
-        boolean(
-            "workspace.cowIsolation",
-            "Copy-on-Write Isolation",
-            "CoW workspaces + per-agent sandboxes (requires CoW filesystem support on the workspaces root)",
+        // Whole days; 0 (the default) turns the idle auto-archive sweep off.
+        number(
+            AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH,
+            "Auto-archive idle workspaces (days)",
+            "Archive workspaces with no activity for this many days; archiving stops their agents, hooks and monitors and keeps their folders, and workspaces with uncommitted changes or unpushed commits are skipped (0 = off, the default)",
             "workspace",
-            false,
+            Some(0.0),
+            None,
+            f64::from(intent_core::settings_file::DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS),
         ),
+        // Optional positive integer; the absent key (no default) is off.
+        SettingDefinition {
+            path: PURGE_ARCHIVED_AFTER_DAYS_PATH,
+            label: "Purge archived workspace folders (days)",
+            description: "Delete the folders of workspaces archived longer than this many days to free disk space; conversations, notes, tasks and the git branch are kept, and folders with uncommitted changes are skipped (absent = off)",
+            category: "workspace",
+            ty: SettingType::Number {
+                min: Some(1.0),
+                max: None,
+            },
+            default_value: None,
+            sensitive: false,
+            read_only: false,
+            token_impact: None,
+        },
         // --- Group A: MCP ----------------------------------------------------
         boolean(
             "mcp.enableUserServers",
@@ -1892,6 +2009,13 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "RTK enabled",
             "Enable RTK compressed CLI output mode in agent prompts",
             "tools",
+            false,
+        ),
+        boolean(
+            "push.relayEnabled",
+            "Push relay",
+            "Publish workspace activity to the push relay for iOS Live Activities and alerts",
+            "notifications",
             false,
         ),
         // --- Group B: server / transport ------------------------------------
@@ -2402,6 +2526,20 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             &["auto", "on", "off"],
             "auto",
         ),
+        enumerated(
+            "agents.permissionPolicy",
+            "Tool approvals",
+            "How agents' tool permission requests are answered by default: interactive asks you \
+             in the chat, allow approves every request, auto approves reads and denies the rest, \
+             deny refuses every request. A chat's own setting overrides it, and the \
+             INTENTD_PERMISSION_POLICY environment variable overrides this setting. Applies at \
+             each agent's next turn; agents on remote machines use remoteAgents.permission. \
+             Except under allow, Codex runs in its workspace-write sandbox and asks only to \
+             write outside the workspace or use the network",
+            "agents",
+            &["interactive", "allow", "auto", "deny"],
+            "allow",
+        ),
         number(
             "events.streamRetentionHours",
             "Event stream retention hours",
@@ -2495,6 +2633,14 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         )
         .with_token_impact("~50 tokens/session"),
         boolean(
+            "agentFeatures.desktopControl",
+            "Desktop control",
+            "Expose consent-based desktop control (ws.desktop.*) to agents; applies to new sessions only",
+            "agentFeatures",
+            true,
+        )
+        .with_token_impact("~50 tokens/session"),
+        boolean(
             "agentFeatures.richChatBlocks",
             "Rich chat blocks",
             "Include rich chat block guidance (mermaid, ws-block, nav-link) in agent prompts; applies to new sessions only",
@@ -2510,6 +2656,14 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             true,
         )
         .with_token_impact("~180 tokens/session"),
+        boolean(
+            "agentFeatures.secretRequests",
+            "Secret requests",
+            "Let top-level agents ask you for secrets (ws.secret.*) that Intent holds in memory and passes only to that agent's ws.host.exec calls; needs Host exec; applies to new sessions only",
+            "agentFeatures",
+            false,
+        )
+        .with_token_impact("~260 tokens/session"),
         boolean(
             "agentFeatures.attentionRequests",
             "Attention requests",
@@ -2637,17 +2791,30 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             Some(86_400.0),
             120.0,
         ),
-    ];
-    definitions.extend(
-        intent_providers::ACP_PROVIDERS
-            .iter()
-            .filter_map(|provider| {
-                provider.access_token().map(|token| {
-                    secret(token.setting_path, token.label, token.guidance, "providers")
-                })
-            }),
-    );
-    definitions
+        enumerated(
+            "remoteAgents.permission",
+            "Remote agent permissions",
+            "How provider permission prompts of remote agents are answered on this machine, since no client is attached (allowAll, autoByRisk or denyAll)",
+            "remoteAgents",
+            &["allowAll", "autoByRisk", "denyAll"],
+            "allowAll",
+        ),
+        boolean(
+            "remoteAgents.allowHomes",
+            "Allow workspace homes",
+            "Whether backends this machine is exposed to may keep a workspace's home here: its checkout, terminals and app scripts, run under this account",
+            "remoteAgents",
+            true,
+        ),
+        enumerated(
+            "daemon.mode",
+            "Daemon mode",
+            "regular runs the full daemon; node turns its own orchestration off (no workspaces, local agents, hooks, scripts or monitors) and serves only the node-mode method list; orchestrator keeps workspaces and the app here but runs every agent on other machines and never starts a provider process here. Changeable only over the local socket; takes effect at the next daemon start. intentd serve --node or --orchestrator selects a mode for one run without changing this",
+            "daemon",
+            &["regular", "node", "orchestrator"],
+            "regular",
+        ),
+    ]
 }
 
 /// The effective `workspace.branchPrefix` (default empty) — prepended to
@@ -2726,6 +2893,88 @@ pub fn report_to_parent_debounce_seconds(settings: &SettingsFile) -> u32 {
 #[must_use]
 pub fn history_replay_tool_content_chars(settings: &SettingsFile) -> usize {
     settings.agents.history_replay_tool_content_chars as usize
+}
+
+/// Settings path of the idle auto-archive window (PROTOCOL §5.12).
+pub(crate) const AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH: &str = "workspace.autoArchiveIdleAfterDays";
+
+/// Settings path of the automatic purge window (PROTOCOL §5.12).
+pub(crate) const PURGE_ARCHIVED_AFTER_DAYS_PATH: &str = "workspace.purgeArchivedAfterDays";
+
+/// The deprecated predecessor of [`PURGE_ARCHIVED_AFTER_DAYS_PATH`]. No
+/// catalog entry remains (older clients hide their toggle); the key still
+/// parses so [`migrate_auto_retire_setting`] can carry it over, and writes
+/// from old clients are tolerated-and-ignored.
+pub(crate) const DEPRECATED_AUTO_RETIRE_PATH: &str = "workspace.autoRetireArchivedAfterDays";
+
+/// Day-count settings that must be whole numbers.
+const WHOLE_DAY_PATHS: [&str; 2] = [
+    AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH,
+    PURGE_ARCHIVED_AFTER_DAYS_PATH,
+];
+
+/// The effective `workspace.autoArchiveIdleAfterDays` setting: `Some(days)`
+/// when the idle auto-archive sweep is on, `None` when it is `0` (the
+/// default, off) — read live from the settings snapshot at each sweep.
+#[must_use]
+pub fn auto_archive_idle_after_days(settings: &SettingsFile) -> Option<u32> {
+    Some(settings.workspace.auto_archive_idle_after_days).filter(|days| *days > 0)
+}
+
+/// The effective `workspace.purgeArchivedAfterDays` setting: `Some(days)`
+/// when the automatic purge sweep is on, `None` when the key is absent (or a
+/// hand-edited `0`) — read live from the settings snapshot at each sweep.
+/// While the new key is unset, a (hand-edited or not yet migrated) legacy
+/// `autoRetireArchivedAfterDays` still applies.
+#[must_use]
+pub fn purge_archived_after_days(settings: &SettingsFile) -> Option<u32> {
+    settings
+        .workspace
+        .purge_archived_after_days
+        .or(settings.workspace.auto_retire_archived_after_days)
+        .filter(|days| *days > 0)
+}
+
+/// One-time boot migration of the deprecated
+/// `workspace.autoRetireArchivedAfterDays` to `workspace.purgeArchivedAfterDays`
+/// (same value semantics). When only the legacy key is set its value is
+/// carried over; when both are set the new key wins. Either way the legacy
+/// key is removed from config.toml in the same atomic, comment-preserving
+/// [`SettingsRegistry::apply`] batch. A file without the legacy key is never
+/// rewritten. A failed rewrite is logged and skipped: the file stays intact
+/// and the purge sweep keeps honoring the legacy key, so the next boot
+/// retries.
+pub fn migrate_auto_retire_setting(registry: &SettingsRegistry) {
+    let snapshot = registry.snapshot();
+    let workspace = &snapshot.effective.workspace;
+    let Some(legacy) = workspace.auto_retire_archived_after_days else {
+        return;
+    };
+    let carried = workspace.purge_archived_after_days.is_none() && legacy > 0;
+    let mut changes: Vec<(String, Value)> = Vec::with_capacity(2);
+    if carried {
+        changes.push((PURGE_ARCHIVED_AFTER_DAYS_PATH.to_string(), json!(legacy)));
+    }
+    changes.push((DEPRECATED_AUTO_RETIRE_PATH.to_string(), Value::Null));
+    if let Err(e) = registry.apply(&changes) {
+        tracing::warn!(
+            error = %e,
+            "failed to migrate workspace.autoRetireArchivedAfterDays to \
+             workspace.purgeArchivedAfterDays; continuing (next boot retries)"
+        );
+        return;
+    }
+    if carried {
+        tracing::info!(
+            days = legacy,
+            "migrated workspace.autoRetireArchivedAfterDays to workspace.purgeArchivedAfterDays"
+        );
+    } else {
+        tracing::info!(
+            "removed deprecated workspace.autoRetireArchivedAfterDays from config.toml; \
+             the already-set workspace.purgeArchivedAfterDays wins"
+        );
+    }
 }
 
 /// The effective `agents.toolPayloadRetentionDays` setting: `Some(days)` when
@@ -2817,18 +3066,20 @@ pub async fn import_legacy_settings(
 /// member that fails the typed schema is skipped with a warning and the rest
 /// still carry over.
 ///
-/// # Errors
-///
-/// Never errors today: migration failures are logged and skipped. The `Result` keeps parity with the other startup migrations.
-pub fn migrate_quick_action_settings(registry: &SettingsRegistry) -> Result<()> {
+/// Returns `false` when a member's write failed (not its validation): the
+/// legacy table must then stay in the file so the next boot retries. A write
+/// that keeps failing keeps the legacy keys, with a warning at each boot.
+#[must_use]
+pub fn migrate_quick_action_settings(registry: &SettingsRegistry) -> bool {
     const MEMBERS: [&str; 3] = ["defaultModel", "typeOverrides", "providerSettings"];
     let Some(legacy) = registry.legacy_values().get("backgroundAgents").cloned() else {
-        return Ok(());
+        return true;
     };
     let Some(table) = legacy.as_object() else {
         tracing::warn!("legacy [backgroundAgents] is not a table; discarding");
-        return Ok(());
+        return true;
     };
+    let mut complete = true;
     let mut migrated: Vec<String> = Vec::new();
     let unknown: Vec<&str> = table
         .keys()
@@ -2850,11 +3101,16 @@ pub fn migrate_quick_action_settings(registry: &SettingsRegistry) -> Result<()> 
             tracing::debug!(path, "quick-action key already set; keeping current value");
             continue;
         }
-        if let Err(e) = registry.apply(&[(path.clone(), value.clone())]) {
-            tracing::warn!(path, error = %e, "failed to migrate legacy [backgroundAgents] member; discarding");
-            continue;
+        match registry.apply(&[(path.clone(), value.clone())]) {
+            Ok(_) => migrated.push(path),
+            Err(Error::InvalidParams(e)) => {
+                tracing::warn!(path, error = %e, "legacy [backgroundAgents] member is invalid; discarding");
+            }
+            Err(e) => {
+                tracing::warn!(path, error = %e, "failed to migrate legacy [backgroundAgents] member; next boot retries");
+                complete = false;
+            }
         }
-        migrated.push(path);
     }
     if !migrated.is_empty() {
         tracing::info!(
@@ -2862,7 +3118,195 @@ pub fn migrate_quick_action_settings(registry: &SettingsRegistry) -> Result<()> 
             "migrated legacy [backgroundAgents] into quickActions.*"
         );
     }
-    Ok(())
+    complete
+}
+
+/// Action types that inherited the shared quick action model and effort.
+/// `walkthrough` has no settings row but resolves through the same chain.
+const QUICK_ACTION_SHARED_TYPES: [&str; 4] = ["commit", "pr", "review", "walkthrough"];
+
+/// Copy a shared quick action value into each action type whose own value
+/// is blank or absent.
+fn fold_shared_into_actions(map: &mut serde_json::Map<String, Value>, shared: &str) {
+    for key in QUICK_ACTION_SHARED_TYPES {
+        let blank = map
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(|v| v.trim().is_empty());
+        if blank {
+            map.insert(key.to_string(), Value::String(shared.to_string()));
+        }
+    }
+}
+
+/// The bare model a shared value names for `provider`. A legacy compound
+/// value counts only when its prefix is `provider` (or the base provider of a
+/// profile) and its remainder is a bare id: the per-action keys accept bare
+/// ids only, so a model of another provider is dropped.
+fn shared_model_for(value: &str, provider: Option<&str>) -> Option<String> {
+    let value = value.trim();
+    let model = match value.split_once(':') {
+        None => value,
+        Some((prefix, rest)) => {
+            let own = provider.map(intent_providers::base_provider_id) == Some(prefix.trim());
+            let rest = rest.trim();
+            if !own || rest.contains(':') {
+                return None;
+            }
+            rest
+        }
+    };
+    (!model.is_empty()).then(|| model.to_string())
+}
+
+fn nonblank_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// Fold one provider snapshot bag (`quickActions.providerSettings.<id>`).
+/// Returns whether the bag changed.
+fn fold_quick_action_snapshot(bag: &mut serde_json::Map<String, Value>, provider: &str) -> bool {
+    let model = bag
+        .get("defaultModel")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let effort = bag
+        .get("defaultReasoningEffort")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut changed = false;
+    if let Some(raw) = model.filter(|m| !m.is_empty()) {
+        let folded = shared_model_for(&raw, Some(provider));
+        if folded.is_none() {
+            tracing::warn!(
+                model = raw.as_str(),
+                provider,
+                "provider snapshot's shared quick action model names another \
+                 provider; dropping it"
+            );
+        }
+        if let Some(shared) = folded {
+            let entry = bag
+                .entry("typeOverrides")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = entry.as_object_mut() {
+                fold_shared_into_actions(map, &shared);
+            }
+        }
+        bag.insert("defaultModel".to_string(), Value::String(String::new()));
+        changed = true;
+    }
+    if let Some(raw) = effort.filter(|e| !e.is_empty()) {
+        if let Some(shared) = nonblank_str(Some(&Value::String(raw))) {
+            let entry = bag
+                .entry("typeReasoningEffortOverrides")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = entry.as_object_mut() {
+                fold_shared_into_actions(map, &shared);
+            }
+        }
+        bag.insert(
+            "defaultReasoningEffort".to_string(),
+            Value::String(String::new()),
+        );
+        changed = true;
+    }
+    changed
+}
+
+/// One-time boot migration of the deprecated shared quick action model and
+/// effort (`quickActions.defaultModel` / `defaultReasoningEffort`). Each
+/// action type that inherited a shared value gets it as its own
+/// (`typeOverrides` / `typeReasoningEffortOverrides`), so no quick action
+/// changes model or effort at upgrade; then both shared keys are removed from
+/// `config.toml`. The same fold runs on every provider snapshot in
+/// `quickActions.providerSettings`, so a later provider switch restores
+/// per-action values too. A compound shared model keeps only a bare id of its
+/// own provider. Runs after [`migrate_quick_action_settings`], which can
+/// carry a legacy `[backgroundAgents]` default into the shared key. A file
+/// without a shared value or snapshot default is never rewritten. A failed
+/// rewrite is logged and skipped; the next boot retries.
+pub fn migrate_quick_action_shared_default(registry: &SettingsRegistry) {
+    let model = nonblank_str(registry.get("quickActions.defaultModel").as_ref());
+    let effort = nonblank_str(registry.get("quickActions.defaultReasoningEffort").as_ref());
+    // `providers.active` is still set when its carry-over into
+    // `model.defaultProvider` has not succeeded; it names the same provider.
+    let provider = nonblank_str(registry.get("model.defaultProvider").as_ref())
+        .or_else(|| nonblank_str(registry.get(DEPRECATED_ACTIVE_PROVIDER_PATH).as_ref()));
+    let mut changes: Vec<(String, Value)> = Vec::new();
+    if let Some(raw) = &model {
+        let folded = shared_model_for(raw, provider.as_deref());
+        if folded.is_none() {
+            tracing::warn!(
+                model = raw.as_str(),
+                provider = provider.as_deref(),
+                "shared quick action model names another provider; dropping it \
+                 (per-action models accept bare ids only)"
+            );
+        }
+        if let Some(shared) = folded {
+            let mut map = registry
+                .get("quickActions.typeOverrides")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            fold_shared_into_actions(&mut map, &shared);
+            changes.push(("quickActions.typeOverrides".to_string(), Value::Object(map)));
+        }
+    }
+    if let Some(shared) = &effort {
+        let mut map = registry
+            .get("quickActions.typeReasoningEffortOverrides")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        fold_shared_into_actions(&mut map, shared);
+        changes.push((
+            "quickActions.typeReasoningEffortOverrides".to_string(),
+            Value::Object(map),
+        ));
+    }
+    if let Some(mut snapshots) = registry
+        .get("quickActions.providerSettings")
+        .and_then(|v| v.as_object().cloned())
+    {
+        let mut folded_any = false;
+        for (id, bag) in &mut snapshots {
+            if let Some(bag) = bag.as_object_mut() {
+                folded_any |= fold_quick_action_snapshot(bag, id);
+            }
+        }
+        if folded_any {
+            changes.push((
+                "quickActions.providerSettings".to_string(),
+                Value::Object(snapshots),
+            ));
+        }
+    }
+    for path in DEPRECATED_QUICK_ACTION_SHARED_PATHS {
+        if registry.origin(path) != Some(SettingOrigin::Default) {
+            changes.push(((*path).to_string(), Value::Null));
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
+    if let Err(e) = registry.apply(&changes) {
+        tracing::warn!(
+            error = %e,
+            "failed to fold the shared quick action default into each action; \
+             continuing (next boot retries)"
+        );
+        return;
+    }
+    tracing::info!(
+        model = model.as_deref(),
+        effort = effort.as_deref(),
+        "copied the shared quick action default into each action and removed it \
+         from config.toml"
+    );
 }
 
 /// One-time boot migration of the deprecated `providers.active` OUT of
@@ -2883,19 +3327,14 @@ pub fn migrate_quick_action_settings(registry: &SettingsRegistry) -> Result<()> 
 /// key is never rewritten (the read path stays rewrite-free). Both writes go
 /// through [`SettingsRegistry::apply`] in one atomic batch, so the raw
 /// document, typed file, and effective snapshot stay in sync — origin
-/// tracking and `settings.reset` behave as if the key was never set.
-///
-/// # Errors
-///
-/// Never errors today: migration failures are logged and skipped (the file
-/// stays intact, so the next boot retries). The `Result` keeps parity with
-/// the other startup migrations.
-pub fn migrate_active_provider_setting(registry: &SettingsRegistry) -> Result<()> {
+/// tracking and `settings.reset` behave as if the key was never set. A failed
+/// rewrite is logged and skipped; the next boot retries.
+pub fn migrate_active_provider_setting(registry: &SettingsRegistry) {
     let Some(active) = registry
         .get("providers.active")
         .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
     else {
-        return Ok(());
+        return;
     };
     let target_set = registry
         .get("model.defaultProvider")
@@ -2921,7 +3360,7 @@ pub fn migrate_active_provider_setting(registry: &SettingsRegistry) -> Result<()
             "failed to migrate deprecated providers.active out of config.toml; \
              continuing (next boot retries)"
         );
-        return Ok(());
+        return;
     }
     if let Some(canonical) = carried {
         tracing::info!(
@@ -2948,27 +3387,23 @@ pub fn migrate_active_provider_setting(registry: &SettingsRegistry) -> Result<()
              model.defaultProvider"
         );
     }
-    Ok(())
 }
 
 /// One-time boot cleanup of stale `SQLite` rows for retired settings. The
 /// per-workspace override blob (`model.workspaceOverrides`, monorepo#1000)
-/// no longer has a catalog entry or any reader; delete its row so stale
-/// state cannot resurface if the key ever returns. Idempotent — deleting an
-/// absent row is a no-op.
+/// and the `CoW` checkout preference (`workspace.cowIsolation`) no longer
+/// have a catalog entry or any reader; delete their rows so stale state
+/// cannot resurface if a key ever returns. Idempotent — deleting an absent
+/// row is a no-op.
 ///
 /// # Errors
 ///
 /// Returns `Error::Internal` if deleting the settings row fails.
 pub async fn cleanup_retired_settings(store: &Store) -> Result<()> {
-    if store
-        .delete_setting(RETIRED_WORKSPACE_OVERRIDES_PATH)
-        .await?
-    {
-        tracing::info!(
-            path = RETIRED_WORKSPACE_OVERRIDES_PATH,
-            "deleted stale settings row for retired setting"
-        );
+    for path in [RETIRED_WORKSPACE_OVERRIDES_PATH, RETIRED_COW_ISOLATION_PATH] {
+        if store.delete_setting(path).await? {
+            tracing::info!(path, "deleted stale settings row for retired setting");
+        }
     }
     Ok(())
 }
@@ -3433,7 +3868,10 @@ impl<'a> SettingsService<'a> {
             // hard rejection would fail whole batches from old clients).
             if RETIRED_BACKGROUND_AGENT_PATHS.contains(&path)
                 || path == DEPRECATED_ACTIVE_PROVIDER_PATH
+                || DEPRECATED_QUICK_ACTION_SHARED_PATHS.contains(&path)
+                || path == DEPRECATED_AUTO_RETIRE_PATH
                 || path == "agents.flushQueuedMessages"
+                || path == RETIRED_COW_ISOLATION_PATH
             {
                 tracing::debug!(path, "ignoring settings.update for retired setting");
                 continue;
@@ -3447,16 +3885,6 @@ impl<'a> SettingsService<'a> {
                 return Err(Error::InvalidParams(format!("{path} is read-only")));
             }
             def.validate(&value)?;
-            if intent_providers::ACP_PROVIDERS
-                .iter()
-                .filter_map(intent_providers::ProviderConfig::access_token)
-                .any(|token| token.setting_path == path)
-                && value.as_str().is_some_and(|token| token.trim().is_empty())
-            {
-                return Err(Error::InvalidParams(format!(
-                    "{path}: token must not be blank; use settings.reset to remove it"
-                )));
-            }
             let value = if path == "sharing.machineName" {
                 let name = value.as_str().expect("string validated above");
                 json!(
@@ -3928,100 +4356,6 @@ async fn join_all_pinned<T>(
 
 #[cfg(test)]
 mod tests {
-    #[intent_test_macros::daemon_test]
-    async fn provider_access_tokens_store_replace_remove_and_redact() {
-        let dir = crate::test_support::test_tempdir("provider-token-settings");
-        let store = Store::open(&dir.path().join("state.db")).await.unwrap();
-        let registry = SettingsRegistry::load(dir.path().join("config.toml")).unwrap();
-        let raw = Arc::new(InMemorySecretStore::default());
-        let secrets = AsyncSecretStore::new(raw.clone());
-        let svc = SettingsService::new(&store, &secrets, Some(&registry));
-        raw.store("unrelated.apiKey", "existing-api-key").unwrap();
-        for path in [
-            "providers.claude-code.accessToken",
-            "providers.codex.accessToken",
-        ] {
-            assert_eq!(svc.get(path).await.unwrap()["value"], Value::Null);
-            let missing = svc
-                .update(&json!([{ "path": path, "value": REDACTED_PLACEHOLDER }]))
-                .await;
-            assert!(matches!(missing, Err(Error::InvalidParams(_))));
-            for token in ["synthetic-original-token", "synthetic-replacement-token"] {
-                let applied = svc
-                    .update(&json!([{ "path": path, "value": token }]))
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    applied,
-                    vec![json!({"path":path,"value":REDACTED_PLACEHOLDER})]
-                );
-                assert_eq!(raw.load(path).unwrap().as_deref(), Some(token));
-                assert_eq!(store.get_setting(path).await.unwrap(), None);
-                assert_eq!(registry.get(path), None);
-                let read = svc.get(path).await.unwrap();
-                assert_eq!(read["value"], REDACTED_PLACEHOLDER);
-                assert_eq!(read["definition"]["sensitive"], true);
-                let list = svc.list().await.unwrap();
-                assert!(!list.to_string().contains(token));
-                assert_eq!(
-                    list["settings"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|s| s["path"] == path)
-                        .unwrap()["value"],
-                    REDACTED_PLACEHOLDER
-                );
-                svc.update(&json!([{ "path": path, "value": REDACTED_PLACEHOLDER }]))
-                    .await
-                    .unwrap();
-                assert_eq!(raw.load(path).unwrap().as_deref(), Some(token));
-            }
-            for invalid in [
-                Value::Null,
-                json!(42),
-                json!(""),
-                json!("  \n\t"),
-                json!({"token":"synthetic-invalid"}),
-            ] {
-                assert!(matches!(
-                    svc.update(&json!([{ "path": path, "value": invalid }]))
-                        .await,
-                    Err(Error::InvalidParams(_))
-                ));
-                assert_eq!(
-                    raw.load(path).unwrap().as_deref(),
-                    Some("synthetic-replacement-token")
-                );
-            }
-            svc.reset(path).await.unwrap();
-            assert_eq!(raw.load(path).unwrap(), None);
-            assert_eq!(svc.get(path).await.unwrap()["value"], Value::Null);
-            svc.reset(path).await.unwrap();
-        }
-        assert_eq!(
-            raw.load("unrelated.apiKey").unwrap().as_deref(),
-            Some("existing-api-key")
-        );
-        for path in [
-            "providers.auggie.accessToken",
-            "providers.unknown.accessToken",
-            "providers.claude.accessToken",
-        ] {
-            assert!(matches!(svc.get(path).await, Err(Error::InvalidParams(_))));
-            assert!(matches!(
-                svc.update(&json!([{ "path": path, "value": "synthetic-unsupported" }]))
-                    .await,
-                Err(Error::InvalidParams(_))
-            ));
-            assert!(matches!(
-                svc.reset(path).await,
-                Err(Error::InvalidParams(_))
-            ));
-            assert_eq!(raw.load(path).unwrap(), None);
-        }
-    }
-
     use super::*;
 
     #[intent_test_macros::daemon_test]
@@ -4141,7 +4475,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         let registry = Arc::new(SettingsRegistry::load(&path).unwrap());
         let bus = crate::EventBus::new(store.clone());
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_settings_registry(registry.clone())
             .with_event_bus(bus.clone());
         let mut events = bus.subscribe(SubscriptionFilter {
@@ -4214,7 +4548,7 @@ mod tests {
             std::fs::write(&path, seed).unwrap();
             let registry = Arc::new(SettingsRegistry::load(&path).unwrap());
             let bus = crate::EventBus::new(store.clone());
-            let services = crate::Services::new(store)
+            let services = crate::Services::new_isolated(store)
                 .with_settings_registry(registry.clone())
                 .with_event_bus(bus.clone());
             let mut events = bus.subscribe(SubscriptionFilter {
@@ -4340,6 +4674,156 @@ mod tests {
         assert_eq!(def.category, "linear");
         assert!(matches!(def.ty, SettingType::String));
         assert!(def.default_value.is_none());
+    }
+
+    /// Every setting an Assistant chat card may change, pinned so that adding
+    /// a daemon setting is a reviewed decision: a new non-sensitive setting is
+    /// proposable by default and lands in this list, unless it belongs in
+    /// `PROPOSAL_EXCLUDED_PREFIXES` / `PROPOSAL_EXCLUDED_PATHS` because it
+    /// controls access, credentials, executables, locations or opaque state.
+    /// Clients apply any proposable path through `settings.update`, so this
+    /// list is also the set chat cards must be able to apply.
+    #[test]
+    fn proposable_settings_are_pinned() {
+        let expected: &[&str] = &[
+            "providers.enabled",
+            "providers.fastMode",
+            "model.default",
+            "model.defaultProvider",
+            "model.providerDefaults",
+            "model.defaultReasoningEffort",
+            "quickActions.typeOverrides",
+            "quickActions.typeReasoningEffortOverrides",
+            "specialists.default",
+            "workspace.branchPrefix",
+            "git.autoCommit",
+            "workspace.autoArchiveIdleAfterDays",
+            "workspace.purgeArchivedAfterDays",
+            "mcp.enableUserServers",
+            "mcp.disabledServers",
+            "notifications.enabled",
+            "notifications.soundEnabled",
+            "notifications.soundOnlyWhenUnfocused",
+            "notifications.volume",
+            "rtk.enabled",
+            "voice.provider",
+            "voice.language",
+            "voice.openai.model",
+            "voice.workspaceVocabulary.maxTerms",
+            "voice.vocabulary",
+            "context.enabled",
+            "context.allowIndexing",
+            "logging.level",
+            "agents.maxConcurrent",
+            "agents.memoryBudgetMb",
+            "agents.acpNodeMaxOldSpaceMb",
+            "agents.maxConcurrentAdapters",
+            "agents.maxTopLevelAgents",
+            "agents.idleReapMinutes",
+            "agents.reportToParentDebounceSeconds",
+            "agents.historyReplayToolContentChars",
+            "agents.toolPayloadRetentionDays",
+            "agents.resumeInterruptedOnStart",
+            "events.streamRetentionHours",
+            "scripts.outputRetentionHours",
+            "scripts.outputMaxBytesPerRun",
+            "workspaceApi.maxOutputChars",
+            "workspaceApi.toonOutput",
+            "agentFeatures.backgroundHooks",
+            "agentFeatures.hostExec",
+            "agentFeatures.scripts",
+            "agentFeatures.terminalAccess",
+            "agentFeatures.browserAutomation",
+            "agentFeatures.desktopControl",
+            "agentFeatures.richChatBlocks",
+            "agentFeatures.structuredQuestions",
+            "agentFeatures.secretRequests",
+            "agentFeatures.attentionRequests",
+            "agentFeatures.stateSnapshot",
+            "agentFeatures.prMonitor",
+            "agentFeatures.taskGraph",
+            "agentFeatures.peerAgents",
+            "agentFeatures.mcpTools",
+            "prMonitor.maxPerAgent",
+            "prMonitor.debounceSeconds",
+            "prMonitor.pollSeconds",
+            "prMonitor.hourlyRequestBudget",
+            "prMonitor.quotaSharePercent",
+            "prCache.maxAgeSeconds",
+            "updates.checkOnIdle",
+            "updates.idleCheckIntervalMinutes",
+            "updates.idleGraceSeconds",
+        ];
+        let actual: Vec<&str> = definitions()
+            .iter()
+            .filter(|def| def.proposable())
+            .map(|def| def.path)
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "classify the new or changed setting: add it to this list if a chat \
+             card may change it, or to PROPOSAL_EXCLUDED_PATHS / \
+             PROPOSAL_EXCLUDED_PREFIXES if it is security-relevant"
+        );
+    }
+
+    /// Sensitive, read-only and excluded settings are never proposable, and
+    /// the wire definition always carries the flag so a client can tell a
+    /// refusal apart from an older daemon that omits it.
+    #[test]
+    fn proposable_flag_is_on_the_wire_and_excludes_security_relevant_settings() {
+        for def in definitions() {
+            let wire = def.definition_json();
+            assert_eq!(
+                wire.get("proposable"),
+                Some(&json!(def.proposable())),
+                "{} must always carry proposable",
+                def.path
+            );
+            if def.sensitive || def.read_only {
+                assert!(!def.proposable(), "{} must not be proposable", def.path);
+            }
+        }
+        for path in [
+            "server.port",
+            "server.bindAddress",
+            "server.auth.enabled",
+            "server.auth.token",
+            "server.originAllowList",
+            "sharing.maxGuestConnections",
+            "sourceControl.github.apiBaseUrl",
+            "sourceControl.github.exposeGitCredentialToChildren",
+            "accounts.sentry.organization",
+            "identity.provider",
+            "workspace.sshKeyPath",
+            "workspace.defaultShell",
+            "providers.paths",
+            "context.auggiePath",
+            "storage.dataDir",
+            "permissions.rules",
+            "userRules",
+            "workspaceRules",
+            "specialists.dir",
+            "linear.token",
+            "remoteAgents.permission",
+            "remoteAgents.allowHomes",
+            "daemon.mode",
+            "agents.permissionPolicy",
+        ] {
+            let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
+            assert!(!def.proposable(), "{path} must not be proposable");
+            assert_eq!(def.definition_json()["proposable"], json!(false), "{path}");
+        }
+        for path in [
+            "agentFeatures.hostExec",
+            "prMonitor.pollSeconds",
+            "agents.maxConcurrent",
+            "agents.memoryBudgetMb",
+            "workspace.purgeArchivedAfterDays",
+        ] {
+            let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
+            assert_eq!(def.definition_json()["proposable"], json!(true), "{path}");
+        }
     }
 
     /// `accounts.sentry.token` must be sensitive so `settings.update` persists
@@ -4525,20 +5009,48 @@ mod tests {
     /// before returning `None` — models a locked / prompting OS keychain that
     /// used to hang `settings.list` indefinitely.
     #[derive(Debug)]
-    struct HangingSecretStore {
-        hang_for: Duration,
+    /// A wedged keychain: every call blocks until the test opens the gate.
+    /// An answer that arrives while the gate is still shut came from the
+    /// wrapper's timeout, never from the store — proof with no clock. Hold
+    /// [`GatedSecretStore::open_on_drop`] so the parked blocking-pool threads
+    /// exit when the test ends.
+    #[derive(Default)]
+    struct GatedSecretStore {
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
     }
-    impl SecretStore for HangingSecretStore {
+    impl GatedSecretStore {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+        /// Opens the gate when dropped — also on a failed assertion, whose
+        /// runtime shutdown would otherwise wait on the parked threads.
+        fn open_on_drop(self: &Arc<Self>) -> impl Drop {
+            struct OpenOnDrop(Arc<GatedSecretStore>);
+            impl Drop for OpenOnDrop {
+                fn drop(&mut self) {
+                    self.0.open();
+                }
+            }
+            OpenOnDrop(Arc::clone(self))
+        }
+        fn wait(&self) {
+            let open = self.open.lock().unwrap();
+            drop(self.opened.wait_while(open, |open| !*open).unwrap());
+        }
+    }
+    impl SecretStore for GatedSecretStore {
         fn load(&self, _account: &str) -> Result<Option<String>> {
-            std::thread::sleep(self.hang_for);
+            self.wait();
             Ok(None)
         }
         fn store(&self, _account: &str, _value: &str) -> Result<()> {
-            std::thread::sleep(self.hang_for);
+            self.wait();
             Ok(())
         }
         fn delete(&self, _account: &str) -> Result<()> {
-            std::thread::sleep(self.hang_for);
+            self.wait();
             Ok(())
         }
     }
@@ -4555,15 +5067,13 @@ mod tests {
         // Compressed load budget (`with_timings`) so the timeout path runs in
         // milliseconds instead of the production 3s default.
         let load_timeout = Duration::from_millis(100);
-        // Hang for well over the per-op budget so a naive implementation would
-        // stall for `N_sensitive * hang_for` and blow past the test's outer
-        // timeout — but short enough that the blocking-pool shutdown at
-        // end-of-test doesn't hold up the whole test binary.
-        let secrets: Arc<dyn SecretStore> = Arc::new(HangingSecretStore {
-            hang_for: Duration::from_millis(750),
-        });
+        // The keychain stays wedged until the list has answered, so a list
+        // that waits on the store instead of its load budget hangs into the
+        // guard below.
+        let gated = Arc::new(GatedSecretStore::default());
+        let _open = gated.open_on_drop();
         let secrets = AsyncSecretStore::with_timings(
-            secrets,
+            gated.clone(),
             load_timeout,
             DEFAULT_WRITE_TIMEOUT,
             DEFAULT_CACHE_TTL,
@@ -4571,17 +5081,13 @@ mod tests {
         );
         let svc = SettingsService::new(&store, &secrets, None);
 
-        let started = std::time::Instant::now();
-        // Outer cap: single-flight + TTL cache in AsyncSecretStore bounds the
-        // total latency to ONE keychain budget — well under the per-call
-        // stall the store models. A generous slack absorbs task-spawn
-        // overhead on cold runners.
-        let cap = load_timeout + Duration::from_secs(2);
-        let list = timeout(cap, svc.list())
-            .await
-            .expect("settings.list must not hang when the keychain stalls")
-            .expect("settings.list must not return a domain error");
-        let elapsed = started.elapsed();
+        let list = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            svc.list(),
+        )
+        .await
+        .expect("settings.list must not hang when the keychain stalls")
+        .expect("settings.list must not return a domain error");
 
         // Every sensitive entry MUST redact to `null` (absent) — the timed-out
         // load is treated as "not present" so the response is well-formed.
@@ -4599,10 +5105,6 @@ mod tests {
             }
         }
         assert!(sensitive_seen > 0, "catalog must contain sensitive entries");
-        assert!(
-            elapsed < cap,
-            "settings.list took {elapsed:?} — timeout cap was {cap:?}",
-        );
 
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(std::path::PathBuf::from(format!(
@@ -4627,11 +5129,12 @@ mod tests {
         // stays well over the budget but short enough that the blocking-pool
         // shutdown at end-of-test doesn't hold up the whole test binary.
         let write_timeout = Duration::from_millis(150);
-        let secrets: Arc<dyn SecretStore> = Arc::new(HangingSecretStore {
-            hang_for: Duration::from_millis(750),
-        });
+        // Wedged until the update has answered: only the write budget can end
+        // it, and an update that waits on the store hangs into the guard.
+        let gated = Arc::new(GatedSecretStore::default());
+        let _open = gated.open_on_drop();
         let secrets = AsyncSecretStore::with_timings(
-            secrets,
+            gated.clone(),
             DEFAULT_LOAD_TIMEOUT,
             write_timeout,
             DEFAULT_CACHE_TTL,
@@ -4639,25 +5142,16 @@ mod tests {
         );
         let svc = SettingsService::new(&store, &secrets, None);
 
-        let started = std::time::Instant::now();
-        // AsyncSecretStore's write budget is `write_timeout`; use it plus a
-        // small slack so the assertion measures the bounded write path.
-        let cap = write_timeout + Duration::from_secs(2);
         let err = timeout(
-            cap,
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
             svc.update(&json!([{ "path": "linear.token", "value": "irrelevant" }])),
         )
         .await
         .expect("settings.update must not hang past the budget")
         .expect_err("hung keychain must surface an error, not success");
-        let elapsed = started.elapsed();
         assert!(
             matches!(err, Error::Internal(_)),
             "expected Error::Internal, got {err:?}",
-        );
-        assert!(
-            elapsed < cap,
-            "settings.update took {elapsed:?}, cap {cap:?}"
         );
 
         for suffix in ["", "-wal", "-shm"] {
@@ -5133,7 +5627,7 @@ mod tests {
             Duration::from_secs(60),
             Duration::from_secs(60),
         ));
-        let mut services = crate::Services::new(store).with_settings_registry(registry);
+        let mut services = crate::Services::new_isolated(store).with_settings_registry(registry);
         services.secrets = secrets.clone();
         let writer = services.clone();
         let update = intent_core::spawn_daemon(async move {
@@ -5298,7 +5792,7 @@ mod tests {
             release: Mutex::new(rx),
             once: std::sync::atomic::AtomicBool::new(true),
         });
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_secret_store(secrets)
             .with_settings_registry(registry)
             .with_event_bus(bus);
@@ -5682,7 +6176,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let (tx, rx) = std::sync::mpsc::channel();
         let mut release = ReleaseWrite(Some(tx));
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_settings_registry(registry.clone())
             .with_secret_store(Arc::new(RejectThenParkRollback {
                 inner: raw.clone(),
@@ -5762,7 +6256,7 @@ mod tests {
             .pin("notifications.volume", json!(0.5), "TEST_PIN")
             .unwrap();
         let raw = Arc::new(CountWrites(std::sync::atomic::AtomicUsize::new(0)));
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_secret_store(raw.clone())
             .with_settings_registry(registry);
         for entry in [
@@ -5936,15 +6430,15 @@ mod tests {
         let svc = SettingsService::new(&store, &secrets, None);
 
         let entries = json!([{ "path": SECRET_ACCOUNT, "value": "glpat-pasted" }]);
-        let started = Instant::now();
-        let err = svc
-            .update(&entries)
-            .await
-            .expect_err("the timed-out sibling clear must surface");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "update must return once the settle cap expires, not wait for the delete"
-        );
+        // The delete stays parked until after the update has answered, so an
+        // update that waits for it instead of the settle cap hangs here.
+        let err = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            svc.update(&entries),
+        )
+        .await
+        .expect("update must return once the settle cap expires, not wait for the delete")
+        .expect_err("the timed-out sibling clear must surface");
         match &err {
             Error::Internal(msg) => assert!(
                 msg.contains("credential state is unknown"),
@@ -6976,6 +7470,314 @@ mod tests {
         }
     }
 
+    /// `workspace.purgeArchivedAfterDays` (PROTOCOL §5.12) is a TOML-backed
+    /// optional positive integer: absent (`null`) means off and has no
+    /// implicit default; zero, negative and non-integer values reject.
+    #[test]
+    fn purge_catalog_entry_is_an_optional_positive_integer() {
+        let def = find_definition(PURGE_ARCHIVED_AFTER_DAYS_PATH)
+            .expect("workspace.purgeArchivedAfterDays missing from catalog");
+        assert!(!def.sensitive);
+        assert!(!def.read_only);
+        assert_eq!(def.category, "workspace");
+        assert!(matches!(def.ty, SettingType::Number { min: Some(1.0), .. }));
+        assert_eq!(def.default_value, None, "absent = off; no implicit value");
+        assert!(KNOWN_PATHS.contains(&PURGE_ARCHIVED_AFTER_DAYS_PATH));
+        def.validate(&json!(7)).expect("7 days is legal");
+        def.validate(&json!(1)).expect("1 day is legal");
+        def.validate(&json!(7.0))
+            .expect("a whole float is an integer");
+        def.validate(&Value::Null).expect("null turns it off");
+        for bad in [json!(0), json!(-1), json!(1.5), json!("7"), json!(true)] {
+            assert!(def.validate(&bad).is_err(), "{bad} must reject");
+        }
+        assert!(def.definition_json().get("defaultValue").is_none());
+
+        let mut settings = SettingsFile::default();
+        assert_eq!(purge_archived_after_days(&settings), None);
+        settings.workspace.purge_archived_after_days = Some(7);
+        assert_eq!(purge_archived_after_days(&settings), Some(7));
+        // A hand-edited 0 in config.toml reads as off, never "purge now".
+        settings.workspace.purge_archived_after_days = Some(0);
+        assert_eq!(purge_archived_after_days(&settings), None);
+    }
+
+    /// The legacy `autoRetireArchivedAfterDays` has no catalog entry (older
+    /// clients hide their toggle) but still drives the purge sweep while
+    /// the new key is unset; the new key always wins.
+    #[test]
+    fn legacy_auto_retire_key_is_uncataloged_but_still_honored() {
+        assert!(find_definition(DEPRECATED_AUTO_RETIRE_PATH).is_none());
+        assert!(KNOWN_PATHS.contains(&DEPRECATED_AUTO_RETIRE_PATH));
+        let mut settings = SettingsFile::default();
+        settings.workspace.auto_retire_archived_after_days = Some(5);
+        assert_eq!(purge_archived_after_days(&settings), Some(5));
+        settings.workspace.purge_archived_after_days = Some(9);
+        assert_eq!(purge_archived_after_days(&settings), Some(9));
+    }
+
+    /// `workspace.autoArchiveIdleAfterDays` (PROTOCOL §5.12) is a whole
+    /// number of days with default `0` (off).
+    #[test]
+    fn auto_archive_catalog_entry_defaults_to_off_and_allows_zero() {
+        let def = find_definition(AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH)
+            .expect("workspace.autoArchiveIdleAfterDays missing from catalog");
+        assert!(!def.sensitive);
+        assert!(!def.read_only);
+        assert_eq!(def.category, "workspace");
+        assert!(matches!(def.ty, SettingType::Number { min: Some(0.0), .. }));
+        assert_eq!(def.default_value, Some(json!(0.0)));
+        assert!(KNOWN_PATHS.contains(&AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH));
+        for ok in [json!(0), json!(1), json!(7), json!(30.0)] {
+            def.validate(&ok)
+                .unwrap_or_else(|e| panic!("{ok} must pass: {e}"));
+        }
+        for bad in [json!(-1), json!(1.5), json!("7"), json!(true), Value::Null] {
+            assert!(def.validate(&bad).is_err(), "{bad} must reject");
+        }
+
+        let mut settings = SettingsFile::default();
+        assert_eq!(
+            auto_archive_idle_after_days(&settings),
+            None,
+            "off by default"
+        );
+        settings.workspace.auto_archive_idle_after_days = 7;
+        assert_eq!(auto_archive_idle_after_days(&settings), Some(7));
+        settings.workspace.auto_archive_idle_after_days = 0;
+        assert_eq!(auto_archive_idle_after_days(&settings), None);
+        settings.workspace.auto_archive_idle_after_days = 14;
+        assert_eq!(auto_archive_idle_after_days(&settings), Some(14));
+    }
+
+    fn temp_settings_service_paths(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let id = uuid::Uuid::new_v4();
+        (
+            std::env::temp_dir().join(format!("intentd-settings-{tag}-{id}.db")),
+            std::env::temp_dir().join(format!("intentd-settings-{tag}-{id}.toml")),
+        )
+    }
+
+    fn remove_temp_settings_files(db: &std::path::Path, config: &std::path::Path) {
+        let _ = std::fs::remove_file(config);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(std::path::PathBuf::from(format!(
+                "{}{suffix}",
+                db.display()
+            )));
+        }
+    }
+
+    /// The purge setting round-trips through the registry-wired service:
+    /// absent reads `null` with `default` origin, `settings.update` persists
+    /// to config.toml, invalid values reject with `-32602` naming the key and
+    /// keep the prior value, `null` turns it off by removing the key, and
+    /// `settings.reset` removes it too.
+    #[tokio::test]
+    async fn purge_setting_round_trips_via_registry() {
+        let (tmp, config_path) = temp_settings_service_paths("purge");
+        let store = Store::open(&tmp).await.expect("open store");
+        std::fs::write(&config_path, "").expect("write empty config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+        let path = PURGE_ARCHIVED_AFTER_DAYS_PATH;
+
+        let got = svc.get(path).await.expect("get");
+        assert_eq!(got["value"], Value::Null);
+        assert_eq!(got["origin"], json!("default"));
+
+        svc.update(&json!([{ "path": path, "value": 7 }]))
+            .await
+            .expect("update");
+        let got = svc.get(path).await.expect("get");
+        assert_eq!(got["value"], json!(7.0));
+        assert_eq!(got["origin"], json!("file"));
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(text.contains("purgeArchivedAfterDays = 7"), "{text}");
+        assert_eq!(
+            purge_archived_after_days(&registry.snapshot().effective),
+            Some(7)
+        );
+
+        for value in [json!(0), json!(-3), json!(2.5)] {
+            let err = svc
+                .update(&json!([{ "path": path, "value": value }]))
+                .await
+                .expect_err("invalid value must reject");
+            assert!(
+                matches!(err, Error::InvalidParams(ref msg) if msg.contains(path)),
+                "expected InvalidParams naming {path} for {value}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            purge_archived_after_days(&registry.snapshot().effective),
+            Some(7)
+        );
+
+        svc.update(&json!([{ "path": path, "value": null }]))
+            .await
+            .expect("null turns purge off");
+        assert_eq!(
+            purge_archived_after_days(&registry.snapshot().effective),
+            None
+        );
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.trim_start().starts_with("purgeArchivedAfterDays")),
+            "{text}"
+        );
+
+        svc.update(&json!([{ "path": path, "value": 30 }]))
+            .await
+            .expect("update");
+        let reset = svc.reset(path).await.expect("reset");
+        assert_eq!(reset["value"], Value::Null);
+        assert_eq!(reset["origin"], json!("default"));
+        assert_eq!(
+            purge_archived_after_days(&registry.snapshot().effective),
+            None
+        );
+
+        // An old client still writing the legacy key is tolerated and ignored.
+        svc.update(&json!([{ "path": DEPRECATED_AUTO_RETIRE_PATH, "value": 3 }]))
+            .await
+            .expect("legacy write is ignored, not rejected");
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(!text.contains("autoRetireArchivedAfterDays"), "{text}");
+
+        remove_temp_settings_files(&tmp, &config_path);
+    }
+
+    /// The auto-archive setting round-trips: absent reads `0` (off) with
+    /// `default` origin, a positive window persists and turns it on, `0`
+    /// persists and turns it off, negatives and fractions reject, and
+    /// `settings.reset` returns to off.
+    #[tokio::test]
+    async fn auto_archive_setting_round_trips_via_registry() {
+        let (tmp, config_path) = temp_settings_service_paths("autoarchive");
+        let store = Store::open(&tmp).await.expect("open store");
+        std::fs::write(&config_path, "").expect("write empty config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+        let path = AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH;
+
+        let got = svc.get(path).await.expect("get");
+        assert_eq!(got["value"], json!(0.0));
+        assert_eq!(got["origin"], json!("default"));
+        assert_eq!(
+            auto_archive_idle_after_days(&registry.snapshot().effective),
+            None,
+            "off by default"
+        );
+
+        svc.update(&json!([{ "path": path, "value": 7 }]))
+            .await
+            .expect("7 turns auto-archive on");
+        assert_eq!(
+            auto_archive_idle_after_days(&registry.snapshot().effective),
+            Some(7)
+        );
+        svc.update(&json!([{ "path": path, "value": 0 }]))
+            .await
+            .expect("0 turns auto-archive off");
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(text.contains("autoArchiveIdleAfterDays = 0"), "{text}");
+        assert_eq!(
+            auto_archive_idle_after_days(&registry.snapshot().effective),
+            None
+        );
+
+        for value in [json!(-1), json!(2.5), Value::Null] {
+            let err = svc
+                .update(&json!([{ "path": path, "value": value }]))
+                .await
+                .expect_err("invalid value must reject");
+            assert!(
+                matches!(err, Error::InvalidParams(ref msg) if msg.contains(path)),
+                "expected InvalidParams naming {path} for {value}, got {err:?}"
+            );
+        }
+
+        svc.update(&json!([{ "path": path, "value": 14 }]))
+            .await
+            .expect("update");
+        assert_eq!(
+            auto_archive_idle_after_days(&registry.snapshot().effective),
+            Some(14)
+        );
+        let reset = svc.reset(path).await.expect("reset");
+        assert_eq!(reset["origin"], json!("default"));
+        assert_eq!(
+            auto_archive_idle_after_days(&registry.snapshot().effective),
+            None
+        );
+
+        remove_temp_settings_files(&tmp, &config_path);
+    }
+
+    /// The boot migration renames the legacy key: carried over when only it
+    /// is set, dropped when the new key is already set, and a file without
+    /// it is never rewritten. Comments survive the rewrite.
+    #[test]
+    fn migrate_auto_retire_setting_renames_the_legacy_key() {
+        let cases: [(&str, Option<u32>); 3] = [
+            (
+                "# keep me\n[workspace]\nautoRetireArchivedAfterDays = 5\n",
+                Some(5),
+            ),
+            (
+                "[workspace]\nautoRetireArchivedAfterDays = 5\npurgeArchivedAfterDays = 9\n",
+                Some(9),
+            ),
+            ("[workspace]\npurgeArchivedAfterDays = 4\n", Some(4)),
+        ];
+        for (text, expected) in cases {
+            let (_db, config_path) = temp_settings_service_paths("migrate-retire");
+            std::fs::write(&config_path, text).expect("write config");
+            let before = std::fs::metadata(&config_path)
+                .and_then(|m| m.modified())
+                .ok();
+            let registry = SettingsRegistry::load(&config_path).expect("load registry");
+            migrate_auto_retire_setting(&registry);
+            let after = std::fs::read_to_string(&config_path).expect("read config");
+            assert!(!after.contains("autoRetireArchivedAfterDays"), "{after}");
+            assert_eq!(
+                registry
+                    .snapshot()
+                    .effective
+                    .workspace
+                    .purge_archived_after_days,
+                expected,
+                "{text}"
+            );
+            assert_eq!(
+                purge_archived_after_days(&registry.snapshot().effective),
+                expected
+            );
+            if text.starts_with("# keep me") {
+                assert!(after.contains("# keep me"), "{after}");
+                assert!(after.contains("purgeArchivedAfterDays = 5"), "{after}");
+            }
+            if !text.contains("autoRetireArchivedAfterDays") {
+                assert_eq!(after, text, "a file without the legacy key is untouched");
+                let unchanged = std::fs::metadata(&config_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                assert_eq!(before, unchanged);
+            }
+            // Idempotent: a second boot does nothing.
+            migrate_auto_retire_setting(&registry);
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), after);
+            let _ = std::fs::remove_file(&config_path);
+        }
+    }
+
     /// `server.maxOutstandingRpcs` is a non-secret TOML-backed bounded number
     /// (0 = unlimited, max 100k, default 256) registered in `KNOWN_PATHS`, and
     /// its description states the restart requirement (the limiter is built
@@ -7229,8 +8031,10 @@ mod tests {
             ("agentFeatures.scripts", true),
             ("agentFeatures.terminalAccess", true),
             ("agentFeatures.browserAutomation", true),
+            ("agentFeatures.desktopControl", true),
             ("agentFeatures.richChatBlocks", true),
             ("agentFeatures.structuredQuestions", true),
+            ("agentFeatures.secretRequests", false),
             ("agentFeatures.attentionRequests", true),
             ("agentFeatures.stateSnapshot", true),
             ("agentFeatures.prMonitor", true),
@@ -7331,8 +8135,10 @@ mod tests {
             ("agentFeatures.scripts", "~240 tokens/session"),
             ("agentFeatures.terminalAccess", "~50 tokens/session"),
             ("agentFeatures.browserAutomation", "~50 tokens/session"),
+            ("agentFeatures.desktopControl", "~50 tokens/session"),
             ("agentFeatures.richChatBlocks", "~310 tokens/session"),
             ("agentFeatures.structuredQuestions", "~180 tokens/session"),
+            ("agentFeatures.secretRequests", "~260 tokens/session"),
             ("agentFeatures.attentionRequests", "~340 tokens/session"),
             ("agentFeatures.stateSnapshot", "~50 tokens/turn"),
             ("agentFeatures.prMonitor", "~290 tokens/session"),
@@ -7536,6 +8342,96 @@ mod tests {
         assert_eq!(intent_core::config::DEFAULT_PR_CACHE_MAX_AGE_SECONDS, 60);
         assert_eq!(intent_core::config::MIN_PR_CACHE_MAX_AGE_SECONDS, 10);
         assert_eq!(intent_core::config::MAX_PR_CACHE_MAX_AGE_SECONDS, 600);
+    }
+
+    /// Daemon-to-daemon remote agents: `remoteAgents.permission` (default
+    /// `allowAll`) on the machine and `daemon.mode`. Both are TOML-backed,
+    /// owner-editable and round-trip through the registry; no setting
+    /// switches remote agents on or off.
+    #[tokio::test]
+    async fn remote_agents_settings_round_trip_via_registry() {
+        for (path, category, default) in [
+            ("remoteAgents.permission", "remoteAgents", json!("allowAll")),
+            ("remoteAgents.allowHomes", "remoteAgents", json!(true)),
+            ("daemon.mode", "daemon", json!("regular")),
+        ] {
+            let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
+            assert!(!def.sensitive, "{path} must be non-secret");
+            assert!(!def.read_only, "{path} must be editable");
+            assert_eq!(def.category, category, "{path} category");
+            assert_eq!(def.default_value, Some(default), "{path} default");
+            assert!(KNOWN_PATHS.contains(&path), "{path} must be TOML-backed");
+        }
+        for retired in ["remoteAgents.enabled", "experimental.remoteAgents"] {
+            assert!(find_definition(retired).is_none(), "{retired} is retired");
+            assert!(!KNOWN_PATHS.contains(&retired), "{retired} is retired");
+        }
+        let SettingType::Enum(values) = find_definition("remoteAgents.permission").unwrap().ty
+        else {
+            panic!("remoteAgents.permission must be an enum");
+        };
+        assert_eq!(values, ["allowAll", "autoByRisk", "denyAll"]);
+        let SettingType::Enum(values) = find_definition("daemon.mode").unwrap().ty else {
+            panic!("daemon.mode must be an enum");
+        };
+        assert_eq!(values, ["regular", "node", "orchestrator"]);
+
+        let tag = uuid::Uuid::new_v4();
+        let tmp = std::env::temp_dir().join(format!("intentd-settings-remote-{tag}.db"));
+        let store = Store::open(&tmp).await.expect("open store");
+        let config_path = std::env::temp_dir().join(format!("intentd-settings-remote-{tag}.toml"));
+        std::fs::write(&config_path, "").expect("write empty config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+
+        let effective = registry.snapshot().effective.clone();
+        assert_eq!(
+            effective.remote_agents.permission,
+            intent_core::settings_file::RemoteAgentPermission::AllowAll
+        );
+        assert_eq!(
+            effective.daemon.mode,
+            intent_core::settings_file::DaemonMode::Regular
+        );
+        assert!(effective.remote_agents.allows_homes());
+
+        svc.update(&json!([
+            { "path": "remoteAgents.permission", "value": "denyAll" },
+            { "path": "remoteAgents.allowHomes", "value": false },
+            { "path": "daemon.mode", "value": "node" },
+        ]))
+        .await
+        .expect("update");
+        assert!(!registry.snapshot().effective.remote_agents.allows_homes());
+        let effective = registry.snapshot().effective.clone();
+        assert_eq!(
+            effective.remote_agents.permission,
+            intent_core::settings_file::RemoteAgentPermission::DenyAll
+        );
+        assert_eq!(
+            effective.daemon.mode,
+            intent_core::settings_file::DaemonMode::Node
+        );
+        for path in ["remoteAgents.permission", "daemon.mode"] {
+            let got = svc.get(path).await.expect("get");
+            assert_eq!(got["origin"], json!("file"), "{path} origin");
+            assert_eq!(
+                store.get_setting(path).await.expect("read settings table"),
+                None,
+                "TOML-backed {path} must never write a SQLite settings row"
+            );
+        }
+        let err = svc
+            .update(&json!([{ "path": "remoteAgents.permission", "value": "ask" }]))
+            .await
+            .expect_err("an unknown permission must reject");
+        assert!(matches!(err, Error::InvalidParams(_)), "{err}");
+        let reset = svc.reset("remoteAgents.permission").await.expect("reset");
+        assert_eq!(reset["value"], json!("allowAll"));
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&config_path);
     }
 
     /// `[updates]` exposes one TOML-backed boolean (`checkOnIdle`, default
@@ -8164,6 +9060,49 @@ mod tests {
         ));
     }
 
+    /// The retired `workspace.cowIsolation` preference is tolerated and
+    /// ignored by `settings.update` (old clients still write it), never
+    /// persisted, and rejected as unknown by `settings.get`/`settings.reset`.
+    #[tokio::test]
+    async fn cow_isolation_update_is_tolerated_and_ignored() {
+        let tag = uuid::Uuid::new_v4();
+        let tmp = std::env::temp_dir().join(format!("intentd-settings-cowiso-{tag}.db"));
+        let store = Store::open(&tmp).await.expect("open store");
+        let config_path = std::env::temp_dir().join(format!("intentd-settings-cowiso-{tag}.toml"));
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+
+        let applied = svc
+            .update(&json!([
+                { "path": RETIRED_COW_ISOLATION_PATH, "value": true },
+                { "path": "git.autoCommit", "value": false },
+            ]))
+            .await
+            .expect("retired path must be tolerated");
+        assert_eq!(applied.len(), 1, "only the live entry applies: {applied:?}");
+        assert_eq!(applied[0]["path"], json!("git.autoCommit"));
+        let text = std::fs::read_to_string(&config_path).unwrap_or_default();
+        assert!(!text.contains("cowIsolation"), "{text}");
+        assert_eq!(
+            store
+                .get_setting(RETIRED_COW_ISOLATION_PATH)
+                .await
+                .expect("read"),
+            None
+        );
+        assert!(matches!(
+            svc.get(RETIRED_COW_ISOLATION_PATH).await,
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(matches!(
+            svc.reset(RETIRED_COW_ISOLATION_PATH).await,
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(find_definition(RETIRED_COW_ISOLATION_PATH).is_none());
+    }
+
     /// monorepo#1729: the renamed `backgroundAgents.*` paths are tolerated-
     /// and-ignored by `settings.update` (pre-rename clients keep writing them)
     /// and rejected as unknown by `settings.get`/`settings.reset`.
@@ -8205,15 +9144,15 @@ mod tests {
         let applied = svc
             .update(&json!([
                 { "path": "backgroundAgents.defaultModel", "value": "auggie:haiku" },
-                { "path": "quickActions.defaultModel", "value": "opus" },
+                { "path": "quickActions.typeOverrides", "value": { "commit": "opus" } },
             ]))
             .await
             .expect("mixed batch must apply its live entry");
         assert_eq!(applied.len(), 1);
-        assert_eq!(applied[0]["path"], "quickActions.defaultModel");
+        assert_eq!(applied[0]["path"], "quickActions.typeOverrides");
         assert_eq!(
-            registry.get("quickActions.defaultModel"),
-            Some(json!("opus"))
+            registry.get("quickActions.typeOverrides"),
+            Some(json!({ "commit": "opus" }))
         );
 
         let _ = std::fs::remove_file(&config_path);
@@ -8241,7 +9180,7 @@ mod tests {
         .expect("seed legacy config");
         let registry = SettingsRegistry::load(&config_path).expect("load registry");
 
-        migrate_quick_action_settings(&registry).expect("migrate");
+        assert!(migrate_quick_action_settings(&registry));
         assert_eq!(
             registry.get("quickActions.defaultModel"),
             Some(json!("auggie:haiku"))
@@ -8266,7 +9205,7 @@ mod tests {
         // Second boot: the stripped file reloads, the migration is a no-op and
         // the carried-over values stay put.
         let registry2 = SettingsRegistry::load(&config_path).expect("reload registry");
-        migrate_quick_action_settings(&registry2).expect("migrate again");
+        assert!(migrate_quick_action_settings(&registry2));
         assert_eq!(
             registry2.get("quickActions.defaultModel"),
             Some(json!("auggie:haiku"))
@@ -8301,7 +9240,7 @@ mod tests {
         .expect("seed config");
         let registry = SettingsRegistry::load(&config_path).expect("load registry");
 
-        migrate_quick_action_settings(&registry).expect("migrate");
+        assert!(migrate_quick_action_settings(&registry));
         assert_eq!(
             registry.get("quickActions.typeOverrides"),
             Some(json!({ "commit": "auggie:fast" })),
@@ -8329,7 +9268,7 @@ mod tests {
         .expect("seed config");
         let registry = SettingsRegistry::load(&config_path).expect("load registry");
 
-        migrate_quick_action_settings(&registry).expect("migrate");
+        assert!(migrate_quick_action_settings(&registry));
         assert_eq!(
             registry.get("quickActions.defaultModel"),
             Some(json!("auggie:opus")),
@@ -8348,6 +9287,157 @@ mod tests {
                 .strip_prefix("active")
                 .is_some_and(|rest| rest.trim_start().starts_with('='))
         })
+    }
+
+    /// The retired shared quick action model and effort are copied into each
+    /// action that inherited them, in the live keys and in every provider
+    /// snapshot, so no quick action changes model or effort at upgrade. A
+    /// compound value keeps only a bare id of its own provider. Both shared
+    /// keys are then removed from the file, and a second boot is a no-op.
+    #[tokio::test]
+    async fn quick_action_shared_default_migration_folds_into_each_action() {
+        let tag = uuid::Uuid::new_v4();
+        let config_path =
+            std::env::temp_dir().join(format!("intentd-settings-qashared-{tag}.toml"));
+        std::fs::write(
+            &config_path,
+            "# keep me\n\
+             [model]\ndefaultProvider = \"codex@pwork00000001\"\n\n\
+             [quickActions]\ndefaultModel = \"codex:gpt-5\"\ndefaultReasoningEffort = \" low \"\n\n\
+             [quickActions.typeOverrides]\ncommit = \"pinned\"\npr = \" \"\n\n\
+             [quickActions.typeReasoningEffortOverrides]\npr = \"high\"\n\n\
+             [quickActions.providerSettings.claude-code]\ndefaultModel = \"claude-code:sonnet\"\n\
+             defaultReasoningEffort = \"max\"\ntypeOverrides = { commit = \"\" }\n\n\
+             [quickActions.providerSettings.auggie]\ndefaultModel = \"codex:foreign\"\n",
+        )
+        .expect("seed config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+
+        migrate_quick_action_shared_default(&registry);
+        assert_eq!(
+            registry.origin("quickActions.defaultModel"),
+            Some(SettingOrigin::Default)
+        );
+        assert_eq!(
+            registry.origin("quickActions.defaultReasoningEffort"),
+            Some(SettingOrigin::Default)
+        );
+        assert_eq!(
+            registry.get("quickActions.typeOverrides"),
+            Some(json!({
+                "commit": "pinned", "pr": "gpt-5", "review": "gpt-5", "walkthrough": "gpt-5"
+            })),
+            "blank and missing actions inherit the bare shared model"
+        );
+        assert_eq!(
+            registry.get("quickActions.typeReasoningEffortOverrides"),
+            Some(json!({ "commit": "low", "pr": "high", "review": "low", "walkthrough": "low" })),
+        );
+        let snapshots = registry
+            .get("quickActions.providerSettings")
+            .expect("snapshots");
+        assert_eq!(
+            snapshots["claude-code"],
+            json!({
+                "defaultModel": "",
+                "defaultReasoningEffort": "",
+                "typeOverrides": {
+                    "commit": "sonnet", "pr": "sonnet", "review": "sonnet", "walkthrough": "sonnet"
+                },
+                "typeReasoningEffortOverrides": {
+                    "commit": "max", "pr": "max", "review": "max", "walkthrough": "max"
+                },
+            })
+        );
+        assert_eq!(
+            snapshots["auggie"],
+            json!({ "defaultModel": "" }),
+            "a model of another provider is dropped, never routed elsewhere"
+        );
+        let text = std::fs::read_to_string(&config_path).expect("read migrated config");
+        assert!(text.contains("# keep me"), "{text}");
+
+        let registry2 = SettingsRegistry::load(&config_path).expect("reload registry");
+        migrate_quick_action_shared_default(&registry2);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("re-read config"),
+            text,
+            "a migrated file is never rewritten"
+        );
+
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    /// The fold does not depend on the `providers.active` carry-over having
+    /// succeeded: while that legacy key is still in the file, it names the
+    /// provider whose compound shared model is kept.
+    #[tokio::test]
+    async fn quick_action_shared_default_migration_reads_a_pending_active_provider() {
+        let tag = uuid::Uuid::new_v4();
+        let config_path =
+            std::env::temp_dir().join(format!("intentd-settings-qaactive-{tag}.toml"));
+        std::fs::write(
+            &config_path,
+            "[providers]\nactive = \"codex\"\n\n[quickActions]\ndefaultModel = \"codex:gpt-5\"\n",
+        )
+        .expect("seed config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        migrate_quick_action_shared_default(&registry);
+        assert_eq!(
+            registry.get("quickActions.typeOverrides"),
+            Some(json!({
+                "commit": "gpt-5", "pr": "gpt-5", "review": "gpt-5", "walkthrough": "gpt-5"
+            }))
+        );
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    /// The shared keys stay in the catalog, read-only, during deprecation:
+    /// released clients read them from `settings.list` and write them in
+    /// every quick action batch, so a write is ignored instead of failing
+    /// the whole batch.
+    #[tokio::test]
+    async fn quick_action_shared_default_update_is_tolerated_and_ignored() {
+        for path in DEPRECATED_QUICK_ACTION_SHARED_PATHS {
+            let def = find_definition(path).expect("deprecated path stays in the catalog");
+            assert!(def.read_only, "{path} must be read-only");
+        }
+        let tag = uuid::Uuid::new_v4();
+        let tmp = std::env::temp_dir().join(format!("intentd-settings-qawrite-{tag}.db"));
+        let store = Store::open(&tmp).await.expect("open store");
+        let config_path = std::env::temp_dir().join(format!("intentd-settings-qawrite-{tag}.toml"));
+        std::fs::write(&config_path, "").expect("write empty config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+
+        let applied = svc
+            .update(&json!([
+                { "path": "quickActions.defaultModel", "value": "gpt-5" },
+                { "path": "quickActions.defaultReasoningEffort", "value": "low" },
+                { "path": "quickActions.typeOverrides", "value": { "commit": "c" } },
+            ]))
+            .await
+            .expect("a released client's quick action batch must still apply");
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0]["path"], "quickActions.typeOverrides");
+        assert_eq!(
+            registry.origin("quickActions.defaultModel"),
+            Some(SettingOrigin::Default)
+        );
+        assert_eq!(
+            registry.origin("quickActions.defaultReasoningEffort"),
+            Some(SettingOrigin::Default)
+        );
+
+        let _ = std::fs::remove_file(&config_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(std::path::PathBuf::from(format!(
+                "{}{suffix}",
+                tmp.display()
+            )));
+        }
     }
 
     /// Upgrade path: a config that predates `model.defaultProvider` and only
@@ -8370,7 +9460,7 @@ mod tests {
         .expect("seed legacy config");
         let registry = SettingsRegistry::load(&config_path).expect("load registry");
 
-        migrate_active_provider_setting(&registry).expect("migrate");
+        migrate_active_provider_setting(&registry);
         assert_eq!(
             registry.get("model.defaultProvider"),
             Some(json!("codex")),
@@ -8401,7 +9491,7 @@ mod tests {
 
         // Next boot from the migrated file: no key → no rewrite, byte-identical.
         let registry2 = SettingsRegistry::load(&config_path).expect("reload registry");
-        migrate_active_provider_setting(&registry2).expect("migrate again");
+        migrate_active_provider_setting(&registry2);
         assert_eq!(
             std::fs::read_to_string(&config_path).expect("re-read config"),
             text,
@@ -8429,7 +9519,7 @@ mod tests {
         )
         .expect("seed config");
         let registry = SettingsRegistry::load(&config_path).expect("load registry");
-        migrate_active_provider_setting(&registry).expect("migrate");
+        migrate_active_provider_setting(&registry);
         assert_eq!(
             registry.get("model.defaultProvider"),
             Some(json!("claude-code")),
@@ -8464,7 +9554,7 @@ mod tests {
         std::fs::write(&config_path2, "[providers]\nactive = \"not-a-provider\"\n")
             .expect("seed config");
         let registry2 = SettingsRegistry::load(&config_path2).expect("load registry");
-        migrate_active_provider_setting(&registry2).expect("migrate");
+        migrate_active_provider_setting(&registry2);
         assert_eq!(
             registry2.origin("model.defaultProvider"),
             Some(SettingOrigin::Default),
@@ -8483,7 +9573,7 @@ mod tests {
         let seed = "# comment only\n[git]\nautoCommit = true\n";
         std::fs::write(&config_path3, seed).expect("seed config");
         let registry3 = SettingsRegistry::load(&config_path3).expect("load registry");
-        migrate_active_provider_setting(&registry3).expect("migrate");
+        migrate_active_provider_setting(&registry3);
         assert_eq!(
             registry3.origin("model.defaultProvider"),
             Some(SettingOrigin::Default)
@@ -8582,7 +9672,6 @@ mod tests {
 
         for (path, value) in [
             ("model.default", json!("codex:gpt-5")),
-            ("quickActions.defaultModel", json!("auggie:haiku")),
             ("model.providerDefaults", json!({ "codex": "codex:gpt-5" })),
             (
                 "quickActions.typeOverrides",
@@ -8630,7 +9719,19 @@ mod tests {
             .set_setting("model.workspaceOverrides", r#"{"ws1":"m1"}"#)
             .await
             .expect("seed stale row");
+        store
+            .set_setting(RETIRED_COW_ISOLATION_PATH, "true")
+            .await
+            .expect("seed stale cowIsolation row");
         cleanup_retired_settings(&store).await.expect("cleanup");
+        assert_eq!(
+            store
+                .get_setting(RETIRED_COW_ISOLATION_PATH)
+                .await
+                .expect("read settings table"),
+            None,
+            "stale cowIsolation row must be deleted"
+        );
         assert_eq!(
             store
                 .get_setting("model.workspaceOverrides")
@@ -8778,6 +9879,62 @@ mod tests {
                 .expect("no-op import"),
             Vec::<String>::new()
         );
+
+        let _ = std::fs::remove_file(&config_path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(std::path::PathBuf::from(format!(
+                "{}{suffix}",
+                tmp.display()
+            )));
+        }
+    }
+
+    /// A file from a build that still had the remote-agent switches
+    /// (`remoteAgents.enabled`, `experimental.remoteAgents`) loads: both are
+    /// discarded (no catalog entry), stripped from the file, and
+    /// `remoteAgents.permission` is kept.
+    #[tokio::test]
+    async fn import_legacy_settings_discards_retired_remote_agent_switches() {
+        let tag = uuid::Uuid::new_v4();
+        let tmp = std::env::temp_dir().join(format!("intentd-settings-legacyra-{tag}.db"));
+        let store = Store::open(&tmp).await.expect("open store");
+        let config_path =
+            std::env::temp_dir().join(format!("intentd-settings-legacyra-{tag}.toml"));
+        std::fs::write(
+            &config_path,
+            "# my config\n[remoteAgents]\nenabled = true\npermission = \"denyAll\"\n\n[experimental]\nremoteAgents = true\n",
+        )
+        .expect("seed config");
+        let registry = SettingsRegistry::load(&config_path).expect("retired keys must load");
+        assert_eq!(
+            registry.snapshot().effective.remote_agents.permission,
+            intent_core::settings_file::RemoteAgentPermission::DenyAll
+        );
+        assert!(find_definition("remoteAgents.enabled").is_none());
+        assert!(find_definition("experimental.remoteAgents").is_none());
+
+        let mut stripped = import_legacy_settings(&registry, &store)
+            .await
+            .expect("import");
+        stripped.sort();
+        assert_eq!(
+            stripped,
+            vec![
+                "experimental".to_string(),
+                "remoteAgents.enabled".to_string()
+            ]
+        );
+        for path in ["remoteAgents.enabled", "experimental.remoteAgents"] {
+            assert_eq!(store.get_setting(path).await.expect("read"), None, "{path}");
+        }
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(!text.contains("enabled"), "{text}");
+        assert!(!text.contains("experimental"), "{text}");
+        assert!(text.contains("permission = \"denyAll\""), "{text}");
+        assert!(text.contains("# my config"), "{text}");
+
+        let registry2 = SettingsRegistry::load(&config_path).expect("clean reload");
+        assert!(registry2.legacy_values().is_empty());
 
         let _ = std::fs::remove_file(&config_path);
         for suffix in ["", "-wal", "-shm"] {
@@ -9102,7 +10259,7 @@ mod rollback_order_tests {
             newer: concurrent.then_some((newer_entered.clone(), Mutex::new(newer_release_rx))),
             write_order: Mutex::new(Vec::new()),
         });
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_settings_registry(registry)
             .with_secret_store(secrets.clone())
             .with_event_bus(bus);
@@ -9252,7 +10409,7 @@ mod rollback_order_tests {
         ] {
             raw.store(account, value).unwrap();
         }
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_secret_store(Arc::new(RejectSecondSecret {
                 raw: raw.clone(),
                 reject_rollback: true,
@@ -9336,7 +10493,7 @@ mod rollback_order_tests {
         .unwrap();
         let entered = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_secret_store(Arc::new(ParkFailure {
                 raw: raw.clone(),
                 entered: entered.clone(),
@@ -9641,7 +10798,7 @@ mod rollback_order_tests {
         )
         .unwrap();
         let services = Arc::new(
-            crate::Services::new(store)
+            crate::Services::new_isolated(store)
                 .with_settings_registry(registry)
                 .with_secret_store(Arc::new(raw.clone()))
                 .with_event_bus(bus)
@@ -9806,7 +10963,7 @@ mod rollback_order_tests {
         let parked = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let services = Arc::new(
-            crate::Services::new(store)
+            crate::Services::new_isolated(store)
                 .with_settings_registry(registry)
                 .with_secret_store(Arc::new(PausedRollbackStore {
                     raw,
@@ -9929,7 +11086,7 @@ mod port_assignment_publication_tests {
                     event_types: vec!["settings:changed".into()],
                     ..Default::default()
                 });
-                let services = crate::Services::new(store)
+                let services = crate::Services::new_isolated(store)
                     .with_settings_registry(registry.clone())
                     .with_event_bus(bus);
                 let control = Arc::new(AssignPort {
@@ -9998,7 +11155,7 @@ mod port_assignment_publication_tests {
             event_types: vec!["settings:changed".into()],
             ..Default::default()
         });
-        let services = crate::Services::new(store)
+        let services = crate::Services::new_isolated(store)
             .with_settings_registry(registry.clone())
             .with_event_bus(bus);
         let control = Arc::new(AssignPort {
@@ -10061,7 +11218,7 @@ mod port_assignment_publication_tests {
         let parked = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let services = Arc::new(
-            crate::Services::new(store)
+            crate::Services::new_isolated(store)
                 .with_settings_registry(registry.clone())
                 .with_event_bus(bus)
                 .with_secret_store(Arc::new(PausedRollbackStore {

@@ -39,39 +39,66 @@ use intent_core::{
     NoteUpdateMetadataResult, NoteVersion, NoteVersionAuthor, NoteVersionSummary, NoteVisibility,
     ProjectType, PullRequestInfo, ReadAssetResult, RepoRef, SaveAssetResult, ScriptCreateParams,
     SessionStats, SetupScript, TaskAgentLink, TaskAssignAgentResult, TaskConvertBlocksResult,
-    TaskCreatePrerequisiteResult, TaskGetMyTaskResult, TaskListResult, TaskMarkAsTaskResult,
-    TaskMetadata, TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult, TaskStatus,
-    TaskSubtask, TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult, TokenUsage,
-    Workspace, WorkspaceActivity, WorkspaceAgentInfo, WorkspaceAgentSummary, WorkspaceAttention,
-    WorkspaceCreate, WorkspaceCreateResult, WorkspaceEventSummary, WorkspaceGitRoot,
-    WorkspaceGitRootId, WorkspaceId, WorkspaceSetupState, WorkspaceSetupStatus, WorkspaceStatus,
-    WorkspaceTask, WorkspaceTaskStats, WorkspaceUpdate,
+    TaskCreatePrerequisiteResult, TaskGetMyTaskResult, TaskListPage, TaskListResult,
+    TaskMarkAsTaskResult, TaskMetadata, TaskRemoveAgentFromAllTasksResult, TaskSetRelationsResult,
+    TaskStatus, TaskSubtask, TaskUpdateNoteStatusResult, TaskUpdateResult, TaskUpdateStatusResult,
+    TokenUsage, Workspace, WorkspaceActivity, WorkspaceAgentInfo, WorkspaceAgentSummary,
+    WorkspaceAttention, WorkspaceCreate, WorkspaceCreateResult, WorkspaceEventSummary,
+    WorkspaceGitRoot, WorkspaceGitRootId, WorkspaceId, WorkspaceSetupState, WorkspaceSetupStatus,
+    WorkspaceStatus, WorkspaceTask, WorkspaceTaskStats, WorkspaceUpdate,
 };
-use intent_core::{AgentReverseDispatch, ReverseDispatchError, ReverseLiveClient};
+use intent_core::{AgentReverseDispatch, ReverseLiveClient};
 use intent_store::{EventQuery, NewEvent, Store};
+use stack_frame::boxed_await;
 
 pub use intent_core::{Error, Result, WorkspaceApi};
+
+/// Private process-owner entry point. Call before starting threads or a runtime.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+#[must_use]
+pub fn dispatch_diagnostic_owner() -> Option<std::process::ExitCode> {
+    codex_diagnostics::process::dispatch_fallback_owner()
+}
 
 mod acp_adapter;
 mod agent_locks;
 mod agent_manager;
 mod agent_ops;
+mod agent_resources;
 mod agent_session;
 mod agent_subscriptions;
+mod agent_wake;
 mod agent_workers;
+mod archive_script;
+mod auto_archive;
+mod auto_retire;
+mod boot_settings_migrations;
+mod executor_capabilities;
+mod executor_ops;
+mod link_traffic_ops;
+pub mod lock_order;
+pub use lock_order::{OrderedGate, OrderedGuard};
+mod node_invite_ops;
+mod plain_folder;
+mod remote_machine_ops;
+pub use remote_machine_ops::homes_unsupported;
+mod remote_skills;
+mod retire;
+pub mod session_import;
 /// The §5.5b wire-ID rule, shared by the transport's request validation.
 pub use intent_acp::workers::is_wire_id;
-pub mod antigravity;
-pub mod antigravity_install;
-pub mod antigravity_setup;
+pub(crate) use retire::UnarchiveOutcome;
+mod agy_cli;
 mod assistant_context;
 mod attachment_upload;
 mod auggie_cli;
 mod auto_commit;
 pub mod browser_ops;
-mod browser_tabs;
 mod bundled_cli;
 mod capability;
+#[doc(hidden)]
+pub mod checkout_transfer;
 #[cfg(all(test, unix))]
 mod claude_adapter_contract;
 mod clone_ops;
@@ -79,33 +106,42 @@ pub mod codex_diagnostics;
 mod codex_session_title;
 mod complete_ops;
 #[cfg(test)]
-mod completion_interception_tests;
-#[cfg(test)]
 mod conditional_write_precedence_tests;
 mod config_watcher;
 mod create_progress;
+mod cross_workspace_search;
 mod delete_grace;
 mod delivery_tasks;
+mod desktop;
 mod device_ops;
 mod discovery_cache;
+mod discussion_activity;
+mod discussion_delivery;
+mod discussion_ops;
 mod disk_usage;
 mod drafts;
 mod enhance_ops;
 mod event_ops;
 mod event_subscriptions;
 pub mod events;
+mod execution_call;
+mod executor_link;
+pub mod feature_api;
+mod feature_ports;
 mod file_ops;
 mod git_diff_singleflight;
 mod git_ops;
 mod git_status_cache;
 mod git_status_singleflight;
+mod home_routing;
+pub mod home_setup;
 pub mod host_exec;
 pub mod host_exec_stream;
-mod host_execution;
 mod installed_cli;
 mod workspace_mutations;
 
 mod github_ops;
+mod proxy_page;
 
 mod collaboration_auth_ops;
 mod github_auth_ops;
@@ -191,11 +227,11 @@ mod repository_read_source;
 mod agent_list_cache;
 mod automatic_pr_refresh;
 pub mod checkpoint;
+pub mod cursor_cli;
 mod direct_secret_ops;
 mod fast_mode;
 mod harness;
 mod history_xml;
-mod hook_manager;
 #[cfg(test)]
 mod human_attribution_tests;
 mod image_dimensions;
@@ -203,12 +239,15 @@ mod invite_ops;
 mod issue_cache;
 mod line_attribution;
 mod linear_ops;
+mod local_work;
 mod member_removal;
 mod model_catalog;
 mod model_preference;
+mod native_rules;
 mod nested_repos;
 mod note_merge;
 pub mod note_ops;
+mod note_write;
 mod npx_cli;
 #[expect(
     dead_code,
@@ -233,47 +272,36 @@ mod provider_images;
 pub mod provider_models;
 mod provider_preparation;
 mod provider_profiles;
+mod provider_quota_cache;
 mod provider_return;
 pub mod provider_test_prompt;
+mod provider_version;
+mod push_relay;
 mod quota_failover;
 mod rate_limit;
 pub mod repo_config;
 pub mod retention;
 mod rtk;
-mod sandbox_ops;
-mod script_monitor;
-mod script_ops;
-mod script_output_cleanup;
-mod script_output_store;
+mod runtime_config;
 pub mod worktree_presence;
-pub use script_ops::CommandScriptActivity;
+pub use feature_ports::CommandScriptActivity;
 mod search_ops;
+pub mod secret_requests;
 mod sentry_ops;
 mod settings;
 mod settings_registry;
 mod shell;
+mod single_flight;
+mod stack_frame;
 pub(crate) mod stack_sample;
 mod task_effort;
-mod terminal_ops;
+#[cfg(any(test, feature = "test-hooks"))]
+mod test_seams;
 pub mod tool_block;
-mod transfer;
-mod transfer_authorship;
-mod transfer_export;
-pub mod transfer_git;
-mod transfer_import;
-pub(crate) mod transfer_materialize;
-mod transfer_model_selection;
-mod transfer_remotes;
-#[cfg(test)]
-mod transfer_roundtrip;
-#[cfg(all(test, unix))]
-mod transfer_selection_contract;
-mod transfer_submodules;
 #[cfg(test)]
 mod truncated_read_guard_tests;
 mod unsloth_server;
 mod voice_ops;
-mod workspace_aggregates;
 mod workspace_branch;
 mod workspace_check_cadence;
 mod workspace_status;
@@ -284,13 +312,20 @@ mod periodic_shutdown_tests;
 #[cfg(all(test, unix))]
 #[path = "tests/repository_pending_delete.rs"]
 mod repository_pending_delete_tests;
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(test)]
 mod test_tracing;
 
 #[cfg(test)]
+mod context_budget;
+#[cfg(test)]
+mod session_surface_goldens;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_secret_egress;
 #[cfg(test)]
 mod v1_1_goldens;
 #[cfg(test)]
@@ -309,20 +344,26 @@ mod v2_4_goldens;
 mod v2_5_goldens;
 #[cfg(test)]
 mod v2_7_goldens;
+#[cfg(test)]
+mod v3_10_goldens;
 
 pub use acp_adapter::{adapter_slot_limit, init_adapter_slots, live_adapters};
+pub use auto_archive::AutoArchiveReport;
+pub use auto_retire::AutoRetireReport;
+pub use boot_settings_migrations::run_boot_settings_migrations;
 pub use config_watcher::{ConfigWatcher, PreparedReloadAdmission};
 pub(crate) use mcp_servers::McpHub;
+pub use provider_profiles::{
+    RemoteCompatibility, RemoteLaunchPlan, RemoteTarget, REMOTE_INCOMPATIBLE_ACCOUNT_FOLDER,
+    REMOTE_INCOMPATIBLE_NOT_MARKED,
+};
 pub use settings::{
-    agent_memory_budget_bytes, cleanup_retired_settings, history_replay_tool_content_chars,
-    host_total_memory_bytes, import_legacy_settings, max_concurrent_adapters,
-    max_concurrent_agents, migrate_active_provider_setting, migrate_default_vocabulary,
-    migrate_quick_action_settings, report_to_parent_debounce_seconds, tool_payload_retention_days,
-    InMemorySecretStore, SecretStore,
+    agent_memory_budget_bytes, history_replay_tool_content_chars, host_total_memory_bytes,
+    max_concurrent_adapters, max_concurrent_agents, report_to_parent_debounce_seconds,
+    tool_payload_retention_days, InMemorySecretStore, SecretStore,
 };
 pub use settings_registry::{SettingOrigin, SettingsRegistry, SettingsSnapshot, WsApiPortPolicy};
 pub(crate) use settings_registry::{SettingsChanged, KNOWN_PATHS};
-pub(crate) use terminal_ops::PtyTerminalHost;
 
 /// Re-export the auggie discovery surface so the transport layer can reuse the
 /// canonical resolver (`find_auggie`, managed binary, enhanced PATH) without
@@ -334,8 +375,10 @@ pub mod auggie_discovery {
 }
 
 pub use agent_manager::{
-    compute_process_cap, default_process_cap, recommended_memory_budget_bytes, AgentManager,
-    AgentMemorySnapshot, BusEventSink, ProcessRegistry, ProcessSample, TreeMemoryProbe, TreeSample,
+    compute_process_cap, default_process_cap, recommended_memory_budget_bytes,
+    resolve_provider_launch, AgentManager, AgentMemorySnapshot, BusEventSink, ProcessRegistry,
+    ProcessSample, ProviderLaunchSpec, RemoteAgentMemory, RemoteAgentRoot, RemoteOwner,
+    TreeMemoryProbe, TreeSample,
 };
 // Re-export the suspend-overlap query trait (Task C) so the composition root
 // can implement it on the daemon's `SuspendTracker` and wire it via
@@ -345,15 +388,24 @@ pub use agent_session::SuspendOverlapQuery;
 pub use agent_subscriptions::StartupCompletionRecovery;
 // Re-export the permission types the composition root (`INTENTD_PERMISSION_POLICY`)
 // and the transport router (`agent.respondPermission` outcome parsing) need.
-// The individual watcher families are constructed only by `WatcherRegistry`,
-// so only the registry, the shared-stream hub it and `ConfigWatcher` ride
-// (created by the composition root; intent-hq/intent#4953), and the
-// bus/refresher surface leave the crate.
+// The individual watcher families are constructed only by `WatcherRegistry`
+// and, for a machine's home checkouts, `HomeWatches`, so only those, the
+// shared-stream hub the registry and `ConfigWatcher` ride (created by the
+// composition root; intent-hq/intent#4953), and the bus/refresher surface
+// leave the crate.
 pub use events::{
-    Delivery, EventBus, FenceHandle, GitStatusRefresher, SharedWatchHub, Subscription,
-    SubscriptionFilter, WatchHealth, WatchHealthSnapshot, WatcherRegistry,
+    Delivery, EventBus, FenceHandle, GitStatusRefresher, HomeWatch, HomeWatches, SharedWatchHub,
+    Subscription, SubscriptionFilter, WatchHealth, WatchHealthSnapshot, WatcherRegistry,
 };
 pub use intent_acp::{PermissionOutcome, PermissionPolicy, PermissionRequestData};
+pub use note_write::persist_system_new_note;
+pub(crate) use note_write::{
+    live_comment_ids, new_note_content, persist_merged_content, persist_new_note,
+    persist_note_content, persist_note_content_new_version, persist_note_content_with_children,
+    reanchor_note_comments, resolve_note_version_author, system_version_author,
+    user_version_author, ContentWrite, ContentWritePolicy, MergedContentWrite, ReanchorPlan,
+    SET_CONTENT_MAX_ATTEMPTS,
+};
 pub use pr_ops::PrRefreshOutcome;
 #[cfg(test)]
 pub(crate) use pr_ops::{fetch_merge_requirements, MergeRequirements};
@@ -364,7 +416,11 @@ pub(crate) use pr_ops::{fetch_merge_requirements, MergeRequirements};
 /// persisted in one of these statuses is "stale": it has no worker but the FE
 /// would still render a "Thinking" spinner. The heal sweep rewrites them to
 /// [`intent_core::AgentStatus::RuntimeIdle`].
-fn is_stale_in_flight_status(status: intent_core::AgentStatus) -> bool {
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn is_stale_in_flight_status(status: intent_core::AgentStatus) -> bool {
     matches!(
         status,
         intent_core::AgentStatus::Active
@@ -377,13 +433,13 @@ fn is_stale_in_flight_status(status: intent_core::AgentStatus) -> bool {
 /// intent-hq/monorepo#1468 follow-up): `deliver_completion_to_watches` parks
 /// between the `agent_waiting` probe and `mark_interim_skipped_idle` so a
 /// test can land a concurrent watch removal deterministically inside that
-/// window. Same shape as [`script_ops::SupervisePark`].
+/// window. Same shape as [`runtime_config::SupervisePark`].
 #[derive(Default)]
-pub(crate) struct CompletionClassifyPark {
+pub struct CompletionClassifyPark {
     /// Signaled by the parked delivery on entering the window.
-    pub(crate) entered: tokio::sync::Notify,
+    pub entered: tokio::sync::Notify,
     /// Held by the parked delivery inside the window until the test releases it.
-    pub(crate) release: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
 }
 
 /// Provenance retained when a synthetic completion has to defer again.
@@ -506,9 +562,10 @@ pub(crate) struct DeferredAttention {
 struct WorkspaceAggregateSnapshot {
     max_note_updated_at: HashMap<WorkspaceId, String>,
     task_stats: Option<HashMap<WorkspaceId, WorkspaceTaskStats>>,
-    sessions: Option<HashMap<WorkspaceId, Vec<AgentSession>>>,
+    sessions: Option<HashMap<WorkspaceId, Vec<intent_store::AgentSessionSummary>>>,
     unread: Option<HashSet<WorkspaceId>>,
-    active_hooks: HashSet<WorkspaceId>,
+    /// Workspaces owning an active hook or script monitor (one UNION read).
+    active_hooks_or_script_monitors: HashSet<WorkspaceId>,
     active_pr_monitors: HashSet<WorkspaceId>,
     /// Each workspace's displayStatus-relevant PR monitor rows from the
     /// list's ONE bulk monitor read; folded per row during enrichment,
@@ -522,7 +579,6 @@ struct WorkspaceAggregateSnapshot {
     /// `pullRequests` merge. Empty lists are never inserted.
     git_root_prs: HashMap<WorkspaceId, Vec<PullRequestInfo>>,
     legacy_question_holds: HashSet<AgentId>,
-    cow_supported: Option<bool>,
 }
 
 /// Aggregate service handle wired by the binary composition root. It implements
@@ -535,6 +591,11 @@ pub struct Services {
     /// `None` until configured by the composition root; `note.readAsset` errors
     /// when unset.
     assets_root: Option<PathBuf>,
+    /// The Assistant (`__chief__`) workspace's filesystem root for `file.*`
+    /// (`<data_dir>/chief-cwd`, the same directory chief provider children
+    /// spawn in). `None` until configured by the composition root; the chief
+    /// workspace then has no root and its file ops fail closed.
+    chief_cwd_root: Option<PathBuf>,
     /// Live subscriptions minted by the deprecated `event.subscribe` /
     /// `agent.subscribe` aliases: each entry carries the subscriber, filter,
     /// batch window, and its running bus delivery task (monorepo#937). This
@@ -605,6 +666,7 @@ pub struct Services {
     /// publish so concurrent setters never emit deltas out of order relative
     /// to the durable pin; the delta is read back from the committed row.
     browser_client_pin_gate: Arc<tokio::sync::Mutex<()>>,
+    desktop: Arc<desktop::Runtime>,
     /// Serializes each browser tab registry mutation (`browser.upsertTab` /
     /// `removeTab` / `syncTabs`) together with the publication of its
     /// `browser:tab-*` events. The store transaction alone orders the rows;
@@ -689,6 +751,12 @@ pub struct Services {
     /// started at create time can observe it. In-memory only — a workspace
     /// absent from the map reads `unknown` — shared across clones.
     workspace_setup_states: WorkspaceSetupStates,
+    /// How far each workspace home's opening has got on its machine
+    /// (nodes.md "Opening the home"). In-memory only, shared across clones.
+    home_setups: home_setup::HomeSetups,
+    /// Per-workspace gates held while an `archiveScript` runs, so a delete or
+    /// purge waits for it before removing the folder.
+    archive_script_gates: archive_script::ArchiveScriptGates,
     /// Daemon-global parent→child completion-watch registry (AS-2). One table
     /// for all workspaces: each watch/group carries its own workspace anchors
     /// (parent home + child workspace), so the same code path serves
@@ -843,6 +911,9 @@ pub struct Services {
     /// of an OLDER id could re-notify — fail-soft, a duplicate advisory
     /// notice at worst.
     dismissal_notices_sent: Arc<Mutex<HashMap<AgentId, HashSet<String>>>>,
+    /// Agent-owned secrets and pending secret requests (PROTOCOL §5.56).
+    /// Memory only: never persisted, so a restart drops every value.
+    secret_vault: Arc<secret_requests::SecretVault>,
     /// Back-reference to the runtime [`AgentManager`] so the `agent.*` RPC
     /// handlers drive the real spawn/turn/MCP loop (§6.8). Held as a [`Weak`] to
     /// break the `AgentManager → Services` ownership cycle; the composition root
@@ -885,6 +956,10 @@ pub struct Services {
     /// call time: `$INTENTD_WORKSPACES_DIR`, else `~/intent/workspaces` (the
     /// FE's `WorkspaceConfig.WORKSPACES_BASE`). Tests inject a temp dir.
     workspaces_root: Option<PathBuf>,
+    /// Wall-clock bound for the `workspace.create` base-refresh fetch.
+    /// `None` keeps the production default (100 s); tests inject a short
+    /// bound to drive the `timeout` category (PROTOCOL §9.2).
+    base_refresh_timeout: Option<std::time::Duration>,
     /// Global single-flight flag for opportunistic `repo.warmCache` warms:
     /// `Some((owner, repo))` while a warm is in flight, at most one
     /// daemon-wide. A second call while set is rejected with
@@ -910,26 +985,24 @@ pub struct Services {
     /// [`AgentManager`] that builds the ACP terminal adapter — drives the same
     /// terminals.
     pty: Arc<intent_pty::PtyHost>,
-    /// The shared `script.*` registry (definitions + runtime + supervisor tasks),
-    /// keyed by script id. Scripts run on the same [`pty`](Self::pty) host as
-    /// `terminal.*`, so a terminal can attach to a running script (§12.2).
-    scripts: script_ops::ScriptRegistry,
-    /// Shared across clones and manager views: bootstrap serializes per
-    /// workspace; definition replacement serializes per durable script id.
-    script_locks: script_ops::ScriptLocks,
-    /// On-disk per-run script output logs (`<data_dir>/script-output`). The
-    /// composition root points it at the daemon data dir; until then it uses a
-    /// per-instance temp dir so unconfigured instances never share logs.
-    script_output: script_output_store::ScriptOutputStore,
+    /// Where on-disk per-run script output logs live (`<data_dir>/script-output`).
+    /// The composition root points it at the daemon data dir; until then it
+    /// uses a per-instance temp dir so unconfigured instances never share logs.
+    script_output_config: runtime_config::ScriptOutputConfig,
     /// The `script.*` too-fast-exit floor in milliseconds
-    /// ([`script_ops::TOO_FAST_MS`] in production). Tests raise it via the
+    /// ([`runtime_config::TOO_FAST_MS`] in production). Tests raise it via the
     /// `#[cfg(test)]`-only `with_script_too_fast_ms` seam so the no-restart
     /// decision cannot flip under scheduler load (monorepo#514).
     script_too_fast_ms: u128,
+    /// Serves pieces of local agents' checkout files to `ws.file.pull`,
+    /// packing folders under `<data_dir>/pulls`; made on first use.
+    pulls: Arc<std::sync::OnceLock<Arc<checkout_transfer::PieceSource>>>,
+    /// Which caller opened each `ws.file.pull` transfer.
+    pull_transfers: Arc<checkout_transfer::PullTransfers>,
     /// Test park seam (monorepo#1180) for the `script.*` supervisor
     /// pre-registration race window. `None` in production wiring; tests
     /// inject via the `#[cfg(test)]`-only `with_script_supervise_park`.
-    script_parks: script_ops::ScriptParks,
+    script_parks: runtime_config::ScriptParks,
     /// Test park seam (issue intent-hq/monorepo#1468 follow-up) for the
     /// completion-delivery classify→mark window: parks
     /// `deliver_completion_to_watches` after the `agent_waiting` probe and
@@ -938,9 +1011,9 @@ pub struct Services {
     /// deterministic. `None` in production wiring; tests inject via the
     /// `#[cfg(test)]`-only `with_completion_classify_park`.
     completion_classify_park: Option<Arc<CompletionClassifyPark>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     hook_wake_park: Option<Arc<CompletionClassifyPark>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     hook_eval_park: Option<Arc<CompletionClassifyPark>>,
     /// Test park seam (intent-hq/intent#4367) for the completion-delivery
     /// claim→send window: parks the ungrouped terminal delivery right after
@@ -962,7 +1035,7 @@ pub struct Services {
     /// former read-modify-write window) so tests can deterministically
     /// interleave a concurrent row mutation. `None` in production wiring;
     /// tests inject via the `#[cfg(test)]`-only `with_attention_write_park`.
-    attention_write_park: Option<Arc<script_ops::SupervisePark>>,
+    attention_write_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Test park seam (intent-hq/intent#5137) at the ENTRY of
     /// `settle_workspace_unread_after_seen` — after the caller's write, before
     /// the settle's unread probe — so two concurrent settles can be held
@@ -970,28 +1043,28 @@ pub struct Services {
     /// that still sees the other's session unread. `None` in production
     /// wiring; tests inject via the `#[cfg(test)]`-only
     /// `with_unread_settle_entry_park`.
-    unread_settle_entry_park: Option<Arc<script_ops::SupervisePark>>,
+    unread_settle_entry_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Test park seam (intent-hq/intent#5654) for the cache-hit fold's
     /// row lookup → projection window: parks `fold_served_pr` per hit row
     /// after the referencing-rows read, before the atomic signal
     /// projection, so a REST refresh committing in between is
     /// deterministic. `None` in production wiring; tests inject via the
     /// `#[cfg(test)]`-only `with_fold_hit_park`.
-    fold_hit_park: Option<Arc<script_ops::SupervisePark>>,
+    fold_hit_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Test park seam (intent-hq/monorepo#2739) for the
     /// `deliver_wake_message` archived-gate read → enqueue window: parks the
     /// wake delivery after the gate observed the workspace archived and
     /// before the enqueue, so a concurrent `workspace.unarchive` landing
     /// inside that window is deterministic. `None` in production wiring;
     /// tests inject via the `#[cfg(test)]`-only `with_wake_archived_park`.
-    wake_archived_park: Option<Arc<script_ops::SupervisePark>>,
+    wake_archived_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Test park seam (intent-hq/intentd#1857) for the `task.update`
     /// linked-line redirect: parks the first attempt after the line is
     /// projected from the task read and before the gated parent write, so a
     /// concurrent task completion + materialization inside that window is
     /// deterministic. `None` in production wiring; tests inject via the
     /// `#[cfg(test)]`-only `with_task_update_projection_park`.
-    task_update_projection_park: Option<Arc<script_ops::SupervisePark>>,
+    task_update_projection_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Per-workspace archive ↔ unarchive fence (see [`ArchiveFence`]);
     /// shared across [`Services`] clones.
     archive_fence: Arc<ArchiveFence>,
@@ -1002,14 +1075,14 @@ pub struct Services {
     /// principal is deterministically ordered behind it. `None` in
     /// production wiring; tests inject via the `#[cfg(test)]`-only
     /// `with_archive_tail_park`.
-    archive_tail_park: Option<Arc<script_ops::SupervisePark>>,
+    archive_tail_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Test park seam for the `workspace.archive` post-commit, PRE-drop
     /// window: parks the detached tail right after the guest sweep
     /// committed and BEFORE the detached guests' queued messages are dropped
     /// and their removal deltas published (fence held). `None` in production
     /// wiring; tests inject via the `#[cfg(test)]`-only
     /// `with_archive_predrop_park`.
-    archive_predrop_park: Option<Arc<script_ops::SupervisePark>>,
+    archive_predrop_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Test park seam (intentd#2068) for the per-id queue mutations
     /// (`agent.editQueuedMessage` / `removeQueuedMessage` /
     /// `sendQueuedMessageNow`): parks each between its ownership
@@ -1017,7 +1090,7 @@ pub struct Services {
     /// `requeue_front` landing inside that window is deterministic. `None`
     /// in production wiring; tests inject via the `#[cfg(test)]`-only
     /// `with_queue_mutation_gate_park`.
-    queue_mutation_gate_park: Option<Arc<script_ops::SupervisePark>>,
+    queue_mutation_gate_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Secret persistence for **sensitive** settings (§9.8) — the secret-store
     /// seam behind `settings.*`. Defaults to the file-backed
     /// [`intent_core::FileSecretStore`] (`~/intent/.secrets.json`); tests inject
@@ -1098,9 +1171,19 @@ pub struct Services {
     /// Continue-the-cut-short-turn replay marks (PROTOCOL §5.54): see
     /// [`quota_failover::QuotaFailoverReplays`].
     quota_failover_replays: quota_failover::QuotaFailoverReplays,
+    /// Remote agents' quota switches awaiting their node's start
+    /// (intent-hq/intent#8317).
+    pending_remote_failovers: quota_failover::PendingRemoteFailovers,
+    /// Remote agents' accepted `agent.setModel` switches awaiting their
+    /// next start, which relaunches them on their machine: see
+    /// [`agent_ops::RemoteModelSwitches`].
+    remote_model_switches: agent_ops::RemoteModelSwitches,
     /// Pending `provider_returned` announcements (PROTOCOL §5.54): see
     /// [`provider_return::ProviderReturnAnnouncements`].
     provider_return_announcements: provider_return::ProviderReturnAnnouncements,
+    /// Daemon-wide quota health per provider configuration (PROTOCOL §5.54):
+    /// see [`provider_quota_cache::ProviderQuotaCache`].
+    provider_quota_cache: provider_quota_cache::ProviderQuotaCache,
     /// One-shot truncation auto-redrive handoff flags
     /// (intent-hq/monorepo#2863): see
     /// [`agent_session::PendingTruncationRedrives`]. Shared across clones so
@@ -1187,6 +1270,10 @@ pub struct Services {
     /// `workspace_status` module. Shared across clones so every service
     /// handle compares against the same last-emitted value.
     last_waiting_statuses: Arc<workspace_status::WaitingStatusCache>,
+    /// `Workspace.scriptsRunning` recompute state (§5.1): the transition
+    /// baseline, per-workspace ordering gates and test seam, behind one `Arc`
+    /// to keep `Services` (and every future holding a clone) small.
+    scripts_running_state: Arc<workspace_status::ScriptsRunningState>,
     /// REV-1 agent-initiated reverse-dispatch seam: when an agent calls
     /// `ws.browser.exec` via the MCP front door there is no ambient client
     /// connection to reverse-dispatch on, so [`WorkspaceApi::browser_exec`]
@@ -1236,6 +1323,10 @@ pub struct Services {
     /// Production wiring uses the daemon default (`$INTENTD_SECRETS_FILE`);
     /// tests inject a scratch path.
     gitlab_secret_store: intent_core::FileSecretStore,
+    /// Owns the scratch secrets directory of a [`Services::new_isolated`]
+    /// instance (removed when the last clone drops); `None` otherwise.
+    #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+    isolated_secrets_dir: Option<Arc<tempfile::TempDir>>,
     /// Serialises refresh / persist / delete of the GitLab credential pair
     /// (see [`source_control_auth_ops::GitlabCredentialGate`]). Shared across
     /// clones.
@@ -1277,7 +1368,22 @@ pub struct Services {
     /// (`principal.revokeSelf`), consumed by the transport to close their
     /// connections (multiplayer w4).
     principal_revocations: invite_ops::PrincipalRevocations,
+    /// Push relay key, link bookkeeping and publisher wake-up.
+    push_relay: Arc<push_relay::PushRelay>,
+    /// Live feed of executor credentials just revoked, consumed by the
+    /// transport to close their `/node/*` connections with `1008`.
+    executor_revocations: executor_link::ExecutorRevocations,
+    /// Where the executor link can be dialed (`executor.mint`), attached by
+    /// the composition root; the transport owns the listener.
+    machine_routes: Arc<OnceLock<Arc<dyn intent_core::machines::MachineRoutesSource>>>,
+    /// The owner's capture of executor-link traffic (`remoteLinkTraffic.*`),
+    /// tapped by the backend's and the machine's links.
+    link_traffic: Arc<intent_core::link_traffic::LinkTraffic>,
+    /// Live status of executor credentials (`executor.list`), attached by
+    /// the executor link; unset reads every credential as disconnected.
+    executor_liveness: Arc<OnceLock<Arc<dyn intent_core::machines::ExecutorLiveness>>>,
     human_instruction_authority: Arc<tokio::sync::RwLock<()>>,
+    discussion_control_gates: Arc<agent_ops::AgentGates>,
     #[cfg(test)]
     invite_create_commit_pause: Arc<member_removal::MutationBarrier>,
     #[cfg(test)]
@@ -1297,12 +1403,6 @@ pub struct Services {
     /// (`invite.prove`, the primary's `GET /user` refresh) talk to (`None` →
     /// `$INTENTD_GITHUB_API_BASE_URI` → api.github.com).
     github_api_base_uri: Option<String>,
-    /// Shared cache + offload gates for git-derived aggregates that are still
-    /// computed on demand (`diffSummary` for explicit callers, `CoW` support
-    /// probes on list/get). Diff rollups are **not** attached to the high-
-    /// frequency list/get emit path; the cache is invalidated from file/git
-    /// events so an on-demand compute stays coherent. Shared across clones.
-    workspace_aggregates: Arc<workspace_aggregates::WorkspaceAggregateCache>,
     /// Per-workspace disk-usage cache backing the on-demand
     /// `workspace.diskUsage` method (§5.1) — never the list/get emit path:
     /// TTL'd stale-while-revalidate entries whose walks run detached on the
@@ -1322,22 +1422,8 @@ pub struct Services {
     /// each agent's [`WorkspaceMcpServer`]) so registration and claim observe
     /// the same state.
     turn_attachments: Arc<intent_core::TurnAttachmentRegistry>,
-    /// Per-agent in-flight sandbox-provisioning gates (monorepo#871). A
-    /// delegate with `CoW` isolation kicks the clone off in a background task
-    /// and returns immediately; the child's turn worker awaits the gate
-    /// before its first ACP spawn so the child never runs against a
-    /// half-copied sandbox. The entry is removed — and the paired
-    /// `watch::Sender` dropped — when provisioning settles (success or
-    /// shared-mode fallback), releasing every waiter. Shared across clones
-    /// so the [`AgentManager`]'s turn worker and the delegate front doors
-    /// observe the same gates.
-    sandbox_provisioning: Arc<Mutex<HashMap<AgentId, tokio::sync::watch::Receiver<()>>>>,
-    #[cfg(test)]
-    sandbox_merge_marked: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     periodic_commit_hold: Arc<Mutex<Option<periodic_shutdown_tests::CommitHold>>>,
-    #[cfg(test)]
-    sandbox_merge_finish: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// Single-flight registry for in-flight `git.diffs` walks: concurrent
     /// calls with an identical `(workspace_id, paths, staged, commit_hash)`
     /// identity coalesce onto one blocking-pool libgit2 walk and share its
@@ -1376,15 +1462,18 @@ pub struct Services {
     /// Coalescing only — no cache/TTL, so a call after the flight settles
     /// always runs a fresh build. Shared across clones.
     ac_status_inflight: Arc<ac_status_singleflight::AcStatusSingleFlight>,
-    /// Live per-hook scheduler tasks for the background hook service
-    /// (`hook.*`). Shared across clones so the RPC/MCP front doors and the
-    /// tasks themselves observe the same set; rehydrated from the `hook`
-    /// table at boot via [`Services::rehydrate_hooks`].
-    hook_tasks: hook_manager::HookTasks,
     /// Cap on concurrently active (scheduled/running) hooks per agent
     /// (`[hooks] maxPerAgent`, default 5). Wired from `Config` by the
     /// composition root via [`Services::with_hooks_max_per_agent`].
     hooks_max_per_agent: u32,
+    /// Node mode (`intentd serve --node` or `daemon.mode = "node"`): the
+    /// daemon's own orchestration is off. Fixed by the composition root via
+    /// [`Services::with_node_mode`] before any listener serves.
+    node_mode: bool,
+    /// `Orchestrator` (`daemon.mode = "orchestrator"`): no provider process
+    /// ever starts here. Set once by [`Services::with_orchestrator_mode`]
+    /// before any listener serves; node mode stays in `node_mode`.
+    run_mode: intent_core::settings_file::DaemonMode,
     /// Wall-clock budget for one hook script run (60 s in production). Tests
     /// compress it via the `#[cfg(test)]`-only `with_hook_eval_timeout` so
     /// timeout-eviction coverage completes in milliseconds.
@@ -1403,8 +1492,8 @@ pub struct Services {
     /// Test-only fault injector consulted before every hook-run persistence
     /// step (intent-hq/intent#5035): `Some(err)` fails that attempt without
     /// touching the store. `None` in production wiring.
-    #[cfg(test)]
-    hook_store_fault: Option<hook_manager::HookStoreFault>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    hook_store_fault: Option<runtime_config::HookStoreFault>,
     /// Host suspend-overlap query used by [`Services::run_prompt_turn`] to
     /// recognize a sleep-induced turn failure and enroll it as interrupted for
     /// wake-triggered resume (Task C). Wired by the composition root from the
@@ -1412,11 +1501,25 @@ pub struct Services {
     /// / unit-test wiring, or `wakeResume` disabled) keeps today's terminal
     /// behavior for transient upstream disconnects. Shared across clones.
     suspend_tracker: Option<Arc<dyn agent_session::SuspendOverlapQuery>>,
+    /// Each monitor's last `changed` wake still waiting in its owner's
+    /// queue, so a newer wake replaces it instead of queueing behind it
+    /// ([`pr_monitor::QueuedPrMonitorWake`]). In-memory only; shared across
+    /// clones.
+    pr_monitor_queued_wakes: pr_monitor::PrMonitorQueuedWakes,
     /// Monitors whose next poll must deliver without waiting out the debounce
     /// window (`ws.pr.monitor` restart catch-up). Populated by
     /// [`Services::rehydrate_pr_monitors`] and consumed by the first poll
     /// that acts on each entry; shared across clones.
     pr_monitor_catch_up: pr_monitor::PrMonitorCatchUp,
+    /// What each monitored PR looked like at the monitor's last read, and
+    /// which PRs another fresh read (workspace PR refresh, on-demand reads)
+    /// has since seen move, so the sweep polls them at once instead of on
+    /// its idle cadence ([`pr_monitor::ObservationFeed`]). Shared across
+    /// clones.
+    pr_monitor_feed: Arc<Mutex<pr_monitor::ObservationFeed>>,
+    /// Wakes the monitor loop for an immediate due-sweep when the feed marks
+    /// a PR changed. Shared across clones.
+    pr_monitor_kick: Arc<tokio::sync::Notify>,
     /// The shared PR cache: every PR read's memory of its last full forge
     /// read (PR record, shared snapshot, change fingerprint), so the
     /// monitor sweep reuses the previous sub-fetches while the fingerprint
@@ -1480,6 +1583,10 @@ pub struct Services {
     >,
     /// GitLab's configured connection has an independent, non-overlapping poll lane.
     review_monitor_poll_lane: Arc<tokio::sync::Mutex<()>>,
+    /// The legacy PR-monitor sweep's lane: loop ticks wait for it, an
+    /// `agent:idle` nudge skips while it is held, so the two never poll the
+    /// same monitors concurrently.
+    legacy_pr_monitor_poll_lane: Arc<tokio::sync::Mutex<()>>,
     /// Bounded controls consumed by the existing monitor loop, never a wake queue.
     review_monitor_controls: Arc<
         Mutex<Option<tokio::sync::mpsc::Sender<repository_native_wire::monitor::flush::Command>>>,
@@ -1492,8 +1599,6 @@ pub struct Services {
     test_review_monitoring_recipient: bool,
     #[cfg(test)]
     test_review_monitor_write_ready: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
-    #[cfg(test)]
-    test_export_monitor_preflight: Arc<Mutex<Option<transfer_export::MonitorExportBarrier>>>,
     /// Upper bound on one shared forge fetch within a PR-monitor sweep (60 s
     /// in production) — defense in depth above the client-level network
     /// timeouts, so a hung connection can never wedge the sweep loop. Tests
@@ -1526,7 +1631,7 @@ pub struct Services {
     workspace_mutations: workspace_mutations::WorkspaceMutations,
     startup_resume_candidates: Arc<Mutex<HashSet<AgentId>>>,
     #[cfg(test)]
-    interrupted_list_park: Option<Arc<script_ops::SupervisePark>>,
+    interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
     #[cfg(test)]
     interrupted_resume_park: Option<Arc<CompletionClassifyPark>>,
     #[cfg(test)]
@@ -1541,13 +1646,6 @@ pub struct Services {
     /// every pending deletion. Shared across clones so every front door
     /// observes one set.
     pending_agent_deletes: delete_grace::OwnedPendingDeletes,
-    /// In-flight staged workspace imports (`workspace.import.*`, keyed by
-    /// `importId`): manifest + staging paths + chunk cursor between `begin`
-    /// and `commit`/`abort`. Shared across clones so chunks arriving over any
-    /// connection append to the same staging file. In-memory only — a daemon
-    /// restart drops pending imports (staging dirs are swept lazily by the
-    /// next `begin`), and the FE simply restarts the upload.
-    transfer_imports: Arc<Mutex<HashMap<String, transfer_import::ImportSession>>>,
     /// Coalesced safe-context invalidations and bounded provider verdicts.
     execution_invalidation: Arc<tokio::sync::Notify>,
     execution_readiness: Arc<Mutex<HashMap<String, Option<bool>>>>,
@@ -1569,24 +1667,13 @@ pub struct Services {
     /// [`with_idempotency`]: same-key first-use callers serialize on the
     /// key so one runs the operation and the rest replay its stored result.
     idempotency_inflight: Arc<IdempotencyInflight>,
-    /// In-flight source-side exports (`workspace.export.*`, keyed by
-    /// `exportId`): build state + sealed archive + WIP bookkeeping between
-    /// `start` and `finalize`/`abort`. In-memory only — a daemon restart
-    /// drops sessions (staging dirs are swept at boot and lazily by the next
-    /// `start`), and the FE simply restarts the export.
-    transfer_exports: Arc<Mutex<HashMap<String, transfer_export::ExportSession>>>,
-    /// Test seam: when set, consulted between export archive build stages
-    /// with the name of the stage about to run; returning an error fails the
-    /// build at that point, exercising the `workspace:transfer:failed`
-    /// cleanup path. Production wiring keeps `None`; tests inject via the
-    /// `#[cfg(test)]`-only `with_export_build_failpoint`.
-    export_build_failpoint: Option<ExportBuildFailpoint>,
+    /// Registered feature ports (see [`feature_ports`]); shared across
+    /// clones.
+    ports: feature_ports::FeaturePorts,
+    /// Feature state objects, such as the in-flight transfer sessions, keyed
+    /// by type; shared across clones.
+    features: feature_ports::FeatureSet,
 }
-
-/// Test-only export build failpoint (see
-/// [`Services::export_build_failpoint`]): given the name of the stage about
-/// to run, returning `Some(error)` fails the build there.
-pub(crate) type ExportBuildFailpoint = Arc<dyn Fn(&str) -> Option<Error> + Send + Sync>;
 
 /// Pause inserted between per-workspace iterations of the background sweeps
 /// ([`Services::refresh_all_workspace_prs`] / [`Services::scan_all_token_usage`])
@@ -1630,6 +1717,32 @@ impl Services {
         Self::new_with_repository_sources(store, intent_core::FileSecretStore::new(), None)
     }
 
+    /// Test constructor: [`Services::new`] over a per-instance scratch
+    /// secrets file instead of the home default, so a test can never read,
+    /// write or migrate the developer's real `~/intent/.secrets.json` (or its
+    /// `.collaboration` sibling). The scratch dir lives until the last clone
+    /// drops. Use this in every test: under nextest the default constructor
+    /// only avoids the real home by falling back to one scratch store shared
+    /// by the whole test process (see [`intent_core::test_isolation`]), and
+    /// plain `cargo test` has no guard at all.
+    ///
+    /// # Panics
+    ///
+    /// When the scratch directory cannot be created.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+    #[must_use]
+    pub fn new_isolated(store: Store) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("intentd-test-secrets-")
+            .tempdir()
+            .expect("create isolated secrets dir");
+        let secrets = intent_core::FileSecretStore::with_path(dir.path().join(".secrets.json"));
+        let mut services = Self::new_with_repository_sources(store, secrets, None);
+        services.isolated_secrets_dir = Some(Arc::new(dir));
+        services
+    }
+
     /// Select the backing file before constructing any secret wrapper.
     #[cfg(test)]
     pub(crate) fn new_with_file_secrets(
@@ -1662,12 +1775,14 @@ impl Services {
             .with_tasks(pending_delete_tasks.clone());
         let mcp_hub = Arc::new(McpHub::with_oauth_store(store.clone()));
         let daemon_boot_id = uuid::Uuid::new_v4().to_string();
+        let profile_activation = Arc::new(profile_activation::ProfileActivation::default());
         let repository_connection_directory = Arc::new(
             repository_credentials::RepositoryConnectionDirectory::new(daemon_boot_id.clone()),
         );
         let services = Self {
             store,
             assets_root: None,
+            chief_cwd_root: None,
             event_subscriptions: Arc::new(Mutex::new(HashMap::new())),
             event_bus: None,
             agent_workers: Arc::new(agent_workers::AgentWorkers::default()),
@@ -1679,6 +1794,7 @@ impl Services {
             agent_queue_persist_gate: Arc::new(tokio::sync::Mutex::new(())),
             agent_queue_publish_gate: Arc::new(tokio::sync::Mutex::new(())),
             browser_client_pin_gate: Arc::new(tokio::sync::Mutex::new(())),
+            desktop: Arc::new(desktop::Runtime::default()),
             browser_tab_gate: Arc::new(tokio::sync::Mutex::new(())),
             agent_retirement_gates: agent_ops::AgentRetirementGates::default(),
             hold_release_timers: Arc::new(Mutex::new(HashMap::new())),
@@ -1694,6 +1810,8 @@ impl Services {
             auto_commit_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             worktree_presence: worktree_presence::WorktreePresence::default(),
             workspace_setup_states: WorkspaceSetupStates::default(),
+            home_setups: home_setup::HomeSetups::default(),
+            archive_script_gates: archive_script::ArchiveScriptGates::default(),
             agent_subscriptions: Arc::new(Mutex::new(
                 agent_subscriptions::SubscriptionRegistry::default(),
             )),
@@ -1719,6 +1837,7 @@ impl Services {
             advisory_pending_interim_skips: Arc::new(Mutex::new(HashSet::new())),
             completion_deliveries_in_flight: Arc::new(Mutex::new(HashMap::new())),
             dismissal_notices_sent: Arc::new(Mutex::new(HashMap::new())),
+            secret_vault: Arc::new(secret_requests::SecretVault::default()),
             agent_manager: Arc::new(OnceLock::new()),
             source_control: None,
             linear_engine: None,
@@ -1727,23 +1846,24 @@ impl Services {
             workspace_vocabulary: Arc::new(workspace_vocabulary::WorkspaceVocabularyCache::new()),
             worktree_locks: intent_git::worktree::WorktreeLocks::new(),
             workspaces_root: None,
+            base_refresh_timeout: None,
             warm_in_flight: Arc::new(Mutex::new(None)),
             search_cancels: intent_search::CancelRegistry::new(),
             agent_activity: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(intent_pty::PtyHost::new()),
             daemon_boot_id,
-            scripts: Arc::new(Mutex::new(HashMap::new())),
-            script_locks: script_ops::ScriptLocks::new(),
-            script_output: script_output_store::ScriptOutputStore::new(
-                &std::env::temp_dir().join(format!("intentd-{}", uuid::Uuid::new_v4())),
-                intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
-            ),
-            script_too_fast_ms: script_ops::TOO_FAST_MS,
-            script_parks: script_ops::ScriptParks::default(),
+            script_output_config: runtime_config::ScriptOutputConfig {
+                data_dir: std::env::temp_dir().join(format!("intentd-{}", uuid::Uuid::new_v4())),
+                max_bytes_per_run: intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
+            },
+            script_too_fast_ms: runtime_config::TOO_FAST_MS,
+            pulls: Arc::new(std::sync::OnceLock::new()),
+            pull_transfers: Arc::default(),
+            script_parks: runtime_config::ScriptParks::default(),
             completion_classify_park: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             hook_wake_park: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             hook_eval_park: None,
             completion_claim_park: None,
             completion_flip_take_park: None,
@@ -1764,7 +1884,7 @@ impl Services {
             settings_revision_gate: Arc::new(tokio::sync::RwLock::new(())),
             settings_secret_gates: Arc::new(settings::SecretSettingsGates::default()),
             provider_profiles: Arc::new(provider_profiles::ProviderProfileStore::in_memory()),
-            profile_activation: Arc::default(),
+            profile_activation: profile_activation.clone(),
             specialists_user_dir: None,
             specialists_bundled_dir: None,
             mcp_hub,
@@ -1776,7 +1896,10 @@ impl Services {
             truncation_redrives: Arc::new(Mutex::new(HashMap::new())),
             quota_failover_chains: Arc::new(Mutex::new(HashMap::new())),
             quota_failover_replays: Arc::new(Mutex::new(HashSet::new())),
+            pending_remote_failovers: Arc::new(Mutex::new(HashMap::new())),
+            remote_model_switches: Arc::new(Mutex::new(HashMap::new())),
             provider_return_announcements: Arc::new(Mutex::new(HashSet::new())),
+            provider_quota_cache: provider_quota_cache::ProviderQuotaCache::new(profile_activation),
             pending_truncation_redrive: Arc::new(Mutex::new(HashSet::new())),
             test_busy: Arc::new(Mutex::new(HashSet::new())),
             deferred_attention: Arc::new(Mutex::new(HashMap::new())),
@@ -1788,6 +1911,7 @@ impl Services {
             idle_debounce_gen: Arc::new(Mutex::new(0)),
             last_display_statuses: Arc::new(workspace_status::DisplayStatusCache::default()),
             last_waiting_statuses: Arc::new(workspace_status::WaitingStatusCache::default()),
+            scripts_running_state: Arc::new(workspace_status::ScriptsRunningState::default()),
             reverse_dispatch: None,
             server_control: Arc::new(OnceLock::new()),
             invite_links: Arc::new(OnceLock::new()),
@@ -1797,6 +1921,8 @@ impl Services {
             github_login_base_uri: None,
             gitlab_auth: source_control_auth_ops::new_gitlab_state(),
             gitlab_secret_store,
+            #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
+            isolated_secrets_dir: None,
             gitlab_credential_gate: source_control_auth_ops::new_gitlab_credential_gate(),
             repository_connection_directory,
             repository_lifecycle_registry: Arc::default(),
@@ -1812,6 +1938,7 @@ impl Services {
             invite_nonces: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             invite_nonce_permits: invite_ops::new_nonce_permits(),
             human_instruction_authority: Arc::new(tokio::sync::RwLock::new(())),
+            discussion_control_gates: Arc::default(),
             #[cfg(test)]
             invite_create_commit_pause: Arc::new(member_removal::MutationBarrier::default()),
             #[cfg(test)]
@@ -1828,34 +1955,40 @@ impl Services {
                 invite_ops::REVOCATION_CHANNEL_CAPACITY,
             )
             .0,
+            push_relay: Arc::default(),
+            executor_revocations: tokio::sync::broadcast::channel(
+                invite_ops::REVOCATION_CHANNEL_CAPACITY,
+            )
+            .0,
+            machine_routes: Arc::new(OnceLock::new()),
+            link_traffic: Arc::default(),
+            executor_liveness: Arc::new(OnceLock::new()),
             presence: Arc::new(presence::PresenceRegistry::default()),
             github_api_base_uri: None,
-            workspace_aggregates: Arc::new(workspace_aggregates::WorkspaceAggregateCache::new()),
             disk_usage: Arc::new(disk_usage::DiskUsageCache::new()),
             agent_list_cache: Arc::new(agent_list_cache::AgentListProjectionCache::new()),
             turn_attachments: Arc::new(intent_core::TurnAttachmentRegistry::new()),
-            sandbox_provisioning: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(test)]
-            sandbox_merge_marked: Arc::default(),
             #[cfg(test)]
             periodic_commit_hold: Arc::default(),
-            #[cfg(test)]
-            sandbox_merge_finish: Arc::default(),
             git_diffs_inflight: Arc::new(git_diff_singleflight::DiffSingleFlight::default()),
             git_diffs_slow_warns: Arc::new(git_diff_singleflight::SlowWalkWarnLimiter::default()),
             git_diffs_walk_probe: None,
             git_status_cache: Arc::new(git_status_cache::GitStatusCache::new()),
             git_status_scan_probe: None,
             ac_status_inflight: Arc::new(ac_status_singleflight::AcStatusSingleFlight::default()),
-            hook_tasks: Arc::new(Mutex::new(HashMap::new())),
             hooks_max_per_agent: intent_core::config::DEFAULT_HOOKS_MAX_PER_AGENT,
-            hook_eval_timeout: hook_manager::HOOK_EVAL_TIMEOUT,
+            node_mode: false,
+            run_mode: intent_core::settings_file::DaemonMode::Regular,
+            hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
             hook_clock_skew: None,
-            hook_store_retry_base: hook_manager::HOOK_STORE_RETRY_BASE,
-            #[cfg(test)]
+            hook_store_retry_base: runtime_config::HOOK_STORE_RETRY_BASE,
+            #[cfg(any(test, feature = "test-hooks"))]
             hook_store_fault: None,
             suspend_tracker: None,
+            pr_monitor_queued_wakes: Arc::new(Mutex::new(HashMap::new())),
             pr_monitor_catch_up: Arc::new(Mutex::new(HashMap::new())),
+            pr_monitor_feed: Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),
+            pr_monitor_kick: Arc::new(tokio::sync::Notify::new()),
             pr_cache: Arc::new(Mutex::new(HashMap::new())),
             automatic_pr_refresh: Arc::new(Mutex::new(automatic_pr_refresh::Admission::default())),
             pr_discovery: pr_discovery::Discovery::default(),
@@ -1871,14 +2004,13 @@ impl Services {
             pr_monitor_registration: Arc::default(),
             review_monitor_authorities: Arc::default(),
             review_monitor_poll_lane: Arc::default(),
+            legacy_pr_monitor_poll_lane: Arc::default(),
             review_monitor_controls: Arc::default(),
             review_monitor_deliveries: Arc::default(),
             #[cfg(test)]
             test_review_monitoring_recipient: false,
             #[cfg(test)]
             test_review_monitor_write_ready: Arc::new(Mutex::new(None)),
-            #[cfg(test)]
-            test_export_monitor_preflight: Arc::default(),
             pr_monitor_fetch_timeout: pr_monitor::PR_MONITOR_FETCH_TIMEOUT,
             pr_refresh_fetch_timeout: PR_REFRESH_FETCH_TIMEOUT,
             sweep_rate_limit: Arc::new(rate_limit::RateLimitGate::default()),
@@ -1896,13 +2028,13 @@ impl Services {
             pending_agent_deletes: pending_deletes,
             execution_invalidation: Arc::new(tokio::sync::Notify::new()),
             execution_readiness: Arc::new(Mutex::new(HashMap::new())),
-            transfer_imports: Arc::new(Mutex::new(HashMap::new())),
             attachment_uploads: Arc::new(Mutex::new(HashMap::new())),
             attachment_idempotency_inflight: Arc::new(Mutex::new(HashMap::new())),
             idempotency_inflight: Arc::new(IdempotencyInflight::default()),
-            transfer_exports: Arc::new(Mutex::new(HashMap::new())),
-            export_build_failpoint: None,
+            ports: feature_ports::FeaturePorts::default(),
+            features: feature_ports::FeatureSet::default(),
         };
+        let services = agent_wake::register(services);
         services
             .gitlab_credential_gate
             .attach_repository(services.repository_connection_directory(), descriptor)
@@ -1928,38 +2060,108 @@ impl Services {
     }
 
     /// Pin the PR-monitor poll cadence, bypassing the live
-    /// `prMonitor.pollSeconds` setting (test wiring). Values below the floor
-    /// are clamped when read.
+    /// `prMonitor.pollSeconds` setting (test wiring).
+    ///
+    /// # Panics
+    ///
+    /// When `seconds` is below
+    /// [`intent_core::config::MIN_PR_MONITOR_POLL_SECONDS`], which the
+    /// cadence is read through (see [`assert_pr_monitor_override_honoured`]).
     #[cfg(test)]
+    #[track_caller]
     pub(crate) fn with_pr_monitor_poll_seconds(mut self, seconds: u64) -> Self {
+        assert_pr_monitor_override_honoured(
+            "with_pr_monitor_poll_seconds",
+            seconds,
+            (intent_core::config::MIN_PR_MONITOR_POLL_SECONDS, None),
+            "s",
+            "Pass at least MIN_PR_MONITOR_POLL_SECONDS; to poll now, call \
+             `poll_pr_monitors()` directly.",
+        );
         self.pr_monitor_poll_seconds = Some(seconds);
         self
     }
 
     /// Pin the PR-monitor hourly forge request budget, bypassing the live
-    /// `prMonitor.hourlyRequestBudget` setting (test wiring). Values outside
-    /// [floor, ceiling] are clamped when read.
+    /// `prMonitor.hourlyRequestBudget` setting (test wiring).
+    ///
+    /// # Panics
+    ///
+    /// When `budget` is outside
+    /// [[`intent_core::config::MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET`],
+    /// [`intent_core::config::MAX_PR_MONITOR_HOURLY_REQUEST_BUDGET`]], the
+    /// range the budget is read through (see
+    /// [`assert_pr_monitor_override_honoured`]).
     #[cfg(test)]
+    #[track_caller]
     pub(crate) fn with_pr_monitor_hourly_request_budget(mut self, budget: u64) -> Self {
+        assert_pr_monitor_override_honoured(
+            "with_pr_monitor_hourly_request_budget",
+            budget,
+            (
+                intent_core::config::MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET,
+                Some(intent_core::config::MAX_PR_MONITOR_HOURLY_REQUEST_BUDGET),
+            ),
+            " requests/hour",
+            "Pass a value within MIN_/MAX_PR_MONITOR_HOURLY_REQUEST_BUDGET; to test the \
+             clamp itself, set `prMonitor.hourlyRequestBudget` through a config file.",
+        );
         self.pr_monitor_hourly_request_budget = Some(budget);
         self
     }
 
     /// Pin the share of the remaining forge quota the PR-monitor loop may
     /// plan to spend, bypassing the live `prMonitor.quotaSharePercent`
-    /// setting (test wiring). Values outside [floor, ceiling] are clamped
-    /// when read.
+    /// setting (test wiring).
+    ///
+    /// # Panics
+    ///
+    /// When `percent` is outside
+    /// [[`intent_core::config::MIN_PR_MONITOR_QUOTA_SHARE_PERCENT`],
+    /// [`intent_core::config::MAX_PR_MONITOR_QUOTA_SHARE_PERCENT`]], the
+    /// range the share is read through (see
+    /// [`assert_pr_monitor_override_honoured`]).
     #[cfg(test)]
+    #[track_caller]
     pub(crate) fn with_pr_monitor_quota_share_percent(mut self, percent: u64) -> Self {
+        assert_pr_monitor_override_honoured(
+            "with_pr_monitor_quota_share_percent",
+            percent,
+            (
+                intent_core::config::MIN_PR_MONITOR_QUOTA_SHARE_PERCENT,
+                Some(intent_core::config::MAX_PR_MONITOR_QUOTA_SHARE_PERCENT),
+            ),
+            "%",
+            "Pass a value within MIN_/MAX_PR_MONITOR_QUOTA_SHARE_PERCENT; to test the \
+             clamp itself, set `prMonitor.quotaSharePercent` through a config file.",
+        );
         self.pr_monitor_quota_share_percent = Some(percent);
         self
     }
 
     /// Pin the PR-monitor debounce window, bypassing the live
-    /// `prMonitor.debounceSeconds` setting (test wiring). Values below the
-    /// floor are clamped when read.
+    /// `prMonitor.debounceSeconds` setting (test wiring).
+    ///
+    /// # Panics
+    ///
+    /// When `seconds` is below
+    /// [`intent_core::config::MIN_PR_MONITOR_DEBOUNCE_SECONDS`], which the
+    /// window is read through (see [`assert_pr_monitor_override_honoured`]).
+    /// A test expecting an immediate wake would otherwise see the change
+    /// stay pending and mistake it for a delivery bug; a test that wants
+    /// delivery now pins a long window and calls `pr_monitor_flush_op`.
     #[must_use]
+    #[track_caller]
     pub fn with_pr_monitor_debounce_seconds(mut self, seconds: u64) -> Self {
+        assert_pr_monitor_override_honoured(
+            "with_pr_monitor_debounce_seconds",
+            seconds,
+            (intent_core::config::MIN_PR_MONITOR_DEBOUNCE_SECONDS, None),
+            "s",
+            "To deliver pending changes immediately, pin a long window (e.g. 3600) and \
+             call `pr_monitor_flush_op`; otherwise pass at least \
+             MIN_PR_MONITOR_DEBOUNCE_SECONDS.",
+        );
         self.pr_monitor_debounce_seconds = Some(seconds);
         self
     }
@@ -2009,10 +2211,155 @@ impl Services {
         self
     }
 
+    /// Run in node mode: the transport serves only the node-mode method list,
+    /// `settings.*` is limited to the node-mode key families, and the agent
+    /// manager's local front doors refuse with `node-mode`. Set once by the
+    /// composition root, before any listener serves.
+    #[must_use]
+    pub fn with_node_mode(mut self, node_mode: bool) -> Self {
+        self.node_mode = node_mode;
+        self
+    }
+
+    /// Whether this daemon runs in node mode.
+    #[must_use]
+    pub fn node_mode(&self) -> bool {
+        self.node_mode
+    }
+
+    /// Run as an orchestrator (nodes.md "Orchestrator mode"): agents only
+    /// run on other machines and no provider process starts here. Set once
+    /// by the composition root, before any listener serves.
+    #[must_use]
+    pub fn with_orchestrator_mode(mut self, orchestrator_mode: bool) -> Self {
+        self.run_mode = if orchestrator_mode {
+            intent_core::settings_file::DaemonMode::Orchestrator
+        } else {
+            intent_core::settings_file::DaemonMode::Regular
+        };
+        self
+    }
+
+    /// Whether this daemon runs as an orchestrator.
+    #[must_use]
+    pub fn orchestrator_mode(&self) -> bool {
+        self.run_mode == intent_core::settings_file::DaemonMode::Orchestrator
+    }
+
+    /// Whether this daemon keeps its workspaces' files, terminals and
+    /// scripts on homes (nodes.md "Workspace homes"): every orchestrator.
+    #[must_use]
+    pub fn workspace_homes(&self) -> bool {
+        self.orchestrator_mode()
+    }
+
+    /// Whether this daemon may run agents on its own host: the "This
+    /// computer" row of the ordered machine list. `false` on an
+    /// orchestrator.
+    #[must_use]
+    pub fn may_run_agents_locally(&self) -> bool {
+        !self.orchestrator_mode()
+    }
+
+    /// The one gate every site that starts a provider process passes
+    /// (nodes.md "Orchestrator mode" → "One gate"): `false` on an
+    /// orchestrator.
+    #[must_use]
+    pub fn may_spawn_provider_locally(&self) -> bool {
+        !self.orchestrator_mode()
+    }
+
+    /// On an orchestrator, refuse `what` for `agent_id` when it is a local
+    /// agent (created before the switch): it can never start here
+    /// (nodes.md "Orchestrator mode"). Checked at the front door, before any
+    /// queue or session write; remote agents and other daemons pass.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OrchestratorMode`] for a local agent on an orchestrator; the
+    /// session read's error.
+    pub async fn refuse_local_agent_in_orchestrator_mode(
+        &self,
+        agent_id: &AgentId,
+        what: &str,
+    ) -> Result<()> {
+        if self.may_spawn_provider_locally() {
+            return Ok(());
+        }
+        let session = self.store.get_agent_session_summary(agent_id).await?;
+        if intent_core::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref())
+            .is_none()
+        {
+            return Err(Error::OrchestratorMode(format!(
+                "{what} for agent {agent_id}, which runs on this backend"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The orchestrator-mode refusal of `what` (`-32003`,
+    /// `data.code: "orchestrator-mode"`), or `Ok` on any other daemon.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OrchestratorMode`] on an orchestrator.
+    pub fn refuse_in_orchestrator_mode(&self, what: &str) -> Result<()> {
+        if self.orchestrator_mode() {
+            return Err(Error::OrchestratorMode(format!(
+                "{what} is off: this backend runs agents only on other machines"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The node-mode refusal of a local front door that would start work.
+    pub(crate) fn refuse_in_node_mode(&self, what: &str) -> Result<()> {
+        if self.node_mode {
+            return Err(Error::NodeMode(format!(
+                "{what} is off: this daemon runs in node mode"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The node-mode and `daemon.mode` guards of `settings.get` / `update` /
+    /// `reset`: in node mode only the `remoteAgents.*`, `daemon.*` and
+    /// `server.*` keys are served, and `daemon.mode` changes only over the
+    /// local UDS seat (fail-closed when the transport is unknown).
+    fn check_settings_paths<'a>(
+        &self,
+        method: &str,
+        paths: impl IntoIterator<Item = &'a str>,
+        write: bool,
+    ) -> Result<()> {
+        Self::require_administrator(method)?;
+        for path in paths {
+            if self.node_mode && !intent_core::settings_file::node_mode_setting_allowed(path) {
+                return Err(Error::NodeMode(format!(
+                    "{method} {path}: in node mode only the remoteAgents.*, daemon.* and server.* settings are served"
+                )));
+            }
+            if write
+                && path == intent_core::settings_file::DAEMON_MODE_SETTING
+                && self
+                    .server_control
+                    .get()
+                    .is_none_or(|control| control.is_tcp_connection())
+            {
+                return Err(Error::Forbidden(
+                    "daemon.mode can only be changed over the local socket".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Test-only: compress the hook script eval budget so timeout-eviction
     /// coverage completes in milliseconds.
-    #[cfg(test)]
-    pub(crate) fn with_hook_eval_timeout(mut self, timeout: std::time::Duration) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hook_eval_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.hook_eval_timeout = timeout;
         self
     }
@@ -2020,19 +2367,20 @@ impl Services {
     /// Test-only: inject a shared clock skew (milliseconds) into the hook
     /// TTL expiry math so a test can move a deadline deterministically
     /// instead of racing wall clock.
-    #[cfg(test)]
-    pub(crate) fn with_hook_clock_skew(
-        mut self,
-        skew_ms: Arc<std::sync::atomic::AtomicI64>,
-    ) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hook_clock_skew(mut self, skew_ms: Arc<std::sync::atomic::AtomicI64>) -> Self {
         self.hook_clock_skew = Some(skew_ms);
         self
     }
 
     /// Test-only: compress the backoff between hook persistence retries so
     /// store-failure coverage completes in milliseconds.
-    #[cfg(test)]
-    pub(crate) fn with_hook_store_retry_base(mut self, base: std::time::Duration) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hook_store_retry_base(mut self, base: std::time::Duration) -> Self {
         self.hook_store_retry_base = base;
         self
     }
@@ -2040,15 +2388,21 @@ impl Services {
     /// Test-only: inject a fault into hook-run persistence steps. The
     /// injector is called with the step name before every attempt and fails
     /// the attempt when it returns `Some(err)`.
-    #[cfg(test)]
-    pub(crate) fn with_hook_store_fault(mut self, fault: hook_manager::HookStoreFault) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hook_store_fault(mut self, fault: runtime_config::HookStoreFault) -> Self {
         self.hook_store_fault = Some(fault);
         self
     }
 
     /// The current hook-expiry clock skew in milliseconds (0 when no test
     /// skew is injected).
-    pub(crate) fn hook_clock_skew_ms(&self) -> i64 {
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub fn hook_clock_skew_ms(&self) -> i64 {
         self.hook_clock_skew
             .as_ref()
             .map_or(0, |s| s.load(std::sync::atomic::Ordering::SeqCst))
@@ -2152,11 +2506,55 @@ impl Services {
     /// for internal readers. Falls back to the schema defaults when no
     /// registry is wired (read-only / unit-test wiring), which matches the
     /// legacy per-key fallback values.
-    pub(crate) fn effective_settings(&self) -> intent_core::settings_file::SettingsFile {
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub fn effective_settings(&self) -> intent_core::settings_file::SettingsFile {
         self.settings_registry
             .as_ref()
             .map(|r| r.snapshot().effective.clone())
             .unwrap_or_default()
+    }
+
+    /// The bytes of attachment `attachment_id` for a remote agent of
+    /// `workspace_id` whose `ws.file.getAttachment` runs on its machine (the
+    /// node link's `file.attachmentData`): the same lookup and store read as
+    /// a local copy, at most `max_bytes` (whole, or per piece with `range`,
+    /// see `file_ops::attachment_data`). An attachment of another workspace
+    /// reads as an unknown id.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for an unknown id, `InvalidParams` for a file over
+    /// `max_bytes`, `Internal` for a file gone from the store.
+    pub async fn remote_attachment_data(
+        &self,
+        workspace_id: &WorkspaceId,
+        attachment_id: &str,
+        max_bytes: u64,
+        range: Option<(u64, u64)>,
+    ) -> Result<serde_json::Value> {
+        // The same membership gate as a local copy, as the bound agent.
+        self.require_member(workspace_id).await?;
+        let unknown = || Error::NotFound(format!("unknown attachment id: {attachment_id}"));
+        let record = match self.store.get_attachment(attachment_id).await {
+            Ok(record) if record.workspace_id == *workspace_id => record,
+            Ok(_) | Err(Error::NotFound(_)) => return Err(unknown()),
+            Err(error) => return Err(error),
+        };
+        let root = file_ops::resolve_root(
+            &self.store,
+            workspace_id,
+            None,
+            self.chief_cwd_root.as_deref(),
+        )
+        .await;
+        tokio::task::spawn_blocking(move || {
+            file_ops::attachment_data(&root, &record, max_bytes, range)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("attachment read failed: {e}")))?
     }
 
     /// Resolve the effective auto-commit state for a workspace (spec Diagnosis
@@ -2167,7 +2565,7 @@ impl Services {
     /// excluded from reads and never seeded with an override) and lookup
     /// failures fall back to the global value so the gate never hard-fails on
     /// resolution.
-    pub(crate) async fn effective_auto_commit(&self, workspace_id: &WorkspaceId) -> bool {
+    pub async fn effective_auto_commit(&self, workspace_id: &WorkspaceId) -> bool {
         match self.store.workspace_auto_commit(workspace_id).await {
             Ok(Some(enabled)) => enabled,
             Ok(None) => self.effective_settings().git.auto_commit,
@@ -2411,7 +2809,9 @@ impl Services {
     /// role-reminder injection). Rebuilt every turn (interval = 1); the reminder
     /// is added to the outbound provider prompt only and never persisted.
     pub(crate) async fn agent_role_reminder(&self, agent_id: &AgentId) -> Option<String> {
-        let session = self.store.get_agent_session(agent_id).await.ok()?;
+        // Runs on every turn: the metadata-only lookup skips the transcript
+        // load and payload hydration `get_agent_session_with_transcript` performs.
+        let session = self.store.get_agent_session_summary(agent_id).await.ok()?;
         let specialist_id = session.specialist.as_deref()?;
         // Frozen identity snapshot (persisted at creation by `agent_create_op`):
         // when present it wins over live 3-tier resolution, so later edits or
@@ -2450,7 +2850,7 @@ impl Services {
         agent_id: &AgentId,
         workspace_path: Option<&Path>,
     ) -> Option<crate::rules::SpecialistPromptInjection> {
-        let session = self.store.get_agent_session(agent_id).await.ok()?;
+        let session = self.store.get_agent_session_summary(agent_id).await.ok()?;
         let override_bp = Self::session_metadata_str(&session, "behaviorPrompt");
         // Frozen identity snapshot (persisted at creation by `agent_create_op`):
         // on a specialist session, `specialistName` presence marks a snapshot
@@ -2536,29 +2936,13 @@ impl Services {
         self.pty.clone()
     }
 
-    /// Build a [`ScriptManager`](script_ops::ScriptManager) view over the shared
-    /// PTY host, event bus, store, script registry, and bootstrap locks for one `script.*` call.
-    fn script_manager(&self) -> script_ops::ScriptManager {
-        script_ops::ScriptManager::new(
-            self.pty.clone(),
-            self.event_bus.clone(),
-            self.store.clone(),
-            self.scripts.clone(),
-            self.script_locks.clone(),
-            self.script_too_fast_ms,
-            self.script_parks.clone(),
-        )
-        .with_settings(self.settings_registry.clone())
-        .with_output_store(self.script_output.clone())
-        .with_tasks(self.store_tasks.clone())
-        .with_owner_services(self.clone())
-    }
-
     /// Test seam: raise the `script.*` too-fast-exit floor so the no-restart
     /// decision is independent of scheduler load (monorepo#514). Production
-    /// wiring keeps the [`script_ops::TOO_FAST_MS`] default.
-    #[cfg(test)]
-    pub(crate) fn with_script_too_fast_ms(mut self, ms: u128) -> Self {
+    /// wiring keeps the [`runtime_config::TOO_FAST_MS`] default.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_script_too_fast_ms(mut self, ms: u128) -> Self {
         self.script_too_fast_ms = ms;
         self
     }
@@ -2566,21 +2950,22 @@ impl Services {
     /// Test seam (monorepo#1180): park `script.*` supervisors in their
     /// pre-registration window so teardown-vs-registration races are
     /// deterministic. Production wiring keeps `None` (no parking).
-    #[cfg(test)]
-    pub(crate) fn with_script_supervise_park(
-        mut self,
-        park: Arc<script_ops::SupervisePark>,
-    ) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_script_supervise_park(mut self, park: Arc<runtime_config::SupervisePark>) -> Self {
         self.script_parks.supervise = Some(park);
         self
     }
 
     /// Test seam: park every script launch before its PTY spawns and its
     /// output log opens (including service auto-restarts).
-    #[cfg(test)]
-    pub(crate) fn with_script_before_spawn_park(
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_script_before_spawn_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.script_parks.before_spawn = Some(park);
         self
@@ -2588,12 +2973,27 @@ impl Services {
 
     /// Test seam: park workspace deletion after its scripts stop, before the
     /// script output folder is deleted.
-    #[cfg(test)]
-    pub(crate) fn with_script_workspace_closed_park(
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_script_workspace_closed_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.script_parks.workspace_closed = Some(park);
+        self
+    }
+
+    /// Test seam: park `script.create` after its retired/closing checks,
+    /// before the definition is persisted.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_script_create_admitted_park(
+        mut self,
+        park: Arc<runtime_config::SupervisePark>,
+    ) -> Self {
+        self.script_parks.create_admitted = Some(park);
         self
     }
 
@@ -2601,10 +3001,12 @@ impl Services {
     /// check, before the `was_running` marker write and the in-memory flip to
     /// `running`, so persist-before-observable ordering is testable.
     /// Production wiring keeps `None` (no parking).
-    #[cfg(test)]
-    pub(crate) fn with_script_mark_running_park(
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_script_mark_running_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.script_parks.mark_running_persist = Some(park);
         self
@@ -2629,7 +3031,7 @@ impl Services {
     /// before the durable wake is sent) so a concurrent delivery pass for
     /// the same child inside that window is deterministic. Production
     /// wiring keeps `None` (no parking).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn with_completion_claim_park(mut self, park: Arc<CompletionClassifyPark>) -> Self {
         self.completion_claim_park = Some(park);
         self
@@ -2657,7 +3059,7 @@ impl Services {
     #[cfg(test)]
     pub(crate) fn with_attention_write_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.attention_write_park = Some(park);
         self
@@ -2670,7 +3072,7 @@ impl Services {
     #[cfg(test)]
     pub(crate) fn with_unread_settle_entry_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.unread_settle_entry_park = Some(park);
         self
@@ -2681,7 +3083,7 @@ impl Services {
     /// projection, so a REST refresh committing inside that window is
     /// deterministic. Production wiring keeps `None` (no parking).
     #[cfg(test)]
-    pub(crate) fn with_fold_hit_park(mut self, park: Arc<script_ops::SupervisePark>) -> Self {
+    pub(crate) fn with_fold_hit_park(mut self, park: Arc<runtime_config::SupervisePark>) -> Self {
         self.fold_hit_park = Some(park);
         self
     }
@@ -2691,7 +3093,10 @@ impl Services {
     /// `workspace.unarchive` inside that window is deterministic. Production
     /// wiring keeps `None` (no parking).
     #[cfg(test)]
-    pub(crate) fn with_wake_archived_park(mut self, park: Arc<script_ops::SupervisePark>) -> Self {
+    pub(crate) fn with_wake_archived_park(
+        mut self,
+        park: Arc<runtime_config::SupervisePark>,
+    ) -> Self {
         self.wake_archived_park = Some(park);
         self
     }
@@ -2703,7 +3108,7 @@ impl Services {
     #[cfg(test)]
     pub(crate) fn with_task_update_projection_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.task_update_projection_park = Some(park);
         self
@@ -2716,7 +3121,7 @@ impl Services {
     #[cfg(test)]
     pub(crate) fn with_queue_mutation_gate_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.queue_mutation_gate_park = Some(park);
         self
@@ -2740,7 +3145,10 @@ impl Services {
     /// principal is deterministically ordered behind the fence. Production
     /// wiring keeps `None` (no parking).
     #[cfg(test)]
-    pub(crate) fn with_archive_tail_park(mut self, park: Arc<script_ops::SupervisePark>) -> Self {
+    pub(crate) fn with_archive_tail_park(
+        mut self,
+        park: Arc<runtime_config::SupervisePark>,
+    ) -> Self {
         self.archive_tail_park = Some(park);
         self
     }
@@ -2753,7 +3161,7 @@ impl Services {
     #[cfg(test)]
     pub(crate) fn with_archive_predrop_park(
         mut self,
-        park: Arc<script_ops::SupervisePark>,
+        park: Arc<runtime_config::SupervisePark>,
     ) -> Self {
         self.archive_predrop_park = Some(park);
         self
@@ -2962,7 +3370,13 @@ impl Services {
             let root = self.resolve_git_read_root(&ws, Some(id)).await?;
             Ok(root.unwrap_or_default().to_string_lossy().into_owned())
         } else {
-            Ok(file_ops::resolve_root(&self.store, workspace_id, caller_agent_id).await)
+            Ok(file_ops::resolve_root(
+                &self.store,
+                workspace_id,
+                caller_agent_id,
+                self.chief_cwd_root.as_deref(),
+            )
+            .await)
         }
     }
 
@@ -3009,9 +3423,7 @@ impl Services {
     ///
     /// Returns `Error::Internal` if loading the persisted scripts from the store fails.
     pub async fn hydrate_scripts(&self) -> Result<usize> {
-        self.script_manager().recover_monitors().await?;
-        self.start_script_monitor_maintenance();
-        self.script_manager().hydrate().await
+        self.ports.runtime().hydrate_scripts(self).await
     }
 
     /// Command-mode script runs in flight right now (admitted and not yet
@@ -3023,7 +3435,16 @@ impl Services {
     /// for `system.status` and a 1 s poll.
     #[must_use]
     pub fn command_script_activity(&self) -> CommandScriptActivity {
-        script_ops::command_activity(&self.scripts, &self.script_locks)
+        self.ports.runtime().command_script_activity(self)
+    }
+
+    /// Whether `workspace_id` has a command-mode script run in flight — the
+    /// [`Self::command_script_activity`] predicate scoped to one workspace,
+    /// backing `Workspace.scriptsRunning` (§5.1). One registry lock, no I/O.
+    pub(crate) fn workspace_scripts_running(&self, workspace_id: &WorkspaceId) -> bool {
+        self.ports
+            .runtime()
+            .workspace_scripts_running(self, workspace_id)
     }
 
     /// Clean daemon shutdown (monorepo#1526): flag every managed script with
@@ -3033,7 +3454,16 @@ impl Services {
     /// await the supervisor settles under a bounded backstop. Returns
     /// `(scripts_stopped, ptys_killed)`.
     pub async fn shutdown_pty_sessions(&self) -> (usize, usize) {
-        self.script_manager().stop_all().await
+        self.ports.runtime().stop_all_scripts(self).await
+    }
+
+    /// An agent turn is in flight, ignoring the idle grace window.
+    pub(crate) fn agent_turn_in_flight(&self, workspace_id: &WorkspaceId) -> bool {
+        self.agent_activity
+            .lock()
+            .unwrap()
+            .get(workspace_id)
+            .is_some_and(|count| *count > 0)
     }
 
     /// Derive the read-only [`WorkspaceActivity`] for a workspace from the live
@@ -3309,9 +3739,9 @@ impl Services {
         }
     }
 
-    /// Populate a workspace's card aggregates (`taskStats`/`agentSummary`/
-    /// `cowSupported`) for the `workspace.list` / `workspace.get` emit path (§9.1).
-    /// Each is computed from live state (notes / agents / FS capability) and
+    /// Populate a workspace's card aggregates (`taskStats`/`agentSummary`)
+    /// for the `workspace.list` / `workspace.get` emit path (§9.1).
+    /// Each is computed from live state (notes / agents) and
     /// omitted when not computable; a read failure degrades to an absent
     /// aggregate rather than failing the whole call. `lastActivity` is derived
     /// inline from the same notes/sessions scan (mirrors
@@ -3329,8 +3759,9 @@ impl Services {
     /// [`Self::enrich_workspace_aggregates_with_unread`] (the list path
     /// threads its batch unread set, `workspace.get` its pre-read external
     /// PR inputs); this no-argument form remains for tests.
-    #[cfg(test)]
-    pub(crate) async fn enrich_workspace_aggregates(&self, ws: &mut Workspace) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub async fn enrich_workspace_aggregates(&self, ws: &mut Workspace) {
         self.enrich_workspace_aggregates_with_unread(ws, None, None)
             .await;
     }
@@ -3349,7 +3780,6 @@ impl Services {
         unread: Option<bool>,
         external_prs: Option<workspace_status::WorkspaceExternalPrs<'_>>,
     ) {
-        let cow_supported = self.compute_cow_supported().await;
         let mut activity_max = latest_activity_candidate(&[
             ws.last_activity.as_deref(),
             Some(ws.updated_at.as_str()),
@@ -3389,9 +3819,6 @@ impl Services {
         if activity_max.is_some() {
             ws.last_activity = activity_max;
         }
-        // Compute cow_supported: CoW probe of the workspaces root. Reports
-        // machine/filesystem capability regardless of checkout mode.
-        ws.cow_supported = cow_supported;
         // diskUsage is deliberately NOT populated here: list/get/subscription
         // re-reads never touch the DiskUsageCache or arm walks (rung 3 of the
         // derived-field ladder). Clients fetch it on demand via the dedicated
@@ -3412,17 +3839,17 @@ impl Services {
         workspace_ids: &[WorkspaceId],
         include_archived: bool,
     ) -> WorkspaceAggregateSnapshot {
-        let (max_note_updated_at, task_stats, sessions, unread, cow_supported) = tokio::join!(
+        let (max_note_updated_at, task_stats, sessions, unread) = tokio::join!(
             self.store.max_note_updated_at_by_workspace(workspace_ids),
             self.store.count_task_stats_by_workspace(workspace_ids),
             self.store
                 .list_agent_session_summaries_by_workspace(workspace_ids),
             self.store
                 .workspaces_with_unread_top_level_sessions_by_workspace(workspace_ids),
-            self.compute_cow_supported(),
         );
-        let (active_hooks, monitors, legacy_question_tails, git_roots) = tokio::join!(
-            self.store.workspaces_with_active_hooks(workspace_ids),
+        let (active_hooks_or_script_monitors, monitors, legacy_question_tails, git_roots) = tokio::join!(
+            self.store
+                .workspaces_with_active_hooks_or_script_monitors(workspace_ids),
             self.store
                 .list_display_status_pr_monitors_by_workspaces(workspace_ids),
             self.store
@@ -3515,7 +3942,7 @@ impl Services {
             ),
         }
 
-        let sessions_by_agent: HashMap<&AgentId, &AgentSession> = sessions
+        let sessions_by_agent: HashMap<&AgentId, &intent_store::AgentSessionSummary> = sessions
             .iter()
             .flat_map(|by_workspace| by_workspace.values().flatten())
             .map(|session| (&session.id, session))
@@ -3561,12 +3988,22 @@ impl Services {
             task_stats,
             sessions,
             unread: unread.ok(),
-            active_hooks: active_hooks.unwrap_or_default(),
+            active_hooks_or_script_monitors: {
+                let mut waiting = active_hooks_or_script_monitors.unwrap_or_default();
+                // Remote agents' machine-run monitors are held in memory.
+                waiting.extend(
+                    self.ports
+                        .runtime()
+                        .machine_script_monitors_waiting(self, None)
+                        .into_iter()
+                        .map(|(ws, _, _)| ws),
+                );
+                waiting
+            },
             active_pr_monitors,
             monitor_rows,
             git_root_prs,
             legacy_question_holds,
-            cow_supported,
         }
     }
 
@@ -3627,9 +4064,8 @@ impl Services {
         if let Some(activity_max) = activity_max {
             ws.last_activity = Some(activity_max);
         }
-        ws.cow_supported = snapshot.cow_supported;
         let unread = snapshot.unread.as_ref().map(|ids| ids.contains(&ws.id));
-        let waiting = snapshot.active_hooks.contains(&ws.id)
+        let waiting = snapshot.active_hooks_or_script_monitors.contains(&ws.id)
             || snapshot.active_pr_monitors.contains(&ws.id)
             || sessions.is_some_and(|sessions| {
                 self.workspace_has_waiting_agent_subscriptions_in_sessions(&ws.id, sessions)
@@ -3787,7 +4223,11 @@ impl Services {
     /// candidate read and every git/filesystem probe stay off startup and RPC
     /// critical paths.
     pub async fn prewarm_repository_metadata(&self) {
-        match self.store.list_workspaces(false).await {
+        match self
+            .store
+            .list_workspaces(intent_core::WorkspaceListFilter::ACTIVE)
+            .await
+        {
             Ok(workspaces) => self.spawn_repository_owner_backfill(&workspaces),
             Err(error) => tracing::warn!(
                 %error,
@@ -3932,40 +4372,6 @@ impl Services {
         );
 
         Ok(())
-    }
-
-    /// Read whether `CoW` isolation is supported on this machine from the
-    /// lifetime cache, awaiting the budgeted single-flight probe on a miss.
-    /// Resolves the root like every other consumer — the injected
-    /// `workspaces_root`, else [`default_workspaces_root`]
-    /// (`$INTENTD_WORKSPACES_DIR`, else `~/intent/workspaces`) — so
-    /// production daemons, which never inject a root, still report the
-    /// capability. Returns Some(true) if the `CoW` probe reports Supported,
-    /// Some(false) on an unsupported filesystem, and None when it cannot run or
-    /// exceeds the request budget. Over-budget probes continue in the
-    /// background and populate the cache for the next request.
-    async fn compute_cow_supported(&self) -> Option<bool> {
-        let workspaces_root = self
-            .workspaces_root
-            .clone()
-            .or_else(try_default_workspaces_root)?;
-        self.workspace_aggregates
-            .cow_supported(workspaces_root)
-            .await
-    }
-
-    /// Prewarm the machine-level `CoW` capability off the RPC read path.
-    /// Idempotent and single-flight per resolved workspaces root.
-    pub fn prewarm_cow_supported(&self) {
-        let Some(workspaces_root) = self
-            .workspaces_root
-            .clone()
-            .or_else(try_default_workspaces_root)
-        else {
-            return;
-        };
-        self.workspace_aggregates
-            .prewarm_cow_supported(workspaces_root);
     }
 
     /// The daemon-managed directory whose footprint `workspace.diskUsage`
@@ -4569,7 +4975,7 @@ impl Services {
 
     /// Upgrade the attached [`AgentManager`], or `None` when unattached or the
     /// manager has been dropped (read-only/test wiring).
-    pub(crate) fn agent_manager(&self) -> Option<Arc<AgentManager>> {
+    pub fn agent_manager(&self) -> Option<Arc<AgentManager>> {
         self.agent_manager.get().and_then(Weak::upgrade)
     }
 
@@ -4655,7 +5061,17 @@ impl Services {
                 .to_string();
 
             // Insert interrupted_agent row (idempotent: second restart is a no-op).
-            if let Err(e) = self
+            // A pending row that graceful shutdown tagged with lost background
+            // workers (intent-hq/intent#7658) is the better record of this
+            // interruption: re-upserting would clear its tag (and prev_status).
+            let tagged = matches!(
+                self.store.get_interrupted_agent(&session.id).await,
+                Ok(Some(row)) if row.reason.as_deref()
+                    == Some(crate::agent_workers::INTERRUPTED_WITH_WORKERS_REASON)
+            );
+            if tagged {
+                tracing::debug!(agent_id = %session.id, "heal: keeping the background-workers interrupted_agent row");
+            } else if let Err(e) = self
                 .store
                 .insert_interrupted_agent(&session.id, &session.workspace_id, &prev_str, &now)
                 .await
@@ -4732,28 +5148,30 @@ impl Services {
         Ok(total_loaded)
     }
 
-    /// Configure the note-asset root directory (for `note.readAsset`).
-    /// Resolve `noteIds` (PROTOCOL §5.5) to ACP `image` content-block
-    /// payloads. Port of the FE extraction in
-    /// `agent-backend-handler.service.ts`: for each note, scan the raw
-    /// markdown for `![alt](url)` images whose URL is a
-    /// `workspace-asset://<workspaceId>/<assetId>` reference in the
-    /// requesting workspace, load the asset bytes from disk, and return a
-    /// list of `{ data: base64, mimeType }` tuples in document order.
-    /// Missing notes, missing assets, and non-workspace-asset URLs are
-    /// silently skipped so a partial `noteIds` array never breaks the
-    /// turn. External HTTP(S) image URLs are NOT fetched here — that path
-    /// is deferred (the FE variant would fetch via `fetch()`).
-    pub(crate) async fn load_note_image_blocks(
+    /// Resolve `noteIds` (PROTOCOL §5.5) to by-reference note context: for
+    /// each distinct note, its title plus the distinct `workspace-asset://`
+    /// image URLs in the requesting workspace that its markdown embeds, in
+    /// document order, capped at [`MAX_NOTE_REFERENCE_IMAGE_URLS`]
+    /// ([`NoteReference::omitted`] counts the rest). Neither note content
+    /// nor asset bytes are loaded: the agent reads them on demand with
+    /// `ws.note.read` / `ws.note.readAsset`, so a note with many large
+    /// screenshots can never overflow the provider image budget. Missing
+    /// (e.g. deleted) notes and URLs outside this workspace are skipped so a
+    /// partial `noteIds` array never breaks the turn; without an asset root
+    /// no image URLs are listed, since `ws.note.readAsset` could not serve
+    /// them.
+    pub(crate) async fn load_note_references(
         &self,
         workspace_id: &WorkspaceId,
         note_ids: &[String],
-    ) -> Vec<(String, String)> {
-        let Some(root) = self.assets_root.clone() else {
-            return Vec::new();
-        };
-        let mut out: Vec<(String, String)> = Vec::new();
+    ) -> Vec<NoteReference> {
+        let prefix = format!("workspace-asset://{}/", workspace_id.0);
+        let mut seen_notes = HashSet::new();
+        let mut out = Vec::new();
         for note_id in note_ids {
+            if !seen_notes.insert(note_id.as_str()) {
+                continue;
+            }
             let Ok(note) = self
                 .store
                 .get_note(workspace_id, &NoteId::from(note_id.as_str()))
@@ -4761,39 +5179,47 @@ impl Services {
             else {
                 continue;
             };
-            for url in extract_markdown_image_urls(&note.content) {
-                if !url.starts_with("workspace-asset://") {
-                    continue;
-                }
-                let rest = &url["workspace-asset://".len()..];
-                let Some((ws_from_url, asset_id)) = rest.split_once('/') else {
-                    continue;
-                };
-                if ws_from_url != workspace_id.0 || asset_id.is_empty() {
-                    continue;
-                }
-                let asset_path = root.join(&workspace_id.0).join(asset_id);
-                let bytes = match tokio::fs::read(&asset_path).await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!(
-                            note = %note_id, asset = %asset_id, error = %e,
-                            "failed to read note-referenced asset"
-                        );
+            let mut seen_urls = HashSet::new();
+            let mut image_urls: Vec<String> = Vec::new();
+            let mut omitted = 0;
+            if self.assets_root.is_some() {
+                for target in extract_markdown_image_urls(&note.content) {
+                    let Some(url) = note_asset_url(&target, &prefix) else {
+                        continue;
+                    };
+                    if !seen_urls.insert(url.clone()) {
                         continue;
                     }
-                };
-                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                let mime = crate::note_ops::mime_from_extension(asset_id);
-                out.push((data, mime));
+                    if image_urls.len() < MAX_NOTE_REFERENCE_IMAGE_URLS {
+                        image_urls.push(url);
+                    } else {
+                        omitted += 1;
+                    }
+                }
             }
+            out.push(NoteReference {
+                id: note.id.to_string(),
+                title: note.title,
+                image_urls,
+                omitted,
+            });
         }
         out
     }
 
+    /// Configure the note-asset root directory (for `note.readAsset`).
     #[must_use]
     pub fn with_assets_root(mut self, root: PathBuf) -> Self {
         self.assets_root = Some(root);
+        self
+    }
+
+    /// Configure the Assistant (`__chief__`) workspace's file root — the
+    /// composition root passes the same `intent_core::chief_cwd_root(data_dir)`
+    /// it hands the agent manager, so `file.*` and chief spawns share one dir.
+    #[must_use]
+    pub fn with_chief_cwd_root(mut self, root: PathBuf) -> Self {
+        self.chief_cwd_root = Some(root);
         self
     }
 
@@ -4801,16 +5227,11 @@ impl Services {
     /// per run). Composition-root only — call before the surface is shared.
     #[must_use]
     pub fn with_script_output_dir(mut self, data_dir: &Path) -> Self {
-        self.script_output = script_output_store::ScriptOutputStore::new(
-            data_dir,
-            intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
-        );
+        self.script_output_config = runtime_config::ScriptOutputConfig {
+            data_dir: data_dir.to_path_buf(),
+            max_bytes_per_run: intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
+        };
         self
-    }
-
-    /// The on-disk script output store.
-    pub(crate) fn script_output_store(&self) -> &script_output_store::ScriptOutputStore {
-        &self.script_output
     }
 
     /// Load named provider profile metadata from
@@ -4844,13 +5265,11 @@ impl Services {
         self
     }
 
-    /// Test-only: fail the export archive build mid-flight. The closure is
-    /// consulted with the name of each build stage about to run; returning
-    /// `Some(error)` fails the build there, exercising the
-    /// `workspace:transfer:failed` cleanup path.
-    #[cfg(test)]
-    pub(crate) fn with_export_build_failpoint(mut self, failpoint: ExportBuildFailpoint) -> Self {
-        self.export_build_failpoint = Some(failpoint);
+    /// Override the `workspace.create` base-refresh fetch bound (default
+    /// 100 s). Tests use a short bound to exercise the `timeout` category.
+    #[must_use]
+    pub fn with_base_refresh_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.base_refresh_timeout = Some(timeout);
         self
     }
 
@@ -4912,6 +5331,7 @@ impl Services {
     pub fn with_event_bus(mut self, bus: EventBus) -> Self {
         // The MCP hub publishes `mcp.servers:status-changed` onto the same bus.
         self.mcp_hub.set_event_bus(bus.clone());
+        link_traffic_ops::publish_link_traffic(&self.link_traffic, bus.clone());
         self.event_bus = Some(bus);
         self
     }
@@ -4942,36 +5362,144 @@ impl Services {
     /// The `workspace.getBrowserClient` payload for `id`: the persisted pin
     /// (`clientId` + `source: "workspace"`, else `source: "default"`) and
     /// `resolved` — the driving client an agent `browser.exec` would reach
-    /// right now ([`Self::driving_client_target`]: pin → host of the
-    /// workspace's claimed tabs → first-connected eligible client), `null`
-    /// when that client is offline or no eligible client is connected. Chief
-    /// has no row and always reports the default.
+    /// right now ([`Self::driving_client_target`]: pin → client of an active
+    /// desktop session → host of the workspace's claimed tabs → connected
+    /// client that most recently focused it → first-connected eligible
+    /// client, [`Self::browser_client_target`]), `null`
+    /// when that client is offline or no eligible client is connected — and,
+    /// for an unpinned workspace the desktop-session or claimed-tab rule
+    /// routed, `target: { clientId, via }` naming that client even while it
+    /// is offline. Chief has no row and always reports the default.
     async fn browser_client_state(&self, id: &WorkspaceId) -> Result<serde_json::Value> {
-        let pinned = if id.is_chief() {
-            None
-        } else {
-            self.store.workspace_browser_client(id).await?
-        };
-        let target = self.driving_client_target(id).await?;
+        // Existence check only (`-32602` for an unknown workspace; the route
+        // read treats a missing row as unpinned). The pin itself comes from
+        // the route below, so a racing clear cannot pair a pin with `target`.
+        if !id.is_chief() {
+            self.store.workspace_browser_client(id).await?;
+        }
+        let (target, via) = self.browser_client_route(id).await?;
         let resolved = self
             .reverse_dispatch
             .as_ref()
-            .and_then(|d| d.resolve(&target).ok())
-            .map_or(serde_json::Value::Null, |r| {
-                serde_json::to_value(r).unwrap_or(serde_json::Value::Null)
-            });
+            .and_then(|d| d.resolve(&target).ok());
+        // The focus preference names its client only once it resolves to
+        // one of the focused clients (not the first-connected fallback).
+        let focused = match (&target, &resolved) {
+            (intent_core::ReverseTarget::Preferred(clients), Some(r))
+                if clients.contains(&r.client_id) =>
+            {
+                Some(r.client_id.clone())
+            }
+            _ => None,
+        };
+        let resolved = resolved.map_or(serde_json::Value::Null, |r| {
+            serde_json::to_value(r).unwrap_or(serde_json::Value::Null)
+        });
         let mut out = serde_json::Map::new();
-        match pinned {
-            Some(client_id) => {
+        match &target {
+            intent_core::ReverseTarget::Pinned(client_id) => {
                 out.insert("clientId".into(), client_id.as_str().into());
                 out.insert("source".into(), "workspace".into());
             }
-            None => {
+            _ => {
                 out.insert("source".into(), "default".into());
             }
         }
         out.insert("resolved".into(), resolved);
+        // Every specific-client rule other than the pin reports its client.
+        let routed = match &target {
+            intent_core::ReverseTarget::Client(client_id) => Some(client_id.clone()),
+            _ => focused,
+        };
+        if let Some(client_id) = routed {
+            out.insert(
+                "target".into(),
+                serde_json::json!({ "clientId": client_id.as_str(), "via": via }),
+            );
+        }
         Ok(serde_json::Value::Object(out))
+    }
+
+    /// The `ws.browser.clients()` payload for `id` (see
+    /// [`WorkspaceApi::browser_clients`]): one registry snapshot carrying
+    /// every client's live connections, the unpinned (`Default`) route and
+    /// this workspace's driving-client route with its `source`. A route
+    /// to an offline client carries the error `browser.exec` would report.
+    /// Without a dispatcher no client is listed and both routes report `no
+    /// client connected`.
+    async fn browser_clients_state(&self, id: &WorkspaceId) -> Result<serde_json::Value> {
+        use intent_core::{ReverseConnectionSnapshot, ReverseDispatchError, ReverseRoute};
+
+        let (target, source) = self.browser_client_route(id).await?;
+        let targets = [intent_core::ReverseTarget::Default, target];
+        let snapshot = self.reverse_dispatch.as_ref().map_or_else(
+            || ReverseConnectionSnapshot {
+                clients: Vec::new(),
+                routes: targets
+                    .iter()
+                    .map(|_| ReverseRoute::failed(&ReverseDispatchError::NoClient))
+                    .collect(),
+            },
+            |d| d.connection_snapshot(id, &targets),
+        );
+        let Ok([unpinned, workspace]) = <[ReverseRoute; 2]>::try_from(snapshot.routes) else {
+            return Err(Error::Internal(
+                "browser.clients: the dispatcher did not report one route per target".to_string(),
+            ));
+        };
+        let mut routes = Vec::with_capacity(2);
+        for (route, target) in [unpinned, workspace].into_iter().zip(&targets) {
+            routes.push(self.browser_route_value(route, target).await?);
+        }
+        let mut workspace = routes.pop().expect("two routes");
+        let unpinned = routes.pop().expect("two routes");
+        // The focus label only when a focused client actually serves the
+        // route; a fallback to the first-connected client reads `default`.
+        let source = match &targets[1] {
+            intent_core::ReverseTarget::Preferred(clients)
+                if !workspace["clientId"]
+                    .as_str()
+                    .is_some_and(|id| clients.iter().any(|c| c.as_str() == id)) =>
+            {
+                "default"
+            }
+            _ => source,
+        };
+        workspace["source"] = source.into();
+        Ok(serde_json::json!({
+            "clients": snapshot.clients,
+            "unpinned": unpinned,
+            "workspace": workspace,
+        }))
+    }
+
+    /// One `ws.browser.clients()` route as JSON. An offline named client's
+    /// error is reworded exactly as `browser.exec` reports it (with the
+    /// stored client name when no live connection supplies one).
+    async fn browser_route_value(
+        &self,
+        mut route: intent_core::ReverseRoute,
+        target: &intent_core::ReverseTarget,
+    ) -> Result<serde_json::Value> {
+        use intent_core::{ReverseDispatchError, ReverseTarget};
+
+        if route.connection_id.is_none() {
+            if let (Some(client_id), ReverseTarget::Client(_) | ReverseTarget::Pinned(_)) =
+                (route.client_id.clone(), target)
+            {
+                let error = ReverseDispatchError::ClientOffline {
+                    client_id,
+                    name: route.name.clone(),
+                    pinned: matches!(target, ReverseTarget::Pinned(_)),
+                };
+                route.error = Some(
+                    self.feature_runtime()
+                        .browser_dispatch_error_message(self, error)
+                        .await,
+                );
+            }
+        }
+        serde_json::to_value(route).map_err(|e| Error::Internal(e.to_string()))
     }
 
     /// Attach the runtime [`ServerControl`] so `settings.update` can start/stop
@@ -4991,6 +5519,26 @@ impl Services {
         let _ = self.invite_links.set(builder);
     }
 
+    /// Attach where this machine's executor link can be dialed, for
+    /// `executor.mint` (daemon-to-daemon remote agents). Idempotent like
+    /// [`attach_invite_link_builder`](Self::attach_invite_link_builder).
+    pub fn attach_machine_routes(
+        &self,
+        routes: Arc<dyn intent_core::machines::MachineRoutesSource>,
+    ) {
+        let _ = self.machine_routes.set(routes);
+    }
+
+    /// Attach the executor link's live credential status, for
+    /// `executor.list`. Idempotent; without it every credential reads as
+    /// disconnected with no running agents.
+    pub fn attach_executor_liveness(
+        &self,
+        liveness: Arc<dyn intent_core::machines::ExecutorLiveness>,
+    ) {
+        let _ = self.executor_liveness.set(liveness);
+    }
+
     /// Borrow the shared [`McpHub`] (composition root: spawn the health monitor
     /// + reap external MCP servers on shutdown, §18.3).
     #[must_use]
@@ -5002,6 +5550,66 @@ impl Services {
     /// (§18.3). Best-effort; a failed spawn surfaces as an `error` status event.
     pub async fn start_enabled_mcp_servers(&self) {
         self.mcp_servers_service().start_enabled().await;
+    }
+
+    /// The user MCP servers a remote agent of `workspace_id` gets proxied to
+    /// this daemon's hub (nodeProtocol 11), as names and ids only. A store
+    /// failure yields none: the agent starts without them.
+    pub async fn remote_mcp_proxies(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Vec<intent_core::node_link::McpProxy> {
+        match self
+            .mcp_servers_service()
+            .remote_proxies(workspace_id.as_str())
+            .await
+        {
+            Ok(proxies) => proxies,
+            Err(error) => {
+                tracing::warn!(workspace = %workspace_id, %error, "remote agent: could not list the user MCP servers to proxy");
+                Vec::new()
+            }
+        }
+    }
+
+    /// A remote agent's proxied `tools/list` on `server_id`, run in this
+    /// daemon's hub as the bound agent caller: host membership, workspace
+    /// membership and the server gates (not `agentFeatures.mcpTools`).
+    ///
+    /// # Errors
+    ///
+    /// The refused gate, or the hub's error.
+    pub async fn remote_mcp_proxy_list_tools(
+        &self,
+        workspace_id: &WorkspaceId,
+        server_id: &str,
+    ) -> Result<serde_json::Value> {
+        self.require_host_execution("mcp.proxy.listTools").await?;
+        self.require_member(workspace_id).await?;
+        self.mcp_servers_service()
+            .proxy_list_tools(workspace_id.as_str(), server_id)
+            .await
+    }
+
+    /// A remote agent's proxied `tools/call`, with the gates of
+    /// [`Self::remote_mcp_proxy_list_tools`] and the proxy's longer bound.
+    /// Returns the raw MCP result and the server's display name.
+    ///
+    /// # Errors
+    ///
+    /// The refused gate, or the hub's error.
+    pub async fn remote_mcp_proxy_call_tool(
+        &self,
+        workspace_id: &WorkspaceId,
+        server_id: &str,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> Result<(serde_json::Value, String)> {
+        self.require_host_execution("mcp.proxy.callTool").await?;
+        self.require_member(workspace_id).await?;
+        self.mcp_servers_service()
+            .proxy_call_tool(workspace_id.as_str(), server_id, tool_name, args)
+            .await
     }
 
     /// Build an [`McpServersService`](mcp_servers::McpServersService) view over the
@@ -5058,10 +5666,15 @@ impl Services {
     /// insert that already carries PR data feeds the displayStatus
     /// derivation, so it routes through the transition-only recompute
     /// (a merge never touches the PR columns, so it cannot move the rung).
+    /// A plain-folder workspace has no git roots (§5.1): refused before any
+    /// write or event.
     pub(crate) async fn register_git_root(
         &self,
         root: &intent_core::WorkspaceGitRoot,
     ) -> Result<intent_core::WorkspaceGitRoot> {
+        if self.is_plain_folder(&root.workspace_id).await {
+            return Err(plain_folder::git_only_refusal("Registering a git root"));
+        }
         let (stored, inserted) = self.store.upsert_workspace_git_root(root).await?;
         let event_type = if inserted {
             GIT_ROOT_REGISTERED
@@ -5143,7 +5756,7 @@ impl Services {
         local_maintenance: bool,
         deferrals: &mut pr_discovery::DeferralTally,
     ) {
-        if ws.is_remote || ws.archived {
+        if ws.is_remote || ws.archived || ws.plain_folder {
             return;
         }
         if let Some(worktree) = git_ops::worktree_path(ws).filter(|_| local_maintenance) {
@@ -5911,7 +6524,7 @@ impl Services {
         // source control is unconfigured.
         use pr_ops::PrRefreshOutcome;
         let ws = self.store.get_workspace(workspace_id).await?;
-        if ws.is_remote || ws.archived {
+        if ws.is_remote || ws.archived || ws.plain_folder {
             return Ok(PrRefreshOutcome::Skipped);
         }
         if pr_ops::repo_of(&ws).is_err() {
@@ -5976,7 +6589,7 @@ impl Services {
         use pr_ops::PrRefreshOutcome;
         let fetch_deadline = tokio::time::Instant::now() + self.pr_refresh_fetch_timeout;
 
-        if ws.is_remote || ws.archived {
+        if ws.is_remote || ws.archived || ws.plain_folder {
             return Ok(PrRefreshOutcome::Skipped);
         }
         let Ok(repo_ref) = pr_ops::repo_of(&ws) else {
@@ -6409,8 +7022,17 @@ impl Services {
     }
 
     async fn refresh_all_workspace_prs_owned(&self, tick: u64) {
-        let workspaces = match self.store.list_workspaces(false).await {
-            Ok(list) => list,
+        // Plain folders have no PRs or git roots (§5.1): they never enter the
+        // sweep, so it spends no forge budget or local git work on them.
+        let workspaces = match self
+            .store
+            .list_workspaces(intent_core::WorkspaceListFilter::ACTIVE)
+            .await
+        {
+            Ok(mut list) => {
+                list.retain(|ws| !ws.plain_folder);
+                list
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "pr refresh: listing workspaces failed");
                 return;
@@ -6863,7 +7485,11 @@ impl Services {
     /// sweep never monopolizes `SQLite` pool slots (intent-hq/monorepo#703).
     /// Errors are logged per workspace and never abort the sweep.
     async fn scan_all_token_usage(&self) {
-        let workspaces = match self.store.list_workspaces(false).await {
+        let workspaces = match self
+            .store
+            .list_workspaces(intent_core::WorkspaceListFilter::ACTIVE)
+            .await
+        {
             Ok(list) => list,
             Err(e) => {
                 tracing::warn!(error = %e, "token usage scan: listing workspaces failed");
@@ -7076,7 +7702,7 @@ impl Services {
             .lock()
             .unwrap()
             .clear();
-        self.hook_tasks.lock().unwrap().clear();
+        self.ports.runtime().clear_hook_tasks(self);
         self.event_subscriptions.lock().unwrap().clear();
     }
 
@@ -7092,25 +7718,6 @@ impl Services {
             return;
         };
         let child = AgentId::from(child_id.as_str());
-
-        // BEFORE waking the coordinator: if this is a sandboxed agent completion,
-        // attempt the merge-back. On clean merge, proceed normally. On conflict,
-        // suppress completion propagation and bounce the agent. On blocked or
-        // retry-exhausted, propagate with merge-pending status.
-        if event.event_type == AGENT_IDLE {
-            if let Ok(session) = self.store.get_agent_session(&child).await {
-                if session.sandbox_path.is_some() {
-                    let should_propagate = self
-                        .handle_sandbox_merge_on_completion(&event.workspace_id, &child, &session)
-                        .await;
-                    if !should_propagate {
-                        // Conflict bounce: agent was woken with instructions; do NOT
-                        // wake coordinator yet. The agent's next completion will retry.
-                        return;
-                    }
-                }
-            }
-        }
 
         let classification = self.deliver_completion_to_watches(&child, event).await;
         // An agent going idle ends its delegating turn, so seal that parent's
@@ -7188,7 +7795,7 @@ impl Services {
     pub(crate) fn clear_failure_streak(&self, agent_id: &AgentId) {
         self.agent_failure_streaks
             .lock()
-            .expect("agent failure streak registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent_id);
     }
 
@@ -7229,7 +7836,7 @@ impl Services {
     pub(crate) fn discard_pending_terminal_error(&self, agent_id: &AgentId) {
         self.pending_terminal_error
             .lock()
-            .expect("pending terminal error registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent_id);
     }
 
@@ -7255,6 +7862,67 @@ impl Services {
     /// `agent.wakeOrCreate` spawns a fresh agent instead of waking it.
     /// `agent.retry` remains the escape hatch (it clears the Error status,
     /// the `stop_reason`, and the streak before redriving).
+    /// Every `workspace.list` / lite snapshot step after the store read:
+    /// membership narrowing, the batched card aggregates (`full` selects the
+    /// enriched `workspace.list` rows, otherwise the lite snapshot rows), the
+    /// emit-path PR merge, list-row slimming and the membership summary.
+    pub(crate) async fn finish_workspace_list(
+        &self,
+        list: &mut Vec<Workspace>,
+        filter: intent_core::WorkspaceListFilter,
+        full: bool,
+    ) -> Result<()> {
+        // Retired rows stay `archived = 1`, so the archived-scoped aggregate
+        // reads below must cover them whenever the list includes them.
+        let include_archived = filter.include_archived || filter.include_retired;
+        // Membership filter (multiplayer w3) before any enrichment, so a
+        // collaborator's rows never cost more than what it can see.
+        self.retain_member_workspaces(list).await?;
+        // `activity` is derived from live agent state, never persisted (§9.9);
+        // the card aggregates are computed fresh on the emit path (§9.1).
+        // Every store-backed aggregate is fetched once for the requested ids
+        // and joined below in store order; no per-workspace store futures.
+        let started = std::time::Instant::now();
+        let count = list.len();
+        let workspace_ids: Vec<_> = list.iter().map(|ws| ws.id.clone()).collect();
+        let snapshot = self
+            .workspace_aggregate_snapshot(&workspace_ids, include_archived)
+            .await;
+        for ws in list.iter_mut() {
+            self.enrich_workspace_from_snapshot(ws, &snapshot, full)
+                .await;
+        }
+        tracing::debug!(
+            workspaces = count,
+            full,
+            total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "workspace.list: aggregate enrichment"
+        );
+        // Emit-path PR merge: fold git-root + monitor PRs into each
+        // row's `pullRequests`. Runs after enrichment: the displayStatus
+        // derivation already folded the git-root PRs and the monitor
+        // signals with the same per-URL priority (and canonicalized the
+        // row's own `activePullRequest` / `pullRequests` copies to the
+        // same lifecycle), so it must not see them a second time via the
+        // merged `pullRequests`. The git-root PRs move out of the
+        // snapshot — the list's one bulk git-root read serves both the
+        // derivation and the wire merge.
+        self.merge_external_pull_requests(list, include_archived, snapshot.git_root_prs)
+            .await;
+        // List-frame slimming (monorepo#3041): the final pass, after
+        // enrichment and the PR merge, so base rows served on the panic
+        // degradation path above (still carrying persisted `tokenUsage` /
+        // `setupScript`) and externally merged PR entries are slimmed
+        // alike. `workspace.get` keeps every field for detail reads.
+        for ws in list.iter_mut() {
+            ws.slim_for_list();
+        }
+        // Membership summary (multiplayer w1): one SQL query for the
+        // whole list, relative to the request's bound caller.
+        self.attach_workspace_memberships(list).await;
+        Ok(())
+    }
+
     pub(crate) fn session_poisoned(&self, session: &AgentSession) -> bool {
         if session.status != intent_core::AgentStatus::Error {
             return false;
@@ -7335,7 +8003,7 @@ impl Services {
     pub(crate) fn clear_failure_wake_dedup_all_roles(&self, agent_id: &AgentId) {
         self.failure_wake_dedup
             .lock()
-            .expect("failure wake dedup registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(parent, child), _| parent != agent_id && child != agent_id);
     }
 
@@ -7808,7 +8476,7 @@ impl Services {
     /// (queue empty, no worker in flight), so after re-running watch delivery
     /// this also seals the agent's open `after_all` group — the mutation
     /// removed the redrive whose terminal idle would otherwise have sealed it.
-    pub(crate) async fn redeliver_completion_after_queue_mutation(&self, child_id: &AgentId) {
+    pub async fn redeliver_completion_after_queue_mutation(&self, child_id: &AgentId) {
         if !self.has_interim_skipped_idle(child_id) {
             return;
         }
@@ -7871,10 +8539,17 @@ impl Services {
         // through and run the advisory-ALLOWED delivery variant instead.
         let advisory_pending = self.has_advisory_pending_interim_skip(child_id);
         if !advisory_pending
-            && (!self.active_hooks_for_agent(child_id).await.is_empty()
+            && (!self
+                .ports
+                .runtime()
+                .active_hooks_for_agent(self, child_id)
+                .await
+                .is_empty()
                 || (!self.active_pr_monitors_for_agent(child_id).await.is_empty()
                     || !self
-                        .active_script_monitors_for_agent(child_id)
+                        .ports
+                        .runtime()
+                        .active_script_monitors_for_agent(self, child_id)
                         .await
                         .is_empty()))
         {
@@ -7888,10 +8563,10 @@ impl Services {
             let completion_reported = !self.has_stale_report_interim_skip(child_id)
                 && self
                     .store
-                    .get_agent_session(child_id)
+                    .get_agent_session_summary(child_id)
                     .await
                     .ok()
-                    .and_then(|s| s.completion_report)
+                    .and_then(|s| s.completion_report.clone())
                     .is_some_and(|r| !r.is_empty());
             if !completion_reported {
                 if let Some(gid) = self.seal_group_for_parent(child_id).await {
@@ -7908,7 +8583,7 @@ impl Services {
         if !self.take_interim_skipped_idle(child_id) {
             return;
         }
-        let session = match self.store.get_agent_session(child_id).await {
+        let session = match self.store.get_agent_session_summary(child_id).await {
             Ok(session) => session,
             Err(e) => {
                 tracing::warn!(
@@ -7948,7 +8623,7 @@ impl Services {
         // WHICH terminal transition settled it (a dispatch/expiry wake runs
         // an owner turn that clears the report; an external cancel does not).
         if !had_stale_report {
-            if let Some(report) = session.completion_report {
+            if let Some(report) = session.completion_report.clone() {
                 data["completionReport"] = serde_json::Value::String(report.clone());
                 data["report"] = serde_json::Value::String(report);
             }
@@ -7958,7 +8633,10 @@ impl Services {
         // (omitted) here unless the monorepo#1945 report bypass passed the
         // active-hooks guard above (or a hook was scheduled in the window),
         // matching the live emit sites' shape.
-        self.annotate_waiting_on_hooks(child_id, &mut data).await;
+        self.ports
+            .runtime()
+            .annotate_waiting_on_hooks(self, child_id, &mut data)
+            .await;
         // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
         // shape-parity stamp — empty (omitted) here unless the report bypass
         // passed the active-pr-monitors guard above.
@@ -7971,7 +8649,7 @@ impl Services {
             .await;
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
-            workspace_id: session.workspace_id,
+            workspace_id: session.workspace_id.clone(),
             timestamp: now_iso(),
             event_type: AGENT_IDLE.to_string(),
             actor: intent_core::EventActor {
@@ -8561,12 +9239,18 @@ impl Services {
         // kept: the advisory wake below names them.
         let active_hooks: Vec<serde_json::Value> =
             if event.event_type == AGENT_IDLE && !completion_reported {
-                self.active_hooks_for_agent(child_id).await
+                self.ports
+                    .runtime()
+                    .active_hooks_for_agent(self, child_id)
+                    .await
             } else {
                 Vec::new()
             };
         let active_script_monitors = if event.event_type == AGENT_IDLE && !completion_reported {
-            self.active_script_monitors_for_agent(child_id).await
+            self.ports
+                .runtime()
+                .active_script_monitors_for_agent(self, child_id)
+                .await
         } else {
             Vec::new()
         };
@@ -8746,7 +9430,7 @@ impl Services {
                 .get_agent_session_summary(child_id)
                 .await
                 .ok()
-                .and_then(|s| s.parent_agent_id)
+                .and_then(|s| s.parent_agent_id.clone())
         };
         // monorepo#1016: best-effort stall detection — an agent:idle with no
         // completion report while the child's assigned task note is still
@@ -8832,11 +9516,11 @@ impl Services {
                     } else {
                         None
                     };
-                    let trigger = match s.task_note_id {
-                        Some(n) => vec![(s.workspace_id.0, n.0)],
+                    let trigger = match s.task_note_id.clone() {
+                        Some(n) => vec![(s.workspace_id.0.clone(), n.0)],
                         None => Vec::new(),
                     };
-                    (trigger, identity, s.completion_report_timestamp)
+                    (trigger, identity, s.completion_report_timestamp.clone())
                 }
                 Err(_) => (Vec::new(), None, None),
             }
@@ -8879,7 +9563,9 @@ impl Services {
                                 .to_string();
                                 let persisted = s.stop_reason.as_deref();
                                 if persisted == Some(err) || persisted == Some(wrapped.as_str()) {
-                                    s.stop_reason_timestamp.map(|ts| format!("failed:{ts}"))
+                                    s.stop_reason_timestamp
+                                        .clone()
+                                        .map(|ts| format!("failed:{ts}"))
                                 } else {
                                     None
                                 }
@@ -9026,7 +9712,7 @@ impl Services {
                         }
                     }
                 }
-                let report = child_session.and_then(|s| s.completion_report);
+                let report = child_session.and_then(|s| s.completion_report.clone());
                 let group_annotated;
                 let event = if attention.is_some() || !triggers.is_empty() {
                     let mut e = event.clone();
@@ -9636,7 +10322,11 @@ impl Services {
             grouped,
             child_of_recipient,
         );
-        let script_waits = self.active_script_monitors_for_agent(child_id).await;
+        let script_waits = self
+            .ports
+            .runtime()
+            .active_script_monitors_for_agent(self, child_id)
+            .await;
         if !script_waits.is_empty() {
             use std::fmt::Write as _;
             wake.push_str("\nActive script monitors:");
@@ -9651,7 +10341,9 @@ impl Services {
         let mut metadata = build_event_notification_metadata(&[event]);
         metadata["watchStillArmed"] = serde_json::json!(true);
         metadata["childExternallyWaiting"] = serde_json::json!(true);
-        self.annotate_waiting_on_script_monitors(child_id, &mut metadata)
+        self.ports
+            .runtime()
+            .annotate_waiting_on_script_monitors(self, child_id, &mut metadata)
             .await;
         if !active_hooks.is_empty() {
             metadata["waitingOnHooks"] = serde_json::Value::Array(active_hooks.to_vec());
@@ -9762,8 +10454,8 @@ impl Services {
                 .get_agent_session_summary(&AgentId::from(child))
                 .await
             {
-                if let Some(n) = s.task_note_id {
-                    trigger_tasks.push((s.workspace_id.0, n.0));
+                if let Some(n) = s.task_note_id.clone() {
+                    trigger_tasks.push((s.workspace_id.0.clone(), n.0));
                 }
             }
         }
@@ -9897,686 +10589,6 @@ impl Services {
         // breaks the try_fire_group → redeliver → deliver → try_fire_group
         // async-recursion cycle this edge closes.
         Box::pin(self.redeliver_completion_after_queue_mutation(&group.parent_agent_id)).await;
-    }
-
-    /// Handle sandbox merge-back on agent completion.
-    /// Returns `true` if completion should propagate normally (clean merge or blocked/retry-exhausted).
-    /// Returns `false` if completion was suppressed (conflict bounce).
-    async fn handle_sandbox_merge_on_completion(
-        &self,
-        workspace_id: &WorkspaceId,
-        agent_id: &AgentId,
-        session: &AgentSession,
-    ) -> bool {
-        // Check retry count (cap at 2 bounces)
-        const MAX_RETRIES: i64 = 2;
-        use crate::sandbox_ops::{merge_sandbox, MergeOutcome};
-        use intent_store::SandboxStatus;
-
-        // Load sandbox record
-        let sandbox = match self.store.get_sandbox(workspace_id, agent_id).await {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                tracing::warn!(
-                    agent = %agent_id.0,
-                    "agent has sandbox_path but no sandbox record; skipping merge"
-                );
-                return true;
-            }
-            Err(e) => {
-                tracing::error!(
-                    agent = %agent_id.0,
-                    error = %e,
-                    "failed to load sandbox record; propagating completion"
-                );
-                return true;
-            }
-        };
-
-        let retry_count = self.get_sandbox_retry_count(workspace_id, agent_id).await;
-
-        // Claim the merge atomically (current status → merging) so this path
-        // never merges concurrently with the sandbox.cow.merge RPC or the
-        // background retry sweep. Losing the claim (or finding the sandbox
-        // already merging) means another path owns the merge; propagate
-        // completion normally rather than double-merging.
-        if sandbox.status == SandboxStatus::Merging {
-            tracing::info!(
-                agent = %agent_id.0,
-                "sandbox merge already in progress; propagating completion without merging"
-            );
-            return true;
-        }
-        match self
-            .store
-            .try_transition_sandbox_status(
-                workspace_id,
-                agent_id,
-                sandbox.status,
-                SandboxStatus::Merging,
-                &now_iso(),
-            )
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(
-                    agent = %agent_id.0,
-                    "sandbox claimed by another merge path; propagating completion without merging"
-                );
-                return true;
-            }
-            Err(e) => {
-                tracing::error!(
-                    agent = %agent_id.0,
-                    error = %e,
-                    "failed to update sandbox status to merging"
-                );
-            }
-        }
-
-        // Attempt merge
-        let outcome = match merge_sandbox(&self.store, workspace_id, agent_id).await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                tracing::error!(
-                    agent = %agent_id.0,
-                    error = %e,
-                    "sandbox merge failed with error; marking merge-pending"
-                );
-                let _ = self
-                    .store
-                    .update_sandbox_status(
-                        workspace_id,
-                        agent_id,
-                        SandboxStatus::MergePending,
-                        &now_iso(),
-                    )
-                    .await;
-                // Propagate completion with error status
-                return true;
-            }
-        };
-
-        match outcome {
-            MergeOutcome::Merged {
-                commit_range,
-                canonical_head,
-            } => {
-                // Success! Shared bookkeeping: mark merged, discard sandbox,
-                // emit sandbox:cow:merged, clear retry count.
-                self.finalize_sandbox_merged(
-                    workspace_id,
-                    agent_id,
-                    &commit_range,
-                    &canonical_head,
-                )
-                .await;
-
-                // Propagate completion normally
-                true
-            }
-            MergeOutcome::Conflict {
-                conflicting_paths,
-                canonical_head,
-            } => {
-                // Conflict: check retry limit
-                if retry_count >= MAX_RETRIES {
-                    // Exhausted retries; mark merge-pending and propagate
-                    let _ = self
-                        .store
-                        .update_sandbox_status(
-                            workspace_id,
-                            agent_id,
-                            SandboxStatus::MergePending,
-                            &now_iso(),
-                        )
-                        .await;
-
-                    tracing::warn!(
-                        agent = %agent_id.0,
-                        retries = retry_count,
-                        "conflict retry limit exhausted; marking merge-pending"
-                    );
-
-                    self.clear_sandbox_retry_count(workspace_id, agent_id).await;
-                    return true;
-                }
-
-                // Bounce: update status, increment retry, fetch canonical, wake agent
-                let _ = self
-                    .store
-                    .update_sandbox_status(
-                        workspace_id,
-                        agent_id,
-                        SandboxStatus::ConflictBounced,
-                        &now_iso(),
-                    )
-                    .await;
-
-                self.increment_sandbox_retry_count(workspace_id, agent_id)
-                    .await;
-
-                // Fetch canonical state into sandbox
-                if let Err(e) = self
-                    .fetch_canonical_to_sandbox(
-                        workspace_id,
-                        agent_id,
-                        session.sandbox_path.as_ref().unwrap(),
-                        &canonical_head,
-                    )
-                    .await
-                {
-                    tracing::error!(
-                        agent = %agent_id.0,
-                        error = %e,
-                        "failed to fetch canonical to sandbox; marking merge-pending"
-                    );
-                    let _ = self
-                        .store
-                        .update_sandbox_status(
-                            workspace_id,
-                            agent_id,
-                            SandboxStatus::MergePending,
-                            &now_iso(),
-                        )
-                        .await;
-                    return true;
-                }
-
-                // Wake agent with conflict instructions
-                let message = format!(
-                    "⚠️ Merge conflict detected. Your sandbox branch has conflicts with the canonical repository.\n\n\
-                    **Conflicting files:**\n{}\n\n\
-                    **Instructions:**\n\
-                    1. The canonical state has been fetched to your sandbox as `refs/remotes/canonical/HEAD`\n\
-                    2. Resolve conflicts by rebasing or merging: `git rebase canonical/HEAD` or `git merge canonical/HEAD`\n\
-                    3. Fix conflicts in the listed files\n\
-                    4. Commit the resolution: `git add <files> && git commit`\n\
-                    5. **Do not switch branches or touch other checkouts**\n\
-                    6. End your turn when ready - the system will retry the merge\n\n\
-                    You are working in an isolated sandbox at: `{}`\n\
-                    Retry {}/{} - fix conflicts in your sandbox only.",
-                    conflicting_paths.join("\n- "),
-                    session.sandbox_path.as_ref().unwrap(),
-                    retry_count + 1,
-                    MAX_RETRIES
-                );
-
-                if let Err(e) = self
-                    .agent_send_message_op(
-                        agent_id.clone(),
-                        message,
-                        None, // messageId
-                        None, // imageBlocks
-                        None, // fileBlocks
-                        None, // messageMetadata
-                    )
-                    .await
-                {
-                    tracing::error!(
-                        agent = %agent_id.0,
-                        error = %e,
-                        "failed to send conflict bounce message to agent"
-                    );
-                }
-
-                tracing::info!(
-                    agent = %agent_id.0,
-                    paths = ?conflicting_paths,
-                    retry = retry_count + 1,
-                    "conflict detected; agent bounced with instructions"
-                );
-
-                // Suppress completion propagation
-                false
-            }
-            MergeOutcome::Blocked {
-                reason,
-                overlapping_paths,
-            } => {
-                // Blocked: mark merge-pending and propagate with status
-                let _ = self
-                    .store
-                    .update_sandbox_status(
-                        workspace_id,
-                        agent_id,
-                        SandboxStatus::MergePending,
-                        &now_iso(),
-                    )
-                    .await;
-
-                tracing::warn!(
-                    agent = %agent_id.0,
-                    reason = %reason,
-                    paths = ?overlapping_paths,
-                    "merge blocked; marking merge-pending"
-                );
-
-                self.clear_sandbox_retry_count(workspace_id, agent_id).await;
-
-                // Propagate completion (coordinator/user will see merge-pending status)
-                true
-            }
-        }
-    }
-
-    /// Fetch canonical repository state into sandbox for conflict resolution.
-    async fn fetch_canonical_to_sandbox(
-        &self,
-        workspace_id: &WorkspaceId,
-        _agent_id: &AgentId,
-        sandbox_path: &str,
-        _canonical_head: &str,
-    ) -> Result<()> {
-        // Load workspace to get canonical repo path
-        let workspace = self.store.get_workspace(workspace_id).await?;
-        let canonical_path = workspace
-            .repository_path
-            .as_ref()
-            .ok_or_else(|| Error::InvalidParams("workspace has no repository_path".to_string()))?;
-
-        // Fetch canonical HEAD into sandbox as canonical/HEAD. Shell out to
-        // git with an explicit refspec and tag auto-follow disabled: the
-        // canonical repo carries non-commit refs (refs/intent/blobs/*,
-        // refs/stash) that libgit2's local transport trips over ("object is
-        // not a committish", InvalidSpec) — same failure class fixed for the
-        // merge-back fetch in sandbox_ops::merge_sandbox.
-        let fetch_out = std::process::Command::new("git")
-            .arg("fetch")
-            .arg("--no-tags")
-            .arg("--quiet")
-            .arg(canonical_path)
-            .arg("+HEAD:refs/remotes/canonical/HEAD")
-            .current_dir(sandbox_path)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| Error::Internal(format!("fetch canonical to sandbox failed: {e}")))?;
-        if !fetch_out.status.success() {
-            return Err(Error::Internal(format!(
-                "fetch canonical to sandbox failed: {}",
-                String::from_utf8_lossy(&fetch_out.stderr).trim()
-            )));
-        }
-
-        Ok(())
-    }
-
-    async fn get_sandbox_retry_count(&self, workspace_id: &WorkspaceId, agent_id: &AgentId) -> i64 {
-        self.store
-            .get_sandbox_retry_count(workspace_id, agent_id)
-            .await
-            .unwrap_or(0)
-    }
-
-    async fn increment_sandbox_retry_count(&self, workspace_id: &WorkspaceId, agent_id: &AgentId) {
-        let _ = self
-            .store
-            .increment_sandbox_retry_count(workspace_id, agent_id)
-            .await;
-    }
-
-    async fn clear_sandbox_retry_count(&self, workspace_id: &WorkspaceId, agent_id: &AgentId) {
-        let _ = self
-            .store
-            .clear_sandbox_retry_count(workspace_id, agent_id)
-            .await;
-    }
-
-    /// Shared success bookkeeping for a merged sandbox, used by every
-    /// merge-back caller (completion interception, the `sandbox.cow.merge` RPC,
-    /// and the background retry sweep): mark the record `merged`, discard
-    /// the sandbox directory + record, emit `sandbox:cow:merged`, and clear the
-    /// retry count. All store failures are logged and swallowed — the merge
-    /// itself already landed in canonical.
-    pub(crate) async fn finalize_sandbox_merged(
-        &self,
-        workspace_id: &WorkspaceId,
-        agent_id: &AgentId,
-        commit_range: &str,
-        canonical_head: &str,
-    ) {
-        use intent_store::SandboxStatus;
-
-        let _ = self
-            .store
-            .update_sandbox_status(workspace_id, agent_id, SandboxStatus::Merged, &now_iso())
-            .await;
-
-        #[cfg(test)]
-        {
-            let finish = self.sandbox_merge_finish.lock().unwrap().take();
-            if let Some(finish) = finish {
-                self.sandbox_merge_marked.notify_one();
-                let _ = finish.await;
-            }
-        }
-
-        if let Err(e) =
-            crate::sandbox_ops::discard_sandbox(&self.store, workspace_id, agent_id).await
-        {
-            tracing::warn!(
-                agent = %agent_id.0,
-                error = %e,
-                "failed to discard sandbox after successful merge"
-            );
-        }
-
-        let event = NewEvent {
-            workspace_id: workspace_id.clone(),
-            timestamp: now_iso(),
-            event_type: "sandbox:cow:merged".to_string(),
-            actor: intent_core::EventActor {
-                actor_type: ActorType::System,
-                id: Some("intentd".to_string()),
-                name: Some("intentd".to_string()),
-                ..Default::default()
-            },
-            session_id: Some(agent_id.0.clone()),
-            correlation_id: None,
-            parent_event_id: None,
-            metadata: None,
-            data: serde_json::json!({
-                "workspaceId": workspace_id.0,
-                "agentId": agent_id.0,
-                "commitRange": commit_range,
-                "canonicalHead": canonical_head,
-            }),
-        };
-        crate::publish_event(self.event_bus.as_ref(), event).await;
-
-        tracing::info!(
-            agent = %agent_id.0,
-            range = %commit_range,
-            "sandbox merged successfully"
-        );
-
-        self.clear_sandbox_retry_count(workspace_id, agent_id).await;
-    }
-
-    /// Crash-recovery for sandboxes stranded `merging`: every merge path
-    /// (completion interception, `sandbox.cow.merge` RPC, retry sweep) transits
-    /// through `merging`, so a daemon crash mid-merge leaves the row there —
-    /// invisible to the sweep and unclaimable by the RPC. On a fresh daemon
-    /// no merge can be in flight, so resetting `merging → merge_pending` is
-    /// safe by construction. The daemon calls this once at startup, before
-    /// the first sweep tick.
-    pub async fn recover_stranded_merging_sandboxes(&self) -> usize {
-        use intent_store::SandboxStatus;
-
-        let stranded = match self
-            .store
-            .list_sandboxes_by_status(SandboxStatus::Merging)
-            .await
-        {
-            Ok(list) => list,
-            Err(e) => {
-                tracing::warn!(error = %e, "merging-sandbox recovery: listing failed");
-                return 0;
-            }
-        };
-
-        let mut recovered = 0;
-        for sandbox in stranded {
-            match self
-                .store
-                .try_transition_sandbox_status(
-                    &sandbox.workspace_id,
-                    &sandbox.agent_id,
-                    SandboxStatus::Merging,
-                    SandboxStatus::MergePending,
-                    &now_iso(),
-                )
-                .await
-            {
-                Ok(true) => {
-                    recovered += 1;
-                    tracing::info!(
-                        sandbox = %sandbox.id,
-                        agent = %sandbox.agent_id.0,
-                        workspace = %sandbox.workspace_id.0,
-                        "recovered sandbox stranded merging by a previous daemon; reset to merge_pending"
-                    );
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        sandbox = %sandbox.id,
-                        agent = %sandbox.agent_id.0,
-                        workspace = %sandbox.workspace_id.0,
-                        error = %e,
-                        "merging-sandbox recovery: reset failed"
-                    );
-                }
-            }
-        }
-        recovered
-    }
-
-    /// Background retry sweep for `merge_pending` sandboxes. Merge-back
-    /// otherwise only triggers on agent completion or the manual
-    /// `sandbox.cow.merge` RPC, so a sandbox stranded `merge_pending` (daemon
-    /// restart mid-merge, or historical failures like the pre-#592 fetch bug)
-    /// never self-heals. The daemon runs this on startup and periodically.
-    ///
-    /// Per sandbox:
-    /// - already at [`SANDBOX_MERGE_SWEEP_RETRY_CAP`] → skipped (debug log);
-    ///   the WARN naming sandbox/agent/workspace/last error fired on the
-    ///   attempt that exhausted the cap, and the sandbox stays
-    ///   `merge_pending` for manual `sandbox.cow.merge` / `sandbox.cow.discard`;
-    /// - agent mid-turn ([`WorkspaceApi::agent_is_busy`]) → skipped, no merge
-    ///   under an active worker;
-    /// - claimed atomically `merge_pending → merging`
-    ///   ([`Store::try_transition_sandbox_status`]) so a concurrent
-    ///   `sandbox.cow.merge` RPC or overlapping sweep never double-merges;
-    /// - `Merged` → identical bookkeeping to the RPC path
-    ///   ([`Services::finalize_sandbox_merged`]);
-    /// - `Blocked` → logged and returned to `merge_pending` WITHOUT
-    ///   consuming the retry cap: blocked-ness (dirty canonical overlap,
-    ///   missing/unborn branch) resolves externally, and one attempt per
-    ///   sweep period is not hammering;
-    /// - `Conflict` / hard errors → `retry_count` incremented, sandbox
-    ///   returned to `merge_pending`.
-    pub async fn sweep_merge_pending_sandboxes(&self) -> MergeSweepSummary {
-        let services = self.clone();
-        let Some(owner) = self
-            .store_tasks
-            .spawn_draining(async move { services.sweep_merge_pending_sandboxes_owned().await })
-        else {
-            return MergeSweepSummary::default();
-        };
-        match owner.await {
-            Ok(summary) => summary,
-            Err(error) => {
-                tracing::error!(%error, "merge retry sweep worker failed");
-                MergeSweepSummary::default()
-            }
-        }
-    }
-
-    async fn sweep_merge_pending_sandboxes_owned(&self) -> MergeSweepSummary {
-        use crate::sandbox_ops::{merge_sandbox, MergeOutcome};
-        use intent_store::SandboxStatus;
-
-        let mut summary = MergeSweepSummary::default();
-        let pending = match self
-            .store
-            .list_sandboxes_by_status(SandboxStatus::MergePending)
-            .await
-        {
-            Ok(list) => list,
-            Err(e) => {
-                tracing::warn!(error = %e, "merge retry sweep: listing merge_pending sandboxes failed");
-                return summary;
-            }
-        };
-
-        for sandbox in pending {
-            let workspace_id = sandbox.workspace_id.clone();
-            let agent_id = sandbox.agent_id.clone();
-
-            if sandbox.retry_count >= SANDBOX_MERGE_SWEEP_RETRY_CAP {
-                summary.skipped_capped += 1;
-                tracing::debug!(
-                    sandbox = %sandbox.id,
-                    agent = %agent_id.0,
-                    workspace = %workspace_id.0,
-                    retries = sandbox.retry_count,
-                    "merge retry sweep: retry cap reached; sandbox stays merge_pending for manual handling"
-                );
-                continue;
-            }
-
-            // Best-effort politeness check; not a correctness guard. If the
-            // agent starts a turn right after this check, the turn's own
-            // completion-path merge still cannot collide with the sweep: it
-            // goes through the same CAS claim below and loses to the sweep's
-            // `merging` claim.
-            if self.agent_is_busy(agent_id.clone()) {
-                summary.skipped_busy += 1;
-                tracing::debug!(
-                    sandbox = %sandbox.id,
-                    agent = %agent_id.0,
-                    workspace = %workspace_id.0,
-                    "merge retry sweep: agent is mid-turn; skipping"
-                );
-                continue;
-            }
-
-            // Atomic claim: only one merge path may own the transition out of
-            // merge_pending. Losing the race means another merge is in flight.
-            match self
-                .store
-                .try_transition_sandbox_status(
-                    &workspace_id,
-                    &agent_id,
-                    SandboxStatus::MergePending,
-                    SandboxStatus::Merging,
-                    &now_iso(),
-                )
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    summary.skipped_raced += 1;
-                    tracing::debug!(
-                        sandbox = %sandbox.id,
-                        agent = %agent_id.0,
-                        workspace = %workspace_id.0,
-                        "merge retry sweep: sandbox claimed by another merge path; skipping"
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    summary.errors += 1;
-                    tracing::warn!(
-                        sandbox = %sandbox.id,
-                        agent = %agent_id.0,
-                        workspace = %workspace_id.0,
-                        error = %e,
-                        "merge retry sweep: claiming sandbox failed; skipping"
-                    );
-                    continue;
-                }
-            }
-
-            match merge_sandbox(&self.store, &workspace_id, &agent_id).await {
-                Ok(MergeOutcome::Merged {
-                    commit_range,
-                    canonical_head,
-                }) => {
-                    self.finalize_sandbox_merged(
-                        &workspace_id,
-                        &agent_id,
-                        &commit_range,
-                        &canonical_head,
-                    )
-                    .await;
-                    summary.merged += 1;
-                }
-                Ok(MergeOutcome::Blocked {
-                    reason,
-                    overlapping_paths,
-                }) => {
-                    let _ = self
-                        .store
-                        .update_sandbox_status(
-                            &workspace_id,
-                            &agent_id,
-                            SandboxStatus::MergePending,
-                            &now_iso(),
-                        )
-                        .await;
-                    summary.blocked += 1;
-                    tracing::info!(
-                        sandbox = %sandbox.id,
-                        agent = %agent_id.0,
-                        workspace = %workspace_id.0,
-                        reason = %reason,
-                        paths = ?overlapping_paths,
-                        "merge retry sweep: merge blocked; will retry next sweep (retry cap not consumed)"
-                    );
-                }
-                Ok(MergeOutcome::Conflict {
-                    conflicting_paths, ..
-                }) => {
-                    let last_error = format!("merge conflict on: {}", conflicting_paths.join(", "));
-                    self.record_sweep_merge_failure(&sandbox, &last_error).await;
-                    summary.conflicts += 1;
-                }
-                Err(e) => {
-                    self.record_sweep_merge_failure(&sandbox, &e.to_string())
-                        .await;
-                    summary.errors += 1;
-                }
-            }
-        }
-
-        summary
-    }
-
-    /// Bookkeeping for a failed sweep merge attempt: return the sandbox to
-    /// `merge_pending`, consume one retry, and log — a WARN naming
-    /// sandbox/agent/workspace and the last error when the cap is exhausted
-    /// (later sweeps then skip it silently), an INFO otherwise.
-    async fn record_sweep_merge_failure(&self, sandbox: &intent_store::Sandbox, last_error: &str) {
-        use intent_store::SandboxStatus;
-
-        let workspace_id = &sandbox.workspace_id;
-        let agent_id = &sandbox.agent_id;
-        let _ = self
-            .store
-            .update_sandbox_status(
-                workspace_id,
-                agent_id,
-                SandboxStatus::MergePending,
-                &now_iso(),
-            )
-            .await;
-        self.increment_sandbox_retry_count(workspace_id, agent_id)
-            .await;
-
-        let attempts = sandbox.retry_count + 1;
-        if attempts >= SANDBOX_MERGE_SWEEP_RETRY_CAP {
-            tracing::warn!(
-                sandbox = %sandbox.id,
-                agent = %agent_id.0,
-                workspace = %workspace_id.0,
-                retries = attempts,
-                last_error = %last_error,
-                "merge retry sweep: retry cap exhausted; sandbox stays merge_pending — resolve via sandbox.cow.merge or sandbox.cow.discard"
-            );
-        } else {
-            tracing::info!(
-                sandbox = %sandbox.id,
-                agent = %agent_id.0,
-                workspace = %workspace_id.0,
-                retries = attempts,
-                error = %last_error,
-                "merge retry sweep: merge attempt failed; will retry next sweep"
-            );
-        }
     }
 
     /// Deliver an internal parent wake through the runtime [`AgentManager`]
@@ -10903,581 +10915,6 @@ async fn fetch_note(store: &Store, workspace_id: &WorkspaceId, note_id: &NoteId)
     store.get_note(workspace_id, note_id).await
 }
 
-/// Author stamp for daemon-internal note-version writes (the workspace-seed
-/// spec note snapshot, `workspace.duplicate` note copies, linked-checkbox
-/// materialization). All user- and agent-originated writes resolve the
-/// author from the caller instead (see [`resolve_note_version_author`]).
-fn system_version_author() -> NoteVersionAuthor {
-    NoteVersionAuthor {
-        id: "system".to_string(),
-        name: "intentd".to_string(),
-        author_type: "system".to_string(),
-    }
-}
-
-/// FE/user-originated note-version author. Reference parity with
-/// `notes.service.ts` (`{ id: 'user', name: 'User', type: 'user' }`) — used
-/// when a note write carries no agent caller.
-fn user_version_author() -> NoteVersionAuthor {
-    NoteVersionAuthor {
-        id: "user".to_string(),
-        name: "User".to_string(),
-        author_type: "user".to_string(),
-    }
-}
-
-/// Resolve the version author for a note write. `Some(agent_id)` → an
-/// agent-typed author with the caller's session `name` (best-effort; falls
-/// back to the id when the session lookup fails). `None` → the user author.
-/// Mirrors `notes.service.ts` provenance (`currentActor?.type === 'agent'`
-/// path) so `note.listVersions`/`note.getVersion` carry the acting agent.
-async fn resolve_note_version_author(
-    store: &Store,
-    caller_agent_id: Option<&AgentId>,
-) -> NoteVersionAuthor {
-    match caller_agent_id {
-        Some(agent_id) => {
-            // Name-only lookup avoids pulling the full message log on every
-            // version stamp; the id string is used as the display fallback
-            // when the session row is missing.
-            let name = store
-                .get_agent_session_name(agent_id)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| agent_id.0.clone());
-            NoteVersionAuthor {
-                id: agent_id.0.clone(),
-                name,
-                author_type: "agent".to_string(),
-            }
-        }
-        None => user_version_author(),
-    }
-}
-
-/// Insert a new note row and its initial version snapshot (at `note.rev`,
-/// stamped with `author` and the note's `updated_at`) in one store transaction
-/// ([`Store::insert_note_with_version`]): the fresh row is never visible while
-/// its rev has no recoverable base, so a writer that reads the new note and
-/// later sends that rev as a stale base merges from the initial content
-/// instead of degrading to last-writer-wins (PROTOCOL §5.2 version-history
-/// extensions). Every note insert goes through here. Returns the version
-/// number.
-async fn persist_new_note(store: &Store, note: &Note, author: &NoteVersionAuthor) -> Result<i64> {
-    store
-        .insert_note_with_version(note, author, &note.updated_at)
-        .await
-}
-
-/// Persist a note content write and its version snapshot in one store
-/// transaction ([`Store::update_note_with_version`]): the row's new `rev` and
-/// the snapshot that makes it a recoverable merge base become visible
-/// together, so no concurrent writer can read the new rev and resolve it to
-/// the previous content, and a snapshot can never land out of rev order.
-/// Every persisted content *update* goes through here; inserts commit row and
-/// snapshot together via [`persist_new_note`]. Gated on `expected_version`
-/// when `Some` (`Conflict` on a mismatch, like
-/// [`Store::update_note_versioned`]). Returns the post-write `rev`.
-async fn persist_note_content(
-    store: &Store,
-    note: &Note,
-    expected_version: Option<i64>,
-    author: &NoteVersionAuthor,
-) -> Result<i64> {
-    store
-        .update_note_with_version(note, expected_version, author, &note.updated_at)
-        .await
-        .map(|(rev, _)| rev)
-}
-
-/// [`persist_new_note`] with the daemon-internal system author, for
-/// noninteractive note inserts that live outside this crate (the `intentd`
-/// importers). Imported notes are loaded by clients like any other, so their
-/// initial `rev` must be a recoverable base too — the row and its snapshot
-/// commit together.
-///
-/// # Errors
-///
-/// Returns `Error::Internal` if the insert or the version append fails.
-pub async fn persist_system_new_note(store: &Store, note: &Note) -> Result<i64> {
-    persist_new_note(store, note, &system_version_author()).await
-}
-
-/// [`persist_note_content`] with the daemon-internal system author and no
-/// `expectedVersion` gate, for noninteractive full-note *updates* outside this
-/// crate (the `intentd` importers re-writing an existing note). The row and
-/// its snapshot commit together, so an imported rev is never visible while
-/// its base still resolves to the previous content. Returns the post-write
-/// `rev`.
-///
-/// # Errors
-///
-/// Returns `Error::NotFound` if the note does not exist in the workspace; `Error::Internal` if the write fails.
-pub async fn persist_system_note_content(store: &Store, note: &Note) -> Result<i64> {
-    persist_note_content(store, note, None, &system_version_author()).await
-}
-
-/// Bounded read-merge-persist attempts for `note.setContent`: on a store
-/// `Conflict` (another versioned write landed between the fetch and the
-/// persist) the loop re-fetches and re-merges against the new current; the
-/// last attempt's `Conflict` propagates unchanged.
-const SET_CONTENT_MAX_ATTEMPTS: usize = 5;
-
-/// Text `note.setContent` persists for one attempt, plus the baseline the
-/// reduction guard is measured against.
-struct SetContentMerge {
-    /// Content to clean and persist.
-    text: String,
-    /// The writer's base when `expected_version` was stale and its snapshot
-    /// was recoverable; `None` on the exact / LWW paths (guard measures
-    /// current → incoming).
-    base: Option<String>,
-    outcome: &'static str,
-    conflicting_spans: usize,
-    /// Checkbox lines whose conflicting marker was collapsed back to one
-    /// valid marker after the merge (intent-hq/intent#4930).
-    repaired_markers: usize,
-}
-
-/// Resolve what a `note.setContent` write persists on top of the stored
-/// `current` row. An absent or matching `expected_version` is the exact path
-/// (`incoming` replaces the current text). A stale `expected_version` (below
-/// `current.rev`) recovers the writer's base via
-/// [`Store::get_note_version_content_by_rev`] and applies the writer's intent
-/// onto the current text with [`note_merge::three_way_merge`]; when no
-/// snapshot survives for that rev the write degrades to honest
-/// last-writer-wins. Only revs that could have been read merge: an
-/// `expected_version` above `current.rev` was never served by this note, so
-/// it is the plain optimistic-concurrency mismatch (`Error::Conflict`,
-/// `-32005`) rather than a base to merge from.
-async fn merge_set_content(
-    store: &Store,
-    workspace_id: &WorkspaceId,
-    note_id: &NoteId,
-    current: &Note,
-    incoming: &str,
-    expected_version: Option<i64>,
-) -> Result<SetContentMerge> {
-    let stale = match expected_version {
-        Some(v) if v > current.rev => {
-            let current = serde_json::to_value(current)
-                .map_err(|e| Error::Internal(format!("encode current note failed: {e}")))?;
-            return Err(Error::Conflict { current });
-        }
-        Some(v) if v < current.rev => v,
-        _ => {
-            return Ok(SetContentMerge {
-                text: incoming.to_string(),
-                base: None,
-                outcome: "exact",
-                conflicting_spans: 0,
-                repaired_markers: 0,
-            })
-        }
-    };
-    let current = current.content.as_str();
-    match store
-        .get_note_version_content_by_rev(workspace_id, note_id, stale)
-        .await?
-    {
-        Some(base) => {
-            let merged = note_merge::three_way_merge(&base, current, incoming);
-            // Only a conflicting span can concatenate two marker variants;
-            // clean merges persist the merged text verbatim, and the repair
-            // is scoped to the spans that actually conflicted.
-            let (text, repaired_markers) = if merged.conflicting_spans > 0 {
-                note_merge::repair_checkbox_markers(&merged.text, &merged.conflict_ranges)
-            } else {
-                (merged.text, 0)
-            };
-            Ok(SetContentMerge {
-                text,
-                base: Some(base),
-                outcome: "merged",
-                conflicting_spans: merged.conflicting_spans,
-                repaired_markers,
-            })
-        }
-        None => Ok(SetContentMerge {
-            text: incoming.to_string(),
-            base: None,
-            outcome: "lww-no-base",
-            conflicting_spans: 0,
-            repaired_markers: 0,
-        }),
-    }
-}
-
-/// `note.setContent` reduction guard: reject an unconfirmed write whose
-/// `incoming` text is more than 50 % shorter than `baseline` (the writer's
-/// base when known, else the stored current).
-fn check_set_content_reduction(
-    baseline: &str,
-    incoming: &str,
-    confirm_replacement: bool,
-) -> Result<()> {
-    if baseline.is_empty() || confirm_replacement {
-        return Ok(());
-    }
-    // Note sizes are far below 2^53 (loss-free in f64); the rounded
-    // percentage is in [0, 100] so the float→int cast is exact.
-    #[expect(clippy::cast_precision_loss)]
-    let old_len = baseline.chars().count() as f64;
-    #[expect(clippy::cast_precision_loss)]
-    let new_len = incoming.chars().count() as f64;
-    let reduction = (old_len - new_len) / old_len * 100.0;
-    if reduction > 50.0 {
-        // The rounded percentage is in (50, 100]: exact in i64.
-        #[expect(clippy::cast_possible_truncation)]
-        let reduction_pct = reduction.round() as i64;
-        return Err(Error::Internal(format!(
-            "⚠️ CONTENT REDUCTION DETECTED: Your new content ({} chars) is {}% shorter than the existing content ({} chars).\n\nThis will REPLACE the entire note. If you intended to:\n- ADD content: Use note.add instead\n- EDIT a section: Use note.edit instead\n- PROCEED with replacement: Call note.setContent again with confirmReplacement=true",
-            incoming.chars().count(),
-            reduction_pct,
-            baseline.chars().count()
-        )));
-    }
-    Ok(())
-}
-
-/// Truncated-read write guard: compare the writer's `baseContentBytes` with
-/// the UTF-8 size of the base `merge` resolved — the stored `current`
-/// content on the exact path, the retained snapshot on the merge path. The
-/// last-writer-wins path has no known base, so a guarded write is refused
-/// there rather than overwriting text the writer never saw.
-fn check_content_base(expected: u64, merge: &SetContentMerge, current: &str) -> Result<()> {
-    let resolved = match merge.outcome {
-        "exact" => Some(current.len()),
-        "merged" => merge.base.as_deref().map(str::len),
-        _ => None,
-    }
-    .map(|len| u64::try_from(len).unwrap_or(u64::MAX));
-    if resolved == Some(expected) {
-        return Ok(());
-    }
-    Err(Error::ContentBaseMismatch {
-        base_content_bytes: expected,
-        resolved_base_bytes: resolved,
-    })
-}
-
-/// How [`persist_merged_content`] turns one attempt's merged text into the
-/// text it persists.
-#[derive(Clone, Copy)]
-enum ContentWritePolicy {
-    /// `note.setContent`: the set-content normalizer runs once on the
-    /// writer's text before any merge, then each attempt applies the
-    /// reduction guard (measured against the writer's base when known, else
-    /// the stored current) and validates the merged text before persisting.
-    SetContent { confirm_replacement: bool },
-    /// `note.add` / `note.edit` / `note.editLines`: the surgical transform
-    /// already ran against the content the caller read; the merged text
-    /// persists verbatim.
-    Surgical,
-}
-
-/// One persisted content write from [`persist_merged_content`].
-struct MergedContentWrite {
-    /// The note as persisted (`content` / `updated_at` are the written
-    /// values; `rev` is the pre-write rev the last attempt read — use `rev`).
-    note: Note,
-    /// The stored content the final attempt replaced.
-    old_content: String,
-    /// The persisted content (post-clean, post-reanchor).
-    content: String,
-    /// `updated_at` stamped on the write.
-    now: String,
-    /// Post-write rev.
-    rev: i64,
-}
-
-/// One client content write for [`persist_merged_content`].
-struct ContentWrite<'a> {
-    /// A row the caller already fetched: attempt 1 reuses it instead of
-    /// re-reading.
-    seed: Option<Note>,
-    /// The text the writer wants persisted (for surgical ops, the transform's
-    /// result against the `seed` content).
-    incoming: &'a str,
-    /// The rev the writer's `incoming` is based on (`None`: unconditional);
-    /// surgical callers pass the rev of their `seed` read.
-    expected_version: Option<i64>,
-    policy: ContentWritePolicy,
-    author: &'a NoteVersionAuthor,
-    /// Method label for the merge trace.
-    op: &'static str,
-    /// The writer's `baseContentBytes` (truncated-read write guard): when
-    /// `Some`, every attempt refuses the write with
-    /// [`Error::ContentBaseMismatch`] unless it equals the UTF-8 size of the
-    /// base that attempt resolves (the stored content on the exact path, the
-    /// merge snapshot on the stale path; an unknown base always refuses, so
-    /// a guarded write never degrades to last-writer-wins). Without
-    /// `expected_version` a retry after a lost rev gate is refused too: the
-    /// concurrent text was never the writer's base. `None` (surgical ops,
-    /// agents, MCP) is unguarded.
-    base_content_bytes: Option<u64>,
-}
-
-/// Read-merge-persist loop every client content write runs through
-/// (`note.setContent` and the surgical `note.add` / `note.edit` /
-/// `note.editLines`): each attempt fetches the current row, resolves what to
-/// persist with [`merge_set_content`] (`incoming` verbatim when
-/// `expected_version` is absent or matches the current rev; when it is below
-/// the current rev, the writer's intent three-way-merged onto the current text
-/// from the snapshot at `expected_version`, degrading to last-writer-wins when
-/// no snapshot survives; when it is above the current rev, `Conflict` without
-/// a write), applies `policy`, runs comment-anchor recovery, and persists
-/// gated on the rev it read via [`persist_note_content`] — so a write that
-/// lands in between is merged into on the next attempt rather than
-/// overwritten. The last attempt's `Conflict` propagates unchanged.
-///
-/// The `SetContent` cleaner is split around the merge: normalization
-/// (quote strip, JSON-value extraction) runs on `incoming` once, before any
-/// merge, so the merge (and the checkbox repair) sees the shape that will
-/// persist — a quoted payload no longer hides a bullet behind its quote —
-/// while current text that legitimately starts with a quote is not stripped
-/// by someone else's write. Validation (empty / truncated) runs on the
-/// merged text of each attempt, since a zero-conflict merge of two partial
-/// deletions can empty a note neither side emptied.
-async fn persist_merged_content(
-    store: &Store,
-    workspace_id: &WorkspaceId,
-    note_id: &NoteId,
-    write: ContentWrite<'_>,
-) -> Result<MergedContentWrite> {
-    let ContentWrite {
-        mut seed,
-        incoming,
-        expected_version,
-        policy,
-        author,
-        op,
-        base_content_bytes,
-    } = write;
-    let normalized;
-    let merge_input = match policy {
-        ContentWritePolicy::SetContent { .. } => {
-            normalized = note_ops::normalize_set_content(incoming);
-            normalized.as_str()
-        }
-        ContentWritePolicy::Surgical => incoming,
-    };
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let mut note = match seed.take() {
-            Some(note) => note,
-            None => fetch_note_peer(store, workspace_id, note_id).await?,
-        };
-        let old_content = note.content.clone();
-        let current_rev = note.rev;
-        if let (Some(expected), None, true) = (base_content_bytes, expected_version, attempt > 1) {
-            // A guarded write without `expectedVersion` checked its base
-            // against the row the previous attempt read; a write that landed
-            // since is text the writer never saw, so it is refused rather
-            // than retried over (the caller holds no rev to merge from).
-            return Err(Error::ContentBaseMismatch {
-                base_content_bytes: expected,
-                resolved_base_bytes: Some(u64::try_from(old_content.len()).unwrap_or(u64::MAX)),
-            });
-        }
-        let merge = merge_set_content(
-            store,
-            workspace_id,
-            note_id,
-            &note,
-            merge_input,
-            expected_version,
-        )
-        .await?;
-        if let Some(expected) = base_content_bytes {
-            check_content_base(expected, &merge, &old_content)?;
-        }
-        if let ContentWritePolicy::SetContent {
-            confirm_replacement,
-        } = policy
-        {
-            check_set_content_reduction(
-                merge.base.as_deref().unwrap_or(&old_content),
-                incoming,
-                confirm_replacement,
-            )?;
-            note_ops::validate_set_content(&merge.text)?;
-        }
-        let text = merge.text;
-        tracing::debug!(
-            note = %note_id.0,
-            op,
-            attempt,
-            current_rev,
-            expected_version,
-            outcome = merge.outcome,
-            conflicting_spans = merge.conflicting_spans,
-            repaired_markers = merge.repaired_markers,
-            "note content merge"
-        );
-        let mut plan = reanchor_note_comments(store, workspace_id, note_id, text).await?;
-        let content = std::mem::take(&mut plan.content);
-        note.content = content.clone();
-        let now = now_iso();
-        note.updated_at = now.clone();
-        match persist_note_content(store, &note, Some(current_rev), author).await {
-            Ok(rev) => {
-                plan.apply_orphaned(store, workspace_id).await?;
-                return Ok(MergedContentWrite {
-                    note,
-                    old_content,
-                    content,
-                    now,
-                    rev,
-                });
-            }
-            Err(Error::Conflict { .. }) if attempt < SET_CONTENT_MAX_ATTEMPTS => {}
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Comment anchor recovery pass, called by every note-content mutation before
-/// the new content is persisted. Reference `NotesService.updateNote` calls
-/// `recoverAllPartialAnchors` on the incoming markdown and marks unrecoverable
-/// comments `isOrphaned: true`; we mirror that here using the anchor context
-/// captured at `comment.add` time (`anchor_before` / `anchor_after`) instead of
-/// version history, since the pass runs before the new version is stored.
-///
-/// Returns a [`ReanchorPlan`]: the possibly-rewritten markdown plus the set
-/// of comments whose `is_orphaned` flag needs to be flipped to `true`.
-/// Already-orphaned comments are left as-is. The plan does **no** store
-/// writes — callers first persist the note-content change via an atomic
-/// versioned write (`persist_note_content` / the `*_with_version` store
-/// helpers) and then call [`ReanchorPlan::apply_orphaned`] so a failed note write
-/// cannot leave comment rows flagged orphaned while the persisted markdown
-/// still contains the original anchors.
-///
-/// The lookup is scoped to `workspace_id` because `note_id` (e.g. the
-/// well-known `spec` id) is not globally unique — see
-/// `comment_repo::list_comments_in_workspace`.
-async fn reanchor_note_comments(
-    store: &Store,
-    workspace_id: &WorkspaceId,
-    note_id: &NoteId,
-    content: String,
-) -> Result<ReanchorPlan> {
-    // Propagate the list_comments error: a failed lookup must not leave the
-    // note content persisted with broken anchors while the comment row still
-    // claims to be healthy. Callers already treat `reanchor_note_comments` as
-    // fallible and roll back the surrounding mutation.
-    let comments = store
-        .list_comments_in_workspace(workspace_id, note_id)
-        .await?;
-    // Ids that legitimately own markers after this pass; comments flipped to
-    // orphaned below are removed so the final scrub treats their markers as
-    // debris too.
-    let mut live_ids = live_comment_ids(&comments);
-    let mut current = content;
-    let mut orphaned: Vec<String> = Vec::new();
-    for comment in &comments {
-        // Only root-level anchored comments carry markers; replies inherit the
-        // parent's anchor and never inject their own into the note body.
-        if comment.parent_id.is_some() {
-            continue;
-        }
-        if comment.is_orphaned == Some(true) {
-            continue;
-        }
-        let state = note_ops::classify_anchor_state(&current, &comment.id);
-        match state {
-            note_ops::AnchorState::Healthy => {}
-            note_ops::AnchorState::Missing => {
-                live_ids.remove(&comment.id);
-                orphaned.push(comment.id.clone());
-            }
-            note_ops::AnchorState::Degenerate => {
-                live_ids.remove(&comment.id);
-                current = note_ops::remove_anchor_markers(&current, &comment.id);
-                orphaned.push(comment.id.clone());
-            }
-            note_ops::AnchorState::PartialStartOnly | note_ops::AnchorState::PartialEndOnly => {
-                let outcome = note_ops::recover_partial_anchor(
-                    &current,
-                    &comment.id,
-                    comment.anchor_before.as_deref(),
-                    comment.anchor_after.as_deref(),
-                );
-                match outcome {
-                    note_ops::RecoveryOutcome::Recovered(new_md) => {
-                        current = new_md;
-                    }
-                    note_ops::RecoveryOutcome::Failed(reason) => {
-                        tracing::debug!(
-                            comment_id = %comment.id,
-                            reason,
-                            "partial-anchor recovery failed; orphaning comment"
-                        );
-                        live_ids.remove(&comment.id);
-                        current = note_ops::remove_anchor_markers(&current, &comment.id);
-                        orphaned.push(comment.id.clone());
-                    }
-                }
-            }
-        }
-    }
-    // Phantom scrub (Round 15): UUID-format markers whose id has no live
-    // comment row — an id with no row at all, or markers left behind by a
-    // row already flagged orphaned — are debris and would otherwise survive
-    // every mutation. Non-UUID marker-lookalikes (documentation literals)
-    // are user content and are never touched.
-    current = note_ops::scrub_phantom_anchor_markers(&current, &live_ids);
-    Ok(ReanchorPlan {
-        content: current,
-        note_id: note_id.clone(),
-        orphaned,
-    })
-}
-
-/// Ids of comment rows not flagged `is_orphaned` — the keep-set for
-/// [`note_ops::scrub_phantom_anchor_markers`].
-fn live_comment_ids(comments: &[Comment]) -> HashSet<String> {
-    comments
-        .iter()
-        .filter(|c| c.is_orphaned != Some(true))
-        .map(|c| c.id.clone())
-        .collect()
-}
-
-/// Result of [`reanchor_note_comments`]: the rewritten note markdown and the
-/// ids of root comments whose `is_orphaned` flag needs to flip to `true`.
-struct ReanchorPlan {
-    content: String,
-    note_id: NoteId,
-    /// Ids of root comments to flag orphaned (never whole cached rows).
-    orphaned: Vec<String>,
-}
-
-impl ReanchorPlan {
-    /// Persist the queued orphan flips. Callers **must** run this only after
-    /// the note-content write has succeeded so a note-write failure cannot
-    /// leave comment rows marked orphaned while the persisted markdown still
-    /// contains the original anchors. If a comment update fails after the
-    /// note has been written the anchors on disk are still a valid pointer
-    /// (either intact or scrubbed) and the next mutation's reanchor pass
-    /// will finish the job.
-    ///
-    /// Each flip is a targeted update of the orphan flag and its timestamp,
-    /// never a write-back of the comment row read before the note write: a
-    /// thread resolved in between must stay resolved (intentd#2592 review).
-    async fn apply_orphaned(self, store: &Store, workspace_id: &WorkspaceId) -> Result<()> {
-        let now = now_iso();
-        for id in self.orphaned {
-            store
-                .mark_comment_orphaned(workspace_id, &self.note_id, &id, &now)
-                .await?;
-        }
-        Ok(())
-    }
-}
-
 /// FE `LineAttributionService.DEBOUNCE_MS`. Coalesces bursts of note
 /// mutations into a single recompute + `line-attribution:updated` emit.
 const LINE_ATTRIBUTION_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -11720,7 +11157,7 @@ impl Services {
         task.assigned_agent_ids.contains(agent_id)
             || self
                 .store
-                .get_agent_session(agent_id)
+                .get_agent_session_summary(agent_id)
                 .await
                 .ok()
                 .is_some_and(|s| s.task_note_id.as_ref() == Some(note_id))
@@ -11781,6 +11218,11 @@ impl Services {
         let _mutation = self.workspace_mutations.enter(workspace_id)?;
         let store = &self.store;
         let bus = self.event_bus.as_ref();
+        // The task note's lane covers this read through the metadata write,
+        // so no whole-row writer can revert the status from an older copy
+        // and no laned text writer sees the rev move under it. Released
+        // before materialization, which takes each parent's lane.
+        let write_lane = self.lock_note_content(workspace_id, note_id).await;
         let mut note = fetch_note(store, workspace_id, note_id).await?;
         let Some(mut task) = note.metadata.task.clone() else {
             return Err(Error::Internal(
@@ -11796,6 +11238,7 @@ impl Services {
                 TaskStatus::Cancelled => "cancelled",
                 _ => "complete",
             };
+            drop(write_lane);
             self.materialize_linked_checkboxes(&note.workspace_id, &note.id)
                 .await;
             return Ok(TaskUpdateNoteStatusResult {
@@ -11818,10 +11261,11 @@ impl Services {
                 Error::Internal("linked task recovery requires an observed revision".into())
             })?;
             if store
-                .update_note_metadata_if_agent_linked(&note, rev, &agent_id)
+                .update_note_metadata_if_agent_linked(&write_lane, &note, rev, &agent_id)
                 .await?
                 .is_none()
             {
+                drop(write_lane);
                 // A changed note or session link is an ordinary race: no task
                 // events, checkbox materialization, or side effects may fire.
                 let current = fetch_note(store, workspace_id, note_id).await?;
@@ -11842,9 +11286,10 @@ impl Services {
             }
         } else {
             store
-                .update_note_metadata_versioned(&note, expected_version)
+                .update_note_metadata_versioned(&write_lane, &note, expected_version)
                 .await?;
         }
+        drop(write_lane);
         // Mirror `notes.service.ts`: emit only when the status actually changed.
         let all = if previous_status == new_status {
             None
@@ -11866,7 +11311,11 @@ impl Services {
             let agent = match &caller_agent_id {
                 Some(agent_id) => Some((
                     agent_id.0.clone(),
-                    store.get_agent_session(agent_id).await.ok().map(|s| s.name),
+                    store
+                        .get_agent_session_summary(agent_id)
+                        .await
+                        .ok()
+                        .map(|s| s.name.clone()),
                 )),
                 None => None,
             };
@@ -12129,17 +11578,6 @@ fn workspaces_share_repository(a: &Workspace, b: &Workspace) -> bool {
     )
 }
 
-/// Prefix each line with a right-aligned 1-based line number (`"   1 | text"`),
-/// matching the TS `numberLines` helper used by `crossWorkspace.readNote`.
-fn number_lines(content: &str) -> String {
-    content
-        .split('\n')
-        .enumerate()
-        .map(|(i, line)| format!("{:>4} | {line}", i + 1))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Fresh v4 uuid string for an agent-authored primitive id (TS `uuidv4()`).
 fn new_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -12148,14 +11586,14 @@ fn new_uuid() -> String {
 /// `file.getAttachmentInfo` result for one registry row (PROTOCOL §5.9):
 /// `{ attachmentId, fileName, mimeType?, size, uploadedAt, path, exists }`.
 /// `exists` reflects the file on disk NOW (the user may have deleted it
-/// out-of-band); resolved against the canonical workspace root, never a
-/// sandbox, with the same within-root containment guard as the copy path —
+/// out-of-band); resolved against the workspace root, with the same within-root containment guard as the copy path —
 /// a tampered `stored_path` must not probe file existence outside the store.
 async fn attachment_info_result(
     store: &Store,
     record: &intent_store::AttachmentRecord,
+    chief_cwd_root: Option<&Path>,
 ) -> serde_json::Value {
-    let root = file_ops::resolve_root(store, &record.workspace_id, None).await;
+    let root = file_ops::resolve_root(store, &record.workspace_id, None, chief_cwd_root).await;
     let exists = !root.is_empty()
         && file_ops::resolve_attachment_source(&root, &record.stored_path)
             .is_ok_and(|p| p.is_file());
@@ -12268,16 +11706,19 @@ fn decorate_specialist_resolved(
 /// `primitive` to the note, persist it, emit `note:updated`, and return the TS
 /// `appendPrimitiveBlock` response `{ ok, primitiveId, noteId, content }`. A
 /// missing note surfaces as `Error::Internal` (→ `-32603`), matching the TS
-/// builder which throws `Note <id> not found`.
+/// builder which throws `Note <id> not found`. The read→persist window holds
+/// the note's content-write lane like every other client content write.
 async fn append_primitive(
-    store: &Store,
-    bus: Option<&EventBus>,
+    services: &Services,
     workspace_id: &WorkspaceId,
     note_id: &NoteId,
     primitive: &serde_json::Value,
     block_type: &str,
     primitive_id: &str,
 ) -> Result<serde_json::Value> {
+    let store = &services.store;
+    let bus = services.event_bus.as_ref();
+    let write_lane = services.lock_note_content(workspace_id, note_id).await;
     let note = fetch_note_peer(store, workspace_id, note_id).await?;
     let incoming = primitive_ops::append_block(&note.content, primitive, block_type);
     let read_rev = note.rev;
@@ -12288,8 +11729,7 @@ async fn append_primitive(
         ..
     } = persist_merged_content(
         store,
-        workspace_id,
-        note_id,
+        &write_lane,
         ContentWrite {
             seed: Some(note),
             incoming: &incoming,
@@ -12301,6 +11741,7 @@ async fn append_primitive(
         },
     )
     .await?;
+    drop(write_lane);
     publish_event(
         bus,
         note_change_event(
@@ -12667,8 +12108,8 @@ fn note_to_workspace_task(
 /// (`AgentStatus::Deleted`) and soft-retired sessions (`retired_at` set) are
 /// excluded from `count`/`agents`/`agentIds` so clients never render deleted
 /// or retired rows (mirrors the `workspace_attention_signals` filter).
-fn build_agent_summary(sessions: &[AgentSession]) -> WorkspaceAgentSummary {
-    let live: Vec<&AgentSession> = sessions
+fn build_agent_summary(sessions: &[intent_store::AgentSessionSummary]) -> WorkspaceAgentSummary {
+    let live: Vec<&intent_store::AgentSessionSummary> = sessions
         .iter()
         .filter(|s| s.status != intent_core::AgentStatus::Deleted && s.retired_at.is_none())
         .collect();
@@ -12794,7 +12235,7 @@ async fn track_flipped_completion_boundary(
         let Some(agent_id) = caller_agent_id else {
             return;
         };
-        match store.get_agent_session(agent_id).await {
+        match store.get_agent_session_summary(agent_id).await {
             // The agent's own linked task note is excluded.
             Ok(session) if session.task_note_id.as_ref() == Some(note_id) => {}
             Ok(_) => {
@@ -12835,7 +12276,11 @@ fn fresh_task_metadata(status: TaskStatus, now: &str, peer_order: Option<i64>) -
 /// Mirrors the TS fallback `{ type: 'system', id: 'system', name: 'System' }`
 /// used by `createWorkspaceEvent` when no provenance actor is present; agent
 /// provenance attribution is wired in a later milestone.
-pub(crate) fn system_actor() -> intent_core::EventActor {
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn system_actor() -> intent_core::EventActor {
     intent_core::EventActor {
         actor_type: ActorType::System,
         id: Some("system".to_string()),
@@ -12875,7 +12320,11 @@ static REPO_REGISTRY_SYNCED: std::sync::atomic::AtomicBool =
 /// Resolve a known-repo display name from an optional explicit name plus the
 /// repo path, mirroring TS `repositoryName || path.split('/').pop() || 'Unknown'`
 /// (an empty explicit name falls through to the basename).
-pub(crate) fn known_repo_name(explicit: Option<&str>, path: &str) -> String {
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn known_repo_name(explicit: Option<&str>, path: &str) -> String {
     if let Some(n) = explicit {
         if !n.is_empty() {
             return n.to_string();
@@ -12967,6 +12416,36 @@ fn resolve_workspaces_parent(
     Ok(dir)
 }
 
+/// Refuse a create or duplicate whose workspaces parent (the
+/// [`resolve_workspaces_parent`] choice, which `create_dir_all`s a configured
+/// `workspace.worktreesLocation`) is or lies inside a plain-folder
+/// workspace's folder (§5.1 "Plain-folder workspaces": Intent never creates
+/// anything there). A parent that merely holds a plain folder is fine: new
+/// `<parent>/<id>` directories are uniquified against existing ones.
+/// Read-only; runs before the parent is resolved. A failed plain-folder
+/// lookup refuses too (fail closed).
+async fn refuse_parent_in_plain_folder(
+    store: &intent_store::Store,
+    boot_root: Option<&Path>,
+    root_pinned: bool,
+    worktrees_location: &str,
+) -> Result<()> {
+    let location = worktrees_location.trim();
+    let parent = if root_pinned || location.is_empty() {
+        boot_root.map_or_else(default_workspaces_root, Path::to_path_buf)
+    } else {
+        PathBuf::from(intent_core::expand_tilde_string(location))
+    };
+    let guard = plain_folder::PlainFolderGuard::load(store).await?;
+    if !guard.is_inside(&parent) {
+        return Ok(());
+    }
+    Err(Error::InvalidParams(format!(
+        "the workspaces folder {} is inside a plain-folder workspace; choose another workspace.worktreesLocation",
+        parent.display()
+    )))
+}
+
 /// Candidate `<parent>/<id>` directories for a workspace's on-disk layout,
 /// deduplicated in priority order. Teardown paths (`workspace.delete`,
 /// `workspace.cleanup`) must not re-derive the parent from current settings
@@ -13013,22 +12492,25 @@ fn workspace_dir_candidates(
 /// `cargo test` can never leak workspace dirs into the developer's real
 /// `~/intent/workspaces` (crate unit tests panic unconditionally; the intentd
 /// binary panics only when spawned with `INTENTD_ASSERT_HERMETIC_ROOT=1`).
-fn default_workspaces_root() -> PathBuf {
+pub fn default_workspaces_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("INTENTD_WORKSPACES_DIR") {
         return PathBuf::from(dir);
     }
     assert_hermetic_root_absent();
-    std::env::var_os("HOME")
+    let root = std::env::var_os("HOME")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join("intent")
-        .join("workspaces")
+        .join("workspaces");
+    intent_core::test_isolation::assert_outside_forbidden_home(&root, "default_workspaces_root");
+    root
 }
 
 /// Non-panicking [`default_workspaces_root`] for boot-time consumers that must
 /// not fire the hermetic guard (e.g. the `system.status` workspaces-disk
 /// sampler in the composition root): `None` when `INTENTD_ASSERT_HERMETIC_ROOT`
 /// is set with no `INTENTD_WORKSPACES_DIR` — the posture where resolving the
-/// `$HOME` default would panic — else the same root the service layer uses.
+/// `$HOME` default would panic — or, under the test harness, when the default
+/// lands in the real home; else the same root the service layer uses.
 pub(crate) fn try_default_workspaces_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("INTENTD_WORKSPACES_DIR") {
         return Some(PathBuf::from(dir));
@@ -13036,12 +12518,17 @@ pub(crate) fn try_default_workspaces_root() -> Option<PathBuf> {
     if std::env::var_os("INTENTD_ASSERT_HERMETIC_ROOT").is_some() {
         return None;
     }
-    Some(
-        std::env::var_os("HOME")
-            .map_or_else(std::env::temp_dir, PathBuf::from)
-            .join("intent")
-            .join("workspaces"),
-    )
+    let root = std::env::var_os("HOME")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("intent")
+        .join("workspaces");
+    // Under the test harness the real home's root is unavailable, exactly
+    // like the hermetic posture above: the CoW probe would otherwise create
+    // `~/intent/workspaces` (see `intent_core::test_isolation`).
+    if intent_core::test_isolation::is_in_forbidden_home(&root) {
+        return None;
+    }
+    Some(root)
 }
 
 /// Non-panicking, side-effect-free mirror of [`resolve_workspaces_parent`] for
@@ -13167,7 +12654,7 @@ fn write_workspace_metadata_file(root: &Path, ws: &Workspace) -> Result<()> {
 /// `WorkspaceConfigConstants.slugify` + `generateWorktreeFolderName`:
 /// lowercase, non-alphanumeric runs collapse to `-`, trimmed, ≤50 chars,
 /// `"repo"` fallback.
-pub(crate) fn worktree_folder_slug(repo_name: &str) -> String {
+pub fn worktree_folder_slug(repo_name: &str) -> String {
     let mut slug = String::new();
     // repo-slug-fold: allow — folder-name slugifier, not repo identity
     for c in repo_name.chars().flat_map(char::to_lowercase) {
@@ -13623,31 +13110,6 @@ fn pr_aware_base_commit_sha(
     }
 }
 
-/// Drop the `repositoryPath` a `workspace.duplicate` of a **standalone**
-/// source copied from the source row, after checkout provisioning failed
-/// (intent-hq/monorepo#1560).
-///
-/// On success the duplicate's `repositoryPath` is repointed at its own
-/// checkout, because for a standalone source that value is the *source's*
-/// checkout directory. Without a checkout there is nothing to repoint it at,
-/// and leaving the copied value would have the worktree-less duplicate row
-/// reference a directory that dangles once the source workspace is deleted —
-/// the metadata echo of the live-reference bug. `repositoryName` is kept so
-/// the row still identifies its repo; the FE's "continue without worktree"
-/// path treats the missing path as "not provisioned yet".
-fn clear_standalone_repository_path(ws: &mut Workspace, source_standalone: bool) {
-    if !source_standalone {
-        return;
-    }
-    if let Some(stale) = ws.repository_path.take() {
-        tracing::warn!(
-            workspace = %ws.id.as_str(),
-            stale_repository_path = %stale,
-            "workspace.duplicate: cleared repositoryPath inherited from a standalone source after provisioning failed"
-        );
-    }
-}
-
 /// Unlocked phase of the `workspace.delete` cleanup: recursively remove the
 /// checkout that [`cleanup_workspace_worktree_locked`] renamed to a trash
 /// path. Runs after the per-repo lock is released so a multi-GB
@@ -13678,7 +13140,14 @@ fn cleanup_detached_worktree(trash: &Path) -> bool {
 /// `remove_dir`s the (empty-only) parent workspace dir. Best-effort
 /// throughout: per-entry failures are logged and never abort the sweep. A
 /// missing root is a silent no-op. Returns the number of trash dirs removed.
+#[cfg(test)]
 fn sweep_orphaned_worktree_trash(root: &Path) -> usize {
+    sweep_orphaned_worktree_trash_keeping(root, &|_| false)
+}
+
+/// [`sweep_orphaned_worktree_trash`] that leaves every workspace dir for
+/// which `keep` is true untouched (plain folders, §5.1).
+fn sweep_orphaned_worktree_trash_keeping(root: &Path, keep: &dyn Fn(&Path) -> bool) -> usize {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
@@ -13717,6 +13186,9 @@ fn sweep_orphaned_worktree_trash(root: &Path) -> usize {
             }
         }
         let ws_dir = ws_entry.path();
+        if keep(&ws_dir) {
+            continue;
+        }
         let children = match std::fs::read_dir(&ws_dir) {
             Ok(children) => children,
             Err(e) => {
@@ -13821,11 +13293,20 @@ impl Services {
     pub async fn sweep_orphaned_worktree_trash(&self) -> usize {
         let root = self.workspaces_root.clone();
         let location = self.configured_worktrees_location();
+        // Never inside a plain folder (§5.1); a failed lookup skips the sweep.
+        let plain_guard = match plain_folder::PlainFolderGuard::load(&self.store).await {
+            Ok(guard) => guard,
+            Err(e) => {
+                tracing::warn!(error = %e, "orphaned trash sweep: plain-folder lookup failed; skipped");
+                return 0;
+            }
+        };
         let task = tokio::task::spawn_blocking(move || {
             let root = root.unwrap_or_else(default_workspaces_root);
-            let mut removed = sweep_orphaned_worktree_trash(&root);
+            let keep = |dir: &Path| plain_guard.protects(dir);
+            let mut removed = sweep_orphaned_worktree_trash_keeping(&root, &keep);
             if let Some(location) = location.filter(|l| *l != root) {
-                removed += sweep_orphaned_worktree_trash(&location);
+                removed += sweep_orphaned_worktree_trash_keeping(&location, &keep);
             }
             removed
         })
@@ -13927,7 +13408,9 @@ mod orphan_trash_sweep_tests {
 /// (intent-hq/monorepo#2227). Best-effort: callers ignore the result so a
 /// sync failure never blocks/fails the `repo.list` response.
 async fn sync_repos_from_workspaces(store: &Store, workspaces_roots: &[PathBuf]) -> Result<()> {
-    let workspaces = store.list_workspaces(true).await?;
+    let workspaces = store
+        .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
+        .await?;
     for ws in &workspaces {
         let Some(repo_path) = ws.repository_path.as_deref() else {
             continue;
@@ -14090,7 +13573,13 @@ impl Services {
     /// racing with this one — including a later transition of the same task
     /// — is merged into rather than overwritten. A parent that already carries
     /// the marker (or lost its link) after the fresh read is left untouched,
-    /// as is one whose task note is gone or no longer a task.
+    /// as is one whose task note is gone or no longer a task. The read→write
+    /// window holds the parent's content-write lane ([`Store::lock_note_content`]),
+    /// so N parallel task transitions linked from one note rewrite it one
+    /// after another instead of exhausting the bounded retry against each
+    /// other and the laned client writers (intent-hq/intent#7184). Callers
+    /// must not hold a lane: every laned writer releases its lane before the
+    /// task-status write that leads here.
     async fn materialize_linked_checkbox_in_note(
         &self,
         workspace_id: &WorkspaceId,
@@ -14098,6 +13587,7 @@ impl Services {
         note_id: &NoteId,
     ) {
         const MAX_ATTEMPTS: usize = 3;
+        let write_lane = self.lock_note_content(workspace_id, note_id).await;
         for attempt in 1..=MAX_ATTEMPTS {
             let mut note = match self.store.get_note(workspace_id, note_id).await {
                 Ok(note) => note,
@@ -14125,8 +13615,14 @@ impl Services {
             };
             note.content = content;
             note.updated_at = now_iso();
-            match persist_note_content(&self.store, &note, Some(note.rev), &system_version_author())
-                .await
+            match persist_note_content(
+                &self.store,
+                &write_lane,
+                &note,
+                Some(note.rev),
+                &system_version_author(),
+            )
+            .await
             {
                 Ok(_) => {}
                 Err(Error::Conflict { .. }) if attempt < MAX_ATTEMPTS => continue,
@@ -14135,6 +13631,7 @@ impl Services {
                     return;
                 }
             }
+            drop(write_lane);
             self.schedule_line_attribution_recompute(workspace_id, &note.id);
             publish_event(
                 self.event_bus.as_ref(),
@@ -14273,7 +13770,11 @@ async fn resolve_event_agent(
     caller_agent_id: Option<&AgentId>,
 ) -> Option<(String, Option<String>)> {
     let agent_id = caller_agent_id?;
-    let name = store.get_agent_session(agent_id).await.ok().map(|s| s.name);
+    let name = store
+        .get_agent_session_summary(agent_id)
+        .await
+        .ok()
+        .map(|s| s.name.clone());
     Some((agent_id.0.clone(), name))
 }
 
@@ -14646,7 +14147,11 @@ fn comment_resolved_event(
 /// Build a `workspace:created` event for a freshly inserted workspace row
 /// (§6.5). Self-sufficient payload `{ workspaceId, workspace }` (§6.7) so a
 /// client can render the new workspace without a follow-up read.
-fn workspace_created_event(ws: &Workspace) -> NewEvent {
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn workspace_created_event(ws: &Workspace) -> NewEvent {
     workspace_created_event_with_origin(ws, None)
 }
 
@@ -14699,7 +14204,11 @@ fn workspace_setup_started_event(workspace_id: &WorkspaceId) -> NewEvent {
 /// terminal actually spawned; `exit_code` is present only when the script ran
 /// to exit and its status was observable. `exitCode` is omitted (not null)
 /// when unavailable so the payload stays self-sufficient.
-pub(crate) fn workspace_setup_completed_event(
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn workspace_setup_completed_event(
     workspace_id: &WorkspaceId,
     ran_script: bool,
     exit_code: Option<u32>,
@@ -14782,7 +14291,7 @@ pub(crate) fn record_setup_pending(states: &WorkspaceSetupStates, workspace_id: 
 /// effective script, `skipWorktree`, duplicate, transfer import, legacy
 /// import). Pairs with the immediate
 /// `workspace:setup:completed { ranScript: false }` publish.
-pub(crate) fn record_setup_skipped(states: &WorkspaceSetupStates, workspace_id: &WorkspaceId) {
+pub fn record_setup_skipped(states: &WorkspaceSetupStates, workspace_id: &WorkspaceId) {
     let mut record = WorkspaceSetupStatus::new(WorkspaceSetupState::Skipped);
     record.finished_at = Some(now_iso());
     states.lock().insert(workspace_id.clone(), record);
@@ -14793,7 +14302,7 @@ pub(crate) fn record_setup_skipped(states: &WorkspaceSetupStates, workspace_id: 
 /// observable without its terminal; until then the record stays `pending`
 /// (the `workspace:setup:started` publish precedes the spawn attempt and is
 /// not tied to this transition).
-pub(crate) fn record_setup_running(
+pub fn record_setup_running(
     states: &WorkspaceSetupStates,
     workspace_id: &WorkspaceId,
     terminal_id: &str,
@@ -14830,6 +14339,50 @@ pub(crate) fn record_setup_finished(
     record.state = state;
     record.exit_code = exit_code;
     record.finished_at = Some(now_iso());
+}
+
+/// Rebuild a setup-stage record from the latest persisted
+/// `workspace:setup:started` / `workspace:setup:completed` events, for a
+/// workspace with no record in this daemon lifetime. `started` is published
+/// only when a script was resolved, so a `completed` with no `started` before
+/// it is `skipped`; a `started` with no later `completed` is a run the daemon
+/// never saw finish (it stopped mid-run), read as `failed` with no exit code.
+/// `None` when neither event exists. `terminalId` is never rebuilt: the
+/// terminal did not outlive the daemon that spawned it.
+fn setup_status_from_events(
+    started: Option<&Event>,
+    completed: Option<&Event>,
+) -> Option<WorkspaceSetupStatus> {
+    let ran = |c: &Event| c.data.get("ranScript").and_then(serde_json::Value::as_bool);
+    let exit_code = |c: &Event| {
+        c.data
+            .get("exitCode")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|code| u32::try_from(code).ok())
+    };
+    let (started, completed) = match (started, completed) {
+        (Some(s), Some(c)) if s.timestamp > c.timestamp => (Some(s), None),
+        pair => pair,
+    };
+    let mut record = match (started, completed) {
+        (None, None) => return None,
+        (Some(_), None) => WorkspaceSetupStatus::new(WorkspaceSetupState::Failed),
+        (None, Some(_)) => WorkspaceSetupStatus::new(WorkspaceSetupState::Skipped),
+        (Some(_), Some(c)) => {
+            let code = exit_code(c);
+            let state = if ran(c) == Some(true) && code == Some(0) {
+                WorkspaceSetupState::Completed
+            } else {
+                WorkspaceSetupState::Failed
+            };
+            let mut record = WorkspaceSetupStatus::new(state);
+            record.exit_code = code;
+            record
+        }
+    };
+    record.started_at = started.map(|s| s.timestamp.clone());
+    record.finished_at = completed.map(|c| c.timestamp.clone());
+    Some(record)
 }
 
 /// Publish a `workspace:created` event for a workspace row inserted outside
@@ -14870,7 +14423,10 @@ pub async fn publish_workspace_created(
 /// FE emitter — `changes` is the caller-supplied `WorkspaceUpdate` diff (the
 /// applied delta, not the full row) so clients see exactly which fields
 /// moved.
-fn workspace_updated_event(workspace_id: &WorkspaceId, changes: &serde_json::Value) -> NewEvent {
+pub(crate) fn workspace_updated_event(
+    workspace_id: &WorkspaceId,
+    changes: &serde_json::Value,
+) -> NewEvent {
     NewEvent {
         workspace_id: workspace_id.clone(),
         timestamp: now_iso(),
@@ -15432,6 +14988,14 @@ async fn github_git_token_for_url(
     intent_sourcecontrol::token::resolve(&github_token_source(registry)).await
 }
 
+/// Changes on every daemon-owned GitHub credential or configuration write
+/// (connect, revoke, token edits): a watcher of the resolved token
+/// re-resolves when it moves.
+#[must_use]
+pub fn github_credential_generation() -> u64 {
+    intent_sourcecontrol::cache_scope::generation()
+}
+
 /// Resolve the daemon-managed GitHub credential for the `system.gitCredential`
 /// UDS RPC backing the `intentd git-credential` helper (monorepo#884):
 /// `Some((username, password))` only when the
@@ -15442,7 +15006,7 @@ async fn github_git_token_for_url(
 pub async fn github_git_credential(
     registry: Option<&SettingsRegistry>,
 ) -> Option<(String, String)> {
-    if !terminal_ops::expose_git_credential(registry) {
+    if !execution_call::expose_git_credential(registry) {
         return None;
     }
     let token = intent_sourcecontrol::token::resolve(&github_token_source(registry)).await;
@@ -15453,13 +15017,22 @@ pub async fn github_git_credential(
     ))
 }
 
+/// The daemon's own GitHub token for its own git operations (by
+/// `sourceControl.github.tokenSource`), whatever
+/// `exposeGitCredentialToChildren` says: that setting gates only what
+/// children get. `None` when no usable token resolves.
+pub async fn github_backend_token(registry: Option<&SettingsRegistry>) -> Option<String> {
+    let token = intent_sourcecontrol::token::resolve(&github_token_source(registry)).await;
+    intent_git::auth::usable_token(token.as_deref()).map(str::to_owned)
+}
+
 /// The running daemon's own binary path, for spawn sites that configure the
 /// `intentd git-credential` helper in child environments (monorepo#884 Phase
 /// 2.2). `None` when `current_exe` fails or the path is not valid UTF-8
 /// (logged at debug) — a lossy conversion would point the helper at a
 /// nonexistent binary, so the spawn simply proceeds without the helper,
 /// never failing on it.
-pub(crate) fn daemon_exe_path() -> Option<String> {
+pub fn daemon_exe_path() -> Option<String> {
     match std::env::current_exe() {
         Ok(path) => match path.into_os_string().into_string() {
             Ok(path) => Some(path),
@@ -15726,42 +15299,9 @@ fn search_done_event(
     }
 }
 
-/// Maximum merge attempts the background sweep will make per sandbox before
-/// leaving it `merge_pending` for manual handling (`sandbox.cow.merge` /
-/// `sandbox.cow.discard`). `Blocked` outcomes do not consume attempts.
-pub(crate) const SANDBOX_MERGE_SWEEP_RETRY_CAP: i64 = 5;
-
-/// Outcome tally for one [`Services::sweep_merge_pending_sandboxes`] pass,
-/// used by the daemon's periodic loop for logging and by unit tests.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct MergeSweepSummary {
-    /// Sandboxes merged back into canonical and discarded.
-    pub merged: usize,
-    /// Merge attempts that hit conflicts (retry consumed, back to `merge_pending`).
-    pub conflicts: usize,
-    /// Merge attempts blocked externally (no retry consumed, back to `merge_pending`).
-    pub blocked: usize,
-    /// Sandboxes skipped because the retry cap was already exhausted.
-    pub skipped_capped: usize,
-    /// Sandboxes skipped because the owning agent is mid-turn.
-    pub skipped_busy: usize,
-    /// Sandboxes skipped because another merge path claimed them first.
-    pub skipped_raced: usize,
-    /// Hard errors (claim failures or merge errors; retry consumed on merge errors).
-    pub errors: usize,
-}
-
-impl MergeSweepSummary {
-    /// True when the sweep did nothing at all (no pending sandboxes touched).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
 /// Publish a change event onto the bus when one is wired, logging (not failing)
 /// on error — the durable mutation has already succeeded by this point.
-pub(crate) async fn publish_event(bus: Option<&EventBus>, event: NewEvent) {
+pub async fn publish_event(bus: Option<&EventBus>, event: NewEvent) {
     let Some(bus) = bus else {
         return;
     };
@@ -15795,7 +15335,7 @@ impl Services {
                 Error::Forbidden(_) => not_found(),
                 other => other,
             })?;
-        Ok(session.provider.unwrap_or_default())
+        Ok(session.provider.clone().unwrap_or_default())
     }
 
     /// The §5.5b worker projections.
@@ -15821,13 +15361,31 @@ impl Services {
             data: snapshot,
         };
         let _ = publish_event_transient(self.event_bus.as_ref(), &event);
+        // Every worker change funnels through here, so this is the one
+        // recompute site for `Workspace.backgroundTasksRunning` (§5.1). The
+        // callers are synchronous, so the recompute runs detached; its
+        // per-workspace gate and live re-read keep spawned recomputes in
+        // order.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let services = self.clone();
+            let workspace_id = event.workspace_id;
+            intent_core::spawn_daemon(async move {
+                services
+                    .maybe_emit_background_tasks_running_changed(&workspace_id)
+                    .await;
+            });
+        }
     }
 }
 
 /// Publish a transient (broadcast-only, never persisted) event onto the bus
 /// when one is wired. Used for high-volume ephemeral events like
 /// `chat:stream:delta` that do not need durable storage.
-pub(crate) fn publish_event_transient(bus: Option<&EventBus>, event: &NewEvent) -> Option<Event> {
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn publish_event_transient(bus: Option<&EventBus>, event: &NewEvent) -> Option<Event> {
     bus.map(|b| b.publish_transient(event))
 }
 
@@ -15840,7 +15398,10 @@ pub(crate) fn publish_event_transient(bus: Option<&EventBus>, event: &NewEvent) 
 /// an archived workspace's worktree still resolves.
 async fn find_workspace_by_worktree_path(store: &Store, repo_path: &str) -> Option<Workspace> {
     let canon_target = std::fs::canonicalize(repo_path).ok()?;
-    let workspaces = store.list_workspaces(true).await.ok()?;
+    let workspaces = store
+        .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
+        .await
+        .ok()?;
     workspaces.into_iter().find(|ws| {
         ws.worktree_path
             .as_deref()
@@ -15962,38 +15523,56 @@ impl<K: std::hash::Hash + Eq> Drop for KeyedInflightSlot<'_, K> {
 /// removal of a CURRENT member. Owned guards ([`tokio::sync::OwnedMutexGuard`])
 /// so the archive tail — a detached task — can carry the hold across its
 /// spawn; an entry is pruned once nobody holds or awaits it.
+///
+/// Lock order: retirement gate → turn-start gate → archive fence. Nothing
+/// holding this fence may wait on a gate; debug builds panic when one does
+/// (see [`lock_order`]).
 #[derive(Default)]
-pub(crate) struct ArchiveFence {
+pub struct ArchiveFence {
     locks: Mutex<HashMap<WorkspaceId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ArchiveFence {
     /// Take `workspace_id`'s fence (FIFO among waiters: tokio's mutex is
     /// fair, so an unarchive queued behind an archive tail acquires before
-    /// the tail's own re-acquire).
-    async fn acquire(self: &Arc<Self>, workspace_id: &WorkspaceId) -> ArchiveFenceGuard {
-        let lock = self
-            .locks
-            .lock()
-            .expect("archive fence registry poisoned")
-            .entry(workspace_id.clone())
-            .or_default()
-            .clone();
-        let guard = lock.lock_owned().await;
-        ArchiveFenceGuard {
-            fence: Arc::clone(self),
-            key: workspace_id.clone(),
-            guard: Some(guard),
+    /// the tail's own re-acquire). Debug builds record the hold for the
+    /// lock-order check (see [`lock_order`]).
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    #[track_caller]
+    pub fn acquire<'a>(
+        self: &'a Arc<Self>,
+        workspace_id: &'a WorkspaceId,
+    ) -> impl std::future::Future<Output = ArchiveFenceGuard> + Send + 'a {
+        let at = std::panic::Location::caller();
+        async move {
+            let lock = self
+                .locks
+                .lock()
+                .expect("archive fence registry poisoned")
+                .entry(workspace_id.clone())
+                .or_default()
+                .clone();
+            let guard = lock.lock_owned().await;
+            ArchiveFenceGuard {
+                fence: Arc::clone(self),
+                key: workspace_id.clone(),
+                guard: Some(guard),
+                _order: lock_order::hold(lock_order::Rank::ArchiveFence, at),
+            }
         }
     }
 }
 
 /// One hold on an [`ArchiveFence`] entry; releases the lock and prunes the
 /// entry on drop once no other caller holds or awaits it.
-pub(crate) struct ArchiveFenceGuard {
+pub struct ArchiveFenceGuard {
     fence: Arc<ArchiveFence>,
     key: WorkspaceId,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _order: lock_order::LockHold,
 }
 
 impl Drop for ArchiveFenceGuard {
@@ -16805,7 +16384,7 @@ impl Services {
     ///
     /// The conversion is derived from one read of the parent and committed
     /// in one store transaction gated on exactly that rev
-    /// ([`Store::update_note_with_version_and_children`]): the new child
+    /// ([`persist_note_content_with_children`]): the new child
     /// task notes exist only if the parent rewrite (fence → link) lands. A
     /// save that landed in between — including one that already converted
     /// the same fence (`note.setContent` auto-converts) — makes the gate
@@ -16821,6 +16400,7 @@ impl Services {
     ) -> Result<TaskConvertBlocksResult> {
         let store = &self.store;
         let author = resolve_note_version_author(store, caller_agent_id).await;
+        let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
         let mut attempt = 0;
         let (note, parsed, mut warnings, created, block_note_ids) = loop {
             attempt += 1;
@@ -16936,17 +16516,17 @@ impl Services {
             note.content = std::mem::take(&mut plan.content);
             note.updated_at = now_iso();
             let children: Vec<Note> = created.iter().map(|(child, _)| child.clone()).collect();
-            match store
-                .update_note_with_version_and_children(
-                    &note,
-                    Some(read_rev),
-                    &children,
-                    &author,
-                    &note.updated_at,
-                )
-                .await
+            match persist_note_content_with_children(
+                store,
+                &write_lane,
+                &note,
+                Some(read_rev),
+                &children,
+                &author,
+            )
+            .await
             {
-                Ok((rev, _)) => {
+                Ok(rev) => {
                     tracing::debug!(
                         note = %note_id.0,
                         op = "task.convertBlocks",
@@ -16963,6 +16543,7 @@ impl Services {
                 Err(e) => return Err(e),
             }
         };
+        drop(write_lane);
         let mut created_note_ids: Vec<String> = Vec::with_capacity(created.len());
         let mut created_tasks: Vec<CreatedTaskEntry> = Vec::with_capacity(created.len());
         for (child, entry) in created {
@@ -17218,13 +16799,27 @@ impl Services {
     ) -> serde_json::Value {
         let registry = self.search_cancels.clone();
         let stream_target = match (&self.event_bus, workspace_id) {
-            (Some(bus), Some(ws)) if matches.len() > search_ops::INLINE_THRESHOLD => {
+            // A machine's hidden home record answers inline: its backend
+            // streams the matches to its own clients.
+            (Some(bus), Some(ws))
+                if matches.len() > search_ops::INLINE_THRESHOLD && !ws.is_home_record() =>
+            {
                 Some((bus.clone(), ws.clone()))
             }
             _ => None,
         };
         let Some((bus, ws)) = stream_target else {
             registry.unregister(request_id);
+            // Inline replies stay under the read payload budget; a cut is
+            // flagged with an additive `truncated: true`.
+            let mut matches = matches;
+            if search_ops::bound_inline_matches(&mut matches) {
+                return serde_json::json!({
+                    "requestId": request_id,
+                    "matches": matches,
+                    "truncated": true,
+                });
+            }
             return serde_json::json!({ "requestId": request_id, "matches": matches });
         };
         let stream_request_id = request_id.to_string();
@@ -18067,11 +17662,6 @@ impl Services {
         // reference; read-only/test wiring with no manager attached simply
         // skips the runtime stop and still sweeps the in-memory registries.
         let manager = self.agent_manager();
-        let agent_queues = self.agent_queues.clone();
-        let live_turns = self.live_turns.clone();
-        let last_turn_silent_tails = self.last_turn_silent_tails.clone();
-        let truncation_redrives = self.truncation_redrives.clone();
-        let pending_truncation_redrive = self.pending_truncation_redrive.clone();
         let agent_subscriptions = self.agent_subscriptions.clone();
         // Full handle for the direct completion delivery below (Services is
         // Clone — the same capture pattern the spawn helpers use).
@@ -18106,12 +17696,18 @@ impl Services {
             // Keep the permit through cleanup and terminal event publication.
             let _deletion = services.workspace_mutations.delete(&id).await;
             services
-                .cancel_script_monitors(&id, None, "workspace-deleted")
+                .ports
+                .runtime()
+                .cancel_script_monitors(&services, &id, None, "workspace-deleted")
                 .await?;
             // Refuse new script launches, auto-restarts and output logs, and
             // stop the running scripts, so nothing writes a log after the
             // output folder is deleted below. Held until this delete returns.
-            let _scripts_closed = services.script_manager().close_workspace(&id).await;
+            let _scripts_closed = services
+                .ports
+                .runtime()
+                .close_workspace_scripts(&services, &id)
+                .await;
             // Terminate live agent sessions BEFORE the store cascade drops
             // their rows. A same-slug recreate hitting `agent.list` after the
             // delete would otherwise surface ghost sessions whose workers are
@@ -18127,7 +17723,7 @@ impl Services {
             // watches with no owning workspace — a client can retry the
             // delete, but silent partial success cannot recover.
             // Summaries only (intent-hq/monorepo#4130): the sweep reads just
-            // `id` + `name`, and the full `list_agent_sessions` hydrated
+            // `id` + `name`, and the full `list_agent_sessions_with_transcripts` hydrated
             // every session's transcript (2 statements per agent) for rows
             // the cascade below is about to drop.
             let sessions = store.list_agent_session_summaries(&id).await?;
@@ -18151,45 +17747,28 @@ impl Services {
             // its store check before the sweep would otherwise respawn a
             // replacement child during the shared grace wait and leave it
             // running as a ghost process after the rows are gone.
+            // Remote agents get final stops, recorded before their sessions
+            // go, so their machines' last pushes are still accepted.
+            services
+                .feature_remote_launch_port()
+                .final_stop(
+                    &services,
+                    &session_ids,
+                    intent_core::remote_launch::FinalStopReason::WorkspaceDeleted,
+                )
+                .await;
             let _teardown_fence = match manager.as_ref() {
                 Some(manager) => Some(manager.stop_many(&session_ids).await),
                 None => None,
             };
-            for session in &sessions {
-                // Live-turn slot + pending message queue live in `Services`'
-                // maps (not touched by `manager.stop_many`); drop them so a
-                // same-slug recreate observes no ghost state. Recover through
-                // a poisoned lock via `into_inner` — the delete path is the
-                // last chance to unlink this state, so best-effort teardown
-                // outweighs propagating a mutex-poison panic.
-                live_turns
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&session.id);
-                last_turn_silent_tails
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&session.id);
-                truncation_redrives
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&session.id);
-                pending_truncation_redrive
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&session.id);
-                agent_queues
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&session.id);
-            }
             // Sweep the deleted workspace out of the daemon-global
             // subscription registry: drop watches whose PARENT lives here
             // (their wake destination is gone) and groups anchored here.
             // Watches whose parent lives elsewhere (a chief watching a child
             // in this workspace) are kept — the `agent:deleted` events
             // published just below still wake the cross-workspace parent.
-            // Poison recovery mirrors the per-session sweep above.
+            // Recover a poisoned lock: delete is the last chance to unlink
+            // this state.
             let parent_watch_ids: Vec<String> = {
                 let registry = agent_subscriptions
                     .lock()
@@ -18329,20 +17908,15 @@ impl Services {
                         .await;
                 }
             }
-            // Drop the workspace's event subscriptions (monorepo#947): their
-            // filter is workspace-scoped, so once the workspace is gone they
-            // can never match again — without this sweep their delivery
-            // tasks and persisted rows leak and rehydrate forever. Aborts
-            // the tasks and deletes the rows (chief-anchored subscriptions
-            // scoped to OTHER workspaces are untouched — this removes only
-            // subscriptions whose events came from the deleted workspace).
-            // Producer admission is already closed: no new subscription can
-            // register behind this sweep while the store cleanup yields.
-            services.remove_event_subscriptions_for_workspace(&id).await;
-            // Eagerly abort the workspace's live hook scheduler tasks BEFORE
-            // the store cascade drops their rows — otherwise each task would
-            // linger until its next tick before noticing the row is gone.
-            services.abort_workspace_hook_tasks(&id).await;
+            // Release what the agents owned (see `agent_resources`), before
+            // the rows go. Producer admission is already closed: nothing new
+            // can register behind this sweep while the store cleanup yields.
+            services
+                .release_deleted_workspace_agents(agent_resources::DeletedWorkspace {
+                    workspace_id: &id,
+                    agent_ids: &session_ids,
+                })
+                .await;
             // Capture workspace state for the async cleanup below (before the
             // row delete). Best-effort: when the workspace is already gone or
             // the read fails, the background task simply skips the worktree
@@ -18352,6 +17926,13 @@ impl Services {
             let mut known_completion =
                 matches!(&workspace_observation, Ok(_) | Err(Error::NotFound(_)));
             let ws_for_cleanup = workspace_observation.ok();
+            // The plain folder the background sweep must never touch.
+            let ws_for_cleanup_plain_folder = ws_for_cleanup
+                .as_ref()
+                .filter(|w| w.plain_folder)
+                .and_then(|w| w.repository_path.as_deref())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
             let branch_observation = store.workspace_branch_auto_generated(&id).await;
             known_completion &= matches!(&branch_observation, Ok(_) | Err(Error::NotFound(_)));
             let branch_auto_generated = branch_observation.unwrap_or(false);
@@ -18369,6 +17950,14 @@ impl Services {
             match store_outcome.result {
                 Ok(()) => {
                     publish_event(bus.as_ref(), workspace_deleted_event(&id)).await;
+                    // The delete retired the workspace's home: its machine
+                    // gets the stop now (or after its next bind).
+                    services.home_setups.forget(&id);
+                    services
+                        .ports
+                        .remote_launch()
+                        .send_home_stops(&services, &id)
+                        .await;
                 }
                 Err(Error::NotFound(_)) => {
                     tracing::debug!(
@@ -18380,7 +17969,11 @@ impl Services {
             }
             // The row is gone and its scripts are stopped: delete its on-disk
             // script output (best-effort; the startup orphan sweep retries).
-            services.delete_workspace_script_output(&id).await;
+            services
+                .ports
+                .runtime()
+                .delete_workspace_script_output(&services, &id)
+                .await;
             // Cancel any pending debounced lastActivity derivation
             // (monorepo#3623): the timer must not outlive the workspace —
             // it would fire against the deleted row and log a spurious
@@ -18434,6 +18027,7 @@ impl Services {
             let branch_auto_generated_bg = branch_auto_generated;
             #[cfg(all(test, unix))]
             let cleanup_gate = services.pending_delete_test_gate.clone();
+            let services_bg = services.clone();
             let cleanup_task = services.store_tasks.spawn_draining(async move {
                 #[cfg(all(test, unix))]
                 cleanup_gate.pause("background", &id_bg.0).await;
@@ -18443,10 +18037,58 @@ impl Services {
                 // the branch and directory now. Still sweep the
                 // `<workspaces_root>/<id>/` directory if it doesn't match the
                 // recreated workspace's path, for orphan-cleanup parity.
+                // Archive script (intent-hq/intent#8850): an Active workspace
+                // runs it now, before its folder goes; an archived one ran it
+                // at archive time, so only wait for a run still going. A
+                // same-slug recreate that already reuses the folder owns it.
+                // Runs BEFORE the recreate check below, which must see a
+                // recreate that landed while the script ran.
+                let folder_reused = store_bg.get_workspace(&id_bg).await.ok().is_some_and(|r| {
+                    ws_for_cleanup
+                        .as_ref()
+                        .is_some_and(|w| r.worktree_path == w.worktree_path)
+                });
+                if !folder_reused {
+                    match ws_for_cleanup
+                        .as_ref()
+                        .filter(|w| !w.archived && !w.is_retired())
+                    {
+                        Some(active) => {
+                            if let Some(claimed) = services_bg
+                                .claim_archive_script(
+                                    active,
+                                    feature_ports::ArchiveScriptTrigger::Delete,
+                                )
+                                .await
+                            {
+                                services_bg.run_claimed_archive_script(claimed, false).await;
+                            }
+                        }
+                        None => services_bg.wait_for_archive_script(&id_bg).await,
+                    }
+                }
+                services_bg.forget_archive_script_gate(&id_bg);
                 let recreated_observation = store_bg.get_workspace(&id_bg).await;
                 known_completion &=
                     matches!(&recreated_observation, Ok(_) | Err(Error::NotFound(_)));
                 let recreated = recreated_observation.ok();
+                // Plain folders (§5.1 "Plain-folder workspaces") are never
+                // deleted. The `<parent>/<id>` candidates are derived from
+                // the id and the roots alone (intent-hq/intent#6229), so a
+                // later root or location change can point one at a plain
+                // folder — this workspace's, a deleted one's (tombstone) or
+                // another workspace's. Any candidate overlapping one is kept;
+                // if the lookup fails, every candidate is kept (fail closed).
+                let plain_guard = plain_folder::PlainFolderGuard::load(&store_bg)
+                    .await
+                    .map(|guard| match ws_for_cleanup_plain_folder.as_deref() {
+                        Some(own) => guard.with_folder(own),
+                        None => guard,
+                    });
+                known_completion &= plain_guard.is_ok();
+                // A plain-folder row (§5.1) never reaches the checkout
+                // cleanup: its folder is `repositoryPath` and is the user's.
+                let ws_for_cleanup = ws_for_cleanup.filter(|w| !w.plain_folder);
                 let deleted_worktree_path = ws_for_cleanup
                     .as_ref()
                     .and_then(|w| w.worktree_path.clone());
@@ -18535,7 +18177,18 @@ impl Services {
                                 // intent-hq/monorepo#2611): never provisioned
                                 // by the daemon, never deleted with the
                                 // workspace.
-                                if is_standalone && !checkout_owned {
+                                // The locked cleanup renames the checkout to a
+                                // sibling trash path, removes the sibling
+                                // `.workspace` metadata and the empty parent:
+                                // the parent covers every path it mutates.
+                                if !plain_folder::PlainFolderGuard::checkout_removable(
+                                    &plain_guard,
+                                    &wt_locked,
+                                    "workspace.delete checkout",
+                                ) {
+                                    // Overlaps a plain folder (or the lookup
+                                    // failed): never detached or removed.
+                                } else if is_standalone && !checkout_owned {
                                     tracing::debug!(
                                         workspace = %ws_cleanup.id.as_str(),
                                         checkout = %wt_locked.display(),
@@ -18648,6 +18301,13 @@ impl Services {
                     if recreated_parent.as_deref() == Some(dir.as_path()) {
                         continue;
                     }
+                    if !plain_folder::PlainFolderGuard::removable(
+                        &plain_guard,
+                        &dir,
+                        "workspace.delete",
+                    ) {
+                        continue;
+                    }
                     // Shared parallel removal helper; `NotFound` is already
                     // folded into `Ok` there.
                     #[cfg(all(test, unix))]
@@ -18703,6 +18363,61 @@ impl Services {
 }
 
 impl WorkspaceApi for Services {
+    fn home_route<'a>(
+        &'a self,
+        method: &'a str,
+        params: &'a serde_json::Map<String, serde_json::Value>,
+    ) -> BoxFuture<
+        'a,
+        Option<std::result::Result<serde_json::Value, intent_core::node_link::HomeCallFailure>>,
+    > {
+        Box::pin(Services::home_route(self, method, params))
+    }
+
+    fn node_mode(&self) -> bool {
+        self.node_mode
+    }
+
+    fn daemon_mode(&self) -> intent_core::settings_file::DaemonMode {
+        use intent_core::settings_file::DaemonMode;
+        if self.node_mode {
+            DaemonMode::Node
+        } else if self.orchestrator_mode() {
+            DaemonMode::Orchestrator
+        } else {
+            DaemonMode::Regular
+        }
+    }
+
+    fn remote_machines_capability(&self) -> bool {
+        !self.node_mode && self.ports.remote_launch().manages_machines()
+    }
+
+    fn remote_link_traffic(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.remote_link_traffic_op(method, params))
+    }
+
+    fn desktop_agent_call(
+        &self,
+        workspace: WorkspaceId,
+        method: String,
+        args: serde_json::Value,
+    ) -> BoxFuture<'_, intent_core::desktop::DesktopResult<serde_json::Value>> {
+        Box::pin(self.desktop_agent_op(workspace, method, args))
+    }
+    fn desktop_client_call(
+        &self,
+        method: String,
+        args: serde_json::Value,
+        connection: intent_core::desktop::DesktopConnection,
+    ) -> BoxFuture<'_, intent_core::desktop::DesktopResult<serde_json::Value>> {
+        Box::pin(self.desktop_client_op(method, args, connection))
+    }
+
     fn gitlab_child_git_policy_get(
         &self,
         query: intent_core::gitlab_child_git::GitlabChildGitPolicyQuery,
@@ -18722,6 +18437,9 @@ impl WorkspaceApi for Services {
         repository_native_wire::child_git::credential(self, query)
     }
     fn prepare_provider_adapters(&self, provider_ids: Vec<String>) {
+        if !self.may_spawn_provider_locally() {
+            return;
+        }
         self.provider_preparation
             .enqueue(provider_ids, self.effective_settings());
     }
@@ -18979,7 +18697,7 @@ impl WorkspaceApi for Services {
 
     fn settings_get(&self, path: String) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            Self::require_administrator("settings.get")?;
+            self.check_settings_paths("settings.get", [path.as_str()], false)?;
             let _secret_guards = self.settings_secret_gates.read(Some(&path)).await;
             let _revision_guard = self.settings_revision_gate.read().await;
             let mut result = self.settings_service().get(&path).await?;
@@ -18992,11 +18710,23 @@ impl WorkspaceApi for Services {
         &self,
         changes: serde_json::Value,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(self.settings_update_checking_profiles(changes))
+        Box::pin(async move {
+            let paths = changes
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.get("path").and_then(serde_json::Value::as_str));
+            self.check_settings_paths("settings.update", paths, true)?;
+            self.settings_update_checking_profiles(changes).await
+        })
     }
 
     fn settings_reset(&self, path: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(self.owned_settings_mutation(serde_json::Value::Null, Some(path)))
+        Box::pin(async move {
+            self.check_settings_paths("settings.reset", [path.as_str()], true)?;
+            self.owned_settings_mutation(serde_json::Value::Null, Some(path))
+                .await
+        })
     }
 
     fn settings_heal_default_provider(
@@ -19011,14 +18741,26 @@ impl WorkspaceApi for Services {
 
     fn system_capabilities(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            // Machine-level capabilities (PROTOCOL §5.7). `cowSupported` reuses
-            // the same cached workspaces-root probe as Workspace.cowSupported
-            // (§5.1); it is included as true/false when the probe ran and
-            // omitted when it could not run (presence-detected by clients).
+            // Machine-level capabilities (PROTOCOL §5.7).
             let mut caps = serde_json::Map::new();
-            if let Some(cow_supported) = self.compute_cow_supported().await {
-                caps.insert("cowSupported".to_string(), serde_json::json!(cow_supported));
-            }
+            caps.insert("discussionConversations".into(), serde_json::json!(1));
+            caps.insert("discussionMessageActions".into(), serde_json::json!(1));
+            caps.insert("discussionReactions".into(), serde_json::json!(1));
+            caps.insert("workspaceGuestRoles".into(), serde_json::json!(1));
+            caps.insert("discussionAgentMessaging".into(), serde_json::json!(1));
+            caps.insert("discussionAgentActivity".into(), serde_json::json!(1));
+            caps.insert("discussionPrincipalMentions".into(), serde_json::json!(1));
+            caps.insert("discussionManagement".into(), serde_json::json!(1));
+            caps.insert("workspaceLabels".into(), serde_json::json!(1));
+            caps.insert("workspaceAutoArchiveOptOut".into(), serde_json::json!(1));
+            caps.insert("messageBlockPages".into(), serde_json::json!(1));
+            caps.insert("remoteAgentSkills".into(), serde_json::json!(1));
+            // Provider session import (§5.5 agent.importableSessions.list /
+            // agent.importSession).
+            caps.insert("sessionImport".into(), serde_json::json!(1));
+            // Reads answer bounded pages by default (default page sizes,
+            // maximums and byte budgets), so a new app pages them.
+            caps.insert("boundedReads".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -19036,7 +18778,34 @@ impl WorkspaceApi for Services {
             // Saved profile summaries ride alongside the per-type rows
             // (PROTOCOL §5.54); `providers` stays one row per provider type.
             let mut catalog = provider_catalog::build_providers_catalog();
-            catalog["profiles"] = serde_json::Value::Array(self.provider_profile_summaries());
+            if !self.may_spawn_provider_locally() {
+                // No test prompt runs on an orchestrator.
+                if let Some(rows) = catalog["providers"].as_array_mut() {
+                    for row in rows {
+                        row["supportsTestPrompt"] = serde_json::Value::Bool(false);
+                    }
+                }
+            }
+            // Profile and Default names are host settings: a guest's read
+            // keeps the shape but names none of them (§5.54 "Guest reads").
+            let guest = self.catalog_caller_is_guest().await?;
+            let (profiles, default_remote_launch, default_remote_incompatibility) =
+                self.provider_profile_catalog().await;
+            catalog["profiles"] =
+                serde_json::Value::Array(if guest { Vec::new() } else { profiles });
+            // What a remote launch of each Default does, and the Defaults
+            // that cannot run on another machine (§5.54 "Remote
+            // compatibility in the catalog"); the second is omitted when none.
+            if let Some(launch) = default_remote_launch {
+                catalog["defaultRemoteLaunch"] = launch;
+            }
+            if let Some(defaults) = default_remote_incompatibility {
+                catalog["defaultRemoteIncompatibility"] = defaults;
+            }
+            // Renamed Default configurations (§5.54); omitted when none is.
+            if let Some(names) = self.provider_default_names().filter(|_| !guest) {
+                catalog["defaultNames"] = names;
+            }
             Ok(catalog)
         })
     }
@@ -19085,6 +18854,21 @@ impl WorkspaceApi for Services {
         Box::pin(self.provider_profiles_auth_status_impl(provider_ref, force))
     }
 
+    fn provider_profiles_update_default(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_profiles_update_default_impl(params))
+    }
+
+    fn provider_default_auth_status(
+        &self,
+        provider_id: Option<String>,
+        force: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.provider_default_auth_status_impl(provider_id, force))
+    }
+
     fn provider_profiles_test_prompt(
         &self,
         provider_ref: String,
@@ -19101,8 +18885,13 @@ impl WorkspaceApi for Services {
     fn host_execution_context(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_host_execution("host.executionContext").await?;
-            serde_json::to_value(self.execution_context_snapshot().await?)
-                .map_err(|e| Error::Internal(e.to_string()))
+            serde_json::to_value(
+                self.ports
+                    .runtime()
+                    .execution_context_snapshot(self)
+                    .await?,
+            )
+            .map_err(|e| Error::Internal(e.to_string()))
         })
     }
 
@@ -19222,6 +19011,7 @@ impl WorkspaceApi for Services {
             let crate::agent_manager::AgentMemorySnapshot {
                 sampled_at,
                 processes: samples,
+                remote,
             } = snapshot;
             let spawn_details = manager.agent_spawn_details();
 
@@ -19287,6 +19077,50 @@ impl WorkspaceApi for Services {
                 });
                 if let Some(model) = model {
                     row["model"] = serde_json::Value::String(model);
+                }
+                agents.push(row);
+            }
+            // Agents this machine runs for other backends: no session row
+            // here, so the row is what the launch said, tagged with the
+            // backend it runs for, with the launch's display labels.
+            for crate::agent_manager::RemoteAgentMemory {
+                agent,
+                mut processes,
+            } in remote
+            {
+                let memory_bytes: u64 = processes.iter().map(|p| p.memory_bytes).sum();
+                total_bytes += memory_bytes;
+                processes.sort_by_key(|p| std::cmp::Reverse(p.memory_bytes));
+                let mut row = serde_json::json!({
+                    "agentId": agent.agent_id.0,
+                    "workspaceId": agent.workspace_id.0,
+                    "provider": agent.provider,
+                    "remoteOwner": {
+                        "backendId": agent.owner.backend_id,
+                        "backendName": agent.owner.backend_name,
+                    },
+                    "rootPid": agent.root_pid,
+                    "processCount": processes.len(),
+                    "memoryBytes": memory_bytes,
+                    "processes": processes
+                        .iter()
+                        .map(|p| serde_json::json!({
+                            "pid": p.pid,
+                            "parentPid": p.parent_pid,
+                            "name": p.name,
+                            "cmdline": p.cmdline,
+                            "memoryBytes": p.memory_bytes,
+                        }))
+                        .collect::<Vec<_>>(),
+                });
+                if let Some(model) = agent.model {
+                    row["model"] = serde_json::Value::String(model);
+                }
+                if let Some(name) = agent.agent_name {
+                    row["agentName"] = serde_json::Value::String(name);
+                }
+                if let Some(title) = agent.workspace_title {
+                    row["workspaceTitle"] = serde_json::Value::String(title);
                 }
                 agents.push(row);
             }
@@ -19400,11 +19234,13 @@ impl WorkspaceApi for Services {
             tokio::task::spawn_blocking(move || {
                 let provider = specialist_preview_provider(provider)?;
                 let ws_path = workspace_path.as_deref().map(Path::new);
-                let mut result = services.specialists_service().list(ws_path)?;
+                let specialists = services.specialists_service();
+                let mut result = specialists.list(ws_path)?;
                 if let Some(specs) = result
                     .get_mut("specialists")
                     .and_then(serde_json::Value::as_array_mut)
                 {
+                    specialists.attach_bundled_baselines(specs.iter_mut());
                     for def in specs {
                         decorate_specialist_resolved(&services, def, provider.as_deref());
                     }
@@ -19463,8 +19299,10 @@ impl WorkspaceApi for Services {
             tokio::task::spawn_blocking(move || {
                 let provider = specialist_preview_provider(provider)?;
                 let ws_path = workspace_path.as_deref().map(Path::new);
-                let mut result = services.specialists_service().get(&id, ws_path)?;
+                let specialists = services.specialists_service();
+                let mut result = specialists.get(&id, ws_path)?;
                 if let Some(def) = result.get_mut("specialist") {
+                    specialists.attach_bundled_baselines(std::iter::once(&mut *def));
                     decorate_specialist_resolved(&services, def, provider.as_deref());
                 }
                 Ok(result)
@@ -19495,6 +19333,14 @@ impl WorkspaceApi for Services {
 
             Ok(serde_json::to_value(&sorted_skills).unwrap_or(serde_json::Value::Array(vec![])))
         })
+    }
+
+    fn skill_list_for_agent(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.agent_skill_list(workspace_id, agent_id))
     }
 
     fn specialist_create(
@@ -19621,6 +19467,59 @@ impl WorkspaceApi for Services {
                 workspace_id,
             ))
             .await
+        })
+    }
+
+    fn plugin_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("plugin.list")?;
+            plugins::ops::list().await
+        })
+    }
+
+    fn plugin_install(&self, source: String) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("plugin.install")?;
+            let out = plugins::ops::install(source).await?;
+            self.mcp_servers_service().sync_plugin_servers(None).await;
+            Ok(out)
+        })
+    }
+
+    fn plugin_update(&self, name: String) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("plugin.update")?;
+            let out = plugins::ops::update(name.clone()).await?;
+            self.mcp_servers_service()
+                .sync_plugin_servers(Some(&name))
+                .await;
+            Ok(out)
+        })
+    }
+
+    fn plugin_uninstall(
+        &self,
+        name: String,
+        keep_data: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("plugin.uninstall")?;
+            let out = plugins::ops::uninstall(name, keep_data).await?;
+            self.mcp_servers_service().sync_plugin_servers(None).await;
+            Ok(out)
+        })
+    }
+
+    fn plugin_toggle(
+        &self,
+        name: String,
+        enabled: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Self::require_administrator("plugin.toggle")?;
+            let out = plugins::ops::toggle(name, enabled).await?;
+            self.mcp_servers_service().sync_plugin_servers(None).await;
+            Ok(out)
         })
     }
 
@@ -19775,7 +19674,8 @@ impl WorkspaceApi for Services {
         let registry = self.search_cancels.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            let opts = search_ops::parse_opts(opts)?;
+            let mut opts = search_ops::parse_opts(opts)?;
+            search_ops::bound_in_files_opts(&mut opts);
             let request_id = request_id.unwrap_or_else(intent_search::mint_request_id);
             let Some(root) = search_ops::search_root(&store, &workspace_id, None).await? else {
                 return Ok(serde_json::json!({
@@ -19786,7 +19686,11 @@ impl WorkspaceApi for Services {
             };
             // Validate opts (incl. regex) before registering, so a bad regex is
             // surfaced as InvalidParams without leaving a stale cancel token.
-            let token = registry.register_as(&request_id, capability::search_owner()?);
+            let token = registry.register_within(
+                &request_id,
+                capability::search_owner()?,
+                home_routing::home_call_cancel().as_ref(),
+            );
             let outcome = {
                 let token = token.clone();
                 tokio::task::spawn_blocking(move || {
@@ -19825,7 +19729,11 @@ impl WorkspaceApi for Services {
                     "truncated": false,
                 }));
             };
-            let token = registry.register_as(&request_id, capability::search_owner()?);
+            let token = registry.register_within(
+                &request_id,
+                capability::search_owner()?,
+                home_routing::home_call_cancel().as_ref(),
+            );
             let outcome = {
                 let token = token.clone();
                 tokio::task::spawn_blocking(move || {
@@ -19886,7 +19794,15 @@ impl WorkspaceApi for Services {
                     _ => vec![workspace_id.clone()],
                 };
             let request_id = request_id.unwrap_or_else(intent_search::mint_request_id);
-            let token = registry.register_as(&request_id, capability::search_owner()?);
+            // Absent → MATCH_LIMIT_DEFAULT, clamped to MATCH_LIMIT_MAX (a
+            // negative SQL LIMIT would otherwise mean no limit).
+            let limit =
+                Some(i64::try_from(search_ops::match_limit(limit)).expect("limit fits in i64"));
+            let token = registry.register_within(
+                &request_id,
+                capability::search_owner()?,
+                home_routing::home_call_cancel().as_ref(),
+            );
             // User-typed queries are never handed to the FTS5 parser verbatim
             // (as-you-type input would surface `fts5: syntax error`); a query
             // with no searchable tokens yields empty matches, not an error.
@@ -19938,8 +19854,12 @@ impl WorkspaceApi for Services {
                 self.require_member(ws).await?;
             }
             let request_id = request_id.unwrap_or_else(intent_search::mint_request_id);
-            let token = registry.register_as(&request_id, capability::search_owner()?);
-            let limit = limit.and_then(|n| usize::try_from(n).ok());
+            let token = registry.register_within(
+                &request_id,
+                capability::search_owner()?,
+                home_routing::home_call_cancel().as_ref(),
+            );
+            let limit = search_ops::match_limit(limit);
             let mut q = EventQuery {
                 workspace_id: workspace_id.clone(),
                 ..Default::default()
@@ -19982,11 +19902,23 @@ impl WorkspaceApi for Services {
         limit: Option<i64>,
         include_archived: bool,
         request_id: Option<String>,
+        next_token: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             if limit.is_some_and(|n| n < 0) {
                 return Err(Error::InvalidParams("limit must be nonnegative".into()));
             }
+            let scope = search_ops::note_page_scope(
+                &query,
+                workspace_id.as_ref(),
+                prefer_workspace_id.as_ref(),
+                include_archived,
+            );
+            let anchors = next_token
+                .as_deref()
+                .map(|token| search_ops::decode_note_page_token(token, &scope))
+                .transpose()?;
+            let limit = search_ops::match_limit(limit);
             for (name, id) in [
                 ("workspaceId", &workspace_id),
                 ("preferWorkspaceId", &prefer_workspace_id),
@@ -20006,23 +19938,49 @@ impl WorkspaceApi for Services {
                 .visible_workspace_ids()
                 .await?
                 .map(|ids| ids.into_iter().collect::<Vec<_>>());
-            let options = intent_store::NoteFtsOptions {
+            let mut options = intent_store::NoteFtsOptions {
                 workspace_id: workspace_id.as_ref(),
                 prefer_workspace_id: prefer_workspace_id.as_ref(),
                 allowed_workspace_ids: visible.as_deref(),
                 include_archived,
-                limit,
+                // One extra hit tells whether another page follows.
+                limit: Some(if limit == 0 {
+                    0
+                } else {
+                    i64::try_from(limit + 1).unwrap_or(i64::MAX)
+                }),
+                per_workspace_limit: None,
+                after: None,
             };
             let hits = match intent_search::fts_match_expr(&query) {
-                Some(expr) => self.store.search_notes_fts(&expr, &options).await?,
+                Some(expr) => {
+                    let resume = match anchors {
+                        Some(anchors) => {
+                            search_ops::note_page_resume(&self.store, &expr, &options, anchors)
+                                .await?
+                        }
+                        None => None,
+                    };
+                    options.after = resume.as_ref();
+                    self.store.search_notes_fts(&expr, &options).await?
+                }
                 None => Vec::new(),
             };
+            let keys: Vec<intent_store::NoteFtsCursor> = hits
+                .iter()
+                .map(|hit| intent_store::NoteFtsCursor {
+                    rank: hit.rank,
+                    updated_at: hit.updated_at.clone(),
+                    workspace_id: hit.workspace_id.clone(),
+                    note_id: hit.note_id.clone(),
+                })
+                .collect();
             let matches = search_ops::note_fts_matches(hits, &query);
             let request_id = request_id.unwrap_or_else(intent_search::mint_request_id);
             // This single indexed query never streams, even for a large hard
             // scope. There is no lingering cancellation registration; cancelling
             // this completed request is the usual no-op success.
-            Ok(serde_json::json!({ "requestId": request_id, "matches": matches, "indexed": true }))
+            search_ops::note_page_reply(&request_id, matches, &keys, limit, &scope)
         })
     }
 
@@ -20042,7 +20000,11 @@ impl WorkspaceApi for Services {
             let Some(root) = search_ops::search_root(&store, &workspace_id, None).await? else {
                 return Ok(serde_json::json!({ "requestId": request_id, "matches": [] }));
             };
-            let token = registry.register_as(&request_id, capability::search_owner()?);
+            let token = registry.register_within(
+                &request_id,
+                capability::search_owner()?,
+                home_routing::home_call_cancel().as_ref(),
+            );
 
             // Prefer the context engine when it is available, mapping its hits
             // to `CodebaseMatch` (§5.15 parity). When the engine is `Unavailable`
@@ -20096,126 +20058,6 @@ impl WorkspaceApi for Services {
             let matches = search_ops::codebase_matches(&outcome);
             let matches = to_value_vec(matches)?;
             Ok(services.deliver_search(&request_id, Some(&workspace_id), matches, token))
-        })
-    }
-
-    fn terminal_create(
-        &self,
-        workspace_id: WorkspaceId,
-        cols: u16,
-        rows: u16,
-        cwd: Option<String>,
-        command: Option<String>,
-        env: Option<std::collections::BTreeMap<String, String>>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let pty = self.pty.clone();
-        let bus = self.event_bus.clone();
-        let store = self.store.clone();
-        let settings = self.settings_registry.clone();
-        Box::pin(async move {
-            // Workspace terminals use the host owner's execution setup.
-            self.require_workspace_manager(&workspace_id, "terminal.create")
-                .await?;
-            // Management admission also permits deletion retries for missing
-            // workspaces; a member must not spawn an unmanageable terminal there.
-            self.require_member(&workspace_id).await?;
-            terminal_ops::create_owned(
-                &self.terminal_tasks,
-                pty,
-                bus,
-                Some(store),
-                settings,
-                workspace_id,
-                cols,
-                rows,
-                cwd,
-                command,
-                env,
-            )
-            .await
-        })
-    }
-
-    fn terminal_write(
-        &self,
-        terminal_id: String,
-        data: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let pty = self.pty.clone();
-        Box::pin(async move {
-            // Resolve the terminal's actual workspace before authorizing it.
-            self.require_terminal_manager(&terminal_id, "terminal.write")
-                .await?;
-            terminal_ops::write(&pty, &terminal_id, &data)
-        })
-    }
-
-    fn terminal_resize(
-        &self,
-        terminal_id: String,
-        cols: u16,
-        rows: u16,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let pty = self.pty.clone();
-        Box::pin(async move {
-            self.require_terminal_manager(&terminal_id, "terminal.resize")
-                .await?;
-            terminal_ops::resize(&pty, &terminal_id, cols, rows)
-        })
-    }
-
-    fn terminal_kill(&self, terminal_id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let pty = self.pty.clone();
-        Box::pin(async move {
-            self.require_terminal_manager(&terminal_id, "terminal.kill")
-                .await?;
-            terminal_ops::kill(&pty, &terminal_id).await
-        })
-    }
-
-    fn terminal_get_buffer(
-        &self,
-        terminal_id: String,
-        max_bytes: Option<i64>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let pty = self.pty.clone();
-        Box::pin(async move {
-            self.require_terminal_manager(&terminal_id, "terminal.getBuffer")
-                .await?;
-            terminal_ops::get_buffer(&pty, &terminal_id, max_bytes)
-        })
-    }
-
-    fn terminal_list(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let pty = self.pty.clone();
-        let boot_id = pty.daemon_boot_id().to_string();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "terminal.list")
-                .await?;
-            terminal_ops::list(&pty, &workspace_id, &boot_id)
-        })
-    }
-
-    fn terminal_read_output(
-        &self,
-        workspace_id: WorkspaceId,
-        terminal_id: String,
-        max_lines: Option<i64>,
-        paginate: Option<bool>,
-        page_token: Option<String>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let pty = self.pty.clone();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "terminal.readOutput")
-                .await?;
-            terminal_ops::read_output(
-                &pty,
-                &workspace_id,
-                &terminal_id,
-                max_lines,
-                paginate.unwrap_or(false),
-                page_token.as_ref(),
-            )
         })
     }
 
@@ -20276,8 +20118,14 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
-            let root =
-                file_ops::resolve_root(&store, &workspace_id, caller_agent_id.as_ref()).await;
+            self.refuse_if_retired(&workspace_id).await?;
+            let root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
             let result = file_ops::write(&root, &path, &content)?;
             // Attribution (monorepo#939): an agent's workspace-api `file.write`
             // must land on `tracked_changes` just like an ACP
@@ -20302,8 +20150,13 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            let root =
-                file_ops::resolve_root(&store, &workspace_id, caller_agent_id.as_ref()).await;
+            let root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
             // Containment checks and directory enumeration both touch the
             // filesystem, so keep the complete synchronous operation off the
             // async runtime. RPC dispatch tasks are detached from their client
@@ -20327,8 +20180,14 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
-            let root =
-                file_ops::resolve_root(&store, &workspace_id, caller_agent_id.as_ref()).await;
+            self.refuse_if_retired(&workspace_id).await?;
+            let root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
             let result = file_ops::delete(&root, &path)?;
             // Attribution (monorepo#939): agent-context deletes land on
             // `tracked_changes` like the ACP `file:changed` delete action does.
@@ -20349,8 +20208,14 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            let root =
-                file_ops::resolve_root(&store, &workspace_id, caller_agent_id.as_ref()).await;
+            self.refuse_if_retired(&workspace_id).await?;
+            let root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
             file_ops::mkdir(&root, &path)
         })
     }
@@ -20366,8 +20231,14 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
-            let root =
-                file_ops::resolve_root(&store, &workspace_id, caller_agent_id.as_ref()).await;
+            self.refuse_if_retired(&workspace_id).await?;
+            let root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
             let result = file_ops::rename(&root, &old_path, &new_path)?;
             // Attribution (monorepo#939): an agent-context file rename records
             // both sides (old path deleted, new path added), matching what the
@@ -20450,7 +20321,9 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            let root = file_ops::resolve_root(&store, &workspace_id, None).await;
+            let root =
+                file_ops::resolve_root(&store, &workspace_id, None, self.chief_cwd_root.as_deref())
+                    .await;
             tokio::task::spawn_blocking(move || file_ops::tree(&root, &path))
                 .await
                 .map_err(|e| Error::Internal(format!("file.tree task failed: {e}")))?
@@ -20465,7 +20338,9 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            let root = file_ops::resolve_root(&store, &workspace_id, None).await;
+            let root =
+                file_ops::resolve_root(&store, &workspace_id, None, self.chief_cwd_root.as_deref())
+                    .await;
             file_ops::exists(&root, &path)
         })
     }
@@ -20478,7 +20353,9 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
-            let root = file_ops::resolve_root(&store, &workspace_id, None).await;
+            let root =
+                file_ops::resolve_root(&store, &workspace_id, None, self.chief_cwd_root.as_deref())
+                    .await;
             file_ops::stat(&root, &path)
         })
     }
@@ -20494,6 +20371,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             let idempotency_key = attachment_upload::validate_idempotency_key(idempotency_key)?;
             let decoded;
             let source = match (&data, &source_path) {
@@ -20507,6 +20385,15 @@ impl WorkspaceApi for Services {
                     file_ops::AttachmentSource::Bytes(&decoded)
                 }
                 (None, Some(src)) => {
+                    // The source is an arbitrary host path, so this arm is a
+                    // host read: a workspace guest naming `~/.ssh/...` would
+                    // copy the host owner's files into the workspace and read
+                    // them back with `file.read`. Only callers with host
+                    // execution (owner, host members, local agents) may use
+                    // it; guests attach bytes through `data` or the chunked
+                    // upload.
+                    self.require_host_execution("file.placeAttachment sourcePath")
+                        .await?;
                     // Same-host FE fast path: copy a host-local file without
                     // routing its bytes through the wire (streamed by
                     // `fs::copy`, never buffered — the file may exceed the
@@ -20554,6 +20441,12 @@ impl WorkspaceApi for Services {
                     sha256: None,
                 },
             });
+            // Same fence + fresh retired check as the chunked commit: retire
+            // holds the fence from its row flip through the folder sweep, so
+            // placement (which creates `.intent/` dirs) can never recreate a
+            // swept checkout.
+            let _archive = self.archive_fence.acquire(&workspace_id).await;
+            self.refuse_if_retired(&workspace_id).await?;
             self.place_attachment_registered(
                 workspace_id,
                 &file_name,
@@ -20576,6 +20469,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             self.file_attachment_upload_begin_op(
                 workspace_id,
                 file_name,
@@ -20596,6 +20490,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_upload_member(&upload_id).await?;
+            self.refuse_upload_if_retired(&upload_id).await?;
             self.file_attachment_upload_chunk_op(upload_id, seq, data)
                 .await
         })
@@ -20607,6 +20502,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_upload_member(&upload_id).await?;
+            self.refuse_upload_if_retired(&upload_id).await?;
             self.file_attachment_upload_commit_op(upload_id).await
         })
     }
@@ -20646,7 +20542,7 @@ impl WorkspaceApi for Services {
                     }
                     other => other,
                 })?;
-            Ok(attachment_info_result(&store, &record).await)
+            Ok(attachment_info_result(&store, &record, self.chief_cwd_root.as_deref()).await)
         })
     }
 
@@ -20674,7 +20570,7 @@ impl WorkspaceApi for Services {
                     "unknown idempotency key: {key}"
                 )));
             };
-            Ok(attachment_info_result(&store, &record).await)
+            Ok(attachment_info_result(&store, &record, self.chief_cwd_root.as_deref()).await)
         })
     }
 
@@ -20704,23 +20600,38 @@ impl WorkspaceApi for Services {
                     "unknown attachment id: {attachment_id}"
                 )));
             }
-            // Source side: ALWAYS the canonical workspace root (attachments
-            // are placed there by `file.placeAttachment`; a sandbox clone
-            // does not carry post-clone attachments).
-            let canonical_root = file_ops::resolve_root(&store, &workspace_id, None).await;
+            // Source side: the workspace root (attachments are placed there
+            // by `file.placeAttachment`).
+            let canonical_root =
+                file_ops::resolve_root(&store, &workspace_id, None, self.chief_cwd_root.as_deref())
+                    .await;
             if canonical_root.is_empty() {
                 return Err(Error::Internal(
                     "workspace has no resolved filesystem root".to_string(),
                 ));
             }
-            // Destination side: the CALLER's working directory — the sandbox
-            // clone for CoW-sandboxed agents, else the canonical checkout
-            // (same session-derived resolution as other sandbox-aware
-            // bindings).
-            let dest_root =
-                file_ops::resolve_root(&store, &workspace_id, caller_agent_id.as_ref()).await;
+            // Destination side: the caller's working directory, the
+            // workspace checkout.
+            let dest_root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
             file_ops::get_attachment(&canonical_root, &dest_root, &record, dest_dir.as_deref())
         })
+    }
+
+    fn file_pull(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        from_agent_id: AgentId,
+        path: String,
+        to: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.file_pull_here(workspace_id, caller_agent_id, from_agent_id, path, to))
     }
 
     fn primitive_add_reference(
@@ -20731,8 +20642,6 @@ impl WorkspaceApi for Services {
         description: String,
         snapshot: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let store = self.store.clone();
-        let bus = self.event_bus.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let id = new_uuid();
@@ -20744,16 +20653,7 @@ impl WorkspaceApi for Services {
                 &description,
                 snapshot.as_deref(),
             );
-            append_primitive(
-                &store,
-                bus.as_ref(),
-                &workspace_id,
-                &note_id,
-                &primitive,
-                "reference",
-                &id,
-            )
-            .await
+            append_primitive(self, &workspace_id, &note_id, &primitive, "reference", &id).await
         })
     }
 
@@ -20765,8 +20665,6 @@ impl WorkspaceApi for Services {
         description: String,
         working_directory: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let store = self.store.clone();
-        let bus = self.event_bus.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let id = new_uuid();
@@ -20778,16 +20676,7 @@ impl WorkspaceApi for Services {
                 &description,
                 working_directory.as_deref(),
             );
-            append_primitive(
-                &store,
-                bus.as_ref(),
-                &workspace_id,
-                &note_id,
-                &primitive,
-                "cli",
-                &id,
-            )
-            .await
+            append_primitive(self, &workspace_id, &note_id, &primitive, "cli", &id).await
         })
     }
 
@@ -20799,23 +20688,12 @@ impl WorkspaceApi for Services {
         diff: String,
         description: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let store = self.store.clone();
-        let bus = self.event_bus.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let id = new_uuid();
             let created_at = now_iso();
             let primitive = primitive_ops::patch(&id, &created_at, &file_path, &diff, &description);
-            append_primitive(
-                &store,
-                bus.as_ref(),
-                &workspace_id,
-                &note_id,
-                &primitive,
-                "patch",
-                &id,
-            )
-            .await
+            append_primitive(self, &workspace_id, &note_id, &primitive, "patch", &id).await
         })
     }
 
@@ -20827,8 +20705,6 @@ impl WorkspaceApi for Services {
         goal: String,
         description: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let store = self.store.clone();
-        let bus = self.event_bus.clone();
         Box::pin(async move {
             // The write lands on `workspace_id`/`note_id`: that workspace is
             // the authorization scope; the referenced agent is checked too.
@@ -20840,8 +20716,7 @@ impl WorkspaceApi for Services {
             let primitive =
                 primitive_ops::agent_action(&id, &created_at, &agent_id, &goal, &description);
             append_primitive(
-                &store,
-                bus.as_ref(),
+                self,
                 &workspace_id,
                 &note_id,
                 &primitive,
@@ -20855,27 +20730,13 @@ impl WorkspaceApi for Services {
     fn cross_workspace_list_siblings(
         &self,
         workspace_id: WorkspaceId,
+        include_retired: bool,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let store = self.store.clone();
         Box::pin(async move {
-            self.require_member(&workspace_id).await?;
-            let current = match store.get_workspace(&workspace_id).await {
-                Ok(w) => w,
-                Err(Error::NotFound(_)) => {
-                    return Err(Error::Internal("Current workspace not found".to_string()));
-                }
-                Err(e) => return Err(e),
-            };
-            if !has_repository_identity(&current) {
-                return Err(Error::Internal(
-                    "Current workspace is not associated with a repository".to_string(),
-                ));
-            }
-            let mut all = store.list_workspaces(true).await?;
-            self.retain_member_workspaces(&mut all).await?;
-            let siblings: Vec<serde_json::Value> = all
+            let siblings: Vec<serde_json::Value> = self
+                .cross_workspace_siblings(&workspace_id, include_retired)
+                .await?
                 .into_iter()
-                .filter(|w| w.id != workspace_id && workspaces_share_repository(&current, w))
                 .map(|w| {
                     serde_json::json!({
                         "id": w.id,
@@ -20889,6 +20750,23 @@ impl WorkspaceApi for Services {
                 .collect();
             Ok(serde_json::Value::Array(siblings))
         })
+    }
+
+    fn cross_workspace_search(
+        &self,
+        workspace_id: WorkspaceId,
+        search: intent_core::CrossWorkspaceSearch,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.cross_workspace_search_op(workspace_id, search))
+    }
+
+    fn app_workspaces_search(
+        &self,
+        workspace_id: WorkspaceId,
+        search: intent_core::CrossWorkspaceSearch,
+        repository: Option<intent_core::RepoRef>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.app_workspaces_search_op(workspace_id, search, repository))
     }
 
     fn cross_workspace_list_notes(
@@ -20922,6 +20800,8 @@ impl WorkspaceApi for Services {
         workspace_id: WorkspaceId,
         target_workspace_id: WorkspaceId,
         note_id: NoteId,
+        window: intent_core::note_read_bounds::LineWindow,
+        bounded_default: bool,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         Box::pin(async move {
@@ -20938,379 +20818,257 @@ impl WorkspaceApi for Services {
                 }
                 Err(e) => return Err(e),
             };
-            let content = note.content;
-            let line_count = content.split('\n').count();
-            Ok(serde_json::json!({
+            let budget = if window.is_requested() || bounded_default {
+                intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES
+            } else {
+                usize::MAX
+            };
+            let page = intent_core::note_read_bounds::note_line_page(&note.content, window, budget)
+                .map_err(|e| Error::InvalidParams(e.to_string()))?;
+            let mut out = serde_json::json!({
                 "id": note.id,
                 "title": note.title,
-                "content": content,
-                "numberedContent": number_lines(&content),
+                "content": page.content,
+                "numberedContent": page.numbered_content,
                 "sourceWorkspaceId": target_workspace_id,
                 "sourceWorkspaceTitle": target.title,
                 "branch": target.branch,
-                "lineCount": line_count,
-            }))
-        })
-    }
-
-    fn script_list(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.list")
-                .await?;
-            mgr.list(&workspace_id).await
-        })
-    }
-
-    fn script_list_filtered(
-        &self,
-        workspace_id: WorkspaceId,
-        archive: intent_core::ScriptArchiveFilter,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.list")
-                .await?;
-            mgr.list_filtered(&workspace_id, archive).await
-        })
-    }
-
-    fn script_list_view(
-        &self,
-        workspace_id: WorkspaceId,
-        options: serde_json::Value,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.list")
-                .await?;
-            let options = intent_core::script_lists::ScriptListOptions::parse(&options, false)?;
-            if options.summary {
-                self.script_manager()
-                    .summary_page(&workspace_id, &options)
-                    .await
-            } else {
-                self.script_manager().list(&workspace_id).await
-            }
-        })
-    }
-    fn script_get(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.get")
-                .await?;
-            self.script_manager().get(&workspace_id, &script_id).await
-        })
-    }
-    fn script_monitor_list_view(
-        &self,
-        workspace_id: WorkspaceId,
-        agent_id: Option<AgentId>,
-        options: serde_json::Value,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_member(&workspace_id).await?;
-            let options = intent_core::script_lists::ScriptListOptions::parse(&options, true)?;
-            if options.summary {
-                self.store
-                    .script_summary_page(&workspace_id, agent_id.as_ref(), true, &options)
-                    .await
-            } else {
-                self.script_monitor_list(workspace_id, agent_id).await
-            }
-        })
-    }
-    fn script_monitor_get(
-        &self,
-        workspace_id: WorkspaceId,
-        monitor_id: String,
-        owner: Option<AgentId>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_member(&workspace_id).await?;
-            let row = self
-                .store
-                .script_monitor(&workspace_id, &monitor_id)
-                .await?;
-            if owner.is_some_and(|id| id != row.agent_id) {
-                return Err(Error::InvalidParams("unknown monitor ID".into()));
-            }
-            serde_json::to_value(row).map_err(|e| Error::Internal(e.to_string()))
-        })
-    }
-
-    fn script_archive(
-        &self,
-        workspace_id: WorkspaceId,
-        script_ids: Vec<String>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.archive")
-                .await?;
-            self.require_member(&workspace_id).await?;
-            mgr.archive(&workspace_id, script_ids, true).await
-        })
-    }
-
-    fn script_restore(
-        &self,
-        workspace_id: WorkspaceId,
-        script_ids: Vec<String>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.restore")
-                .await?;
-            self.require_member(&workspace_id).await?;
-            mgr.archive(&workspace_id, script_ids, false).await
-        })
-    }
-
-    fn script_create(
-        &self,
-        workspace_id: WorkspaceId,
-        params: ScriptCreateParams,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.create")
-                .await?;
-            // Script definitions have no workspace foreign key; refuse member
-            // creation for a missing workspace before persisting or registering.
-            self.require_member(&workspace_id).await?;
-            if capability::gated_collaborator_caller("script.create")?.is_some() {
-                if let Some(id) = params.script_id.as_deref() {
-                    if self
-                        .store
-                        .script_workspace(id)
-                        .await?
-                        .is_some_and(|actual| actual != workspace_id)
-                    {
-                        return Err(Error::NotFound(format!("script {id}")));
+                "lineCount": page.total_lines,
+            });
+            // A whole-note read keeps the original shape; a partial page
+            // says which lines it carries and where to read on.
+            if window.is_requested() || page.truncated() {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("startLine".into(), serde_json::json!(page.start_line));
+                    obj.insert("endLine".into(), serde_json::json!(page.end_line));
+                    obj.insert("truncated".into(), serde_json::json!(page.truncated()));
+                    obj.insert(
+                        "nextStartLine".into(),
+                        serde_json::json!(page.next_start_line()),
+                    );
+                    // A cut line resumes at a byte offset on the same line,
+                    // so following the cursor rebuilds the note exactly.
+                    obj.insert(
+                        "nextStartOffset".into(),
+                        serde_json::json!(page.next_start_offset()),
+                    );
+                    if page.start_offset > 0 {
+                        obj.insert("startOffset".into(), serde_json::json!(page.start_offset));
                     }
                 }
-                return mgr.create_in_workspace(workspace_id, params).await;
             }
-            mgr.create(workspace_id, params).await
+            Ok(out)
         })
     }
 
-    fn script_remove(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.remove")
-                .await?;
-            self.require_member(&workspace_id).await?;
-            if capability::gated_collaborator_caller("script.remove")?.is_some() {
-                return mgr.remove_in_workspace(&workspace_id, &script_id).await;
-            }
-            mgr.remove(&workspace_id, &script_id).await
-        })
+    feature_ports::port_forwarders! {
+        runtime {
+            fn script_list(&self, workspace_id: WorkspaceId)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_list;
+            fn script_list_filtered(
+                &self,
+                workspace_id: WorkspaceId,
+                archive: intent_core::ScriptArchiveFilter,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_list_filtered;
+            fn script_list_view(&self, workspace_id: WorkspaceId, options: serde_json::Value)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_list_view;
+            fn script_get(&self, workspace_id: WorkspaceId, script_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_get;
+            fn script_monitor_list_view(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: Option<AgentId>,
+                options: serde_json::Value,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_monitor_list_view;
+            fn script_monitor_get(
+                &self,
+                workspace_id: WorkspaceId,
+                monitor_id: String,
+                owner: Option<AgentId>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_monitor_get;
+            fn script_archive(&self, workspace_id: WorkspaceId, script_ids: Vec<String>)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_archive;
+            fn script_restore(&self, workspace_id: WorkspaceId, script_ids: Vec<String>)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_restore;
+            fn script_create(&self, workspace_id: WorkspaceId, params: ScriptCreateParams)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_create;
+            fn script_remove(&self, workspace_id: WorkspaceId, script_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_remove;
+            fn script_monitor(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: AgentId,
+                script_id: String,
+                options: serde_json::Value,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_monitor;
+            fn script_monitor_list(&self, workspace_id: WorkspaceId, agent_id: Option<AgentId>)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_monitor_list;
+            fn script_monitor_cancel(
+                &self,
+                workspace_id: WorkspaceId,
+                monitor_id: String,
+                owner: Option<AgentId>,
+                stop_run: bool,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_monitor_cancel;
+            fn script_start(&self, workspace_id: WorkspaceId, script_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_start;
+            fn script_start_monitor(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: AgentId,
+                script_id: String,
+                run_id: String,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_start_monitor;
+            fn script_stop(&self, workspace_id: WorkspaceId, script_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_stop;
+            fn script_restart(&self, workspace_id: WorkspaceId, script_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_restart;
+            fn script_output(
+                &self,
+                workspace_id: WorkspaceId,
+                script_id: String,
+                max_lines: Option<i64>,
+                paginate: Option<bool>,
+                page_token: Option<String>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_output;
+            fn script_status(&self, workspace_id: WorkspaceId, script_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => script_status;
+            fn script_machine_run(
+                &self,
+                workspace_id: WorkspaceId,
+                method: String,
+                params: serde_json::Value,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => machine_run_call;
+            fn script_run(
+                &self,
+                workspace_id: WorkspaceId,
+                script_id: String,
+                max_lines: Option<i64>,
+                timeout_seconds: Option<i64>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => script_run;
+            fn hook_schedule(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: AgentId,
+                params: serde_json::Value,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => hook_schedule;
+            fn hook_list(
+                &self,
+                workspace_id: WorkspaceId,
+                agent_id: Option<AgentId>,
+                include_retired: bool,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => hook_list;
+            fn hook_list_page(
+                &self,
+                workspace_id: WorkspaceId,
+                params: serde_json::Value,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => hook_list_page;
+            fn hook_get(&self, workspace_id: WorkspaceId, hook_id: intent_core::HookId)
+                -> BoxFuture<'_, Result<serde_json::Value>> => hook_get;
+            fn hook_cancel(
+                &self,
+                workspace_id: WorkspaceId,
+                hook_id: intent_core::HookId,
+                caller: Option<AgentId>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => hook_cancel;
+            fn hook_run_now(&self, workspace_id: WorkspaceId, hook_id: intent_core::HookId)
+                -> BoxFuture<'_, Result<serde_json::Value>> => hook_run_now;
+            fn terminal_create(
+                &self,
+                workspace_id: WorkspaceId,
+                cols: u16,
+                rows: u16,
+                cwd: Option<String>,
+                command: Option<String>,
+                env: Option<std::collections::BTreeMap<String, String>>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_create;
+            fn terminal_write(
+                &self,
+                terminal_id: String,
+                data: String,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_write;
+            fn terminal_resize(
+                &self,
+                terminal_id: String,
+                cols: u16,
+                rows: u16,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_resize;
+            fn terminal_kill(
+                &self,
+                terminal_id: String,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_kill;
+            fn terminal_get_buffer(
+                &self,
+                terminal_id: String,
+                max_bytes: Option<i64>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_get_buffer;
+            fn terminal_list(
+                &self,
+                workspace_id: WorkspaceId,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_list;
+            fn terminal_read_output(
+                &self,
+                workspace_id: WorkspaceId,
+                terminal_id: String,
+                max_lines: Option<i64>,
+                paginate: Option<bool>,
+                page_token: Option<String>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => terminal_read_output;
+            fn browser_list_tabs(
+                &self,
+                workspace_id: WorkspaceId,
+            ) -> BoxFuture<'_, Result<Vec<intent_core::BrowserTab>>> => browser_list_tabs;
+            fn browser_upsert_tab(
+                &self,
+                host: ClientId,
+                tab: intent_core::BrowserTabInput,
+            ) -> BoxFuture<'_, Result<intent_core::BrowserTab>> => browser_upsert_tab;
+            fn browser_remove_tab(
+                &self,
+                host: ClientId,
+                tab_id: String,
+            ) -> BoxFuture<'_, Result<()>> => browser_remove_tab;
+            fn browser_sync_tabs(
+                &self,
+                host: ClientId,
+                tabs: Vec<intent_core::BrowserTabInput>,
+            ) -> BoxFuture<'_, Result<Vec<String>>> => browser_sync_tabs;
+            fn browser_exec(
+                &self,
+                workspace_id: WorkspaceId,
+                actions: Vec<serde_json::Value>,
+                tab_id: Option<String>,
+                agent_id: Option<AgentId>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => browser_exec;
+            fn browser_navigate_tab(
+                &self,
+                tab_id: String,
+                url: String,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => browser_navigate_tab;
+            fn browser_close_tab(
+                &self,
+                tab_id: String,
+                force: bool,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => browser_close_tab;
+        }
     }
 
-    fn script_monitor(
+    fn list_workspaces(
         &self,
-        workspace_id: WorkspaceId,
-        agent_id: AgentId,
-        script_id: String,
-        options: serde_json::Value,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            let _admission = self.workspace_mutations.enter(&workspace_id)?;
-            self.require_member(&workspace_id).await?;
-            let _archive = self.archive_fence.acquire(&workspace_id).await;
-            let retirement = self.agent_retirement_gates.for_agent(&agent_id);
-            let _retirement = retirement.lock().await;
-            self.script_manager()
-                .monitor(&workspace_id, &agent_id, &script_id, options)
-                .await
-        })
-    }
-    fn script_monitor_list(
-        &self,
-        workspace_id: WorkspaceId,
-        agent_id: Option<AgentId>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_member(&workspace_id).await?;
-            Ok(
-                serde_json::json!({"monitors":self.store.script_monitors(&workspace_id,agent_id.as_ref()).await?}),
-            )
-        })
-    }
-    fn script_monitor_cancel(
-        &self,
-        workspace_id: WorkspaceId,
-        monitor_id: String,
-        owner: Option<AgentId>,
-        stop_run: bool,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.stop")
-                .await?;
-            self.require_member(&workspace_id).await?;
-            self.script_manager()
-                .cancel_monitor(&workspace_id, &monitor_id, owner.as_ref(), stop_run)
-                .await
-        })
-    }
-
-    fn script_start(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.start")
-                .await?;
-            mgr.start(&workspace_id, &script_id).await
-        })
-    }
-
-    fn script_stop(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.stop")
-                .await?;
-            mgr.stop(&workspace_id, &script_id).await
-        })
-    }
-
-    fn script_restart(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.restart")
-                .await?;
-            mgr.restart(&workspace_id, &script_id).await
-        })
-    }
-
-    fn script_output(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-        max_lines: Option<i64>,
-        paginate: Option<bool>,
-        page_token: Option<String>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.output")
-                .await?;
-            mgr.ensure_known(&workspace_id, &script_id).await?;
-            mgr.output(
-                &workspace_id,
-                &script_id,
-                max_lines,
-                paginate.unwrap_or(false),
-                page_token.as_ref(),
-            )
-            .await
-        })
-    }
-
-    fn script_status(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.status")
-                .await?;
-            mgr.ensure_known(&workspace_id, &script_id).await?;
-            mgr.status(&workspace_id, &script_id)
-        })
-    }
-
-    fn script_run(
-        &self,
-        workspace_id: WorkspaceId,
-        script_id: String,
-        max_lines: Option<i64>,
-        timeout_seconds: Option<i64>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let mgr = self.script_manager();
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "script.run")
-                .await?;
-            mgr.run(&workspace_id, &script_id, max_lines, timeout_seconds)
-                .await
-        })
-    }
-
-    fn list_workspaces(&self, include_archived: bool) -> BoxFuture<'_, Result<Vec<Workspace>>> {
+        filter: intent_core::WorkspaceListFilter,
+    ) -> BoxFuture<'_, Result<Vec<Workspace>>> {
         let store = self.store.clone();
         let this = self.clone();
         Box::pin(async move {
-            let mut list = store.list_workspaces(include_archived).await?;
-            // Membership filter (multiplayer w3) before any enrichment, so a
-            // collaborator's rows never cost more than what it can see.
-            this.retain_member_workspaces(&mut list).await?;
-            // `activity` is derived from live agent state, never persisted (§9.9);
-            // the card aggregates are computed fresh on the emit path (§9.1).
-            // Every store-backed aggregate is fetched once for the requested ids
-            // and joined below in store order; no per-workspace store futures.
-            let started = std::time::Instant::now();
-            let count = list.len();
-            let workspace_ids: Vec<_> = list.iter().map(|ws| ws.id.clone()).collect();
-            let snapshot = this
-                .workspace_aggregate_snapshot(&workspace_ids, include_archived)
-                .await;
-            for ws in &mut list {
-                this.enrich_workspace_from_snapshot(ws, &snapshot, true)
-                    .await;
-            }
-            tracing::debug!(
-                workspaces = count,
-                total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "workspace.list: aggregate enrichment"
-            );
-            // Emit-path PR merge: fold git-root + monitor PRs into each
-            // row's `pullRequests`. Runs after enrichment: the displayStatus
-            // derivation already folded the git-root PRs and the monitor
-            // signals with the same per-URL priority (and canonicalized the
-            // row's own `activePullRequest` / `pullRequests` copies to the
-            // same lifecycle), so it must not see them a second time via the
-            // merged `pullRequests`. The git-root PRs move out of the
-            // snapshot — the list's one bulk git-root read serves both the
-            // derivation and the wire merge.
-            this.merge_external_pull_requests(&mut list, include_archived, snapshot.git_root_prs)
-                .await;
-            // List-frame slimming (monorepo#3041): the final pass, after
-            // enrichment and the PR merge, so base rows served on the panic
-            // degradation path above (still carrying persisted `tokenUsage` /
-            // `setupScript`) and externally merged PR entries are slimmed
-            // alike. `workspace.get` keeps every field for detail reads.
-            for ws in &mut list {
-                ws.slim_for_list();
-            }
-            // Membership summary (multiplayer w1): one SQL query for the
-            // whole list, relative to the request's bound caller.
-            this.attach_workspace_memberships(&mut list).await;
+            let mut list = store.list_workspaces(filter).await?;
+            this.finish_workspace_list(&mut list, filter, true).await?;
             Ok(list)
         })
     }
 
     fn list_workspaces_lite(
         &self,
-        include_archived: bool,
+        filter: intent_core::WorkspaceListFilter,
     ) -> BoxFuture<'_, Result<Vec<Workspace>>> {
         let store = self.store.clone();
         let this = self.clone();
@@ -21322,43 +21080,87 @@ impl WorkspaceApi for Services {
             // replies until the FE 30s timeout). The snapshot must still be
             // self-sufficient for client status rendering, so each row carries
             // `taskStats` (counting query, no note-body hydration),
-            // `displayStatus` (same derivation as the enriched path), and
-            // `cowSupported` (lifetime-cached probe, effectively free).
-            let mut list = store.list_workspaces(include_archived).await?;
-            this.retain_member_workspaces(&mut list).await?;
-            let workspace_ids: Vec<_> = list.iter().map(|ws| ws.id.clone()).collect();
-            let snapshot = this
-                .workspace_aggregate_snapshot(&workspace_ids, include_archived)
-                .await;
-            for ws in &mut list {
-                this.enrich_workspace_from_snapshot(ws, &snapshot, false)
-                    .await;
-            }
-            // Emit-path PR merge, same as the full list path: the seq-0
-            // snapshot must carry the same `pullRequests` a later
-            // `workspace.list` would (and, like there, the displayStatus
-            // above already folded the git-root PRs, whose one bulk read
-            // now moves out of the snapshot into the merge).
-            this.merge_external_pull_requests(&mut list, include_archived, snapshot.git_root_prs)
-                .await;
-            // Same final slimming pass as the full list path (monorepo#3041).
-            for ws in &mut list {
-                ws.slim_for_list();
-            }
-            this.attach_workspace_memberships(&mut list).await;
+            // and `displayStatus` (same derivation as the enriched path).
+            let mut list = store.list_workspaces(filter).await?;
+            this.finish_workspace_list(&mut list, filter, false).await?;
             Ok(list)
+        })
+    }
+
+    fn list_workspaces_page(
+        &self,
+        filter: intent_core::WorkspaceListFilter,
+        lite: bool,
+        limit: Option<i64>,
+        next_token: Option<String>,
+    ) -> BoxFuture<'_, Result<intent_core::WorkspacePage>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let limit = crate::pagination::clamp_page_limit(
+                limit,
+                intent_core::WORKSPACE_LIST_DEFAULT_LIMIT,
+                intent_core::WORKSPACE_LIST_MAX_LIMIT,
+            );
+            // Lite (snapshot) and enriched pages share one scope, so a
+            // snapshot's token continues through `workspace.list`.
+            let scope = serde_json::json!([
+                "workspace.list",
+                filter.include_archived,
+                filter.include_retired
+            ]);
+            let after = next_token
+                .as_deref()
+                .map(|token| crate::pagination::decode_keyset_token(token, &scope))
+                .transpose()?;
+            // One row past the page tells whether more rows follow.
+            let mut list = this
+                .store
+                .list_workspaces_page(
+                    filter,
+                    after.as_ref().map(|(c, i)| (c.as_str(), i.as_str())),
+                    limit + 1,
+                )
+                .await?;
+            let has_more = list.len() > limit;
+            list.truncate(limit);
+            let last_scanned = list
+                .last()
+                .map(|ws| crate::pagination::encode_keyset_token(&scope, &ws.created_at, &ws.id.0));
+            this.finish_workspace_list(&mut list, filter, !lite).await?;
+            let kept = crate::pagination::fit_rows_to_budget(
+                &list,
+                intent_core::WORKSPACE_LIST_BUDGET_BYTES,
+            );
+            let next_token = if kept < list.len() {
+                list.truncate(kept);
+                list.last().map(|ws| {
+                    crate::pagination::encode_keyset_token(&scope, &ws.created_at, &ws.id.0)
+                })
+            } else if has_more {
+                last_scanned
+            } else {
+                None
+            };
+            Ok(intent_core::WorkspacePage {
+                workspaces: list,
+                next_token,
+            })
         })
     }
 
     fn find_workspaces_by_pull_request(
         &self,
         url: String,
+        include_retired: bool,
     ) -> BoxFuture<'_, Result<Vec<intent_core::PullRequestWorkspace>>> {
         let this = self.clone();
         Box::pin(async move {
             let key = intent_core::pull_request_key(&url)
                 .ok_or_else(|| Error::InvalidParams("url is not a pull-request URL".to_string()))?;
-            let mut rows = this.store.list_pull_request_workspaces(&key).await?;
+            let mut rows = this
+                .store
+                .list_pull_request_workspaces(&key, include_retired)
+                .await?;
             // Same membership narrowing as `workspace.list` (§5.48).
             if let Some(visible) = this.visible_workspace_ids().await? {
                 rows.retain(|row| visible.contains(&row.id));
@@ -21369,6 +21171,32 @@ impl WorkspaceApi for Services {
 
     fn workspace_setup_status(&self, id: &WorkspaceId) -> WorkspaceSetupStatus {
         self.workspace_setup_states.get(id)
+    }
+
+    fn workspace_setup_status_resolved(
+        &self,
+        id: WorkspaceId,
+    ) -> BoxFuture<'_, WorkspaceSetupStatus> {
+        Box::pin(async move {
+            let live = self.workspace_setup_states.get(&id);
+            if live.state != WorkspaceSetupState::Unknown {
+                return live;
+            }
+            let latest = |event_type| self.store.events_by_type(&id, event_type, 1);
+            let (started, completed) = match tokio::try_join!(
+                latest(WORKSPACE_SETUP_STARTED),
+                latest(WORKSPACE_SETUP_COMPLETED)
+            ) {
+                Ok((s, c)) => (s.into_iter().next(), c.into_iter().next()),
+                Err(e) => {
+                    tracing::warn!(error = %e, workspace = %id, "setup status: event lookup failed");
+                    return live;
+                }
+            };
+            // Not cached: the live map also drives the turn-start setup
+            // notice, which must not fire for a run from a past lifetime.
+            setup_status_from_events(started.as_ref(), completed.as_ref()).unwrap_or(live)
+        })
     }
 
     fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Workspace>> {
@@ -21417,6 +21245,11 @@ impl WorkspaceApi for Services {
             Self::merge_workspace_external_pull_requests(&mut ws, external);
             // Membership summary (multiplayer w1), relative to the caller.
             this.attach_workspace_membership(&mut ws).await;
+            // A detail read adds the home's checkout and setup output
+            // (nodes.md "Opening the home").
+            if let Some(home) = ws.home.as_deref_mut() {
+                this.home_setups.attach(&id, home, true);
+            }
             Ok(ws)
         })
     }
@@ -21435,115 +21268,47 @@ impl WorkspaceApi for Services {
         })
     }
 
-    fn workspace_transfer_plan(
-        &self,
-        id: WorkspaceId,
-    ) -> BoxFuture<'_, Result<intent_core::transfer::TransferPlan>> {
-        Box::pin(async move {
-            self.require_workspace_manager(&id, "workspace.transferPlan")
-                .await?;
-            self.workspace_transfer_plan_op(id).await
-        })
-    }
-
-    fn workspace_import_begin(
-        &self,
-        manifest: serde_json::Value,
-        archive_size_bytes: u64,
-        archive_sha256: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_host_execution("workspace.importBegin").await?;
-            self.workspace_import_begin_op(manifest, archive_size_bytes, archive_sha256)
-                .await
-        })
-    }
-
-    fn workspace_import_chunk(
-        &self,
-        import_id: String,
-        seq: u64,
-        data: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_import_actor(&import_id, "workspace.importChunk")
-                .await?;
-            self.workspace_import_chunk_op(import_id, seq, data).await
-        })
-    }
-
-    fn workspace_import_commit(
-        &self,
-        import_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_import_actor(&import_id, "workspace.importCommit")
-                .await?;
-            self.workspace_import_commit_op(import_id).await
-        })
-    }
-
-    fn workspace_import_abort(
-        &self,
-        import_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_import_actor(&import_id, "workspace.importAbort")
-                .await?;
-            self.workspace_import_abort_op(import_id).await
-        })
-    }
-
-    fn workspace_export_start(&self, id: WorkspaceId) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_workspace_manager(&id, "workspace.export.start")
-                .await?;
-            self.workspace_export_start_op(id).await
-        })
-    }
-
-    fn workspace_export_read(
-        &self,
-        export_id: String,
-        seq: u64,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_export_actor(&export_id, "workspace.export.read")
-                .await?;
-            self.workspace_export_read_op(export_id, seq).await
-        })
-    }
-
-    fn workspace_export_finalize(
-        &self,
-        export_id: String,
-        archive_source: bool,
-        final_status_message: Option<String>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_export_actor(&export_id, "workspace.export.finalize")
-                .await?;
-            self.workspace_export_finalize_op(export_id, archive_source, final_status_message)
-                .await
-        })
-    }
-
-    fn workspace_export_abort(
-        &self,
-        export_id: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_export_actor(&export_id, "workspace.export.abort")
-                .await?;
-            self.workspace_export_abort_op(export_id).await
-        })
+    feature_ports::port_forwarders! {
+        transfer {
+            fn workspace_transfer_plan(&self, id: WorkspaceId)
+                -> BoxFuture<'_, Result<intent_core::transfer::TransferPlan>> => transfer_plan;
+            fn workspace_import_begin(
+                &self,
+                manifest: serde_json::Value,
+                archive_size_bytes: u64,
+                archive_sha256: String,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => import_begin;
+            fn workspace_import_chunk(&self, import_id: String, seq: u64, data: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => import_chunk;
+            fn workspace_import_commit(&self, import_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => import_commit;
+            fn workspace_import_abort(&self, import_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => import_abort;
+            fn workspace_export_start(&self, id: WorkspaceId)
+                -> BoxFuture<'_, Result<serde_json::Value>> => export_start;
+            fn workspace_export_read(&self, export_id: String, seq: u64)
+                -> BoxFuture<'_, Result<serde_json::Value>> => export_read;
+            fn workspace_export_finalize(
+                &self,
+                export_id: String,
+                archive_source: bool,
+                final_status_message: Option<String>,
+            ) -> BoxFuture<'_, Result<serde_json::Value>> => export_finalize;
+            fn workspace_export_abort(&self, export_id: String)
+                -> BoxFuture<'_, Result<serde_json::Value>> => export_abort;
+        }
     }
 
     fn create_workspace(
         &self,
-        input: WorkspaceCreate,
+        mut input: WorkspaceCreate,
         idempotency_key: Option<String>,
     ) -> BoxFuture<'_, Result<WorkspaceCreateResult>> {
+        // Plain-folder request shape (§5.1): refused before the native
+        // checkout preparation or any other step can run.
+        if let Err(e) = plain_folder::validate_create_shape(&input) {
+            return Box::pin(async move { Err(e) });
+        }
         let native_checkout = repository_native_wire::checkout::create::prepare(self, &input);
         let store = self.store.clone();
         let worktree_locks = self.worktree_locks.clone();
@@ -21551,7 +21316,6 @@ impl WorkspaceApi for Services {
         let bus = self.event_bus.clone();
         let services = self.clone();
         let settings_branch_prefix = settings::branch_prefix(&self.effective_settings());
-        let cow_isolation = self.effective_settings().workspace.cow_isolation;
         let worktrees_location = settings::worktrees_location(&self.effective_settings());
         // Mirror-at-creation seed for the per-workspace auto-commit override
         // (spec Diagnosis §3b): the new row persists the global `git.autoCommit`
@@ -21564,16 +21328,35 @@ impl WorkspaceApi for Services {
             .as_deref()
             .and_then(|r| r.origin("workspaces.root"))
             == Some(SettingOrigin::Flag);
+        // Runs close to the debug stack limit: its size is budgeted by
+        // `src/tests/workspace_create_future_size.rs` (intent-hq/intent#6741).
         self.execution_call(async move {
+            // Large awaits on this path go through `boxed_await`: debug poll
+            // frames hold every inline awaited future twice, and this path
+            // already nests under deep transport frames (see
+            // `crate::stack_frame`; guard: `tests/workspace_create_stack.rs`).
             let native_checkout = native_checkout.await?;
+            // The caller's key, before any native-checkout derivation: a
+            // proposal origin is bound to the key its card carries.
+            let requested_key = idempotency_key.clone();
             let idempotency_key = match &native_checkout {
-                Some(checkout) => { checkout.current().await?; checkout.idempotency_key(idempotency_key) }
+                Some(checkout) => {
+                    boxed_await(|| checkout.current()).await?;
+                    checkout.idempotency_key(idempotency_key)
+                }
                 None => idempotency_key,
             };
             // Creation is host-wide and must also work before any workspace exists.
-            services
-                .require_workspace_creator("workspace.create")
-                .await?;
+            boxed_await(|| services.require_workspace_creator("workspace.create")).await?;
+            // Proposal origin (PROTOCOL §5.1, intent-hq/intent#8086): shape
+            // `-32602`s here, before any side effect; resolved after success.
+            // Boxed like the create op below: inlining these futures grows
+            // the create future enough to overflow the default stack in
+            // debug builds.
+            let proposal_origin = boxed_await(|| {
+                services.prepare_create_proposal_origin(&mut input, requested_key.as_deref())
+            })
+            .await?;
             // Clone fields for logging (input moves into the closure below).
             let execution_origin = input.github_url.clone();
             let log_repo_path = input.repository_path.clone();
@@ -21604,8 +21387,12 @@ impl WorkspaceApi for Services {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let wrapper_bus = bus.clone();
+            // Set when the create op actually runs, so an idempotent replay
+            // (stored result, op skipped) is distinguishable afterwards.
+            let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let executed_op = executed.clone();
             let inflight = services.idempotency_inflight.clone();
-            let result = with_idempotency(
+            let result = boxed_await(|| with_idempotency(
                 &inflight,
                 &store,
                 "",
@@ -21615,6 +21402,7 @@ impl WorkspaceApi for Services {
                 // replay and execution scopes. Its initial-message persistence
                 // path otherwise exhausts the default stack in debug builds.
                 move || Box::pin(async move {
+                    executed_op.store(true, std::sync::atomic::Ordering::Relaxed);
                     let store = op_store;
                     let now = now_iso();
                     let mut input = input;
@@ -21637,6 +21425,28 @@ impl WorkspaceApi for Services {
                     if let Some(p) = input.clone_path.as_deref() {
                         input.clone_path = Some(intent_core::expand_tilde_string(p));
                     }
+                    // Plain-folder path (§5.1 "Plain-folder workspaces"):
+                    // read-only classification against the workspaces root
+                    // and any configured worktrees location, before any side
+                    // effect. A new folder is created only right before the
+                    // row insert.
+                    let plain_target = if plain_folder::requested(&input) {
+                        let mut roots = vec![workspaces_root
+                            .clone()
+                            .unwrap_or_else(default_workspaces_root)];
+                        let location = worktrees_location.trim();
+                        if !location.is_empty() {
+                            roots.push(PathBuf::from(intent_core::expand_tilde_string(location)));
+                        }
+                        let path = input.repository_path.as_deref().map(PathBuf::from).ok_or_else(|| {
+                            Error::PlainFolderInvalidParams(
+                                "repositoryPath is required when plainFolder is true".into(),
+                            )
+                        })?;
+                        Some(plain_folder::resolve_target(&path, &roots)?)
+                    } else {
+                        None
+                    };
                     // Unified provisioning progress (PROTOCOL §5.1): a
                     // client-supplied `progressId` arms a per-create reporter
                     // that echoes the id on every `git:clone:*` frame,
@@ -21669,7 +21479,7 @@ impl WorkspaceApi for Services {
                     // carries no workspace identity — the planner never reads
                     // it — so the id derived below goes straight to the
                     // persist half as an argument.
-                    let planned_initial_agent = match input.initial_agent.take() {
+                    let mut planned_initial_agent = match input.initial_agent.take() {
                         Some(agent) => {
                             let prompt = agent
                                 .prompt
@@ -21747,6 +21557,7 @@ impl WorkspaceApi for Services {
                                 // foreground agent (top-level wins over any
                                 // metadata.isBackground copy).
                                 is_background: Some(false),
+                                placement: agent.placement,
                                 ..Default::default()
                             };
                             // Project-tier root for the plan's failing
@@ -21768,8 +21579,8 @@ impl WorkspaceApi for Services {
                             // the insert, right before persist. The workspace
                             // id is derived after the plan and handed to the
                             // persist half directly.
-                            let plan = services
-                                .plan_agent_create(
+                            let plan = boxed_await(|| {
+                                services.plan_agent_create(
                                     "workspace.create",
                                     nonempty_owned(agent.name),
                                     nonempty_owned(agent.model),
@@ -21781,11 +21592,54 @@ impl WorkspaceApi for Services {
                                     spec_wp,
                                     crate::agent_ops::CreateModelSource::Caller,
                                 )
-                                .await?;
+                            })
+                            .await?;
+                            let mut plan = plan;
+                            // A placed initial agent (§5.1, nodes.md): the
+                            // placement, remote compatibility and machine
+                            // choice are checked here, before any workspace
+                            // effect; the start commit is pinned once the
+                            // workspace commits.
+                            if plan.placement.is_some() {
+                                if input.plain_folder == Some(true) {
+                                    return Err(Error::InvalidParams(
+                                        "initialAgent.placement: remote agents need a workspace with a git repository to start from".into(),
+                                    ));
+                                }
+                                boxed_await(|| services.admit_remote_initial_agent(&mut plan))
+                                    .await?;
+                            } else if input.plain_folder == Some(true) {
+                                // A plain folder cannot start anywhere else.
+                                services.refuse_in_orchestrator_mode(
+                                    "an initial agent in a plain folder",
+                                )?;
+                            } else {
+                                // No placement: walk the ordered machine
+                                // list (nodes.md "Ordered machine list").
+                                boxed_await(|| services.admit_remote_initial_agent(&mut plan))
+                                    .await?;
+                            }
                             Some((plan, prompt, image_blocks))
                         }
                         None => None,
                     };
+                    // On an orchestrator the workspace's files live on its
+                    // home (nodes.md "Workspace homes"): chosen here, before
+                    // any workspace effect, so no machine fails the create.
+                    let home = boxed_await(|| {
+                        services.choose_workspace_home(
+                            input.plain_folder == Some(true),
+                            planned_initial_agent
+                                .as_ref()
+                                .and_then(|(plan, _, _)| plan.remote.as_ref()),
+                        )
+                    })
+                    .await?;
+                    if let (Some(home), Some((plan, _, _))) =
+                        (home.as_deref(), planned_initial_agent.as_mut())
+                    {
+                        crate::remote_machine_ops::share_new_cloud_home(home, plan);
+                    }
                     // Kept alongside the resolved parent below: the known-repo
                     // registration hook checks BOTH roots (a configured
                     // `worktreesLocation` may differ from the boot root, and a
@@ -21793,6 +21647,8 @@ impl WorkspaceApi for Services {
                     let boot_root = workspaces_root
                         .clone()
                         .unwrap_or_else(default_workspaces_root);
+                    // No directory is ever created inside a plain folder (§5.1).
+                    refuse_parent_in_plain_folder(&store, workspaces_root.as_deref(), workspaces_root_pinned, &worktrees_location).await?;
                     let workspaces_root = resolve_workspaces_parent(
                         workspaces_root,
                         workspaces_root_pinned,
@@ -21805,16 +21661,18 @@ impl WorkspaceApi for Services {
                     // tombstone, or leftover directory) so the on-disk
                     // directory reflects intent and deleted ids are never
                     // recycled.
-                    let id = derive_workspace_id(
-                        &store,
-                        planned_initial_agent
-                            .as_ref()
-                            .and_then(|(_, prompt, _)| prompt.as_deref()),
-                        &workspaces_root,
-                    )
+                    let id = boxed_await(|| {
+                        derive_workspace_id(
+                            &store,
+                            planned_initial_agent
+                                .as_ref()
+                                .and_then(|(_, prompt, _)| prompt.as_deref()),
+                            &workspaces_root,
+                        )
+                    })
                     .await;
                     if let Some(checkout) = &native_checkout {
-                        checkout.current().await?;
+                        boxed_await(|| checkout.current()).await?;
                         checkout.configure(&mut input, &workspaces_root, &id)?;
                     }
                     let progress = progress_id.and_then(|pid| {
@@ -21828,9 +21686,8 @@ impl WorkspaceApi for Services {
                     });
                     if let Some(reporter) = progress.clone() {
                         *progress_slot_op.lock().unwrap() = Some(reporter.clone());
-                        reporter
-                            .milestone("starting", 0, "Preparing workspace...")
-                            .await;
+                        boxed_await(|| reporter.milestone("starting", 0, "Preparing workspace..."))
+                        .await;
                     }
                     // Clone orchestration (PROTOCOL §5.1): when `githubUrl` is
                     // set and `repositoryPath` is not already a local git
@@ -21918,34 +21775,39 @@ impl WorkspaceApi for Services {
                                 // the exactly-one done).
                                 match progress.as_deref() {
                                     Some(reporter) => {
-                                        reporter
-                                            .milestone(
+                                        boxed_await(|| {
+                                            reporter.milestone(
                                                 "cache",
                                                 5,
                                                 "Preparing repository cache...",
                                             )
-                                            .await;
+                                        })
+                                        .await;
                                     }
                                     None => {
-                                        clone_ops::publish(
-                                            &bus_ref,
-                                            &id,
-                                            clone_ops::progress_event(
+                                        boxed_await(|| {
+                                            clone_ops::publish(
+                                                &bus_ref,
                                                 &id,
-                                                &request_id,
-                                                "starting",
-                                                0,
-                                                "Preparing repository cache...",
-                                                None,
-                                            ),
-                                        )
+                                                clone_ops::progress_event(
+                                                    &id,
+                                                    &request_id,
+                                                    "starting",
+                                                    0,
+                                                    "Preparing repository cache...",
+                                                    None,
+                                                ),
+                                            )
+                                        })
                                         .await;
                                     }
                                 }
-                                let token = github_git_token_for_url(
-                                    services.settings_registry.as_deref(),
-                                    url,
-                                )
+                                let token = boxed_await(|| {
+                                    github_git_token_for_url(
+                                        services.settings_registry.as_deref(),
+                                        url,
+                                    )
+                                })
                                 .await;
                                 let cache_root =
                                     intent_git::repo_cache::cache_root_for(&workspaces_root);
@@ -21964,14 +21826,16 @@ impl WorkspaceApi for Services {
                                     None => (None, None),
                                 };
                                 let ensure_result =
-                                    intent_git::repo_cache::ensure_cached_repo_with_progress(
-                                        &cache_root,
-                                        url,
-                                        &owner,
-                                        &name,
-                                        token.as_deref(),
-                                        ensure_progress,
-                                    )
+                                    boxed_await(|| {
+                                        intent_git::repo_cache::ensure_cached_repo_with_progress(
+                                            &cache_root,
+                                            url,
+                                            &owner,
+                                            &name,
+                                            token.as_deref(),
+                                            ensure_progress,
+                                        )
+                                    })
                                     .await;
                                 if let Some(pump) = ensure_pump {
                                     // Bounded: on the ensure's timeout path a
@@ -22009,18 +21873,20 @@ impl WorkspaceApi for Services {
                                         // terminal done to the wrapper (which
                                         // sees this same CloneFailed error).
                                         if progress.is_none() {
-                                            clone_ops::publish(
-                                                &bus_ref,
-                                                &id,
-                                                clone_ops::done_event(
+                                            boxed_await(|| {
+                                                clone_ops::publish(
+                                                    &bus_ref,
                                                     &id,
-                                                    &request_id,
-                                                    false,
-                                                    Some(&detail),
-                                                    error_code,
-                                                    None,
-                                                ),
-                                            )
+                                                    clone_ops::done_event(
+                                                        &id,
+                                                        &request_id,
+                                                        false,
+                                                        Some(&detail),
+                                                        error_code,
+                                                        None,
+                                                    ),
+                                                )
+                                            })
                                             .await;
                                         }
                                         return Err(Error::CloneFailed {
@@ -22030,39 +21896,44 @@ impl WorkspaceApi for Services {
                                     }
                                 };
                                 if let Some(reporter) = progress.as_deref() {
-                                    reporter
-                                        .milestone(
+                                    boxed_await(|| {
+                                        reporter.milestone(
                                             "cache",
                                             create_progress::CLONE_SEGMENT_END,
                                             "Repository cache ready",
                                         )
-                                        .await;
-                                } else {
-                                    clone_ops::publish(
-                                        &bus_ref,
-                                        &id,
-                                        clone_ops::progress_event(
-                                            &id,
-                                            &request_id,
-                                            "checkout",
-                                            90,
-                                            "Repository cache ready",
-                                            None,
-                                        ),
-                                    )
+                                    })
                                     .await;
-                                    clone_ops::publish(
-                                        &bus_ref,
-                                        &id,
-                                        clone_ops::done_event(
+                                } else {
+                                    boxed_await(|| {
+                                        clone_ops::publish(
+                                            &bus_ref,
                                             &id,
-                                            &request_id,
-                                            true,
-                                            None,
-                                            None,
-                                            None,
-                                        ),
-                                    )
+                                            clone_ops::progress_event(
+                                                &id,
+                                                &request_id,
+                                                "checkout",
+                                                90,
+                                                "Repository cache ready",
+                                                None,
+                                            ),
+                                        )
+                                    })
+                                    .await;
+                                    boxed_await(|| {
+                                        clone_ops::publish(
+                                            &bus_ref,
+                                            &id,
+                                            clone_ops::done_event(
+                                                &id,
+                                                &request_id,
+                                                true,
+                                                None,
+                                                None,
+                                                None,
+                                            ),
+                                        )
+                                    })
                                     .await;
                                 }
                                 // Persisted owner/name carry GitHub identity
@@ -22132,10 +22003,12 @@ impl WorkspaceApi for Services {
                             // non-GitHub URLs skip resolution entirely; the
                             // value travels to the child via the environment
                             // only and is never logged.
-                            let token = github_git_token_for_url(
-                                services.settings_registry.as_deref(),
-                                url,
-                            )
+                            let token = boxed_await(|| {
+                                github_git_token_for_url(
+                                    services.settings_registry.as_deref(),
+                                    url,
+                                )
+                            })
                             .await;
                             // Clone failures surface as a typed error carrying
                             // the sanitized stderr tail so clients can show the
@@ -22144,18 +22017,20 @@ impl WorkspaceApi for Services {
                             // streamed `git:clone:done.errorCode` — with `None`
                             // (spawn/wait failures) mapping to the `clone-failed`
                             // catch-all (PROTOCOL §9.1).
-                            clone_ops::perform_clone(clone_ops::CloneJob {
-                                request_id,
-                                workspace_id: Some(id.clone()),
-                                url: url.to_string(),
-                                target_path: target.clone(),
-                                token,
-                                bus: bus_ref,
-                                progress: progress.clone(),
-                                // Workspace checkouts should land with
-                                // populated submodules, like the cache
-                                // hydration path (decision 2026-08-10).
-                                recurse_submodules: true,
+                            boxed_await(|| {
+                                clone_ops::perform_clone(clone_ops::CloneJob {
+                                    request_id,
+                                    workspace_id: Some(id.clone()),
+                                    url: url.to_string(),
+                                    target_path: target.clone(),
+                                    token,
+                                    bus: bus_ref,
+                                    progress: progress.clone(),
+                                    // Workspace checkouts should land with
+                                    // populated submodules, like the cache
+                                    // hydration path (decision 2026-08-10).
+                                    recurse_submodules: true,
+                                })
                             })
                             .await
                             .map_err(|failure| Error::CloneFailed {
@@ -22206,7 +22081,7 @@ impl WorkspaceApi for Services {
                                             .to_string(),
                                     )
                                 })?;
-                            initialize_repository_for_create(repo_path).await?;
+                            boxed_await(|| initialize_repository_for_create(repo_path)).await?;
                             new_repo_direct = true;
                         }
                     } else if input.is_new_repo.unwrap_or(false)
@@ -22225,7 +22100,7 @@ impl WorkspaceApi for Services {
                         // are untouched, and the clone arm plus legacy
                         // (non-`isNewRepo`) behavior stay unchanged.
                         if let Some(repo_path) = existing_repo.clone() {
-                            initialize_repository_for_create(repo_path).await?;
+                            boxed_await(|| initialize_repository_for_create(repo_path)).await?;
                         }
                         new_repo_direct = true;
                     }
@@ -22346,7 +22221,8 @@ impl WorkspaceApi for Services {
                     let mut linked_pr: Option<intent_sourcecontrol::PullRequest> = None;
                     let mut pr_derived_branch = false;
                     if let Some(link) = pr_link.as_ref() {
-                        match pr_ops::resolve_source_control(services.source_control.clone())
+                        let source_control = services.source_control.clone();
+                        match boxed_await(|| pr_ops::resolve_source_control(source_control))
                             .await
                         {
                             Ok(sc) => {
@@ -22450,9 +22326,11 @@ impl WorkspaceApi for Services {
                     // pair (`generateWorkspaceSlug`) — under the optional
                     // `workspace.branchPrefix` setting, uniquified against
                     // existing local/remote branches with a `-N` suffix.
-                    let branch_auto_generated =
-                        input.branch.as_deref().is_none_or(str::is_empty);
-                    let branch = if let Some(explicit) = input.branch.clone().filter(|b| !b.is_empty()) { explicit } else {
+                    let branch_auto_generated = plain_target.is_none()
+                        && input.branch.as_deref().is_none_or(str::is_empty);
+                    // A plain folder has no git branch: empty, omitted on the
+                    // wire (§5.1).
+                    let branch = if plain_target.is_some() { String::new() } else if let Some(explicit) = input.branch.clone().filter(|b| !b.is_empty()) { explicit } else {
                         let slug = planned_initial_agent
                             .as_ref()
                             .and_then(|(_, prompt, _)| prompt.as_deref())
@@ -22466,7 +22344,8 @@ impl WorkspaceApi for Services {
                             .filter(|p| !p.is_empty())
                             .map(PathBuf::from)
                         {
-                            let repo_config = crate::repo_config::read_repo_config(&repo_path).await;
+                            let repo_config =
+                                boxed_await(|| repo_config::read_repo_config(&repo_path)).await;
                             match repo_config.branch_prefix.filter(|p| !p.is_empty()) {
                                 Some(p) => p,
                                 None => settings_branch_prefix,
@@ -22536,19 +22415,13 @@ impl WorkspaceApi for Services {
                         // raw-equal without FE-side stripping (§7.6).
                         base_ref: input.base_ref.map(|r| canonicalise_base_ref(&r)),
                         base_commit_sha: input.base_commit_sha,
-                        status: WorkspaceStatus::Active,
                         status_message: input.status_message,
-                        status_image_asset_id: None,
-                        // Derived, read-only; never persisted (§9.9).
-                        activity: WorkspaceActivity::Idle,
-                        attention: WorkspaceAttention::None,
                         created_at: now.clone(),
                         updated_at: now.clone(),
                         // Stamp `lastActivity` at create so it is always
                         // populated — the emit path (§9.1) still enriches
                         // with the max of notes / agents / updatedAt.
                         last_activity: Some(now),
-                        last_content_activity: None,
                         tags: input.tags.unwrap_or_default(),
                         path: input.path,
                         repository_path: input.repository_path,
@@ -22557,7 +22430,6 @@ impl WorkspaceApi for Services {
                         worktree_path: input.worktree_path,
                         scope: input.scope,
                         skip_worktree: input.skip_isolation.unwrap_or(false),
-                        setup_script: None,
                         is_remote: input.is_remote.unwrap_or(false),
                         default_model: input.default_model,
                         // PR linkage from a pr-kind contextLink: number/url
@@ -22574,37 +22446,32 @@ impl WorkspaceApi for Services {
                         // Validated pre-insert above; an empty list persists
                         // as absent so the wire shape omits it (§5.1).
                         context_links: input.context_links.filter(|l| !l.is_empty()),
-                        archived: false,
-                        archived_at: None,
-                        // Card aggregates are computed on the list/get emit path only.
-                        task_stats: None,
-                        agent_summary: None,
-                        diff_summary: None,
-                        token_usage: None,
-                        cow_supported: None,
-                        browser_client_id: None,
-                        pull_requests_total: None,
-                        display_status: None,
-                        waiting: false,
-                        checkout_mode: None,
-                        disk_usage: None,
-                        pending_delete_at: None,
-                        membership: None,
+                        plain_folder: plain_target.is_some(),
+                        // `activity` is derived (§9.9) and the card aggregates
+                        // are computed on the list/get emit path only.
+                        ..Default::default()
                     };
                     // Provision the workspace checkout (TS `createGitWorktree`
                     // parity): a local workspace created off a local git repo
                     // gets a checkout at `<root>/<workspaceId>/<repo-slug>` on
                     // its branch, so agents spawn inside a real checkout instead
-                    // of falling back to a temp dir. When `workspace.cowIsolation`
-                    // is on, the checkout is a standalone CoW clone of the repo
-                    // dir (deps/build artifacts carried over) instead of a
-                    // linked worktree — and an Unsupported/failed probe falls
-                    // back to the linked-worktree path (the setting is a
-                    // preference, not a guarantee).
+                    // of falling back to a temp dir. The checkout is always a
+                    // linked worktree; CoW clones are reserved for cache
+                    // hydration below.
                     // Skipped for remote/`skipWorktree` workspaces, callers
                     // supplying their own `worktreePath`, and repository paths
                     // that are not a local git repo (registry-only rows keep
                     // the prior behavior).
+                    // Plain folder (§5.1): the folder at `repositoryPath` is
+                    // the only location. Caller-supplied `path` (which would
+                    // outrank it for the agent cwd) and blank git fields that
+                    // passed the shape check never persist.
+                    if ws.plain_folder {
+                        ws.path = None;
+                        ws.worktree_path = None;
+                        ws.base_ref = None;
+                        ws.base_commit_sha = None;
+                    }
                     let has_worktree = ws
                         .worktree_path
                         .as_deref()
@@ -22617,7 +22484,15 @@ impl WorkspaceApi for Services {
                     let workspaces_root_pathbuf = workspaces_root.clone();
                     if let Some(checkout) = &native_checkout {
                         let path = repo_dir.clone().ok_or_else(|| Error::Internal("native checkout path missing".into()))?;
-                        checkout.provision(path.clone(), ws.branch.clone(), &workspaces_root_pathbuf, progress.clone()).await?;
+                        boxed_await(|| {
+                            checkout.provision(
+                                path.clone(),
+                                ws.branch.clone(),
+                                &workspaces_root_pathbuf,
+                                progress.clone(),
+                            )
+                        })
+                        .await?;
                         ws.worktree_path = Some(path.to_string_lossy().into_owned());
                         ws.checkout_mode = Some(intent_core::CheckoutMode::Direct);
                     } else if let Some((cache_path, hydration_url)) = cache_hydration {
@@ -22628,8 +22503,7 @@ impl WorkspaceApi for Services {
                         // worktree against the cache — a cache refresh
                         // hard-resets/re-clones the cache dir, which would
                         // corrupt linked worktrees. CoW clone when the
-                        // filesystem supports it (mode `cow`, parity with
-                        // cowIsolation checkouts), else a plain local clone
+                        // filesystem supports it (mode `cow`), else a plain local clone
                         // from the cache (mode `direct`). Provisioning runs
                         // under the per-repo cache lock so a concurrent
                         // create's cache refresh cannot mutate the cache
@@ -22691,25 +22565,37 @@ impl WorkspaceApi for Services {
                             if let Some(reporter) = progress.as_deref() {
                                 match mode {
                                     intent_core::CheckoutMode::Cow => {
-                                        reporter
-                                            .milestone("cow-copy", 88, "Copying repository...")
-                                            .await;
+                                        boxed_await(|| {
+                                            reporter.milestone(
+                                                "cow-copy",
+                                                88,
+                                                "Copying repository...",
+                                            )
+                                        })
+                                        .await;
                                     }
                                     _ => {
-                                        reporter
-                                            .milestone(
+                                        boxed_await(|| {
+                                            reporter.milestone(
                                                 "checkout",
                                                 88,
                                                 "Checking out repository...",
                                             )
-                                            .await;
+                                        })
+                                        .await;
                                     }
                                 }
                             }
                             let branch = ws.branch.clone();
                             let base_ref = ws.base_ref.clone();
                             let pr_token = if pr_checkout.is_some() {
-                                github_git_token(services.settings_registry.as_deref(), &cache_path).await
+                                boxed_await(|| {
+                                    github_git_token(
+                                        services.settings_registry.as_deref(),
+                                        &cache_path,
+                                    )
+                                })
+                                .await
                             } else {
                                 None
                             };
@@ -22762,19 +22648,12 @@ impl WorkspaceApi for Services {
                                             }
                                             let result = match mode {
                                                 intent_core::CheckoutMode::Cow => {
-                                                    // No cowCloneExclude here (unlike
-                                                    // the cowIsolation arm below):
-                                                    // the source is the pristine
-                                                    // cache clone — tracked files
-                                                    // only, no deps/build artifacts
-                                                    // for excludes to skip.
                                                     let sha = intent_git::cow_checkout::provision_cow_checkout(
                                                         &cache,
                                                         &checkout,
                                                         &branch,
                                                         base_ref.as_deref(),
                                                         "origin",
-                                                        &[],
                                                     )?;
                                                     // The CoW clone inherits the
                                                     // cache's `origin` (already the
@@ -22825,7 +22704,7 @@ impl WorkspaceApi for Services {
                                     result
                                 }
                             };
-                            let sha = match provision(mode).await {
+                            let sha = match boxed_await(|| provision(mode)).await {
                                 Ok(sha) => sha,
                                 Err(Error::Unsupported(reason))
                                     if mode == intent_core::CheckoutMode::Cow =>
@@ -22840,7 +22719,7 @@ impl WorkspaceApi for Services {
                                     );
                                     remove_workspace_dir_if_empty(&ws_dir);
                                     mode = intent_core::CheckoutMode::Direct;
-                                    match provision(mode).await {
+                                    match boxed_await(|| provision(mode)).await {
                                         Ok(sha) => sha,
                                         Err(e) => {
                                             remove_workspace_dir_if_empty(&ws_dir);
@@ -22892,13 +22771,14 @@ impl WorkspaceApi for Services {
                                 // branch checkout is the only provisioning
                                 // step on this fast path.
                                 if let Some(reporter) = progress.as_deref() {
-                                    reporter
-                                        .milestone(
+                                    boxed_await(|| {
+                                        reporter.milestone(
                                             "checkout",
                                             50,
                                             "Checking out workspace branch...",
                                         )
-                                        .await;
+                                    })
+                                    .await;
                                 }
                                 let branch = ws.branch.clone();
                                 let base_ref = ws.base_ref.clone();
@@ -22906,7 +22786,13 @@ impl WorkspaceApi for Services {
                                 let pr_checkout = pr_checkout.clone();
                                 let pr_remote = input.remote.clone().unwrap_or_else(|| "origin".into());
                                 let pr_token = if pr_checkout.is_some() {
-                                    github_git_token(services.settings_registry.as_deref(), &repo_dir).await
+                                    boxed_await(|| {
+                                        github_git_token(
+                                            services.settings_registry.as_deref(),
+                                            &repo_dir,
+                                        )
+                                    })
+                                    .await
                                 } else {
                                     None
                                 };
@@ -22989,7 +22875,7 @@ impl WorkspaceApi for Services {
                                 }
                             }
                         }
-                    } else if let Some(repo_dir) = repo_dir {
+                    } else if let Some(repo_dir) = repo_dir.filter(|_| !ws.plain_folder) {
                         if !ws.is_remote && !ws.skip_worktree && !has_worktree {
                             if repo_dir.join(".git").exists() {
                                 let repo_name = known_repo_name(
@@ -23004,105 +22890,69 @@ impl WorkspaceApi for Services {
                                 let base_ref = ws.base_ref.clone();
                                 let remote =
                                     input.remote.unwrap_or_else(|| "origin".to_string());
-                                let pr_token = if pr_checkout.is_some() {
-                                    github_git_token(services.settings_registry.as_deref(), &repo_dir).await
-                                } else {
-                                    None
-                                };
-                                let mut mode = if cow_isolation
-                                    && repo_dir.join(".git").is_file()
+                                let skip_base_refresh =
+                                    input.skip_base_refresh.unwrap_or(false);
+                                let base_refresh_timeout = services.base_refresh_timeout;
+                                let pr_token =
+                                    boxed_await(|| {
+                                        github_git_token(
+                                            services.settings_registry.as_deref(),
+                                            &repo_dir,
+                                        )
+                                    })
+                                    .await;
+                                // A local-repo create always provisions a linked
+                                // worktree; CoW is reserved for cache hydration.
+                                let mode = intent_core::CheckoutMode::Worktree;
+                                // Base refresh milestone (PROTOCOL §5.1, M5):
+                                // when the checkout will first fetch its base
+                                // branch, say so — the fetch (up to 100 s,
+                                // under the per-repo lock) otherwise shows as
+                                // "Creating linked worktree...". The worktree /
+                                // CoW milestone then follows the fetch.
+                                let refresh_branch = if skip_base_refresh
+                                    || pr_checkout.is_some()
+                                    || progress.is_none()
                                 {
-                                    // A linked worktree's `.git` is a gitfile
-                                    // pointing into the original repository's
-                                    // `.git/worktrees/<name>`: CoW-cloning it
-                                    // would give the clone a `.git` that still
-                                    // points at the ORIGINAL repo, so the
-                                    // branch switch + hard reset would rewrite
-                                    // the user's source checkout. Provision a
-                                    // linked worktree instead.
-                                    tracing::warn!(
-                                        repository_path = %repo_dir.display(),
-                                        "workspace.create: repositoryPath has a gitfile .git (linked worktree or submodule checkout); CoW-cloning it would corrupt the source checkout — provisioning a linked worktree instead"
-                                    );
-                                    intent_core::CheckoutMode::Worktree
-                                } else if cow_isolation {
-                                    // CoW probe: repo dir → `<root>/<wsId>` (the
-                                    // clone's parent). The repository can live on
-                                    // any filesystem and reflinks cannot cross
-                                    // volumes, so Unsupported (or a probe error)
-                                    // falls back to a linked worktree instead of
-                                    // failing the create — `workspace.cowIsolation`
-                                    // is a preference, not a guarantee.
-                                    std::fs::create_dir_all(&ws_dir).map_err(|e| {
-                                        Error::Internal(format!(
-                                            "cannot create workspace dir for CoW probe: {e}"
-                                        ))
-                                    })?;
+                                    None
+                                } else {
                                     let probe_repo = repo_dir.clone();
-                                    let probe_dst = ws_dir.clone();
-                                    let support = tokio::task::spawn_blocking(move || {
-                                        intent_git::cow_probe(&probe_repo, &probe_dst)
+                                    let probe_base = base_ref.clone();
+                                    let probe_remote = remote.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        intent_git::fetch::workspace_base_refresh_branch(
+                                            &probe_repo,
+                                            probe_base.as_deref(),
+                                            &probe_remote,
+                                        )
                                     })
                                     .await
-                                    .map_err(|e| {
-                                        Error::Internal(format!(
-                                            "CoW probe task failed: {e}"
-                                        ))
-                                    })?;
-                                    match support {
-                                        Ok(intent_git::CowSupport::Supported) => {
-                                            intent_core::CheckoutMode::Cow
-                                        }
-                                        Ok(intent_git::CowSupport::Unsupported) => {
-                                            tracing::warn!(
-                                                repository_path = %repo_dir.display(),
-                                                workspaces_root = %workspaces_root_pathbuf.display(),
-                                                "workspace.create: CoW isolation is enabled but the repository's filesystem cannot CoW-clone into the workspaces root; falling back to a linked worktree"
-                                            );
-                                            intent_core::CheckoutMode::Worktree
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                repository_path = %repo_dir.display(),
-                                                error = %e,
-                                                "workspace.create: CoW probe failed; falling back to a linked worktree"
-                                            );
-                                            intent_core::CheckoutMode::Worktree
-                                        }
-                                    }
-                                } else {
-                                    intent_core::CheckoutMode::Worktree
+                                    .ok()
+                                    .and_then(std::result::Result::ok)
+                                    .flatten()
                                 };
+                                // Announced inside the per-repo lock, right
+                                // before the fetch, so a create waiting on
+                                // another create's lock is not shown as
+                                // fetching.
+                                let refresh_message = refresh_branch
+                                    .as_deref()
+                                    .map(|base| format!("Updating {base} from {remote}..."));
                                 // Local-repo provisioning milestone (unified
                                 // scale): the CoW copy / worktree add is the
                                 // dominant step of a local create, so it sits
                                 // mid-scale (no clone segment ran before it;
                                 // after a network clone the monotonic clamp
                                 // lifts it to the 85+ tail automatically).
-                                if let Some(reporter) = progress.as_deref() {
-                                    match mode {
-                                        intent_core::CheckoutMode::Cow => {
-                                            reporter
-                                                .milestone(
-                                                    "cow-copy",
-                                                    30,
-                                                    "Copying repository (CoW)...",
-                                                )
-                                                .await;
-                                        }
-                                        _ => {
-                                            reporter
-                                                .milestone(
-                                                    "worktree",
-                                                    30,
-                                                    "Creating linked worktree...",
-                                                )
-                                                .await;
-                                        }
+                                // With a base refresh it follows the fetch.
+                                if refresh_message.is_none() {
+                                    if let Some(reporter) = progress.as_deref() {
+                                        boxed_await(|| reporter.checkout_milestone(mode)).await;
                                     }
                                 }
-                                let provision = |mode: intent_core::CheckoutMode| {
+                                let provision = || {
                                     let name = name.clone();
+                                    let refresh_message = refresh_message.clone();
                                     let pr_checkout = pr_checkout.clone();
                                     let pr_token = pr_token.clone();
                                     let branch = branch.clone();
@@ -23112,19 +22962,8 @@ impl WorkspaceApi for Services {
                                     let wt = wt_path.clone();
                                     let locks = worktree_locks.clone();
                                     let lock_key = repo_dir.clone();
+                                    let progress = progress.clone();
                                     async move {
-                                        // `cowCloneExclude` comes from the
-                                        // source repo's config; only the CoW
-                                        // clone path consumes it.
-                                        let clone_excludes =
-                                            if mode == intent_core::CheckoutMode::Cow {
-                                                repo_config::read_repo_config(&repo)
-                                                    .await
-                                                    .cow_clone_exclude
-                                                    .unwrap_or_default()
-                                            } else {
-                                                Vec::new()
-                                            };
                                         let lock_requested = std::time::Instant::now();
                                         locks
                                             .with_lock(&lock_key, move || async move {
@@ -23132,27 +22971,61 @@ impl WorkspaceApi for Services {
                                                 let provision_started =
                                                     std::time::Instant::now();
                                                 let repo_for_log = repo.clone();
-                                                let result = match tokio::task::spawn_blocking(
+                                                let result = async {
+                                                // Fetch step (PR head or base
+                                                // refresh), then the checkout:
+                                                // split so the worktree / CoW
+                                                // milestone lands after a
+                                                // reported base refresh.
+                                                let fetch_repo = repo.clone();
+                                                let fetch_remote = remote.clone();
+                                                let fetch_branch = branch.clone();
+                                                let fetch_base = base_ref.clone();
+                                                let fetch_pr = pr_checkout.clone();
+                                                let fetch_token = pr_token.clone();
+                                                let announce = refresh_message.as_deref();
+                                                if let (Some(reporter), Some(message)) =
+                                                    (progress.as_deref(), announce)
+                                                {
+                                                    boxed_await(|| {
+                                                        reporter.milestone("base-refresh", 20, message)
+                                                    })
+                                                    .await;
+                                                }
+                                                tokio::task::spawn_blocking(move || {
+                                                    if let Some((number, sha)) = fetch_pr.as_ref() {
+                                                        intent_git::fetch::prepare_pr_branch(
+                                                            &fetch_repo,
+                                                            &fetch_remote,
+                                                            *number,
+                                                            &fetch_branch,
+                                                            sha.as_deref(),
+                                                            fetch_token.as_deref(),
+                                                        )
+                                                    } else if skip_base_refresh {
+                                                        Ok(())
+                                                    } else {
+                                                        intent_git::fetch::refresh_workspace_base_with_timeout(
+                                                            &fetch_repo,
+                                                            fetch_base.as_deref(),
+                                                            &fetch_remote,
+                                                            fetch_token.as_deref(),
+                                                            base_refresh_timeout,
+                                                        )
+                                                    }
+                                                })
+                                                .await
+                                                .map_err(|e| Error::Internal(format!(
+                                                    "checkout provisioning task failed: {e}"
+                                                )))??;
+                                                if announce.is_some() {
+                                                    if let Some(reporter) = progress.as_deref() {
+                                                        boxed_await(|| reporter.checkout_milestone(mode)).await;
+                                                    }
+                                                }
+                                                match tokio::task::spawn_blocking(
                                                     move || {
-                                                        if let Some((number, sha)) = pr_checkout.as_ref() {
-                                                            intent_git::fetch::prepare_pr_branch(
-                                                                &repo,
-                                                                &remote,
-                                                                *number,
-                                                                &branch,
-                                                                sha.as_deref(),
-                                                                pr_token.as_deref(),
-                                                            )?;
-                                                        }
                                                         let result = match mode {
-                                                            intent_core::CheckoutMode::Cow => intent_git::cow_checkout::provision_cow_checkout(
-                                                                &repo,
-                                                                &wt,
-                                                                &branch,
-                                                                base_ref.as_deref(),
-                                                                &remote,
-                                                                &clone_excludes,
-                                                            ),
                                                             intent_core::CheckoutMode::Worktree => intent_git::worktree::provision_worktree(
                                                                 &repo,
                                                                 &name,
@@ -23161,12 +23034,13 @@ impl WorkspaceApi for Services {
                                                                 base_ref.as_deref(),
                                                                 &remote,
                                                             ),
-                                                            // Local-repo creates never
-                                                            // select `direct` (cache
+                                                            // Local-repo creates always
+                                                            // select `worktree` (cache
                                                             // hydration has its own
                                                             // provisioning arm above).
-                                                            intent_core::CheckoutMode::Direct => Err(Error::Internal(
-                                                                "direct checkout mode is not provisioned from a local repository".to_string(),
+                                                            intent_core::CheckoutMode::Cow
+                                                            | intent_core::CheckoutMode::Direct => Err(Error::Internal(
+                                                                "only worktree checkouts are provisioned from a local repository".to_string(),
                                                             )),
                                                         };
                                                         let checked_out = result?;
@@ -23186,7 +23060,9 @@ impl WorkspaceApi for Services {
                                                     Err(e) => Err(Error::Internal(format!(
                                                         "checkout provisioning task failed: {e}"
                                                     ))),
-                                                };
+                                                }
+                                                }
+                                                .await;
                                                 tracing::info!(
                                                     repository_path = %repo_for_log.display(),
                                                     mode = ?mode,
@@ -23200,71 +23076,10 @@ impl WorkspaceApi for Services {
                                             .await
                                     }
                                 };
-                                let sha = match provision(mode).await {
+                                let sha = match boxed_await(provision).await {
                                     Ok(sha) => sha,
-                                    Err(Error::Unsupported(reason))
-                                        if mode == intent_core::CheckoutMode::Cow =>
-                                    {
-                                        // Safety net: the pre-provisioning
-                                        // probe passed but the clone itself
-                                        // was still unsupported. Retry as a
-                                        // linked worktree instead of failing
-                                        // the create; the #774 empty-dir
-                                        // cleanup runs between attempts.
-                                        tracing::warn!(
-                                            repository_path = %repo_dir.display(),
-                                            reason = %reason,
-                                            "workspace.create: CoW checkout provisioning unsupported despite a passing probe; retrying as a linked worktree"
-                                        );
-                                        remove_workspace_dir_if_empty(&ws_dir);
-                                        mode = intent_core::CheckoutMode::Worktree;
-                                        match provision(mode).await {
-                                            Ok(sha) => sha,
-                                            Err(e) => {
-                                                // `provision_worktree` creates
-                                                // the branch before `git
-                                                // worktree add`; on partial
-                                                // failure the branch may exist
-                                                // in the SOURCE repo with no
-                                                // workspace row to clean it up
-                                                // later. Best-effort delete it.
-                                                let cleanup_repo = repo_dir.clone();
-                                                let cleanup_branch = branch.clone();
-                                                let cleanup = worktree_locks
-                                                    .with_lock(&repo_dir, move || async move {
-                                                        tokio::task::spawn_blocking(move || {
-                                                            intent_git::branches::delete_local_branch(
-                                                                &cleanup_repo,
-                                                                &cleanup_branch,
-                                                            )
-                                                        })
-                                                        .await
-                                                    })
-                                                    .await;
-                                                if let Ok(Err(cleanup_err)) = cleanup {
-                                                    tracing::debug!(
-                                                        branch = %branch,
-                                                        error = %cleanup_err,
-                                                        "workspace.create: best-effort branch cleanup did not delete branch (may not have been created)"
-                                                    );
-                                                }
-                                                remove_workspace_dir_if_empty(&ws_dir);
-                                                return Err(e);
-                                            }
-                                        }
-                                    }
                                     Err(e) => {
-                                        // `provision_cow_checkout` already
-                                        // removed the failed clone; also drop
-                                        // the `<root>/<wsId>` parent the probe
-                                        // created (CoW mode, or a worktree
-                                        // fallback after a CoW request) if it
-                                        // is left empty, so a failed create
-                                        // leaves the workspaces root clean
-                                        // (#774).
-                                        if cow_isolation {
-                                            remove_workspace_dir_if_empty(&ws_dir);
-                                        }
+                                        remove_workspace_dir_if_empty(&ws_dir);
                                         return Err(e);
                                     }
                                 };
@@ -23319,19 +23134,56 @@ impl WorkspaceApi for Services {
                     // bookkeeping — the unified scale's last milestone before
                     // the wrapper's terminal `complete 100` + done.
                     if let Some(reporter) = progress.as_deref() {
-                        reporter
-                            .milestone("finalizing", 95, "Finalizing workspace...")
-                            .await;
+                        boxed_await(|| {
+                            reporter.milestone("finalizing", 95, "Finalizing workspace...")
+                        })
+                        .await;
                     }
                     // Mirror-at-creation (spec Diagnosis §3b): persist the
                     // global `git.autoCommit` as the workspace's own override
                     // in the same INSERT so later global changes don't
                     // retroactively flip existing workspaces — atomic, so the
                     // row can never exist without its seed.
+                    // Plain folder (§5.1): the only filesystem side effect is
+                    // creating a requested new folder, right before the row.
+                    let created_plain_folder = match &plain_target {
+                        Some(target) => target.materialize()?,
+                        None => false,
+                    };
+                    // Persist the folder's canonical path (it exists and
+                    // resolves now): the data-safety guard then never depends
+                    // on an alias that may later become unresolvable.
+                    if let Some(target) = &plain_target {
+                        match std::fs::canonicalize(target.path()) {
+                            Ok(canonical) => {
+                                ws.repository_path = Some(canonical.to_string_lossy().into_owned());
+                            }
+                            Err(e) => {
+                                if created_plain_folder {
+                                    let _ = std::fs::remove_dir(target.path());
+                                }
+                                return Err(Error::Internal(format!(
+                                    "cannot resolve plain folder {}: {e}",
+                                    target.path().display()
+                                )));
+                            }
+                        }
+                    }
                     if let Some(checkout) = &native_checkout {
-                        checkout.insert(ws.clone(), global_auto_commit).await?;
-                    } else {
-                        store.insert_workspace_with_auto_commit(&ws, Some(global_auto_commit)).await?;
+                        boxed_await(|| checkout.insert(ws.clone(), global_auto_commit)).await?;
+                    } else if let Err(e) = boxed_await(|| {
+                        store.insert_workspace_with_auto_commit(&ws, Some(global_auto_commit))
+                    })
+                    .await
+                    {
+                        // Undo only the folder this create made, and only
+                        // while it is still empty.
+                        if let (true, Some(plain_folder::PlainFolderTarget::New(path))) =
+                            (created_plain_folder, plain_target.as_ref())
+                        {
+                            let _ = std::fs::remove_dir(path);
+                        }
+                        return Err(e);
                     }
                     // Write the legacy `<root>/<id>/.workspace/workspace.json`
                     // file so renderer paths (FE `FileSystemWorkspaceRepository`)
@@ -23352,9 +23204,9 @@ impl WorkspaceApi for Services {
                     // guard is `branchName === workspaceId`). Best-effort — a
                     // failure leaves the conservative default (never delete).
                     if branch_auto_generated {
-                        if let Err(e) = store
-                            .set_workspace_branch_auto_generated(&ws.id, true)
-                            .await
+                        if let Err(e) =
+                            boxed_await(|| store.set_workspace_branch_auto_generated(&ws.id, true))
+                                .await
                         {
                             tracing::warn!(error = %e, "failed to record branch provenance");
                         }
@@ -23374,11 +23226,13 @@ impl WorkspaceApi for Services {
                     if !registry_roots.contains(&boot_root) {
                         registry_roots.push(boot_root.clone());
                     }
+                    // A plain folder is not a repository: never registered.
                     let repo_path = ws
                         .repository_path
                         .as_deref()
+                        .filter(|_| !ws.plain_folder)
                         .filter(|p| !p.is_empty())
-                        .or(ws.path.as_deref())
+                        .or(ws.path.as_deref().filter(|_| !ws.plain_folder))
                         .filter(|p| !p.is_empty())
                         .filter(|p| {
                             !is_workspace_owned_checkout(
@@ -23390,9 +23244,9 @@ impl WorkspaceApi for Services {
                         });
                     if let Some(repo_path) = repo_path {
                         let name = known_repo_name(ws.repository_name.as_deref(), repo_path);
-                        if let Err(e) = store
-                            .upsert_known_repo(repo_path, &name, ws.repository_owner.as_deref())
-                            .await
+                        let owner = ws.repository_owner.as_deref();
+                        if let Err(e) =
+                            boxed_await(|| store.upsert_known_repo(repo_path, &name, owner)).await
                         {
                             tracing::warn!(error = %e, "failed to register repo in registry");
                         }
@@ -23400,16 +23254,19 @@ impl WorkspaceApi for Services {
                     // Inside the idempotency scope: a replayed create returns
                     // the stored result without re-running the op, so the
                     // event fires at most once per logical create (§6.5).
-                    publish_event(
-                        bus.as_ref(),
-                        workspace_created_event_with_origin(&ws, create_origin.as_ref()),
-                    )
+                    boxed_await(|| {
+                        publish_event(
+                            bus.as_ref(),
+                            workspace_created_event_with_origin(&ws, create_origin.as_ref()),
+                        )
+                    })
                     .await;
                     // Seed the well-known `spec` note (reference parity with
                     // `notes.service.ts ensureSpecExists`). Idempotent under
                     // the replay guard: on retry the stored result comes back
                     // and this branch never re-runs.
-                    ensure_spec_note(&store, bus.as_ref(), &ws.id).await?;
+                    boxed_await(|| ensure_spec_note(&store, bus.as_ref(), &ws.id)).await?;
+                    boxed_await(|| services.record_workspace_home(&ws.id, home)).await?;
                     // Daemon-owned initial-agent orchestration (§5.1): when the
                     // request carries an `initialAgent`, always create the agent
                     // row (reference parity: `workspace.service.ts` persists the
@@ -23432,8 +23289,12 @@ impl WorkspaceApi for Services {
                     // `ws.workspace.details().setupStatus`. `pending` when a
                     // worktree exists; `skipped` when the stage never runs
                     // (skipWorktree / no worktree provisioned).
-                    if let Some(checkout) = &native_checkout { checkout.current().await?; }
-                    let setup_worktree = if ws.skip_worktree {
+                    if let Some(checkout) = &native_checkout {
+                        boxed_await(|| checkout.current()).await?;
+                    }
+                    // Plain folders run no setup script (§5.1): the folder is
+                    // the user's, not a provisioned checkout.
+                    let setup_worktree = if ws.skip_worktree || ws.plain_folder {
                         None
                     } else {
                         crate::git_ops::worktree_path(&ws)
@@ -23449,12 +23310,13 @@ impl WorkspaceApi for Services {
                     // transiently `pending` — by the time its first turn starts,
                     // so that turn carries no in-progress notice. The explicit
                     // param is execute-only, never persisted (§5.1).
+                    let explicit_remote_setup_script = explicit_setup_script.clone();
                     let effective_setup_script = match &setup_worktree {
                         Some(worktree) => {
-                            test_hold_setup_resolution().await;
+                            boxed_await(test_hold_setup_resolution).await;
                             match explicit_setup_script {
                                 Some(explicit) => Some(explicit),
-                                None => crate::repo_config::read_repo_config(worktree)
+                                None => boxed_await(|| repo_config::read_repo_config(worktree))
                                     .await
                                     .setup_script
                                     .filter(|s| !s.is_empty())
@@ -23481,13 +23343,17 @@ impl WorkspaceApi for Services {
                         // `skipped` above), but the lifecycle still completes
                         // (§6.5) — before the initial agent exists, so
                         // `workspace:setup:completed` precedes `agent:created`.
-                        publish_event(
-                            bus.as_ref(),
-                            workspace_setup_completed_event(&ws.id, false, None),
-                        )
+                        boxed_await(|| {
+                            publish_event(
+                                bus.as_ref(),
+                                workspace_setup_completed_event(&ws.id, false, None),
+                            )
+                        })
                         .await;
                     }
                     let mut initial_agent = None;
+                    let mut notice = None;
+                    let mut initial_agent_launch_failure = None;
                     if let Some((mut plan, prompt, image_blocks)) = planned_initial_agent {
                         // Harness-owned commits: same derivation as
                         // `agent.create` — the initial agent opts out of the
@@ -23495,7 +23361,7 @@ impl WorkspaceApi for Services {
                         // auto-commit (just seeded above) is off. The one
                         // post-plan input (see `AgentCreatePlan`).
                         plan.skip_auto_commit =
-                            !services.effective_auto_commit(&ws.id).await;
+                            !boxed_await(|| services.effective_auto_commit(&ws.id)).await;
                         // Persist half: the plan was validated before the
                         // first side effect, so this can only fail on
                         // infrastructure (`AgentPersistError` → `-32603`) —
@@ -23504,13 +23370,24 @@ impl WorkspaceApi for Services {
                         // `baseRef` (agent.create parity: worktree, else the
                         // repository path).
                         let snapshot_wp = crate::git_ops::worktree_path(&ws);
+                        let base_error =
+                            boxed_await(|| {
+                                services.pin_remote_base_commit(
+                                    &ws.id,
+                                    &mut plan,
+                                    explicit_remote_setup_script.clone(),
+                                )
+                            })
+                            .await;
+                        let remote_view = plan.remote.clone();
                         // On that infrastructure failure the create returns
                         // before the setup task below is scheduled, so the
                         // already-inserted row would otherwise read `pending`
                         // forever: the stage never runs — record `skipped`.
-                        let created = match services
-                            .persist_agent_create(plan, ws.id.clone(), snapshot_wp)
-                            .await
+                        let created = match boxed_await(|| {
+                            services.persist_agent_create(plan, ws.id.clone(), snapshot_wp)
+                        })
+                        .await
                         {
                             Ok(created) => created,
                             Err(e) => {
@@ -23518,6 +23395,30 @@ impl WorkspaceApi for Services {
                                 return Err(e.into());
                             }
                         };
+                        let mut created = created;
+                        // A placed initial agent starts on its machine; when
+                        // it cannot, the workspace and the placed agent are
+                        // kept, no turn is started, and the create reports
+                        // the failure after the workspace is settled.
+                        let mut launch_failed = false;
+                        if let Some(view) = remote_view {
+                            match boxed_await(|| {
+                                services.start_remote_initial_agent(
+                                    &ws.id,
+                                    &mut created,
+                                    view,
+                                    base_error,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(launched) => notice = launched,
+                                Err(failure) => {
+                                    launch_failed = true;
+                                    initial_agent_launch_failure = Some(failure);
+                                }
+                            }
+                        }
                         let child = AgentId::from(
                             created["agent"]["id"].as_str().unwrap_or_default(),
                         );
@@ -23544,9 +23445,10 @@ impl WorkspaceApi for Services {
                         // attached, else the store-only persist. Best-effort like the
                         // delegate path — the agent holds
                         // `AgentSession.initial_message` for resume.
-                        let has_content = prompt.is_some()
-                            || created_image_blocks.is_some()
-                            || created_file_blocks.is_some();
+                        let has_content = !launch_failed
+                            && (prompt.is_some()
+                                || created_image_blocks.is_some()
+                                || created_file_blocks.is_some());
                         if has_content {
                             let prompt_text = prompt.unwrap_or_default();
                             // Principal stamp (multiplayer w2): the initial
@@ -23577,13 +23479,20 @@ impl WorkspaceApi for Services {
                             };
                             let send = match services.agent_manager() {
                                 Some(manager) => {
-                                    manager
-                                        .send_message(child, ws.id.clone(), prompt_text, None, options)
-                                        .await
+                                    boxed_await(|| {
+                                        manager.send_message(
+                                            child,
+                                            ws.id.clone(),
+                                            prompt_text,
+                                            None,
+                                            options,
+                                        )
+                                    })
+                                    .await
                                 }
                                 None => {
-                                    services
-                                        .agent_send_message_op(
+                                    boxed_await(|| {
+                                        services.agent_send_message_op(
                                             child,
                                             prompt_text,
                                             None,
@@ -23591,7 +23500,8 @@ impl WorkspaceApi for Services {
                                             created_file_blocks,
                                             message_metadata,
                                         )
-                                        .await
+                                    })
+                                    .await
                                 }
                             };
                             if let Err(e) = send {
@@ -23615,8 +23525,9 @@ impl WorkspaceApi for Services {
                     // exactly one `workspace:setup:completed` fires per logical create
                     // on every terminal path of the setup stage. Idempotent replays
                     // publish nothing (same as `workspace:created`).
-                    if let Some(checkout) = &native_checkout { checkout.current().await?; }
-                    let pty_for_setup = self.pty.clone();
+                    if let Some(checkout) = &native_checkout {
+                        boxed_await(|| checkout.current()).await?;
+                    }
                     let bus_for_setup = self.event_bus.clone();
                     let setup_states = self.workspace_setup_states.clone();
                     if let (Some(worktree_path_buf), Some(script)) =
@@ -23625,21 +23536,24 @@ impl WorkspaceApi for Services {
                         // Spawn background task to execute the setup script (fire-and-forget).
                         let workspace_id = ws.id.clone();
                         let worktree_path = worktree_path_buf.to_string_lossy().to_string();
-                        let repo_path = ws
-                            .repository_path
-                            .clone()
-                            .unwrap_or_default();
-                        let branch_name = ws.branch.clone();
-                        let source_branch = ws
-                            .base_ref
-                            .clone()
-                            .unwrap_or_default();
-                        let worktree_for_read = worktree_path_buf.clone();
-                        let terminal_tasks = self.terminal_tasks.clone();
+                        let script_length = script.len();
+                        // The runtime runs the script in the "Setup" terminal;
+                        // nothing happens until the task below polls it.
+                        let run_setup = self.ports.runtime().run_setup_script(
+                            self,
+                            feature_ports::SetupScriptRun {
+                                workspace_id: workspace_id.clone(),
+                                worktree: worktree_path_buf,
+                                script,
+                                repo_path: ws.repository_path.clone().unwrap_or_default(),
+                                branch_name: ws.branch.clone(),
+                                source_branch: ws.base_ref.clone().unwrap_or_default(),
+                            },
+                        );
                         let _ = self.store_tasks.spawn_draining(async move {
                             tracing::info!(
                                 workspace = %workspace_id.as_str(),
-                                script_length = script.len(),
+                                script_length,
                                 worktree = %worktree_path,
                                 "executing setup script in background"
                             );
@@ -23652,164 +23566,7 @@ impl WorkspaceApi for Services {
                             .await;
                             // Every terminal path below funnels into exactly one
                             // `workspace:setup:completed` publish after this block.
-                            let (ran_script, exit_code): (bool, Option<u32>) = 'setup: {
-                            // Write script to a private file under worktree .intent/ directory
-                            // (mode 0600 on Unix, safe from other users, isolated from /tmp races).
-                            let script_id = uuid::Uuid::new_v4();
-                            let intent_dir = worktree_for_read.join(".intent");
-                            // Security: refuse if .intent exists as a symlink (prevents writing
-                            // script outside the worktree via a repo-committed symlink attack).
-                            if let Ok(meta) = tokio::fs::symlink_metadata(&intent_dir).await {
-                                if !meta.is_dir() {
-                                    tracing::warn!(
-                                        workspace = %workspace_id.as_str(),
-                                        "setup script execution skipped: .intent is not a real directory (symlink or file)"
-                                    );
-                                    break 'setup (false, None);
-                                }
-                            } else {
-                                // .intent doesn't exist, create it with restrictive permissions
-                                if let Err(e) = tokio::fs::create_dir_all(&intent_dir).await {
-                                    tracing::warn!(
-                                        workspace = %workspace_id.as_str(),
-                                        error = %e,
-                                        "failed to create .intent directory for setup script"
-                                    );
-                                    break 'setup (false, None);
-                                }
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    if let Err(e) = tokio::fs::set_permissions(
-                                        &intent_dir,
-                                        std::fs::Permissions::from_mode(0o700),
-                                    )
-                                    .await
-                                    {
-                                        tracing::warn!(
-                                            workspace = %workspace_id.as_str(),
-                                            error = %e,
-                                            "failed to set .intent directory permissions"
-                                        );
-                                    }
-                                }
-                            }
-                            // Select the platform runner: POSIX always spawns
-                            // absolute /bin/sh + the inline timing wrapper
-                            // (byte-identical to the historic spawn); Windows
-                            // prefers a discovered Git-for-Windows sh.exe
-                            // running the same wrapper (so bash setup scripts
-                            // keep working), else falls back to a cmd.exe
-                            // `.cmd` wrapper with the same summary format.
-                            let runner = setup_runner::select(
-                                cfg!(windows),
-                                if cfg!(windows) {
-                                    setup_runner::find_windows_sh()
-                                } else {
-                                    None
-                                },
-                            );
-                            let script_path = intent_dir.join(format!(
-                                "setup-{}.{}",
-                                script_id.simple(),
-                                runner.script_extension()
-                            ));
-                            if let Err(e) = write_private_script(&script_path, &script).await {
-                                tracing::warn!(
-                                    workspace = %workspace_id.as_str(),
-                                    error = %e,
-                                    "failed to write setup script to private file"
-                                );
-                                break 'setup (false, None);
-                            }
-                            // cmd.exe fallback only: the timing wrapper is a
-                            // sibling .cmd file rather than an inline `-c`
-                            // string (cmd has no equivalent of `sh -c`).
-                            let wrapper_path = if runner.needs_cmd_wrapper_file() {
-                                let p = intent_dir
-                                    .join(format!("setup-wrapper-{}.cmd", script_id.simple()));
-                                if let Err(e) =
-                                    write_private_script(&p, setup_runner::SETUP_SCRIPT_WRAPPER_CMD)
-                                        .await
-                                {
-                                    tracing::warn!(
-                                        workspace = %workspace_id.as_str(),
-                                        error = %e,
-                                        "failed to write setup script cmd wrapper"
-                                    );
-                                    let _ = tokio::fs::remove_file(&script_path).await;
-                                    break 'setup (false, None);
-                                }
-                                Some(p)
-                            } else {
-                                None
-                            };
-                            // Spawn through the timing wrapper so the scrollback
-                            // ends with a completion summary and the script's
-                            // exit code is preserved. `extra_env` carries the
-                            // cmd.exe fallback's script path (see
-                            // `SetupScriptRunner::command`); empty otherwise.
-                            let (program, args, extra_env) =
-                                runner.command(&script_path, wrapper_path.as_deref());
-                            let mut spec =
-                                intent_pty::SpawnSpec::new(workspace_id.as_str(), program);
-                            spec.args = args;
-                            spec.size = intent_pty::PtySize { rows: 24, cols: 80 };
-                            spec.name = Some(SETUP_TERMINAL_NAME.to_string());
-                            spec.cwd = Some(worktree_for_read.clone());
-                            spec.env = vec![
-                                ("MAIN_CHECKOUT".to_string(), repo_path),
-                                ("WORKTREE_PATH".to_string(), worktree_path.clone()),
-                                ("BRANCH_NAME".to_string(), branch_name),
-                                ("SOURCE_BRANCH".to_string(), source_branch),
-                            ];
-                            spec.env.extend(extra_env);
-                            match pty_for_setup.spawn(spec) {
-                                Ok(pty_id) => {
-                                    let terminal_id = pty_id.to_string();
-                                    tracing::info!(
-                                        workspace = %workspace_id.as_str(),
-                                        terminal_id = %terminal_id,
-                                        "setup script terminal spawned"
-                                    );
-                                    record_setup_running(
-                                        &setup_states,
-                                        &workspace_id,
-                                        &terminal_id,
-                                    );
-                                    // Spawn output stream to fan setup script output to event bus
-                                    crate::terminal_ops::spawn_output_stream(
-                                        &terminal_tasks,
-                                        pty_for_setup.clone(),
-                                        bus_for_setup.clone(),
-                                        workspace_id.clone(),
-                                        pty_id,
-                                        terminal_id,
-                                    );
-                                    // Wait for the script to actually complete before cleanup
-                                    let exit = pty_for_setup.wait(pty_id).await;
-                                    // Best-effort cleanup of the script + wrapper files (after exit)
-                                    let _ = tokio::fs::remove_file(&script_path).await;
-                                    if let Some(w) = &wrapper_path {
-                                        let _ = tokio::fs::remove_file(w).await;
-                                    }
-                                    (true, exit.ok().filter(|e| e.observed).map(|e| e.exit_code))
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        workspace = %workspace_id.as_str(),
-                                        error = %e,
-                                        "failed to spawn setup script terminal"
-                                    );
-                                    // Cleanup on spawn failure
-                                    let _ = tokio::fs::remove_file(&script_path).await;
-                                    if let Some(w) = &wrapper_path {
-                                        let _ = tokio::fs::remove_file(w).await;
-                                    }
-                                    (false, None)
-                                }
-                            }
-                            };
+                            let (ran_script, exit_code): (bool, Option<u32>) = run_setup.await;
                             record_setup_finished(
                                 &setup_states,
                                 &workspace_id,
@@ -23830,9 +23587,12 @@ impl WorkspaceApi for Services {
                     Ok(WorkspaceCreateResult {
                         workspace: ws,
                         initial_agent,
+                        proposal_origin: None,
+                        notice,
+                        initial_agent_launch_failure,
                     })
                 }),
-            )
+            ))
             .await;
 
             // Terminal frame ownership (PROTOCOL §5.1): when the create armed
@@ -23860,16 +23620,15 @@ impl WorkspaceApi for Services {
             }
             if let Some(reporter) = reporter {
                 match &result {
-                    Ok(_) => reporter.done_ok().await,
+                    Ok(_) => boxed_await(|| reporter.done_ok()).await,
                     Err(Error::CloneFailed { category, detail }) => {
                         let error_code = (*category != intent_core::CloneErrorCategory::Other)
                             .then_some(*category);
-                        reporter.done_err(detail, error_code).await;
+                        boxed_await(|| reporter.done_err(detail, error_code)).await;
                     }
                     Err(e) => {
-                        reporter
-                            .done_err(&clone_ops::redact_credentials(&e.to_string()), None)
-                            .await;
+                        let detail = clone_ops::redact_credentials(&e.to_string());
+                        boxed_await(|| reporter.done_err(&detail, None)).await;
                     }
                 }
             }
@@ -23885,9 +23644,28 @@ impl WorkspaceApi for Services {
                     "workspace.create failed"
                 );
             }
-            let mut result = result.map_err(|e| host_execution::git_error(e, execution_origin.as_deref()))?;
-            self.attach_workspace_membership(&mut result.workspace)
+            let mut result = result.map_err(|e| execution_call::git_error(e, execution_origin.as_deref()))?;
+            boxed_await(|| self.attach_workspace_membership(&mut result.workspace)).await;
+            if let Some(origin) = proposal_origin {
+                let replayed = !executed.load(std::sync::atomic::Ordering::Relaxed);
+                result.proposal_origin = boxed_await(|| {
+                    self.resolve_create_proposal_origin(origin, &result.workspace.id, replayed)
+                })
                 .await;
+            }
+            // The placed initial agent could not start after the workspace
+            // committed (replayed as such on a keyed retry): the documented
+            // `-32603` `launch-failed` error instead of a result.
+            if let Some(failure) = result.initial_agent_launch_failure.take() {
+                tracing::warn!(
+                    method = "workspace.create",
+                    workspace = %result.workspace.id.as_str(),
+                    error = %failure.message,
+                    "workspace.create: the initial agent could not start on its machine"
+                );
+                let intent_core::InitialAgentLaunchFailure { message, data } = failure;
+                return Err(Error::remote_machine(true, message, data));
+            }
             Ok(result)
         })
     }
@@ -23924,8 +23702,40 @@ impl WorkspaceApi for Services {
                 normalised.status_image_asset_id = Some(None);
             }
         }
+        // A set `label` persists trimmed, so the delta carries the trimmed
+        // value; an invalid one is refused below before any write.
+        let label_error = match normalised.label.as_mut() {
+            Some(Some(raw)) => match intent_core::normalize_workspace_label(raw) {
+                Ok(trimmed) => {
+                    *raw = trimmed;
+                    None
+                }
+                Err(e) => Some(e),
+            },
+            _ => None,
+        };
         let mut changes = serde_json::to_value(&normalised).unwrap_or(serde_json::Value::Null);
         Box::pin(async move {
+            if let Some(e) = label_error {
+                return Err(e);
+            }
+            // Chief is virtual (never persisted) and never auto-archived, so
+            // an opt-out there could only be echoed and then lost.
+            if id.is_chief() && update.auto_archive_disabled.is_some() {
+                return Err(Error::InvalidParams(
+                    "workspace.update: `autoArchiveDisabled` does not apply to the Chief workspace"
+                        .to_string(),
+                ));
+            }
+            // `Retired` is entered only through `workspace.retire` / the
+            // automatic sweep (ownership proof, teardown, folder removal):
+            // a generic status write must never produce it.
+            if update.status == Some(WorkspaceStatus::Retired) {
+                return Err(Error::InvalidParams(
+                    "workspace.update: status \"Retired\" is set only by workspace.retire"
+                        .to_string(),
+                ));
+            }
             self.require_member(&id).await?;
             // Multiplayer w3: a member may steer the workspace card (title /
             // tags / status message / status image); every other field —
@@ -23990,6 +23800,15 @@ impl WorkspaceApi for Services {
             // PR fields below.
             if let Some(v) = update.status_image_asset_id {
                 ws.status_image_asset_id = v.filter(|s| !s.trim().is_empty());
+            }
+            // Home label (§9.1): `null` clears, a string sets the trimmed
+            // value validated above, missing leaves it untouched.
+            if let Some(v) = normalised.label.clone() {
+                ws.label = v;
+            }
+            // Auto-archive opt-out (§5.1): missing leaves it untouched.
+            if let Some(v) = update.auto_archive_disabled {
+                ws.auto_archive_disabled = v;
             }
             if let Some(v) = update.branch {
                 ws.branch = v;
@@ -24089,6 +23908,17 @@ impl WorkspaceApi for Services {
                 ws.branch = store
                     .update_workspace_with_branch(&ws, branch_update.as_deref())
                     .await?;
+                // The full-row write leaves `label` alone so a stale snapshot
+                // elsewhere cannot revert it; persist an explicit change here.
+                if let Some(label) = normalised.label.as_ref() {
+                    store.set_workspace_label(&ws.id, label.as_deref()).await?;
+                }
+                // Same scoped-write rule for the auto-archive opt-out.
+                if let Some(disabled) = update.auto_archive_disabled {
+                    store
+                        .set_workspace_auto_archive_disabled(&ws.id, disabled)
+                        .await?;
+                }
                 if let Some(archived) = want_archived {
                     // Delegate the lifecycle flip to the fenced path: it
                     // returns the derived record (`lastActivity` /
@@ -24217,231 +24047,35 @@ impl WorkspaceApi for Services {
         id: WorkspaceId,
         caller_agent_id: Option<AgentId>,
     ) -> BoxFuture<'_, Result<Workspace>> {
-        let store = self.store.clone();
-        let bus = self.event_bus.clone();
-        let this = self.clone();
-        // Graceful-interrupt capability: `agent_manager()` upgrades the weak
-        // reference; read-only/test wiring with no manager attached simply
-        // skips the sweep and still archives.
-        let manager = self.agent_manager();
         Box::pin(async move {
-            self.require_workspace_manager(&id, "workspace.archive")
-                .await?;
-            // Chief cannot be archived: it is a fixed virtual workspace, so
-            // return the synthesized shape unchanged rather than mutating the
-            // seeded row (TS virtual-workspace guard parity).
-            if id.is_chief() {
-                return Ok(chief_workspace());
-            }
-            let mut ws = store.get_workspace(&id).await?;
-            // Archive ↔ unarchive fence (see `ArchiveFence`): held from
-            // before the commit until the detached guests' queued messages
-            // are dropped and their removal deltas are out (the guard moves
-            // into the detached tail below). Every unarchive flips under the
-            // same fence, and `workspace.members.add` refuses while the row
-            // is archived, so no unarchive + re-add + fresh enqueue of a
-            // detached principal can interleave with the tail's drop — the
-            // tail never drops a message a CURRENT member queued nor
-            // announces the removal of a member who is seated again.
-            let fence = this.archive_fence.acquire(&id).await;
-            let now = now_iso();
-            // Archiving removes guests: the Archived flip, every non-owner
-            // membership delete and every open-invite revoke commit in ONE
-            // `BEGIN IMMEDIATE` transaction (scoped column write — never a
-            // full-row replace of the `get_workspace` read above). A store
-            // failure fails the RPC with the row still active: access
-            // revocation is never best-effort. Unarchive does NOT restore
-            // either; a guest rejoins by a fresh invite.
-            this.cancel_script_monitors(&id, None, "workspace-archived")
-                .await?;
-            let guest_sweep = store.archive_workspace_detaching_guests(&id, &now).await?;
-            ws.status = WorkspaceStatus::Archived;
-            ws.archived = true;
-            ws.archived_at = Some(now.clone());
-            ws.updated_at = now;
-            // Everything below the persist runs on a DETACHED task
-            // (intent-hq/monorepo#1577): the sweeps can cancel this very
-            // caller. A background hook whose script calls
-            // `ws.workspace.archive()` is itself swept by
-            // `cancel_workspace_hooks` below, which aborts the hook's
-            // scheduler task — i.e. the task awaiting this future. Inline,
-            // that abort dropped the rest of the tail mid-flight and the
-            // §6.5 `workspace:updated` delta was never published, leaving
-            // clients stale on an archived workspace. Spawning detaches the
-            // tail's lifetime from the caller's: aborting the caller only
-            // drops the `JoinHandle` (never the task), so the sweeps, the
-            // derived fields, and the emit always complete. On the hook path
-            // the abort means `archive()` never returns to the script, which
-            // stops running for good — the hook is `cancelled` by the sweep
-            // like any other hook in the workspace.
-            let id_for_log = id.clone();
-            let tail = self.store_tasks.spawn_draining(async move {
-                let mut ws = ws;
-                // Announce the committed guest sweep first — one
-                // `{ members, removedPrincipalId, memberCount }` delta per
-                // detached collaborator (queued messages dropped), then one
-                // `{ invites: true }` when an invite was revoked — so the
-                // deltas describe the transaction that just committed and
-                // precede every other archive-tail event. Still under the
-                // fence taken before the commit: released right after, so
-                // a waiting unarchive proceeds only once the drops and the
-                // removal deltas are done.
-                if let Some(park) = &this.archive_predrop_park {
-                    park.entered.notify_one();
-                    park.release.notified().await;
-                }
-                this.publish_archived_guest_deltas(&id, &guest_sweep).await;
-                if let Some(park) = &this.archive_tail_park {
-                    park.entered.notify_one();
-                    park.release.notified().await;
-                }
-                drop(fence);
-                // Gracefully interrupt every in-flight turn in the workspace —
-                // the `agent.stop` keep-alive semantics (`AgentManager::interrupt`):
-                // turn cancelled over the wire, draining worker aborted, terminal
-                // `agent:stream:end` emitted, provider child + ACP session kept
-                // alive. Unlike `delete_workspace` nothing is deleted: session
-                // rows, transcripts, completion watches, and pending message
-                // queues all survive so unarchive can resume work. Runs AFTER the
-                // archived row is persisted so any concurrent queue-drain kick
-                // observes the archived flag and parks instead of respawning a
-                // turn (see the archived gate in `try_drain_queue`).
-                //
-                // Residual race (deliberate trade-off): a drain that read the
-                // workspace row BEFORE the persist above can still claim the
-                // in-flight slot after the `list_busy` snapshot below, spawning
-                // one stray turn in the freshly archived workspace that this
-                // sweep misses. The window is a few statements wide and the
-                // failure is benign — that turn runs to completion once and every
-                // subsequent drain/wake parks behind the archived gates — so the
-                // sweep accepts it rather than adding a post-claim re-check to
-                // the hot drain path.
-                //
-                // The initiating agent (`caller_agent_id`, set on the agent-facing
-                // `ws.workspace.archive` host — the MCP front door and the
-                // background-hook runtime, which builds the same host for the
-                // hook owner; the JSON-RPC front door passes `None`) is excluded.
-                // On the MCP path the caller is necessarily mid-turn — blocked
-                // awaiting this very tool call — so interrupting it aborts the
-                // worker that owns the in-flight MCP dispatch: the tool result
-                // never reaches the child, the turn never settles, and the busy
-                // slot leaks (workspace activity stays `agent_running`). The
-                // caller's turn ends normally once the tool result is delivered.
-                // On the hook path the "caller" is the hook owner, which may have
-                // an independent in-flight turn that this sweep now skips; that
-                // turn runs to completion in the freshly archived workspace and
-                // every subsequent drain/wake parks behind the archived gates —
-                // the same benign-runaway trade-off as the residual race above.
-                if let Some(manager) = manager {
-                    for (agent_id, agent_ws) in manager.list_busy() {
-                        if agent_ws == id && Some(&agent_id) != caller_agent_id.as_ref() {
-                            manager.interrupt(&agent_id).await;
-                        }
-                    }
-                }
-                // Cancel every active background hook in the workspace: task
-                // aborted, state persisted to `cancelled`, `hook:cancelled`
-                // emitted — silently per hook. Unarchive does NOT resurrect
-                // cancelled hooks; the consolidated notice below tells the
-                // owner to reschedule if the condition still matters.
-                let cancelled_hooks = this.cancel_workspace_hooks(&id).await;
-                // Cancel every ACTIVE PR monitor the same way
-                // (intent-hq/monorepo#1828): state persisted to `cancelled`,
-                // `prMonitor:cancelled` emitted, silently per monitor.
-                // Unarchive does NOT resurrect cancelled monitors. Without
-                // this sweep an archived workspace's displayStatus rollup
-                // reads `in_progress` indefinitely off the active-monitor
-                // signal.
-                let cancelled_monitors = this.cancel_workspace_pr_monitors(&id).await;
-                // ONE consolidated wake per affected owner naming every hook
-                // and monitor the two sweeps cancelled, THEN the owner's
-                // deferral backstop (the per-item cancels above skipped it so
-                // a deferred completion watch stays armed behind the queued
-                // notice). Runs AFTER the archived row is persisted so the
-                // wake parks behind the archived gate in
-                // `deliver_wake_message` (queued at most, no turn spawned) —
-                // the same reason the interrupt sweep above runs post-persist
-                // — and is only ever read after unarchive, which is the
-                // moment its wording is written for.
-                this.notify_owners_of_archived_watches(&id, cancelled_hooks, cancelled_monitors)
-                    .await;
-                // Derive `lastActivity` (§9.1) so archive callers get the
-                // authoritative wire shape without a follow-up `workspace.get`,
-                // and persist it through the scoped monotonic write
-                // (monorepo#1585).
-                this.derive_and_persist_last_activity(&mut ws, "workspace.archive")
-                    .await;
-                // Derive `activity` from live agent state (§9.9) so the mutation
-                // response carries `agent_running` when agents are in-flight,
-                // not the stale default `idle` from the persisted row.
-                ws.activity = this.workspace_activity(&ws.id);
-                // §6.5 has no `workspace:archived`; mirror the reference emitter and
-                // publish `workspace:updated` with the full applied delta
-                // (`archived`/`status`/`archivedAt`) so subscribers flip state
-                // without a re-read. `archivedAt` is the same timestamp persisted
-                // on the row above.
-                //
-                // Fenced on the archive still being current: the sweeps above
-                // ran outside the fence, so an unarchive may have flipped the
-                // row (and announced `archived: false`) meanwhile — its own
-                // delta is the latest word, and re-announcing THIS call's
-                // archive after it would leave clients on a stale archived
-                // state. Re-read under the fence and publish only when the
-                // row still carries this call's `archivedAt`; the flip and
-                // its delta happen under the same fence, so the two
-                // announcements can never cross.
-                let _fence = this.archive_fence.acquire(&ws.id).await;
-                let still_archived = match store.get_workspace(&ws.id).await {
-                    Ok(row) => row.archived && row.archived_at == ws.archived_at,
-                    Err(e) => {
-                        tracing::warn!(
-                            workspace = %ws.id.as_str(),
-                            error = %e,
-                            "workspace.archive: row re-read failed before the archived delta; publishing"
-                        );
-                        true
-                    }
-                };
-                if still_archived {
-                    publish_event(
-                        bus.as_ref(),
-                        workspace_updated_event(
-                            &ws.id,
-                            &serde_json::json!({
-                                "archived": true,
-                                "status": ws.status,
-                                "archivedAt": ws.archived_at,
-                            }),
-                        ),
-                    )
-                    .await;
-                }
-                ws
-            });
-            // Awaiting the handle keeps the caller-visible contract intact
-            // (the archived workspace is returned only after the tail ran);
-            // a cancelled caller simply drops this await while the detached
-            // tail runs on. A `JoinError` means the tail itself panicked —
-            // the row is already archived, so surface it rather than
-            // reporting a bogus success shape.
-            let tail =
-                tail.ok_or_else(|| Error::Internal("daemon writer admission closed".into()))?;
-            let mut ws = tail.await.map_err(|e| {
-                // The `JoinError` text names no workspace, so log the id —
-                // otherwise a panicked tail is undiagnosable from daemon logs.
-                tracing::error!(
-                    workspace = %id_for_log.as_str(),
-                    error = %e,
-                    "workspace.archive: post-persist tail task failed; row is archived"
-                );
-                Error::Internal(format!("archive tail task failed: {e}"))
-            })?;
-            // Membership summary (multiplayer w1) read AFTER the guest
-            // sweep, so the mutation response carries the post-detach
-            // `memberCount` / `openInviteCount`.
-            self.attach_workspace_membership(&mut ws).await;
-            Ok(ws)
+            self.archive_workspace_with_mode(id, caller_agent_id, false)
+                .await?
+                .ok_or_else(|| Error::Internal("manual archive refused".into()))
         })
+    }
+
+    fn retired_workspace_for(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<Option<WorkspaceId>>> {
+        Box::pin(async move {
+            self.store
+                .retired_workspace_for(workspace_id.as_ref(), agent_id.as_ref())
+                .await
+        })
+    }
+
+    fn is_plain_folder_workspace(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, bool> {
+        Box::pin(async move { self.is_plain_folder(&workspace_id).await })
+    }
+
+    fn retire_workspace(
+        &self,
+        id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        Box::pin(self.retire_workspace_op(id, caller_agent_id))
     }
 
     fn unarchive_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Workspace>> {
@@ -24453,622 +24087,6 @@ impl WorkspaceApi for Services {
             self.require_workspace_manager(&id, "workspace.unarchive")
                 .await?;
             let (mut ws, _) = this.unarchive_workspace_inner(id, None).await?;
-            this.attach_workspace_membership(&mut ws).await;
-            Ok(ws)
-        })
-    }
-
-    fn duplicate_workspace(
-        &self,
-        id: WorkspaceId,
-        new_title: Option<String>,
-    ) -> BoxFuture<'_, Result<Workspace>> {
-        let store = self.store.clone();
-        let bus = self.event_bus.clone();
-        let worktree_locks = self.worktree_locks.clone();
-        let this = self.clone();
-        let boot_workspaces_root = self.workspaces_root.clone();
-        let cow_isolation = self.effective_settings().workspace.cow_isolation;
-        let worktrees_location = settings::worktrees_location(&self.effective_settings());
-        // Startup pin (`INTENTD_WORKSPACES_DIR` → pinned `workspaces.root`)
-        // keeps precedence over the `workspace.worktreesLocation` setting.
-        let workspaces_root_pinned = self
-            .settings_registry
-            .as_deref()
-            .and_then(|r| r.origin("workspaces.root"))
-            == Some(SettingOrigin::Flag);
-        Box::pin(async move {
-            self.require_workspace_manager(&id, "workspace.duplicate")
-                .await?;
-            // Chief is virtual and never carries user content; duplication is
-            // not meaningful (TS parity: coverflow never exposes a duplicate
-            // affordance on the seeded row).
-            if id.is_chief() {
-                return Err(Error::InvalidParams(
-                    "cannot duplicate chief workspace".to_string(),
-                ));
-            }
-            // Same parent-dir precedence as `workspace.create`: startup pin >
-            // `workspace.worktreesLocation` > boot root — so a duplicate lands
-            // next to where a freshly created workspace would.
-            let workspaces_root = resolve_workspaces_parent(
-                boot_workspaces_root,
-                workspaces_root_pinned,
-                &worktrees_location,
-            )?;
-            let source = store.get_workspace(&id).await?;
-            // Fresh id: reuse the random adjective-animal slug generator and
-            // uniquify against live rows, tombstones, and stray directories.
-            // Retries stay bounded so a wildly saturated slug space fails fast
-            // rather than looping forever; if the budget is exhausted without
-            // finding an available slug we surface `Internal` rather than
-            // silently returning a colliding id.
-            let mut new_id = WorkspaceId::from(intent_core::slug::generate_workspace_slug());
-            let mut found = false;
-            for _ in 0..32 {
-                if workspace_id_available(&store, &workspaces_root, &new_id).await {
-                    found = true;
-                    break;
-                }
-                new_id = WorkspaceId::from(intent_core::slug::generate_workspace_slug());
-            }
-            if !found {
-                return Err(Error::Internal(
-                    "workspace.duplicate: exhausted slug retries without finding an available id"
-                        .to_string(),
-                ));
-            }
-            let now = now_iso();
-            let title = new_title
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| {
-                    if source.title.trim().is_empty() {
-                        "Untitled (Copy)".to_string()
-                    } else {
-                        format!("{} (Copy)", source.title)
-                    }
-                });
-            // Copy the source's configuration verbatim but reset runtime state:
-            // fresh id, branch pinned to the new id (TS `duplicateWorkspace`
-            // parity), no PR/aggregates/token-usage carried over. Worktree
-            // provisioning below mirrors `workspace.create` — set on `ws`
-            // *before* the `insert_workspace` call so the row persists with
-            // its `worktreePath`/`baseCommitSha` in one write.
-            let mut ws = Workspace {
-                id: new_id.clone(),
-                title,
-                branch: new_id.0.clone(),
-                base_ref: source.base_ref.clone(),
-                base_commit_sha: None,
-                status: WorkspaceStatus::Active,
-                status_message: None,
-                status_image_asset_id: None,
-                activity: WorkspaceActivity::Idle,
-                attention: WorkspaceAttention::None,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                // Stamp the wire `lastActivity` at creation time (parity with
-                // `workspace.create`) so the returned `Workspace` is never
-                // missing it; the post-insert `derive_last_activity` below
-                // then folds in any copied notes / activity carried over from
-                // the source workspace.
-                last_activity: Some(now.clone()),
-                last_content_activity: None,
-                tags: source.tags.clone(),
-                path: source.path.clone(),
-                repository_path: source.repository_path.clone(),
-                repository_owner: source.repository_owner.clone(),
-                repository_name: source.repository_name.clone(),
-                worktree_path: None,
-                scope: source.scope.clone(),
-                skip_worktree: source.skip_worktree,
-                setup_script: None,
-                is_remote: source.is_remote,
-                default_model: source.default_model.clone(),
-                pr_number: None,
-                pr_url: None,
-                pr_status: None,
-                active_pull_request: None,
-                pull_requests: None,
-                context_links: None,
-                archived: false,
-                archived_at: None,
-                task_stats: None,
-                agent_summary: None,
-                diff_summary: None,
-                token_usage: None,
-                cow_supported: None,
-                browser_client_id: None,
-                pull_requests_total: None,
-                display_status: None,
-                waiting: false,
-                checkout_mode: None,
-                disk_usage: None,
-                pending_delete_at: None,
-                membership: None,
-            };
-            // Provision the checkout for the duplicate (TS
-            // `duplicateWorkspace` parity, mirroring the `workspace.create`
-            // flow): a duplicated local workspace off a local git repo gets a
-            // checkout at `<root>/<workspaceId>/<repo-slug>` on a branch named
-            // for its id — a linked worktree, or a standalone CoW clone when
-            // `workspace.cowIsolation` is on (same decision matrix as create,
-            // including the worktree fallback on an Unsupported/failed
-            // probe). Skipped for remote/`skipWorktree` sources and for
-            // non-repo `repositoryPath`s. Provisioning failures are logged
-            // and swallowed — the FE reference continues on worktree failure
-            // ("Continue without worktree - user can create it manually").
-            //
-            // Exception (intent-hq/monorepo#1560): when the SOURCE's checkout
-            // is standalone (`cow`/`direct`) the duplicate must never hold a
-            // live filesystem reference into the source workspace's directory
-            // — a linked worktree rooted there is orphaned when the source is
-            // deleted, and deleting the duplicate mutates the source. Such a
-            // duplicate is always standalone too (CoW clone, else a plain
-            // local clone), `workspace.cowIsolation` is ignored (parity with
-            // cache-hydrated create), and the source checkout — not the
-            // source's `repositoryPath` — is the clone source.
-            let source_standalone = matches!(
-                source.checkout_mode,
-                Some(intent_core::CheckoutMode::Cow | intent_core::CheckoutMode::Direct)
-            );
-            // For a hydrated standalone source the checkout is `worktreePath`;
-            // for an `isNewRepo` `direct` source there is none and the
-            // repository itself IS the checkout.
-            let repo_dir = source_standalone
-                .then(|| {
-                    source
-                        .worktree_path
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .map(PathBuf::from)
-                })
-                .flatten()
-                .or_else(|| {
-                    ws.repository_path
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .map(PathBuf::from)
-                });
-            if let Some(repo_dir) = repo_dir {
-                if !ws.is_remote && !ws.skip_worktree && repo_dir.join(".git").exists() {
-                    let repo_name =
-                        known_repo_name(ws.repository_name.as_deref(), &repo_dir.to_string_lossy());
-                    let ws_dir = workspaces_root.join(&ws.id.0);
-                    let wt_path = ws_dir.join(worktree_folder_slug(&repo_name));
-                    let mode = if source_standalone {
-                        // Standalone source: probe CoW from the source
-                        // checkout and fall back to a plain local clone —
-                        // never a linked worktree. A gitfile `.git` skips the
-                        // probe (CoW-cloning it would rewrite the source
-                        // checkout on the branch switch + hard reset) and goes
-                        // straight to the clone, which is safe from any
-                        // checkout shape.
-                        if repo_dir.join(".git").is_file() {
-                            tracing::warn!(
-                                source_checkout = %repo_dir.display(),
-                                "workspace.duplicate: standalone source checkout has a gitfile .git; provisioning a plain local clone instead of a CoW clone"
-                            );
-                            intent_core::CheckoutMode::Direct
-                        } else {
-                            std::fs::create_dir_all(&ws_dir).map_err(|e| {
-                                Error::Internal(format!(
-                                    "cannot create workspace dir for CoW probe: {e}"
-                                ))
-                            })?;
-                            let probe_repo = repo_dir.clone();
-                            let probe_dst = ws_dir.clone();
-                            let support = tokio::task::spawn_blocking(move || {
-                                intent_git::cow_probe(&probe_repo, &probe_dst)
-                            })
-                            .await
-                            .map_err(|e| Error::Internal(format!("CoW probe task failed: {e}")))?;
-                            match support {
-                                Ok(intent_git::CowSupport::Supported) => {
-                                    intent_core::CheckoutMode::Cow
-                                }
-                                Ok(intent_git::CowSupport::Unsupported) => {
-                                    intent_core::CheckoutMode::Direct
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        source_checkout = %repo_dir.display(),
-                                        error = %e,
-                                        "workspace.duplicate: CoW probe failed; duplicating the standalone source via a local clone (direct)"
-                                    );
-                                    intent_core::CheckoutMode::Direct
-                                }
-                            }
-                        }
-                    } else if cow_isolation && repo_dir.join(".git").is_file() {
-                        // A linked worktree's `.git` is a gitfile pointing
-                        // into the original repository's
-                        // `.git/worktrees/<name>`: CoW-cloning it would give
-                        // the clone a `.git` that still points at the
-                        // ORIGINAL repo, so the branch switch + hard reset
-                        // would rewrite the user's source checkout. Provision
-                        // a linked worktree instead.
-                        tracing::warn!(
-                            repository_path = %repo_dir.display(),
-                            "workspace.duplicate: repositoryPath has a gitfile .git (linked worktree or submodule checkout); CoW-cloning it would corrupt the source checkout — provisioning a linked worktree instead"
-                        );
-                        intent_core::CheckoutMode::Worktree
-                    } else if cow_isolation {
-                        // CoW probe: repo dir → `<root>/<wsId>` (the clone's
-                        // parent). Same fallback semantics as create: the
-                        // repository can live on any filesystem and reflinks
-                        // cannot cross volumes, so Unsupported (or a probe
-                        // error) falls back to a linked worktree instead of
-                        // failing the duplicate.
-                        std::fs::create_dir_all(&ws_dir).map_err(|e| {
-                            Error::Internal(format!(
-                                "cannot create workspace dir for CoW probe: {e}"
-                            ))
-                        })?;
-                        let probe_repo = repo_dir.clone();
-                        let probe_dst = ws_dir.clone();
-                        let support = tokio::task::spawn_blocking(move || {
-                            intent_git::cow_probe(&probe_repo, &probe_dst)
-                        })
-                        .await
-                        .map_err(|e| Error::Internal(format!("CoW probe task failed: {e}")))?;
-                        match support {
-                            Ok(intent_git::CowSupport::Supported) => intent_core::CheckoutMode::Cow,
-                            Ok(intent_git::CowSupport::Unsupported) => {
-                                tracing::warn!(
-                                    repository_path = %repo_dir.display(),
-                                    workspaces_root = %workspaces_root.display(),
-                                    "workspace.duplicate: CoW isolation is enabled but the repository's filesystem cannot CoW-clone into the workspaces root; falling back to a linked worktree"
-                                );
-                                intent_core::CheckoutMode::Worktree
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    repository_path = %repo_dir.display(),
-                                    error = %e,
-                                    "workspace.duplicate: CoW probe failed; falling back to a linked worktree"
-                                );
-                                intent_core::CheckoutMode::Worktree
-                            }
-                        }
-                    } else {
-                        intent_core::CheckoutMode::Worktree
-                    };
-                    // Uniquify the branch name against the source repo's
-                    // local/remote-tracking branches so a `newId` collision
-                    // with an existing branch (rare, but possible when the
-                    // repo already carries prior workspace branches) does not
-                    // fail the worktree provisioning.
-                    let branch_repo = repo_dir.clone();
-                    let desired = ws.branch.clone();
-                    let branch_result = tokio::task::spawn_blocking(move || {
-                        intent_git::branches::ensure_unique_branch_name(&branch_repo, &desired)
-                    })
-                    .await;
-                    let branch = match branch_result {
-                        Ok(Ok(b)) => b,
-                        Ok(Err(e)) => {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                error = %e,
-                                "workspace.duplicate: branch uniquification failed; falling back to workspace-id branch name"
-                            );
-                            ws.branch.clone()
-                        }
-                        Err(join_err) => {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                error = %join_err,
-                                "workspace.duplicate: branch uniquification task failed; falling back to workspace-id branch name"
-                            );
-                            ws.branch.clone()
-                        }
-                    };
-                    ws.branch = branch.clone();
-                    let name = ws.id.0.clone();
-                    let base_ref = ws.base_ref.clone();
-                    let provision = |mode: intent_core::CheckoutMode| {
-                        let name = name.clone();
-                        let base_ref = base_ref.clone();
-                        let repo = repo_dir.clone();
-                        let wt = wt_path.clone();
-                        let provision_branch = branch.clone();
-                        let locks = worktree_locks.clone();
-                        let lock_key = repo_dir.clone();
-                        async move {
-                            // `cowCloneExclude` comes from the source repo's
-                            // config; only the CoW clone path consumes it.
-                            let clone_excludes = if mode == intent_core::CheckoutMode::Cow {
-                                repo_config::read_repo_config(&repo)
-                                    .await
-                                    .cow_clone_exclude
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            let lock_requested = std::time::Instant::now();
-                            locks
-                                .with_lock(&lock_key, move || async move {
-                                    let lock_wait = lock_requested.elapsed();
-                                    let provision_started = std::time::Instant::now();
-                                    let repo_for_log = repo.clone();
-                                    let result = tokio::task::spawn_blocking(move || match mode {
-                                        intent_core::CheckoutMode::Cow => {
-                                            intent_git::cow_checkout::provision_cow_checkout(
-                                                &repo,
-                                                &wt,
-                                                &provision_branch,
-                                                base_ref.as_deref(),
-                                                "origin",
-                                                &clone_excludes,
-                                            )
-                                        }
-                                        intent_core::CheckoutMode::Worktree => {
-                                            intent_git::worktree::provision_worktree(
-                                                &repo,
-                                                &name,
-                                                &wt,
-                                                &provision_branch,
-                                                base_ref.as_deref(),
-                                                "origin",
-                                            )
-                                        }
-                                        // Standalone (`cow`/`direct`) sources
-                                        // fall back to a self-contained plain
-                                        // local clone of the source checkout
-                                        // rather than a linked worktree
-                                        // rooted in it (monorepo#1560).
-                                        intent_core::CheckoutMode::Direct => {
-                                            intent_git::cow_checkout::provision_local_clone_checkout(
-                                                &repo,
-                                                &wt,
-                                                &provision_branch,
-                                                base_ref.as_deref(),
-                                            )
-                                        }
-                                    })
-                                    .await;
-                                    tracing::info!(
-                                        repository_path = %repo_for_log.display(),
-                                        mode = ?mode,
-                                        lock_wait_ms = u64::try_from(lock_wait.as_millis()).unwrap_or(u64::MAX),
-                                        provision_ms = u64::try_from(provision_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                                        ok = matches!(&result, Ok(Ok(_))),
-                                        "workspace.duplicate: checkout provisioning lock wait + duration"
-                                    );
-                                    result
-                                })
-                                .await
-                        }
-                    };
-                    let sha_result = provision(mode).await;
-                    let (mode, sha_result) = match sha_result {
-                        Ok(Err(Error::Unsupported(reason)))
-                            if mode == intent_core::CheckoutMode::Cow =>
-                        {
-                            // Safety net (create parity): the pre-provisioning
-                            // probe passed but the clone itself was still
-                            // unsupported. Retry — as a plain local clone for
-                            // a standalone source (never a worktree rooted in
-                            // its checkout), else as a linked worktree; the
-                            // #774 empty-dir cleanup runs between attempts.
-                            let retry_mode = if source_standalone {
-                                intent_core::CheckoutMode::Direct
-                            } else {
-                                intent_core::CheckoutMode::Worktree
-                            };
-                            tracing::warn!(
-                                repository_path = %repo_dir.display(),
-                                reason = %reason,
-                                retry_mode = ?retry_mode,
-                                "workspace.duplicate: CoW checkout provisioning unsupported despite a passing probe; retrying"
-                            );
-                            remove_workspace_dir_if_empty(&ws_dir);
-                            (retry_mode, provision(retry_mode).await)
-                        }
-                        other => (mode, other),
-                    };
-                    // `provision_worktree` creates (or reuses) the branch
-                    // before `git worktree add`; on partial failure the branch
-                    // may exist without a worktree tracking it, and
-                    // `workspace.delete` only cleans the branch when
-                    // `worktree_path` is set. Best-effort delete it here to
-                    // avoid orphaning a `<workspaceId>` branch in the source
-                    // repo. Runs for both the inner-error and JoinError paths
-                    // because the blocking task may have created the branch
-                    // before panicking. Not needed for CoW: the branch is
-                    // created only inside the clone, which
-                    // `provision_cow_checkout` already removes on failure —
-                    // the source repository is never touched.
-                    let ws_id = ws.id.clone();
-                    let cleanup_orphan_branch = |reason: &'static str| {
-                        // Two owned handles to the same repo path: `lock_key`
-                        // is borrowed by `with_lock`, while `repo_for_delete`
-                        // is moved into the blocking closure. Splitting them
-                        // avoids a borrow/move conflict on a single binding.
-                        let lock_key = repo_dir.clone();
-                        let repo_for_delete = repo_dir.clone();
-                        let cleanup_branch = branch.clone();
-                        let cleanup_locks = worktree_locks.clone();
-                        let cleanup_ws_id = ws_id.clone();
-                        let branch_for_log = branch.clone();
-                        async move {
-                            let cleanup = cleanup_locks
-                                .with_lock(&lock_key, move || async move {
-                                    tokio::task::spawn_blocking(move || {
-                                        intent_git::branches::delete_local_branch(
-                                            &repo_for_delete,
-                                            &cleanup_branch,
-                                        )
-                                    })
-                                    .await
-                                })
-                                .await;
-                            match cleanup {
-                                Ok(Ok(())) => {}
-                                Ok(Err(cleanup_err)) => tracing::debug!(
-                                    workspace = %cleanup_ws_id.as_str(),
-                                    branch = %branch_for_log,
-                                    reason,
-                                    error = %cleanup_err,
-                                    "workspace.duplicate: best-effort branch cleanup did not delete branch (may not have been created)"
-                                ),
-                                Err(join_err) => tracing::warn!(
-                                    workspace = %cleanup_ws_id.as_str(),
-                                    branch = %branch_for_log,
-                                    reason,
-                                    error = %join_err,
-                                    "workspace.duplicate: best-effort branch cleanup task failed"
-                                ),
-                            }
-                        }
-                    };
-                    match sha_result {
-                        Ok(Ok(sha)) => {
-                            ws.worktree_path = Some(wt_path.to_string_lossy().to_string());
-                            ws.base_commit_sha = Some(sha);
-                            ws.checkout_mode = Some(mode);
-                            if source_standalone {
-                                // Self-contained duplicate (monorepo#1560,
-                                // create-hydration parity): the workspace
-                                // checkout IS the repository, so
-                                // `repositoryPath` must point at it rather
-                                // than at the source workspace's directory —
-                                // which dangles once the source is deleted
-                                // and breaks repo-config reads and
-                                // duplicate-of-a-duplicate.
-                                ws.repository_path = Some(wt_path.to_string_lossy().to_string());
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                error = %e,
-                                "workspace.duplicate: checkout provisioning failed; continuing without worktree"
-                            );
-                            if mode == intent_core::CheckoutMode::Worktree {
-                                cleanup_orphan_branch("provision_worktree returned Err").await;
-                            }
-                            clear_standalone_repository_path(&mut ws, source_standalone);
-                            if cow_isolation || source_standalone {
-                                // The CoW probe pre-created `<root>/<wsId>`
-                                // (both for a CoW checkout and for the
-                                // worktree/local-clone fallback); drop it if
-                                // it is left empty (#774). The metadata write
-                                // below recreates the dir with content for the
-                                // (worktree-less) duplicate row.
-                                remove_workspace_dir_if_empty(&ws_dir);
-                            }
-                        }
-                        Err(join_err) => {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                error = %join_err,
-                                "workspace.duplicate: checkout provisioning task failed"
-                            );
-                            if mode == intent_core::CheckoutMode::Worktree {
-                                cleanup_orphan_branch("provision_worktree task JoinError").await;
-                            }
-                            clear_standalone_repository_path(&mut ws, source_standalone);
-                            if cow_isolation || source_standalone {
-                                remove_workspace_dir_if_empty(&ws_dir);
-                            }
-                        }
-                    }
-                }
-            }
-            // Seed the duplicate's auto-commit override from the source's
-            // effective value (source override → global fallback) in the same
-            // INSERT, matching the atomic mirror-at-creation semantics of
-            // `workspace.create`.
-            let source_auto_commit = this.effective_auto_commit(&id).await;
-            store
-                .insert_workspace_with_auto_commit(&ws, Some(source_auto_commit))
-                .await?;
-            // Record branch provenance so `workspace.delete` cleans up the
-            // duplicated branch alongside its worktree (same guard as
-            // `workspace.create`: only auto-generated branches are deleted).
-            if ws.worktree_path.is_some() {
-                if let Err(e) = store
-                    .set_workspace_branch_auto_generated(&ws.id, true)
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to record branch provenance");
-                }
-            }
-            if let Err(e) = write_workspace_metadata_file(&workspaces_root, &ws) {
-                tracing::warn!(
-                    workspace = %ws.id.as_str(),
-                    error = %e,
-                    "workspace.duplicate: failed to write .workspace/workspace.json"
-                );
-            }
-            publish_event(bus.as_ref(), workspace_created_event(&ws)).await;
-            // `workspace.duplicate` never runs a setup script, but the setup
-            // lifecycle (§6.5) still completes so clients waiting on
-            // `workspace:setup:completed` converge on every create-shaped flow.
-            record_setup_skipped(&this.workspace_setup_states, &ws.id);
-            publish_event(
-                bus.as_ref(),
-                workspace_setup_completed_event(&ws.id, false, None),
-            )
-            .await;
-            // Seed the default spec note for the new workspace (mirrors the
-            // `workspace.create` flow so `note.list` returns the well-known
-            // `spec` id immediately).
-            ensure_spec_note(&store, bus.as_ref(), &ws.id).await?;
-            // Copy over every non-`spec` note from the source with a freshly
-            // minted id; per-note failures are logged and skipped so a single
-            // bad row does not abort the duplication.
-            match store.list_notes(&id).await {
-                Ok(source_notes) => {
-                    for src in source_notes {
-                        if src.id.as_str() == "spec" {
-                            continue;
-                        }
-                        let clone = Note {
-                            id: NoteId::new(),
-                            workspace_id: ws.id.clone(),
-                            title: src.title,
-                            content: src.content,
-                            content_type: src.content_type,
-                            tags: src.tags,
-                            is_pinned: src.is_pinned,
-                            is_archived: src.is_archived,
-                            is_default: false,
-                            parent_id: None,
-                            visibility: src.visibility,
-                            metadata: NoteMetadata::default(),
-                            created_at: now.clone(),
-                            rev: 0,
-                            updated_at: now.clone(),
-                        };
-                        if let Err(e) =
-                            persist_new_note(&store, &clone, &system_version_author()).await
-                        {
-                            tracing::warn!(
-                                workspace = %ws.id.as_str(),
-                                error = %e,
-                                "workspace.duplicate: failed to copy note"
-                            );
-                        }
-                    }
-                }
-                Err(e) => tracing::warn!(
-                    workspace = %id.as_str(),
-                    error = %e,
-                    "workspace.duplicate: failed to list source notes"
-                ),
-            }
-            // Fold in copied notes/sessions so the returned `lastActivity`
-            // matches what `workspace.list`/`workspace.get` would compute for
-            // the new row (§9.1, mutation-path parity).
-            this.derive_last_activity(&mut ws).await;
-            // Derive `activity` from live agent state (§9.9) for consistency
-            // with other mutation paths. For a fresh workspace with no agents,
-            // activity naturally remains `idle`.
-            ws.activity = this.workspace_activity(&ws.id);
             this.attach_workspace_membership(&mut ws).await;
             Ok(ws)
         })
@@ -25093,6 +24111,9 @@ impl WorkspaceApi for Services {
             // surfaces a `NotFound` at the trait layer instead of silently
             // sweeping a random directory.
             let ws = store.get_workspace(&id).await?;
+            // Never inside a plain folder (§5.1); fail closed on a failed
+            // lookup.
+            let plain_guard = plain_folder::PlainFolderGuard::load(&store).await;
             // Best-effort recursive delete of the daemon-owned cache directory
             // (`<parent>/<id>/cache`). The parent candidates cover the
             // persisted worktree's parent (the location in force at create
@@ -25107,6 +24128,13 @@ impl WorkspaceApi for Services {
                 worktrees_location.as_deref(),
             ) {
                 let cache_dir = dir.join("cache");
+                if !plain_folder::PlainFolderGuard::removable(
+                    &plain_guard,
+                    &cache_dir,
+                    "workspace.cleanup",
+                ) {
+                    continue;
+                }
                 let cache_task =
                     tokio::task::spawn_blocking(move || {
                         match std::fs::remove_dir_all(&cache_dir) {
@@ -25463,6 +24491,20 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn browser_clients(
+        &self,
+        id: WorkspaceId,
+        agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            if let Some(agent) = agent_id.as_ref() {
+                self.require_agent_member(agent).await?;
+            }
+            self.require_member(&id).await?;
+            self.browser_clients_state(&id).await
+        })
+    }
+
     fn set_workspace_browser_client(
         &self,
         id: WorkspaceId,
@@ -25505,6 +24547,7 @@ impl WorkspaceApi for Services {
             store
                 .set_workspace_browser_client(&id, client_id.as_ref())
                 .await?;
+            self.desktop.assignment_changed(&id);
             let committed = store.workspace_browser_client(&id).await?;
             // Self-sufficient `workspace:updated` delta (§6.5); `null`
             // spells a cleared pin so clients can drop their copy.
@@ -25521,8 +24564,12 @@ impl WorkspaceApi for Services {
             // moved tab. Clearing the pin moves nothing — the driving client
             // then falls back to the host of those same claimed tabs.
             if let Some(new_host) = &committed {
-                self.browser_tabs_migrate_claimed(&id, new_host).await?;
+                self.ports
+                    .runtime()
+                    .migrate_claimed_browser_tabs(self, &id, new_host)
+                    .await?;
             }
+            self.desktop.changed.notify_waiters();
             self.browser_client_state(&id).await
         })
     }
@@ -25932,7 +24979,7 @@ impl WorkspaceApi for Services {
                         id: NoteId::new(),
                         workspace_id,
                         title: input.title,
-                        content: input.content.unwrap_or_default(),
+                        content: new_note_content(input.content),
                         content_type: ContentType::Markdown,
                         tags: input.tags.unwrap_or_default(),
                         is_pinned: false,
@@ -26005,9 +25052,15 @@ impl WorkspaceApi for Services {
             }
             let caller_expected_version = input.expected_version;
             let mut expected_version = caller_expected_version;
-            let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
             // content present → raw full set; otherwise title/tags metadata.
             let content_changed = input.content.is_some();
+            // Both arms hold the note's lane from this read through the
+            // persist (and, for a text write, the orphan-flag apply), like
+            // every other writer: a metadata write that bumped the rev
+            // outside the lane could be reverted by a whole-row writer's
+            // older copy or burn a laned writer's bounded retries.
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
+            let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
             if let (true, Some(base)) = (content_changed, input.base_content_bytes) {
                 // Truncated-read write guard, after the strict
                 // `expectedVersion` check (a stale value is `-32005` first).
@@ -26052,8 +25105,14 @@ impl WorkspaceApi for Services {
             if content_changed {
                 // FE-only `note.update`: no caller-agent context on this arm
                 // (transport router path), so the version author is the user.
-                match persist_note_content(&store, &note, expected_version, &user_version_author())
-                    .await
+                match persist_note_content(
+                    &store,
+                    &write_lane,
+                    &note,
+                    expected_version,
+                    &user_version_author(),
+                )
+                .await
                 {
                     // A guarded write the caller sent without
                     // `expectedVersion` lost the rev gate pinned above: a
@@ -26077,20 +25136,20 @@ impl WorkspaceApi for Services {
                     }
                 }
             } else {
-                // Metadata-scoped: leaves the stored content untouched even
-                // when a content write committed after the fetch above.
+                // Metadata-scoped: never rewrites the stored content, and
+                // the lane keeps any text writer out until the re-fetch.
                 store
-                    .update_note_metadata_versioned(&note, expected_version)
+                    .update_note_metadata_versioned(&write_lane, &note, expected_version)
                     .await?;
             }
-            // Return the row as committed — the bumped `rev`, the stored
-            // `updated_at`, and (on the metadata arm) any content a
-            // concurrent write landed — rather than the pre-write copy
+            // Return the row as committed — the bumped `rev` and the stored
+            // `updated_at` — rather than the pre-write copy
             // (intent-hq/intent#5589).
             note = fetch_note(&store, &workspace_id, &note_id).await?;
             if let Some(plan) = reanchor_plan {
                 plan.apply_orphaned(&store, &workspace_id).await?;
             }
+            drop(write_lane);
             if content_changed {
                 services.schedule_line_attribution_recompute(
                     &note.workspace_id.clone(),
@@ -26144,6 +25203,9 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            // Resolved before taking the lane: it does not depend on the note.
+            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
             let (incoming, position) = note_ops::apply_add(
                 &note.content,
@@ -26151,7 +25213,6 @@ impl WorkspaceApi for Services {
                 input.heading.as_deref(),
                 input.position.as_deref(),
             )?;
-            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -26160,8 +25221,7 @@ impl WorkspaceApi for Services {
                 ..
             } = persist_merged_content(
                 &store,
-                &workspace_id,
-                &note_id,
+                &write_lane,
                 ContentWrite {
                     seed: Some(note),
                     incoming: &incoming,
@@ -26173,6 +25233,7 @@ impl WorkspaceApi for Services {
                 },
             )
             .await?;
+            drop(write_lane);
             services
                 .schedule_line_attribution_recompute(&note.workspace_id.clone(), &note.id.clone());
             let outcome = services
@@ -26239,10 +25300,12 @@ impl WorkspaceApi for Services {
                 ));
             }
             note_ops::reject_numbered_read_presentation(&input.new)?;
+            // Resolved before taking the lane: it does not depend on the note.
+            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
             let (incoming, match_position, was_empty) =
                 note_ops::apply_edit(&note.content, &input.old, &input.new)?;
-            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -26251,8 +25314,7 @@ impl WorkspaceApi for Services {
                 ..
             } = persist_merged_content(
                 &store,
-                &workspace_id,
-                &note_id,
+                &write_lane,
                 ContentWrite {
                     seed: Some(note),
                     incoming: &incoming,
@@ -26264,6 +25326,7 @@ impl WorkspaceApi for Services {
                 },
             )
             .await?;
+            drop(write_lane);
             services
                 .schedule_line_attribution_recompute(&note.workspace_id.clone(), &note.id.clone());
             let outcome = services
@@ -26328,10 +25391,12 @@ impl WorkspaceApi for Services {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
             note_ops::reject_numbered_read_presentation(&input.content)?;
+            // Resolved before taking the lane: it does not depend on the note.
+            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
             let incoming =
                 note_ops::apply_edit_lines(&note.content, input.start, input.end, &input.content)?;
-            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let read_rev = note.rev;
             let MergedContentWrite {
                 note,
@@ -26340,8 +25405,7 @@ impl WorkspaceApi for Services {
                 ..
             } = persist_merged_content(
                 &store,
-                &workspace_id,
-                &note_id,
+                &write_lane,
                 ContentWrite {
                     seed: Some(note),
                     incoming: &incoming,
@@ -26353,6 +25417,7 @@ impl WorkspaceApi for Services {
                 },
             )
             .await?;
+            drop(write_lane);
             let total_lines_before = old_content.split('\n').count();
             services
                 .schedule_line_attribution_recompute(&note.workspace_id.clone(), &note.id.clone());
@@ -26411,7 +25476,7 @@ impl WorkspaceApi for Services {
         expected_version: Option<i64>,
         caller_agent_id: Option<AgentId>,
     ) -> BoxFuture<'_, Result<NoteSetContentResult>> {
-        self.set_note_content_guarded(
+        self.write_set_content(
             workspace_id,
             note_id,
             content,
@@ -26419,6 +25484,7 @@ impl WorkspaceApi for Services {
             expected_version,
             None,
             caller_agent_id,
+            true,
         )
     }
 
@@ -26432,85 +25498,16 @@ impl WorkspaceApi for Services {
         base_content_bytes: Option<u64>,
         caller_agent_id: Option<AgentId>,
     ) -> BoxFuture<'_, Result<NoteSetContentResult>> {
-        let store = self.store.clone();
-        let bus = self.event_bus.clone();
-        let services = self.clone();
-        Box::pin(async move {
-            let _mutation = self.workspace_mutations.enter(&workspace_id)?;
-            self.require_member(&workspace_id).await?;
-            // Guard before the merge so a rejected write touches neither the
-            // store nor the merge state.
-            note_ops::reject_numbered_read_presentation(&content)?;
-            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
-            let MergedContentWrite {
-                note,
-                old_content,
-                content: clean,
-                now,
-                rev,
-            } = persist_merged_content(
-                &store,
-                &workspace_id,
-                &note_id,
-                ContentWrite {
-                    seed: None,
-                    incoming: &content,
-                    expected_version,
-                    policy: ContentWritePolicy::SetContent {
-                        confirm_replacement,
-                    },
-                    author: &author,
-                    op: "note.setContent",
-                    base_content_bytes,
-                },
-            )
-            .await?;
-            let previous_title = note.title.clone();
-            services
-                .schedule_line_attribution_recompute(&note.workspace_id.clone(), &note.id.clone());
-            let outcome = services
-                .auto_convert_task_blocks_after_write(
-                    &note.workspace_id,
-                    &note.id,
-                    &clean,
-                    caller_agent_id.as_ref(),
-                )
-                .await;
-            let (final_content, final_updated_at, final_rev) = match outcome.refetched_note {
-                Some(n) => (n.content, n.updated_at, n.rev),
-                None => (clean, now, rev),
-            };
-            publish_event(
-                bus.as_ref(),
-                note_change_event(
-                    &note.workspace_id,
-                    &note.id,
-                    &note.title,
-                    NOTE_UPDATED,
-                    "update",
-                ),
-            )
-            .await;
-            // A spec-body write can move taskStats (link-gated rollup);
-            // non-spec notes skip the probe (§6.5).
-            services
-                .maybe_emit_display_status_for_spec_write(&note.workspace_id, &note.id)
-                .await;
-            Ok(NoteSetContentResult {
-                ok: true,
-                title: note.title,
-                note_id: note.id,
-                previous_title: Some(previous_title),
-                updated_at: final_updated_at,
-                old_content: Some(old_content),
-                new_content: final_content,
-                converted_count: outcome.converted_count,
-                created_task_note_ids: outcome.created_note_ids,
-                created_tasks: outcome.created_tasks,
-                warnings: outcome.warnings,
-                rev: final_rev,
-            })
-        })
+        self.write_set_content(
+            workspace_id,
+            note_id,
+            content,
+            confirm_replacement,
+            expected_version,
+            base_content_bytes,
+            caller_agent_id,
+            false,
+        )
     }
 
     fn update_note_metadata(
@@ -26534,6 +25531,8 @@ impl WorkspaceApi for Services {
                     "At least one of title or tags must be provided".to_string(),
                 ));
             }
+            // The lane covers this read through the write (see `note.update`).
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
             let is_spec = note_id.as_str() == "spec";
             let mut changed = false;
@@ -26562,11 +25561,12 @@ impl WorkspaceApi for Services {
             }
             note.updated_at = now_iso();
             store
-                .update_note_metadata_versioned(&note, expected_version)
+                .update_note_metadata_versioned(&write_lane, &note, expected_version)
                 .await?;
             // Report the row as committed (intent-hq/intent#5589): the
             // bumped `rev` and stored `updated_at`, not the pre-write copy.
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
+            drop(write_lane);
             publish_event(
                 bus.as_ref(),
                 note_change_event(
@@ -26756,6 +25756,35 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn read_asset_chunk(
+        &self,
+        workspace_id: WorkspaceId,
+        asset: String,
+        offset: u64,
+        length: u64,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let assets_root = self.assets_root.clone();
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            file_ops::validate_chunk_length(length)?;
+            let asset_id = note_ops::parse_asset_id(&asset)?;
+            let root = assets_root
+                .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
+            let path = root.join(&workspace_id.0).join(&asset_id);
+            let mime_type = note_ops::mime_from_extension(&asset_id);
+            let mut window = tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+                file_ops::window_bytes(&bytes, offset, length)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("note.readAssetChunk task failed: {e}")))??;
+            window["assetId"] = serde_json::Value::String(asset_id);
+            window["mimeType"] = serde_json::Value::String(mime_type);
+            Ok(window)
+        })
+    }
+
     fn save_asset(
         &self,
         workspace_id: WorkspaceId,
@@ -26850,15 +25879,24 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             let _mutation = self.workspace_mutations.enter(&workspace_id)?;
             self.require_member(&workspace_id).await?;
+            // Resolved before taking the lane: it does not depend on the note.
+            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
             let version = store.get_note_version(&workspace_id, &note_id, v).await?;
             note.title = version.title;
-            note.content = version.content;
+            // The restored text runs through the same comment-anchor pass as
+            // every other text write: a comment anchored after version `v`
+            // loses its markers and is flagged orphaned, and markers of a
+            // comment deleted since are scrubbed rather than brought back.
+            let mut plan =
+                reanchor_note_comments(&store, &workspace_id, &note_id, version.content).await?;
+            note.content = std::mem::take(&mut plan.content);
             note.updated_at = now_iso();
-            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
-            let (_, new_v) = store
-                .update_note_with_version(&note, None, &author, &note.updated_at)
-                .await?;
+            let new_v =
+                persist_note_content_new_version(&store, &write_lane, &note, &author).await?;
+            plan.apply_orphaned(&store, &workspace_id).await?;
+            drop(write_lane);
             services
                 .schedule_line_attribution_recompute(&note.workspace_id.clone(), &note.id.clone());
             publish_event(
@@ -26943,6 +25981,9 @@ impl WorkspaceApi for Services {
             let checkbox = note_ops::checkbox_for(&status).ok_or_else(|| {
                 Error::Internal("Status must be 'done', 'todo', or 'in-progress'".to_string())
             })?;
+            // Resolved before taking the lane: it does not depend on the note.
+            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
             let normalized = task_text.trim().to_string();
             let linked = match note_ops::linked_task_for_text(&note.content, &normalized) {
@@ -26950,6 +25991,9 @@ impl WorkspaceApi for Services {
                 None => None,
             };
             if let Some((task_id, task)) = linked {
+                // The redirect's materialization takes this note's lane
+                // itself: release it before the task write.
+                drop(write_lane);
                 // The line links a task note: the task's metadata status is
                 // the source of truth and the char is its projection, so the
                 // write goes to the task (events, ready-task recompute) and
@@ -26983,23 +26027,22 @@ impl WorkspaceApi for Services {
                 });
             }
             let updated = note_ops::apply_task_status(&note.content, &normalized, checkbox)?;
-            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let read_rev = note.rev;
             let MergedContentWrite { note, .. } = persist_merged_content(
                 &store,
-                &workspace_id,
-                &note_id,
+                &write_lane,
                 ContentWrite {
                     seed: Some(note),
                     incoming: &updated,
                     expected_version: Some(read_rev),
-                    policy: ContentWritePolicy::Surgical,
+                    policy: ContentWritePolicy::LineStable,
                     author: &author,
                     op: "task.updateStatus",
                     base_content_bytes: None,
                 },
             )
             .await?;
+            drop(write_lane);
             services
                 .schedule_line_attribution_recompute(&note.workspace_id.clone(), &note.id.clone());
             publish_event(
@@ -27088,6 +26131,9 @@ impl WorkspaceApi for Services {
             // with the stale marker into `[x ]` — no longer a checkbox, so
             // nothing could heal it (intent-hq/intentd#1857). Unlinked lines
             // carry no projection and keep the merging write.
+            // Resolved before taking the lane: it does not depend on the note.
+            let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut attempt = 0;
             let (note, update, redirect, write_parent) = loop {
                 attempt += 1;
@@ -27174,18 +26220,16 @@ impl WorkspaceApi for Services {
                     break (note, update, redirect, false);
                 }
                 services.park_task_update_projection(attempt).await;
-                let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
                 let read_rev = note.rev;
                 if redirect.is_none() {
                     let merged = persist_merged_content(
                         &store,
-                        &workspace_id,
-                        &note_id,
+                        &write_lane,
                         ContentWrite {
                             seed: Some(note),
                             incoming: &update.content,
                             expected_version: Some(read_rev),
-                            policy: ContentWritePolicy::Surgical,
+                            policy: ContentWritePolicy::LineStable,
                             author: &author,
                             op: "task.update",
                             base_content_bytes: None,
@@ -27199,7 +26243,9 @@ impl WorkspaceApi for Services {
                         .await?;
                 note.content = std::mem::take(&mut plan.content);
                 note.updated_at = now_iso();
-                match persist_note_content(&store, &note, Some(read_rev), &author).await {
+                match persist_note_content(&store, &write_lane, &note, Some(read_rev), &author)
+                    .await
+                {
                     Ok(_) => {
                         plan.apply_orphaned(&store, &workspace_id).await?;
                         break (note, update, redirect, true);
@@ -27216,6 +26262,9 @@ impl WorkspaceApi for Services {
                     Err(e) => return Err(e),
                 }
             };
+            // Release before the redirect: its materialization takes this
+            // note's lane itself.
+            drop(write_lane);
             if write_parent {
                 publish_event(
                     bus.as_ref(),
@@ -27275,6 +26324,37 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn task_list_page(
+        &self,
+        workspace_id: WorkspaceId,
+        status: Option<String>,
+        page: intent_core::note_read_bounds::PageRequest,
+    ) -> BoxFuture<'_, Result<TaskListPage>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            let filter = match status.as_deref() {
+                Some(s) => Some(parse_task_status_strict(s)?),
+                None => None,
+            };
+            let (result, keys) = store
+                .list_workspace_tasks_keyed(&workspace_id, filter)
+                .await?;
+            let (tasks, next_token) = intent_core::note_read_bounds::task_list_page(
+                keys.into_iter().zip(result.tasks).collect(),
+                workspace_id.as_str(),
+                &page,
+                intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES,
+            )
+            .map_err(|e| Error::InvalidParams(e.to_string()))?;
+            Ok(TaskListPage {
+                tasks,
+                stats: result.stats,
+                next_token,
+            })
+        })
+    }
+
     fn task_get(
         &self,
         workspace_id: WorkspaceId,
@@ -27329,7 +26409,7 @@ impl WorkspaceApi for Services {
             let note = match store.get_note(&workspace_id, &task_note_id).await {
                 Ok(n) => n,
                 Err(Error::NotFound(_)) => {
-                    return Err(Error::Internal("Task note not found".to_string()))
+                    return Err(Error::NotFound(format!("task note {task_note_id}")))
                 }
                 Err(e) => return Err(e),
             };
@@ -27386,6 +26466,9 @@ impl WorkspaceApi for Services {
             let new_status =
                 serde_json::from_value::<TaskStatus>(serde_json::Value::String(status.clone()))
                     .map_err(|_| Error::Internal(format!("Invalid status: {status}")))?;
+            // The lane covers this read through the metadata write; it is
+            // released before materialization takes the parents' lanes.
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
             // Relation writes are validated + cycle/tree-checked against the
             // workspace note set, exactly like `task.setRelations` (ALL notes,
@@ -27459,7 +26542,8 @@ impl WorkspaceApi for Services {
                 }
             }
             note.updated_at = now.clone();
-            store.update_note_metadata(&note).await?;
+            store.update_note_metadata(&write_lane, &note).await?;
+            drop(write_lane);
             // A markAsTask that crosses the complete boundary records/removes
             // the caller's flipped-completion pair, exactly like
             // `task.updateNoteStatus` (a same-status re-mark is a no-op here).
@@ -27597,6 +26681,8 @@ impl WorkspaceApi for Services {
         let services = self.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            // The lane covers this read through the metadata write.
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
             let Some(mut task) = note.metadata.task.clone() else {
                 return Err(Error::Internal("Note is not a task".to_string()));
@@ -27606,11 +26692,11 @@ impl WorkspaceApi for Services {
             // Validation + cycle/tree checks read the same workspace snapshot
             // the write is based on (ALL notes, not just tasks — the
             // tree-relative check walks `parent_id` chains that may cross
-            // non-task notes). Like every other task-metadata write this is
-            // last-writer-wins (no versioned CAS): concurrent relation writes
-            // are coordinator-driven and rare, and a racing write that slips a
-            // stale cycle past the check degrades readiness for the tasks
-            // involved, not data integrity.
+            // non-task notes). The note's own row cannot change under the
+            // lane, but other notes' relations can: concurrent relation writes
+            // are coordinator-driven and rare, and a racing write to another
+            // note that slips a stale cycle past the check degrades readiness
+            // for the tasks involved, not data integrity.
             let all = store.list_notes(&workspace_id).await?;
             if let Some(deps) = &depends_on {
                 validate_relation_ids(&note.id, deps, &all, "dependsOn")?;
@@ -27649,7 +26735,8 @@ impl WorkspaceApi for Services {
             }
             note.metadata.task = Some(task);
             note.updated_at = now_iso();
-            store.update_note_metadata(&note).await?;
+            store.update_note_metadata(&write_lane, &note).await?;
+            drop(write_lane);
             // Metadata changed → subscribers refetch the note (§6.5), same as
             // every other task-metadata write.
             publish_event(
@@ -27786,6 +26873,9 @@ impl WorkspaceApi for Services {
                     "Invalid agentId format: \"{agent_id}\". Agent IDs must be in format \"agent-{{uuid}}\" (e.g., \"agent-b0a8044a-5eac-4b52-8456-15d3b784decb\"). To create a new agent and assign it to this task, use create_agent with taskNoteId=\"{note_id}\" instead."
                 )));
             }
+            // The lane covers this read through the metadata write; it is
+            // released before materialization takes the parents' lanes.
+            let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut note = match store.get_note(&workspace_id, &note_id).await {
                 Ok(n) => n,
                 Err(Error::NotFound(_)) => {
@@ -27850,7 +26940,8 @@ impl WorkspaceApi for Services {
             }
             note.metadata.task = Some(task);
             note.updated_at = now.clone();
-            store.update_note_metadata(&note).await?;
+            store.update_note_metadata(&write_lane, &note).await?;
+            drop(write_lane);
             // TS parity (`assignAgentToTask`): the assignment write routes
             // through `updateNote` (→ `note:updated`) and the not_started →
             // in_progress transition through `updateTaskStatus`
@@ -27920,25 +27011,12 @@ impl WorkspaceApi for Services {
         workspace_id: WorkspaceId,
         agent_id: AgentId,
     ) -> BoxFuture<'_, Result<TaskRemoveAgentFromAllTasksResult>> {
-        let store = self.store.clone();
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
-            let notes = store.list_notes(&workspace_id).await?;
-            let now = now_iso();
-            let mut updated_count: u32 = 0;
-            for mut note in notes {
-                let Some(mut task) = note.metadata.task.clone() else {
-                    continue;
-                };
-                if !task.assigned_agent_ids.contains(&agent_id) {
-                    continue;
-                }
-                task.assigned_agent_ids.retain(|id| id != &agent_id);
-                note.metadata.task = Some(task);
-                note.updated_at = now.clone();
-                store.update_note_metadata(&note).await?;
-                updated_count += 1;
-            }
+            let updated = self
+                .strip_agents_from_workspace_tasks(&workspace_id, std::slice::from_ref(&agent_id))
+                .await?;
+            let updated_count = u32::try_from(updated.len()).unwrap_or(u32::MAX);
             Ok(TaskRemoveAgentFromAllTasksResult {
                 ok: true,
                 updated_count,
@@ -28066,6 +27144,7 @@ impl WorkspaceApi for Services {
                     // (`Conflict`) is re-read and re-anchored on the next
                     // attempt instead of overwritten; the last attempt's
                     // `Conflict` propagates unchanged, like `note.setContent`.
+                    let write_lane = services.lock_note_content(&workspace_id, &note_id).await;
                     let mut attempt = 0;
                     let (note, line, anchored_text, note_rev) = loop {
                     attempt += 1;
@@ -28166,6 +27245,7 @@ impl WorkspaceApi for Services {
                     // even when two adds race.
                     match store
                         .update_note_with_comment(
+                            &write_lane,
                             &note,
                             Some(read_rev),
                             &new_comment,
@@ -28190,6 +27270,7 @@ impl WorkspaceApi for Services {
                         Err(e) => return Err(e),
                     }
                     };
+                    drop(write_lane);
                     services.schedule_line_attribution_recompute(
                         &note.workspace_id.clone(),
                         &note.id.clone(),
@@ -29292,6 +28373,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             // Reject `.`/`*`/`--all` and parse first (TS `ws.git.stage` order).
             let path_list = git_ops::parse_stage_paths(&paths)?;
             // All stage failures surface as `-32603` (TS wraps the whole path in
@@ -29320,6 +28402,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             // Same `.`/`*`/`--all` rejection + CSV/array parse as `git.stage`.
             let path_list = git_ops::parse_stage_paths(&paths)?;
             // Mirror `git.stage`: every failure surfaces as `-32603`, so a
@@ -29347,6 +28430,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             // Discard-specific parser: `.`/`*`/`--all` rejected in BOTH the
             // top-level string and every array element (closes the array-form
             // bypass that would otherwise let `["*"]` / `["--all"]` devolve
@@ -29385,6 +28469,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             // Wire policy mirrors `git.stage`: every failure surfaces as
             // `-32603`. A missing workspace/worktree stays `Internal`.
             let ws = store
@@ -29428,6 +28513,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             let ws = store
                 .get_workspace(&workspace_id)
                 .await
@@ -29470,6 +28556,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             let ws = store
                 .get_workspace(&workspace_id)
                 .await
@@ -29516,7 +28603,7 @@ impl WorkspaceApi for Services {
                         token.as_deref(),
                     )
                     .map_err(|e| {
-                        host_execution::git_error(
+                        execution_call::git_error(
                             e,
                             intent_git::remote::origin_url(&worktree)
                                 .ok()
@@ -29559,6 +28646,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             let ws = store
                 .get_workspace(&workspace_id)
                 .await
@@ -29591,7 +28679,7 @@ impl WorkspaceApi for Services {
                         })?;
                     intent_git::fetch::fetch(&worktree, "origin", &branch, token.as_deref())
                         .map_err(|e| {
-                            host_execution::git_error(
+                            execution_call::git_error(
                                 e,
                                 intent_git::remote::origin_url(&worktree)
                                     .ok()
@@ -29625,6 +28713,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             if branch_name.trim().is_empty() {
                 return Err(Error::InvalidParams("branchName is required".to_string()));
             }
@@ -29673,6 +28762,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             if branch_name.trim().is_empty() {
                 return Err(Error::InvalidParams("branchName is required".to_string()));
             }
@@ -29717,6 +28807,7 @@ impl WorkspaceApi for Services {
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             if old_branch_name.trim().is_empty() {
                 return Err(Error::InvalidParams(
                     "oldBranchName cannot be empty".to_string(),
@@ -29780,6 +28871,7 @@ impl WorkspaceApi for Services {
         let locks = self.worktree_locks.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             // Unknown workspace → surface as `-32603`; a bare `NotFound` here
             // would be misleading given the FE's `Result` shape.
             let ws = store
@@ -29885,7 +28977,7 @@ impl WorkspaceApi for Services {
                     let origin = intent_git::remote::origin_url(std::path::Path::new(&repo_path))
                         .ok()
                         .flatten();
-                    match host_execution::git_error(error, origin.as_deref()) {
+                    match execution_call::git_error(error, origin.as_deref()) {
                         Error::GitAuthorization(message) => intent_core::GitPullResult {
                             ok: false,
                             error: Some(message),
@@ -29967,7 +29059,7 @@ impl WorkspaceApi for Services {
             let spawn_target = target.clone();
             let _ = self
                 .store_tasks
-                .spawn_draining(host_execution::background_execution(
+                .spawn_draining(execution_call::background_execution(
                     self.clone(),
                     None,
                     async move {
@@ -29986,7 +29078,7 @@ impl WorkspaceApi for Services {
                         })
                         .await;
                         if let Err(failure) = result {
-                            let _ = host_execution::git_error(
+                            let _ = execution_call::git_error(
                                 Error::CloneFailed {
                                     category: failure
                                         .category
@@ -30137,7 +29229,7 @@ impl WorkspaceApi for Services {
             // serializes behind this ensure on the per-repo cache lock.
             let task_owner = owner.clone();
             let task_repo = repo.clone();
-            let _ = self.store_tasks.spawn_draining(host_execution::background_execution(
+            let _ = self.store_tasks.spawn_draining(execution_call::background_execution(
                 self.clone(),
                 None,
                 async move {
@@ -30159,7 +29251,7 @@ impl WorkspaceApi for Services {
                             "opportunistic repo cache warm completed"
                         ),
                         Err(e) => {
-                            let error = host_execution::git_error(e, Some(&url));
+                            let error = execution_call::git_error(e, Some(&url));
                             tracing::warn!(owner = %task_owner, repo = %task_repo, error = %error,
                             "opportunistic repo cache warm failed");
                         }
@@ -30185,6 +29277,7 @@ impl WorkspaceApi for Services {
         let this = self.clone();
         let tasks = self.store_tasks.clone();
         Box::pin(async move {
+            self.refuse_if_retired(&workspace_id).await?;
             let caller = intent_core::current_caller();
             let wire = intent_core::caller::current_wire_credential();
             if let Some(agent) = agent_id.as_ref() {
@@ -30456,6 +29549,7 @@ impl WorkspaceApi for Services {
                     hash: outcome.hash,
                     files: outcome.files,
                     file_count,
+                    pushed: None,
                 })
             };
             let owner = tasks
@@ -30590,6 +29684,37 @@ impl WorkspaceApi for Services {
         commit_hash: Option<String>,
         git_root_id: Option<WorkspaceGitRootId>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.git_diffs_budgeted(
+            workspace_id,
+            paths,
+            staged,
+            commit_hash,
+            git_root_id,
+            intent_core::GitDiffPage::default(),
+        )
+    }
+
+    fn git_diffs_budgeted(
+        &self,
+        workspace_id: WorkspaceId,
+        paths: Option<Vec<String>>,
+        staged: bool,
+        commit_hash: Option<String>,
+        git_root_id: Option<WorkspaceGitRootId>,
+        page: intent_core::GitDiffPage,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let intent_core::GitDiffPage {
+            max_bytes,
+            next_token,
+        } = page;
+        let budget = git_ops::DiffBudget::for_max_bytes(max_bytes);
+        let after = match next_token.as_deref().filter(|t| !t.is_empty()) {
+            Some(t) => match git_ops::decode_page_token("git.diffs", t) {
+                Ok(a) => Some(a),
+                Err(e) => return Box::pin(async move { Err(e) }),
+            },
+            None => None,
+        };
         let svc = self.clone();
         let store = self.store.clone();
         let inflight = Arc::clone(&self.git_diffs_inflight);
@@ -30640,6 +29765,7 @@ impl WorkspaceApi for Services {
                 staged,
                 commit_hash.clone(),
                 git_root_id.clone(),
+                (budget, after.clone()),
             );
             loop {
                 match inflight.join(&key) {
@@ -30654,6 +29780,7 @@ impl WorkspaceApi for Services {
                         let walk_worktree = worktree.clone();
                         let walk_paths = paths.clone();
                         let walk_commit = commit_hash.clone();
+                        let walk_after = after.clone();
                         let probe = walk_probe.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             if let Some(probe) = &probe {
@@ -30664,6 +29791,8 @@ impl WorkspaceApi for Services {
                                 walk_paths.as_deref(),
                                 staged,
                                 walk_commit.as_deref(),
+                                budget,
+                                walk_after.as_deref(),
                             )
                         })
                         .await
@@ -30876,6 +30005,44 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn git_show_file_chunk(
+        &self,
+        workspace_id: WorkspaceId,
+        file_path: String,
+        git_ref: String,
+        git_root_id: Option<WorkspaceGitRootId>,
+        offset: u64,
+        length: u64,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let svc = self.clone();
+        let store = self.store.clone();
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            file_ops::validate_chunk_length(length)?;
+            // The `git.showFile` fallbacks, as an empty blob.
+            let empty = || file_ops::window_bytes(&[], offset, length);
+            let ws = match store.get_workspace(&workspace_id).await {
+                Ok(w) => w,
+                Err(Error::NotFound(_)) => return empty(),
+                Err(e) => return Err(e),
+            };
+            let Some(worktree) = svc.resolve_git_read_root(&ws, git_root_id.as_ref()).await? else {
+                return empty();
+            };
+            if ws.is_remote || !worktree.join(".git").exists() {
+                return empty();
+            }
+            // Blocking thread: a large blob read should not stall the
+            // executor (matching file.readChunk).
+            tokio::task::spawn_blocking(move || {
+                let bytes = intent_git::show::show_file_bytes(&worktree, &git_ref, &file_path)?;
+                file_ops::window_bytes(&bytes, offset, length)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("git.showFileChunk task failed: {e}")))?
+        })
+    }
+
     fn git_numstat(
         &self,
         workspace_id: WorkspaceId,
@@ -30926,6 +30093,37 @@ impl WorkspaceApi for Services {
         target_ref: Option<String>,
         paths: Option<Vec<String>>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.git_branch_diff_budgeted(
+            workspace_id,
+            base_ref,
+            base_sha,
+            target_ref,
+            paths,
+            intent_core::GitDiffPage::default(),
+        )
+    }
+
+    fn git_branch_diff_budgeted(
+        &self,
+        workspace_id: WorkspaceId,
+        base_ref: Option<String>,
+        base_sha: Option<String>,
+        target_ref: Option<String>,
+        paths: Option<Vec<String>>,
+        page: intent_core::GitDiffPage,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let intent_core::GitDiffPage {
+            max_bytes,
+            next_token,
+        } = page;
+        let budget = git_ops::DiffBudget::for_max_bytes(max_bytes);
+        let after = match next_token.as_deref().filter(|t| !t.is_empty()) {
+            Some(t) => match git_ops::decode_page_token("git.branchDiff", t) {
+                Ok(a) => Some(a),
+                Err(e) => return Box::pin(async move { Err(e) }),
+            },
+            None => None,
+        };
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -30964,6 +30162,8 @@ impl WorkspaceApi for Services {
                 base_sha.as_deref(),
                 target,
                 paths.as_deref(),
+                budget,
+                after.as_deref(),
             )
         })
     }
@@ -31024,6 +30224,23 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             self.agent_list_op(workspace_id).await
+        })
+    }
+
+    fn agent_list_page(
+        &self,
+        workspace_id: WorkspaceId,
+        selection: intent_core::AgentListSelection,
+        limit: Option<i64>,
+        next_token: Option<String>,
+    ) -> BoxFuture<'_, Result<intent_core::AgentListPage>> {
+        Box::pin(async move {
+            // Scoped reads keep their existing (ungated) membership path.
+            if !matches!(selection, intent_core::AgentListSelection::Scoped(_)) {
+                self.require_member(&workspace_id).await?;
+            }
+            self.agent_list_page_op(workspace_id, selection, limit, next_token)
+                .await
         })
     }
 
@@ -31137,10 +30354,11 @@ impl WorkspaceApi for Services {
         message_id: String,
         block_id: String,
         workspace_id: Option<WorkspaceId>,
+        page: intent_core::MessageBlockPage,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
-            self.agent_get_message_block_op(agent_id, message_id, block_id, workspace_id)
+            self.agent_get_message_block_page_op(agent_id, message_id, block_id, workspace_id, page)
                 .await
         })
     }
@@ -31150,11 +30368,19 @@ impl WorkspaceApi for Services {
         agent_id: AgentId,
         workspace_id: Option<WorkspaceId>,
         preview_chars: Option<i64>,
+        limit: Option<i64>,
+        next_token: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
-            self.agent_list_user_messages_op(agent_id, workspace_id, preview_chars)
-                .await
+            self.agent_list_user_messages_page_op(
+                agent_id,
+                workspace_id,
+                preview_chars,
+                limit,
+                next_token,
+            )
+            .await
         })
     }
 
@@ -31166,6 +30392,17 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
             self.agent_get_session_op(agent_id).await
+        })
+    }
+
+    fn agent_get_session_bounded(
+        &self,
+        agent_id: AgentId,
+        _workspace_id: Option<WorkspaceId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_get_session_bounded_op(agent_id).await
         })
     }
 
@@ -31181,8 +30418,28 @@ impl WorkspaceApi for Services {
             // background flag); lifecycle, session, model, prompt, task and
             // attachment fields are the owner's.
             if !capability::collaborator_editable_agent_update(&changes) {
-                self.require_agent_owner(&agent_id, "agent.update (protected fields)")
+                let model_preferences = changes.as_object().is_some_and(|fields| {
+                    fields.keys().all(|key| {
+                        [
+                            "name",
+                            "nameExplicitlySet",
+                            "isBackground",
+                            "reasoningEffort",
+                        ]
+                        .contains(&key.as_str())
+                    })
+                });
+                if model_preferences {
+                    let workspace_id = self.agent_workspace(&agent_id).await?;
+                    self.require_workspace_operator(
+                        &workspace_id,
+                        "agent.update (model preferences)",
+                    )
                     .await?;
+                } else {
+                    self.require_agent_owner(&agent_id, "agent.update (protected fields)")
+                        .await?;
+                }
             }
             self.agent_update_op(agent_id, changes).await
         })
@@ -31302,6 +30559,45 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_placement_help(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            self.require_member(&workspace_id).await.ok()?;
+            // The calling agent's stamped harness renders it, as its tool
+            // description does; other callers get the latest.
+            let entry = match intent_core::current_caller() {
+                Some(intent_core::Caller::Agent { agent_id }) => {
+                    match self.store.get_agent_session_summary(&agent_id).await {
+                        Ok(session) => crate::harness::resolve_entry(&session.harness_version),
+                        Err(_) => crate::harness::latest_entry(),
+                    }
+                }
+                _ => crate::harness::latest_entry(),
+            };
+            self.ports
+                .remote_launch()
+                .placement_help(self, &workspace_id, entry.context.placement_reference)
+                .await
+        })
+    }
+
+    fn agent_machine_models(
+        &self,
+        workspace_id: WorkspaceId,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            if !self.remote_machines_capability() {
+                return Err(Error::Unsupported(
+                    "ws.agent.machineModels: this daemon has no exposed machines".into(),
+                ));
+            }
+            self.feature_remote_launch_port()
+                .remote_machines(self, "models", params)
+                .await
+        })
+    }
+
     fn agent_get_creation_preferences(
         &self,
         workspace_id: WorkspaceId,
@@ -31326,7 +30622,34 @@ impl WorkspaceApi for Services {
         extra: intent_core::AgentCreateExtra,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         self.execution_call(async move {
-            self.require_member(&workspace_id).await?;
+            let manager = self
+                .require_workspace_operator(&workspace_id, "agent.create")
+                .await?;
+            if manager
+                && (parent_agent_id.is_some()
+                    || extra.workspace_path.is_some()
+                    || extra.workspace_context.is_some()
+                    || extra.agent_type.is_some()
+                    || extra.metadata.as_ref().is_some_and(|m| {
+                        !m.as_object().is_some_and(|o| {
+                            o.keys().all(|k| {
+                                [
+                                    "initialMessage",
+                                    "contextReferences",
+                                    "contextRefs",
+                                    "imageBlocks",
+                                    "fileBlocks",
+                                    "isBackground",
+                                ]
+                                .contains(&k.as_str())
+                            })
+                        })
+                    }))
+            {
+                return Err(Error::Forbidden(
+                    "agent.create protected configuration requires the workspace owner".into(),
+                ));
+            }
             if let Some(model) = model.as_deref() {
                 reject_compound_model("model", model)?;
             }
@@ -31355,6 +30678,42 @@ impl WorkspaceApi for Services {
                     .await
                 },
             )
+            .await
+        })
+    }
+
+    fn agent_importable_sessions_list(
+        &self,
+        provider: Option<String>,
+        query: Option<String>,
+        cursor: Option<String>,
+        limit: Option<usize>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.agent_importable_sessions_list_op(session_import::ImportableListParams {
+                provider,
+                query,
+                cursor,
+                limit,
+            })
+            .await
+        })
+    }
+
+    fn agent_import_session(
+        &self,
+        workspace_id: WorkspaceId,
+        provider: String,
+        session_id: String,
+        name: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(async move {
+            self.agent_import_session_op(session_import::ImportSessionParams {
+                workspace_id,
+                provider,
+                session_id,
+                name,
+            })
             .await
         })
     }
@@ -31412,6 +30771,10 @@ impl WorkspaceApi for Services {
                 &agent_id,
                 message_metadata.as_ref(),
             )?;
+            // As the self-send guard: the runtime-manager path below never
+            // reaches the op's own orchestrator check.
+            self.refuse_local_agent_in_orchestrator_mode(&agent_id, "agent.sendMessage")
+                .await?;
             // Principal stamp (multiplayer w2), applied once here so the
             // runtime path (direct persist, busy enqueue, quarantine park,
             // auto-queue) and the store-only fallback persist the same
@@ -31448,6 +30811,22 @@ impl WorkspaceApi for Services {
             // (monorepo#3338) — rejected before any state change.
             self.validate_image_block_refs("agent.sendMessage", image_blocks.as_ref())
                 .await?;
+            // A message too large for a remote agent's link is refused here,
+            // before the runtime path persists or queues it.
+            if image_blocks
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|images| !images.is_empty())
+            {
+                let session = self.require_agent_session(&agent_id).await?;
+                self.ensure_fits_session_prompt(
+                    "agent.sendMessage",
+                    &session,
+                    &content,
+                    image_blocks.as_ref(),
+                )
+                .await?;
+            }
             // A named profile that was removed or whose provider is disabled
             // refuses the turn here, structured, before anything persists
             // (PROTOCOL §5.54), rather than as a prose spawn failure later.
@@ -31572,12 +30951,20 @@ impl WorkspaceApi for Services {
         proposal_id: String,
         outcome: String,
         detail: Option<String>,
+        created_workspace_id: Option<WorkspaceId>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_agent_member_in(&agent_id, &workspace_id)
                 .await?;
-            self.agent_resolve_proposal_op(workspace_id, agent_id, proposal_id, outcome, detail)
-                .await
+            self.agent_resolve_proposal_op(
+                workspace_id,
+                agent_id,
+                proposal_id,
+                outcome,
+                detail,
+                created_workspace_id,
+            )
+            .await
         })
     }
 
@@ -31608,12 +30995,25 @@ impl WorkspaceApi for Services {
         self.execution_call(self.instruction_admission(async move {
             self.require_agent_member_in(&agent_id, &workspace_id)
                 .await?;
+            self.refuse_local_agent_in_orchestrator_mode(&agent_id, "agent.editAndRegenerate")
+                .await?;
             if let Some(model) = model.as_deref() {
                 reject_compound_model("model", model)?;
             }
             // Collaborator sender preamble (multiplayer): the edited message
             // is a fresh human-authored row by the editor.
             self.annotate_collaborator_sender(&workspace_id, &mut content)
+                .await?;
+            // Stored image block references (`messageBlockPages: 1`) resolve
+            // from this agent's transcript before anything is stopped or
+            // truncated, so the edited message's own images still resolve.
+            let image_blocks = self
+                .resolve_image_block_references(
+                    "agent.editAndRegenerate",
+                    &agent_id,
+                    &workspace_id,
+                    image_blocks,
+                )
                 .await?;
             // Attachment-reference validation (PROTOCOL §5.5), same seam as
             // agent.sendMessage — before any state change.
@@ -31627,6 +31027,21 @@ impl WorkspaceApi for Services {
             )?;
             self.validate_image_block_refs("agent.editAndRegenerate", image_blocks.as_ref())
                 .await?;
+            // Refused before the agent is stopped or its transcript cut.
+            if image_blocks
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|images| !images.is_empty())
+            {
+                let session = self.require_agent_session(&agent_id).await?;
+                self.ensure_fits_session_prompt(
+                    "agent.editAndRegenerate",
+                    &session,
+                    &content,
+                    image_blocks.as_ref(),
+                )
+                .await?;
+            }
             // Principal stamp (multiplayer w2): the edited message is a
             // fresh human-authored user row.
             let options = crate::agent_manager::TurnOptions {
@@ -31781,6 +31196,22 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_get_queue_page(
+        &self,
+        agent_id: AgentId,
+        workspace_id: Option<WorkspaceId>,
+        limit: Option<i64>,
+        next_token: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            let reply = self
+                .agent_get_queue_op(agent_id.clone(), workspace_id)
+                .await?;
+            crate::pagination::page_queue_reply(reply, &agent_id.0, limit, next_token.as_deref())
+        })
+    }
+
     fn agent_workers_list(
         &self,
         workspace_id: WorkspaceId,
@@ -31866,6 +31297,7 @@ impl WorkspaceApi for Services {
     fn agent_stop(&self, agent_id: AgentId) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
+            self.desktop_terminate_agent(&agent_id).await;
             // Interrupt the in-flight turn while KEEPING the child alive (TS
             // `agent.stop` keep-alive: `provider.interrupt()`), emitting the
             // terminal `agent:stream:end`; falls back to a hard kill only when no
@@ -31884,6 +31316,8 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         self.execution_call(self.instruction_admission(async move {
             self.require_agent_member(&agent_id).await?;
+            self.refuse_local_agent_in_orchestrator_mode(&agent_id, "agent.retry")
+                .await?;
             if let Some(manager) = self.agent_manager() {
                 manager.agent_retry(agent_id, workspace_id).await
             } else {
@@ -32125,6 +31559,21 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
             self.agent_retire_op(agent_id, workspace_id, reason).await
+        })
+    }
+
+    fn agent_end_descendant(
+        &self,
+        workspace_id: WorkspaceId,
+        caller: AgentId,
+        target: AgentId,
+        delete: bool,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_member(&workspace_id).await?;
+            self.agent_end_descendant_op(caller, target, delete, reason)
+                .await
         })
     }
 
@@ -32460,6 +31909,15 @@ impl WorkspaceApi for Services {
                 self.require_agent_member(&AgentId::from(agent_id_str.as_str()))
                     .await?;
             }
+            // A local agent cannot resume on an orchestrator: refused before
+            // the first mutation, as the authorization above.
+            for agent_id_str in &resume_ids {
+                self.refuse_local_agent_in_orchestrator_mode(
+                    &AgentId::from(agent_id_str.as_str()),
+                    "agent.resolveInterrupted resume",
+                )
+                .await?;
+            }
 
             let mut resumed = Vec::new();
             let mut abandoned = Vec::new();
@@ -32503,6 +31961,7 @@ impl WorkspaceApi for Services {
         agent_id: Option<AgentId>,
         task_note_id: Option<NoteId>,
         stale_responding_after_ms: Option<i64>,
+        row_limit: Option<i64>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -32514,6 +31973,7 @@ impl WorkspaceApi for Services {
                 agent_id,
                 task_note_id,
                 stale_responding_after_ms,
+                row_limit,
             )
             .await
         })
@@ -32599,148 +32059,6 @@ impl WorkspaceApi for Services {
                 return Err(Error::Internal("Subscription not found".to_string()));
             }
             Ok(serde_json::json!({ "success": true, "subscriptionId": subscription_id }))
-        })
-    }
-
-    // ========================================================================
-    // sandbox.* surface (PROTOCOL §5.34). Manual escape-hatch RPCs for
-    // triggering merge-back or discarding a sandbox when auto-merge fails.
-    // ========================================================================
-
-    fn sandbox_merge(
-        &self,
-        workspace_id: WorkspaceId,
-        sandbox_id: AgentId,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let store = self.store.clone();
-        Box::pin(async move {
-            use crate::sandbox_ops::{merge_sandbox, MergeOutcome};
-            use intent_store::SandboxStatus;
-
-            self.require_agent_member(&sandbox_id).await?;
-
-            // Claim the merge atomically (current status → merging) so the RPC
-            // never merges concurrently with the completion path or the
-            // background retry sweep — every merge path goes through the same
-            // compare-and-swap claim protocol.
-            let sandbox = store
-                .get_sandbox(&workspace_id, &sandbox_id)
-                .await?
-                .ok_or_else(|| Error::Internal("Sandbox not found".to_string()))?;
-            if sandbox.status == SandboxStatus::Merging {
-                return Err(Error::Internal(
-                    "Sandbox merge already in progress".to_string(),
-                ));
-            }
-            let claimed = store
-                .try_transition_sandbox_status(
-                    &workspace_id,
-                    &sandbox_id,
-                    sandbox.status,
-                    SandboxStatus::Merging,
-                    &now_iso(),
-                )
-                .await?;
-            if !claimed {
-                return Err(Error::Internal(
-                    "Sandbox merge already in progress".to_string(),
-                ));
-            }
-
-            // Attempt merge. On a hard error return the sandbox to
-            // merge_pending so it stays visible to the retry sweep and
-            // retryable via this RPC rather than stranded `merging`.
-            let outcome = match merge_sandbox(&store, &workspace_id, &sandbox_id).await {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    let _ = store
-                        .update_sandbox_status(
-                            &workspace_id,
-                            &sandbox_id,
-                            SandboxStatus::MergePending,
-                            &now_iso(),
-                        )
-                        .await;
-                    return Err(e);
-                }
-            };
-
-            match outcome {
-                MergeOutcome::Merged {
-                    commit_range,
-                    canonical_head,
-                } => {
-                    // Shared bookkeeping: mark merged, discard sandbox, emit
-                    // sandbox:cow:merged, clear retry count.
-                    self.finalize_sandbox_merged(
-                        &workspace_id,
-                        &sandbox_id,
-                        &commit_range,
-                        &canonical_head,
-                    )
-                    .await;
-
-                    Ok(serde_json::json!({
-                        "ok": true,
-                        "status": "merged",
-                        "commitRange": commit_range,
-                        "canonicalHead": canonical_head,
-                    }))
-                }
-                MergeOutcome::Conflict {
-                    conflicting_paths,
-                    canonical_head,
-                } => {
-                    let _ = store
-                        .update_sandbox_status(
-                            &workspace_id,
-                            &sandbox_id,
-                            SandboxStatus::ConflictBounced,
-                            &now_iso(),
-                        )
-                        .await;
-
-                    Ok(serde_json::json!({
-                        "ok": true,
-                        "status": "conflict",
-                        "conflictingPaths": conflicting_paths,
-                        "canonicalHead": canonical_head,
-                    }))
-                }
-                MergeOutcome::Blocked {
-                    reason,
-                    overlapping_paths,
-                } => {
-                    let _ = store
-                        .update_sandbox_status(
-                            &workspace_id,
-                            &sandbox_id,
-                            SandboxStatus::MergePending,
-                            &now_iso(),
-                        )
-                        .await;
-
-                    Ok(serde_json::json!({
-                        "ok": true,
-                        "status": "blocked",
-                        "reason": reason,
-                        "overlappingPaths": overlapping_paths,
-                    }))
-                }
-            }
-        })
-    }
-
-    fn sandbox_discard(
-        &self,
-        workspace_id: WorkspaceId,
-        sandbox_id: AgentId,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let store = self.store.clone();
-        Box::pin(async move {
-            self.require_agent_member(&sandbox_id).await?;
-            crate::sandbox_ops::discard_sandbox(&store, &workspace_id, &sandbox_id).await?;
-            Ok(serde_json::json!({ "ok": true }))
         })
     }
 
@@ -32953,7 +32271,11 @@ impl WorkspaceApi for Services {
             // monitoring.
             let (entry, _) = self.serve_pr(&repo_ref, pr_number).await?;
             let pr = entry.pr;
-            let requirements = entry.snapshot.requirements;
+            // The never-started-CI flag is derived against the clock at
+            // serve time, so a cached entry still crosses the threshold.
+            let requirements = entry
+                .snapshot
+                .requirements_at(time::OffsetDateTime::now_utc());
             let review_comment_count = entry.snapshot.review_comment_count;
             let state = pr_ops::derive_status_state(&pr);
             let mergeable_state = pr
@@ -32975,13 +32297,10 @@ impl WorkspaceApi for Services {
             // than computed a second time. `checks.failedNames` lists every
             // failing check, in rollup order; `requirements.checks
             // .failingRequired` narrows it to the required ones.
-            let failed_names: Vec<&str> = requirements
-                .checks
-                .items
-                .iter()
-                .filter(|c| c.status == "failed")
-                .map(|c| c.name.as_str())
-                .collect();
+            // `checks.skippedNames` lists the checks skipped without running,
+            // which `passed` excludes.
+            let failed_names = requirements.checks.names_with("failed");
+            let skipped_names = requirements.checks.names_with("skipped");
 
             let mut snapshot = serde_json::json!({
                 "repo": repo_slug,
@@ -33002,7 +32321,9 @@ impl WorkspaceApi for Services {
                     "passed": requirements.checks.passed,
                     "failed": requirements.checks.failed,
                     "pending": requirements.checks.pending,
+                    "skipped": requirements.checks.skipped,
                     "failedNames": failed_names,
+                    "skippedNames": skipped_names,
                 },
                 "reviews": {
                     "decision": requirements.approvals.decision,
@@ -33149,11 +32470,23 @@ impl WorkspaceApi for Services {
             self.require_host_execution("github.pullsReviews").await?;
             let sc = pr_ops::resolve_source_control(injected).await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
-            let page = sc.pull_reviews(&repo_ref, number, intent_sourcecontrol::PageParams {
-                limit: github_ops::clamp_limit(limit).min(100),
-                cursor: github_ops::decode_next_token(next_token.as_deref()),
-            }).await.map_err(pr_ops::map_sc_err)?;
-            Ok(serde_json::json!({ "reviews": page.items, "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()) }))
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let page = sc
+                .pull_reviews(
+                    &repo_ref,
+                    number,
+                    intent_sourcecontrol::PageParams {
+                        limit: req.limit,
+                        cursor: req.cursor(),
+                    },
+                )
+                .await
+                .map_err(pr_ops::map_sc_err)?;
+            let (reviews, next) = req.finish(
+                proxy_page::to_items(&page.items)?,
+                page.next_cursor.as_deref(),
+            );
+            Ok(serde_json::json!({ "reviews": reviews, "nextToken": next }))
         })
     }
 
@@ -33176,15 +32509,17 @@ impl WorkspaceApi for Services {
             if expected_head_sha.as_ref().is_some_and(|expected| expected != &head_sha) {
                 return Err(Error::Conflict { current: serde_json::json!({"headSha": head_sha}) });
             }
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let page = sc.pull_files(&repo_ref, number, intent_sourcecontrol::PageParams {
-                limit: github_ops::clamp_limit(limit).min(100),
-                cursor: github_ops::decode_next_token(next_token.as_deref()),
+                limit: req.limit,
+                cursor: req.cursor(),
             }).await.map_err(pr_ops::map_sc_err)?;
             let after = sc.get_pr(&repo_ref, number).await.map_err(pr_ops::map_sc_err)?.head_sha;
             if after.as_ref() != Some(&head_sha) {
                 return Err(Error::Conflict { current: serde_json::json!({"headSha": after}) });
             }
-            Ok(serde_json::json!({ "headSha": head_sha, "truncated": page.truncated, "files": page.items, "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()) }))
+            let (files, next) = req.finish(proxy_page::to_items(&page.items)?, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "headSha": head_sha, "truncated": page.truncated, "files": files, "nextToken": next }))
         })
     }
 
@@ -33202,8 +32537,8 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.pullsList").await?;
             let state = github_ops::parse_pr_state(state.as_deref())?;
-            let limit = github_ops::clamp_limit(limit);
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let (limit, cursor) = (req.limit, req.cursor());
             let sc = pr_ops::resolve_source_control(injected).await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
@@ -33224,10 +32559,8 @@ impl WorkspaceApi for Services {
                 .await
                 .map_err(pr_ops::map_sc_err)?;
             let pulls: Vec<_> = page.items.iter().map(github_ops::pull_to_json).collect();
-            Ok(serde_json::json!({
-                "pulls": pulls,
-                "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()),
-            }))
+            let (pulls, next) = req.finish(pulls, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "pulls": pulls, "nextToken": next }))
         })
     }
 
@@ -33257,8 +32590,8 @@ impl WorkspaceApi for Services {
                 Some(s) => github_ops::parse_pr_state(Some(s.as_str()))?,
                 None => Some(intent_sourcecontrol::PrState::Open),
             };
-            let limit = github_ops::clamp_limit(limit);
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let (limit, cursor) = (req.limit, req.cursor());
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let extra_repos = github_ops::normalize_extra_repos(&repo_ref, repos)?;
             let sc = pr_ops::resolve_source_control(injected).await?;
@@ -33287,10 +32620,8 @@ impl WorkspaceApi for Services {
                     github_ops::pull_to_json_with_repo(p, &github_ops::hit_repo(&scope, &p.url))
                 })
                 .collect();
-            Ok(serde_json::json!({
-                "pulls": pulls,
-                "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()),
-            }))
+            let (pulls, next) = req.finish(pulls, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "pulls": pulls, "nextToken": next }))
         })
     }
 
@@ -33316,6 +32647,7 @@ impl WorkspaceApi for Services {
             }
             let involvement = github_ops::parse_pr_involvement(filter.as_deref())?;
             let state = github_ops::parse_pr_state(Some(state.as_deref().unwrap_or("open")))?;
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
             let sc = pr_ops::resolve_source_control(injected).await?;
             let page = sc
                 .list_org_prs(
@@ -33324,8 +32656,8 @@ impl WorkspaceApi for Services {
                         state,
                         involvement,
                         search: github_ops::normalize_search_query(query),
-                        limit: Some(github_ops::clamp_limit(limit)),
-                        cursor: github_ops::decode_next_token(next_token.as_deref()),
+                        limit: Some(req.limit),
+                        cursor: req.cursor(),
                         ..intent_sourcecontrol::PrQuery::default()
                     },
                 )
@@ -33347,10 +32679,8 @@ impl WorkspaceApi for Services {
                     Ok(github_ops::pull_to_json_with_repo(pr, &repo))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(serde_json::json!({
-                "pulls": pulls,
-                "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()),
-            }))
+            let (pulls, next) = req.finish(pulls, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "pulls": pulls, "nextToken": next }))
         })
     }
 
@@ -33500,8 +32830,8 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.issuesList").await?;
             let state = github_ops::parse_issue_state(state.as_deref())?;
-            let limit = github_ops::clamp_limit(limit);
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let (limit, cursor) = (req.limit, req.cursor());
             let sc = pr_ops::resolve_source_control(injected).await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
@@ -33523,10 +32853,8 @@ impl WorkspaceApi for Services {
                 .iter()
                 .map(|i| github_ops::issue_to_json(i, &repo_ref.owner, &repo_ref.name))
                 .collect();
-            Ok(serde_json::json!({
-                "issues": items,
-                "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()),
-            }))
+            let (items, next) = req.finish(items, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "issues": items, "nextToken": next }))
         })
     }
 
@@ -33557,8 +32885,8 @@ impl WorkspaceApi for Services {
                 Some(s) => github_ops::parse_issue_state(Some(s.as_str()))?,
                 None => "open".to_string(),
             };
-            let limit = github_ops::clamp_limit(limit);
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let (limit, cursor) = (req.limit, req.cursor());
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let extra_repos = github_ops::normalize_extra_repos(&repo_ref, repos)?;
             let sc = pr_ops::resolve_source_control(injected).await?;
@@ -33585,10 +32913,8 @@ impl WorkspaceApi for Services {
                     github_ops::issue_to_json(i, &hit.owner, &hit.name)
                 })
                 .collect();
-            Ok(serde_json::json!({
-                "issues": items,
-                "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()),
-            }))
+            let (items, next) = req.finish(items, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "issues": items, "nextToken": next }))
         })
     }
 
@@ -33604,8 +32930,8 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.listReviewComments")
                 .await?;
-            let limit = github_ops::clamp_limit(limit);
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let (limit, cursor) = (req.limit, req.cursor());
             let sc = pr_ops::resolve_source_control(injected).await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
@@ -33621,10 +32947,8 @@ impl WorkspaceApi for Services {
                 .iter()
                 .map(github_ops::review_comment_to_json)
                 .collect();
-            Ok(serde_json::json!({
-                "comments": items,
-                "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()),
-            }))
+            let (items, next) = req.finish(items, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "comments": items, "nextToken": next }))
         })
     }
 
@@ -33662,8 +32986,8 @@ impl WorkspaceApi for Services {
         self.execution_call(async move {
             self.require_host_execution("github.getReviewThreads")
                 .await?;
-            let limit = github_ops::clamp_limit(limit);
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let (limit, cursor) = (req.limit, req.cursor());
             let sc = pr_ops::resolve_source_control(injected).await?;
             let repo_ref = intent_sourcecontrol::RepoRef::new(owner, repo);
             let page = sc
@@ -33679,10 +33003,8 @@ impl WorkspaceApi for Services {
                 .iter()
                 .map(github_ops::review_thread_to_json)
                 .collect();
-            Ok(serde_json::json!({
-                "threads": items,
-                "nextToken": github_ops::next_token_value(page.next_cursor.as_deref()),
-            }))
+            let (items, next) = req.finish(items, page.next_cursor.as_deref());
+            Ok(serde_json::json!({ "threads": items, "nextToken": next }))
         })
     }
 
@@ -33999,10 +33321,14 @@ impl WorkspaceApi for Services {
                 // exits cooperatively once its generation is gone.
                 *slot = None;
             }
-            let (auth, flow) = intent_sourcecontrol::device_flow::start_at(
+            // Fix the flow's store to this instance's file store (the daemon
+            // default in production) instead of letting `start_at` resolve
+            // and migrate the home default behind an injected store.
+            let (auth, flow) = intent_sourcecontrol::device_flow::start_at_with_store(
                 &base_uri,
                 &client_id,
                 intent_sourcecontrol::device_flow::DEFAULT_SCOPES,
+                self.gitlab_secret_store.clone(),
             )
             .await
             .map_err(pr_ops::map_sc_err)?;
@@ -34622,6 +33948,116 @@ impl WorkspaceApi for Services {
 
     // `workspace.members.*` (multiplayer w3) — see `capability`.
 
+    fn discussion_list(
+        &self,
+        workspace_id: WorkspaceId,
+        conversation_id: String,
+        before_sequence: Option<i64>,
+        after_sequence: Option<i64>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.discussion_history_op(
+                &workspace_id,
+                &conversation_id,
+                before_sequence,
+                after_sequence,
+                limit,
+            )
+            .await
+        })
+    }
+    fn discussion_send(
+        &self,
+        workspace_id: WorkspaceId,
+        message_id: String,
+        body: String,
+        target: intent_core::discussion::DiscussionTarget,
+    ) -> BoxFuture<'_, Result<intent_core::discussion::DiscussionSendResult>> {
+        Box::pin(async move {
+            self.discussion_send_to_op(&workspace_id, &message_id, &body, &target)
+                .await
+        })
+    }
+    fn discussion_control_agent(
+        &self,
+        request: intent_core::discussion::DiscussionAgentControl,
+        retry: bool,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.discussion_control_op(request, retry))
+    }
+    fn discussion_react(
+        &self,
+        workspace_id: WorkspaceId,
+        conversation_id: String,
+        message_id: String,
+        reaction: String,
+        active: bool,
+    ) -> BoxFuture<'_, Result<intent_core::discussion::DiscussionReactionState>> {
+        Box::pin(async move {
+            self.discussion_react_op(
+                &workspace_id,
+                &conversation_id,
+                &message_id,
+                &reaction,
+                active,
+            )
+            .await
+        })
+    }
+    fn discussion_rename(
+        &self,
+        workspace_id: WorkspaceId,
+        conversation_id: String,
+        name: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.discussion_manage_op(&workspace_id, &conversation_id, Some(&name))
+                .await
+        })
+    }
+
+    fn discussion_delete(
+        &self,
+        workspace_id: WorkspaceId,
+        conversation_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.discussion_manage_op(&workspace_id, &conversation_id, None)
+                .await
+        })
+    }
+
+    fn discussion_conversations(
+        &self,
+        workspace_id: WorkspaceId,
+        before_id: Option<String>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.discussion_conversations_op(&workspace_id, before_id.as_deref(), limit)
+                .await
+        })
+    }
+    fn discussion_recipients(
+        &self,
+        workspace_id: WorkspaceId,
+        query: String,
+        after_id: Option<String>,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.discussion_recipients_op(&workspace_id, &query, after_id.as_deref(), limit)
+                .await
+        })
+    }
+    fn discussion_project_event(
+        &self,
+        event: intent_core::Event,
+    ) -> BoxFuture<'_, Result<Option<intent_core::Event>>> {
+        Box::pin(async move { self.discussion_project_event_op(event).await })
+    }
+
     fn workspace_members_list(
         &self,
         workspace_id: WorkspaceId,
@@ -34636,6 +34072,18 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.workspace_members_add_op(&workspace_id, &principal_id)
+                .await
+        })
+    }
+
+    fn workspace_members_set_role(
+        &self,
+        workspace_id: WorkspaceId,
+        principal_id: intent_core::PrincipalId,
+        role: intent_core::WorkspaceRole,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.workspace_members_set_role_op(&workspace_id, &principal_id, role)
                 .await
         })
     }
@@ -34664,13 +34112,115 @@ impl WorkspaceApi for Services {
         Box::pin(async move { self.principal_revoke_self_op().await })
     }
 
+    fn push_create_link(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.push_create_link_op().await })
+    }
+
+    fn push_revoke_link(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.push_revoke_link_op().await })
+    }
+
+    fn push_status(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.push_status_op().await })
+    }
+
     fn subscribe_principal_revocations(
         &self,
     ) -> Option<tokio::sync::broadcast::Receiver<intent_core::PrincipalRevocation>> {
         Some(self.principal_revocations.subscribe())
     }
 
+    fn subscribe_executor_revocations(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<intent_core::ExecutorCredentialId>> {
+        Some(self.executor_revocations.subscribe())
+    }
+
+    fn resolve_executor_credential(
+        &self,
+        token_hash: String,
+    ) -> BoxFuture<'_, Result<Option<intent_core::machines::ExecutorCredential>>> {
+        let store = self.store.clone();
+        // One atomic resolve+touch so a concurrent revoke never still admits.
+        Box::pin(async move { store.resolve_active_executor_credential(&token_hash).await })
+    }
+
+    fn bind_executor(
+        &self,
+        credential_id: intent_core::ExecutorCredentialId,
+        node_id: String,
+        offered: intent_core::node_link::LeaseBinding,
+    ) -> BoxFuture<'_, Result<intent_core::node_link::BindDecision>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            store
+                .bind_executor(&credential_id, &node_id, &offered)
+                .await
+        })
+    }
+
+    fn executor_mint(&self, params: serde_json::Value) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.executor_mint_op(params))
+    }
+
+    fn executor_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.executor_list_op())
+    }
+
+    fn executor_revoke(&self, credential_id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.executor_revoke_op(&credential_id).await })
+    }
+
+    fn executor_invite_create(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.executor_invite_create_op(params))
+    }
+
+    fn executor_invite_revoke(
+        &self,
+        invite_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.executor_invite_revoke_op(&invite_id).await })
+    }
+
+    fn claim_node_invite(
+        &self,
+        frame: intent_core::node_invite::ClaimFrame,
+    ) -> BoxFuture<'_, Result<intent_core::node_invite::ClaimReply>> {
+        Box::pin(self.claim_node_invite_op(frame))
+    }
+
+    fn remote_machines(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.remote_machines_op(method, params))
+    }
+
+    fn set_workspace_home(
+        &self,
+        workspace_id: WorkspaceId,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.set_workspace_home_op(workspace_id, params))
+    }
+
+    fn cloud_machines(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.cloud_machines_op(method, params))
+    }
+
     // Presence (multiplayer w5) — see `presence`.
+
+    fn presence_bind_client(&self, connection_id: String, client_id: intent_core::ClientId) {
+        self.presence_bind_client_op(&connection_id, client_id);
+    }
 
     fn presence_connect(&self, connection_id: String) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { self.presence_connect_op(connection_id).await })
@@ -34904,18 +34454,18 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_host_execution("linear.listIssues").await?;
             let filter = linear_ops::parse_filter(filter.as_deref())?;
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let cursor = req.cursor();
             let engine = linear_ops::resolve_engine(injected).await?;
             let page = engine
-                .list_issues(filter, linear_ops::wire_limit(limit), cursor.as_deref())
+                .list_issues(filter, Some(u32::from(req.limit)), cursor.as_deref())
                 .await
                 .map_err(|e: intent_linear::Error| linear_ops::map_linear_err(&e))?;
-            let issues = serde_json::to_value(page.issues)
-                .map_err(|e| Error::Internal(format!("serialize result failed: {e}")))?;
-            Ok(serde_json::json!({
-                "issues": issues,
-                "nextToken": github_ops::next_token_value(page.next_token.as_deref()),
-            }))
+            let (issues, next) = req.finish(
+                proxy_page::to_items(&page.issues)?,
+                page.next_token.as_deref(),
+            );
+            Ok(serde_json::json!({ "issues": issues, "nextToken": next }))
         })
     }
 
@@ -34928,18 +34478,18 @@ impl WorkspaceApi for Services {
         let injected = self.linear_engine.clone();
         Box::pin(async move {
             self.require_host_execution("linear.searchIssues").await?;
-            let cursor = github_ops::decode_next_token(next_token.as_deref());
+            let req = proxy_page::PageRequest::new(limit, next_token.as_deref());
+            let cursor = req.cursor();
             let engine = linear_ops::resolve_engine(injected).await?;
             let page = engine
-                .search_issues(&query, linear_ops::wire_limit(limit), cursor.as_deref())
+                .search_issues(&query, Some(u32::from(req.limit)), cursor.as_deref())
                 .await
                 .map_err(|e: intent_linear::Error| linear_ops::map_linear_err(&e))?;
-            let issues = serde_json::to_value(page.issues)
-                .map_err(|e| Error::Internal(format!("serialize result failed: {e}")))?;
-            Ok(serde_json::json!({
-                "issues": issues,
-                "nextToken": github_ops::next_token_value(page.next_token.as_deref()),
-            }))
+            let (issues, next) = req.finish(
+                proxy_page::to_items(&page.issues)?,
+                page.next_token.as_deref(),
+            );
+            Ok(serde_json::json!({ "issues": issues, "nextToken": next }))
         })
     }
 
@@ -35012,7 +34562,7 @@ impl WorkspaceApi for Services {
             self.require_host_execution("linear.listProjects").await?;
             let engine = linear_ops::resolve_engine(injected).await?;
             let projects = engine
-                .list_projects(linear_ops::wire_limit(limit))
+                .list_projects(Some(u32::from(proxy_page::clamp_page_limit(limit))))
                 .await
                 .map_err(|e: intent_linear::Error| linear_ops::map_linear_err(&e))?;
             serde_json::to_value(projects)
@@ -35555,6 +35105,7 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             let path_list = file_tracking_ops::parse_paths(&paths)?;
             let ws = store
                 .get_workspace(&workspace_id)
@@ -35584,6 +35135,7 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
             let path_list = file_tracking_ops::parse_paths(&paths)?;
             let ws = store
                 .get_workspace(&workspace_id)
@@ -35759,6 +35311,19 @@ impl WorkspaceApi for Services {
         Box::pin(async move { svc.client_ensure(client_id).await })
     }
 
+    fn rehome_superseded_browser_tabs(
+        &self,
+        client_id: ClientId,
+        superseded: Vec<ClientId>,
+    ) -> BoxFuture<'_, Result<usize>> {
+        Box::pin(async move {
+            self.ports
+                .runtime()
+                .rehome_superseded_browser_tabs(self, client_id, superseded)
+                .await
+        })
+    }
+
     fn draft_get(
         &self,
         workspace_id: WorkspaceId,
@@ -35802,271 +35367,6 @@ impl WorkspaceApi for Services {
         })
     }
 
-    fn browser_list_tabs(
-        &self,
-        workspace_id: WorkspaceId,
-    ) -> BoxFuture<'_, Result<Vec<intent_core::BrowserTab>>> {
-        let svc = self.clone();
-        Box::pin(async move {
-            self.require_member(&workspace_id).await?;
-            svc.browser_tabs_list(workspace_id).await
-        })
-    }
-
-    fn browser_upsert_tab(
-        &self,
-        host: ClientId,
-        tab: intent_core::BrowserTabInput,
-    ) -> BoxFuture<'_, Result<intent_core::BrowserTab>> {
-        let svc = self.clone();
-        Box::pin(async move { svc.browser_tab_upsert(host, tab).await })
-    }
-
-    fn browser_remove_tab(&self, host: ClientId, tab_id: String) -> BoxFuture<'_, Result<()>> {
-        let svc = self.clone();
-        Box::pin(async move { svc.browser_tab_remove(host, tab_id).await })
-    }
-
-    fn browser_sync_tabs(
-        &self,
-        host: ClientId,
-        tabs: Vec<intent_core::BrowserTabInput>,
-    ) -> BoxFuture<'_, Result<Vec<String>>> {
-        let svc = self.clone();
-        Box::pin(async move { svc.browser_tabs_sync(host, tabs).await })
-    }
-
-    /// `browser.exec` — agent-initiated CDP forward (REV-2, PROTOCOL §5.14/§12.4).
-    ///
-    /// When an agent triggers this via the MCP `ws.browser.exec` binding
-    /// there is no per-connection reverse channel to use (the caller is the
-    /// daemon-hosted MCP server, not a client connection), so we route the
-    /// batch through the injected [`AgentReverseDispatch`]. The target is
-    /// the workspace's **driving client** ([`Self::driving_client_target`],
-    /// REV-2 Model 5 & 10: pin → host of the workspace's claimed tabs →
-    /// first-connected eligible client); a driving client that is offline is
-    /// a hard `-32603` ("browser client … for this workspace is not
-    /// connected"), never a silent fallback. Two rules run before dispatch:
-    /// every `tabId` the batch names (envelope or per action) must be an
-    /// open registry tab of this workspace (`-32602` "tab not found"), and
-    /// `listTabs` is answered by the daemon from the registry — all hosts
-    /// aggregated, no reverse call — so a `listTabs` batch never mixes with
-    /// FE-executed actions (`-32602`). After a successful dispatch, a
-    /// `claimTab` that succeeded re-homes the row to the driving client as
-    /// re-resolved at commit time (`browser:tab-updated { changes: {
-    /// hostClientId, ownerAgentId } }`, see
-    /// [`Self::browser_tab_claim_migrate`]).
-    /// Attribution fields (`workspaceId`, `agentId`,
-    /// `tabId`) are threaded into the forwarded params so the FE sees the
-    /// same envelope shape the client-triggered path already emits. Result
-    /// shaping stays in [`browser_ops`], via the agent-surface variant
-    /// [`browser_ops::shape_agent_result`]: structured per-action failures
-    /// (`not-owner` / `already-claimed`) are preserved as data instead of
-    /// flattening into a top-level error (intent-hq/monorepo#3042).
-    /// Remaining failure modes surface as `Error::Internal` with the
-    /// underlying reason so the MCP caller can distinguish "no client
-    /// connected" from a proxy-side failure. An empty `actions` batch is
-    /// rejected with
-    /// `Error::InvalidParams` (JSON-RPC `-32602`) before any dispatch — the
-    /// FE tool has no meaningful behavior on an empty batch and the
-    /// client-triggered path already enforces the same guard. When no
-    /// dispatcher is wired (unit tests, read-only wiring) the request
-    /// short-circuits with `no client connected`.
-    fn browser_exec(
-        &self,
-        workspace_id: WorkspaceId,
-        actions: Vec<serde_json::Value>,
-        tab_id: Option<String>,
-        agent_id: Option<AgentId>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            if let Some(agent) = agent_id.as_ref() {
-                self.require_agent_member(agent).await?;
-            }
-            if actions.is_empty() {
-                return Err(Error::InvalidParams(
-                    "browser.exec: actions must be a non-empty array".to_string(),
-                ));
-            }
-            // Every tab the batch names must be an open registry tab of this
-            // workspace — before anything is answered or dispatched; the
-            // driving client is the one host, so no per-tab host lookup is
-            // involved (Model 5).
-            let mut named_tabs: Vec<&str> = actions
-                .iter()
-                .filter_map(|a| a["tabId"].as_str())
-                .chain(tab_id.as_deref())
-                .filter(|id| !id.is_empty())
-                .collect();
-            named_tabs.sort_unstable();
-            named_tabs.dedup();
-            for id in &named_tabs {
-                let known = self
-                    .store
-                    .get_browser_tab(id)
-                    .await?
-                    .is_some_and(|tab| tab.workspace_id == workspace_id);
-                if !known {
-                    return Err(Error::InvalidParams(format!(
-                        "browser.exec: tab not found: {id}"
-                    )));
-                }
-            }
-            let list_tabs_count = actions
-                .iter()
-                .filter(|a| a["action"] == browser_tabs::LIST_TABS_ACTION)
-                .count();
-            if list_tabs_count > 0 {
-                if list_tabs_count != actions.len() {
-                    return Err(Error::InvalidParams(
-                        "browser.exec: listTabs is answered by the daemon and cannot be batched \
-                         with other actions"
-                            .to_string(),
-                    ));
-                }
-                let mut results = Vec::with_capacity(actions.len());
-                for action in &actions {
-                    let scope = match &action["scope"] {
-                        serde_json::Value::Null => None,
-                        serde_json::Value::String(scope) => Some(scope.as_str()),
-                        other => {
-                            return Err(Error::InvalidParams(format!(
-                                "browser.exec: listTabs scope must be \"mine\", \"unclaimed\" or \
-                                 \"all\", got {other}"
-                            )))
-                        }
-                    };
-                    results.push(
-                        self.browser_tabs_list_for_agent(&workspace_id, scope, agent_id.as_ref())
-                            .await?,
-                    );
-                }
-                return Ok(if results.len() == 1 {
-                    results.remove(0)
-                } else {
-                    serde_json::json!({ "results": results })
-                });
-            }
-            let Some(dispatch) = self.reverse_dispatch.clone() else {
-                return Err(Error::Internal(
-                    "browser.exec: no client connected".to_string(),
-                ));
-            };
-            let target = self.driving_client_target(&workspace_id).await?;
-            // Claims re-home their tab after the dispatch; record which
-            // client executed them (the commit re-validates the host).
-            let claims: Vec<String> = actions
-                .iter()
-                .filter(|a| a["action"] == "claimTab")
-                .filter_map(|a| a["tabId"].as_str().or(tab_id.as_deref()))
-                .map(str::to_string)
-                .collect();
-            let executed_on = if claims.is_empty() {
-                None
-            } else {
-                dispatch.resolve(&target).ok().map(|r| r.client_id)
-            };
-            // Shape by *request* arity: the FE aborts a batch on the first
-            // failing action, so the reply's results count can be shorter
-            // than the batch (see `shape_agent_result`).
-            let requested_actions = actions.len();
-            let args = browser_ops::BrowserExecArgs {
-                actions,
-                tab_id,
-                agent_id: agent_id.as_ref().map(|a| a.as_str().to_string()),
-                workspace_id: Some(workspace_id.as_str().to_string()),
-            };
-            let forwarded = browser_ops::build_forward_params(&args);
-            let response = match dispatch.dispatch("browser.exec", forwarded, target).await {
-                Ok(response) => response,
-                Err(ReverseDispatchError::NoClient) => {
-                    return Err(Error::Internal(
-                        "browser.exec: no client connected".to_string(),
-                    ));
-                }
-                Err(err) => {
-                    let message = self.browser_dispatch_error_message(err).await;
-                    return Err(Error::Internal(format!("browser.exec: {message}")));
-                }
-            };
-            if let Some(executed_on) = executed_on {
-                for tab_id in browser_ops::successful_claims(&response, &claims) {
-                    self.browser_tab_claim_migrate(&tab_id, &executed_on, agent_id.as_ref())
-                        .await?;
-                }
-            }
-            browser_ops::shape_agent_result(&response, requested_actions)
-                .map_err(|e| Error::Internal(e.message))
-        })
-    }
-
-    /// `browser.navigateTab { tabId, url }` (REV-2 Model 4): route a
-    /// navigation request to the client that renders the live tab — the
-    /// workspace's driving client for a claimed tab, the physical host for
-    /// an unclaimed one — as a reverse `browser.exec { action: "navigate"
-    /// }` and echo that action's result envelope. The host then reports the
-    /// resulting navigation through `browser.upsertTab` and every client
-    /// follows the canonical row.
-    fn browser_navigate_tab(
-        &self,
-        tab_id: String,
-        url: String,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            let tab = self
-                .browser_tab_required("browser.navigateTab", &tab_id)
-                .await?;
-            let response = self
-                .browser_tab_dispatch(
-                    "browser.navigateTab",
-                    &tab,
-                    serde_json::json!({ "action": "navigate", "tabId": tab_id, "url": url }),
-                )
-                .await?;
-            browser_ops::shape_result(&response).map_err(|e| Error::Internal(e.message))
-        })
-    }
-
-    /// `browser.closeTab { tabId, force? }` (REV-2 Model 6): route the close
-    /// to the tab's routing target (as `browser_navigate_tab`) so the host's
-    /// own `browser.removeTab` deletes the row. With `force` the row is
-    /// tombstoned daemon-side regardless (after a best-effort routed close
-    /// when the target is reachable); a target that is offline without
-    /// `force` is `Error::Internal`. Unknown tab ⇒ `Error::InvalidParams`.
-    fn browser_close_tab(
-        &self,
-        tab_id: String,
-        force: bool,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            let tab = self
-                .browser_tab_required("browser.closeTab", &tab_id)
-                .await?;
-            let action = serde_json::json!({ "action": "closeTab", "tabId": tab_id });
-            if force {
-                let target = self.browser_tab_route_target(&tab).await?;
-                let reachable = self
-                    .reverse_dispatch
-                    .as_ref()
-                    .is_some_and(|d| d.resolve(&target).is_ok());
-                if reachable {
-                    // The host is told directly; failures fall through to
-                    // the tombstone, which its next sync reconciles.
-                    let _ = self
-                        .browser_tab_dispatch("browser.closeTab", &tab, action)
-                        .await;
-                }
-                self.browser_tab_force_close(&tab_id).await?;
-                return Ok(serde_json::json!({ "ok": true }));
-            }
-            let response = self
-                .browser_tab_dispatch("browser.closeTab", &tab, action)
-                .await?;
-            browser_ops::shape_result(&response).map_err(|e| Error::Internal(e.message))?;
-            Ok(serde_json::json!({ "ok": true }))
-        })
-    }
-
     /// `ws.host.exec` (agent-JS binding seam): delegate to the shared one-shot
     /// exec primitive with the caller's workspace pinned as the cwd
     /// containment root. Semantics are identical to the wire `host.exec`
@@ -36078,85 +35378,95 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_host_execution("host.exec").await?;
+            // A workspace whose home is on a machine runs it there.
+            if let serde_json::Value::Object(map) = &params {
+                let mut routed = map.clone();
+                routed.insert("workspaceId".into(), workspace_id.as_str().into());
+                if let Some(result) = self.home_route("host.exec", &routed).await {
+                    return result.map_err(|failure| match failure {
+                        intent_core::node_link::HomeCallFailure::Local(error) => error,
+                        intent_core::node_link::HomeCallFailure::Home(error) => {
+                            home_routing::home_error_with_data(error)
+                        }
+                    });
+                }
+            }
             self.host_exec_runtime
                 .run_for_workspace(self, workspace_id, params)
                 .await
         })
     }
 
-    /// `hook.schedule`: validate + immediate real run + persist + spawn the
-    /// per-hook scheduler task (see `hook_manager`).
-    fn hook_schedule(
+    fn agent_host_exec(
         &self,
         workspace_id: WorkspaceId,
         agent_id: AgentId,
         params: serde_json::Value,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_agent_member(&agent_id).await?;
-            self.hook_schedule_op(&workspace_id, &agent_id, &params)
-                .await
-        })
+        Box::pin(self.agent_host_exec_op(workspace_id, agent_id, params))
     }
 
-    /// `hook.list`: hooks in a workspace, optionally one agent's; active
-    /// only by default, retired rows as a light projection on request.
-    fn hook_list(
+    fn secret_request(
         &self,
         workspace_id: WorkspaceId,
-        agent_id: Option<AgentId>,
-        include_retired: bool,
+        agent_id: AgentId,
+        name: String,
+        reason: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            // The workspace is the authorization scope; the agent filter is
-            // just a filter (the wire arm always passes `None`).
-            self.require_member(&workspace_id).await?;
-            self.hook_list_op(&workspace_id, agent_id.as_ref(), include_retired)
-                .await
-        })
+        Box::pin(self.secret_request_op(workspace_id, agent_id, name, reason))
     }
 
-    /// `hook.get` (MCP-only): one hook row (including `code`) by id, active
-    /// or terminal; hooks from other workspaces read as `NotFound`.
-    fn hook_get(
+    fn secret_list(
         &self,
         workspace_id: WorkspaceId,
-        hook_id: intent_core::HookId,
+        agent_id: AgentId,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            self.require_member(&workspace_id).await?;
-            self.hook_get_op(&workspace_id, &hook_id).await
-        })
-    }
-
-    /// `hook.cancel`: stop an active hook; an agent caller may only cancel
-    /// its own hooks, while the FE path (`caller = None`) cancels any hook
-    /// and wakes the owning agent with a notice.
-    fn hook_cancel(
-        &self,
-        workspace_id: WorkspaceId,
-        hook_id: intent_core::HookId,
-        caller: Option<AgentId>,
-    ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "hook.cancel")
+            self.require_agent_member_in(&agent_id, &workspace_id)
                 .await?;
-            self.hook_cancel_op(&workspace_id, &hook_id, caller.as_ref())
-                .await
+            self.secret_list_op(workspace_id, agent_id).await
         })
     }
 
-    /// `hook.runNow`: trigger an immediate run of an active hook.
-    fn hook_run_now(
+    fn secret_forget(
         &self,
         workspace_id: WorkspaceId,
-        hook_id: intent_core::HookId,
+        agent_id: AgentId,
+        name: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            self.require_workspace_manager(&workspace_id, "hook.runNow")
+            self.require_agent_member_in(&agent_id, &workspace_id)
                 .await?;
-            self.hook_run_now_op(&workspace_id, &hook_id).await
+            self.secret_forget_op(workspace_id, agent_id, name).await
         })
+    }
+
+    fn secret_provide(
+        &self,
+        workspace_id: WorkspaceId,
+        request_id: String,
+        value: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let value = zeroize::Zeroizing::new(value);
+        Box::pin(self.secret_answer_op(
+            workspace_id,
+            request_id,
+            secret_requests::Outcome::Provided,
+            Some(value),
+        ))
+    }
+
+    fn secret_dismiss(
+        &self,
+        workspace_id: WorkspaceId,
+        request_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.secret_answer_op(
+            workspace_id,
+            request_id,
+            secret_requests::Outcome::Declined,
+            None,
+        ))
     }
 
     fn pr_monitor_start_addressed(
@@ -36230,6 +35540,22 @@ impl WorkspaceApi for Services {
                 self.pr_monitor_start_op(&workspace_id, &agent_id, pr_number, repo)
                     .await
             }
+        })
+    }
+
+    fn pr_monitor_sub_agent_hint(
+        &self,
+        workspace_id: WorkspaceId,
+        caller: AgentId,
+        pr_number: u64,
+        repo: Option<String>,
+    ) -> BoxFuture<'_, Option<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member_in(&caller, &workspace_id)
+                .await
+                .ok()?;
+            self.pr_monitor_sub_agent_hint_op(&workspace_id, &caller, pr_number, repo)
+                .await
         })
     }
 
@@ -36318,7 +35644,7 @@ impl WorkspaceApi for Services {
 impl Services {
     /// Archive tail: queue ONE consolidated wake per agent whose background
     /// hooks and/or PR monitors the archive sweeps
-    /// ([`Services::cancel_workspace_hooks`],
+    /// (the runtime's `HookServicesExt::cancel_workspace_hooks`,
     /// [`Services::cancel_workspace_pr_monitors`]) just cancelled — the
     /// [`crate::harness::Harness::workspace_archived_watches_cancelled_notice`]
     /// surface naming every cancelled hook (`name` + id) and monitor
@@ -36332,7 +35658,7 @@ impl Services {
     /// after the workspace is Active again, and its wording says so.
     ///
     /// The per-item cancels were DEFERRED
-    /// ([`crate::hook_manager::CancelSettlement::Deferred`]): none ran the
+    /// ([`crate::feature_ports::CancelSettlement::Deferred`]): none ran the
     /// deferral backstop, so this tail runs
     /// [`Services::redeliver_completion_after_queue_mutation`] once per
     /// owner AFTER queueing its wake — on delivery failure too. Ordering is
@@ -36392,11 +35718,17 @@ impl Services {
     /// `changes` as `autoUnarchive: { reason, agentId, agentName }`; manual
     /// callers pass `None` and the field is absent (PROTOCOL §6.5).
     ///
-    /// Returns the workspace plus whether THIS call performed the
-    /// Archived → Active flip: the row write is conditional
+    /// A Retired workspace is revived instead
+    /// ([`Services::revive_retired_checkout`]): its delta carries
+    /// `retiredAt: null`, the new `branch` / `baseCommitSha` and
+    /// `revived: { reason }` (the turn-start stamp, else `"manual"`) in
+    /// place of `autoUnarchive`.
+    ///
+    /// Returns the workspace plus the [`UnarchiveOutcome`] when THIS call
+    /// performed the flip (`None` otherwise): the row write is conditional
     /// (`unarchive_workspace_if_archived`, `WHERE archived = 1`), so
     /// concurrent unarchivers serialize at the statement and exactly one
-    /// caller reports `true`. A declined flip (already Active) still
+    /// caller reports an outcome. A declined flip (already Active) still
     /// succeeds for the manual RPCs (idempotent unarchive, delta still
     /// emitted) but skips the emit entirely on the auto path — the losing
     /// racer must not re-announce a flip it did not perform (the winner's
@@ -36410,12 +35742,26 @@ impl Services {
         &self,
         id: WorkspaceId,
         auto_unarchive: Option<serde_json::Value>,
-    ) -> Result<(Workspace, bool)> {
+    ) -> Result<(Workspace, Option<UnarchiveOutcome>)> {
+        self.unarchive_workspace_inner_fenced(id, auto_unarchive, None)
+            .await
+    }
+
+    /// [`Services::unarchive_workspace_inner`] with an optional archive
+    /// fence the caller already holds (the turn-start path takes it before
+    /// claiming its slot — see [`Services::turn_start_archive_fence`]); the
+    /// flip then runs under that hold instead of re-acquiring the fence.
+    async fn unarchive_workspace_inner_fenced(
+        &self,
+        id: WorkspaceId,
+        auto_unarchive: Option<serde_json::Value>,
+        held_fence: Option<ArchiveFenceGuard>,
+    ) -> Result<(Workspace, Option<UnarchiveOutcome>)> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
         let manager = self.agent_manager();
         if id.is_chief() {
-            return Ok((chief_workspace(), false));
+            return Ok((chief_workspace(), None));
         }
         // Conditional flip: writes only when the row is currently archived,
         // so two racing unarchivers (concurrent turn starts, or a manual
@@ -36427,13 +35773,54 @@ impl Services {
         // it unlocks — lands strictly after the archive tail's drop, never
         // inside it. Held only across the flip: the drain kicks below can
         // re-enter the turn-start auto-unarchive, which takes this fence.
-        let flipped = {
-            let _fence = self.archive_fence.acquire(&id).await;
-            store
-                .unarchive_workspace_if_archived(&id, &now_iso())
-                .await?
+        //
+        // A RETIRED workspace is revived instead (PROTOCOL §5.1 "Revive"):
+        // a fresh blank checkout on a new branch, provisioned under the same
+        // fence so the retire folder sweep can never delete it.
+        let (flipped, revived) = {
+            let _fence = match held_fence {
+                Some(fence) => fence,
+                None => self.archive_fence_after_archive_script(&id).await,
+            };
+            let current = store.get_workspace(&id).await?;
+            let (flipped, revived) = if current.is_retired() {
+                // The agent whose turn triggered the revive gets its notice in
+                // that turn; every other agent's notice is written with the
+                // flip (see `revive_retired_checkout`).
+                let trigger = auto_unarchive
+                    .as_ref()
+                    .and_then(|stamp| stamp.get("agentId"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(AgentId::from);
+                let revived = self
+                    .revive_retired_checkout(&current, trigger.as_ref())
+                    .await?;
+                (revived.is_some(), revived)
+            } else {
+                let flipped = store
+                    .unarchive_workspace_if_archived(&id, &now_iso())
+                    .await?;
+                (flipped, None)
+            };
+            // Under the fence with the flip, so a later archive's removal is
+            // never cancelled (see `agent_resources`).
+            if flipped {
+                self.reclaim_unarchived_workspace_agents(&id).await;
+            }
+            (flipped, revived)
         };
         let mut ws = store.get_workspace(&id).await?;
+        if ws.is_retired() {
+            return Err(retire::retired_error(&id));
+        }
+        let outcome = match &revived {
+            Some(r) => Some(UnarchiveOutcome::Revived {
+                previous_branch: r.previous_branch.clone(),
+                branch: r.branch.clone(),
+            }),
+            None if flipped => Some(UnarchiveOutcome::Unarchived),
+            None => None,
+        };
         // The losing racer on the auto path stops here: the winner (a
         // concurrent turn start or a manual unarchive) already kicked the
         // parked drains and emitted its delta, so re-running the tail would
@@ -36442,7 +35829,7 @@ impl Services {
         // (unarchiving an Active workspace still re-derives and re-emits).
         if auto_unarchive.is_some() && !flipped {
             ws.activity = self.workspace_activity(&ws.id);
-            return Ok((ws, false));
+            return Ok((ws, None));
         }
         // Re-engage queues parked by the archived gates
         // (`try_drain_queue` / `deliver_wake_message`): nothing kicks a
@@ -36462,7 +35849,7 @@ impl Services {
                         if self.has_ready_to_send(&session.id) {
                             manager
                                 .clone()
-                                .try_drain_queue(session.id, id.clone())
+                                .try_drain_queue(session.id.clone(), id.clone())
                                 .await;
                         }
                     }
@@ -36493,11 +35880,24 @@ impl Services {
             "status": ws.status,
             "archivedAt": serde_json::Value::Null,
         });
-        if let Some(stamp) = auto_unarchive {
+        if let Some(revived) = &revived {
+            // Revive delta (§6.5): `retiredAt` cleared, the fresh checkout's
+            // `branch` / `baseCommitSha`, and `revived: { reason }` — the
+            // turn-start stamp's agent fields carried over, never
+            // `autoUnarchive`.
+            changes["retiredAt"] = serde_json::Value::Null;
+            changes["branch"] = serde_json::json!(revived.branch);
+            changes["baseCommitSha"] = serde_json::json!(revived.base_commit_sha);
+            changes["revived"] =
+                auto_unarchive.unwrap_or_else(|| serde_json::json!({ "reason": "manual" }));
+            if revived.cleared_purge_status && ws.status_message.is_none() {
+                changes["statusMessage"] = serde_json::Value::Null;
+            }
+        } else if let Some(stamp) = auto_unarchive {
             changes["autoUnarchive"] = stamp;
         }
         publish_event(bus.as_ref(), workspace_updated_event(&ws.id, &changes)).await;
-        Ok((ws, flipped))
+        Ok((ws, outcome))
     }
 
     /// Best-effort auto-unarchive at the turn-start choke point
@@ -36523,30 +35923,83 @@ impl Services {
     /// better than a lost turn, and the archived drain gates keep parking
     /// follow-on wakes until a later trigger succeeds.
     ///
-    /// Returns `true` only when THIS call actually flipped the workspace
-    /// from Archived to Active (the conditional write affected the row);
-    /// `false` on the chief skip, a non-archived workspace, a read failure,
-    /// a lost flip race, or an unarchive failure — the caller uses the flip
-    /// to persist the `auto_unarchived` transcript notice and inject the
-    /// triggering turn's prompt block.
+    /// Returns the [`UnarchiveOutcome`] only when THIS call actually flipped
+    /// the workspace — `Unarchived` for Archived → Active, `Revived` when a
+    /// Retired workspace was re-provisioned as a fresh blank checkout
+    /// (PROTOCOL §5.1 "Revive"); `None` on the chief skip, a non-archived
+    /// workspace, a read failure, a lost flip race, or an unarchive/revive
+    /// failure — the caller uses it to persist the matching transcript
+    /// notice and inject the triggering turn's prompt block.
     ///
     /// Returns a [`BoxFuture`] (rather than `async fn`) to break the async
     /// type cycle: this helper is awaited inside `try_begin`, and the
     /// unarchive's drain kick re-enters `try_begin` (bounded at runtime —
     /// the row is Active by then, so the re-entrant read short-circuits —
     /// but the inferred future type would be infinite).
+    #[cfg(test)]
     pub(crate) fn auto_unarchive_on_turn_start<'a>(
         &'a self,
         workspace_id: &'a WorkspaceId,
         agent_id: &'a AgentId,
-    ) -> BoxFuture<'a, bool> {
+    ) -> BoxFuture<'a, Option<UnarchiveOutcome>> {
+        Box::pin(async move {
+            self.auto_unarchive_on_turn_start_fenced(workspace_id, agent_id, None)
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+
+    /// The archive fence a turn start takes BEFORE claiming its slot when
+    /// the workspace is Archived (or Retired), held through the claim and
+    /// the auto-unarchive / revive flip
+    /// ([`Services::auto_unarchive_on_turn_start_fenced`]). Retirement holds
+    /// the same fence from its Retired flip through its whole teardown —
+    /// including `stop_many`, which releases in-flight slots — so a turn
+    /// claimed before that fence would have its admission silently cleared
+    /// by the stop and its revive notice and prompt lost. Taking the fence
+    /// first orders the claim strictly after any retirement teardown, and
+    /// no retirement can start between the claim and the revive. Lock order
+    /// is turn-start gate → archive fence; nothing holding the fence takes a
+    /// turn-start gate (see [`lock_order`]). `None` for chief, an Active row, or a read failure
+    /// (the turn proceeds unfenced exactly as before).
+    pub(crate) async fn turn_start_archive_fence(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<ArchiveFenceGuard> {
+        if workspace_id.is_chief() {
+            return None;
+        }
+        match self.store.get_workspace(workspace_id).await {
+            // Waits for a running archive script: this turn may unarchive.
+            Ok(ws) if ws.archived => {
+                Some(self.archive_fence_after_archive_script(workspace_id).await)
+            }
+            _ => None,
+        }
+    }
+
+    /// `Services::auto_unarchive_on_turn_start` under an archive fence the
+    /// caller may already hold ([`Services::turn_start_archive_fence`]).
+    ///
+    /// `Err` only when the workspace is RETIRED and its revive failed: a
+    /// turn must not start in a workspace without a checkout, so the caller
+    /// releases its claim and leaves the message queued. A failed unarchive
+    /// of a merely Archived workspace stays best-effort (`Ok(None)`; the
+    /// turn proceeds in the archived workspace as before).
+    pub(crate) fn auto_unarchive_on_turn_start_fenced<'a>(
+        &'a self,
+        workspace_id: &'a WorkspaceId,
+        agent_id: &'a AgentId,
+        held_fence: Option<ArchiveFenceGuard>,
+    ) -> BoxFuture<'a, Result<Option<UnarchiveOutcome>>> {
         Box::pin(async move {
             if workspace_id.is_chief() {
-                return false;
+                return Ok(None);
             }
-            match self.store.get_workspace(workspace_id).await {
-                Ok(ws) if ws.archived => {}
-                Ok(_) => return false,
+            let retired = match self.store.get_workspace(workspace_id).await {
+                Ok(ws) if ws.archived => ws.is_retired(),
+                Ok(_) => return Ok(None),
                 Err(e) => {
                     tracing::warn!(
                         workspace = %workspace_id.as_str(),
@@ -36554,9 +36007,9 @@ impl Services {
                         error = %e,
                         "auto-unarchive: workspace read failed; turn proceeds in archived workspace"
                     );
-                    return false;
+                    return Ok(None);
                 }
-            }
+            };
             // Name lookup is display-only: a lookup failure (or a session
             // with no row yet) degrades to `null`, never blocks the
             // unarchive.
@@ -36572,18 +36025,28 @@ impl Services {
                 "agentName": agent_name,
             });
             match self
-                .unarchive_workspace_inner(workspace_id.clone(), Some(stamp))
+                .unarchive_workspace_inner_fenced(workspace_id.clone(), Some(stamp), held_fence)
                 .await
             {
-                Ok((_, flipped)) => {
-                    if flipped {
+                Ok((_, outcome)) => {
+                    if outcome.is_some() {
                         tracing::info!(
                             workspace = %workspace_id.as_str(),
                             agent = %agent_id,
+                            outcome = ?outcome,
                             "auto-unarchived workspace on agent turn start"
                         );
                     }
-                    flipped
+                    Ok(outcome)
+                }
+                Err(e) if retired => {
+                    tracing::warn!(
+                        workspace = %workspace_id.as_str(),
+                        agent = %agent_id,
+                        error = %e,
+                        "revive failed; turn not started in retired workspace"
+                    );
+                    Err(e)
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -36592,82 +36055,10 @@ impl Services {
                         error = %e,
                         "auto-unarchive failed; turn proceeds in archived workspace"
                     );
-                    false
+                    Ok(None)
                 }
             }
         })
-    }
-}
-
-/// Sandbox provisioning and lifecycle for `CoW` agent isolation (direct-mode and
-/// CoW-checkout workspaces).
-impl Services {
-    /// Provision a sandbox for an agent in a direct-mode or CoW-checkout workspace.
-    /// Returns `ProvisionOutcome::Supported` if `CoW` is available, or `Unsupported` for fallback.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if `workspaces_root` is not configured or provisioning fails.
-    pub async fn provision_sandbox(
-        &self,
-        workspace_id: &WorkspaceId,
-        agent_id: &AgentId,
-    ) -> Result<sandbox_ops::ProvisionOutcome> {
-        let config = sandbox_ops::ProvisionConfig {
-            workspaces_root: self
-                .workspaces_root
-                .clone()
-                .ok_or_else(|| Error::Internal("workspaces_root not configured".to_string()))?,
-        };
-        sandbox_ops::provision_sandbox(&self.store, workspace_id, agent_id, &config).await
-    }
-
-    /// Register an in-flight provisioning gate for `agent_id` (monorepo#871).
-    /// Called by the delegate op BEFORE it returns, so the child's turn
-    /// worker observes the gate before its first spawn attempt. The returned
-    /// sender is held by the background provisioning task; waiters are
-    /// released only when that sender drops — including on a panic, since
-    /// the sender drops with the task. Pair with
-    /// [`Services::settle_sandbox_provisioning`], which just removes the map
-    /// entry so later arrivals proceed immediately.
-    pub(crate) fn begin_sandbox_provisioning(
-        &self,
-        agent_id: &AgentId,
-    ) -> tokio::sync::watch::Sender<()> {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        self.sandbox_provisioning
-            .lock()
-            .unwrap()
-            .insert(agent_id.clone(), rx);
-        tx
-    }
-
-    /// Remove the provisioning gate for `agent_id` once provisioning has
-    /// settled (success or shared-mode fallback). Waiters already holding a
-    /// cloned receiver are released when the paired sender drops; later
-    /// arrivals find no entry and proceed immediately.
-    pub(crate) fn settle_sandbox_provisioning(&self, agent_id: &AgentId) {
-        self.sandbox_provisioning.lock().unwrap().remove(agent_id);
-    }
-
-    /// Await settlement of an in-flight sandbox provisioning for `agent_id`,
-    /// if any (monorepo#871). No timeout by design: the `CoW` clone of a large
-    /// checkout may take tens of seconds and the whole point is that copy
-    /// time counts against no request-scoped budget. Returns immediately
-    /// when no provisioning is in flight (the common case for every turn
-    /// after the first).
-    pub(crate) async fn await_sandbox_provisioning(&self, agent_id: &AgentId) {
-        let rx = self
-            .sandbox_provisioning
-            .lock()
-            .unwrap()
-            .get(agent_id)
-            .cloned();
-        if let Some(mut rx) = rx {
-            // The provisioning task never sends a value; `changed()` resolves
-            // (with `Err`) when the sender drops, i.e. on settlement.
-            let _ = rx.changed().await;
-        }
     }
 }
 
@@ -38027,10 +37418,14 @@ impl Services {
     /// Recompute the workspace's durable line-change aggregates from its
     /// `tracked_changes` rows and broadcast them as `changes:metrics-changed`
     /// (§5.20, §6.5). Best-effort: a recompute failure is logged and the
-    /// stored aggregates are published as they are.
+    /// stored aggregates are published as they are. Plain-folder workspaces
+    /// recompute but publish nothing: they emit no `changes:*` events (§5.1).
     pub(crate) async fn recompute_and_publish_metrics(&self, workspace_id: &WorkspaceId) {
         if let Err(e) = crate::metrics::recompute(&self.store, workspace_id).await {
             tracing::warn!(error = %e, "metrics: recompute failed");
+        }
+        if self.is_plain_folder(workspace_id).await {
+            return;
         }
         let metrics = match self.store.get_workspace_metrics(workspace_id).await {
             Ok(Some(ws)) => {
@@ -38230,7 +37625,7 @@ async fn record_agent_file_mutation(
     // the attribution-filtered commit set is intersected against
     // `all_changed_paths` (worktree-relative), so a non-canonical path here
     // would silently drop the file from the agent's commits. When the mutation
-    // root is a sandbox (or empty), fall back to resolving against the
+    // root is empty, fall back to resolving against the
     // worktree itself; if neither resolves, skip rather than record a row
     // that can never match.
     let rel_path = match file_ops::workspace_relative(root, path)
@@ -38374,7 +37769,11 @@ pub mod event {}
 mod instructions;
 mod mcp_oauth;
 mod mcp_servers;
+mod plugins;
+mod prompt_sections;
 mod rules;
+mod session_surfaces;
+mod skill_catalog;
 pub mod skills;
 mod specialists;
 
@@ -38385,6 +37784,8 @@ pub mod diffs;
 pub(crate) mod file_tracking;
 mod file_tracking_ops;
 pub mod metrics;
+#[cfg(test)]
+mod node_mode_tests;
 mod tracked_changes_sweep;
 
 // Integrations & Ops modules (§19).
@@ -38543,6 +37944,42 @@ pub(crate) mod setup_scripts {
     }
 }
 
+/// Per-note cap on the image URLs listed in a by-reference note notice; the
+/// rest are counted, and stay discoverable in the note content.
+const MAX_NOTE_REFERENCE_IMAGE_URLS: usize = 50;
+
+/// One `noteIds` entry resolved for by-reference prompt context
+/// ([`Services::load_note_references`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoteReference {
+    pub id: String,
+    pub title: String,
+    /// Distinct in-workspace `workspace-asset://` image URLs, document order.
+    pub image_urls: Vec<String>,
+    /// Distinct image URLs beyond [`MAX_NOTE_REFERENCE_IMAGE_URLS`].
+    pub omitted: usize,
+}
+
+/// The `workspace-asset://` URL a markdown image target names, when it is an
+/// asset in this workspace (`prefix` = `workspace-asset://<workspaceId>/`).
+/// The target is a `CommonMark` destination plus optional title, so only the
+/// first whitespace-separated token (minus `<…>`) is the URL; anything whose
+/// asset id is not a plain file name is rejected rather than echoed into
+/// the prompt.
+fn note_asset_url(target: &str, prefix: &str) -> Option<String> {
+    let destination = target.split_whitespace().next()?;
+    let destination = destination
+        .strip_prefix('<')
+        .and_then(|d| d.strip_suffix('>'))
+        .unwrap_or(destination);
+    let asset_id = destination.strip_prefix(prefix)?;
+    let plain = !asset_id.is_empty()
+        && asset_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%'));
+    plain.then(|| destination.to_string())
+}
+
 /// Iterate `![alt](url)` matches in `content` (markdown image syntax) and
 /// return the URL portion of each match in document order. Malformed
 /// syntax is skipped rather than raised so a note with mixed markdown
@@ -38584,31 +38021,71 @@ fn extract_markdown_image_urls(content: &str) -> Vec<String> {
     urls
 }
 
-/// Provider discovery with npx version probing (host.providerDiscovery support).
-/// Returns JSON payload with providers array and npx status.
-///
-/// This entry point passes no `providers.paths` overrides; callers with
-/// settings access (the transport's host.providerDiscovery arm) should use
-/// [`discover_providers_with_npx_overrides`] so `installed` matches what the
-/// spawn path would actually resolve (monorepo#1065).
-#[cfg(test)]
-pub(crate) fn discover_providers_with_npx() -> serde_json::Value {
-    discover_providers_with_npx_overrides(&std::collections::HashMap::new())
+/// The machine lookups behind the `host.providerDiscovery` payload.
+/// Production uses [`HostDiscovery`]; tests pass a fake set of CLIs so the
+/// payload does not depend on what the test machine has installed.
+pub(crate) trait DiscoveryHost {
+    /// Every registered provider's availability, in registry order.
+    fn providers<S: std::hash::BuildHasher>(
+        &self,
+        provider_paths: &std::collections::HashMap<String, String, S>,
+    ) -> Vec<intent_providers::ProviderAvailability>;
+    /// The `npx` a launch would use.
+    fn npx(&self) -> Option<PathBuf>;
+    /// The resolved and probed `pi` CLI.
+    fn pi_cli(&self) -> crate::pi_cli::PiCliStatus;
+    /// The resolved and probed `cursor-agent`.
+    fn cursor_cli(&self, override_path: Option<&str>) -> crate::cursor_cli::CursorCliStatus;
+    /// A row's binaries for its display version, in precedence order.
+    fn locate(&self, provider_id: &str, command: &str, explicit: Option<&str>) -> Vec<PathBuf>;
 }
 
-/// [`discover_providers_with_npx`] with the `providers.paths` settings map
-/// threaded through to the override-aware discovery (monorepo#1065): a valid
-/// override flips `installed` / `secondaryResolved`, while `resolvedPath` /
+/// The real machine: cached `PATH` / home-directory discovery and probes.
+pub(crate) struct HostDiscovery;
+
+impl DiscoveryHost for HostDiscovery {
+    fn providers<S: std::hash::BuildHasher>(
+        &self,
+        provider_paths: &std::collections::HashMap<String, String, S>,
+    ) -> Vec<intent_providers::ProviderAvailability> {
+        discovery_cache::discover_providers_cached(provider_paths)
+    }
+    fn npx(&self) -> Option<PathBuf> {
+        intent_providers::probe_npx().resolved_path
+    }
+    fn pi_cli(&self) -> crate::pi_cli::PiCliStatus {
+        crate::pi_cli::probe_pi_cli()
+    }
+    fn cursor_cli(&self, override_path: Option<&str>) -> crate::cursor_cli::CursorCliStatus {
+        crate::cursor_cli::probe_cursor_cli(override_path)
+    }
+    fn locate(&self, provider_id: &str, command: &str, explicit: Option<&str>) -> Vec<PathBuf> {
+        provider_version::host_locate(provider_id, command, explicit)
+    }
+}
+
+/// Provider discovery with npx version probing (host.providerDiscovery
+/// support), with the `providers.paths` settings map threaded through to the
+/// override-aware discovery (monorepo#1065): a valid override flips
+/// `installed` / `secondaryResolved`, while `resolvedPath` /
 /// `secondaryResolvedPath` stay auto-detected (a `secondaryResolved: true`
 /// entry can therefore omit `secondaryResolvedPath`).
 pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher>(
     provider_paths: &std::collections::HashMap<String, String, S>,
 ) -> serde_json::Value {
-    let providers = discovery_cache::discover_providers_cached(provider_paths);
-    let npx_status = intent_providers::probe_npx();
+    discovery_payload(&HostDiscovery, provider_paths)
+}
+
+/// [`discover_providers_with_npx_overrides`] against any [`DiscoveryHost`].
+pub(crate) fn discovery_payload<H: DiscoveryHost, S: std::hash::BuildHasher>(
+    host: &H,
+    provider_paths: &std::collections::HashMap<String, String, S>,
+) -> serde_json::Value {
+    let providers = host.providers(provider_paths);
+    let npx_path = host.npx();
 
     // Probe npx version if we found the binary
-    let (version, version_ok) = if let Some(ref npx_path) = npx_status.resolved_path {
+    let (version, version_ok) = if let Some(ref npx_path) = npx_path {
         match probe_npx_version_internal(npx_path) {
             Some(v) => {
                 let ok = parse_npx_version_ok(&v);
@@ -38628,13 +38105,41 @@ pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher>(
     let pi_cli_status = providers
         .iter()
         .any(|p| p.id == "pi" && p.gated_off.is_none())
-        .then(crate::pi_cli::probe_pi_cli);
+        .then(|| host.pi_cli());
+
+    // Cursor: report the CLI version and refuse the Grok agent host channel,
+    // probed on the binary a launch would exec (`providers.paths.cursor`
+    // honored). Skipped when the row is gated off or nothing resolved.
+    // An override pointing at the Grok agent host is refused everywhere, so
+    // the row is unavailable with that reason even when an auto-discovered
+    // Cursor exists.
+    let cursor_override_reason = crate::cursor_cli::grok_host_override_reason(
+        provider_paths.get("cursor").map(String::as_str),
+    );
+    let cursor_cli_status = providers
+        .iter()
+        .any(|p| {
+            p.id == "cursor"
+                && p.gated_off.is_none()
+                && p.installed
+                && cursor_override_reason.is_none()
+        })
+        .then(|| host.cursor_cli(provider_paths.get("cursor").map(String::as_str)));
+
+    let display_versions = provider_version::probe_display_versions(
+        &providers,
+        provider_paths,
+        &|id, cmd, explicit| host.locate(id, cmd, explicit),
+    );
 
     let provider_array: Vec<serde_json::Value> = providers
         .iter()
         .map(|p| {
             let mut obj = serde_json::Map::new();
             obj.insert("id".to_string(), serde_json::json!(p.id));
+            if let Some(version) = display_versions.get(p.id) {
+                obj.insert("cliVersion".to_string(), serde_json::json!(version));
+            }
             obj.insert("displayName".to_string(), serde_json::json!(p.display_name));
             obj.insert("command".to_string(), serde_json::json!(p.command));
             let mut installed = p.installed;
@@ -38646,6 +38151,14 @@ pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher>(
             if p.id == "pi" {
                 if let Some(status) = &pi_cli_status {
                     apply_pi_cli_fields(&mut obj, &mut installed, status);
+                }
+            }
+            if p.id == "cursor" && p.gated_off.is_none() {
+                if let Some(reason) = &cursor_override_reason {
+                    installed = false;
+                    obj.insert("unavailableReason".to_string(), serde_json::json!(reason));
+                } else if let Some(status) = &cursor_cli_status {
+                    crate::cursor_cli::apply_cursor_cli_fields(&mut obj, &mut installed, status);
                 }
             }
             obj.insert("installed".to_string(), serde_json::json!(installed));
@@ -38699,7 +38212,7 @@ pub fn discover_providers_with_npx_overrides<S: std::hash::BuildHasher>(
         .collect();
 
     let mut npx_obj = serde_json::Map::new();
-    if let Some(ref path) = npx_status.resolved_path {
+    if let Some(ref path) = npx_path {
         npx_obj.insert(
             "resolvedPath".to_string(),
             serde_json::json!(path.display().to_string()),
@@ -38823,7 +38336,7 @@ fn parse_npx_version_ok(version_str: &str) -> bool {
 
 /// Display name of the workspace setup script terminal (`SpawnSpec::name`,
 /// surfaced through `terminal.list`).
-pub(crate) const SETUP_TERMINAL_NAME: &str = "Setup Script";
+pub const SETUP_TERMINAL_NAME: &str = "Setup Script";
 
 /// `/bin/sh` timing wrapper the setup script terminal runs via `/bin/sh -c`
 /// (`$1` is the script path): records the start epoch, runs the script through
@@ -38834,13 +38347,17 @@ pub(crate) const SETUP_TERMINAL_NAME: &str = "Setup Script";
 /// script's output ends with a newline (the common case). Assumes `date +%s`
 /// (epoch seconds; not in POSIX before Issue 8 but supported by macOS, GNU
 /// coreutils, and `BusyBox` — all platforms intentd targets).
-pub(crate) const SETUP_SCRIPT_WRAPPER: &str = r#"start=$(date +%s); /bin/sh "$1"; code=$?; elapsed=$(( $(date +%s) - start )); if [ "$code" -eq 0 ]; then printf '\nSetup script completed in %ss (exit code %s)\n' "$elapsed" "$code"; else printf '\nSetup script failed in %ss (exit code %s)\n' "$elapsed" "$code"; fi; exit "$code""#;
+pub const SETUP_SCRIPT_WRAPPER: &str = r#"start=$(date +%s); /bin/sh "$1"; code=$?; elapsed=$(( $(date +%s) - start )); if [ "$code" -eq 0 ]; then printf '\nSetup script completed in %ss (exit code %s)\n' "$elapsed" "$code"; else printf '\nSetup script failed in %ss (exit code %s)\n' "$elapsed" "$code"; fi; exit "$code""#;
 
 /// Write `contents` to a fresh file created with mode `0600` on unix (plain
 /// write elsewhere), so the script file is never exposed with world-readable
 /// permissions (parallel to secrets.rs `write_private`).
 #[cfg(unix)]
-async fn write_private_script(path: &Path, contents: &str) -> std::io::Result<()> {
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub async fn write_private_script(path: &Path, contents: &str) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut f = tokio::fs::OpenOptions::new()
         .write(true)
@@ -38853,403 +38370,12 @@ async fn write_private_script(path: &Path, contents: &str) -> std::io::Result<()
 }
 
 #[cfg(not(unix))]
-async fn write_private_script(path: &Path, contents: &str) -> std::io::Result<()> {
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub async fn write_private_script(path: &Path, contents: &str) -> std::io::Result<()> {
     tokio::fs::write(path, contents).await
-}
-
-/// Platform-parametrized runner selection for the workspace setup-script
-/// terminal (`workspace.create`). POSIX always spawns the historic
-/// `/bin/sh -c SETUP_SCRIPT_WRAPPER` invocation byte-for-byte. Windows
-/// prefers a discovered Git-for-Windows `sh.exe` running the same POSIX
-/// wrapper (so bash setup scripts keep working) and falls back to a
-/// cmd.exe-native `.cmd` wrapper preserving the same completion-summary line
-/// format. The helpers take an explicit `is_windows` flag so the logic is
-/// unit-testable on any host OS; the call site wires `cfg!(windows)`.
-pub(crate) mod setup_runner {
-    use std::path::{Path, PathBuf};
-
-    /// How the setup-script terminal runs the script file.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) enum SetupScriptRunner {
-        /// A POSIX `sh` runs the inline timing wrapper
-        /// (`<sh> -c <wrapper> sh <script>`). On POSIX `sh` is always
-        /// `/bin/sh`; on Windows it is a discovered Git-for-Windows `sh.exe`.
-        PosixSh { sh: PathBuf, is_windows: bool },
-        /// Windows with no POSIX sh available: `cmd.exe` runs a generated
-        /// `.cmd` timing wrapper file with the script path as `%1`.
-        CmdWrapper,
-    }
-
-    /// Select the runner for the platform. POSIX ignores `windows_sh` and
-    /// always picks `/bin/sh`; Windows uses the discovered sh when present,
-    /// else the cmd.exe wrapper fallback.
-    pub(crate) fn select(is_windows: bool, windows_sh: Option<PathBuf>) -> SetupScriptRunner {
-        if !is_windows {
-            return SetupScriptRunner::PosixSh {
-                sh: PathBuf::from("/bin/sh"),
-                is_windows: false,
-            };
-        }
-        match windows_sh {
-            Some(sh) => SetupScriptRunner::PosixSh {
-                sh,
-                is_windows: true,
-            },
-            None => SetupScriptRunner::CmdWrapper,
-        }
-    }
-
-    impl SetupScriptRunner {
-        /// Extension for the on-disk script file: `sh` for POSIX-sh runs
-        /// (unchanged unix behavior), `cmd` for the cmd.exe fallback.
-        pub(crate) fn script_extension(&self) -> &'static str {
-            match self {
-                Self::PosixSh { .. } => "sh",
-                Self::CmdWrapper => "cmd",
-            }
-        }
-
-        /// True when a `.cmd` wrapper file must be written next to the script
-        /// before spawning.
-        pub(crate) fn needs_cmd_wrapper_file(&self) -> bool {
-            matches!(self, Self::CmdWrapper)
-        }
-
-        /// Build the `(program, args, extra_env)` triple for the PTY spawn.
-        /// `wrapper_path` is the on-disk `.cmd` wrapper (required for
-        /// `CmdWrapper`, ignored otherwise). The POSIX shape is byte-identical
-        /// to the historic `/bin/sh -c SETUP_SCRIPT_WRAPPER sh <script>`
-        /// spawn; the Windows sh path forward-slashes the script argument and
-        /// templates the discovered sh into the wrapper (MSYS sh has no
-        /// `/bin/sh` guarantee from a native-process spawn).
-        ///
-        /// `CmdWrapper` passes the script path via `extra_env`
-        /// (`INTENT_SETUP_SCRIPT`) rather than as a second argv token: with
-        /// both the wrapper and script under the same (spaces-prone)
-        /// `.intent` dir, `portable-pty` double-quotes each spaced argument,
-        /// and cmd.exe's `/C` quote handling only preserves quoting when
-        /// *exactly two* quote characters appear on the whole command line.
-        /// Two quoted args produce four quotes and get mis-parsed; one
-        /// quoted arg (the wrapper) keeps the count at two.
-        pub(crate) fn command(
-            &self,
-            script_path: &Path,
-            wrapper_path: Option<&Path>,
-        ) -> (String, Vec<String>, Vec<(String, String)>) {
-            match self {
-                Self::PosixSh { sh, is_windows } => {
-                    let (wrapper, script_arg) = if *is_windows {
-                        (
-                            wrapper_for_sh(&forward_slashes(sh)),
-                            forward_slashes(script_path),
-                        )
-                    } else {
-                        (
-                            crate::SETUP_SCRIPT_WRAPPER.to_string(),
-                            script_path.to_string_lossy().to_string(),
-                        )
-                    };
-                    (
-                        sh.to_string_lossy().to_string(),
-                        vec!["-c".to_string(), wrapper, "sh".to_string(), script_arg],
-                        Vec::new(),
-                    )
-                }
-                Self::CmdWrapper => {
-                    let wrapper = wrapper_path.expect("CmdWrapper requires a wrapper file path");
-                    (
-                        "cmd.exe".to_string(),
-                        vec![
-                            "/d".to_string(),
-                            "/c".to_string(),
-                            wrapper.to_string_lossy().to_string(),
-                        ],
-                        vec![(
-                            "INTENT_SETUP_SCRIPT".to_string(),
-                            script_path.to_string_lossy().to_string(),
-                        )],
-                    )
-                }
-            }
-        }
-    }
-
-    /// Forward-slash a path for MSYS `sh` consumption (`C:\x` → `C:/x`);
-    /// a no-op on paths without backslashes.
-    fn forward_slashes(p: &Path) -> String {
-        p.to_string_lossy().replace('\\', "/")
-    }
-
-    /// [`crate::SETUP_SCRIPT_WRAPPER`] with the inner interpreter templated:
-    /// identical text except the script runs through the double-quoted `sh`
-    /// instead of bare `/bin/sh` (drift-guarded against the const in tests).
-    pub(crate) fn wrapper_for_sh(sh: &str) -> String {
-        format!(
-            r#"start=$(date +%s); "{sh}" "$1"; code=$?; elapsed=$(( $(date +%s) - start )); if [ "$code" -eq 0 ]; then printf '\nSetup script completed in %ss (exit code %s)\n' "$elapsed" "$code"; else printf '\nSetup script failed in %ss (exit code %s)\n' "$elapsed" "$code"; fi; exit "$code""#
-        )
-    }
-
-    /// cmd.exe-native timing wrapper (Windows fallback when no POSIX sh is
-    /// found): the script path is read from the `INTENT_SETUP_SCRIPT`
-    /// environment variable rather than passed as `%1`, so the spawn only
-    /// has one quoted argv token (the wrapper itself) — see the doc comment
-    /// on [`SetupScriptRunner::command`] for why a second quoted path
-    /// argument breaks under cmd.exe's `/C` quote-stripping when the
-    /// workspace path contains spaces. Mirrors the POSIX wrapper's output
-    /// contract — blank separator line, then `Setup script completed in <N>s
-    /// (exit code <C>)` (or the `failed` variant) — and exits with the
-    /// script's own code. Elapsed seconds derive from `%TIME%` (space padding
-    /// normalized to `0`, `1%x%-100` avoids octal parsing of zero-padded
-    /// fields, day rollover corrected). CRLF line endings for cmd.exe.
-    pub(crate) const SETUP_SCRIPT_WRAPPER_CMD: &str = concat!(
-        "@echo off\r\n",
-        "setlocal\r\n",
-        "set \"_st=%TIME: =0%\"\r\n",
-        "call \"%INTENT_SETUP_SCRIPT%\"\r\n",
-        "set \"code=%ERRORLEVEL%\"\r\n",
-        "set \"_en=%TIME: =0%\"\r\n",
-        "set /a \"_s=(1%_st:~0,2%-100)*3600+(1%_st:~3,2%-100)*60+(1%_st:~6,2%-100)\"\r\n",
-        "set /a \"_e=(1%_en:~0,2%-100)*3600+(1%_en:~3,2%-100)*60+(1%_en:~6,2%-100)\"\r\n",
-        "if %_e% lss %_s% set /a \"_e+=86400\"\r\n",
-        "set /a \"elapsed=_e-_s\"\r\n",
-        "if %code%==0 (set \"verb=completed\") else (set \"verb=failed\")\r\n",
-        "echo.\r\n",
-        "echo Setup script %verb% in %elapsed%s (exit code %code%)\r\n",
-        "exit /b %code%\r\n",
-    );
-
-    /// Standard Git-for-Windows `sh.exe` install locations under the given
-    /// environment roots (`%ProgramFiles%`, `%ProgramFiles(x86)%`,
-    /// `%LocalAppData%`), in probe order. Pure so tests can drive it on any
-    /// host.
-    pub(crate) fn git_sh_candidates(
-        program_files: Option<&str>,
-        program_files_x86: Option<&str>,
-        local_app_data: Option<&str>,
-    ) -> Vec<PathBuf> {
-        let mut roots: Vec<PathBuf> = Vec::new();
-        for pf in [program_files, program_files_x86].into_iter().flatten() {
-            roots.push(Path::new(pf).join("Git"));
-        }
-        if let Some(lad) = local_app_data {
-            roots.push(Path::new(lad).join("Programs").join("Git"));
-        }
-        let mut out = Vec::new();
-        for git in roots {
-            out.push(git.join("bin").join("sh.exe"));
-            out.push(git.join("usr").join("bin").join("sh.exe"));
-        }
-        out
-    }
-
-    /// Scan a PATH-style string for a directory containing `sh.exe`. The
-    /// separator is parametrized (`;` on Windows) so the scan is testable on
-    /// POSIX hosts; empty entries are skipped.
-    pub(crate) fn find_sh_in_path(path_var: &str, separator: char) -> Option<PathBuf> {
-        path_var
-            .split(separator)
-            .filter(|d| !d.is_empty())
-            .map(|d| Path::new(d).join("sh.exe"))
-            .find(|p| p.is_file())
-    }
-
-    /// Discover a POSIX `sh.exe` on Windows: Git-for-Windows standard install
-    /// locations first, then a `%PATH%` scan. `None` when no sh is found (the
-    /// caller falls back to the cmd.exe wrapper).
-    pub(crate) fn find_windows_sh() -> Option<PathBuf> {
-        let pf = std::env::var("ProgramFiles").ok();
-        let pf86 = std::env::var("ProgramFiles(x86)").ok();
-        let lad = std::env::var("LOCALAPPDATA").ok();
-        git_sh_candidates(pf.as_deref(), pf86.as_deref(), lad.as_deref())
-            .into_iter()
-            .find(|p| p.is_file())
-            .or_else(|| {
-                std::env::var("PATH")
-                    .ok()
-                    .and_then(|p| find_sh_in_path(&p, ';'))
-            })
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn posix_select_ignores_windows_sh_and_is_bin_sh() {
-            let runner = select(false, Some(PathBuf::from("C:/Git/bin/sh.exe")));
-            assert_eq!(
-                runner,
-                SetupScriptRunner::PosixSh {
-                    sh: PathBuf::from("/bin/sh"),
-                    is_windows: false
-                }
-            );
-            assert_eq!(runner.script_extension(), "sh");
-            assert!(!runner.needs_cmd_wrapper_file());
-        }
-
-        /// The POSIX spawn shape is byte-identical to the historic
-        /// `/bin/sh -c SETUP_SCRIPT_WRAPPER sh <script>` invocation.
-        #[test]
-        fn posix_command_is_byte_identical_to_historic_spawn() {
-            let runner = select(false, None);
-            let (program, args, extra_env) =
-                runner.command(Path::new("/w/.intent/setup-a.sh"), None);
-            assert_eq!(program, "/bin/sh");
-            assert_eq!(
-                args,
-                vec![
-                    "-c".to_string(),
-                    crate::SETUP_SCRIPT_WRAPPER.to_string(),
-                    "sh".to_string(),
-                    "/w/.intent/setup-a.sh".to_string(),
-                ]
-            );
-            assert!(extra_env.is_empty());
-        }
-
-        #[test]
-        fn windows_with_sh_runs_posix_wrapper_through_it() {
-            let sh = PathBuf::from(r"C:\Program Files\Git\bin\sh.exe");
-            let runner = select(true, Some(sh.clone()));
-            assert_eq!(runner.script_extension(), "sh");
-            assert!(!runner.needs_cmd_wrapper_file());
-            let (program, args, extra_env) =
-                runner.command(Path::new(r"C:\w\.intent\setup-a.sh"), None);
-            assert_eq!(program, sh.to_string_lossy());
-            assert_eq!(args[0], "-c");
-            assert!(
-                args[1].contains(r#""C:/Program Files/Git/bin/sh.exe" "$1""#),
-                "wrapper must template the forward-slashed sh: {}",
-                args[1]
-            );
-            assert!(args[1].contains(r"printf '\nSetup script completed in %ss (exit code %s)\n'"));
-            assert!(args[1].contains(r"printf '\nSetup script failed in %ss (exit code %s)\n'"));
-            assert_eq!(args[2], "sh");
-            assert_eq!(args[3], "C:/w/.intent/setup-a.sh");
-            assert!(extra_env.is_empty());
-        }
-
-        /// The script path travels via env (`INTENT_SETUP_SCRIPT`), not as a
-        /// second quoted argv token, so a spaced workspace path (common on
-        /// Windows, e.g. under `C:\Users\John Smith\...`) doesn't blow past
-        /// cmd.exe's `/C` exactly-two-quotes rule (only the wrapper path is
-        /// quoted on the command line).
-        #[test]
-        fn windows_without_sh_falls_back_to_cmd_wrapper() {
-            let runner = select(true, None);
-            assert_eq!(runner, SetupScriptRunner::CmdWrapper);
-            assert_eq!(runner.script_extension(), "cmd");
-            assert!(runner.needs_cmd_wrapper_file());
-            let (program, args, extra_env) = runner.command(
-                Path::new(r"C:\w\.intent\setup-a.cmd"),
-                Some(Path::new(r"C:\w\.intent\setup-wrapper-a.cmd")),
-            );
-            assert_eq!(program, "cmd.exe");
-            assert_eq!(
-                args,
-                vec![
-                    "/d".to_string(),
-                    "/c".to_string(),
-                    r"C:\w\.intent\setup-wrapper-a.cmd".to_string(),
-                ]
-            );
-            assert_eq!(
-                extra_env,
-                vec![(
-                    "INTENT_SETUP_SCRIPT".to_string(),
-                    r"C:\w\.intent\setup-a.cmd".to_string(),
-                )]
-            );
-        }
-
-        /// Regression for the spaced-workspace-path bug: only the wrapper
-        /// path is a quoted argv token even when both the wrapper and script
-        /// live under a directory containing spaces, keeping the command
-        /// line at exactly two quote characters.
-        #[test]
-        fn windows_cmd_wrapper_command_line_has_one_quoted_token_with_spaced_paths() {
-            let runner = select(true, None);
-            let (_, args, extra_env) = runner.command(
-                Path::new(r"C:\a b\.intent\setup-x.cmd"),
-                Some(Path::new(r"C:\a b\.intent\setup-wrapper-x.cmd")),
-            );
-            assert_eq!(args.len(), 3);
-            assert_eq!(args[2], r"C:\a b\.intent\setup-wrapper-x.cmd");
-            assert_eq!(
-                extra_env,
-                vec![(
-                    "INTENT_SETUP_SCRIPT".to_string(),
-                    r"C:\a b\.intent\setup-x.cmd".to_string(),
-                )]
-            );
-        }
-
-        /// Drift guard: the templated wrapper for `/bin/sh` matches the POSIX
-        /// const except for the double quotes around the interpreter.
-        #[test]
-        fn wrapper_for_sh_matches_posix_const() {
-            assert_eq!(
-                wrapper_for_sh("/bin/sh").replacen("\"/bin/sh\"", "/bin/sh", 1),
-                crate::SETUP_SCRIPT_WRAPPER
-            );
-        }
-
-        #[test]
-        fn cmd_wrapper_preserves_summary_format_and_exit_code_contract() {
-            let w = SETUP_SCRIPT_WRAPPER_CMD;
-            assert!(w.starts_with("@echo off\r\n"));
-            assert!(w.contains("call \"%INTENT_SETUP_SCRIPT%\"\r\n"));
-            assert!(
-                w.contains("echo.\r\necho Setup script %verb% in %elapsed%s (exit code %code%)")
-            );
-            assert!(w.contains("(set \"verb=completed\")"));
-            assert!(w.contains("(set \"verb=failed\")"));
-            assert!(w.ends_with("exit /b %code%\r\n"));
-        }
-
-        #[test]
-        fn git_sh_candidates_probe_order_and_roots() {
-            let got = git_sh_candidates(
-                Some(r"C:\Program Files"),
-                Some(r"C:\Program Files (x86)"),
-                Some(r"C:\Users\u\AppData\Local"),
-            );
-            let expected: Vec<PathBuf> = [
-                Path::new(r"C:\Program Files").join("Git"),
-                Path::new(r"C:\Program Files (x86)").join("Git"),
-                Path::new(r"C:\Users\u\AppData\Local")
-                    .join("Programs")
-                    .join("Git"),
-            ]
-            .iter()
-            .flat_map(|root| {
-                [
-                    root.join("bin").join("sh.exe"),
-                    root.join("usr").join("bin").join("sh.exe"),
-                ]
-            })
-            .collect();
-            assert_eq!(got, expected);
-            assert!(git_sh_candidates(None, None, None).is_empty());
-        }
-
-        #[test]
-        fn find_sh_in_path_scans_entries_and_skips_empties() {
-            let dir = std::env::temp_dir().join(format!(
-                "setup-runner-path-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let sh = dir.join("sh.exe");
-            std::fs::write(&sh, "").unwrap();
-            let path_var = format!(";/nonexistent;{};", dir.to_string_lossy());
-            assert_eq!(find_sh_in_path(&path_var, ';'), Some(sh));
-            assert_eq!(find_sh_in_path("/nonexistent;/also-missing", ';'), None);
-            std::fs::remove_dir_all(&dir).ok();
-        }
-    }
 }
 
 // Retained by the settings supervisor before any effect; caller cancellation
@@ -39883,5 +39009,429 @@ impl Services {
         receiver.await.map_err(|_| {
             Error::Internal("settings completion owner failed; state may be unknown".into())
         })?
+    }
+}
+
+impl Services {
+    /// `workspace.archive`, optionally as the automatic sweep. With
+    /// `automatic`, the Archived flip commits only while the row has not
+    /// opted out of auto-archive (checked inside the archive transaction,
+    /// so an opt-out committed after the sweep's last read still wins) and
+    /// `Ok(None)` reports a refused flip; a manual archive always proceeds
+    /// and returns `Some`.
+    pub(crate) fn archive_workspace_with_mode(
+        &self,
+        id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        automatic: bool,
+    ) -> BoxFuture<'_, Result<Option<Workspace>>> {
+        self.archive_workspace_inner(id, caller_agent_id, automatic, true)
+    }
+
+    /// Detach the temp folders of every agent in `id` (archive) for
+    /// [`AgentManager::discard_agent_tmp_dirs`]. A folder a running process
+    /// holds goes when it ends, unless unarchive keeps it.
+    pub(crate) async fn detach_workspace_agent_tmp_dirs(&self, id: &WorkspaceId) -> Vec<PathBuf> {
+        let Some(manager) = self.agent_manager() else {
+            return Vec::new();
+        };
+        match self.store.list_agent_session_summaries(id).await {
+            Ok(sessions) => {
+                let ids: Vec<AgentId> = sessions.iter().map(|s| s.id.clone()).collect();
+                manager.detach_agent_tmp_dirs(&ids, intent_core::AgentTmpRemoval::Archived)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %id.as_str(),
+                    error = %e,
+                    "workspace.archive: agent listing failed; temp folders left to the idle sweep"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// Cancel the archive's deferred temp-folder removal for `id`'s agents
+    /// (unarchive; call under the archive fence). A retire's removal stands.
+    pub(crate) async fn keep_workspace_agent_tmp_dirs(&self, id: &WorkspaceId) {
+        let Some(manager) = self.agent_manager() else {
+            return;
+        };
+        match self.store.list_agent_session_summaries(id).await {
+            Ok(sessions) => {
+                let ids: Vec<AgentId> = sessions.iter().map(|s| s.id.clone()).collect();
+                manager.keep_agent_tmp_dirs(&ids, intent_core::AgentTmpRemoval::Archived);
+            }
+            Err(e) => tracing::warn!(
+                workspace = %id.as_str(),
+                error = %e,
+                "unarchive: agent listing failed; running agents' temp folders go when they stop"
+            ),
+        }
+    }
+
+    /// [`Self::archive_workspace_with_mode`]; with `run_archive_script` the
+    /// committed archive starts the workspace's `archiveScript` in the
+    /// background. Retire passes `false`: it runs the script itself, and
+    /// waits for it, before it removes the folder.
+    pub(crate) fn archive_workspace_inner(
+        &self,
+        id: WorkspaceId,
+        caller_agent_id: Option<AgentId>,
+        automatic: bool,
+        run_archive_script: bool,
+    ) -> BoxFuture<'_, Result<Option<Workspace>>> {
+        let store = self.store.clone();
+        let bus = self.event_bus.clone();
+        let this = self.clone();
+        // Graceful-interrupt capability: `agent_manager()` upgrades the weak
+        // reference; read-only/test wiring with no manager attached simply
+        // skips the sweep and still archives.
+        let manager = self.agent_manager();
+        Box::pin(async move {
+            self.require_workspace_manager(&id, "workspace.archive")
+                .await?;
+            // Chief cannot be archived: it is a fixed virtual workspace, so
+            // return the synthesized shape unchanged rather than mutating the
+            // seeded row (TS virtual-workspace guard parity).
+            if id.is_chief() {
+                return Ok(Some(chief_workspace()));
+            }
+            let mut ws = store.get_workspace(&id).await?;
+            // A retired workspace is already past archived; re-archiving
+            // would flip its status back to Archived without a folder.
+            if ws.is_retired() {
+                return Err(retire::retired_error(&id));
+            }
+            // Archive ↔ unarchive fence (see `ArchiveFence`): held from
+            // before the commit until the detached guests' queued messages
+            // are dropped and their removal deltas are out (the guard moves
+            // into the detached tail below). Every unarchive flips under the
+            // same fence, and `workspace.members.add` refuses while the row
+            // is archived, so no unarchive + re-add + fresh enqueue of a
+            // detached principal can interleave with the tail's drop — the
+            // tail never drops a message a CURRENT member queued nor
+            // announces the removal of a member who is seated again.
+            let fence = this.archive_fence.acquire(&id).await;
+            // The archive script runs only on a real Active → Archived flip,
+            // decided under the fence so a repeated or concurrent archive
+            // never reruns the cleanup.
+            let leaves_active = run_archive_script && !store.get_workspace(&id).await?.archived;
+            let now = now_iso();
+            // Archiving removes guests: the Archived flip, every non-owner
+            // membership delete and every open-invite revoke commit in ONE
+            // `BEGIN IMMEDIATE` transaction (scoped column write — never a
+            // full-row replace of the `get_workspace` read above). A store
+            // failure fails the RPC with the row still active: access
+            // revocation is never best-effort. Unarchive does NOT restore
+            // either; a guest rejoins by a fresh invite.
+            // A manual archive cancels script monitors before the commit, so a
+            // cancel failure leaves the row active. The automatic archive can
+            // still be refused inside its transaction (opt-out), and a refusal
+            // must have no side effects, so it cancels only after the flip
+            // committed (still under the fence; an archived workspace accepts
+            // no new monitors and its wakes are already terminal).
+            // The cancel's completion redelivery runs only once the fence is
+            // released: it can start a watcher's turn, and a turn-start gate
+            // ranks before the fence (see `lock_order`).
+            let mut deferred_redelivery = Vec::new();
+            if !automatic {
+                deferred_redelivery = this
+                    .ports
+                    .runtime()
+                    .cancel_script_monitors_deferring_redelivery(
+                        &this,
+                        &id,
+                        None,
+                        "workspace-archived",
+                    )
+                    .await?;
+            }
+            let guest_sweep = if automatic {
+                match store
+                    .archive_workspace_detaching_guests_unless_auto_archive_disabled(&id, &now)
+                    .await?
+                {
+                    Some(sweep) => sweep,
+                    None => return Ok(None),
+                }
+            } else {
+                match store.archive_workspace_detaching_guests(&id, &now).await {
+                    Ok(sweep) => sweep,
+                    Err(error) => {
+                        drop(fence);
+                        for owner in &deferred_redelivery {
+                            this.redeliver_completion_after_queue_mutation(owner).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            };
+            // The archive retired the workspace's home: its machine gets
+            // the stop now (or after its next bind).
+            this.home_setups.forget(&id);
+            this.ports.remote_launch().send_home_stops(&this, &id).await;
+            if automatic {
+                match this
+                    .ports
+                    .runtime()
+                    .cancel_script_monitors_deferring_redelivery(
+                        &this,
+                        &id,
+                        None,
+                        "workspace-archived",
+                    )
+                    .await
+                {
+                    Ok(owners) => deferred_redelivery = owners,
+                    Err(error) => tracing::warn!(
+                        workspace = %id.as_str(),
+                        error = %error,
+                        "auto-archive: script monitor cleanup failed after archiving"
+                    ),
+                }
+            }
+            ws.status = WorkspaceStatus::Archived;
+            ws.archived = true;
+            ws.archived_at = Some(now.clone());
+            ws.updated_at = now;
+            // Everything below the persist runs on a DETACHED task
+            // (intent-hq/monorepo#1577): the sweeps can cancel this very
+            // caller. A background hook whose script calls
+            // `ws.workspace.archive()` is itself swept by
+            // `cancel_workspace_hooks` below, which aborts the hook's
+            // scheduler task — i.e. the task awaiting this future. Inline,
+            // that abort dropped the rest of the tail mid-flight and the
+            // §6.5 `workspace:updated` delta was never published, leaving
+            // clients stale on an archived workspace. Spawning detaches the
+            // tail's lifetime from the caller's: aborting the caller only
+            // drops the `JoinHandle` (never the task), so the sweeps, the
+            // derived fields, and the emit always complete. On the hook path
+            // the abort means `archive()` never returns to the script, which
+            // stops running for good — the hook is `cancelled` by the sweep
+            // like any other hook in the workspace.
+            let id_for_log = id.clone();
+            let tail = self.store_tasks.spawn_draining(async move {
+                let mut ws = ws;
+                // Announce the committed guest sweep first — one
+                // `{ members, removedPrincipalId, memberCount }` delta per
+                // detached collaborator (queued messages dropped), then one
+                // `{ invites: true }` when an invite was revoked — so the
+                // deltas describe the transaction that just committed and
+                // precede every other archive-tail event. Still under the
+                // fence taken before the commit: released right after, so
+                // a waiting unarchive proceeds only once the drops and the
+                // removal deltas are done.
+                if let Some(park) = &this.archive_predrop_park {
+                    park.entered.notify_one();
+                    park.release.notified().await;
+                }
+                this.publish_archived_guest_deltas(&id, &guest_sweep).await;
+                if let Some(park) = &this.archive_tail_park {
+                    park.entered.notify_one();
+                    park.release.notified().await;
+                }
+                drop(fence);
+                // The script-monitor cancel's completion redelivery, now
+                // outside the fence. The row is archived, so a watcher in
+                // this workspace parks its wake instead of starting a turn.
+                for owner in &deferred_redelivery {
+                    this.redeliver_completion_after_queue_mutation(owner).await;
+                }
+                // Gracefully interrupt every in-flight turn in the workspace —
+                // the `agent.stop` keep-alive semantics (`AgentManager::interrupt`):
+                // turn cancelled over the wire, draining worker aborted, terminal
+                // `agent:stream:end` emitted, provider child + ACP session kept
+                // alive. Unlike `delete_workspace` nothing is deleted: session
+                // rows, transcripts, completion watches, and pending message
+                // queues all survive so unarchive can resume work. Runs AFTER the
+                // archived row is persisted so any concurrent queue-drain kick
+                // observes the archived flag and parks instead of respawning a
+                // turn (see the archived gate in `try_drain_queue`).
+                //
+                // Residual race (deliberate trade-off): a drain that read the
+                // workspace row BEFORE the persist above can still claim the
+                // in-flight slot after the `list_busy` snapshot below, spawning
+                // one stray turn in the freshly archived workspace that this
+                // sweep misses. The window is a few statements wide and the
+                // failure is benign — that turn runs to completion once and every
+                // subsequent drain/wake parks behind the archived gates — so the
+                // sweep accepts it rather than adding a post-claim re-check to
+                // the hot drain path.
+                //
+                // The initiating agent (`caller_agent_id`, set on the agent-facing
+                // `ws.workspace.archive` host — the MCP front door and the
+                // background-hook runtime, which builds the same host for the
+                // hook owner; the JSON-RPC front door passes `None`) is excluded.
+                // On the MCP path the caller is necessarily mid-turn — blocked
+                // awaiting this very tool call — so interrupting it aborts the
+                // worker that owns the in-flight MCP dispatch: the tool result
+                // never reaches the child, the turn never settles, and the busy
+                // slot leaks (workspace activity stays `agent_running`). The
+                // caller's turn ends normally once the tool result is delivered.
+                // On the hook path the "caller" is the hook owner, which may have
+                // an independent in-flight turn that this sweep now skips; that
+                // turn runs to completion in the freshly archived workspace and
+                // every subsequent drain/wake parks behind the archived gates —
+                // the same benign-runaway trade-off as the residual race above.
+                if let Some(manager) = manager {
+                    for (agent_id, agent_ws) in manager.list_busy() {
+                        if agent_ws == id && Some(&agent_id) != caller_agent_id.as_ref() {
+                            manager.interrupt(&agent_id).await;
+                        }
+                    }
+                }
+                // Desktop authority never survives archive, the caller's
+                // included: unarchive must not hand it back without consent.
+                this.desktop_terminate_workspace(&id).await;
+                // Release what the agents own (secrets, hooks, PR monitors,
+                // temp folders — see `agent_resources`). Hooks and monitors
+                // are cancelled silently per item; unarchive does NOT
+                // resurrect them.
+                let mut sweep =
+                    agent_resources::ArchiveSweep::new(id.clone(), ws.archived_at.clone());
+                this.release_archived_workspace_agents(&mut sweep).await;
+                // ONE consolidated wake per affected owner naming every hook
+                // and monitor the sweep cancelled, THEN the owner's
+                // deferral backstop (the per-item cancels skipped it so
+                // a deferred completion watch stays armed behind the queued
+                // notice). Runs AFTER the archived row is persisted so the
+                // wake parks behind the archived gate in
+                // `deliver_wake_message` (queued at most, no turn spawned) —
+                // the same reason the interrupt sweep above runs post-persist
+                // — and is only ever read after unarchive, which is the
+                // moment its wording is written for.
+                let cancelled_hooks = std::mem::take(&mut sweep.cancelled_hooks);
+                let cancelled_monitors = std::mem::take(&mut sweep.cancelled_monitors);
+                this.notify_owners_of_archived_watches(&id, cancelled_hooks, cancelled_monitors)
+                    .await;
+                // Derive `lastActivity` (§9.1) so archive callers get the
+                // authoritative wire shape without a follow-up `workspace.get`,
+                // and persist it through the scoped monotonic write
+                // (monorepo#1585).
+                this.derive_and_persist_last_activity(&mut ws, "workspace.archive")
+                    .await;
+                // Derive `activity` from live agent state (§9.9) so the mutation
+                // response carries `agent_running` when agents are in-flight,
+                // not the stale default `idle` from the persisted row.
+                ws.activity = this.workspace_activity(&ws.id);
+                // §6.5 has no `workspace:archived`; mirror the reference emitter and
+                // publish `workspace:updated` with the full applied delta
+                // (`archived`/`status`/`archivedAt`) so subscribers flip state
+                // without a re-read. `archivedAt` is the same timestamp persisted
+                // on the row above.
+                //
+                // Fenced on the archive still being current: the sweeps above
+                // ran outside the fence, so an unarchive may have flipped the
+                // row (and announced `archived: false`) meanwhile — its own
+                // delta is the latest word, and re-announcing THIS call's
+                // archive after it would leave clients on a stale archived
+                // state. Re-read under the fence and publish only when the
+                // row still carries this call's `archivedAt`; the flip and
+                // its delta happen under the same fence, so the two
+                // announcements can never cross.
+                let fence = this.archive_fence.acquire(&ws.id).await;
+                let still_archived = match store.get_workspace(&ws.id).await {
+                    Ok(row) => row.archived && row.archived_at == ws.archived_at,
+                    Err(e) => {
+                        tracing::warn!(
+                            workspace = %ws.id.as_str(),
+                            error = %e,
+                            "workspace.archive: row re-read failed before the archived delta; publishing"
+                        );
+                        true
+                    }
+                };
+                if still_archived {
+                    publish_event(
+                        bus.as_ref(),
+                        workspace_updated_event(
+                            &ws.id,
+                            &serde_json::json!({
+                                "archived": true,
+                                "status": ws.status,
+                                "archivedAt": ws.archived_at,
+                            }),
+                        ),
+                    )
+                    .await;
+                }
+                // The gate is taken before the caller sees the archived
+                // row, so a delete or purge right after waits for the run.
+                let claimed = if leaves_active && still_archived {
+                    this.claim_archive_script(
+                        &ws,
+                        feature_ports::ArchiveScriptTrigger::Archive,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                if let Some(claimed) = claimed {
+                    let runner = this.clone();
+                    let _ = this.store_tasks.spawn_draining(async move {
+                        runner.run_claimed_archive_script(claimed, true).await;
+                    });
+                }
+                drop(fence);
+                // The slow delete of the temp folders the sweep moved aside.
+                AgentManager::discard_agent_tmp_dirs(sweep.detached_tmp_dirs).await;
+                ws
+            });
+            // Awaiting the handle keeps the caller-visible contract intact
+            // (the archived workspace is returned only after the tail ran);
+            // a cancelled caller simply drops this await while the detached
+            // tail runs on. A `JoinError` means the tail itself panicked —
+            // the row is already archived, so surface it rather than
+            // reporting a bogus success shape.
+            let tail =
+                tail.ok_or_else(|| Error::Internal("daemon writer admission closed".into()))?;
+            let mut ws = tail.await.map_err(|e| {
+                // The `JoinError` text names no workspace, so log the id —
+                // otherwise a panicked tail is undiagnosable from daemon logs.
+                tracing::error!(
+                    workspace = %id_for_log.as_str(),
+                    error = %e,
+                    "workspace.archive: post-persist tail task failed; row is archived"
+                );
+                Error::Internal(format!("archive tail task failed: {e}"))
+            })?;
+            // Membership summary (multiplayer w1) read AFTER the guest
+            // sweep, so the mutation response carries the post-detach
+            // `memberCount` / `openInviteCount`.
+            self.attach_workspace_membership(&mut ws).await;
+            Ok(Some(ws))
+        })
+    }
+}
+
+/// Refuse a PR-monitor test override the daemon would not honour.
+///
+/// Each override is read through the same `[floor, ceiling]` clamp as its
+/// live `prMonitor.*` setting, so an out-of-range value would silently read
+/// as the nearest bound: a `0` debounce became a 10s wait and the test that
+/// expected an immediate wake saw nothing (intentd#2915). Panicking at the
+/// caller (`#[track_caller]` on every override) names the bad line instead.
+/// The clamp itself stays covered through a config file, which is the input
+/// it exists to guard.
+#[track_caller]
+fn assert_pr_monitor_override_honoured(
+    setter: &str,
+    value: u64,
+    (floor, ceiling): (u64, Option<u64>),
+    unit: &str,
+    hint: &str,
+) {
+    assert!(
+        value >= floor,
+        "{setter}({value}) is below the {floor}{unit} floor the daemon enforces, so it would \
+         silently read as {floor}{unit} instead. {hint}"
+    );
+    if let Some(ceiling) = ceiling {
+        assert!(
+            value <= ceiling,
+            "{setter}({value}) is above the {ceiling}{unit} ceiling the daemon enforces, so it \
+             would silently read as {ceiling}{unit} instead. {hint}"
+        );
     }
 }

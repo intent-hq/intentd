@@ -108,7 +108,7 @@ impl GitStatusRefresher {
         status_cache: Arc<GitStatusCache>,
         presence: WorktreePresence,
     ) -> Self {
-        let mut sub = bus.subscribe(SubscriptionFilter {
+        let sub = bus.subscribe(SubscriptionFilter {
             event_types: vec![
                 FILE_CREATED.to_string(),
                 FILE_CHANGED.to_string(),
@@ -116,9 +116,35 @@ impl GitStatusRefresher {
             ],
             ..SubscriptionFilter::default()
         });
+        Self::start_inner(bus, services, status_cache, presence, Some(sub))
+    }
+
+    /// A refresher fed by [`Self::trigger`] only, with no `file:*`
+    /// subscription of its own: the machine's home watches
+    /// ([`super::home_watch::HomeWatches`]) trigger it for their hidden
+    /// records, whose events no subscription sees.
+    pub(crate) fn start_triggered(
+        bus: EventBus,
+        services: Arc<dyn WorkspaceApi>,
+        status_cache: Arc<GitStatusCache>,
+        presence: WorktreePresence,
+    ) -> Self {
+        Self::start_inner(bus, services, status_cache, presence, None)
+    }
+
+    fn start_inner(
+        bus: EventBus,
+        services: Arc<dyn WorkspaceApi>,
+        status_cache: Arc<GitStatusCache>,
+        presence: WorktreePresence,
+        sub: Option<super::bus::Subscription>,
+    ) -> Self {
         let (trigger_tx, trigger_rx) = mpsc::unbounded_channel::<WorkspaceId>();
         let forward_tx = trigger_tx.clone();
         let forward_task = intent_core::spawn_daemon(async move {
+            let Some(mut sub) = sub else {
+                return;
+            };
             while let Some(batch) = sub.recv().await {
                 for ev in batch {
                     let _ = forward_tx.send(ev.workspace_id.clone());
@@ -207,7 +233,9 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 /// `changes:git-status` event. Remote workspaces and workspaces without a
 /// resolvable worktree are skipped (their status cannot change via local
 /// `file:*` events), as are workspaces whose checkout folder is missing
-/// (intent-hq/intent#7183). Failures are logged, never fatal to the loop.
+/// (intent-hq/intent#7183) and plain-folder workspaces, which emit no git
+/// events even if the folder holds a `.git` (§5.1). Failures are logged,
+/// never fatal to the loop.
 pub(crate) async fn refresh_workspace(
     bus: &EventBus,
     services: &dyn WorkspaceApi,
@@ -222,7 +250,7 @@ pub(crate) async fn refresh_workspace(
             return;
         }
     };
-    if ws.is_remote {
+    if ws.is_remote || ws.plain_folder {
         return;
     }
     let Some(worktree) = git_ops::worktree_path(&ws) else {

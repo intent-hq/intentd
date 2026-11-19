@@ -12,7 +12,9 @@
 use intent_core::events::{
     AGENT_UPDATED, NOTE_CREATED, NOTE_DELETED, NOTE_UPDATED, WORKSPACE_UPDATED,
 };
-use intent_core::{AgentId, ClientId, Event, NoteId, WorkspaceApi, WorkspaceId};
+use intent_core::{
+    AgentId, ClientId, Event, NoteId, WorkspaceApi, WorkspaceId, SLIM_PAGE_BUDGET_BYTES,
+};
 use intent_services::{Delivery, EventBus, Subscription, SubscriptionFilter};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -306,9 +308,16 @@ pub(crate) struct ConnSubs {
     pub(crate) pairing: crate::pairing::ConnectionPairing,
     subs: HashMap<String, ConnSub>,
     fences: Vec<JoinHandle<()>>,
-    setup: crate::provider_setup::Connection,
-    /// The server-bound hello used to refresh browser hosting on a live upgrade.
-    pub(crate) hello_identity: Option<crate::reverse::ReverseClientIdentity>,
+    /// The last successful hello's identity, paired with the reservation
+    /// that keeps its `clientId` reported active
+    /// ([`crate::reverse::PrimaryReverseRegistry::client_active`]) for the
+    /// connection's whole life, bound or not (intent-hq/intent#8045). Both
+    /// bind paths — the hello and a later live role upgrade (`ws.rs`
+    /// `RoleChanged`) — bind from it, so a guest connection a role change
+    /// binds is never treated as an absent host by the superseded-id tab
+    /// rehome, and a connection without a successful hello has nothing to
+    /// bind with.
+    pub(crate) hello: Option<crate::reverse::HelloBinding>,
     /// The connection's presence identity (multiplayer w5); dropping it with
     /// the registry publishes the offline transition and releases every
     /// `note.presence` lease — declared after `subs` so the forwarders'
@@ -329,6 +338,28 @@ impl Drop for ConnSubs {
 }
 
 impl ConnSubs {
+    /// Reconcile browser hosting after a live role change (`ws.rs`
+    /// `RoleChanged`): record the channel's member authority, then an allowed
+    /// connection rebinds the reserved identity of its last successful hello
+    /// ([`Self::hello`]) — a connection without one stays unbound — and a
+    /// disallowed one withdraws hosting.
+    pub(crate) fn apply_browser_authority(
+        &self,
+        reverse: &ReverseChannel,
+        guard: &PrimaryReverseGuard,
+        allowed: bool,
+    ) {
+        reverse.set_browser_member(allowed);
+        if allowed {
+            if let Some(hello) = &self.hello {
+                guard.bind(hello);
+            }
+        } else {
+            guard.unbind();
+        }
+        guard.refresh_devices();
+    }
+
     /// The real committed removal event bypasses bulk delivery only for raw
     /// subscriptions that requested it. Every other event producer is stopped.
     pub(crate) fn removal_control(&self, event: &intent_core::Event) -> Vec<String> {
@@ -597,6 +628,19 @@ async fn process_captured_frame(
             &method,
             raw.len(),
         );
+        // Node mode — the daemon's own orchestration is off, so only
+        // `NODE_MODE_METHODS` are served, on every transport and to every
+        // caller. Runs before the caller allowlists and every classify and
+        // dispatch path, so no fast path is reachable outside the list.
+        if !method.is_empty() && api.node_mode() && !catalog::node_mode_may_call(&method) {
+            return refuse_node_mode(&method, rpc_id, out_tx).await;
+        }
+        // A machine's hidden home record (nodeProtocol 19) answers only the
+        // backend's home calls, which never come through a connection: a
+        // client naming it gets the unknown-workspace answer.
+        if names_home_record(value) {
+            return refuse_home_record(rpc_id, out_tx).await;
+        }
         // Multiplayer w3 — default-deny allowlist for non-administrator
         // connections. Runs before every classify and dispatch path (control,
         // server/pairing, provider setup, host, browser, client,
@@ -731,18 +775,6 @@ async fn process_captured_frame(
                     None => true,
                 };
             }
-        }
-        if let Some(req) = crate::provider_setup::classify(value) {
-            let frame = panic_guard::guard_frame(
-                &method,
-                rpc_id.clone(),
-                subs.setup.handle(req, api.as_ref(), reverse),
-            )
-            .await;
-            return match frame {
-                Some(frame) => out_tx.send_priority(frame).await.is_ok(),
-                None => true,
-            };
         }
         if let Some(req) = host::classify(value) {
             // Metadata registration does not install a provider for unrelated
@@ -928,15 +960,6 @@ async fn process_captured_frame(
                     None => true,
                 };
             }
-            let setup_requested = req.id_present
-                && req
-                    .capabilities
-                    .as_ref()
-                    .and_then(|v| v.get("antigravitySetup"))
-                    .and_then(Value::as_u64)
-                    == Some(1);
-            // A new hello revokes the previous connection-local operation.
-            subs.setup = crate::provider_setup::Connection::default();
             let mut bound = None;
             let frame = panic_guard::guard_frame(&method, rpc_id.clone(), async {
                 let outcome = client::handle(
@@ -945,40 +968,52 @@ async fn process_captured_frame(
                     client_id,
                     is_local,
                     hello_version(control),
+                    // Mark the resolved id active before the hello persists
+                    // its client row (intent-hq/intent#8045), and for the
+                    // connection's life once it succeeds: a concurrent
+                    // superseded-id rehome then never moves this host,
+                    // whether it binds now or after a later role change.
+                    |id| reverse_guard.claim_hello(id),
                 )
                 .await;
                 bound = outcome.bound;
-                if control.and_then(|c| c.startup_status()).is_some() {
-                    outcome.frame.map(|frame| {
-                        let mut value: Value = serde_json::from_str(&frame).expect("encoded hello");
-                        if value.get("result").is_some() {
-                            value["result"]["server"]["capabilities"]["startupStatus"] =
-                                serde_json::json!(1);
-                        }
-                        value.to_string()
-                    })
-                } else {
-                    outcome.frame
-                }
+                client::with_runtime_capabilities(
+                    outcome.frame,
+                    api.daemon_mode(),
+                    control.and_then(|c| c.startup_status()).is_some(),
+                    api.remote_machines_capability(),
+                )
             })
             .await;
             // REV-2: bind the hello'd identity onto the registry entry; the
             // registry queues and publishes any `client:*` transition.
             let hello_ok = bound.is_some();
-            let ordinary_source = bound.as_ref().and_then(|identity| {
+            let bound_client = bound
+                .as_ref()
+                .map(|claimed| claimed.identity().client_id.clone());
+            let ordinary_source = bound.as_ref().and_then(|claimed| {
                 let principal = crate::context::current_caller()?.principal_id()?.clone();
-                reverse_guard.prepare_ordinary_monitor_source(identity.client_id.clone(), principal)
+                reverse_guard.prepare_ordinary_monitor_source(
+                    claimed.identity().client_id.clone(),
+                    principal,
+                )
             });
-            if let Some(identity) = bound {
+            if let Some(claimed) = bound {
                 reverse
                     .set_browser_member(crate::context::may_manage_workspaces(api.as_ref()).await);
                 if let Some(principal) = crate::context::current_caller()
                     .and_then(|caller| caller.principal_id().cloned())
                 {
-                    reverse_guard.bind_device(identity.clone(), principal);
+                    reverse_guard.bind_device(claimed.identity().clone(), principal);
                 }
-                subs.hello_identity = Some(identity.clone());
-                reverse_guard.bind(identity);
+                // A successful hello keeps its reservation, paired with the
+                // identity, until the connection closes or hellos again; the
+                // previous hello's binding is released only after this bind.
+                // A detached guard (registry shutting down) reserves nothing.
+                if let crate::reverse::ClaimedHello::Reserved(hello) = claimed {
+                    reverse_guard.bind(&hello);
+                    subs.hello = Some(hello);
+                }
             }
             // Multiplayer w5: a hello'd connection is online for its
             // principal. Best-effort — a refusal (no wire caller) only
@@ -988,13 +1023,10 @@ async fn process_captured_frame(
                 if let Err(e) = api.presence_connect(subs.presence.id().to_string()).await {
                     tracing::debug!(error = %e, "presence: connect skipped");
                 }
+                if let Some(client_id) = bound_client {
+                    api.presence_bind_client(subs.presence.id().to_string(), client_id);
+                }
             }
-            subs.setup.authorized = setup_requested
-                && !crate::context::is_tcp_connection()
-                && frame
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                    .is_some_and(|v| v.get("result").is_some());
             return match frame {
                 Some(frame) => {
                     let acknowledged = hello_ok
@@ -1049,7 +1081,11 @@ async fn process_captured_frame(
                 &method,
                 rpc_id.clone(),
                 out_tx,
-                handle_sub_fast_path(sub, api, bus, out_tx, subs),
+                // Boxed off this frame: `process_captured_frame` sits close to
+                // the default test stack (see `crate::stack_frame`).
+                crate::stack_frame::boxed_await(|| {
+                    handle_sub_fast_path(sub, api, bus, out_tx, subs)
+                }),
             )
             .await;
         }
@@ -1329,6 +1365,58 @@ async fn refuse_forbidden(method: &str, rpc_id: Option<Value>, out_tx: &Outbound
     }
 }
 
+/// Whether a request's `params.workspaceId` (or any `…WorkspaceId` param)
+/// names a machine's hidden home record ([`intent_core::HOME_RECORD_PREFIX`]).
+pub(crate) fn names_home_record(value: &Value) -> bool {
+    value
+        .get("params")
+        .and_then(Value::as_object)
+        .is_some_and(|params| {
+            params.iter().any(|(key, value)| {
+                (key == "workspaceId" || key.ends_with("WorkspaceId"))
+                    && value.as_str().is_some_and(intent_core::is_home_record_id)
+            })
+        })
+}
+
+/// Answer a request naming a hidden home record as one naming a workspace
+/// that does not exist (`-32602`, `data.code: "not-found"`); a notification
+/// is dropped. Returns `false` only when the outbound channel is closed.
+async fn refuse_home_record(rpc_id: Option<Value>, out_tx: &OutboundSender) -> bool {
+    match rpc_id {
+        Some(id) => out_tx
+            .send_priority(events::error_frame_with_data(
+                &id,
+                -32602,
+                "Workspace not found",
+                &json!({ "code": "not-found" }),
+            ))
+            .await
+            .is_ok(),
+        None => !out_tx.is_closed(),
+    }
+}
+
+/// Refuse one frame outside [`catalog::NODE_MODE_METHODS`] on a daemon in
+/// node mode: a request echoes `-32003` with `data.code: "node-mode"`, a
+/// notification is dropped without a response. Returns `false` only when the
+/// outbound channel is closed.
+async fn refuse_node_mode(method: &str, rpc_id: Option<Value>, out_tx: &OutboundSender) -> bool {
+    tracing::debug!(method, "refusing RPC: not on the node-mode list");
+    match rpc_id {
+        Some(id) => out_tx
+            .send_priority(events::error_frame_with_data(
+                &id,
+                catalog::FORBIDDEN_ERROR_CODE,
+                catalog::NODE_MODE_ERROR_MESSAGE,
+                &catalog::node_mode_error_data(&format!("{method} is not served in node mode")),
+            ))
+            .await
+            .is_ok(),
+        None => !out_tx.is_closed(),
+    }
+}
+
 /// `agent.workers.subscribe` (§5.5b): authorize via the list read, admit
 /// within the per-connection cap, ack, push the seq-0 snapshot, then one
 /// complete snapshot per change. The bus subscription is taken BEFORE the
@@ -1565,6 +1653,7 @@ pub(crate) async fn handle_fast_path(
                     fences.push(membership.fence_handle());
                 }
                 let handle = spawn_forwarder(recovery::forward(
+                    Arc::clone(api),
                     subscription,
                     gate.map(|gate| (gate, membership_events.expect("paired with gate"))),
                     scoped_workspace,
@@ -1647,6 +1736,7 @@ pub(crate) async fn handle_sub_fast_path(
                     replace_group,
                     projection,
                     max_content_bytes,
+                    snapshot_limit,
                 } = p;
                 // Time the request-to-snapshot interval (intent-hq/intent#3707):
                 // the fast-path never enters the `rpc_dispatch` span, so this
@@ -1691,6 +1781,7 @@ pub(crate) async fn handle_sub_fast_path(
                     WorkspaceId::from(workspace_id),
                     projection,
                     max_content_bytes,
+                    snapshot_limit,
                     subscription,
                     membership,
                     subscription_id.clone(),
@@ -1719,6 +1810,7 @@ pub(crate) async fn handle_sub_fast_path(
                     workspace_id,
                     note_id,
                     replace_group,
+                    snapshot_limit: _,
                 } = p;
                 let timer =
                     subscriptions::SnapshotTimer::start(Channel::NotePresence, &workspace_id);
@@ -1912,6 +2004,8 @@ pub(crate) async fn handle_sub_fast_path(
                     workspace_id,
                     note_id,
                     replace_group,
+                    include_retired,
+                    snapshot_limit,
                 }) => {
                     // Time the request-to-snapshot interval (intent-hq/intent#3707),
                     // started before the replace-group cleanup so a costly
@@ -1963,6 +2057,8 @@ pub(crate) async fn handle_sub_fast_path(
                         subscription_id.clone(),
                         out_tx.clone(),
                         timer,
+                        include_retired,
+                        snapshot_limit,
                     ));
                     subs.insert(subscription_id, handle, replace_group, None);
                     true
@@ -1997,11 +2093,12 @@ where
     let is_tcp = crate::context::is_tcp_connection();
     let caller = crate::context::current_caller();
     let credential = intent_core::caller::current_wire_credential();
+    let desktop = intent_core::desktop::current_connection();
     // Heap-pin before composing task-local scopes: large chat forwarders would
     // otherwise be copied through each wrapper on the subscribing task's stack.
     let forwarder = Box::pin(forwarder);
     tokio::spawn(crate::context::with_credential_context(
-        is_tcp, caller, credential, forwarder,
+        is_tcp, caller, credential, desktop, forwarder,
     ))
 }
 
@@ -2108,33 +2205,35 @@ async fn forward_note_subscription(
     workspace_id: WorkspaceId,
     projection: Option<intent_core::NoteListProjection>,
     max_content_bytes: Option<usize>,
+    snapshot_limit: usize,
     mut subscription: Subscription,
     mut membership: Option<ChannelMembership>,
     subscription_id: String,
     out_tx: OutboundSender,
     timer: subscriptions::SnapshotTimer,
 ) {
-    let snapshot = match api.list_notes(&workspace_id).await {
-        Ok(notes) => match projection {
-            Some(intent_core::NoteListProjection::Slim) => Value::Array(
-                notes
-                    .into_iter()
-                    .map(intent_core::note_list_slim_row)
-                    .collect(),
-            ),
-            None => match max_content_bytes {
-                Some(limit) => Value::Array(
-                    notes
-                        .into_iter()
-                        .map(|note| intent_core::note_bounded_row(note, limit))
-                        .collect(),
-                ),
-                None => serde_json::to_value(notes).unwrap_or_else(|_| Value::Array(Vec::new())),
-            },
-        },
-        Err(_) => Value::Array(Vec::new()),
-    };
-    let frame = subscriptions::build_snapshot_push(&subscription_id, 0, &snapshot);
+    let notes = api.list_notes(&workspace_id).await.unwrap_or_default();
+    let page = intent_core::note_read_bounds::PageRequest::new(
+        Some(snapshot_limit),
+        snapshot_limit,
+        snapshot_limit,
+        None,
+    );
+    let (rows, next) = intent_core::note_read_bounds::note_list_page(
+        notes,
+        workspace_id.as_str(),
+        projection,
+        max_content_bytes,
+        &page,
+        intent_core::note_read_bounds::NOTE_READ_BUDGET_BYTES,
+    )
+    .unwrap_or_default();
+    let frame = subscriptions::build_paged_snapshot_push(
+        &subscription_id,
+        0,
+        &Value::Array(rows),
+        next.as_deref(),
+    );
     if out_tx.send_bulk(frame).await.is_err() {
         return;
     }
@@ -2718,10 +2817,15 @@ async fn chat_subscription_loop(
                     if !drained {
                         return "client_closed";
                     }
-                    let frame = subscriptions::build_delta_push(&subscription_id, seq, &delta);
-                    seq += 1;
-                    if out_tx.send(crate::context::chat_frame(frame)).await.is_err() {
-                        return "client_closed";
+                    // Single-message bound (§7.1): a terminal reconcile or
+                    // row delta for a large row is split so each frame
+                    // stays within the read budget.
+                    for part in subscriptions::split_chat_delta(delta, SLIM_PAGE_BUDGET_BYTES) {
+                        let frame = subscriptions::build_delta_push(&subscription_id, seq, &part);
+                        seq += 1;
+                        if out_tx.send(crate::context::chat_frame(frame)).await.is_err() {
+                            return "client_closed";
+                        }
                     }
                 }
             }
@@ -2796,6 +2900,11 @@ struct ChannelParams {
     workspace_id: Option<String>,
     note_id: Option<String>,
     replace_group: Option<String>,
+    /// `workspace.subscribe { includeRetired }`; always `false` elsewhere.
+    include_retired: bool,
+    /// `comment.subscribe` snapshot page size (bounded reads); `None`
+    /// elsewhere and for an unpaged snapshot.
+    snapshot_limit: Option<usize>,
 }
 
 /// Parse a TB-5 channel's subscribe params into the common [`ChannelParams`]
@@ -2811,6 +2920,8 @@ fn parse_channel_params(
                 workspace_id: None,
                 note_id: None,
                 replace_group: p.replace_group,
+                include_retired: p.include_retired,
+                snapshot_limit: None,
             })
         }
         Channel::Comment => {
@@ -2819,6 +2930,8 @@ fn parse_channel_params(
                 workspace_id: Some(p.workspace_id),
                 note_id: Some(p.note_id),
                 replace_group: p.replace_group,
+                include_retired: false,
+                snapshot_limit: Some(p.snapshot_limit),
             })
         }
         // `note`/`task`/`agent` are all workspace-scoped collections.
@@ -2828,6 +2941,8 @@ fn parse_channel_params(
                 workspace_id: Some(p.workspace_id),
                 note_id: None,
                 replace_group: p.replace_group,
+                include_retired: false,
+                snapshot_limit: None,
             })
         }
     }
@@ -2891,23 +3006,23 @@ async fn forward_channel_subscription(
     subscription_id: String,
     out_tx: OutboundSender,
     timer: subscriptions::SnapshotTimer,
+    include_retired: bool,
+    snapshot_limit: Option<usize>,
 ) {
     // The task channel's delta mapper is stateful: it tracks the spec's
     // task-link set so a spec-body edit can re-emit the rows whose
     // `specLinked` flag flipped (monorepo#2407). Seeded from the snapshot's
     // own `list_notes` read — no extra query.
     let mut spec_links = HashSet::new();
-    let snapshot = if channel == Channel::Task {
-        let (snapshot, links) = subscriptions::task_snapshot(api.as_ref(), &workspace_id).await;
-        spec_links = links;
-        snapshot
-    } else if channel == Channel::Workspace {
-        // The workspace subscribe fast-path bypasses router::dispatch, but its
-        // seq-0 aggregate read has the same bounded-statement contract as
-        // workspace.list. Give that read the canonical profiling span so the
-        // runtime guardrail and real-daemon integration tests can attribute
-        // sqlx statements to `workspace.subscribe`.
-        let span = tracing::info_span!(
+    // The workspace / agent channels serve a paged seq-0 snapshot (§6.9
+    // "Paged snapshots"): the first list page plus `nextToken`.
+    // The workspace subscribe fast-path bypasses router::dispatch, but its
+    // seq-0 aggregate read has the same bounded-statement contract as
+    // workspace.list. Give that read the canonical profiling span so the
+    // runtime guardrail and real-daemon integration tests can attribute
+    // sqlx statements to `workspace.subscribe`.
+    let workspace_span = || {
+        tracing::info_span!(
             target: RPC_DISPATCH_SPAN_TARGET,
             RPC_DISPATCH_SPAN_NAME,
             method = "workspace.subscribe",
@@ -2915,9 +3030,42 @@ async fn forward_channel_subscription(
             encode_elapsed_ms = tracing::field::Empty,
             oversized_replacement = tracing::field::Empty,
             encode_failed = tracing::field::Empty,
+        )
+    };
+    let paged = if matches!(channel, Channel::Workspace | Channel::Agent) {
+        let read = subscriptions::paged_collection_snapshot(
+            api.as_ref(),
+            channel,
+            &workspace_id,
+            include_retired,
         );
-        subscriptions::channel_snapshot(api.as_ref(), channel, &workspace_id, note_id.as_ref())
-            .instrument(span)
+        if channel == Channel::Workspace {
+            read.instrument(workspace_span()).await
+        } else {
+            read.await
+        }
+    } else if let (Channel::Comment, Some(limit), Some(note)) =
+        (channel, snapshot_limit, note_id.as_ref())
+    {
+        // Bounded reads: the comment snapshot is the first thread page.
+        Some(subscriptions::comment_snapshot_page(api.as_ref(), &workspace_id, note, limit).await)
+    } else {
+        None
+    };
+    let mut snapshot_next_token = None;
+    let snapshot = if let Some((page, next_token)) = paged {
+        snapshot_next_token = Some(next_token);
+        page
+    } else if channel == Channel::Task {
+        // Bounded reads: the task snapshot is the first `task.list` page.
+        let (snapshot, links, next_token) =
+            subscriptions::task_snapshot(api.as_ref(), &workspace_id).await;
+        spec_links = links;
+        snapshot_next_token = Some(next_token);
+        snapshot
+    } else if channel == Channel::Workspace {
+        subscriptions::workspace_snapshot(api.as_ref(), include_retired)
+            .instrument(workspace_span())
             .await
     } else {
         subscriptions::channel_snapshot(api.as_ref(), channel, &workspace_id, note_id.as_ref())
@@ -2925,12 +3073,34 @@ async fn forward_channel_subscription(
     };
     // The global workspace channel discloses ids through `workspace:deleted`
     // tombstones, so a non-administrator subscriber only receives them for
-    // workspaces it has been shown (multiplayer w3); seeded from its own
-    // membership-scoped snapshot, no extra query.
-    let mut visible_workspaces = (channel == Channel::Workspace
-        && crate::context::is_non_administrator_caller())
-    .then(|| subscriptions::visible_workspace_ids(&snapshot));
-    let frame = subscriptions::build_snapshot_push(&subscription_id, 0, &snapshot);
+    // workspaces it has been shown (multiplayer w3). The seq-0 frame is one
+    // page, but the client loads the rest through `workspace.list`, so the
+    // set is seeded from the caller's whole membership-scoped list.
+    let mut visible_workspaces =
+        if channel == Channel::Workspace && crate::context::is_non_administrator_caller() {
+            let next_token = snapshot_next_token.as_ref().and_then(Option::as_deref);
+            Some(
+                subscriptions::visible_workspace_seed(
+                    api.as_ref(),
+                    &snapshot,
+                    next_token,
+                    include_retired,
+                )
+                .instrument(workspace_span())
+                .await,
+            )
+        } else {
+            None
+        };
+    let frame = match &snapshot_next_token {
+        Some(next_token) => subscriptions::build_paged_snapshot_push(
+            &subscription_id,
+            0,
+            &snapshot,
+            next_token.as_deref(),
+        ),
+        None => subscriptions::build_snapshot_push(&subscription_id, 0, &snapshot),
+    };
     if out_tx.send_bulk(frame).await.is_err() {
         return;
     }
@@ -2941,7 +3111,13 @@ async fn forward_channel_subscription(
             if channel == Channel::Workspace
                 && event.event_type == intent_core::events::HOST_MEMBERS_CHANGED
             {
-                let Ok(rows) = api.list_workspaces_lite(true).await else {
+                let Ok(rows) = api
+                    .list_workspaces_lite(intent_core::WorkspaceListFilter::new(
+                        true,
+                        include_retired,
+                    ))
+                    .await
+                else {
                     continue;
                 };
                 let snapshot = serde_json::to_value(rows).unwrap_or_else(|_| json!([]));
@@ -2983,8 +3159,14 @@ async fn forward_channel_subscription(
             let delta = if channel == Channel::Task {
                 subscriptions::task_delta(api.as_ref(), &workspace_id, &event, &mut spec_links)
                     .await
-            } else if let Some(visible) = visible_workspaces.as_mut() {
-                subscriptions::workspace_delta(api.as_ref(), &event, Some(visible)).await
+            } else if channel == Channel::Workspace {
+                subscriptions::workspace_delta(
+                    api.as_ref(),
+                    &event,
+                    visible_workspaces.as_mut(),
+                    include_retired,
+                )
+                .await
             } else {
                 subscriptions::channel_delta(
                     api.as_ref(),
@@ -3030,7 +3212,7 @@ mod tests {
         impl WorkspaceApi for HeldWriter {
             fn list_workspaces(
                 &self,
-                _: bool,
+                _: intent_core::WorkspaceListFilter,
             ) -> intent_core::BoxFuture<'_, intent_core::Result<Vec<intent_core::Workspace>>>
             {
                 Box::pin(async {
@@ -3123,6 +3305,70 @@ mod tests {
             Some("durable")
         );
         // Idle peer remains alive throughout drain; no socket-close handshake.
+        bus.shutdown().await.unwrap();
+        store.close().await;
+    }
+
+    /// A client naming a machine's hidden home record (nodeProtocol 19) is
+    /// answered as for a workspace that does not exist, before any handler
+    /// runs; other workspace ids are not affected.
+    #[tokio::test]
+    async fn a_request_naming_a_home_record_is_answered_not_found() {
+        struct NoApi;
+        impl WorkspaceApi for NoApi {}
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("store.db"))
+            .await
+            .unwrap();
+        let api: Arc<dyn WorkspaceApi> = Arc::new(NoApi);
+        let bus = EventBus::new(store.clone());
+        let (tx, mut rx) = outbound_channel();
+        let reverse = ReverseChannel::new(tx.priority_sender());
+        let primary = crate::reverse::PrimaryReverseRegistry::new();
+        let guard = primary.register(reverse.clone(), crate::reverse::ReverseTransport::Wss);
+        let limiter = RpcLimiter::unlimited();
+        let mut subs = ConnSubs::default();
+        let mut client = None;
+        let hidden = intent_core::WorkspaceId::new_home_record();
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": "r1",
+            "method": "file.read",
+            "params": { "workspaceId": hidden.as_str(), "path": "a.txt" },
+        })
+        .to_string();
+        assert!(
+            process_frame(
+                &frame,
+                &api,
+                &bus,
+                &tx,
+                &mut subs,
+                &reverse,
+                &guard,
+                None,
+                None,
+                &mut client,
+                true,
+                &limiter
+            )
+            .await
+        );
+        let reply: Value =
+            serde_json::from_str(&rx.priority.try_recv().expect("answered")).unwrap();
+        assert_eq!(reply["id"], "r1");
+        assert_eq!(reply["error"]["code"], -32602);
+        assert_eq!(reply["error"]["data"]["code"], "not-found");
+        assert!(names_home_record(
+            &json!({ "params": { "workspaceId": hidden.as_str() } })
+        ));
+        assert!(!names_home_record(
+            &json!({ "params": { "workspaceId": "ws-1" } })
+        ));
+        assert!(!names_home_record(&json!({ "params": {} })));
+        assert!(names_home_record(
+            &json!({ "params": { "targetWorkspaceId": hidden.as_str() } })
+        ));
         bus.shutdown().await.unwrap();
         store.close().await;
     }

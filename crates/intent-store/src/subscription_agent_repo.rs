@@ -3,19 +3,19 @@
 
 use std::collections::HashMap;
 
-use intent_core::{AgentId, AgentSession, Error, Result};
+use intent_core::{AgentId, Error, Result};
 use serde_json::{json, Value};
 use sqlx::Row;
 
 use crate::agent_repo::{
     decode_last_tool_use_col, decode_preview_col, map_session_summary_row, SESSION_SUMMARY_COLUMNS,
 };
-use crate::{SessionMessageProjection, Store};
+use crate::{AgentSessionSummary, SessionMessageProjection, Store};
 
 /// List-shaped inputs for one watched agent; no transcript or hook log bodies.
 pub struct SubscriptionAgentProjection {
     /// Metadata-only session with its actual owning workspace.
-    pub session: AgentSession,
+    pub session: AgentSessionSummary,
     /// Persisted bounded previews and trigger-maintained message count.
     pub messages: SessionMessageProjection,
     /// Active hook identity and timing only.
@@ -25,7 +25,7 @@ pub struct SubscriptionAgentProjection {
 }
 
 // Below SQLite's bind-variable limit; chunking bounds each fetched batch.
-const IDS_PER_STATEMENT: usize = 500;
+pub(crate) const IDS_PER_STATEMENT: usize = 500;
 
 fn session_sql(placeholders: &str) -> String {
     format!(
@@ -68,11 +68,20 @@ impl Store {
         &self,
         ids: &[AgentId],
     ) -> Result<Vec<SubscriptionAgentProjection>> {
+        dispatch!(self, backend => backend.get_subscription_agent_projections(ids).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn get_subscription_agent_projections(
+        &self,
+        ids: &[AgentId],
+    ) -> Result<Vec<SubscriptionAgentProjection>> {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(IDS_PER_STATEMENT) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = session_sql(&placeholders);
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -111,7 +120,7 @@ impl Store {
                 );
             }
             let sql = hooks_sql(&placeholders);
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -133,7 +142,7 @@ impl Store {
                 }
             }
             let sql = monitors_sql(&placeholders);
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(&id.0);
             }
@@ -179,7 +188,7 @@ mod tests {
             (hooks_sql("?,?"), "idx_hook_agent"),
             (monitors_sql("?,?"), "idx_pr_monitor_agent"),
         ] {
-            let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+            let plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .bind("agent-a")
                 .bind("agent-b")
                 .fetch_all(store.read_pool())

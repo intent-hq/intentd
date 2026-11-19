@@ -10,10 +10,16 @@
 #[path = "wss_integration/comment_deletion.rs"]
 mod comment_deletion;
 mod common;
+#[path = "wss_integration/desktop_control.rs"]
+mod desktop_control;
 #[path = "wss_integration/discovery_context.rs"]
 mod discovery_context;
+#[path = "wss_integration/discussion.rs"]
+mod discussion;
 #[path = "wss_integration/git_commit_removal.rs"]
 mod git_commit_removal;
+#[path = "wss_integration/guest_roles.rs"]
+mod guest_roles;
 #[path = "wss_integration/host_roles.rs"]
 mod host_roles;
 #[path = "wss_integration/human_attribution.rs"]
@@ -71,8 +77,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use intent_core::{
     now_iso, AgentReverseDispatch, ContentType, Note, NoteId, NoteMetadata, NoteVisibility,
-    Result as CoreResult, ReverseTarget, TaskMetadata, TaskStatus, Workspace, WorkspaceActivity,
-    WorkspaceApi, WorkspaceAttention, WorkspaceId, WorkspaceStatus,
+    Result as CoreResult, ReverseTarget, TaskMetadata, TaskStatus, Workspace, WorkspaceApi,
+    WorkspaceId,
 };
 use intent_services::{EventBus, GitStatusRefresher, Services, WatchHealth, WatcherRegistry};
 use intent_store::Store;
@@ -246,7 +252,7 @@ async fn make_services(
         intent_services::SettingsRegistry::load(dir.path().join("config.toml"))
             .expect("load settings registry"),
     );
-    let mut services = Services::new(store.clone())
+    let mut services = intent_app::compose(Services::new_isolated(store.clone()))
         .with_assets_root(dir.path().join("assets"))
         .with_workspaces_root(workspaces_root)
         .with_settings_registry(registry.clone())
@@ -388,6 +394,7 @@ fn status_code(response: &str) -> u16 {
 
 /// Assert `response` is the guest-cap refusal: `503` carrying
 /// `Retry-After: GUEST_CAP_RETRY_AFTER_SECS` (header name case-insensitive).
+#[track_caller]
 fn assert_guest_cap_refused(response: &str, ctx: &str) {
     assert_eq!(status_code(response), 503, "{ctx}: {response}");
     let want = intent_transport::GUEST_CAP_RETRY_AFTER_SECS.to_string();
@@ -464,12 +471,25 @@ async fn wss_call_text(port: u16, cfg: Arc<ClientConfig>, frame: &str) -> String
 /// the `{ subscriptionId }` response (matched on `id`) and the seq-0
 /// `subscription.push` snapshot, and return the snapshot object (§7.1).
 async fn chat_subscribe_snapshot(port: u16, cfg: Arc<ClientConfig>, frame: &str, id: i64) -> Value {
+    let text = chat_subscribe_snapshot_frame(port, cfg, frame, id).await;
+    let snap: Value = serde_json::from_str(&text).expect("json frame");
+    snap["params"]["snapshot"].clone()
+}
+
+/// [`chat_subscribe_snapshot`], returning the literal seq-0
+/// `subscription.push` frame text so callers can measure wire bytes.
+async fn chat_subscribe_snapshot_frame(
+    port: u16,
+    cfg: Arc<ClientConfig>,
+    frame: &str,
+    id: i64,
+) -> String {
     let mut ws = connect_ws(port, cfg).await;
     ws.send(Message::Text(frame.to_string().into()))
         .await
         .expect("send subscribe");
     let mut sub_resp: Option<Value> = None;
-    let mut snap: Option<Value> = None;
+    let mut snap: Option<(Value, String)> = None;
     while sub_resp.is_none() || snap.is_none() {
         let next = tokio::time::timeout(
             intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
@@ -481,7 +501,7 @@ async fn chat_subscribe_snapshot(port: u16, cfg: Arc<ClientConfig>, frame: &str,
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
                 if v["method"] == "subscription.push" {
-                    snap = Some(v);
+                    snap = Some((v, text.to_string()));
                 } else if v["id"] == id {
                     sub_resp = Some(v);
                 }
@@ -498,10 +518,10 @@ async fn chat_subscribe_snapshot(port: u16, cfg: Arc<ClientConfig>, frame: &str,
         sub_resp["result"]["subscriptionId"].as_str().is_some(),
         "chat.subscribe returns subscriptionId: {sub_resp}"
     );
-    let snap = snap.unwrap();
+    let (snap, text) = snap.unwrap();
     assert_eq!(snap["params"]["kind"], "snapshot");
     assert_eq!(snap["params"]["seq"], 0);
-    snap["params"]["snapshot"].clone()
+    text
 }
 
 /// Drive several JSON-RPC frames over ONE WSS connection so the per-connection
@@ -1385,6 +1405,15 @@ async fn wss_agent_soft_retire_and_restore_round_trip() {
         .as_str()
         .expect("agent id")
         .to_string();
+    // A peer top-level agent, so the last-top-level guard allows the retire.
+    let peer_frame = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"agent.create","params":{{"workspaceId":"{ws_id}","name":"Peer"}}}}"#
+    );
+    let peer = wss_call(srv.port, srv.cfg.clone(), &peer_frame).await;
+    assert!(
+        peer["result"]["agent"]["id"].is_string(),
+        "peer created: {peer}"
+    );
 
     // Subscribe to both lifecycle events on a persistent connection.
     let mut ws = connect_ws(srv.port, srv.cfg.clone()).await;
@@ -1419,7 +1448,7 @@ async fn wss_agent_soft_retire_and_restore_round_trip() {
         assert_eq!(response["error"]["code"], -32602, "{response}");
         assert!(srv
             .store
-            .get_agent_session(&intent_core::AgentId::from(agent_id.as_str()))
+            .get_agent_session_with_transcript(&intent_core::AgentId::from(agent_id.as_str()))
             .await
             .unwrap()
             .retired_at
@@ -1660,7 +1689,11 @@ async fn wss_agent_list_scope_bins_and_counts() {
         (&beta_child, &top_b),
     ] {
         let child_id = intent_core::AgentId::from(child.as_str());
-        let mut session = srv.store.get_agent_session(&child_id).await.expect("child");
+        let mut session = srv
+            .store
+            .get_agent_session_with_transcript(&child_id)
+            .await
+            .expect("child");
         session.parent_agent_id = Some(intent_core::AgentId::from(parent.as_str()));
         srv.store
             .update_agent_session(&workspace_id, &session)
@@ -1679,7 +1712,11 @@ async fn wss_agent_list_scope_bins_and_counts() {
     let retired_child = create_agent("retired-under-b", false, 9).await;
     {
         let child_id = intent_core::AgentId::from(retired_child.as_str());
-        let mut session = srv.store.get_agent_session(&child_id).await.expect("child");
+        let mut session = srv
+            .store
+            .get_agent_session_with_transcript(&child_id)
+            .await
+            .expect("child");
         session.parent_agent_id = Some(intent_core::AgentId::from(top_b.as_str()));
         srv.store
             .update_agent_session(&workspace_id, &session)
@@ -1696,7 +1733,11 @@ async fn wss_agent_list_scope_bins_and_counts() {
     let gamma_child = create_agent("under-gamma", false, 31).await;
     {
         let child_id = intent_core::AgentId::from(gamma_child.as_str());
-        let mut session = srv.store.get_agent_session(&child_id).await.expect("child");
+        let mut session = srv
+            .store
+            .get_agent_session_with_transcript(&child_id)
+            .await
+            .expect("child");
         session.parent_agent_id = Some(intent_core::AgentId::from(gamma.as_str()));
         srv.store
             .update_agent_session(&workspace_id, &session)
@@ -1721,7 +1762,11 @@ async fn wss_agent_list_scope_bins_and_counts() {
         (&gamma_child, intent_core::AgentStatus::Active),
     ] {
         let child_id = intent_core::AgentId::from(child.as_str());
-        let mut session = srv.store.get_agent_session(&child_id).await.expect("child");
+        let mut session = srv
+            .store
+            .get_agent_session_with_transcript(&child_id)
+            .await
+            .expect("child");
         session.status = status;
         srv.store
             .update_agent_session(&workspace_id, &session)
@@ -1812,7 +1857,13 @@ async fn wss_agent_list_scope_bins_and_counts() {
             .collect();
         assert_eq!(
             keys,
-            ["agents", "retiredCount", "scopeCounts", "delegatedCounts"],
+            [
+                "agents",
+                "retiredCount",
+                "scopeCounts",
+                "delegatedCounts",
+                "nextToken"
+            ],
             "{label}: envelope keys: {v}"
         );
         assert_eq!(v["result"]["retiredCount"], 2, "{label}: {v}");
@@ -2378,7 +2429,11 @@ async fn wss_agent_retire_cascade_guard_hooks_and_watches() {
     let watcher = intent_core::AgentId::from(watcher_id.as_str());
 
     // Link the child under the parent and mark it mid-turn (Active).
-    let mut child_session = srv.store.get_agent_session(&child).await.expect("child");
+    let mut child_session = srv
+        .store
+        .get_agent_session_with_transcript(&child)
+        .await
+        .expect("child");
     child_session.parent_agent_id = Some(parent.clone());
     srv.store
         .update_agent_session(&workspace_id, &child_session)
@@ -2691,7 +2746,7 @@ async fn wss_get_subscriptions_bundles_slim_agents() {
     let child = &ids[1];
     let mut session = srv
         .store
-        .get_agent_session_summary(&intent_core::AgentId::from(child.as_str()))
+        .get_agent_session_without_messages(&intent_core::AgentId::from(child.as_str()))
         .await
         .unwrap();
     session.context_references = Some(json!([{"text": "context".repeat(5000)}]));
@@ -3012,23 +3067,53 @@ async fn wss_agent_list_frame_stays_under_soft_limit_at_460_sessions() {
         ("default", String::new()),
         ("scope=delegated", r#","scope":"delegated""#.to_string()),
     ] {
-        let frame = format!(
-            r#"{{"jsonrpc":"2.0","id":10,"method":"agent.list","params":{{"workspaceId":"{ws_id}"{params}}}}}"#
-        );
-        let text = wss_call_text(srv.port, srv.cfg.clone(), &frame).await;
-        assert!(
-            text.len() < SOFT_LIMIT_BYTES,
-            "{label}: agent.list frame is {} B, at or over the {SOFT_LIMIT_BYTES} B soft limit",
-            text.len()
-        );
-        let listed: Value = serde_json::from_str(&text).expect("json frame");
-        let rows = listed["result"]["agents"].as_array().expect("agents array");
+        // `agent.list` is paged (§5.5 "Paged agent lists and queues"):
+        // follow `nextToken` until it is `null`; every page frame stays
+        // under the soft limit and the pages together list every session.
+        let mut rows: Vec<Value> = Vec::new();
+        let mut token = Value::Null;
+        let mut pages = 0;
+        loop {
+            let token_param = if token.is_null() {
+                String::new()
+            } else {
+                format!(r#","nextToken":{token}"#)
+            };
+            let frame = format!(
+                r#"{{"jsonrpc":"2.0","id":10,"method":"agent.list","params":{{"workspaceId":"{ws_id}"{params}{token_param}}}}}"#
+            );
+            let text = wss_call_text(srv.port, srv.cfg.clone(), &frame).await;
+            assert!(
+                text.len() < SOFT_LIMIT_BYTES,
+                "{label}: agent.list frame is {} B, at or over the {SOFT_LIMIT_BYTES} B soft limit",
+                text.len()
+            );
+            let listed: Value = serde_json::from_str(&text).expect("json frame");
+            rows.extend(
+                listed["result"]["agents"]
+                    .as_array()
+                    .expect("agents array")
+                    .iter()
+                    .cloned(),
+            );
+            pages += 1;
+            token = listed["result"]["nextToken"].clone();
+            if token.is_null() {
+                break;
+            }
+            assert!(pages < 50, "{label}: paging terminates");
+        }
+        assert!(pages > 1, "{label}: {ROWS} sessions span several pages");
         let expected_rows = if label == "default" { ROWS + 1 } else { ROWS };
         assert_eq!(
             rows.len(),
             expected_rows,
-            "{label}: every session is listed"
+            "{label}: every session is listed across the pages"
         );
+        let mut ids: Vec<&str> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), expected_rows, "{label}: no session repeats");
         for row in rows.iter().filter(|r| r["parentAgentId"].is_string()) {
             // Same shape as the per-row contract: every preview field is
             // still present (truncated harder, never omitted) and under the
@@ -3428,50 +3513,14 @@ async fn wss_workspace_list_slims_token_usage_and_archived_agent_summary() {
 
     let ts = now_iso();
     let mk_session = |id: &str, ws: &WorkspaceId| AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: AgentId(id.to_string()),
         workspace_id: ws.clone(),
-        backend_session_id: None,
-        acp_session_id: None,
         name: "Slim Agent".to_string(),
         name_explicitly_set: true,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
-        provider: None,
         status: AgentStatus::Idle,
-        is_active: false,
-        system_prompt: None,
         created_at: ts.clone(),
         updated_at: ts.clone(),
-        parent_agent_id: None,
-        specialist: None,
-        task_note_id: None,
-        skip_auto_commit: false,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
-        messages: vec![],
-        stats: None,
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
+        ..Default::default()
     };
     let mut active_session = mk_session("agent-slim-a", &ws_active);
     active_session.metadata = Some(serde_json::json!({
@@ -4345,36 +4394,42 @@ async fn wss_members_add_delivers_workspace_to_connected_guest() {
         json!({ "added": false, "memberCount": 2 }),
         "{again}"
     );
-    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let v: Value = serde_json::from_str(&text).expect("json");
-                    if v["method"] == "subscription.push" {
-                        return v;
+    let quiet = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(500)),
+        async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let v: Value = serde_json::from_str(&text).expect("json");
+                        if v["method"] == "subscription.push" {
+                            return v;
+                        }
                     }
+                    Some(Ok(_)) => {}
+                    other => panic!("expected text frame, got {other:?}"),
                 }
-                Some(Ok(_)) => {}
-                other => panic!("expected text frame, got {other:?}"),
             }
-        }
-    })
+        },
+    )
     .await;
     assert!(quiet.is_err(), "idempotent add pushed: {quiet:?}");
-    let quiet_owner = tokio::time::timeout(Duration::from_millis(500), async {
-        loop {
-            match owner_ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let v: Value = serde_json::from_str(&text).expect("json");
-                    if v["method"] == "events.event" {
-                        return v;
+    let quiet_owner = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(500)),
+        async {
+            loop {
+                match owner_ws.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let v: Value = serde_json::from_str(&text).expect("json");
+                        if v["method"] == "events.event" {
+                            return v;
+                        }
                     }
+                    Some(Ok(_)) => {}
+                    other => panic!("expected text frame, got {other:?}"),
                 }
-                Some(Ok(_)) => {}
-                other => panic!("expected text frame, got {other:?}"),
             }
-        }
-    })
+        },
+    )
     .await;
     assert!(
         quiet_owner.is_err(),
@@ -4471,6 +4526,7 @@ async fn wss_collaborator_capability_matrix_in_service_layer() {
         .unwrap_or_else(|_| panic!("{kind} push within 10s"))
     }
 
+    #[track_caller]
     fn assert_not_found(v: &Value, what: &str) {
         assert_eq!(v["error"]["code"], -32602, "{what}: {v}");
         assert_eq!(v["error"]["data"]["code"], "not-found", "{what}: {v}");
@@ -4508,6 +4564,20 @@ async fn wss_collaborator_capability_matrix_in_service_layer() {
         .as_str()
         .unwrap_or_else(|| panic!("agent id: {agent}"))
         .to_string();
+    // A peer top-level agent, so the workspace keeps an active agent after
+    // the guest's retire.
+    let peer = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"agent.create","params":{{"workspaceId":"{ws_id}","name":"Peer"}}}}"#
+        ),
+    )
+    .await;
+    assert!(
+        peer["result"]["agent"]["id"].is_string(),
+        "peer agent: {peer}"
+    );
     let note = wss_call(
         srv.port,
         srv.cfg.clone(),
@@ -5226,6 +5296,7 @@ fn seed_git_repo(prefix: &str) -> tempfile::TempDir {
     dir
 }
 
+#[track_caller]
 fn git_stdout(repo: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(repo)
@@ -6456,6 +6527,7 @@ impl SystemControl for BusyDaemonControl {
             update_supported: true,
             busy_agents: 2,
             idle_update_check: intent_transport::IdleUpdateCheckStatus::default(),
+            remote_links: None,
         }
     }
     fn host_environment(&self) -> intent_transport::HostEnvironment {
@@ -7269,7 +7341,7 @@ async fn wss_presence_channel_join_delta_leave_and_gating() {
     assert_eq!(
         ev["data"]["members"],
         json!([{ "principalId": alice.id.0, "login": "alice", "displayName": null,
-                 "avatarUrl": null, "hostRole": "guest", "focus": [], "typing": [] }]),
+                 "avatarUrl": null, "hostRole": "guest", "focus": [], "typing": [], "discussionTyping": [] }]),
         "{ev}"
     );
 
@@ -7662,50 +7734,13 @@ async fn wss_presence_typing_sources_and_snapshot() {
     let ts = now_iso();
     srv.store
         .insert_agent_session(&AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId("agent-typing".to_string()),
             workspace_id: ws_id.clone(),
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Typing Target".to_string(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
             status: AgentStatus::Idle,
-            is_active: false,
-            system_prompt: None,
             created_at: ts.clone(),
             updated_at: ts,
-            parent_agent_id: None,
-            specialist: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            messages: vec![],
-            stats: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
+            ..Default::default()
         })
         .await
         .expect("insert agent session");
@@ -7723,7 +7758,7 @@ async fn wss_presence_typing_sources_and_snapshot() {
     }
     let ws = ws_id.0.clone();
     let hello = json!({ "clientId": "cli-alice", "name": "Alice" });
-    let typing = json!({ "focus": [], "typing": { "agentId": "agent-typing" } });
+    let typing = json!({ "focus": [], "typing": { "agentId": "agent-typing" }, "discussionTyping": { "workspaceId": ws } });
     let alice_row = |ev: &Value| -> Value {
         ev["data"]["members"]
             .as_array()
@@ -7784,7 +7819,7 @@ async fn wss_presence_typing_sources_and_snapshot() {
     assert_eq!(
         alice_row(&json!({ "data": v["result"] })),
         json!({ "principalId": alice.id.0, "login": "alice", "displayName": null,
-                "avatarUrl": null, "hostRole": "guest", "focus": [], "typing": [] }),
+                "avatarUrl": null, "hostRole": "guest", "focus": [], "typing": [], "discussionTyping": [] }),
         "snapshot rows match the presence:changed member shape: {v}"
     );
 
@@ -7838,6 +7873,11 @@ async fn wss_presence_typing_sources_and_snapshot() {
         .as_u64()
         .unwrap_or_else(|| panic!("pulse: {ev}"));
 
+    let discussion = &row["discussionTyping"][0];
+    assert_eq!(discussion["source"], s1);
+    assert_eq!(pulse1, 1);
+    assert_eq!(discussion["pulse"], 1, "each typing kind owns its counter");
+
     // A1 keeps typing to the same agent: the pulse advances (the receiver's
     // freshness signal) while `since` stays the episode start.
     let v = a1.call(3, "presence.update", typing.clone()).await;
@@ -7850,7 +7890,11 @@ async fn wss_presence_typing_sources_and_snapshot() {
         let next = row["typing"][0]["pulse"]
             .as_u64()
             .unwrap_or_else(|| panic!("pulse: {ev}"));
-        assert!(next > pulse1, "a repeated pulse is fresher: {ev}");
+        assert_eq!(
+            next,
+            pulse1 + 1,
+            "discussion typing leaves the agent counter unchanged: {ev}"
+        );
         next
     };
 
@@ -8607,7 +8651,7 @@ async fn wss_agent_diagnostics_flags_stale_queue_entry() {
     registry
         .apply(&[("model.defaultProvider".into(), serde_json::json!("auggie"))])
         .expect("seed default provider");
-    let services = Services::new(store.clone())
+    let services = Services::new_isolated(store.clone())
         .with_assets_root(dir.path().join("assets"))
         .with_workspaces_root(workspaces_root)
         .with_settings_registry(registry)
@@ -8742,7 +8786,7 @@ async fn wss_agent_diagnostics_reports_conversation_bytes_and_large_risk() {
     registry
         .apply(&[("model.defaultProvider".into(), serde_json::json!("auggie"))])
         .expect("seed default provider");
-    let services = Services::new(store.clone())
+    let services = Services::new_isolated(store.clone())
         .with_assets_root(dir.path().join("assets"))
         .with_workspaces_root(workspaces_root)
         .with_settings_registry(registry)
@@ -9238,6 +9282,7 @@ async fn wss_agent_create_and_set_model_reject_bare_model_mismatch() {
 #[intent_test_macros::daemon_test]
 async fn wss_agent_set_model_provider_id_param() {
     /// Assert the JSON-RPC response envelope: version and id correlation.
+    #[track_caller]
     fn assert_envelope(resp: &Value, id: i64) {
         assert_eq!(resp["jsonrpc"], Value::from("2.0"), "envelope: {resp}");
         assert_eq!(resp["id"], Value::from(id), "envelope: {resp}");
@@ -9581,7 +9626,7 @@ async fn wss_agent_create_widened_params_round_trip() {
     let params = format!(
         concat!(
             r#"{{"workspaceId":"{ws}","name":"WSS Wide","#,
-            r#""model":"sonnet4.5","provider":"auggie","specialistId":"implementor","#,
+            r#""model":"sonnet4.5","provider":"auggie","specialistId":"developer","#,
             r#""provider":"auggie","agentType":"task-loop","#,
             r#""metadata":{{"tag":"unit"}},"workspacePath":"/tmp/wid","#,
             r#""workspaceContext":{{"selection":"note:1"}},"isBackground":true}}"#
@@ -9608,7 +9653,7 @@ async fn wss_agent_create_widened_params_round_trip() {
     assert_eq!(created["model"].as_str(), Some("sonnet4.5"));
     assert_eq!(created["provider"].as_str(), Some("auggie"));
     assert_eq!(created["workspaceId"].as_str(), Some(ws_id.as_str()));
-    assert_eq!(created["metadata"]["specialist"], "implementor");
+    assert_eq!(created["metadata"]["specialist"], "developer");
     assert_eq!(
         created["metadata"]["isBackground"], true,
         "isBackground must persist and be served on the projection: {}",
@@ -10678,14 +10723,10 @@ async fn wss_agent_create_pins_the_catalog_default_model() {
 }
 
 /// `system.capabilities` (PROTOCOL §5.7): machine-level capabilities with no
-/// params and no workspaceId. The result is a plain object whose optional
-/// `cowSupported` mirrors the cached workspaces-root `CoW` probe that fills
-/// `Workspace.cowSupported` (§5.1). The harness injects an existing hermetic
-/// workspaces root, so the probe always runs and the field is present as a
-/// boolean (true on `CoW` filesystems like APFS, false on e.g. ext4); when the
-/// probe cannot run the field is omitted, never null.
+/// params and no workspaceId. The result is a plain object of feature flags;
+/// the retired `cowSupported` capability (protocol 17) is never reported.
 #[intent_test_macros::daemon_test]
-async fn wss_system_capabilities_reports_cow_supported() {
+async fn wss_system_capabilities_omits_retired_cow_supported() {
     let srv = start(WsOptions::default()).await;
     let resp = wss_call(
         srv.port,
@@ -10696,10 +10737,12 @@ async fn wss_system_capabilities_reports_cow_supported() {
     assert_eq!(resp["jsonrpc"], "2.0");
     assert_eq!(resp["id"], 1);
     let result = resp["result"].as_object().expect("result is an object");
-    assert!(
-        result.get("cowSupported").is_some_and(Value::is_boolean),
-        "cowSupported present as a boolean when the probe ran (hermetic root exists): {resp}"
+    assert_eq!(
+        result.get("boundedReads"),
+        Some(&serde_json::json!(1)),
+        "{resp}"
     );
+    assert!(result.get("cowSupported").is_none(), "{resp}");
     srv.ws.stop().await;
 }
 
@@ -10794,6 +10837,7 @@ async fn wss_providers_catalog_round_trip() {
             "droid",
             "grok",
             "antigravity",
+            "cursor",
             "mock"
         ],
         "one row per registry entry, registry order: {resp}"
@@ -12462,7 +12506,8 @@ async fn wss_models_list_legacy_aged_entry_reprobe_failure_serves_stale() {
     // the outcome were never recorded, reads after the slot release would
     // keep re-spawning and the spawn-count assertion below would fail.
     let mut req_id = 48u32;
-    let mut waited = 0u32;
+    let deadline = tokio::time::Instant::now()
+        + intentd_test_support::test_timeout(std::time::Duration::from_secs(5));
     let resp = loop {
         let frame = format!(r#"{{"jsonrpc":"2.0","id":{req_id},"method":"models.list"}}"#);
         let resp = wss_call(srv.port, srv.cfg.clone(), &frame).await;
@@ -12475,10 +12520,9 @@ async fn wss_models_list_legacy_aged_entry_reprobe_failure_serves_stale() {
             break resp;
         }
         assert!(
-            waited < 200,
+            tokio::time::Instant::now() < deadline,
             "probe failure never reached the negative cache: {resp}"
         );
-        waited += 1;
         req_id += 1;
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     };
@@ -12787,6 +12831,71 @@ async fn wss_agent_complete_once_round_trip() {
     assert_eq!(resp["id"], 41);
     assert_eq!(resp["jsonrpc"], "2.0");
     assert_eq!(resp["result"]["text"], "fix-login-flow");
+    srv.ws.stop().await;
+}
+
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn wss_disabling_default_provider_blocks_quick_actions_until_reenabled() {
+    let (_dir, bin) = fake_auggie_script("disable-default", "printf 'recovered\\n'");
+    let srv = start_with_auggie(WsOptions::default(), Some(bin)).await;
+    srv.set_setting("model.defaultProvider", serde_json::json!("auggie"));
+    srv.set_setting("model.default", serde_json::json!("sonnet4.5"));
+    srv.set_setting(
+        "model.providerDefaults",
+        serde_json::json!({ "auggie": "sonnet4.5" }),
+    );
+    srv.set_setting("quickActions.defaultModel", serde_json::json!("sonnet4.5"));
+
+    let resp = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"settings.update","params":{"changes":[{"path":"providers.enabled","value":{"auggie":false}}]}}"#,
+    ).await;
+    assert_eq!(resp["id"], 1);
+    assert_eq!(resp["jsonrpc"], "2.0");
+    assert!(
+        resp.get("error").is_none(),
+        "default and saved models must not veto disable: {resp}"
+    );
+
+    for method in ["agent.completeOnce", "agent.enhancePrompt"] {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": method,
+            "params": { "prompt": "hello", "mode": "layout" }
+        })
+        .to_string();
+        let resp = wss_call(srv.port, srv.cfg.clone(), &request).await;
+        assert_eq!(resp["id"], 2);
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["result"]["available"], false, "{method}: {resp}");
+        let reason = resp["result"]["reason"].as_str().unwrap();
+        assert!(reason.contains("is not enabled"), "{resp}");
+        assert!(reason.contains("Settings > Providers"), "{resp}");
+    }
+
+    let resp = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"settings.get","params":{"path":"model.defaultProvider"}}"#,
+    ).await;
+    assert_eq!(
+        resp["result"]["value"], "auggie",
+        "disable preserves the saved choice: {resp}"
+    );
+    let resp = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"settings.update","params":{"changes":[{"path":"providers.enabled","value":{"auggie":true}}]}}"#,
+    ).await;
+    assert!(resp.get("error").is_none(), "{resp}");
+    let resp = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"agent.completeOnce","params":{"prompt":"hello"}}"#,
+    )
+    .await;
+    assert_eq!(resp["result"]["text"], "recovered");
     srv.ws.stop().await;
 }
 
@@ -13518,8 +13627,8 @@ async fn wss_agent_complete_once_gate_follows_model_default_provider() {
 async fn wss_agent_complete_once_resolves_quick_action_settings() {
     // monorepo#1734: over the wire, a `agent.completeOnce` call with no
     // explicit `model` picks up the user's quick-action settings —
-    // `quickActions.typeOverrides[type]` first, then
-    // `quickActions.defaultModel` — while an explicit `model` still wins.
+    // `quickActions.typeOverrides[type]`, else the CLI default — while an
+    // explicit `model` still wins. The deprecated shared model is ignored.
     // The fixture CLI echoes its own argv so the resolved `--model` is
     // observable in the `{ text }` envelope.
     let (_auggie_dir, bin) = fake_auggie_script("quick-actions", "printf '🤖\\n%s\\n' \"$*\"");
@@ -13552,8 +13661,8 @@ async fn wss_agent_complete_once_resolves_quick_action_settings() {
     .await;
     let text = resp["result"]["text"].as_str().unwrap_or_default();
     assert!(
-        text.contains("--model sonnet4.5"),
-        "an unset override falls through to quickActions.defaultModel, got {resp}"
+        !text.contains("--model"),
+        "an unset override falls through to the CLI default, got {resp}"
     );
 
     let resp = wss_call(
@@ -13578,7 +13687,7 @@ async fn wss_agent_complete_once_legacy_compound_quick_action_routes_to_its_prov
     ) {
         return;
     }
-    // A user-authored `quickActions.defaultModel = "codex:gpt-5"` (legacy
+    // A user-authored `quickActions.typeOverrides.commit = "codex:gpt-5"` (legacy
     // compound; the wire rejects compounds but user files are never
     // rejected) splits on read into a (codex, gpt-5) pair and routes the
     // one-shot over the ephemeral ACP route — with `model.defaultProvider`
@@ -13596,7 +13705,7 @@ async fn wss_agent_complete_once_legacy_compound_quick_action_routes_to_its_prov
     // edited config.toml — since settings.update rejects compound values.
     srv.registry
         .reload(&format!(
-            "[providers.paths]\ncodex = {:?}\n\n[quickActions]\ndefaultModel = \"codex:gpt-5\"\n",
+            "[providers.paths]\ncodex = {:?}\n\n[quickActions.typeOverrides]\ncommit = \"codex:gpt-5\"\n",
             bin.to_string_lossy()
         ))
         .expect("reload legacy config");
@@ -13604,7 +13713,7 @@ async fn wss_agent_complete_once_legacy_compound_quick_action_routes_to_its_prov
     let resp = wss_call(
         srv.port,
         srv.cfg.clone(),
-        r#"{"jsonrpc":"2.0","id":52,"method":"agent.completeOnce","params":{"prompt":"msg"}}"#,
+        r#"{"jsonrpc":"2.0","id":52,"method":"agent.completeOnce","params":{"prompt":"msg","type":"commit"}}"#,
     )
     .await;
     assert_eq!(resp["id"], 52);
@@ -13989,49 +14098,9 @@ fn fixture_workspace(id: &WorkspaceId) -> Workspace {
         id: id.clone(),
         title: "WS".to_string(),
         branch: "main".to_string(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }
 
@@ -16193,8 +16262,9 @@ async fn wss_note_version_history_round_trip() {
 /// `note.list` frame past the 1 MiB outbound warn threshold.
 /// `projection: "slim"` (§5.2, v8.1) serves bounded rows — `content`
 /// replaced by `contentPreview` (500 chars) + `contentLength` — so the slim
-/// frame stays far under the threshold, while the default (absent
-/// projection) still round-trips the complete content for existing clients.
+/// frame stays far under the threshold. Bounded reads (§5.2): the default
+/// full projection pages too, and a row over the read budget is cut with the
+/// truncated-read markers, so that frame also fits the 500 KiB budget.
 #[intent_test_macros::daemon_test]
 async fn wss_note_list_slim_projection_bounds_large_frames() {
     let srv = start(WsOptions::default()).await;
@@ -16254,14 +16324,53 @@ async fn wss_note_list_slim_projection_bounds_large_frames() {
         frame.len()
     );
 
-    // Default (absent projection): full rows, complete content intact.
+    // Default (absent projection): full rows, paged; the giant one is cut
+    // to fit, on whichever page it lands (a page stops before a row that
+    // would overflow it).
     let full = &sess[1];
-    let rows = full["result"]["notes"].as_array().expect("notes array");
+    let frame = serde_json::to_string(full).expect("serialize");
+    assert!(
+        frame.len() < 500 * 1024,
+        "full frame fits: {} bytes",
+        frame.len()
+    );
+    let mut rows: Vec<serde_json::Value> = full["result"]["notes"]
+        .as_array()
+        .expect("notes array")
+        .clone();
+    let mut token = full["result"]["nextToken"].as_str().map(str::to_string);
+    let mut id = 10;
+    while let Some(t) = token {
+        id += 1;
+        let page = wss_session(
+            srv.port,
+            srv.cfg.clone(),
+            vec![serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "note.list",
+                "params": { "workspaceId": ws_id, "nextToken": t },
+            })
+            .to_string()],
+        )
+        .await;
+        let frame = serde_json::to_string(&page[0]).expect("serialize");
+        assert!(frame.len() < 500 * 1024, "page fits: {} bytes", frame.len());
+        rows.extend(
+            page[0]["result"]["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .cloned(),
+        );
+        token = page[0]["result"]["nextToken"].as_str().map(str::to_string);
+    }
     let giant = rows
         .iter()
         .find(|n| n["title"] == "Giant")
         .expect("giant note listed");
-    assert_eq!(giant["content"].as_str().map(str::len), Some(1_100_000));
+    assert_eq!(giant["contentTruncated"], true);
+    assert_eq!(giant["contentBytes"].as_u64(), Some(1_100_000));
+    let cut = giant["content"].as_str().map_or(0, str::len);
+    assert!(cut > 400_000 && cut < 1_100_000, "a bounded prefix: {cut}");
     assert!(giant.get("contentPreview").is_none());
 
     srv.ws.stop().await;
@@ -17367,7 +17476,7 @@ async fn wss_repo_remove_round_trip() {
 }
 
 /// End-to-end WSS coverage for the workspace lifecycle helpers added by the
-/// thin-FE remediation (docs/protocol/methods/workspace.md §5.1): `workspace.duplicate`,
+/// thin-FE remediation (docs/protocol/methods/workspace.md §5.1):
 /// `workspace.restore`, `workspace.cleanup`, `workspace.findRepositories`,
 /// and `workspace.initializeRepository`. Every method is driven over the
 /// real pinned-TLS WebSocket transport and its response envelope is asserted
@@ -17376,7 +17485,7 @@ async fn wss_repo_remove_round_trip() {
 async fn wss_workspace_lifecycle_helpers_round_trip() {
     let srv = start(WsOptions::default()).await;
 
-    // Seed a workspace to duplicate/restore/clean up.
+    // Seed a workspace to restore/clean up.
     let created = wss_call(
         srv.port,
         srv.cfg.clone(),
@@ -17388,8 +17497,7 @@ async fn wss_workspace_lifecycle_helpers_round_trip() {
         .expect("created id")
         .to_string();
 
-    // workspace.duplicate returns { workspace }, defaulting the title to the
-    // "<source> (Copy)" convention.
+    // workspace.duplicate was removed in protocol 17: method not found.
     let dup = wss_call(
         srv.port,
         srv.cfg.clone(),
@@ -17398,24 +17506,7 @@ async fn wss_workspace_lifecycle_helpers_round_trip() {
         ),
     )
     .await;
-    assert!(dup["result"]["workspace"].is_object(), "workspace object");
-    assert_eq!(dup["result"]["workspace"]["title"], "Source WS (Copy)");
-    let dup_id = dup["result"]["workspace"]["id"]
-        .as_str()
-        .expect("dup id")
-        .to_string();
-    assert_ne!(dup_id, ws_id, "duplicate must mint a fresh id");
-
-    // Explicit newTitle overrides the auto-suffix.
-    let dup2 = wss_call(
-        srv.port,
-        srv.cfg.clone(),
-        &format!(
-            r#"{{"jsonrpc":"2.0","id":3,"method":"workspace.duplicate","params":{{"workspaceId":"{ws_id}","newTitle":"Custom Copy"}}}}"#
-        ),
-    )
-    .await;
-    assert_eq!(dup2["result"]["workspace"]["title"], "Custom Copy");
+    assert_eq!(dup["error"]["code"], -32601, "{dup}");
 
     // workspace.restore alias of unarchive: archive first, then restore.
     let _ = wss_call(
@@ -18197,8 +18288,9 @@ async fn wss_agent_read_paths_bounded_pagination_round_trip() {
         .await
         .expect("corrupt old rows");
 
-    // The full-hydration read errors on the poisoned rows (proving the poison
-    // is potent)…
+    // `agent.getSession` is a bounded read too (§5.5 "Bounded session
+    // read"): it serves only the newest slim page, so the poisoned older
+    // rows are never decoded and the read still answers…
     let full = wss_call(
         srv.port,
         srv.cfg.clone(),
@@ -18208,8 +18300,33 @@ async fn wss_agent_read_paths_bounded_pagination_round_trip() {
     )
     .await;
     assert!(
-        full.get("error").is_some(),
-        "full transcript hydration must fail on corrupted rows: {full}"
+        full.get("error").is_none(),
+        "the bounded session read must not hydrate corrupted rows: {full}"
+    );
+    let session = &full["result"]["session"];
+    let served = session["messages"].as_array().expect("session messages");
+    assert!(!served.is_empty(), "{full}");
+    assert!(
+        served.iter().all(|m| m["seq"].as_i64().unwrap() >= 70),
+        "only rows inside the newest page are served: {full}"
+    );
+    assert_eq!(served.last().unwrap()["seq"], 119, "{full}");
+    assert_eq!(session["messagesTotal"], 120, "{full}");
+    assert_eq!(session["messagesTruncated"], true, "{full}");
+    assert!(session["messagesNextToken"].is_string(), "{full}");
+    // …and the poison stays potent: paging past the newest window with that
+    // cursor reaches the corrupted rows and errors.
+    let older = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &json!({"jsonrpc":"2.0","id":24,"method":"agent.getConversation",
+            "params":{"agentId":agent_id,"nextToken":session["messagesNextToken"]}})
+        .to_string(),
+    )
+    .await;
+    assert!(
+        older.get("error").is_some(),
+        "the older page decodes the corrupted rows: {older}"
     );
 
     // …while the bounded reads still answer correctly: they never touch rows
@@ -18478,14 +18595,15 @@ async fn wss_conversation_slim_projection_bounds_blocks() {
 /// Slim page byte budget over the real WSS wire (§5.5): a block-heavy
 /// transcript (the observed 2.87MB-frame class: many messages × ~80 capped
 /// tool blocks each) served with `projection: "slim"` stops early at the
-/// ~512KB page budget — every frame stays bounded by budget + one message —
+/// slim page budget — every frame stays bounded by budget + one message —
 /// the `nextToken` walk reconstructs the full transcript with no gaps or
 /// duplicates, and the `chat.subscribe` seq-0 snapshot (which reuses the
 /// read) stays under the bound too. Slim is the wire default since v8.0,
 /// so absent-projection reads get the same budget.
 #[intent_test_macros::daemon_test]
 async fn wss_slim_conversation_pages_are_byte_budgeted() {
-    use intent_core::{AgentId, SLIM_PAGE_BUDGET_BYTES, SLIM_PROJECTION_BUDGET_BYTES};
+    use intent_core::{AgentId, SLIM_PROJECTION_BUDGET_BYTES};
+    use intent_transport::catalog::READ_PAYLOAD_BUDGET_BYTES;
     use serde_json::json;
 
     let srv = start(WsOptions::default()).await;
@@ -18556,12 +18674,11 @@ async fn wss_slim_conversation_pages_are_byte_budgeted() {
         )
         .await;
         let frame_bytes = serde_json::to_string(&page["result"]).unwrap().len();
-        // One slim message here is ~80 blocks × ~2KB caps ≈ 170KB; allow
-        // budget + one message of headroom, still far under the old
-        // multi-MB frames and the transport's 1 MiB warn threshold.
+        // One slim message here is ~80 blocks × ~2KB caps ≈ 170KB; the
+        // page budget keeps the whole frame within the read budget.
         assert!(
-            frame_bytes <= SLIM_PAGE_BUDGET_BYTES + 256 * 1024,
-            "slim frame bounded by budget + one message: {frame_bytes}"
+            frame_bytes <= READ_PAYLOAD_BUDGET_BYTES,
+            "slim frame within the read budget: {frame_bytes}"
         );
         let msgs = page["result"]["messages"].as_array().expect("messages");
         assert!(!msgs.is_empty(), "budgeted pages are never empty");
@@ -18595,12 +18712,392 @@ async fn wss_slim_conversation_pages_are_byte_budgeted() {
     .await;
     let snap_bytes = serde_json::to_string(&snap).unwrap().len();
     assert!(
-        snap_bytes <= SLIM_PAGE_BUDGET_BYTES + 256 * 1024,
+        snap_bytes <= READ_PAYLOAD_BUDGET_BYTES,
         "slim seq-0 snapshot bounded: {snap_bytes}"
     );
     assert!(
         !snap["messages"].as_array().expect("messages").is_empty(),
         "snapshot serves the newest bounded page"
+    );
+
+    srv.ws.stop().await;
+}
+
+/// Whole-frame bound for slim conversation pages (§5.5): a transcript of
+/// many medium text messages fills every page right up to the slim page
+/// budget, and the literal JSON-RPC frame — messages, result fields and
+/// envelope — must still fit the 500 KiB (512,000-byte) read payload budget.
+/// Covers the `nextToken` walk at `limit: 10000`, the `aroundIndex` and
+/// `aroundMessageId` seeks, and the `chat.subscribe` seq-0 snapshot. With the
+/// old 512 × 1024 content budget these frames measured ~521-527 KB.
+#[intent_test_macros::daemon_test]
+async fn wss_slim_conversation_frames_fit_read_payload_budget() {
+    use intent_core::AgentId;
+    use intent_transport::catalog::READ_PAYLOAD_BUDGET_BYTES;
+    use serde_json::json;
+
+    let srv = start(WsOptions::default()).await;
+    srv.set_setting("model.defaultProvider", serde_json::json!("auggie"));
+    let created_ws = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"workspace.create","params":{"title":"Frames"}}"#,
+    )
+    .await;
+    let ws_id = created_ws["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+    let created = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"agent.create","params":{{"workspaceId":"{ws_id}","name":"Frames"}}}}"#
+        ),
+    )
+    .await;
+    let agent_id = created["result"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+    let agent = AgentId::from(agent_id.as_str());
+
+    // 150 messages × ~9KB text: text is never slim-capped, so pages fill to
+    // the content budget in small steps and land just under it — the shape
+    // that pushed the old pages past the frame budget.
+    const MESSAGES: usize = 150;
+    let text = "t".repeat(9 * 1024);
+    for m in 0..MESSAGES {
+        let role = if m % 2 == 0 { "user" } else { "assistant" };
+        srv.store
+            .append_agent_message(
+                &agent,
+                role,
+                &json!([{ "type": "text", "text": format!("{m}:{text}") }]),
+                &now_iso(),
+            )
+            .await
+            .expect("append text message");
+    }
+
+    let assert_frame = |label: &str, frame: &str| {
+        assert!(
+            frame.len() <= READ_PAYLOAD_BUDGET_BYTES,
+            "{label}: frame {} bytes exceeds the {READ_PAYLOAD_BUDGET_BYTES}-byte read budget",
+            frame.len()
+        );
+    };
+
+    // nextToken walk at the maximum message limit: every frame fits, the
+    // budget (not the limit) splits the pages, and nothing is lost.
+    let mut walked: Vec<String> = Vec::new();
+    let mut token: Option<String> = None;
+    let mut largest = 0;
+    loop {
+        let token_field = match &token {
+            Some(t) => format!(r#","nextToken":"{t}""#),
+            None => String::new(),
+        };
+        let frame = wss_call_text(
+            srv.port,
+            srv.cfg.clone(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"agent.getConversation","params":{{"agentId":"{agent_id}","limit":10000{token_field}}}}}"#
+            ),
+        )
+        .await;
+        assert_frame("getConversation page", &frame);
+        largest = largest.max(frame.len());
+        let page: Value = serde_json::from_str(&frame).expect("json");
+        let ids: Vec<String> = page["result"]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!ids.is_empty(), "budgeted pages are never empty");
+        walked.splice(0..0, ids);
+        assert!(walked.len() <= MESSAGES, "walk terminates");
+        match page["result"]["nextToken"].as_str() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(walked.len(), MESSAGES, "no gaps or duplicates in the walk");
+    assert!(
+        largest > READ_PAYLOAD_BUDGET_BYTES * 9 / 10,
+        "the fixture fills pages near the budget: largest frame {largest}"
+    );
+
+    // Seeks: the target-anchored page grows both ways up to the budget.
+    let around_index = wss_call_text(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"agent.getConversation","params":{{"agentId":"{agent_id}","limit":10000,"aroundIndex":75}}}}"#
+        ),
+    )
+    .await;
+    assert_frame("getConversation aroundIndex", &around_index);
+    let seek: Value = serde_json::from_str(&around_index).expect("json");
+    let target_id = seek["result"]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["seq"] == 75)
+        .and_then(|m| m["id"].as_str())
+        .expect("aroundIndex page carries its target")
+        .to_string();
+    let around_message = wss_call_text(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"agent.getConversation","params":{{"agentId":"{agent_id}","limit":10000,"aroundMessageId":"{target_id}"}}}}"#
+        ),
+    )
+    .await;
+    assert_frame("getConversation aroundMessageId", &around_message);
+
+    // The chat.subscribe seq-0 snapshot reuses the budgeted read; its
+    // subscription.push frame fits too, for both delta encodings.
+    for (id, extra) in [(6, ""), (7, r#","deltaEncoding":"incremental""#)] {
+        let frame = chat_subscribe_snapshot_frame(
+            srv.port,
+            srv.cfg.clone(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"chat.subscribe","params":{{"agentId":"{agent_id}","limit":200{extra}}}}}"#
+            ),
+            id,
+        )
+        .await;
+        assert_frame("chat.subscribe snapshot", &frame);
+        let push: Value = serde_json::from_str(&frame).expect("json");
+        assert!(
+            !push["params"]["snapshot"]["messages"]
+                .as_array()
+                .expect("messages")
+                .is_empty(),
+            "snapshot serves the newest bounded page"
+        );
+    }
+
+    srv.ws.stop().await;
+}
+
+/// Single-row bound over the real WSS wire (§5.5): a message whose text
+/// alone is over the page budget, and one whose ~300 capped tool blocks are,
+/// are each served cut down to fit — a text preview with `textTruncated` /
+/// `textBytes`, and contiguous newest-last `bodyOmitted` stubs that keep
+/// their ids — so every `agent.getConversation` page (`limit: 10000`,
+/// `aroundIndex`, `aroundMessageId`) and `chat.subscribe` seq-0 push (full
+/// and incremental) stays within the 500 KiB read budget, and
+/// `agent.getMessageBlock` still rebuilds the full text and any stubbed block.
+#[intent_test_macros::daemon_test]
+async fn wss_single_over_budget_row_is_cut_to_fit_read_payload_budget() {
+    use intent_core::{AgentId, SLIM_PROJECTION_BUDGET_BYTES};
+    use intent_transport::catalog::READ_PAYLOAD_BUDGET_BYTES;
+    use serde_json::json;
+
+    let srv = start(WsOptions::default()).await;
+    srv.set_setting("model.defaultProvider", serde_json::json!("auggie"));
+    let created_ws = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"workspace.create","params":{"title":"Huge"}}"#,
+    )
+    .await;
+    let ws_id = created_ws["result"]["workspace"]["id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+    let created = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"agent.create","params":{{"workspaceId":"{ws_id}","name":"Huge"}}}}"#
+        ),
+    )
+    .await;
+    let agent_id = created["result"]["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+    let agent = AgentId::from(agent_id.as_str());
+
+    // seq 0: small; seq 1: one 600 KB text block; seq 2: ~300 large
+    // tool_result blocks (each capped at ~2KB, ~650 KB in aggregate); seq 3:
+    // small.
+    let huge_text: String = (0..600_000u32)
+        .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+        .collect();
+    let big = "x".repeat(SLIM_PROJECTION_BUDGET_BYTES * 4);
+    let tool_blocks: Vec<serde_json::Value> = (0..300)
+        .map(|p| {
+            json!({ "type": "tool_result", "id": format!("tool:{p}"),
+                "tool_use_id": format!("tc-{p}"), "output": big, "is_error": false })
+        })
+        .collect();
+    let mut ids = Vec::new();
+    for (role, blocks) in [
+        (
+            "user",
+            json!([{ "type": "text", "id": "s0", "text": "hello" }]),
+        ),
+        (
+            "assistant",
+            json!([{ "type": "text", "id": "huge", "text": huge_text }]),
+        ),
+        ("assistant", json!(tool_blocks)),
+        (
+            "user",
+            json!([{ "type": "text", "id": "s3", "text": "bye" }]),
+        ),
+    ] {
+        let row = srv
+            .store
+            .append_agent_message(&agent, role, &blocks, &now_iso())
+            .await
+            .expect("append message");
+        ids.push(row.id);
+    }
+
+    let assert_frame = |label: &str, frame: &str| {
+        assert!(
+            frame.len() <= READ_PAYLOAD_BUDGET_BYTES,
+            "{label}: frame {} bytes exceeds the {READ_PAYLOAD_BUDGET_BYTES}-byte read budget",
+            frame.len()
+        );
+    };
+    let call = |id: u32, params: String| {
+        let port = srv.port;
+        let cfg = srv.cfg.clone();
+        async move {
+            wss_call_text(
+                port,
+                cfg,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"agent.getConversation","params":{params}}}"#
+                ),
+            )
+            .await
+        }
+    };
+
+    // nextToken walk at the maximum limit: every frame fits and every row
+    // is served exactly once.
+    let mut by_id = std::collections::HashMap::new();
+    let mut token: Option<String> = None;
+    loop {
+        let token_field = token
+            .as_ref()
+            .map(|t| format!(r#","nextToken":"{t}""#))
+            .unwrap_or_default();
+        let frame = call(
+            3,
+            format!(r#"{{"agentId":"{agent_id}","limit":10000{token_field}}}"#),
+        )
+        .await;
+        assert_frame("getConversation page", &frame);
+        let page: Value = serde_json::from_str(&frame).expect("json");
+        for m in page["result"]["messages"].as_array().expect("messages") {
+            let id = m["id"].as_str().unwrap().to_string();
+            assert!(by_id.insert(id, m.clone()).is_none(), "no duplicates");
+        }
+        match page["result"]["nextToken"].as_str() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+        assert!(by_id.len() <= 4, "walk terminates");
+    }
+    assert_eq!(by_id.len(), 4, "no gaps");
+
+    let text_row = &by_id[&ids[1]];
+    let text_block = &text_row["contentBlocks"][0];
+    assert_eq!(text_block["textTruncated"], true);
+    assert_eq!(text_block["textBytes"], 600_000);
+    assert!(huge_text.starts_with(text_block["text"].as_str().unwrap()));
+
+    let tool_row = &by_id[&ids[2]];
+    let blocks = tool_row["contentBlocks"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 300, "every block keeps its slot");
+    let first_stub = blocks
+        .iter()
+        .position(|b| b["bodyOmitted"] == true)
+        .expect("block count overflow stubs the newest blocks");
+    assert!(first_stub > 0);
+    for (i, b) in blocks.iter().enumerate() {
+        assert_eq!(b["id"], format!("tool:{i}"), "ids and order kept");
+        assert_eq!(
+            b["bodyOmitted"] == true,
+            i >= first_stub,
+            "stubs are one tail run"
+        );
+    }
+
+    // Seeks centred on each oversized row.
+    for (id, seek) in [
+        (4, r#""aroundIndex":1"#.to_string()),
+        (5, format!(r#""aroundMessageId":"{}""#, ids[2])),
+    ] {
+        let frame = call(
+            id,
+            format!(r#"{{"agentId":"{agent_id}","limit":10000,{seek}}}"#),
+        )
+        .await;
+        assert_frame("getConversation seek", &frame);
+    }
+
+    // chat.subscribe seq-0 snapshots, full and incremental.
+    for (id, extra) in [(6, ""), (7, r#","deltaEncoding":"incremental""#)] {
+        let frame = chat_subscribe_snapshot_frame(
+            srv.port,
+            srv.cfg.clone(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"chat.subscribe","params":{{"agentId":"{agent_id}","limit":200{extra}}}}}"#
+            ),
+            id,
+        )
+        .await;
+        assert_frame("chat.subscribe snapshot", &frame);
+    }
+
+    // The full text and a stubbed block are still readable by id.
+    let mut joined = String::new();
+    let mut offset: Option<u64> = None;
+    loop {
+        let offset_field = offset
+            .map(|o| format!(r#","offset":{o}"#))
+            .unwrap_or_default();
+        let frame = wss_call_text(
+            srv.port,
+            srv.cfg.clone(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":8,"method":"agent.getMessageBlock","params":{{"agentId":"{agent_id}","messageId":"{}","blockId":"huge"{offset_field}}}}}"#,
+                ids[1]
+            ),
+        )
+        .await;
+        assert_frame("getMessageBlock page", &frame);
+        let r: Value = serde_json::from_str(&frame).expect("json");
+        joined.push_str(r["result"]["block"]["text"].as_str().expect("text slice"));
+        match r["result"]["nextOffset"].as_u64() {
+            Some(n) => offset = Some(n),
+            None => break,
+        }
+    }
+    assert_eq!(joined, huge_text, "getMessageBlock rebuilds the full text");
+    let stub = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"agent.getMessageBlock","params":{{"agentId":"{agent_id}","messageId":"{}","blockId":"tool:299"}}}}"#,
+            ids[2]
+        ),
+    )
+    .await;
+    assert_eq!(
+        stub["result"]["block"]["output"], big,
+        "stubbed block is readable"
     );
 
     srv.ws.stop().await;
@@ -18933,8 +19430,11 @@ async fn wss_extracted_payload_round_trip_slim_and_full() {
 /// Non-user rows are never included; previews are bounded to
 /// `previewChars` (default 300, server-clamped into [1, 2000], with the
 /// lenient `opt_int` parsing: non-numeric → absent, floats truncate);
-/// `metadata` passes through verbatim when present; a workspace mismatch
-/// and an unknown agent are not-found; a missing `agentId` is `-32602`.
+/// `metadata` is projected to the classification fields (heavy keys such as
+/// `events` never ride the wire, intent-hq/intent#8278); `limit` /
+/// `nextToken` page newest-first; a workspace mismatch and an unknown agent
+/// are not-found; a missing `agentId` or a malformed `nextToken` is
+/// `-32602`.
 #[intent_test_macros::daemon_test]
 async fn wss_agent_list_user_messages_serves_bounded_index() {
     use intent_core::AgentId;
@@ -18996,7 +19496,11 @@ async fn wss_agent_list_user_messages_serves_bounded_index() {
             &agent,
             "user",
             &json!([{ "type": "text", "text": "automated follow-up" }]),
-            Some(&json!({ "automated": true })),
+            Some(&json!({
+                "automated": true,
+                "type": "event_notification",
+                "events": [{ "type": "agent:reportToParent", "report": "r".repeat(8192) }],
+            })),
             &ts,
         )
         .await
@@ -19044,8 +19548,12 @@ async fn wss_agent_list_user_messages_serves_bounded_index() {
     assert_eq!(items[1]["id"], second);
     assert_eq!(
         items[1]["metadata"],
-        json!({ "automated": true }),
-        "metadata passes through verbatim"
+        json!({ "type": "event_notification" }),
+        "metadata is projected to the classification fields"
+    );
+    assert!(
+        result["nextToken"].is_null() && result.get("nextToken").is_some(),
+        "default reads are paged; a complete page ends with nextToken null: {result}"
     );
     assert_eq!(items[2]["id"], third);
     let preview = items[2]["preview"].as_str().expect("preview");
@@ -19121,6 +19629,79 @@ async fn wss_agent_list_user_messages_serves_bounded_index() {
         "float previewChars truncates toward zero (5.9 → 5)"
     );
 
+    // Paging: the newest `limit` rows oldest→newest, then the opaque
+    // `nextToken` walks to the start and ends at `null`.
+    let paged = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":13,"method":"agent.listUserMessages","params":{{"agentId":"{agent_id}","limit":2}}}}"#
+        ),
+    )
+    .await;
+    let paged = &paged["result"];
+    let ids = |page: &serde_json::Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id").to_string())
+            .collect()
+    };
+    assert_eq!(ids(paged), vec![second.clone(), third.clone()], "{paged}");
+    assert_eq!(paged["total"], 2);
+    let token = paged["nextToken"].as_str().expect("older rows remain");
+    let older = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":14,"method":"agent.listUserMessages","params":{{"agentId":"{agent_id}","limit":2,"nextToken":"{token}"}}}}"#
+        ),
+    )
+    .await;
+    let older = &older["result"];
+    assert_eq!(ids(older), vec![first.clone()], "{older}");
+    assert!(older["nextToken"].is_null(), "no older rows: {older}");
+    let bad_token = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"agent.listUserMessages","params":{{"agentId":"{agent_id}","nextToken":"bogus"}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(bad_token["error"]["code"], -32602, "{bad_token}");
+    for (id, token) in [(16, "123"), (17, "{}"), (18, "[]")] {
+        let typed = wss_call(
+            srv.port,
+            srv.cfg.clone(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"agent.listUserMessages","params":{{"agentId":"{agent_id}","nextToken":{token}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(
+            typed["error"]["code"], -32602,
+            "a non-string nextToken is rejected, never read as absent: {typed}"
+        );
+    }
+    let null_token = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":19,"method":"agent.listUserMessages","params":{{"agentId":"{agent_id}","nextToken":null}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(
+        null_token["result"]["total"], 3,
+        "a null nextToken reads as absent (the newest page): {null_token}"
+    );
+    assert!(
+        null_token["result"]["nextToken"].is_null(),
+        "a null nextToken reads as absent: {null_token}"
+    );
+
     // Cross-workspace mismatch and unknown agent: not-found, fail closed.
     let other_ws = wss_call(
         srv.port,
@@ -19186,50 +19767,13 @@ async fn wss_search_messages_fts_global_scope_and_prefer_boost() {
     let ws_c = WorkspaceId::new();
     let ts = now_iso();
     let seed = |id: &str, ws: &WorkspaceId, name: &str| AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: AgentId(id.to_string()),
         workspace_id: ws.clone(),
-        backend_session_id: None,
-        acp_session_id: None,
         name: name.to_string(),
-        name_explicitly_set: false,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
-        provider: None,
         status: AgentStatus::Completed,
-        is_active: false,
-        system_prompt: None,
         created_at: ts.clone(),
         updated_at: ts.clone(),
-        parent_agent_id: None,
-        specialist: None,
-        task_note_id: None,
-        skip_auto_commit: false,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
-        messages: vec![],
-        stats: None,
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
+        ..Default::default()
     };
     for (ws, agent, name) in [
         (&ws_a, "agent-fts-a", "Alpha Agent"),
@@ -20756,7 +21300,7 @@ async fn wss_workspace_import_lifecycle() {
     // Fixture archive: manifest.json + rows/{workspace,agent_session}.jsonl.
     let mut buf = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut buf);
-    let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+    let options: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default();
     zip.start_file("manifest.json", options).expect("manifest");
     zip.write_all(manifest.to_string().as_bytes())
         .expect("manifest bytes");
@@ -21417,9 +21961,9 @@ async fn wss_workspace_import_commit_materializes_git() {
     src_ws.repository_path = Some(repo.to_string_lossy().into_owned());
     src_ws.repository_name = Some("test-repo".to_string());
     let staging = src.path().join("staging");
-    let intent_services::transfer_git::TransferBundle {
+    let intent_app::transfer::transfer_git::TransferBundle {
         bundle_path, refs, ..
-    } = intent_services::transfer_git::create_transfer_bundle(&src_ws, &[], &staging)
+    } = intent_app::transfer::transfer_git::create_transfer_bundle(&src_ws, &staging)
         .expect("bundle");
     assert!(
         refs.workspace_wip_commit_sha.is_some(),
@@ -21437,7 +21981,7 @@ async fn wss_workspace_import_commit_materializes_git() {
     });
     let mut buf = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut buf);
-    let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+    let options: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default();
     zip.start_file("manifest.json", options).expect("manifest");
     zip.write_all(manifest.to_string().as_bytes())
         .expect("manifest bytes");
@@ -21764,7 +22308,7 @@ async fn wss_transfer_round_trip_hydrates_unpublished_submodule() {
         let reader = std::io::Cursor::new(&archive);
         let mut zip = zip::ZipArchive::new(reader).expect("valid zip");
         let names: Vec<String> = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         assert!(
             names.contains(&"git/submodules/0.bundle".to_string()),
@@ -21857,6 +22401,7 @@ async fn wss_transfer_preserves_remote_state() {
     use base64::Engine as _;
     use std::io::{Read as _, Write as _};
 
+    #[track_caller]
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
@@ -21941,11 +22486,12 @@ async fn wss_transfer_preserves_remote_state() {
             let mut file = original.by_index(index).unwrap();
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).unwrap();
-            if file.name() == "git/refs.json" {
+            let name = file.name().unwrap().into_owned();
+            if name == "git/refs.json" {
                 bytes = serde_json::to_vec(tampered_refs).unwrap();
             }
-            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
-            writer.start_file(file.name(), options).unwrap();
+            let options: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default();
+            writer.start_file(name, options).unwrap();
             writer.write_all(&bytes).unwrap();
         }
         let tampered = writer.finish().unwrap().into_inner();
@@ -22698,6 +23244,7 @@ impl SystemControl for WatchHealthControl {
             update_supported: false,
             busy_agents: 0,
             idle_update_check: intent_transport::IdleUpdateCheckStatus::default(),
+            remote_links: None,
         }
     }
     fn host_environment(&self) -> intent_transport::HostEnvironment {
@@ -22741,7 +23288,7 @@ async fn system_status_surfaces_file_watch_coverage_over_wss() {
         intent_services::SettingsRegistry::load(dir.path().join("config.toml"))
             .expect("load settings registry"),
     );
-    let services = Services::new(store.clone())
+    let services = Services::new_isolated(store.clone())
         .with_assets_root(dir.path().join("assets"))
         .with_workspaces_root(workspaces_root)
         .with_settings_registry(registry)
@@ -22994,7 +23541,8 @@ async fn wss_file_tree_disconnect_keeps_runtime_responsive() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     drop(enumeration);
 
-    let started = std::time::Instant::now();
+    // The hang guard below is the responsiveness check: a status reply stuck
+    // behind the traversal never arrives inside it.
     status
         .send(Message::Text(
             r#"{"jsonrpc":"2.0","id":202,"method":"system.status"}"#
@@ -23023,10 +23571,6 @@ async fn wss_file_tree_disconnect_keeps_runtime_responsive() {
     .await
     .expect("system.status stayed responsive during detached traversal");
     assert!(response["result"].is_object(), "system.status: {response}");
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "system.status was delayed by file.tree"
-    );
 
     let deadline =
         tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(2));
@@ -23207,9 +23751,8 @@ async fn wss_quick_action_effort_settings_and_execution_contract() {
         serde_json::json!({"commit":"action-model"}),
     );
     let changes = serde_json::json!([
-        {"path":"quickActions.defaultReasoningEffort","value":"low"},
-        {"path":"quickActions.typeReasoningEffortOverrides","value":{"commit":"high","pr":"stale"}},
-        {"path":"quickActions.providerSettings","value":{"claude-code":{"defaultReasoningEffort":"low","typeReasoningEffortOverrides":{"commit":"high"}}}}
+        {"path":"quickActions.typeReasoningEffortOverrides","value":{"commit":"high","pr":"low"}},
+        {"path":"quickActions.providerSettings","value":{"claude-code":{"typeReasoningEffortOverrides":{"commit":"high"}}}}
     ]);
     let updated = wss_call(
         srv.port,
@@ -23240,7 +23783,6 @@ async fn wss_quick_action_effort_settings_and_execution_contract() {
         ("commit", Value::Null, "high", Some("chosen")),
         ("commit", serde_json::json!(" "), "high", Some("chosen")),
         ("pr", Value::Null, "low", Some("chosen")),
-        ("fast", Value::Null, "low", Some("chosen")),
         ("commit", serde_json::json!("low"), "low", Some("chosen")),
         (" commit ", Value::Null, "high", Some("chosen")),
         ("commit", Value::Null, "high", None),
@@ -23566,7 +24108,7 @@ async fn wss_explicit_blocker_recovery_scope_generation_and_task_states() {
         .unwrap());
     assert_eq!(
         srv.store
-            .get_agent_session(&agent)
+            .get_agent_session_with_transcript(&agent)
             .await
             .unwrap()
             .attention_request_reason
@@ -23607,8 +24149,20 @@ async fn wss_explicit_blocker_recovery_scope_generation_and_task_states() {
             .await
             .unwrap();
         note.metadata.task.as_mut().unwrap().assigned_agent_ids = vec![agent.clone()];
-        srv.store.update_note_metadata(&note).await.unwrap();
-        let mut session = srv.store.get_agent_session(&agent).await.unwrap();
+        srv.store
+            .update_note_metadata(
+                &srv.store
+                    .lock_note_content(&note.workspace_id, &note.id)
+                    .await,
+                &note,
+            )
+            .await
+            .unwrap();
+        let mut session = srv
+            .store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .unwrap();
         session.task_note_id = Some(intent_core::NoteId(note_id.into()));
         srv.store.update_agent_session(&ws, &session).await.unwrap();
         srv.store
@@ -23698,7 +24252,15 @@ async fn wss_explicit_blocker_recovery_relink_rejects_prepared_task_write() {
         assert!(marked.get("error").is_none(), "{marked}");
         let mut task = srv.store.get_note(&ws, &note).await.unwrap();
         task.metadata.task.as_mut().unwrap().assigned_agent_ids = vec![agent.clone()];
-        srv.store.update_note_metadata(&task).await.unwrap();
+        srv.store
+            .update_note_metadata(
+                &srv.store
+                    .lock_note_content(&task.workspace_id, &task.id)
+                    .await,
+                &task,
+            )
+            .await
+            .unwrap();
         notes.push(note);
     }
     let old = &notes[0];
@@ -23725,7 +24287,11 @@ async fn wss_explicit_blocker_recovery_relink_rejects_prepared_task_write() {
         .await
         .unwrap();
     // Capture exactly the task/link observations held by an admitted resolver.
-    let before_session = srv.store.get_agent_session(&agent).await.unwrap();
+    let before_session = srv
+        .store
+        .get_agent_session_with_transcript(&agent)
+        .await
+        .unwrap();
     assert_eq!(before_session.task_note_id.as_ref(), Some(old));
     let before_note = srv.store.get_note(&ws, old).await.unwrap();
     let mut prepared = before_note.clone();
@@ -23754,7 +24320,11 @@ async fn wss_explicit_blocker_recovery_relink_rejects_prepared_task_write() {
     )
     .await;
     assert!(relink.get("error").is_none(), "{relink}");
-    let after_relink = srv.store.get_agent_session(&agent).await.unwrap();
+    let after_relink = srv
+        .store
+        .get_agent_session_with_transcript(&agent)
+        .await
+        .unwrap();
     assert_eq!(after_relink.task_note_id.as_ref(), Some(new));
     assert_eq!(
         srv.store.get_note(&ws, old).await.unwrap().rev,
@@ -23763,7 +24333,14 @@ async fn wss_explicit_blocker_recovery_relink_rejects_prepared_task_write() {
     );
     let rejected = srv
         .store
-        .update_note_metadata_if_agent_linked(&prepared, before_note.rev, &agent)
+        .update_note_metadata_if_agent_linked(
+            &srv.store
+                .lock_note_content(&prepared.workspace_id, &prepared.id)
+                .await,
+            &prepared,
+            before_note.rev,
+            &agent,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -23805,13 +24382,27 @@ async fn wss_explicit_blocker_recovery_relink_rejects_prepared_task_write() {
     valid.metadata.task.as_mut().unwrap().status = intent_core::TaskStatus::InProgress;
     let accepted = srv
         .store
-        .update_note_metadata_if_agent_linked(&valid, current.rev, &agent)
+        .update_note_metadata_if_agent_linked(
+            &srv.store
+                .lock_note_content(&valid.workspace_id, &valid.id)
+                .await,
+            &valid,
+            current.rev,
+            &agent,
+        )
         .await
         .unwrap();
     assert_eq!(accepted, Some(current.rev + 1));
     assert_eq!(
         srv.store
-            .update_note_metadata_if_agent_linked(&current, current.rev, &agent)
+            .update_note_metadata_if_agent_linked(
+                &srv.store
+                    .lock_note_content(&current.workspace_id, &current.id)
+                    .await,
+                &current,
+                current.rev,
+                &agent
+            )
             .await
             .unwrap(),
         None

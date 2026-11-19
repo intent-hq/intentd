@@ -148,7 +148,7 @@ intentd assembles one effective system prompt per agent (`assemble_system_prompt
 | `RulesFileFlag` | auggie (`--rules`), droid (`--append-system-prompt-file`) | `create_agent` writes a temp rules file; `build_provider_args` (`crates/intent-providers/src/args.rs`) appends `rules_flag` + path, gated on `supports_rules_file`. |
 | `SessionMeta` | claude-code (system prompt), codex (session title only) | `build_session_meta` (`crates/intent-services/src/agent_session.rs`) builds a provider-shaped `_meta`: claude-code `{ "claudeCode": { "options": { "disallowedTools": ["Task"] } }, "systemPrompt": "<prompt>" }` (a string `systemPrompt` fully replaces the claude_code preset prompt — at adapter 0.66.0 the string is passed to the SDK as-is and treated as a custom prompt, so the model sees only our assembled instructions), sent on `session/new` **and** `session/load` (and the recreate path); codex `{ "sessionTitle": "<agent name>" }`, sent on `session/new` only (create + recreate; never on `session/load` — monorepo#3151), while its system prompt still travels via `FirstTurnPrepend` below. Carried by `session::new_session` / `load_session` (`crates/intent-acp/src/session.rs`). |
 | `EnvConfig` | opencode | `build_provider_env` (`crates/intent-providers/src/args.rs`) emits `OPENCODE_CONFIG_CONTENT` with an `instructions: [<rules file path>]` key (plus `model`, `permission`, `mcp` — see §3b and §6). |
-| `FirstTurnPrepend` | codex (the pinned codex-acp adapter ignores `_meta.developerInstructions`, #479), cortex, pi, grok (fallback), antigravity, plus the e2e-only `mock` provider | `arm_first_turn_prepend` / `build_first_turn_prepend` (`crates/intent-services/src/agent_manager.rs`): the persisted prompt is prepended as a `<system>` block on the first turn of a *fresh* session only (never on a `session/load` resume, which retained context). |
+| `FirstTurnPrepend` | codex (the pinned codex-acp adapter ignores `_meta.developerInstructions`, #479), cortex, pi, grok (fallback), antigravity, cursor, plus the e2e-only `mock` provider | `arm_first_turn_prepend` / `build_first_turn_prepend` (`crates/intent-services/src/agent_manager.rs`): the persisted prompt is prepended as a `<system>` block on the first turn of a *fresh* session only (never on a `session/load` resume, which retained context). |
 | `None` | — | Provider gets no system prompt. Avoid if at all possible. |
 
 Add a new mechanism only if the provider genuinely supports none of these; prefer reusing
@@ -174,7 +174,7 @@ per provider — pick exactly one delivery path:
   `opencode_env_mcp_config` → `to_opencode_mcp_config` serializes the set as the
   OpenCode `mcp` block, merged into `OPENCODE_CONFIG_CONTENT` by `build_provider_env`
   (`SpawnOptions.env_mcp_config`, `crates/intent-acp/src/spawn.rs`).
-- **(c) ACP session field** (claude-code, codex, droid, grok, antigravity):
+- **(c) ACP session field** (claude-code, codex, droid, grok, antigravity, cursor):
   `supports_session_mcp_servers: true`. `create_agent` stashes
   `to_acp_session_mcp_servers(...)` on the agent handle; `start_session`
   (`crates/intent-services/src/agent_manager.rs`) passes it into every session-open
@@ -197,25 +197,28 @@ per provider — pick exactly one delivery path:
 they honor; do not assume wiring works because the spawn succeeded. Unit-test the
 translator output (tests in `crates/intent-acp/src/tests.rs`), integration-test with the
 mock fixtures (`crates/intentd/tests/fixtures/mock-acp-agent.mjs`, `mock-mcp-server.mjs`),
-and dogfood: ask the new agent to list its tools and to call `set_workspace_title` (§8).
+and dogfood: ask the new agent to list its tools and to call `ws.workspace.setTitle` through
+`workspace_api` (§8).
 
-## 4. Workspace naming nudge
+## 4. Naming nudges
 
-On an agent's first turn in a still-untitled workspace, the daemon prepends a nudge to
-call the workspace-rename tool (`build_workspace_naming_instruction`,
-`crates/intent-services/src/agent_manager.rs`). The tool must be spelled the way the
-provider actually surfaces it — providers affix the MCP server name differently:
+On an agent's first turn, the daemon prepends a `<system>` block asking an agent with a
+generated name to call `ws.workspace.setAgentName`, and, in a still-untitled workspace, to
+call `ws.workspace.setTitle` (`build_first_turn_naming_instruction`,
+`crates/intent-services/src/agent_manager.rs`; wording in the harness, `naming_nudge`). Both
+go through the `workspace_api` tool, which must be spelled the way the provider actually
+surfaces it — providers affix the MCP server name differently:
 
-- auggie: trailing *suffix* — `set_workspace_title_workspace-mcp`
-- opencode: leading *prefix* — `workspace-mcp_set_workspace_title` (confirmed against
+- auggie: trailing *suffix* — `workspace_api_workspace-mcp`
+- opencode: leading *prefix* — `workspace-mcp_workspace_api` (confirmed against
   captured opencode 1.18.3 traffic)
-- everyone else: the generic fallback phrasing (`GENERIC_NAMING_TOOL_REFERENCE`,
-  "the `set_workspace_title` tool from the workspace MCP server")
+- everyone else: the generic fallback phrasing (`GENERIC_AGENT_NAMING_TOOL_REFERENCE`,
+  "the `workspace_api` tool from the workspace MCP server")
 
-Register the new provider's spelling in `workspace_naming_tool_reference`
-(`crates/intent-services/src/agent_manager.rs`) **only after empirically capturing it**
-(spawn the agent, list its tools or observe a tool call). Until then the generic fallback
-is correct and safe. Tests: the `build_turn_prompt_naming_instruction_*` cases in
+Register the new provider's spelling in the harness `agent_naming_tool_reference`
+**only after empirically capturing it** (spawn the agent, list its tools or observe a tool
+call). Until then the generic fallback is correct and safe. Tests: the
+`build_turn_prompt_naming_instruction_*` cases in
 `crates/intent-services/src/agent_manager/tests.rs`.
 
 ## 5. Tool-name / kind derivation
@@ -361,49 +364,69 @@ semantics). Today that is **Grok Build** only (`/bin/bash -lc '…'` in
 would — `/bin/sh -c` on POSIX, the native shell (PowerShell `-Command` /
 `cmd /c`) on Windows — instead of exec'ing the packed string as argv[0].
 
-## Antigravity setup and compatibility boundary
+## Cursor (`cursor-agent acp`)
 
-Antigravity uses the official native ACP server, not `agy` and not an npm adapter.
-The initial verified target is macOS Apple Silicon with personal Google OAuth.
-The tested upstream build is `agy_acp_server_20260818_01_RC01`.
+Verified against Cursor CLI 2026.11.05-86047df. Code: `intent-providers/src/cursor.rs`,
+`intent-services/src/cursor_cli.rs`, the `cursor` arms in `provider_auth.rs` /
+`provider_models`, and `derive_cursor_tool_name` in `intent-acp/src/session.rs`.
 
-1. Get the archive from the [official ACP registry](https://github.com/agentclientprotocol/registry/blob/a3d294f480dee2e506a1c51f802455d4d49783a2/antigravity-acp/agent.json).
-   Keep `agy_acp_server.par` and `localharness_external` together.
-2. Set `providers.paths.antigravity` to the server executable, or provide an
-   `antigravity-acp` launcher that starts it. Intent does not install or update this archive.
-3. On the daemon host, run `intentd provider login antigravity`.
-   Use `--path /absolute/path/to/agy_acp_server.par` for an explicit login-path override.
-   Follow the official Google authorization URL printed in that terminal.
-   The command verifies a fresh guarded session after authentication.
-4. Refresh provider status and enable Antigravity explicitly in Settings.
-   Refresh the model list before selecting a model.
+- **Discovery** — `providers.paths.cursor`, then `cursor-agent` on the enhanced PATH,
+  then the newest `~/.local/share/cursor-agent/versions/<ver>/cursor-agent`. Never a
+  bare `agent`. The Grok agent host channel (`cursor-agent update --channel grok`)
+  repoints the `~/.local/bin` links: candidates resolving into `$GROK_HOME` or named
+  `agent-host*` are skipped, an active `<CURSOR_CONFIG_DIR>/grok-switch.json` skips the
+  PATH tier, and a `--version` starting `grok ` marks the row unavailable
+  (`unavailableReason`) and fails agent creation.
+- **Auth** — `cursor-agent models` (stored login or `CURSOR_API_KEY`; the stored login
+  wins).
+- **Models** — `cursor/list_available_models` after `initialize`, with no `session/new`,
+  so refreshes add nothing to Cursor's chat history. Catalog ids are base models
+  (`default` = Auto); at session start the pick is mapped to the session's own
+  `model` option variant (`<base>[…]`) and applied with `session/set_config_option`.
+  No match or a rejection fails setup with an actionable error. Cursor also saves the
+  applied model as the user's CLI default (accepted).
+- **Never send ACP `authenticate`** — `cursor_login` on a signed-out host starts a
+  browser login. A stored login is picked up at process start.
+- **Agent requests** — `cursor/ask_question` is answered `skipped` (a `-32601` makes
+  Cursor re-ask through permission prompts that auto-approval would answer);
+  `cursor/task` (sent after a native Task run) gets an empty success.
+  Auto-approved permissions pick `allow_once` (`ProviderConfig::auto_allow_once`):
+  Cursor's `allow-always` writes the user's `cli-config.json` allowlist.
+- **Teardown** — `cursor-agent acp` ignores stdin EOF and spawns a worker-server plus a
+  language-server chain in its process group; the usual `killpg` teardown covers it
+  (asserted in `e2e_wss_cursor_provider`).
+- **Native subagents** — Cursor's `Task` tool stays callable without the `subagents`
+  capability and there is no disable flag, so the restriction is prompt-only
+  (`ProviderConfig::system_prompt_note`, appended by `rules::with_provider_prompt_note`).
+  Task runs map to `Subagent` in the timeline.
 
-The [official setup guide](https://antigravity.google/docs/ide/extensions/zed)
-describes the upstream authentication choices. Intent currently uses only personal OAuth.
-Credentials stay in the official macOS Keychain entry. Intent never copies tokens into profiles.
-Normal sessions and discovery probes cannot open a browser. Unknown authentication stays unknown.
+## Antigravity
 
-`intent-services/src/antigravity.rs` owns profile isolation and the native tool guard.
-Profiles use private permissions and persist under `<data-dir>/antigravity/` by workspace and agent identity.
-They contain conversation state, not token copies. They survive daemon restarts and are not temporary configuration files.
-Global Gemini MCP settings and hooks are excluded, without changing those global files.
+Antigravity runs the user's `agy` CLI as an ACP server: `agy acp` (agy 1.5.0 or
+later). Intent does not install, update, or isolate it. `providers.paths.antigravity`
+overrides the `agy` executable.
 
-The guard permits only known native tools and the caller-filtered workspace tool set.
-Native subagent aliases are always denied. Permission mode stays `default`. Unrestricted Intent permissions do not select `yolo`.
-User MCP tools require an exact schema under the permitted server in the current private conversation:
-`antigravity-acp/brain/<conversationId>/mcp/<server>/<tool>.json`.
-This is an observed upstream layout, not a public contract. A missing or changed schema denies the tool.
-Recheck this behavior before certifying another server build. These hooks are provider policy controls, not an OS sandbox.
+1. Install `agy` and sign in on the daemon host: `agy acp --login`. An agent
+   launch or a model refresh runs `agy update` when agy is older than
+   `intent_providers::antigravity::MIN_VERSION` (`intent-services/src/agy_cli.rs`);
+   discovery never updates. Raise the minimum when Intent needs a newer agy.
+2. Refresh provider status and enable Antigravity in Settings.
 
-Cold load can reset the upstream model. Intent reapplies the exact saved ID and requires confirmation before sending a prompt.
-Model rejection is an actionable setup error, never silent fallback.
-This ACP build does not emit usage events. Do not infer usage from stderr or display missing accounting as measured zero.
-One-shot quick actions and the generic onboarding test prompt are not enabled for this provider.
+The daemon never sends `authenticate`, because it opens a browser. A signed-out
+`session/new` returns "Authentication required".
 
-To roll back, disable Antigravity and select another provider. Do not delete global credentials or configuration.
-Private conversation profiles remain under the daemon data directory. If their history is no longer needed, remove the profiles.
-Backend protocol support must land before frontend support. Do not create a manual submodule-pin bump.
-After authorized merges, monitor the carrying cloudlands-fe alpha release before calling the work shipped.
+Catalog and auth probes start `agy acp --app-data-dir antigravity-intent-probe`
+(`intent_providers::antigravity::PROBE_APP_DATA_DIR`), so probe sessions do not
+appear in the user's agy history. The directory is relative to `~/.gemini`;
+agy rejects an absolute path.
+
+The catalog lists the base models of `configOptions[id="model"]` with the
+`thought_level` select as reasoning efforts. `session/set_config_option` accepts
+a base id or an effort variant (`gemini-3.8-flash-low`).
+
+`agy acp` has no flag to remove tools. Role restrictions are prompt-only; MCP-side
+filtering still covers workspace tools. Sessions use the user's own agy settings,
+hooks, and MCP servers.
 
 ### Codex policy compatibility regression
 

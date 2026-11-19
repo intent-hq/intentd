@@ -2,8 +2,7 @@
 
 use intent_core::{
     now_iso, AgentId, BrowserTabInput, BrowserTabSize, BrowserTabUpsertOutcome,
-    BrowserTabVisibility, ClientHostInfo, ClientId, Error, Workspace, WorkspaceActivity,
-    WorkspaceAttention, WorkspaceId, WorkspaceStatus,
+    BrowserTabVisibility, ClientHostInfo, ClientId, Error, Workspace, WorkspaceId,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -37,49 +36,9 @@ fn test_workspace(ws_id: &WorkspaceId, ts: &str) -> Workspace {
         id: ws_id.clone(),
         title: "Test".to_string(),
         branch: "main".to_string(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.to_string(),
         updated_at: ts.to_string(),
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
-        browser_client_id: None,
-        pull_requests_total: None,
+        ..Default::default()
     }
 }
 
@@ -238,7 +197,7 @@ async fn claim_rehome_to_another_host_clears_displayed() {
     let mut shown = input(&f.ws, "tab-1", "https://a.test/");
     shown.displayed = Some(true);
     f.store.upsert_browser_tab(&f.host_a, shown).await.unwrap();
-    assert_eq!(f.store.browser_tab_displayed.len(), 1);
+    assert_eq!(f.store.sqlite().browser_tab_displayed.len(), 1);
 
     let agent = AgentId("agent-1".to_string());
     let (moved, changes) = f
@@ -264,7 +223,7 @@ async fn claim_rehome_to_another_host_clears_displayed() {
         "the new host has not reported the fact"
     );
     assert_eq!(
-        f.store.browser_tab_displayed.len(),
+        f.store.sqlite().browser_tab_displayed.len(),
         0,
         "no stale overlay entry"
     );
@@ -283,7 +242,7 @@ async fn claim_rehome_to_another_host_clears_displayed() {
         .expect("owner changed");
     assert_eq!(changes, json!({ "ownerAgentId": "agent-2" }));
     assert_eq!(kept.displayed, Some(false));
-    assert_eq!(f.store.browser_tab_displayed.len(), 1);
+    assert_eq!(f.store.sqlite().browser_tab_displayed.len(), 1);
 
     // A re-home of a tab whose fact was never reported mentions no
     // `displayed` at all.
@@ -317,7 +276,7 @@ async fn pin_switch_clears_displayed_on_moved_tabs() {
         tab.displayed = displayed;
         f.store.upsert_browser_tab(&f.host_a, tab).await.unwrap();
     }
-    assert_eq!(f.store.browser_tab_displayed.len(), 2);
+    assert_eq!(f.store.sqlite().browser_tab_displayed.len(), 2);
 
     let moved = f
         .store
@@ -337,7 +296,7 @@ async fn pin_switch_clears_displayed_on_moved_tabs() {
     assert_eq!(displayed_of("mine-1"), None);
     assert_eq!(displayed_of("mine-2"), None);
     assert_eq!(displayed_of("user-tab"), Some(true), "not moved, fact kept");
-    assert_eq!(f.store.browser_tab_displayed.len(), 1);
+    assert_eq!(f.store.sqlite().browser_tab_displayed.len(), 1);
 }
 
 #[tokio::test]
@@ -580,6 +539,7 @@ async fn sync_reconciles_host_snapshot() {
     assert!(f.store.get_browser_tab("tab-gone").await.unwrap().is_none());
     assert!(
         f.store
+            .sqlite()
             .get_stored_tab("tab-daemon-closed")
             .await
             .unwrap()
@@ -611,6 +571,7 @@ async fn sync_reconciles_host_snapshot() {
     assert!(again.opened.is_empty() && again.updated.is_empty() && again.closed.is_empty());
     assert!(
         f.store
+            .sqlite()
             .get_stored_tab("tab-daemon-closed")
             .await
             .unwrap()
@@ -651,7 +612,13 @@ async fn repeated_stale_snapshot_keeps_answering_drop() {
         .await
         .unwrap()
         .is_none());
-    assert!(f.store.get_stored_tab("tab-1").await.unwrap().is_none());
+    assert!(f
+        .store
+        .sqlite()
+        .get_stored_tab("tab-1")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -682,7 +649,13 @@ async fn upsert_never_revives_or_steals_a_tombstone() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::InvalidParams(_)), "{err:?}");
-    let stored = f.store.get_stored_tab("tab-1").await.unwrap().unwrap();
+    let stored = f
+        .store
+        .sqlite()
+        .get_stored_tab("tab-1")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(stored.closed);
     assert_eq!(stored.tab.host_client_id, f.host_a);
     assert_eq!(stored.tab.url, "https://a.test/");
@@ -713,9 +686,12 @@ async fn concurrent_first_reports_admit_exactly_one_host() {
     };
     tokio::pin!(race);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), &mut race)
-            .await
-            .is_err(),
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_millis(200)),
+            &mut race
+        )
+        .await
+        .is_err(),
         "both reports wait on the write connection"
     );
     drop(writer);
@@ -782,11 +758,11 @@ async fn failed_sync_persists_nothing() {
 #[tokio::test]
 async fn list_by_workspace_is_one_ordered_partial_index_scan() {
     let f = fixture().await;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "EXPLAIN QUERY PLAN SELECT {} FROM browser_tab \
          WHERE workspace_id = ? AND closed_at IS NULL ORDER BY created_at, tab_id",
         super::COLUMNS
-    ))
+    )))
     .bind(&f.ws.0)
     .fetch_all(f.store.read_pool())
     .await
@@ -851,17 +827,21 @@ async fn workspace_delete_evicts_displayed_overlay() {
         f.store.upsert_browser_tab(&f.host_a, tab).await.unwrap();
     }
     f.store.close_browser_tab("tombstoned").await.unwrap();
-    assert_eq!(f.store.browser_tab_displayed.len(), 3);
+    assert_eq!(f.store.sqlite().browser_tab_displayed.len(), 3);
 
     let missing = WorkspaceId("ws-missing".to_string());
     assert!(matches!(
         f.store.delete_workspace(&missing).await,
         Err(Error::NotFound(_))
     ));
-    assert_eq!(f.store.browser_tab_displayed.len(), 3, "nothing evicted");
+    assert_eq!(
+        f.store.sqlite().browser_tab_displayed.len(),
+        3,
+        "nothing evicted"
+    );
 
     f.store.delete_workspace(&f.ws).await.unwrap();
-    assert_eq!(f.store.browser_tab_displayed.len(), 1);
+    assert_eq!(f.store.sqlite().browser_tab_displayed.len(), 1);
     assert!(f.store.get_browser_tab("gone-1").await.unwrap().is_none());
     assert_eq!(
         f.store
@@ -880,4 +860,151 @@ async fn workspace_delete_evicts_displayed_overlay() {
         .unwrap();
     assert!(matches!(reopened, BrowserTabUpsertOutcome::Opened(_)));
     assert_eq!(reopened.tab().displayed, None);
+}
+
+/// Superseded-host rehome (intent-hq/intent#8045): every **open** row
+/// hosted by one of `old_hosts` moves to `new_host` (claimed or not), with
+/// `changes: { hostClientId }` plus `displayed: null` when the fact was set;
+/// rows of other hosts and tombstones of an old host stay put.
+#[tokio::test]
+async fn reassign_browser_tabs_from_hosts_moves_only_open_rows_of_old_hosts() {
+    let f = fixture().await;
+    let new_host = ClientId("scope:client-a".to_string());
+    f.store
+        .upsert_client(
+            &new_host,
+            Some("Desktop A"),
+            None,
+            &ClientHostInfo::default(),
+        )
+        .await
+        .unwrap();
+    let agent = AgentId("agent-1".to_string());
+    let mut claimed = input(&f.ws, "stranded-claimed", "https://a.test/");
+    claimed.owner_agent_id = Some(agent.clone());
+    claimed.visibility = BrowserTabVisibility::Hidden;
+    claimed.displayed = Some(true);
+    f.store
+        .upsert_browser_tab(&f.host_a, claimed)
+        .await
+        .unwrap();
+    f.store
+        .upsert_browser_tab(&f.host_a, input(&f.ws, "stranded-user", "https://b.test/"))
+        .await
+        .unwrap();
+    f.store
+        .upsert_browser_tab(
+            &f.host_a,
+            input(&f.ws, "stranded-closed", "https://c.test/"),
+        )
+        .await
+        .unwrap();
+    f.store.close_browser_tab("stranded-closed").await.unwrap();
+    f.store
+        .upsert_browser_tab(&f.host_b, input(&f.ws, "other-host", "https://d.test/"))
+        .await
+        .unwrap();
+
+    let moved = f
+        .store
+        .reassign_browser_tabs_from_hosts(&new_host, std::slice::from_ref(&f.host_a), &|_| true)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = moved.iter().map(|(t, _)| t.tab_id.as_str()).collect();
+    assert_eq!(ids, ["stranded-claimed", "stranded-user"]);
+    assert_eq!(
+        moved[0].1,
+        json!({ "hostClientId": "scope:client-a", "displayed": null })
+    );
+    assert_eq!(moved[1].1, json!({ "hostClientId": "scope:client-a" }));
+    assert_eq!(moved[0].0.owner_agent_id.as_ref(), Some(&agent));
+
+    let rows = f.store.list_browser_tabs(&f.ws).await.unwrap();
+    let host_of = |id: &str| {
+        rows.iter()
+            .find(|t| t.tab_id == id)
+            .map(|t| t.host_client_id.0.clone())
+    };
+    assert_eq!(
+        host_of("stranded-claimed").as_deref(),
+        Some("scope:client-a")
+    );
+    assert_eq!(host_of("stranded-user").as_deref(), Some("scope:client-a"));
+    assert_eq!(host_of("other-host").as_deref(), Some("client-b"));
+    let tomb = f
+        .store
+        .sqlite()
+        .get_stored_tab("stranded-closed")
+        .await
+        .unwrap()
+        .expect("tombstone kept");
+    assert!(tomb.closed);
+    assert_eq!(
+        tomb.tab.host_client_id, f.host_a,
+        "tombstones stay with the old host"
+    );
+
+    let again = f
+        .store
+        .reassign_browser_tabs_from_hosts(&new_host, std::slice::from_ref(&f.host_a), &|_| true)
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "idempotent");
+    let none = f
+        .store
+        .reassign_browser_tabs_from_hosts(&new_host, &[], &|_| true)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}
+
+/// The rehome's final per-host decision runs while the transaction holds the
+/// store's only write connection (intent-hq/intent#8045): a concurrent
+/// `client.hello` cannot persist its client row — and so cannot bind — until
+/// the move commits. Hosts the predicate rejects are never written.
+#[tokio::test]
+async fn reassign_browser_tabs_from_hosts_decides_while_holding_the_write_connection() {
+    let f = fixture().await;
+    let new_host = ClientId("scope:client-a".to_string());
+    f.store
+        .upsert_client(
+            &new_host,
+            Some("Desktop A"),
+            None,
+            &ClientHostInfo::default(),
+        )
+        .await
+        .unwrap();
+    f.store
+        .upsert_browser_tab(&f.host_a, input(&f.ws, "a-tab", "https://a.test/"))
+        .await
+        .unwrap();
+    f.store
+        .upsert_browser_tab(&f.host_b, input(&f.ws, "b-tab", "https://b.test/"))
+        .await
+        .unwrap();
+    let pool = f.store.write_pool().clone();
+    let held = std::sync::atomic::AtomicBool::new(true);
+    let decide = |host: &ClientId| {
+        if pool.try_acquire().is_some() {
+            held.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        *host == f.host_a
+    };
+    let moved = f
+        .store
+        .reassign_browser_tabs_from_hosts(&new_host, &[f.host_a.clone(), f.host_b.clone()], &decide)
+        .await
+        .unwrap();
+    assert!(
+        held.load(std::sync::atomic::Ordering::SeqCst),
+        "the write connection is held while deciding"
+    );
+    let ids: Vec<&str> = moved.iter().map(|(t, _)| t.tab_id.as_str()).collect();
+    assert_eq!(ids, ["a-tab"]);
+    let b = f.store.get_browser_tab("b-tab").await.unwrap().unwrap();
+    assert_eq!(
+        b.host_client_id, f.host_b,
+        "a rejected host is never written"
+    );
 }

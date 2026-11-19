@@ -22,6 +22,7 @@ pub(crate) static ENTRY: HarnessEntry = HarnessEntry {
     version: "2.4",
     harness: &V2_4,
     doctrine: &DOCTRINE,
+    context: &super::CONTEXT_V1,
     default_features: intent_core::settings_file::AgentFeaturesSettings::default,
     feature_labels: super::v1::FEATURE_LABELS,
 };
@@ -39,14 +40,6 @@ impl Harness for V2_4 {
 
     fn rtk_instruction_line(&self, subcommands: &[String]) -> String {
         V1.rtk_instruction_line(subcommands)
-    }
-
-    fn sandboxed_implementor_hint(&self, sandbox_path: &str, sandbox_branch: &str) -> String {
-        V1.sandboxed_implementor_hint(sandbox_path, sandbox_branch)
-    }
-
-    fn coordinator_cow_hint(&self) -> String {
-        V1.coordinator_cow_hint()
     }
 
     fn specialist_role_section(&self, behavior_prompt: &str) -> String {
@@ -148,6 +141,10 @@ impl Harness for V2_4 {
         V1.a2a_sender_note(name, agent_id)
     }
 
+    fn preemption_attribution_note(&self) -> String {
+        V1.preemption_attribution_note()
+    }
+
     fn collaborator_sender_preamble(
         &self,
         login: Option<&str>,
@@ -177,8 +174,14 @@ impl Harness for V2_4 {
         V1.empty_wake_attention_reason()
     }
 
-    fn note_images_notice(&self, n: usize) -> String {
-        V1.note_images_notice(n)
+    fn note_reference_notice(
+        &self,
+        title: &str,
+        id: &str,
+        image_urls: &[String],
+        omitted: usize,
+    ) -> String {
+        V1.note_reference_notice(title, id, image_urls, omitted)
     }
 
     fn attachment_reference_notice(

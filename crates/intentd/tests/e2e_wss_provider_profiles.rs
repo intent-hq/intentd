@@ -11,7 +11,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -295,9 +295,13 @@ async fn provider_profiles_crud_contract_over_wss() {
 
     // Empty list.
     let list = rpc(&mut ws, 1, "providers.profiles.list", json!({})).await;
+    assert_eq!(list["id"], 1);
+    assert_eq!(list["result"]["profiles"], json!([]));
+    assert_eq!(list["result"]["revision"], 0);
     assert_eq!(
-        list,
-        json!({ "jsonrpc": "2.0", "id": 1, "result": { "profiles": [], "revision": 0 } })
+        list["result"]["defaults"].as_array().map(Vec::len),
+        Some(2),
+        "one Default row per profile base: {list}"
     );
 
     // Validation: every failure listed, nothing written.
@@ -376,6 +380,7 @@ async fn provider_profiles_crud_contract_over_wss() {
             "id",
             "name",
             "providerRef",
+            "remoteCompatible",
             "settingsFingerprint",
             "updatedAt"
         ]
@@ -704,6 +709,7 @@ async fn provider_profiles_backup_and_reorder_contract_over_wss() {
             "id",
             "name",
             "providerRef",
+            "remoteCompatible",
             "settingsFingerprint",
             "updatedAt"
         ]
@@ -813,6 +819,7 @@ async fn provider_profile_selection_surfaces_over_wss() {
             "baseProviderId": "codex",
             "name": "Work",
             "backup": false,
+            "remoteCompatible": true,
         }])
     );
 
@@ -916,6 +923,431 @@ async fn provider_profile_selection_surfaces_over_wss() {
             .unwrap()
             .contains(&reference),
         "{sent}"
+    );
+    drop(daemon);
+}
+
+/// Default configuration overrides over the wire (PROTOCOL §5.54 "Default
+/// configuration overrides"): `providers.profiles.list` `defaults`,
+/// `providers.profiles.updateDefault` envelopes and field errors, the
+/// `default-updated` event, the catalog `defaultNames`, persistence across
+/// a restart, and that values never leave the daemon.
+#[tokio::test]
+async fn provider_default_overrides_contract_over_wss() {
+    let root = scratch_dir("default");
+    let (mut daemon, _port, _cfg) = boot(root.path()).await;
+    let data_dir = daemon.data_dir.clone();
+    let (mut ws, mut sub) = connect(&data_dir).await;
+    let ack = rpc(
+        &mut sub,
+        100,
+        "events.subscribe",
+        json!({ "eventTypes": ["providers:profiles-changed"] }),
+    )
+    .await;
+    assert!(ack.get("error").is_none(), "{ack}");
+
+    let unrenamed = |base: &str| {
+        json!({
+            "baseProviderId": base,
+            "providerRef": base,
+            "name": "Default",
+            "env": [],
+            "settingsFingerprint": "",
+            "activation": { "runningProcesses": 0 },
+            "remoteCompatible": false,
+            "remoteIncompatibility": { "reason": "not-marked", "keys": [] },
+            "remoteLaunch": "machine-sign-in",
+        })
+    };
+    let list = ok(&mut ws, 1, "providers.profiles.list", json!({})).await;
+    assert_eq!(
+        list["defaults"],
+        json!([unrenamed("codex"), unrenamed("claude-code")])
+    );
+
+    // Validation: field errors in the profile envelope, nothing written.
+    let bad = rpc(
+        &mut ws,
+        2,
+        "providers.profiles.updateDefault",
+        json!({ "baseProviderId": "codex", "env": [
+            { "key": "PATH", "kind": "set", "value": "/x" },
+            { "key": "MISSING", "kind": "keep" },
+        ] }),
+    )
+    .await;
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    assert_eq!(bad["error"]["data"]["code"], "invalid-params");
+    let codes: Vec<(&str, &str)> = bad["error"]["data"]["fieldErrors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["field"].as_str().unwrap(), e["code"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            ("env[0].key", "env-key-reserved"),
+            ("env[1].kind", "env-keep-missing"),
+        ]
+    );
+    let unsupported = rpc(
+        &mut ws,
+        3,
+        "providers.profiles.updateDefault",
+        json!({ "baseProviderId": "auggie", "name": "x" }),
+    )
+    .await;
+    assert_eq!(
+        unsupported["error"]["data"]["fieldErrors"][0]["code"], "base-provider-unsupported",
+        "{unsupported}"
+    );
+
+    // Rename and save overrides.
+    let saved = rpc(
+        &mut ws,
+        4,
+        "providers.profiles.updateDefault",
+        json!({ "baseProviderId": "codex", "name": "Personal", "env": [
+            { "key": "OPENAI_API_KEY", "kind": "set", "value": SECRET },
+            { "key": "OPENAI_BASE_URL", "kind": "unset" },
+        ] }),
+    )
+    .await;
+    assert!(!saved.to_string().contains(SECRET), "{saved}");
+    let result = &saved["result"];
+    let fingerprint = result["defaultConfig"]["settingsFingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_owned();
+    assert!(!fingerprint.is_empty());
+    assert_eq!(
+        *result,
+        json!({
+            "defaultConfig": {
+                "baseProviderId": "codex",
+                "providerRef": "codex",
+                "name": "Personal",
+                "env": [
+                    { "key": "OPENAI_API_KEY", "kind": "set", "value": "********" },
+                    { "key": "OPENAI_BASE_URL", "kind": "unset" },
+                ],
+                "settingsFingerprint": fingerprint,
+                "activation": { "runningProcesses": 0 },
+                // Adding an API key marks the Default for remote machines.
+                "remoteCompatible": true,
+                "remoteLaunch": "send",
+            },
+            "revision": 1,
+            "activation": { "envChanged": true, "runningProcesses": 0 },
+        })
+    );
+    let ev = next_event(&mut sub, "providers:profiles-changed").await;
+    assert_eq!(
+        ev["data"],
+        json!({
+            "revision": 1,
+            "change": "default-updated",
+            "baseProviderId": "codex",
+            "envChanged": true,
+        })
+    );
+    let catalog = ok(&mut ws, 5, "providers.catalog", json!({})).await;
+    assert_eq!(catalog["defaultNames"], json!({ "codex": "Personal" }));
+
+    // A rename-only update keeps the environment.
+    let renamed = ok(
+        &mut ws,
+        6,
+        "providers.profiles.updateDefault",
+        json!({ "baseProviderId": "codex", "name": "Home" }),
+    )
+    .await;
+    assert_eq!(renamed["activation"]["envChanged"], false);
+    assert_eq!(
+        renamed["defaultConfig"]["settingsFingerprint"],
+        fingerprint.as_str()
+    );
+    let ev = next_event(&mut sub, "providers:profiles-changed").await;
+    assert_eq!(ev["data"]["change"], "default-updated");
+    assert_eq!(ev["data"]["envChanged"], false);
+
+    // A profile cannot take the renamed Default's name.
+    let clash = rpc(
+        &mut ws,
+        7,
+        "providers.profiles.create",
+        json!({ "baseProviderId": "codex", "name": "home" }),
+    )
+    .await;
+    assert_eq!(
+        clash["error"]["data"]["fieldErrors"][0]["code"], "name-duplicate",
+        "{clash}"
+    );
+
+    // Persistence across a real restart.
+    daemon.child.kill().unwrap();
+    daemon.child.wait().unwrap();
+    let env: [(&str, &str); 1] = [("INTENTD_AUTH_TOKEN", TOKEN)];
+    daemon.child = spawn_serve(&data_dir, &env);
+    let (mut ws, _sub) = connect(&data_dir).await;
+    let list = ok(
+        &mut ws,
+        8,
+        "providers.profiles.list",
+        json!({ "baseProviderId": "codex" }),
+    )
+    .await;
+    assert_eq!(list["defaults"], json!([renamed["defaultConfig"]]));
+
+    // Values never reach the profile file, settings file or daemon log.
+    for file in ["provider-profiles.json", "config.toml", "daemon.log"] {
+        let text = std::fs::read_to_string(data_dir.join(file)).unwrap_or_default();
+        assert!(!text.contains(SECRET), "a Default value reached {file}");
+    }
+    drop(daemon);
+}
+
+/// The bridge-wrapped 429 the quota classifier reads
+/// (`intent_acp::message_is_quota_exceeded`), as mock behavior.
+fn quota_behavior() -> String {
+    json!({ "promptRpcError": {
+        "code": -32603,
+        "message": "Internal error",
+        "data": "{\"type\":\"rate_limit_error\",\"message\":\"usage limit reached\"}",
+    } })
+    .to_string()
+}
+
+fn prompt_count(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+/// Quick actions fail over on quota like chat turns (PROTOCOL §5.54 Backup
+/// failover): `agent.completeOnce` on a Default configuration out of quota
+/// tries the `backup: true` profiles of the same base in saved order, each at
+/// most once, and returns the first reply. Each configuration's mock
+/// behavior comes from its own profile environment, so the reply names the
+/// configuration that answered. The shared quota state then starts the next
+/// quick action on the backup that worked, and with no untried candidate
+/// left the quota error is returned as before.
+#[tokio::test]
+async fn quick_actions_fail_over_to_backup_profiles_over_wss() {
+    let script = format!(
+        "{}/tests/fixtures/mock-acp-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    if intent_providers::resolve_on_path("node").is_none() {
+        eprintln!("skipping quick-action failover e2e: node not on PATH");
+        return;
+    }
+    let root = scratch_dir("qa-failover");
+    let data_dir = root.path().join("data");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&scratch).expect("mkdir scratch");
+    let toolchain = common::codex_npx::install(&data_dir, &script);
+    let prompts = scratch.join("prompts.jsonl");
+    let quota = quota_behavior();
+    let mut env: Vec<(&str, &str)> = toolchain
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    env.extend([
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("MOCK_AGENT_BEHAVIOR", quota.as_str()),
+        (
+            "MOCK_AGENT_PROMPT_LOG",
+            prompts.to_str().expect("utf-8 path"),
+        ),
+    ]);
+    let daemon = Daemon {
+        child: spawn_serve(&data_dir, &env),
+        data_dir: data_dir.clone(),
+        scratch,
+    };
+    let (mut ws, _sub) = connect(&data_dir).await;
+    ok(
+        &mut ws,
+        1,
+        "settings.update",
+        json!({ "changes": [{ "path": "model.defaultProvider", "value": "codex" }] }),
+    )
+    .await;
+
+    let mut ids = Vec::new();
+    for (id, (name, behavior, backup)) in (2_i64..).zip([
+        (
+            "Personal",
+            json!({ "response": "🤖\nfrom-personal" }).to_string(),
+            false,
+        ),
+        ("Drained", quota.clone(), true),
+        (
+            "Spare",
+            json!({ "response": "🤖\nfrom-spare" }).to_string(),
+            true,
+        ),
+    ]) {
+        let created = ok(
+            &mut ws,
+            id,
+            "providers.profiles.create",
+            json!({
+                "baseProviderId": "codex",
+                "name": name,
+                "backup": backup,
+                "env": [{ "key": "MOCK_AGENT_BEHAVIOR", "kind": "set", "value": behavior }],
+            }),
+        )
+        .await;
+        ids.push(created["profile"]["id"].as_str().unwrap().to_owned());
+    }
+
+    // Default, then Drained, then Spare answers; Personal is not a backup.
+    let reply = rpc(
+        &mut ws,
+        10,
+        "agent.completeOnce",
+        json!({ "prompt": "write a commit message" }),
+    )
+    .await;
+    assert_eq!(reply["id"], 10);
+    assert_eq!(reply["result"], json!({ "text": "from-spare" }), "{reply}");
+    assert_eq!(prompt_count(&prompts), 3, "one attempt per configuration");
+
+    // Default and Drained are marked out of quota: the next quick action
+    // starts on Spare.
+    let reply = rpc(
+        &mut ws,
+        11,
+        "agent.completeOnce",
+        json!({ "prompt": "write a commit message" }),
+    )
+    .await;
+    assert_eq!(reply["result"], json!({ "text": "from-spare" }), "{reply}");
+    assert_eq!(
+        prompt_count(&prompts),
+        4,
+        "the marked configurations are skipped"
+    );
+
+    // With Spare no longer a backup, every candidate is spent: each is
+    // tried once more (marks are advisory) and the quota error comes back.
+    ok(
+        &mut ws,
+        12,
+        "providers.profiles.update",
+        json!({ "profileId": ids[2], "backup": false }),
+    )
+    .await;
+    let reply = rpc(
+        &mut ws,
+        13,
+        "agent.completeOnce",
+        json!({ "prompt": "write a commit message" }),
+    )
+    .await;
+    assert_eq!(reply["id"], 13);
+    assert!(reply.get("result").is_none(), "{reply}");
+    assert!(reply["error"]["code"].is_i64(), "{reply}");
+    assert_eq!(prompt_count(&prompts), 6, "Default and Drained, once each");
+
+    // Too little budget left after a quota failure: no backup is started
+    // (it could not finish, yet its account would pay for the prompt) and
+    // the quota error comes back.
+    let reply = rpc(
+        &mut ws,
+        14,
+        "agent.completeOnce",
+        json!({ "prompt": "write a commit message", "timeoutMs": 4000 }),
+    )
+    .await;
+    assert!(reply.get("result").is_none(), "{reply}");
+    assert_eq!(prompt_count(&prompts), 7, "only the configured reference");
+    drop(daemon);
+}
+
+/// A backup started after a quota failure is bounded by the call's
+/// `timeoutMs` as a whole, setup included (PROTOCOL §5.54 Quick actions,
+/// Budget): a backup whose adapter never finishes starting is abandoned at
+/// the deadline and the quota error comes back, instead of the call waiting
+/// out the adapter's own setup budget.
+#[tokio::test]
+async fn a_backup_that_cannot_start_in_time_returns_the_quota_error_over_wss() {
+    let script = format!(
+        "{}/tests/fixtures/mock-acp-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    if intent_providers::resolve_on_path("node").is_none() {
+        eprintln!("skipping quick-action failover e2e: node not on PATH");
+        return;
+    }
+    let root = scratch_dir("qa-deadline");
+    let data_dir = root.path().join("data");
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&scratch).expect("mkdir scratch");
+    let toolchain = common::codex_npx::install(&data_dir, &script);
+    let prompts = scratch.join("prompts.jsonl");
+    let quota = quota_behavior();
+    let mut env: Vec<(&str, &str)> = toolchain
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    env.extend([
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("MOCK_AGENT_BEHAVIOR", quota.as_str()),
+        (
+            "MOCK_AGENT_PROMPT_LOG",
+            prompts.to_str().expect("utf-8 path"),
+        ),
+    ]);
+    let daemon = Daemon {
+        child: spawn_serve(&data_dir, &env),
+        data_dir: data_dir.clone(),
+        scratch,
+    };
+    let (mut ws, _sub) = connect(&data_dir).await;
+    ok(
+        &mut ws,
+        1,
+        "settings.update",
+        json!({ "changes": [{ "path": "model.defaultProvider", "value": "codex" }] }),
+    )
+    .await;
+    let stuck = json!({ "initializeDelayMs": 600_000, "response": "🤖\nfrom-stuck" }).to_string();
+    ok(
+        &mut ws,
+        2,
+        "providers.profiles.create",
+        json!({
+            "baseProviderId": "codex",
+            "name": "Stuck",
+            "backup": true,
+            "env": [{ "key": "MOCK_AGENT_BEHAVIOR", "kind": "set", "value": stuck }],
+        }),
+    )
+    .await;
+
+    let reply = rpc(
+        &mut ws,
+        3,
+        "agent.completeOnce",
+        json!({ "prompt": "write a commit message", "timeoutMs": 8000 }),
+    )
+    .await;
+    assert!(reply.get("result").is_none(), "{reply}");
+    assert!(reply["error"]["code"].is_i64(), "{reply}");
+    assert_eq!(
+        prompt_count(&prompts),
+        1,
+        "the backup never reached its prompt"
     );
     drop(daemon);
 }

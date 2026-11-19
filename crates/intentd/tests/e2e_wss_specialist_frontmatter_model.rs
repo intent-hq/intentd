@@ -5,10 +5,11 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
+use intentd_test_support::GuardedChild;
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,14 +30,13 @@ const TOKEN: &str = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefe
 
 /// Live `intentd serve` process; killed and its data dir removed on drop.
 struct Daemon {
-    child: Child,
+    child: GuardedChild,
     _data_dir: tempfile::TempDir,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.kill_tree();
     }
 }
 
@@ -44,7 +44,7 @@ fn temp_data_dir() -> tempfile::TempDir {
     common::test_tempdir_in("/tmp", "itd-wss-")
 }
 
-fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
+fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> GuardedChild {
     let log = std::fs::File::create(data_dir.join("daemon.log")).expect("create daemon log");
     let workspaces_dir = data_dir.join("workspaces");
     std::fs::create_dir_all(&workspaces_dir).expect("mkdir hermetic workspaces dir");
@@ -62,7 +62,7 @@ fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
         cmd.env(k, v);
     }
     common::hermetic_fixture_identity(&mut cmd, data_dir);
-    cmd.spawn().expect("spawn intentd serve")
+    GuardedChild::spawn(&mut cmd).expect("spawn intentd serve")
 }
 
 async fn await_uds(socket: &Path) -> bool {
@@ -363,7 +363,11 @@ async fn specialist_provider_and_frontmatter_model_resolved_over_wss() {
         .await
         .expect("read store");
     let sessions_before = store.list_all_agent_sessions().await.unwrap().len();
-    let workspaces_before = store.list_workspaces(true).await.unwrap().len();
+    let workspaces_before = store
+        .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
+        .await
+        .unwrap()
+        .len();
     let notes_before = store.list_all_notes().await.unwrap().len();
     let query = intent_store::EventQuery {
         event_types: vec!["agent:created".into(), "workspace:created".into()],
@@ -404,7 +408,11 @@ async fn specialist_provider_and_frontmatter_model_resolved_over_wss() {
         sessions_before
     );
     assert_eq!(
-        store.list_workspaces(true).await.unwrap().len(),
+        store
+            .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
+            .await
+            .unwrap()
+            .len(),
         workspaces_before
     );
     assert_eq!(store.list_all_notes().await.unwrap().len(), notes_before);
@@ -416,20 +424,23 @@ async fn specialist_provider_and_frontmatter_model_resolved_over_wss() {
     drop(daemon);
 }
 
-/// WSS e2e for specialist aliases (PROTOCOL §5.11): the bundled v1.1
-/// `spec-writer` carries `aliases: ["coordinator"]`, so `agent.create` with
-/// `specialistId: "coordinator"` persists the CANONICAL id (`spec-writer`)
-/// on the session — surfaced as `metadata.specialist` — and resolves the
-/// specialist's display name; `specialist.get` on the alias serves the
-/// canonical resolved view.
+/// Specialist aliases resolve and persist the canonical identity over WSS.
 #[tokio::test]
 async fn specialist_alias_resolves_and_persists_canonical_id_over_wss() {
     let data_dir_guard = temp_data_dir();
     let data_dir = data_dir_guard.path().to_path_buf();
     let socket = data_dir.join("intentd.sock");
 
+    let specialists = data_dir.join(".intent/specialists");
+    std::fs::create_dir_all(&specialists).unwrap();
+    std::fs::write(
+        specialists.join("custom-planner.md"),
+        "---\nname: Custom planner\ndescription: Planning\naliases: [\"planning-alias\"]\n---\nPlan the task.",
+    )
+    .unwrap();
+
     // Pre-seed a workspace (repository_path so project-tier resolution has a
-    // root; the alias itself resolves from the embedded bundled floor).
+    // root; the alias itself resolves from an authored project specialist).
     let ws_id = {
         use intent_core::WorkspaceId;
         use intent_store::Store;
@@ -465,17 +476,23 @@ async fn specialist_alias_resolves_and_persists_canonical_id_over_wss() {
     let mut ws = connect_ws(port, cfg).await;
 
     // specialist.get on the alias serves the canonical resolved view.
-    let got = wss_rpc(&mut ws, 2, "specialist.get", json!({ "id": "coordinator" })).await;
+    let got = wss_rpc(
+        &mut ws,
+        2,
+        "specialist.get",
+        json!({ "id": "planning-alias", "workspacePath": data_dir }),
+    )
+    .await;
     assert_eq!(
-        got["specialist"]["id"], "spec-writer",
+        got["specialist"]["id"], "custom-planner",
         "alias resolves to the canonical def over WSS"
     );
-    assert_eq!(got["specialist"]["aliases"], json!(["coordinator"]));
+    assert_eq!(got["specialist"]["aliases"], json!(["planning-alias"]));
 
     // agent.create with the alias persists the canonical specialist id and
     // derives the display name from the canonical specialist. The explicit
-    // provider + bare model satisfies provider resolution (the bundled
-    // spec-writer pins no frontmatter model and this hermetic env configures
+    // provider + bare model satisfies provider resolution (the custom
+    // custom-planner pins no frontmatter model and this hermetic env configures
     // no default provider) without touching the alias seam under test.
     let created = wss_rpc(
         &mut ws,
@@ -483,7 +500,7 @@ async fn specialist_alias_resolves_and_persists_canonical_id_over_wss() {
         "agent.create",
         json!({
             "workspaceId": ws_id,
-            "specialistId": "coordinator",
+            "specialistId": "planning-alias",
             "model": "opus",
             "provider": "auggie"
         }),
@@ -491,47 +508,58 @@ async fn specialist_alias_resolves_and_persists_canonical_id_over_wss() {
     .await;
     let agent_id = created["agent"]["id"].as_str().expect("agent id");
     assert_eq!(
-        created["agent"]["metadata"]["specialist"], "spec-writer",
+        created["agent"]["metadata"]["specialist"], "custom-planner",
         "alias create persists the canonical id, not the alias"
     );
-    assert_eq!(created["agent"]["name"], "Coordinator");
+    assert_eq!(created["agent"]["name"], "Custom planner");
 
     // agent.get round-trips the canonical id from the persisted row.
     let get_res = wss_rpc(&mut ws, 4, "agent.get", json!({ "agentId": agent_id })).await;
     assert_eq!(
-        get_res["agent"]["metadata"]["specialist"], "spec-writer",
+        get_res["agent"]["metadata"]["specialist"], "custom-planner",
         "persisted session carries the canonical id"
     );
 
-    // An UNKNOWN specialist id is rejected with `-32602` naming the id and
-    // the known catalog ids (monorepo#3497) — no session is created.
-    let rejected = wss_rpc_raw(
-        &mut ws,
-        5,
-        "agent.create",
-        json!({
-            "workspaceId": ws_id,
-            "specialistId": "no-such-specialist",
-            "model": "opus",
-            "provider": "auggie"
-        }),
-    )
-    .await;
-    assert_eq!(
-        rejected["error"]["code"], -32602,
-        "unknown specialist rejects with invalid-params: {rejected}"
-    );
-    let msg = rejected["error"]["message"]
-        .as_str()
-        .expect("error message");
-    assert!(
-        msg.contains("unknown specialist: no-such-specialist"),
-        "error names the id: {msg}"
-    );
-    assert!(
-        msg.contains("known specialists:") && msg.contains("spec-writer"),
-        "error lists the known ids: {msg}"
-    );
+    // Removed bundled choices cannot create new sessions.
+    for removed in [
+        "spec-writer",
+        "coordinator",
+        "lead",
+        "implementor",
+        "verifier",
+        "developer-legacy",
+        "coordinator-legacy",
+        "implementor-legacy",
+        "verifier-legacy",
+    ] {
+        let rejected = wss_rpc_raw(
+            &mut ws,
+            5,
+            "agent.create",
+            json!({
+                "workspaceId": ws_id,
+                "specialistId": removed,
+                "model": "opus",
+                "provider": "auggie"
+            }),
+        )
+        .await;
+        assert_eq!(
+            rejected["error"]["code"], -32602,
+            "unknown specialist rejects with invalid-params: {rejected}"
+        );
+        let msg = rejected["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(
+            msg.contains(&format!("unknown specialist: {removed}")),
+            "error names the id: {msg}"
+        );
+        assert!(
+            msg.contains("known specialists:") && msg.contains("developer"),
+            "error lists the known ids: {msg}"
+        );
+    }
 
     drop(daemon);
 }
@@ -610,7 +638,7 @@ async fn specialist_hidden_round_trips_over_wss() {
 }
 
 /// WSS e2e for the embedded bundled catalog: with an empty user tier and no
-/// bundled-dir override, `specialist.list` over WSS returns exactly the eight
+/// bundled-dir override, `specialist.list` over WSS returns exactly the
 /// catalog-visible embedded reference specialists. Retired Ralph stays directly
 /// resolvable for pinned v1 sessions, while `pr-shepherd` remains gone.
 #[tokio::test]
@@ -653,14 +681,13 @@ async fn embedded_bundled_catalog_over_wss() {
         [
             "chief-of-staff",
             "developer",
-            "implementor",
+            "maintenance-coordinator",
             "pr-reviewer",
-            "spec-writer",
+            "product-manager",
             "ui-designer",
-            "verifier",
             "vulnerability-scanner",
         ],
-        "bundled catalog over WSS is exactly the eight catalog-visible embedded ids"
+        "bundled catalog over WSS contains only the current specialists"
     );
     assert!(!ids.contains(&"ralph"), "retired Ralph is not cataloged");
     for spec in specs {
@@ -687,7 +714,24 @@ async fn embedded_bundled_catalog_over_wss() {
         .as_str()
         .is_some_and(|body| body.starts_with("## Vulnerability Scanner\n")));
 
-    let ralph = wss_rpc(&mut ws, 4, "specialist.get", json!({ "id": "ralph" })).await;
+    let product_manager = wss_rpc(
+        &mut ws,
+        4,
+        "specialist.get",
+        json!({ "id": "product-manager" }),
+    )
+    .await;
+    let product_manager = &product_manager["specialist"];
+    assert_eq!(product_manager["name"], "Product Manager");
+    assert_eq!(product_manager["source"], "bundled");
+    assert_eq!(product_manager["icon"], "coordinator");
+    assert!(product_manager.get("codingAgent").is_none());
+    assert!(product_manager.get("model").is_none());
+    assert!(product_manager["prompt"]
+        .as_str()
+        .is_some_and(|body| body.starts_with("## Product Manager\n")));
+
+    let ralph = wss_rpc(&mut ws, 5, "specialist.get", json!({ "id": "ralph" })).await;
     assert_eq!(ralph["specialist"]["source"], "bundled");
     assert_eq!(ralph["specialist"]["hidden"], true);
     assert_eq!(ralph["specialist"]["agentType"], "ralph-loop");
@@ -917,6 +961,108 @@ async fn specialist_config_scalars_inherit_over_wss() {
     assert!(
         omega.get("model").is_none(),
         "explicit empty model clears in specialist.list over WSS"
+    );
+
+    drop(daemon);
+}
+
+/// WSS e2e for the `bundled` baseline (PROTOCOL §5.11): a user-tier override
+/// of a base-tier id carries the base definition's content fields on
+/// `specialist.get` and `specialist.list`, without the model pin; base-tier
+/// rows and user specialists with no base definition carry none.
+#[tokio::test]
+async fn specialist_bundled_baseline_over_wss() {
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let socket = data_dir.join("intentd.sock");
+
+    let bundled_dir = data_dir.join("bundled-specialists");
+    std::fs::create_dir_all(&bundled_dir).expect("mkdir bundled dir");
+    std::fs::write(
+        bundled_dir.join("zeta.md"),
+        "---\nname: \"Zeta\"\ndescription: \"Bundled\"\nmodel: \"opus\"\nroleReminder: \"Bundled reminder.\"\nreasoningEffort: \"high\"\nmodelOptions: [{\"model\":\"opus\",\"hint\":\"deep\"}]\n---\n\nBundled body.",
+    )
+    .expect("write bundled zeta");
+    std::fs::write(
+        bundled_dir.join("kappa.md"),
+        "---\nname: \"Kappa\"\ndescription: \"Bundled only\"\n---\n\nKappa body.",
+    )
+    .expect("write bundled kappa");
+
+    let specialists_dir = data_dir.join(".intent").join("specialists");
+    std::fs::create_dir_all(&specialists_dir).expect("mkdir specialists dir");
+    std::fs::write(
+        specialists_dir.join("zeta.md"),
+        "---\nname: \"Zeta\"\ndescription: \"User override\"\nmodel: \"sonnet\"\n---\n\nUser body.",
+    )
+    .expect("write user zeta");
+    std::fs::write(
+        specialists_dir.join("solo.md"),
+        "---\nname: \"Solo\"\ndescription: \"Custom\"\n---\n\nSolo body.",
+    )
+    .expect("write user solo");
+
+    let bundled_dir_str = bundled_dir
+        .to_str()
+        .expect("bundled dir to str")
+        .to_string();
+    let env: [(&str, &str); 3] = [
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("HOME", data_dir.to_str().expect("data_dir to str")),
+        ("INTENTD_BUNDLED_SPECIALISTS_DIR", &bundled_dir_str),
+    ];
+    let daemon = Daemon {
+        child: spawn_serve(&data_dir, "both", &env),
+        _data_dir: data_dir_guard,
+    };
+    assert!(await_uds(&socket).await, "daemon did not boot");
+
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fp = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let mut ws = connect_ws(port, client_config(&fp)).await;
+
+    let expected = json!({
+        "name": "Zeta",
+        "description": "Bundled",
+        "behaviorPrompt": "Bundled body.",
+        "roleReminder": "Bundled reminder.",
+        "reasoningEffort": "high",
+        "modelOptions": [{ "model": "opus", "hint": "deep" }],
+    });
+
+    let got = wss_rpc(&mut ws, 2, "specialist.get", json!({ "id": "zeta" })).await;
+    assert_eq!(got["specialist"]["source"], "user", "user tier wins");
+    assert_eq!(got["specialist"]["behaviorPrompt"], "User body.");
+    assert_eq!(
+        got["specialist"]["bundled"], expected,
+        "specialist.get carries the base definition's content as `bundled`"
+    );
+
+    let list = wss_rpc(&mut ws, 3, "specialist.list", json!({})).await;
+    let specs = list["specialists"].as_array().expect("specialists array");
+    let row = |id: &str| {
+        specs
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap_or_else(|| panic!("{id} listed"))
+    };
+    assert_eq!(
+        row("zeta")["bundled"],
+        expected,
+        "specialist.list carries the same baseline"
+    );
+    assert!(
+        row("kappa").get("bundled").is_none(),
+        "a base-tier row carries no baseline"
+    );
+    assert!(
+        row("solo").get("bundled").is_none(),
+        "a user specialist with no base definition carries no baseline"
     );
 
     drop(daemon);
@@ -1261,54 +1407,14 @@ async fn specialist_picker_metadata_round_trips_over_wss() {
 }
 
 fn workspace_seed(id: &intent_core::WorkspaceId) -> intent_core::Workspace {
-    use intent_core::{now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus};
+    use intent_core::{now_iso, Workspace};
     let ts = now_iso();
     Workspace {
         id: id.clone(),
         title: "WSS-E2E".to_string(),
         branch: "main".to_string(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }

@@ -144,6 +144,7 @@ fn launch_with_handshake(dir: &Path, gate: &Path, advertised: bool) -> (GuardedC
     (GuardedChild::spawn(&mut command).unwrap(), port)
 }
 
+#[track_caller]
 fn startup_client_config(dir: &Path) -> Arc<ClientConfig> {
     let intent_transport::CertStatus::Valid { fingerprint } = intent_transport::inspect_cert(dir)
     else {
@@ -236,7 +237,7 @@ async fn protected_preparation_and_fresh_handoff_preserve_lazy_backlog() {
     let hello = call(
         &mut ws,
         "client.hello",
-        json!({"clientId":"must-not-persist","name":"pending client"}),
+        json!({"clientId":"must-not-persist","name":"pending client","capabilities":{"browserExec":true,"desktopControl":1}}),
     )
     .await;
     assert_eq!(hello["error"]["data"]["code"], "daemon-not-ready");
@@ -260,6 +261,10 @@ async fn protected_preparation_and_fresh_handoff_preserve_lazy_backlog() {
         "workspace.list",
         "note.add",
         "events.subscribe",
+        "desktop.getState",
+        "desktop.respondPermission",
+        "desktop.setPermission",
+        "desktop.revoke",
         "principal.me",
         "system.shutdown",
         "unknown",
@@ -313,6 +318,14 @@ async fn protected_preparation_and_fresh_handoff_preserve_lazy_backlog() {
             .await
             .unwrap(),
         0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM settings WHERE key GLOB 'desktop.v1/*'")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        0,
+        "bootstrap desktop requests cannot create consent or session state"
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT rev FROM note WHERE id='spec'")
@@ -388,12 +401,16 @@ async fn protected_preparation_and_fresh_handoff_preserve_lazy_backlog() {
     let hello = call(
         &mut ready,
         "client.hello",
-        json!({"clientId":"now-ready","name":"ready client"}),
+        json!({"clientId":"now-ready","name":"ready client","capabilities":{"browserExec":true,"desktopControl":1}}),
     )
     .await;
     assert_eq!(
         hello["result"]["server"]["capabilities"]["startupStatus"], 1,
         "{hello}"
+    );
+    assert_eq!(
+        hello["result"]["server"]["capabilities"]["desktopControl"],
+        1
     );
     assert_eq!(
         call(&mut ready, "unknown", json!({})).await["error"]["code"],
@@ -782,7 +799,9 @@ async fn frozen_sitter_preserves_new_daemon_startup() {
     ]);
     let mut child = GuardedChild::spawn(&mut command).unwrap();
     assert!(child
-        .wait_with_timeout(Duration::from_millis(millis * 4) + Duration::from_secs(90))
+        .wait_with_timeout(intentd_test_support::test_timeout(
+            Duration::from_millis(millis * 4) + Duration::from_secs(90),
+        ))
         .unwrap()
         .unwrap()
         .success());

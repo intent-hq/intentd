@@ -2,6 +2,2452 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.252] - 2026-11-19
+
+### 📚 Documentation
+
+- Note Intent OS in-app web links in the app guide ([#3541](https://github.com/intent-hq/intentd/pull/3541))
+
+
+## [0.11.251] - 2026-11-19
+
+### 🐛 Bug Fixes
+
+- *(store)* Share per-tenant process state across Postgres opens ([#3533](https://github.com/intent-hq/intentd/pull/3533))
+- *(store)* Stop one tenant's writers from starving the shared Postgres pool ([#3531](https://github.com/intent-hq/intentd/pull/3531))
+
+### 📚 Documentation
+
+- Describe the recent-agent switcher in the assistant app guide ([#3538](https://github.com/intent-hq/intentd/pull/3538))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(deps)* Inherit internal crates from workspace dependencies ([#3534](https://github.com/intent-hq/intentd/pull/3534))
+
+
+## [0.11.250] - 2026-11-19
+
+### 🐛 Bug Fixes
+
+- *(clone)* Run clone and repo-cache git with English messages ([#3528](https://github.com/intent-hq/intentd/pull/3528))
+
+### 📚 Documentation
+
+- *(guide)* Describe the hidden single-machine rail ([#3532](https://github.com/intent-hq/intentd/pull/3532))
+
+### 🧪 Testing
+
+- *(store)* Find Postgres SQL by use and make the parsed tenant rule the only one ([#3527](https://github.com/intent-hq/intentd/pull/3527))
+- *(store)* Add a concurrency suite for the Postgres tenant writer lock ([#3529](https://github.com/intent-hq/intentd/pull/3529))
+
+
+## [0.11.249] - 2026-11-19
+
+### 🚀 Features
+
+- *(clone)* Stream git download counters on receiving progress frames ([#3521](https://github.com/intent-hq/intentd/pull/3521))
+- *(homes)* Report a workspace home's opening as home.setup ([#3525](https://github.com/intent-hq/intentd/pull/3525))
+
+### 🧪 Testing
+
+- *(profiles)* Keep local and machine profile launches in step ([#3524](https://github.com/intent-hq/intentd/pull/3524))
+
+
+## [0.11.248] - 2026-11-19
+
+### 🔧 Refactor
+
+- *(store)* Compile the raw SQLite pools only for tests ([#3522](https://github.com/intent-hq/intentd/pull/3522))
+
+### 📚 Documentation
+
+- *(guide)* Point agent settings to the Agent defaults Advanced section ([#3523](https://github.com/intent-hq/intentd/pull/3523))
+
+
+## [0.11.247] - 2026-11-18
+
+### 📚 Documentation
+
+- Mark font picker search as released ([#3520](https://github.com/intent-hq/intentd/pull/3520))
+- Align inline visual guidance with controls ([#3517](https://github.com/intent-hq/intentd/pull/3517))
+
+
+## [0.11.246] - 2026-11-18
+
+### 📚 Documentation
+
+- Describe settings font picker search ([#3516](https://github.com/intent-hq/intentd/pull/3516))
+
+
+## [0.11.245] - 2026-11-18
+
+### 🚀 Features
+
+- *(store)* Port workspace and agent delete cascades and the last workspace writers to Postgres ([#3512](https://github.com/intent-hq/intentd/pull/3512))
+
+
+## [0.11.244] - 2026-11-18
+
+### 🚀 Features
+
+- *(profiles)* Sign Codex in with a profile's CODEX_API_KEY ([#3509](https://github.com/intent-hq/intentd/pull/3509))
+
+### 🧪 Testing
+
+- *(store)* Check the Postgres tenant rule on parsed SQL ([#3510](https://github.com/intent-hq/intentd/pull/3510))
+
+
+## [0.11.243] - 2026-11-18
+
+### 🚀 Features
+
+- *(store)* Port workspace home stop, rebuild, move and archive store methods to Postgres ([#3505](https://github.com/intent-hq/intentd/pull/3505))
+- *(store)* Port repository lifecycle, authority, selection, known repo and transfer store methods to Postgres ([#3508](https://github.com/intent-hq/intentd/pull/3508))
+- *(store)* Port attachment, diff and tracked change store methods to Postgres ([#3506](https://github.com/intent-hq/intentd/pull/3506))
+- *(store)* Port subscription projections and migration status to Postgres, mark SQLite-only maintenance methods ([#3507](https://github.com/intent-hq/intentd/pull/3507))
+
+### 🐛 Bug Fixes
+
+- *(services)* Start unsloth from its studio dir and surface the root cause ([#3499](https://github.com/intent-hq/intentd/pull/3499))
+
+### 📚 Documentation
+
+- *(guide)* Move the machine rail out of Labs and note tool activity collapse default ([#3501](https://github.com/intent-hq/intentd/pull/3501))
+
+
+## [0.11.242] - 2026-11-18
+
+### 🚀 Features
+
+- *(store)* Port event and event subscription store methods to Postgres ([#3493](https://github.com/intent-hq/intentd/pull/3493))
+
+
+## [0.11.241] - 2026-11-18
+
+### 🚀 Features
+
+- *(store)* Port client, idempotency, MCP OAuth and presence focus store methods to Postgres ([#3494](https://github.com/intent-hq/intentd/pull/3494))
+
+### 📚 Documentation
+
+- Agent Install and Log in buttons have shipped; note drawer sign-in links ([#3488](https://github.com/intent-hq/intentd/pull/3488))
+
+### 🧪 Testing
+
+- *(store)* Check tables written right before a closing parenthesis ([#3498](https://github.com/intent-hq/intentd/pull/3498))
+
+
+## [0.11.240] - 2026-11-18
+
+### 🚀 Features
+
+- *(store)* Port usage and metrics store methods to Postgres ([#3485](https://github.com/intent-hq/intentd/pull/3485))
+- *(store)* Port the PR monitor store methods to Postgres ([#3486](https://github.com/intent-hq/intentd/pull/3486))
+- *(store)* Port completion watch, delegation group and stop redelivery store methods to Postgres ([#3487](https://github.com/intent-hq/intentd/pull/3487))
+- *(store)* Port owner_queue_permit to Postgres ([#3489](https://github.com/intent-hq/intentd/pull/3489))
+- *(store)* Port desktop and browser tab store methods to Postgres ([#3490](https://github.com/intent-hq/intentd/pull/3490))
+
+### 🐛 Bug Fixes
+
+- Start after an unclean shutdown whose pidfile pid was reused ([#3482](https://github.com/intent-hq/intentd/pull/3482))
+- *(harness)* Harness 3.14 asks for the workspace title through workspace_api ([#3491](https://github.com/intent-hq/intentd/pull/3491))
+
+### 📚 Documentation
+
+- *(guide)* Note the notch dock and machine rail are on by default ([#3492](https://github.com/intent-hq/intentd/pull/3492))
+- Drop desktop Browser access from the assistant app guide ([#3497](https://github.com/intent-hq/intentd/pull/3497))
+
+
+## [0.11.239] - 2026-11-18
+
+### 🚀 Features
+
+- *(cloud)* Agent37 cloud machine provider ([#3477](https://github.com/intent-hq/intentd/pull/3477))
+
+### 🔧 Refactor
+
+- *(store)* Split the Postgres pending-methods list per module ([#3481](https://github.com/intent-hq/intentd/pull/3481))
+
+
+## [0.11.238] - 2026-11-17
+
+### 🚀 Features
+
+- *(store)* Port principal and host membership store methods to Postgres ([#3476](https://github.com/intent-hq/intentd/pull/3476))
+- *(store)* Port workspaces_with_active_hooks_or_script_monitors to Postgres ([#3479](https://github.com/intent-hq/intentd/pull/3479))
+
+
+## [0.11.237] - 2026-11-17
+
+### 🚀 Features
+
+- *(store)* Port node assignment, checkpoint and remote agent store methods to Postgres ([#3472](https://github.com/intent-hq/intentd/pull/3472))
+- *(store)* Port agent transcript store methods to Postgres ([#3473](https://github.com/intent-hq/intentd/pull/3473))
+- *(store)* Port hook store methods to Postgres ([#3474](https://github.com/intent-hq/intentd/pull/3474))
+- *(store)* Port script monitor and notification store methods to Postgres ([#3475](https://github.com/intent-hq/intentd/pull/3475))
+
+### 🐛 Bug Fixes
+
+- *(executor)* Push the machine report when a background refresh changes it ([#3471](https://github.com/intent-hq/intentd/pull/3471))
+
+
+## [0.11.236] - 2026-11-17
+
+### 🚀 Features
+
+- *(store)* Port node and executor store methods to Postgres ([#3463](https://github.com/intent-hq/intentd/pull/3463))
+- *(store)* Port script store methods to Postgres ([#3464](https://github.com/intent-hq/intentd/pull/3464))
+
+### 🐛 Bug Fixes
+
+- *(nodes)* Report an exec on a missing Northflank service as not found ([#3468](https://github.com/intent-hq/intentd/pull/3468))
+
+### 📚 Documentation
+
+- *(guide)* Describe frame windows in the machine rail Labs note ([#3430](https://github.com/intent-hq/intentd/pull/3430))
+- Match the trimmed iPhone share sheet in the app guide ([#3446](https://github.com/intent-hq/intentd/pull/3446))
+
+### 🧪 Testing
+
+- *(store)* Tenant-leak trap and decoy coverage check for Postgres parity tests ([#3461](https://github.com/intent-hq/intentd/pull/3461))
+- *(e2e)* Wait for the archived home's E2B delete ([#3467](https://github.com/intent-hq/intentd/pull/3467))
+- *(northflank)* Hold the fakes to a recording of the real API ([#3465](https://github.com/intent-hq/intentd/pull/3465))
+
+
+## [0.11.235] - 2026-11-17
+
+### 🚀 Features
+
+- *(store)* Port discussion store methods to Postgres ([#3455](https://github.com/intent-hq/intentd/pull/3455))
+- *(store)* Port agent message store methods to Postgres ([#3456](https://github.com/intent-hq/intentd/pull/3456))
+- *(store)* Port agent session store methods to Postgres ([#3457](https://github.com/intent-hq/intentd/pull/3457))
+
+### 🐛 Bug Fixes
+
+- *(skills)* Rescan workspaces only when the user-tier catalog changes ([#3454](https://github.com/intent-hq/intentd/pull/3454))
+- *(specialists)* Recheck workspaces only when the user-tier set changes ([#3462](https://github.com/intent-hq/intentd/pull/3462))
+
+### 📚 Documentation
+
+- *(guide)* Describe onboarding on an orchestrator ([#3460](https://github.com/intent-hq/intentd/pull/3460))
+
+
+## [0.11.234] - 2026-11-17
+
+### 🐛 Bug Fixes
+
+- Bump Codex ACP fallback to v2.7.0 ([#3458](https://github.com/intent-hq/intentd/pull/3458))
+
+
+## [0.11.233] - 2026-11-17
+
+### 🚀 Features
+
+- *(store)* Port workspace store methods to Postgres ([#3442](https://github.com/intent-hq/intentd/pull/3442))
+- *(store)* Port note, comment and draft store methods to Postgres ([#3445](https://github.com/intent-hq/intentd/pull/3445))
+- *(browser)* Document trusted input actions for agents ([#3437](https://github.com/intent-hq/intentd/pull/3437))
+
+### 🐛 Bug Fixes
+
+- *(store)* Connect to and migrate on PlanetScale Neki ([#3449](https://github.com/intent-hq/intentd/pull/3449))
+- *(events)* Drop read-access events in the shared watch hub ([#3451](https://github.com/intent-hq/intentd/pull/3451))
+- *(nodes)* Raise the Northflank disk minimum to 6 GiB ([#3448](https://github.com/intent-hq/intentd/pull/3448))
+- *(remote)* A final stop ends the turn in flight as stopped ([#3452](https://github.com/intent-hq/intentd/pull/3452))
+
+### 📚 Documentation
+
+- Describe installed Intent invitation routing ([#3441](https://github.com/intent-hq/intentd/pull/3441))
+- Describe onboarding Install and Log in buttons in the app guide ([#3453](https://github.com/intent-hq/intentd/pull/3453))
+
+### 🧪 Testing
+
+- *(store)* Run store tests on both backends; per-tenant Postgres writer lock ([#3440](https://github.com/intent-hq/intentd/pull/3440))
+
+
+## [0.11.232] - 2026-11-17
+
+### 🚀 Features
+
+- *(store)* Tenant-scoped Postgres backend behind the postgres feature ([#3428](https://github.com/intent-hq/intentd/pull/3428))
+- *(push)* Publish workspace activity to the push relay ([#3323](https://github.com/intent-hq/intentd/pull/3323))
+
+### 🐛 Bug Fixes
+
+- *(northflank)* Ask for no terminal so the home setup is detected ([#3434](https://github.com/intent-hq/intentd/pull/3434))
+- *(northflank)* Find machines by tag again and clean up the live test ([#3443](https://github.com/intent-hq/intentd/pull/3443))
+
+### 📚 Documentation
+
+- Describe sharing and joining workspaces on iPhone in the app guide ([#3436](https://github.com/intent-hq/intentd/pull/3436))
+- Clarify device rail recovery and app-wide notices ([#3439](https://github.com/intent-hq/intentd/pull/3439))
+- Explain live experimental Notch dock updates ([#3438](https://github.com/intent-hq/intentd/pull/3438))
+- *(diagrams)* Explain automatic flowchart layout and routing ([#3435](https://github.com/intent-hq/intentd/pull/3435))
+
+
+## [0.11.231] - 2026-11-16
+
+### 📚 Documentation
+
+- Explain the Labs tab group color picker ([#3432](https://github.com/intent-hq/intentd/pull/3432))
+
+
+## [0.11.230] - 2026-11-16
+
+### 🐛 Bug Fixes
+
+- *(remote)* An orchestrator leaves the backends that used it ([#3429](https://github.com/intent-hq/intentd/pull/3429))
+
+
+## [0.11.229] - 2026-11-16
+
+### 🚀 Features
+
+- *(store)* Multi-tenant Postgres baseline schema ([#3424](https://github.com/intent-hq/intentd/pull/3424))
+
+
+## [0.11.228] - 2026-11-16
+
+### 🐛 Bug Fixes
+
+- *(node-git)* Never leave a half-made checkout cache behind a cancelled launch ([#3425](https://github.com/intent-hq/intentd/pull/3425))
+
+### 🔧 Refactor
+
+- *(store)* Put Store in front of a SQLite backend ([#3422](https://github.com/intent-hq/intentd/pull/3422))
+
+
+## [0.11.227] - 2026-11-16
+
+### 🐛 Bug Fixes
+
+- *(remote)* Redial a cloud sandbox quickly right after it resumes ([#3418](https://github.com/intent-hq/intentd/pull/3418))
+- *(agent)* Tell the model a message preemption was not the user ([#3416](https://github.com/intent-hq/intentd/pull/3416))
+- *(pr-monitor)* Route parents to sub-agent reports instead of PR polling ([#3413](https://github.com/intent-hq/intentd/pull/3413))
+
+### 🔧 Refactor
+
+- *(store)* Keep production SQL inside intent-store ([#3420](https://github.com/intent-hq/intentd/pull/3420))
+
+### ⚡ Performance
+
+- *(northflank)* Faster readiness after the container runs ([#3419](https://github.com/intent-hq/intentd/pull/3419))
+
+
+## [0.11.226] - 2026-11-16
+
+### 🚀 Features
+
+- *(remote)* Run gitRootId calls on a workspace home ([#3409](https://github.com/intent-hq/intentd/pull/3409))
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Keep workspaces with an active monitor off the settled tier ([#3415](https://github.com/intent-hq/intentd/pull/3415))
+
+### 🧪 Testing
+
+- *(e2e)* Share one submodule source-repo fixture ([#3412](https://github.com/intent-hq/intentd/pull/3412))
+
+
+## [0.11.225] - 2026-11-16
+
+### 🚀 Features
+
+- Installer orchestrator choice ([#3408](https://github.com/intent-hq/intentd/pull/3408))
+- Homes follow orchestrator mode ([#3407](https://github.com/intent-hq/intentd/pull/3407))
+
+### 📚 Documentation
+
+- *(guide)* Note Run and file errors while a workspace home is away ([#3406](https://github.com/intent-hq/intentd/pull/3406))
+
+
+## [0.11.224] - 2026-11-16
+
+### 🚀 Features
+
+- *(remote)* Move a workspace's home to a cloud entry or an agent's sandbox ([#3403](https://github.com/intent-hq/intentd/pull/3403))
+- *(nodes)* Remote sub-agents fetch submodule repositories through the backend ([#3399](https://github.com/intent-hq/intentd/pull/3399))
+
+### 🐛 Bug Fixes
+
+- Split router dispatch into per-namespace functions ([#3401](https://github.com/intent-hq/intentd/pull/3401))
+
+### ⚙️ Miscellaneous Tasks
+
+- Drop caller-binding markers on test-only spawns ([#3404](https://github.com/intent-hq/intentd/pull/3404))
+
+
+## [0.11.223] - 2026-11-16
+
+### 🧪 Testing
+
+- Run the caller-binding check as a source lint ([#3398](https://github.com/intent-hq/intentd/pull/3398))
+
+
+## [0.11.222] - 2026-11-15
+
+### 🚀 Features
+
+- *(remote)* Rebuild a cloud home whose sandbox was deleted while paused ([#3397](https://github.com/intent-hq/intentd/pull/3397))
+
+
+## [0.11.221] - 2026-11-15
+
+### 🚀 Features
+
+- *(remote)* A cloud home's sandbox is co-owned by its workspace ([#3395](https://github.com/intent-hq/intentd/pull/3395))
+
+
+## [0.11.220] - 2026-11-15
+
+### 🚀 Features
+
+- *(remote)* A cloud entry can be a workspace home that starts lazily ([#3393](https://github.com/intent-hq/intentd/pull/3393))
+
+### 🐛 Bug Fixes
+
+- *(services)* Order retirement gate, turn-start gate, archive fence ([#3391](https://github.com/intent-hq/intentd/pull/3391))
+
+
+## [0.11.219] - 2026-11-15
+
+### 🔧 Refactor
+
+- *(services)* One per-agent resource registry for lifecycle cleanup ([#3390](https://github.com/intent-hq/intentd/pull/3390))
+
+
+## [0.11.218] - 2026-11-15
+
+### 📚 Documentation
+
+- *(assistant-guide)* Describe workspace homes on an orchestrator ([#3376](https://github.com/intent-hq/intentd/pull/3376))
+
+
+## [0.11.217] - 2026-11-15
+
+### 🚀 Features
+
+- Move a workspace's home with workspace.setHome ([#3385](https://github.com/intent-hq/intentd/pull/3385))
+- Relaunch a home's sharing agents isolated after a move ([#3386](https://github.com/intent-hq/intentd/pull/3386))
+
+### 🐛 Bug Fixes
+
+- Remove agent temp folders on retire and workspace archive ([#3384](https://github.com/intent-hq/intentd/pull/3384))
+
+
+## [0.11.216] - 2026-11-15
+
+### 🚀 Features
+
+- Durable home final stop on archive, delete and move ([#3379](https://github.com/intent-hq/intentd/pull/3379))
+
+
+## [0.11.215] - 2026-11-15
+
+### 🐛 Bug Fixes
+
+- A home's autoStart runs once per checkout across restarts ([#3368](https://github.com/intent-hq/intentd/pull/3368))
+- *(linux)* Confirm probe cleanup without proc children ([#3382](https://github.com/intent-hq/intentd/pull/3382))
+
+
+## [0.11.214] - 2026-11-14
+
+### 🚀 Features
+
+- Detach a home whose machine's link stays down, and warn on failing backups ([#3377](https://github.com/intent-hq/intentd/pull/3377))
+
+
+## [0.11.213] - 2026-11-14
+
+### 🚀 Features
+
+- Relay a home's file and git events to the orchestrator's clients ([#3373](https://github.com/intent-hq/intentd/pull/3373))
+
+
+## [0.11.212] - 2026-11-14
+
+### 🚀 Features
+
+- Run host.exec and host.execStream on the workspace home ([#3371](https://github.com/intent-hq/intentd/pull/3371))
+
+### 🐛 Bug Fixes
+
+- *(installed-cli)* Keep a reported version when probe cleanup is unconfirmed ([#3374](https://github.com/intent-hq/intentd/pull/3374))
+- *(settings)* Run boot settings migrations as one tested chain ([#3372](https://github.com/intent-hq/intentd/pull/3372))
+
+
+## [0.11.211] - 2026-11-14
+
+### 🐛 Bug Fixes
+
+- Search.cancel ends a search running on the workspace's home ([#3370](https://github.com/intent-hq/intentd/pull/3370))
+
+
+## [0.11.210] - 2026-11-14
+
+### 🚀 Features
+
+- Route a home workspace's files and git to its machine ([#3363](https://github.com/intent-hq/intentd/pull/3363))
+
+
+## [0.11.209] - 2026-11-14
+
+### 🚀 Features
+
+- Answer home calls on the machine (nodeProtocol 19) ([#3360](https://github.com/intent-hq/intentd/pull/3360))
+
+### 📚 Documentation
+
+- *(guide)* Describe Delete for local folders in the Home sidebar ([#3362](https://github.com/intent-hq/intentd/pull/3362))
+
+
+## [0.11.208] - 2026-11-14
+
+### 🚀 Features
+
+- Run home runs of saved scripts and autoStart on the workspace home ([#3361](https://github.com/intent-hq/intentd/pull/3361))
+
+
+## [0.11.207] - 2026-11-14
+
+### 🔧 Refactor
+
+- *(settings)* Retire the shared quick action model and effort ([#3349](https://github.com/intent-hq/intentd/pull/3349))
+
+### 📚 Documentation
+
+- Describe shipped invitation dialog behavior ([#3354](https://github.com/intent-hq/intentd/pull/3354))
+- *(guide)* Needs Node.js on machine rows ([#3347](https://github.com/intent-hq/intentd/pull/3347))
+
+
+## [0.11.206] - 2026-11-13
+
+### 📚 Documentation
+
+- Explain browser errors shown in the preview ([#3356](https://github.com/intent-hq/intentd/pull/3356))
+
+
+## [0.11.205] - 2026-11-13
+
+### 📚 Documentation
+
+- Explain machine rail device icon recovery ([#3350](https://github.com/intent-hq/intentd/pull/3350))
+- Clarify supported workspace image links ([#3353](https://github.com/intent-hq/intentd/pull/3353))
+- Explain recovery when inline visuals cannot start ([#3352](https://github.com/intent-hq/intentd/pull/3352))
+
+
+## [0.11.204] - 2026-11-13
+
+### 🚀 Features
+
+- Terminals on the workspace home, machine side ([#3342](https://github.com/intent-hq/intentd/pull/3342))
+- Terminals on the workspace home, orchestrator side ([#3343](https://github.com/intent-hq/intentd/pull/3343))
+
+### 🐛 Bug Fixes
+
+- Log the redrive after a disk restart at info, not warn ([#3346](https://github.com/intent-hq/intentd/pull/3346))
+
+### 📚 Documentation
+
+- *(guide)* Machine rows show status, platform and providers ([#3345](https://github.com/intent-hq/intentd/pull/3345))
+
+
+## [0.11.203] - 2026-11-13
+
+### 📚 Documentation
+
+- *(guide)* Describe per-action quick action model pickers ([#3340](https://github.com/intent-hq/intentd/pull/3340))
+
+
+## [0.11.202] - 2026-11-13
+
+### 🚀 Features
+
+- Agents share the workspace's home checkout ([#3337](https://github.com/intent-hq/intentd/pull/3337))
+
+### 📚 Documentation
+
+- *(guide)* Note voice transcription retries ([#3334](https://github.com/intent-hq/intentd/pull/3334))
+- *(guide)* Idle remote machine rows show their providers ([#3338](https://github.com/intent-hq/intentd/pull/3338))
+
+
+## [0.11.201] - 2026-11-13
+
+### 🚀 Features
+
+- Workspace homes on the orchestrator ([#3331](https://github.com/intent-hq/intentd/pull/3331))
+
+### 🐛 Bug Fixes
+
+- *(session-import)* Keep partial listings and reuse them across calls ([#3333](https://github.com/intent-hq/intentd/pull/3333))
+- Keep the conversation, idle timer and fast relaunch after a Northflank disk resume ([#3336](https://github.com/intent-hq/intentd/pull/3336))
+
+### 📚 Documentation
+
+- *(guide)* Say the model picker waits for a cloud machine's next start ([#3335](https://github.com/intent-hq/intentd/pull/3335))
+
+
+## [0.11.200] - 2026-11-13
+
+### 📚 Documentation
+
+- *(guide)* Ordered machine list shows status badges only for exceptions ([#3325](https://github.com/intent-hq/intentd/pull/3325))
+
+
+## [0.11.199] - 2026-11-13
+
+### 🚀 Features
+
+- Workspace home checkouts on the machine (nodeProtocol 19) ([#3314](https://github.com/intent-hq/intentd/pull/3314))
+
+### 📚 Documentation
+
+- *(guide)* Import a session from the codebase selector ([#3329](https://github.com/intent-hq/intentd/pull/3329))
+- *(guide)* SSH setup pairs computers that already run intentd ([#3324](https://github.com/intent-hq/intentd/pull/3324))
+- *(guide)* Start on offers First available machine on an orchestrator ([#3313](https://github.com/intent-hq/intentd/pull/3313))
+
+
+## [0.11.198] - 2026-11-13
+
+### 🚀 Features
+
+- *(agents)* List the git repository root of importable sessions ([#3326](https://github.com/intent-hq/intentd/pull/3326))
+
+### 📚 Documentation
+
+- Explain device and workspace number shortcuts ([#3327](https://github.com/intent-hq/intentd/pull/3327))
+
+
+## [0.11.197] - 2026-11-12
+
+### 📚 Documentation
+
+- *(browser)* Explain compact browser status controls ([#3321](https://github.com/intent-hq/intentd/pull/3321))
+
+
+## [0.11.196] - 2026-11-12
+
+### 📚 Documentation
+
+- *(assistant-guide)* Point Labs switches to Settings > Advanced ([#3319](https://github.com/intent-hq/intentd/pull/3319))
+
+
+## [0.11.195] - 2026-11-12
+
+### 🚀 Features
+
+- Orchestrator mode — a backend that runs no agents itself ([#3308](https://github.com/intent-hq/intentd/pull/3308))
+
+### 📚 Documentation
+
+- *(guide)* Add machine opens the Set up a new machine wizard ([#3311](https://github.com/intent-hq/intentd/pull/3311))
+
+
+## [0.11.194] - 2026-11-12
+
+### 🚀 Features
+
+- *(remote)* Ordered machine list for agent placement ([#3307](https://github.com/intent-hq/intentd/pull/3307))
+
+
+## [0.11.193] - 2026-11-12
+
+### 🚀 Features
+
+- *(install)* Pair option and link marker for the Add machine wizard ([#3304](https://github.com/intent-hq/intentd/pull/3304))
+
+### 🧪 Testing
+
+- Share an AgentSession default and lint full literals ([#3305](https://github.com/intent-hq/intentd/pull/3305))
+
+
+## [0.11.192] - 2026-11-12
+
+### 🚀 Features
+
+- *(permissions)* Send option kind and allow_always scope ([#3298](https://github.com/intent-hq/intentd/pull/3298))
+- *(agents)* Import existing provider sessions into a workspace ([#3293](https://github.com/intent-hq/intentd/pull/3293))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Keep the last known tailcat address when a bind omits it ([#3301](https://github.com/intent-hq/intentd/pull/3301))
+- *(store)* Size transfer plans without loading large values ([#3302](https://github.com/intent-hq/intentd/pull/3302))
+- *(remote)* Accept Northflank API tokens longer than 512 bytes ([#3300](https://github.com/intent-hq/intentd/pull/3300))
+
+
+## [0.11.191] - 2026-11-12
+
+### 📚 Documentation
+
+- Update panel move and Full width help ([#3297](https://github.com/intent-hq/intentd/pull/3297))
+
+
+## [0.11.190] - 2026-11-12
+
+### 🚀 Features
+
+- *(agents)* Per-chat permission policy and daemon-wide default ([#3289](https://github.com/intent-hq/intentd/pull/3289))
+
+
+## [0.11.189] - 2026-11-11
+
+### 🐛 Bug Fixes
+
+- *(quota)* A machine sign-in quota failure does not mark this backend's account ([#3288](https://github.com/intent-hq/intentd/pull/3288))
+
+### 📚 Documentation
+
+- *(app-guide)* Describe owner groups in the starting context ([#3287](https://github.com/intent-hq/intentd/pull/3287))
+
+
+## [0.11.188] - 2026-11-11
+
+### 🚀 Features
+
+- Run Northflank agents as an unprivileged user ([#3290](https://github.com/intent-hq/intentd/pull/3290))
+
+
+## [0.11.187] - 2026-11-11
+
+### 🚀 Features
+
+- Northflank cloud machines with disk-only resume ([#3283](https://github.com/intent-hq/intentd/pull/3283))
+
+### 🐛 Bug Fixes
+
+- *(quota)* Machine sign-in remote launches ignore this backend's quota mark ([#3285](https://github.com/intent-hq/intentd/pull/3285))
+
+### 📚 Documentation
+
+- Say a marked Default is always sent to remote machines ([#3282](https://github.com/intent-hq/intentd/pull/3282))
+
+
+## [0.11.186] - 2026-11-11
+
+### 📚 Documentation
+
+- *(guide)* Describe bulk transfer from Home ([#3280](https://github.com/intent-hq/intentd/pull/3280))
+
+
+## [0.11.185] - 2026-11-11
+
+### 🔧 Refactor
+
+- Put cloud machines behind a provider interface with E2B as its adapter ([#3279](https://github.com/intent-hq/intentd/pull/3279))
+
+
+## [0.11.184] - 2026-11-11
+
+### 🚀 Features
+
+- Stamp the proposer's placement on workspace proposals ([#3276](https://github.com/intent-hq/intentd/pull/3276))
+- Remote-compatible profiles as a saved choice, machine sign-in first, auto-pick ([#3272](https://github.com/intent-hq/intentd/pull/3272))
+
+### 🐛 Bug Fixes
+
+- *(breakdown)* Say which rule files a section includes; drop the specialist hint ([#3274](https://github.com/intent-hq/intentd/pull/3274))
+
+
+## [0.11.183] - 2026-11-11
+
+### 📚 Documentation
+
+- *(guide)* Describe Shift-click range selection on Home ([#3273](https://github.com/intent-hq/intentd/pull/3273))
+
+
+## [0.11.182] - 2026-11-11
+
+### 📚 Documentation
+
+- *(app-guide)* Describe starting context in the harness dialog ([#3268](https://github.com/intent-hq/intentd/pull/3268))
+- *(guide)* Describe Home multi-select and bulk workspace actions ([#3270](https://github.com/intent-hq/intentd/pull/3270))
+
+
+## [0.11.181] - 2026-11-11
+
+### 🚀 Features
+
+- Run Antigravity through agy acp ([#3267](https://github.com/intent-hq/intentd/pull/3267))
+
+
+## [0.11.180] - 2026-11-11
+
+### 🚀 Features
+
+- Let agents rename a titled workspace on explicit user request ([#3265](https://github.com/intent-hq/intentd/pull/3265))
+
+
+## [0.11.179] - 2026-11-11
+
+### ⚙️ Miscellaneous Tasks
+
+- *(deps)* Bump toon-format from 0.5.0 to 0.6.1 ([#3258](https://github.com/intent-hq/intentd/pull/3258))
+- Update Cargo.lock dependencies
+
+
+## [0.11.178] - 2026-11-10
+
+### 📚 Documentation
+
+- Clarify inline title editing ([#3262](https://github.com/intent-hq/intentd/pull/3262))
+
+
+## [0.11.177] - 2026-11-10
+
+### 🐛 Bug Fixes
+
+- *(proposals)* Never report a resolved proposal as pending ([#3260](https://github.com/intent-hq/intentd/pull/3260))
+
+
+## [0.11.176] - 2026-11-10
+
+### ⚙️ Miscellaneous Tasks
+
+- *(deps)* Bump tower-http from 0.6 to 0.7 ([#3256](https://github.com/intent-hq/intentd/pull/3256))
+
+
+## [0.11.175] - 2026-11-10
+
+### 🐛 Bug Fixes
+
+- *(cli)* Make intentd agents work on nodes, hide cmdline secrets, title archived workspaces ([#3255](https://github.com/intent-hq/intentd/pull/3255))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update Cargo.toml dependencies
+
+
+## [0.11.174] - 2026-11-10
+
+### 🚀 Features
+
+- *(harness)* Release the 3.10 context cuts as harness 3.12 ([#3252](https://github.com/intent-hq/intentd/pull/3252))
+
+
+## [0.11.173] - 2026-11-10
+
+### 🚀 Features
+
+- *(acp)* Document delegate occupancy refusal in harness 3.10 ([#3248](https://github.com/intent-hq/intentd/pull/3248))
+
+### 🧪 Testing
+
+- *(services)* Keep versioned note writes in note_write.rs with a source lint ([#3250](https://github.com/intent-hq/intentd/pull/3250))
+
+
+## [0.11.172] - 2026-11-10
+
+### 🚀 Features
+
+- *(workspace)* Run archiveScript when a workspace leaves Active ([#3245](https://github.com/intent-hq/intentd/pull/3245))
+
+### 🐛 Bug Fixes
+
+- Keep a git session's service alive until it ends on its own ([#3246](https://github.com/intent-hq/intentd/pull/3246))
+
+
+## [0.11.171] - 2026-11-10
+
+### 🚀 Features
+
+- *(cli)* Add intentd agents to list running agents ([#3242](https://github.com/intent-hq/intentd/pull/3242))
+- *(remote)* Intentd pair --node and remoteMachines.claim ([#3241](https://github.com/intent-hq/intentd/pull/3241))
+
+### 🔧 Refactor
+
+- *(notes)* Move note write paths into note_write.rs ([#3244](https://github.com/intent-hq/intentd/pull/3244))
+
+
+## [0.11.170] - 2026-11-10
+
+### 🚀 Features
+
+- *(specialists)* Add bundled Maintenance Coordinator specialist (harness 3.10) ([#3236](https://github.com/intent-hq/intentd/pull/3236))
+- *(node-link)* Send display labels on launch and show them for hosted agents ([#3238](https://github.com/intent-hq/intentd/pull/3238))
+
+### 🐛 Bug Fixes
+
+- Enable released inline visuals for new agents ([#3240](https://github.com/intent-hq/intentd/pull/3240))
+
+### 🧪 Testing
+
+- Wait for the agent's own stream end in remote launch e2e tests ([#3237](https://github.com/intent-hq/intentd/pull/3237))
+
+
+## [0.11.169] - 2026-11-10
+
+### 🐛 Bug Fixes
+
+- *(specialists)* UI Designer reports via ws.agent.reportToParent (harness 3.10) ([#3230](https://github.com/intent-hq/intentd/pull/3230))
+
+### 📚 Documentation
+
+- *(guide)* Describe iOS read-only mode while reconnecting ([#3140](https://github.com/intent-hq/intentd/pull/3140))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update Cargo.lock dependencies
+
+
+## [0.11.168] - 2026-11-10
+
+### 🚀 Features
+
+- *(specialists)* Expose the bundled baseline on overrides ([#3208](https://github.com/intent-hq/intentd/pull/3208))
+- *(harness)* Stable 3.10 machine list and remoteMachines.models lookup ([#3222](https://github.com/intent-hq/intentd/pull/3222))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Ws.git.commit on a remote agent uses the backend's git identity ([#3231](https://github.com/intent-hq/intentd/pull/3231))
+- *(remote)* Turn off fetch recursion into a machine checkout's submodules ([#3232](https://github.com/intent-hq/intentd/pull/3232))
+
+### 🔧 Refactor
+
+- Remove cowCloneExclude and the dead CoW clone exclude path ([#3233](https://github.com/intent-hq/intentd/pull/3233))
+
+### 📚 Documentation
+
+- *(assistant-guide)* Describe the Auto-archive switch and Markdown preview label ([#3224](https://github.com/intent-hq/intentd/pull/3224))
+
+### 🧪 Testing
+
+- Make provider discovery payload tests hermetic ([#3227](https://github.com/intent-hq/intentd/pull/3227))
+
+
+## [0.11.167] - 2026-11-09
+
+### 🚀 Features
+
+- *(remote)* List provider profiles in the remote placement help ([#3219](https://github.com/intent-hq/intentd/pull/3219))
+- *(agents)* Record the spawn prompt breakdown and serve it on agent.getSession ([#3216](https://github.com/intent-hq/intentd/pull/3216))
+- *(acp)* Compact ws.* reference for harness 3.10 ([#3221](https://github.com/intent-hq/intentd/pull/3221))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Start a slow provider once more, and allow a cold first start after a machine wakes ([#3223](https://github.com/intent-hq/intentd/pull/3223))
+
+
+## [0.11.166] - 2026-11-09
+
+### 🚀 Features
+
+- *(harness)* Trim the 3.10 doctrine ([#3214](https://github.com/intent-hq/intentd/pull/3214))
+- *(harness)* Skip repo rule files the provider loads natively (3.10) ([#3211](https://github.com/intent-hq/intentd/pull/3211))
+- *(workspace)* Retire cowIsolation, cowSupported and workspace.duplicate ([#3205](https://github.com/intent-hq/intentd/pull/3205))
+- *(remote)* Build a remote agent's workspace_api description for its harness version ([#3220](https://github.com/intent-hq/intentd/pull/3220))
+
+### 🐛 Bug Fixes
+
+- *(notes)* Trim edge whitespace on agent and tool note writes ([#3204](https://github.com/intent-hq/intentd/pull/3204))
+- *(executor)* Keep remote agent checkouts in a short path without spaces ([#3206](https://github.com/intent-hq/intentd/pull/3206))
+- *(remote)* Turn off Claude Code background tasks for remote agents ([#3209](https://github.com/intent-hq/intentd/pull/3209))
+- *(remote)* Say why a remote agent did not start, and word the failover error by cause ([#3217](https://github.com/intent-hq/intentd/pull/3217))
+- *(nodes)* Push a remote agent's commits when it commits or reports ([#3215](https://github.com/intent-hq/intentd/pull/3215))
+
+### 🧪 Testing
+
+- *(harness)* Context budget test with realistic and clean fixtures ([#3213](https://github.com/intent-hq/intentd/pull/3213))
+
+
+## [0.11.165] - 2026-11-09
+
+### 🚀 Features
+
+- *(acp)* Self-correcting ws.* errors for invented names and bad arguments ([#3197](https://github.com/intent-hq/intentd/pull/3197))
+
+### 🐛 Bug Fixes
+
+- *(tunnel)* Restart tailcat when the host resumes ([#3207](https://github.com/intent-hq/intentd/pull/3207))
+
+
+## [0.11.164] - 2026-11-09
+
+### 🚀 Features
+
+- *(harness)* Stage harness 3.10 and gate spawn context on the session's version ([#3199](https://github.com/intent-hq/intentd/pull/3199))
+- *(nodes)* Sub-agents fetch GitHub through the backend; their push is refused (nodeProtocol 17) ([#3190](https://github.com/intent-hq/intentd/pull/3190))
+
+### 🔧 Refactor
+
+- *(quota)* Tie quota marks to the settings they read ([#3203](https://github.com/intent-hq/intentd/pull/3203))
+
+### 📚 Documentation
+
+- *(guide)* Describe hiding repositories on Home ([#3194](https://github.com/intent-hq/intentd/pull/3194))
+- *(guide)* Note the sidebar token total excludes cached tokens ([#3195](https://github.com/intent-hq/intentd/pull/3195))
+
+
+## [0.11.163] - 2026-11-09
+
+### 🚀 Features
+
+- *(remote)* Tell a remote agent when it resumes on a new machine ([#3192](https://github.com/intent-hq/intentd/pull/3192))
+
+### 🐛 Bug Fixes
+
+- *(file)* Cap ws.file.getAttachment copies at 200 MiB ([#3182](https://github.com/intent-hq/intentd/pull/3182))
+
+### 🧪 Testing
+
+- Stop E2B e2e tests leaking sandbox daemons ([#3193](https://github.com/intent-hq/intentd/pull/3193))
+
+
+## [0.11.162] - 2026-11-09
+
+### 🚀 Features
+
+- *(providers)* Report display CLI versions in provider discovery ([#3176](https://github.com/intent-hq/intentd/pull/3176))
+- *(services)* Fail quick actions over to backup profiles on quota ([#3180](https://github.com/intent-hq/intentd/pull/3180))
+- *(scripts)* Render remote agents' script wakes as script-run cards ([#3183](https://github.com/intent-hq/intentd/pull/3183))
+- *(remote)* Agents pull workspace files from each other ([#3181](https://github.com/intent-hq/intentd/pull/3181))
+- *(specialists)* Add bundled Product Manager specialist (harness 3.9) ([#3188](https://github.com/intent-hq/intentd/pull/3188))
+
+### 🐛 Bug Fixes
+
+- *(scripts)* Settle a remote agent's deferred watch when its script monitor ends silently ([#3189](https://github.com/intent-hq/intentd/pull/3189))
+- *(pr-monitor)* Stay quiet when mergeability settles back after an unknown blip ([#3179](https://github.com/intent-hq/intentd/pull/3179))
+- Bump Codex ACP fallback to v2.6.0 ([#3187](https://github.com/intent-hq/intentd/pull/3187))
+- *(retire)* Purge archived standalone (cow/direct) checkouts ([#3174](https://github.com/intent-hq/intentd/pull/3174))
+- *(settings)* Drop quick tasks from quick-action help text ([#3178](https://github.com/intent-hq/intentd/pull/3178))
+- *(scripts)* Show remote agents' script monitors with the workspace's ([#3177](https://github.com/intent-hq/intentd/pull/3177))
+- Retire per-agent CoW sandboxes (protocol 16) ([#3186](https://github.com/intent-hq/intentd/pull/3186))
+
+### 📚 Documentation
+
+- *(guide)* Agent browser tabs open beside the agent's chat ([#3184](https://github.com/intent-hq/intentd/pull/3184))
+
+
+## [0.11.161] - 2026-11-09
+
+### 🚀 Features
+
+- *(acp)* Add ws.search for notes and agent messages in the current workspace ([#3172](https://github.com/intent-hq/intentd/pull/3172))
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Stay quiet when a known requirement blips to unknown ([#3169](https://github.com/intent-hq/intentd/pull/3169))
+
+### 📚 Documentation
+
+- *(assistant-guide)* Describe Micro key chat focus and joystick prompt ring ([#3171](https://github.com/intent-hq/intentd/pull/3171))
+
+### 🧪 Testing
+
+- *(scripts)* Cover monitor wake when a running script is deleted ([#3170](https://github.com/intent-hq/intentd/pull/3170))
+
+
+## [0.11.160] - 2026-11-09
+
+### 🚀 Features
+
+- *(remote)* Remote agents commit with the backend's git identity ([#3165](https://github.com/intent-hq/intentd/pull/3165))
+
+### 🐛 Bug Fixes
+
+- Report runsOn from the placement before the machine is bound ([#3166](https://github.com/intent-hq/intentd/pull/3166))
+- *(e2b)* Send Content-Length: 0 on sandbox pause ([#3167](https://github.com/intent-hq/intentd/pull/3167))
+
+
+## [0.11.159] - 2026-11-08
+
+### 🚀 Features
+
+- *(nodes)* Top-level remote agents push the workspace branch with a live git credential helper ([#3163](https://github.com/intent-hq/intentd/pull/3163))
+
+
+## [0.11.158] - 2026-11-08
+
+### 🚀 Features
+
+- *(plugins)* Let the Assistant link to Settings → Plugins ([#3113](https://github.com/intent-hq/intentd/pull/3113))
+- *(nodes)* Hand the backend's GitHub token to remote agents as GH_TOKEN (nodeProtocol 15) ([#3160](https://github.com/intent-hq/intentd/pull/3160))
+
+
+## [0.11.157] - 2026-11-08
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Word a merge-queue CI failure as a CI failure, not a conflict ([#3159](https://github.com/intent-hq/intentd/pull/3159))
+
+
+## [0.11.156] - 2026-11-08
+
+### 🐛 Bug Fixes
+
+- *(agent)* Refuse misplaced placement options; let parents stop and delete sub-agents ([#3155](https://github.com/intent-hq/intentd/pull/3155))
+- *(remote)* Let a remote agent that retires itself finish its turn ([#3154](https://github.com/intent-hq/intentd/pull/3154))
+
+### 📚 Documentation
+
+- Add Cmd+K section to assistant app guide ([#3150](https://github.com/intent-hq/intentd/pull/3150))
+
+
+## [0.11.155] - 2026-11-08
+
+### 🐛 Bug Fixes
+
+- Probe 3 small fixes (task not-found, comment.list help, setupStatus after restart) ([#3153](https://github.com/intent-hq/intentd/pull/3153))
+
+
+## [0.11.154] - 2026-11-08
+
+### 🐛 Bug Fixes
+
+- *(browser)* Route unassigned agent browser ops to the client that last focused the workspace ([#3145](https://github.com/intent-hq/intentd/pull/3145))
+
+
+## [0.11.153] - 2026-11-08
+
+### 🐛 Bug Fixes
+
+- *(scripts)* Give agents plain text for script output and hook wakes ([#3143](https://github.com/intent-hq/intentd/pull/3143))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(deps)* Migrate to zip 9 ([#3146](https://github.com/intent-hq/intentd/pull/3146))
+
+
+## [0.11.152] - 2026-11-08
+
+### 🚀 Features
+
+- *(agents)* Let users retire the last top-level agent ([#3138](https://github.com/intent-hq/intentd/pull/3138))
+
+### 🐛 Bug Fixes
+
+- *(nodes)* Bootstrap E2B intentd in one data dir ([#3141](https://github.com/intent-hq/intentd/pull/3141))
+
+
+## [0.11.151] - 2026-11-08
+
+### 📚 Documentation
+
+- *(guide)* Describe Assistant chat list actions ([#3137](https://github.com/intent-hq/intentd/pull/3137))
+
+
+## [0.11.150] - 2026-11-07
+
+### 🚀 Features
+
+- *(remote)* Named E2B entries, each with its own key ([#3134](https://github.com/intent-hq/intentd/pull/3134))
+
+
+## [0.11.149] - 2026-11-07
+
+### 🚀 Features
+
+- Report daemon mode and set up nodes from the installers ([#3128](https://github.com/intent-hq/intentd/pull/3128))
+- *(remote)* Place sub-agents of remote agents on new sandboxes, machines or the backend ([#3129](https://github.com/intent-hq/intentd/pull/3129))
+
+### 🐛 Bug Fixes
+
+- Keep an agent's temp folder across relaunches ([#3131](https://github.com/intent-hq/intentd/pull/3131))
+- *(nodes)* Read E2B template sizes from the release manifest, not the key ([#3133](https://github.com/intent-hq/intentd/pull/3133))
+
+
+## [0.11.148] - 2026-11-07
+
+### 🚀 Features
+
+- *(nodes)* Delete an E2B sandbox that cannot link after an update ([#3122](https://github.com/intent-hq/intentd/pull/3122))
+
+### 🐛 Bug Fixes
+
+- *(nodes)* Keep the E2B e2e sockets answered and drop links to paused sandboxes ([#3126](https://github.com/intent-hq/intentd/pull/3126))
+
+### 📚 Documentation
+
+- Describe the None agent picker entry in the guide ([#3123](https://github.com/intent-hq/intentd/pull/3123))
+- *(guide)* Describe agent browser tab notices ([#3127](https://github.com/intent-hq/intentd/pull/3127))
+
+
+## [0.11.147] - 2026-11-07
+
+### 🚀 Features
+
+- *(nodes)* Pause, resume and delete E2B sandboxes ([#3121](https://github.com/intent-hq/intentd/pull/3121))
+
+
+## [0.11.146] - 2026-11-07
+
+### 🚀 Features
+
+- *(nodes)* Start remote agents on new E2B sandboxes ([#3117](https://github.com/intent-hq/intentd/pull/3117))
+
+
+## [0.11.145] - 2026-11-07
+
+### 🚀 Features
+
+- *(nodes)* Add an E2B client for sandboxes and commands ([#3097](https://github.com/intent-hq/intentd/pull/3097))
+
+
+## [0.11.144] - 2026-11-07
+
+### 📚 Documentation
+
+- Describe New Workspace prompt focus ([#3115](https://github.com/intent-hq/intentd/pull/3115))
+
+
+## [0.11.143] - 2026-11-06
+
+### 📚 Documentation
+
+- Explain running work before PR approval reminders ([#3111](https://github.com/intent-hq/intentd/pull/3111))
+- Update MCP settings guidance ([#2414](https://github.com/intent-hq/intentd/pull/2414))
+- Describe conditional Set aside column ([#3112](https://github.com/intent-hq/intentd/pull/3112))
+
+
+## [0.11.142] - 2026-11-06
+
+### 🚀 Features
+
+- App-wide Agent Plugins with skills and MCP servers for every provider ([#3101](https://github.com/intent-hq/intentd/pull/3101))
+
+### 📚 Documentation
+
+- Clarify codebase selection and branch recovery ([#3108](https://github.com/intent-hq/intentd/pull/3108))
+
+### 🧪 Testing
+
+- Make specialists burst debounce test load-independent ([#3106](https://github.com/intent-hq/intentd/pull/3106))
+
+
+## [0.11.141] - 2026-11-06
+
+### 🐛 Bug Fixes
+
+- *(remote)* Settle a final stop once when its ack races its expiry ([#3102](https://github.com/intent-hq/intentd/pull/3102))
+- Update assistant help for refreshed panel menus ([#3104](https://github.com/intent-hq/intentd/pull/3104))
+
+### 🧪 Testing
+
+- *(scripts)* Wait for the producer before draining in the dropped-output test ([#3105](https://github.com/intent-hq/intentd/pull/3105))
+
+
+## [0.11.140] - 2026-11-06
+
+### 🚀 Features
+
+- Classified base-refresh-failed error, skipBaseRefresh, base-refresh progress ([#3091](https://github.com/intent-hq/intentd/pull/3091))
+- Tell a remote agent about submodules its setup script added on the machine ([#3092](https://github.com/intent-hq/intentd/pull/3092))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Settle an expired final stop once and bind no link after shutdown ([#3098](https://github.com/intent-hq/intentd/pull/3098))
+- *(remote)* Refuse images too large for a remote agent's link before any effect ([#3087](https://github.com/intent-hq/intentd/pull/3087))
+- List a remote agent's git roots at their paths on its machine ([#3089](https://github.com/intent-hq/intentd/pull/3089))
+- *(remote)* Copy attachments of any size to a remote agent in pieces ([#3088](https://github.com/intent-hq/intentd/pull/3088))
+
+### 🧪 Testing
+
+- *(store)* Stamp the unrelated insert in the large-save row test ([#8616](https://github.com/intent-hq/intentd/pull/8616)) ([#3100](https://github.com/intent-hq/intentd/pull/3100))
+- Serve the payload sweep's account search from a loopback directory ([#3095](https://github.com/intent-hq/intentd/pull/3095))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update Cargo.toml dependencies
+- *(deps)* Upgrade sqlx to 0.9 and bundled SQLite to 3.51.3 ([#3074](https://github.com/intent-hq/intentd/pull/3074))
+
+
+## [0.11.139] - 2026-11-06
+
+### 🐛 Bug Fixes
+
+- *(store)* Detect and repair damaged search indexes; make the read pool read-only ([#3070](https://github.com/intent-hq/intentd/pull/3070))
+
+
+## [0.11.138] - 2026-11-06
+
+### 🐛 Bug Fixes
+
+- Persist revoked before ending a machine's agents ([#3028](https://github.com/intent-hq/intentd/pull/3028))
+
+
+## [0.11.137] - 2026-11-06
+
+### 🚀 Features
+
+- *(providers)* Add Cursor as an ACP agent provider ([#3073](https://github.com/intent-hq/intentd/pull/3073))
+- *(remote)* Keep a remote agent's secrets on its machine (nodeProtocol 14) ([#3081](https://github.com/intent-hq/intentd/pull/3081))
+
+### 🐛 Bug Fixes
+
+- Treat a blank agent.create model as absent ([#3069](https://github.com/intent-hq/intentd/pull/3069))
+- *(agent)* Let a batch delegation choose a machine ([#3082](https://github.com/intent-hq/intentd/pull/3082))
+
+### 📚 Documentation
+
+- List Cmd+Shift+[ / ] for workspace tabs in assistant guide ([#3068](https://github.com/intent-hq/intentd/pull/3068))
+- Describe workspace creation progress ([#3080](https://github.com/intent-hq/intentd/pull/3080))
+- Describe full width chat controls ([#3079](https://github.com/intent-hq/intentd/pull/3079))
+
+
+## [0.11.136] - 2026-11-05
+
+### 🚀 Features
+
+- *(remote)* Discover a remote agent's skills on its machine ([#3072](https://github.com/intent-hq/intentd/pull/3072))
+
+### 🐛 Bug Fixes
+
+- Resolve Assistant workspace file root to chief cwd ([#3077](https://github.com/intent-hq/intentd/pull/3077))
+- *(remote)* Sub-agents share the parent's checkout on its machine and copy its work elsewhere (nodeProtocol 13) ([#3071](https://github.com/intent-hq/intentd/pull/3071))
+
+
+## [0.11.135] - 2026-11-05
+
+### 🚀 Features
+
+- Proxy a remote agent's user MCP servers to head's hub (nodeProtocol 11) ([#3075](https://github.com/intent-hq/intentd/pull/3075))
+
+
+## [0.11.134] - 2026-11-05
+
+### 🐛 Bug Fixes
+
+- *(remote)* Run the workspace setup script on the machine ([#3064](https://github.com/intent-hq/intentd/pull/3064))
+- Run a remote agent's forwarded script frames as the agent ([#3066](https://github.com/intent-hq/intentd/pull/3066))
+- *(remote)* Private temp folder and attachments for remote agents ([#3065](https://github.com/intent-hq/intentd/pull/3065))
+
+
+## [0.11.133] - 2026-11-05
+
+### 🐛 Bug Fixes
+
+- *(acp)* Report earlier ws.* call outcomes when a workspace_api script fails ([#3052](https://github.com/intent-hq/intentd/pull/3052))
+- *(remote)* Give remote agents the same workspace_api reference as local ones ([#3058](https://github.com/intent-hq/intentd/pull/3058))
+- *(remote)* Forward remote agents' backend-data calls and placement help ([#3059](https://github.com/intent-hq/intentd/pull/3059))
+- *(remote)* Forward remote agents' hooks, questions, browser and desktop calls ([#3060](https://github.com/intent-hq/intentd/pull/3060))
+- *(remote)* Check out a remote agent's submodules on the machine and push them back ([#3062](https://github.com/intent-hq/intentd/pull/3062))
+
+
+## [0.11.132] - 2026-11-05
+
+### 🐛 Bug Fixes
+
+- *(remote)* Pin a remote agent's submodules and serve module git sessions ([#3057](https://github.com/intent-hq/intentd/pull/3057))
+
+
+## [0.11.131] - 2026-11-05
+
+### 🐛 Bug Fixes
+
+- Use "run agents" wording in the app guide and machine-revoked error ([#3051](https://github.com/intent-hq/intentd/pull/3051))
+- Let remote agents set the workspace title, their name and status, and propose siblings ([#3054](https://github.com/intent-hq/intentd/pull/3054))
+
+
+## [0.11.130] - 2026-11-05
+
+### 🐛 Bug Fixes
+
+- *(remote)* Report switched-off providers as disabled in model-unavailable ([#3050](https://github.com/intent-hq/intentd/pull/3050))
+
+
+## [0.11.129] - 2026-11-05
+
+### 🚀 Features
+
+- Streamline Developer and default delegation to general agents ([#2840](https://github.com/intent-hq/intentd/pull/2840))
+
+### 📚 Documentation
+
+- Describe workspace picker refinements ([#3048](https://github.com/intent-hq/intentd/pull/3048))
+
+
+## [0.11.128] - 2026-11-04
+
+### 🐛 Bug Fixes
+
+- *(transfer)* Export named workspace-wide discussions ([#3045](https://github.com/intent-hq/intentd/pull/3045))
+- *(acp)* Give specialist, settings and bulk-op proposal cards unique ids ([#3043](https://github.com/intent-hq/intentd/pull/3043))
+- Keep a stopped remote agent's late exit record off its relaunch ([#3044](https://github.com/intent-hq/intentd/pull/3044))
+
+
+## [0.11.127] - 2026-11-04
+
+### 🐛 Bug Fixes
+
+- Describe the Machines list in the assistant guide and rename the Settings: Devices UI target ([#3032](https://github.com/intent-hq/intentd/pull/3032))
+- *(executor)* Push a fresh capabilities report when enabled providers change ([#3040](https://github.com/intent-hq/intentd/pull/3040))
+
+
+## [0.11.126] - 2026-11-04
+
+### 🐛 Bug Fixes
+
+- *(search)* Page search.notes within the read payload budget ([#3033](https://github.com/intent-hq/intentd/pull/3033))
+- *(core)* Keep a single huge chat message under the page budget ([#3037](https://github.com/intent-hq/intentd/pull/3037))
+
+
+## [0.11.125] - 2026-11-04
+
+### 🐛 Bug Fixes
+
+- Page the task.subscribe snapshot through a paged task.list ([#3029](https://github.com/intent-hq/intentd/pull/3029))
+- Page agent.listUserMessages by default under the 500 KiB budget ([#3031](https://github.com/intent-hq/intentd/pull/3031))
+- Tighten file.placeAttachment sourcePath and MCP bridge admission ([#3034](https://github.com/intent-hq/intentd/pull/3034))
+
+
+## [0.11.124] - 2026-11-04
+
+### 🚀 Features
+
+- *(harness)* Steer scratch files to the agent's private TMPDIR (harness 3.7) ([#3022](https://github.com/intent-hq/intentd/pull/3022))
+
+### 🐛 Bug Fixes
+
+- *(core)* Fit slim conversation pages in the 500 KiB frame budget ([#3025](https://github.com/intent-hq/intentd/pull/3025))
+
+### 🔧 Refactor
+
+- Make cheap agent-session lookups the default ([#3021](https://github.com/intent-hq/intentd/pull/3021))
+
+### 📚 Documentation
+
+- *(assistant-guide)* Describe sign-in codes and lasting browser sessions ([#3024](https://github.com/intent-hq/intentd/pull/3024))
+
+
+## [0.11.123] - 2026-11-04
+
+### 📚 Documentation
+
+- *(assistant-guide)* Mention the web build's experimental notice ([#3019](https://github.com/intent-hq/intentd/pull/3019))
+
+
+## [0.11.122] - 2026-11-04
+
+### 🚀 Features
+
+- *(acp)* Give each agent launch its own TMPDIR ([#3011](https://github.com/intent-hq/intentd/pull/3011))
+- Run remote agents' saved scripts on their machine from the backend (remoteScripts, part 2) ([#3005](https://github.com/intent-hq/intentd/pull/3005))
+
+### 🐛 Bug Fixes
+
+- *(skills)* Warn about each skill name collision once per daemon run ([#3014](https://github.com/intent-hq/intentd/pull/3014))
+- *(agents)* Leave signed-out or disabled providers pending on unattended resume ([#3013](https://github.com/intent-hq/intentd/pull/3013))
+- *(agents)* Delegated agents inherit their creator's provider ([#3016](https://github.com/intent-hq/intentd/pull/3016))
+
+
+## [0.11.121] - 2026-11-04
+
+### 🐛 Bug Fixes
+
+- Bound git.diffs and git.branchDiff reads under the 500 KiB budget ([#3015](https://github.com/intent-hq/intentd/pull/3015))
+- Push remote agents' work before the machine's links close on shutdown ([#3002](https://github.com/intent-hq/intentd/pull/3002))
+
+
+## [0.11.120] - 2026-11-03
+
+### 🚀 Features
+
+- *(terminal)* Report the foreground program on terminal.list and terminal:process ([#3010](https://github.com/intent-hq/intentd/pull/3010))
+
+### ⚡ Performance
+
+- *(agents)* Read agent_ops session metadata without the transcript ([#3001](https://github.com/intent-hq/intentd/pull/3001))
+
+
+## [0.11.119] - 2026-11-03
+
+### 🐛 Bug Fixes
+
+- *(acp)* Give workspace-create cards unique ids and link them to the created workspace ([#3007](https://github.com/intent-hq/intentd/pull/3007))
+- Durable final stop for remote agents: push, then remove the checkout ([#2998](https://github.com/intent-hq/intentd/pull/2998))
+
+
+## [0.11.118] - 2026-11-03
+
+### 🚀 Features
+
+- Saved-script frames and machine runs for remote agents (nodeProtocol 8, part 1) ([#3004](https://github.com/intent-hq/intentd/pull/3004))
+
+### 🐛 Bug Fixes
+
+- Agent.delete stops the agent's runtime before removing its rows ([#3000](https://github.com/intent-hq/intentd/pull/3000))
+
+
+## [0.11.117] - 2026-11-03
+
+### 🚀 Features
+
+- *(remote)* Sub-agents of remote agents inherit the machine; read-only workspace details ([#2999](https://github.com/intent-hq/intentd/pull/2999))
+
+
+## [0.11.116] - 2026-11-03
+
+### 🐛 Bug Fixes
+
+- Bound file, blob and asset reads under the 500 KiB budget ([#2993](https://github.com/intent-hq/intentd/pull/2993))
+- Bound note and comment reads under the 500 KiB budget ([#2991](https://github.com/intent-hq/intentd/pull/2991))
+
+
+## [0.11.115] - 2026-11-03
+
+### 🚀 Features
+
+- Capture executor-link traffic for the owner ([#2992](https://github.com/intent-hq/intentd/pull/2992))
+
+### 🐛 Bug Fixes
+
+- Bound script, terminal and hook reads under the 500 KiB budget ([#2978](https://github.com/intent-hq/intentd/pull/2978))
+
+### 📚 Documentation
+
+- *(assistant-guide)* Describe GitLab as a supported forge ([#2996](https://github.com/intent-hq/intentd/pull/2996))
+- *(assistant-guide)* Cover running Intent in a browser with @intent-hq/web ([#2997](https://github.com/intent-hq/intentd/pull/2997))
+
+### ⚡ Performance
+
+- *(agents)* Start turns without loading the full transcript ([#2994](https://github.com/intent-hq/intentd/pull/2994))
+
+
+## [0.11.114] - 2026-11-03
+
+### 🚀 Features
+
+- *(workspace)* Accept a remote placement for workspace.create's initial agent ([#2982](https://github.com/intent-hq/intentd/pull/2982))
+
+### 🐛 Bug Fixes
+
+- Bind the git connection before a remote launch can check out ([#2986](https://github.com/intent-hq/intentd/pull/2986))
+- *(providers)* Omit host profile names from a guest's providers.catalog ([#2990](https://github.com/intent-hq/intentd/pull/2990))
+- Page specialist, rules and skill lists by default ([#2976](https://github.com/intent-hq/intentd/pull/2976))
+- Bound GitHub and Linear proxy reads under the 500 KiB budget ([#2975](https://github.com/intent-hq/intentd/pull/2975))
+- Bound workspace and agent lists, queues, sessions and diagnostics ([#2979](https://github.com/intent-hq/intentd/pull/2979))
+
+### 📚 Documentation
+
+- *(guide)* Note that guests see agents without the host's profile names ([#2985](https://github.com/intent-hq/intentd/pull/2985))
+- *(guide)* Explain leaving a shared workspace from the workspace menu ([#2987](https://github.com/intent-hq/intentd/pull/2987))
+
+### ⚡ Performance
+
+- *(agents)* Check first-turn naming without loading the full transcript ([#2988](https://github.com/intent-hq/intentd/pull/2988))
+
+
+## [0.11.113] - 2026-11-03
+
+### 🚀 Features
+
+- Report executor-run agents' memory and connected-daemon counts ([#2980](https://github.com/intent-hq/intentd/pull/2980))
+
+### 🐛 Bug Fixes
+
+- Bound search, event and discussion reads under the 500 KiB budget ([#2977](https://github.com/intent-hq/intentd/pull/2977))
+- Require a connected owner forge to create or redeem invites ([#2974](https://github.com/intent-hq/intentd/pull/2974))
+- Run workspace setup scripts with the enhanced PATH ([#2983](https://github.com/intent-hq/intentd/pull/2983))
+
+
+## [0.11.112] - 2026-11-03
+
+### 🐛 Bug Fixes
+
+- *(workspace-status)* Any merge-queued PR wins the displayStatus PR rung ([#2972](https://github.com/intent-hq/intentd/pull/2972))
+- *(intentd)* Run every hook ws.* call as the owning agent ([#2965](https://github.com/intent-hq/intentd/pull/2965))
+- *(rpc_profile)* Budget agent.dismissQuestions / agent.queueMessage on the per-method tier ([#2960](https://github.com/intent-hq/intentd/pull/2960))
+- *(agents)* Refuse user retire of the last top-level agent ([#2963](https://github.com/intent-hq/intentd/pull/2963))
+
+### 📚 Documentation
+
+- *(guide)* Note the same-provider Retry on the usage-limit banner ([#2959](https://github.com/intent-hq/intentd/pull/2959))
+- Update new workspace form guide ([#2969](https://github.com/intent-hq/intentd/pull/2969))
+- *(guide)* Describe Update for outdated Claude Code CLI ([#2970](https://github.com/intent-hq/intentd/pull/2970))
+
+### 🧪 Testing
+
+- Keep ratchet lint baselines in one file per crate ([#2971](https://github.com/intent-hq/intentd/pull/2971))
+- Replace the last four elapsed-time assertions with timing-free checks ([#2962](https://github.com/intent-hq/intentd/pull/2962))
+
+
+## [0.11.111] - 2026-11-02
+
+### 📚 Documentation
+
+- Explain workspace sidebar controls and unread dots ([#2967](https://github.com/intent-hq/intentd/pull/2967))
+
+
+## [0.11.110] - 2026-11-02
+
+### 🚀 Features
+
+- *(remote)* Remote-compatible profiles and model switching for remote agents ([#2961](https://github.com/intent-hq/intentd/pull/2961))
+
+
+## [0.11.109] - 2026-11-02
+
+### 🐛 Bug Fixes
+
+- *(remote)* Fail over a remote agent only to a backup its machine can run ([#2957](https://github.com/intent-hq/intentd/pull/2957))
+
+
+## [0.11.108] - 2026-11-02
+
+### 🚀 Features
+
+- *(harness)* Steer long-running work to Intent scripts (harness 3.6) ([#2955](https://github.com/intent-hq/intentd/pull/2955))
+
+### 🐛 Bug Fixes
+
+- Keep placement fields on agent list rows and announce isolation changes ([#2956](https://github.com/intent-hq/intentd/pull/2956))
+
+### 📚 Documentation
+
+- *(assistant-guide)* Browser access now lives under Settings > Mobile ([#2954](https://github.com/intent-hq/intentd/pull/2954))
+
+### 🧪 Testing
+
+- Replace elapsed-time assertions in core crates with timing-free checks ([#2948](https://github.com/intent-hq/intentd/pull/2948))
+- *(intentd)* Replace elapsed-time assertions with timing-free checks ([#2947](https://github.com/intent-hq/intentd/pull/2947))
+- Sweep every read RPC against a large state with a 500 KiB budget ([#2950](https://github.com/intent-hq/intentd/pull/2950))
+
+
+## [0.11.107] - 2026-11-02
+
+### 🚀 Features
+
+- Cap and page agent.getMessageBlock, regenerate by block reference ([#2949](https://github.com/intent-hq/intentd/pull/2949))
+
+### 🐛 Bug Fixes
+
+- *(agents)* Refuse self-retire of the last top-level agent ([#2951](https://github.com/intent-hq/intentd/pull/2951))
+
+### 🧪 Testing
+
+- *(sitter)* Replace elapsed-time assertions with timing-free checks ([#2946](https://github.com/intent-hq/intentd/pull/2946))
+- *(services)* Replace elapsed-time assertions with timing-free checks ([#2945](https://github.com/intent-hq/intentd/pull/2945))
+
+
+## [0.11.106] - 2026-11-02
+
+### 📚 Documentation
+
+- *(assistant-guide)* Describe Browser access from the desktop app ([#2944](https://github.com/intent-hq/intentd/pull/2944))
+
+
+## [0.11.105] - 2026-11-02
+
+### 🚀 Features
+
+- Remove git and PR instructions and tools in plain-folder workspaces ([#2929](https://github.com/intent-hq/intentd/pull/2929))
+- *(agents)* Persist a per-agent sidebar pin ([#2938](https://github.com/intent-hq/intentd/pull/2938))
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Verify an unmergeable queue entry before fixing the branch ([#2942](https://github.com/intent-hq/intentd/pull/2942))
+
+### 🧪 Testing
+
+- Lint and replace elapsed-time assertions in tests ([#2941](https://github.com/intent-hq/intentd/pull/2941))
+
+
+## [0.11.104] - 2026-11-02
+
+### 🚀 Features
+
+- Daemon-to-daemon remote agents ([#2910](https://github.com/intent-hq/intentd/pull/2910))
+
+### 📚 Documentation
+
+- *(guide)* Describe the renamed New Workspace source tabs ([#2926](https://github.com/intent-hq/intentd/pull/2926))
+
+### 🧪 Testing
+
+- Refuse out-of-range PR monitor test overrides ([#2937](https://github.com/intent-hq/intentd/pull/2937))
+
+
+## [0.11.103] - 2026-11-02
+
+### 🐛 Bug Fixes
+
+- *(agent)* Project listUserMessages metadata and add newest-first paging ([#2928](https://github.com/intent-hq/intentd/pull/2928))
+- *(intentd)* Defer the retention loop's first tick so shutdown never waits on a startup vacuum chunk ([#2924](https://github.com/intent-hq/intentd/pull/2924))
+
+### 🧪 Testing
+
+- Make three daemon tests independent of runner speed ([#2925](https://github.com/intent-hq/intentd/pull/2925))
+- Refuse PR monitor debounce overrides below the floor ([#2923](https://github.com/intent-hq/intentd/pull/2923))
+
+
+## [0.11.102] - 2026-11-01
+
+### 🐛 Bug Fixes
+
+- *(agent-queue)* Reconcile durable queues at shutdown so a cancelled write-through cannot lose a row ([#2918](https://github.com/intent-hq/intentd/pull/2918))
+
+
+## [0.11.101] - 2026-11-01
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Wake when a queued PR's merge-queue entry turns unmergeable ([#2915](https://github.com/intent-hq/intentd/pull/2915))
+
+### 🧪 Testing
+
+- Drive attachment reclaim test expiry with the paused clock ([#2917](https://github.com/intent-hq/intentd/pull/2917))
+
+
+## [0.11.100] - 2026-11-01
+
+### 📚 Documentation
+
+- *(guide)* Mention the Workspace purged pill on archived rows ([#2907](https://github.com/intent-hq/intentd/pull/2907))
+
+### 🧪 Testing
+
+- *(services)* Split two callback-delivery loop tests into per-mode cases ([#2909](https://github.com/intent-hq/intentd/pull/2909))
+
+
+## [0.11.99] - 2026-11-01
+
+### 🚀 Features
+
+- Suppress git events and PR monitoring in plain-folder workspaces ([#2902](https://github.com/intent-hq/intentd/pull/2902))
+
+
+## [0.11.98] - 2026-11-01
+
+### 🚀 Features
+
+- Plain-folder workspaces — persisted field and create path ([#2883](https://github.com/intent-hq/intentd/pull/2883))
+
+
+## [0.11.97] - 2026-11-01
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Poll a monitored PR as soon as another read sees it move ([#2891](https://github.com/intent-hq/intentd/pull/2891))
+- *(pr-monitor)* Replace a queued PR monitor wake instead of stacking a stale one ([#2897](https://github.com/intent-hq/intentd/pull/2897))
+
+### 🧪 Testing
+
+- *(services)* Fix two timing-flaky intent-services tests ([#2895](https://github.com/intent-hq/intentd/pull/2895))
+
+
+## [0.11.96] - 2026-10-31
+
+### 🐛 Bug Fixes
+
+- *(services)* Name the stderr capture dir when the settle bound expires ([#2893](https://github.com/intent-hq/intentd/pull/2893))
+
+### 🧪 Testing
+
+- Report held settings gates when the GitLab ABA settings.update stalls ([#2898](https://github.com/intent-hq/intentd/pull/2898))
+
+
+## [0.11.95] - 2026-10-31
+
+### 📚 Documentation
+
+- Record Set aside alpha availability ([#2892](https://github.com/intent-hq/intentd/pull/2892))
+
+
+## [0.11.94] - 2026-10-31
+
+### 🐛 Bug Fixes
+
+- *(acp)* Fail requests registered after agent stdout EOF immediately ([#2879](https://github.com/intent-hq/intentd/pull/2879))
+
+
+## [0.11.93] - 2026-10-31
+
+### 🚀 Features
+
+- *(pr-monitor)* Name the head commit in every PR monitor checklist ([#2889](https://github.com/intent-hq/intentd/pull/2889))
+- *(acp)* Add ws.app.workspaces.search for the Assistant workspace ([#2874](https://github.com/intent-hq/intentd/pull/2874))
+
+### 🐛 Bug Fixes
+
+- *(settings)* Mark which settings chat cards may change (proposable) ([#2886](https://github.com/intent-hq/intentd/pull/2886))
+
+### 📚 Documentation
+
+- *(guide)* Note Disable auto-archive shows only while auto-archive is on ([#2868](https://github.com/intent-hq/intentd/pull/2868))
+- *(browser)* Describe the idle hidden-tab rate as throttled and uneven ([#2869](https://github.com/intent-hq/intentd/pull/2869))
+
+### 🧪 Testing
+
+- *(runtime)* Wait for running before the shutdown sweep in shutdown_pty_sessions_stops_scripts_and_kills_all_ptys ([#2876](https://github.com/intent-hq/intentd/pull/2876))
+- *(services)* Wait for saved completion watches in idle_three_cycle_does_not_defer ([#2885](https://github.com/intent-hq/intentd/pull/2885))
+- *(intentd)* Share the id-correlating UDS reply reader across e2e helpers ([#2881](https://github.com/intent-hq/intentd/pull/2881))
+
+
+## [0.11.92] - 2026-10-31
+
+### 🐛 Bug Fixes
+
+- *(providers)* Clear shared quota state when a provider configuration is edited ([#2878](https://github.com/intent-hq/intentd/pull/2878))
+
+### 🧪 Testing
+
+- *(lint)* Fail when AGENTS.md crate layout or lint table drifts ([#2875](https://github.com/intent-hq/intentd/pull/2875))
+
+
+## [0.11.91] - 2026-10-31
+
+### 🧪 Testing
+
+- Report caller lines from assertion helpers and lint for track_caller ([#2850](https://github.com/intent-hq/intentd/pull/2850))
+- *(intentd)* Correlate the shutdown reaper's UDS reply by id ([#2870](https://github.com/intent-hq/intentd/pull/2870))
+
+
+## [0.11.90] - 2026-10-31
+
+### 🚀 Features
+
+- *(acp)* Add ws.crossWorkspace.search across sibling workspaces ([#2865](https://github.com/intent-hq/intentd/pull/2865))
+
+### 📚 Documentation
+
+- *(guide)* Describe guided provider-profile setup ([#2862](https://github.com/intent-hq/intentd/pull/2862))
+
+### 🧪 Testing
+
+- *(runtime)* Wait for the recorded pty in service_pty_is_released_after_its_supervisor_settles ([#2867](https://github.com/intent-hq/intentd/pull/2867))
+- *(services)* Make migrate_queue_rearms_hold_timers_for_target independent of setup time ([#2866](https://github.com/intent-hq/intentd/pull/2866))
+
+
+## [0.11.89] - 2026-10-31
+
+### 🚀 Features
+
+- *(providers)* Return profile folder paths unmasked ([#2848](https://github.com/intent-hq/intentd/pull/2848))
+
+### 🐛 Bug Fixes
+
+- *(services)* Keep workspace.create poll frames off the debug stack ([#2860](https://github.com/intent-hq/intentd/pull/2860))
+
+### 🔧 Refactor
+
+- Share one token reader across intentd source lints ([#2855](https://github.com/intent-hq/intentd/pull/2855))
+
+### ⚡ Performance
+
+- *(services)* Store the execution_call inner future once and budget workspace.create ([#2847](https://github.com/intent-hq/intentd/pull/2847))
+
+
+## [0.11.88] - 2026-10-31
+
+### 🐛 Bug Fixes
+
+- *(selection)* Report invalid remote names with the right error ([#2854](https://github.com/intent-hq/intentd/pull/2854))
+
+### 📚 Documentation
+
+- *(guide)* Mention the Assistant sidebar New chat action ([#2836](https://github.com/intent-hq/intentd/pull/2836))
+
+
+## [0.11.87] - 2026-10-31
+
+### 🔧 Refactor
+
+- *(transport)* Let client.hello take its client id from the reservation ([#2835](https://github.com/intent-hq/intentd/pull/2835))
+
+### 📚 Documentation
+
+- *(assistant-guide)* Drop guide text and pointers for code that is not in the app ([#2849](https://github.com/intent-hq/intentd/pull/2849))
+
+
+## [0.11.86] - 2026-10-30
+
+### 🐛 Bug Fixes
+
+- Refresh remote base before creating local workspaces ([#2841](https://github.com/intent-hq/intentd/pull/2841))
+
+### 📚 Documentation
+
+- Describe personal workspace Set aside controls ([#2845](https://github.com/intent-hq/intentd/pull/2845))
+
+
+## [0.11.85] - 2026-10-30
+
+### 📚 Documentation
+
+- Explain sidebar multi-pane selection ([#2839](https://github.com/intent-hq/intentd/pull/2839))
+
+
+## [0.11.84] - 2026-10-30
+
+### 📚 Documentation
+
+- *(app-guide)* Explain how to turn on secret requests ([#2833](https://github.com/intent-hq/intentd/pull/2833))
+
+
+## [0.11.83] - 2026-10-30
+
+### 🚀 Features
+
+- Per-workspace auto-archive opt-out ([#2825](https://github.com/intent-hq/intentd/pull/2825))
+
+### 🐛 Bug Fixes
+
+- *(selection)* Free the operation lane before a public reply is sent ([#2824](https://github.com/intent-hq/intentd/pull/2824))
+
+### 🔧 Refactor
+
+- *(transport)* Require a binding reservation to bind a browser host ([#2823](https://github.com/intent-hq/intentd/pull/2823))
+
+### 📚 Documentation
+
+- Point the startup-progress guide sources at the connection-layer files ([#2831](https://github.com/intent-hq/intentd/pull/2831))
+- *(browser)* State full frame rate during agent use ([#2830](https://github.com/intent-hq/intentd/pull/2830))
+
+### 🧪 Testing
+
+- *(core)* Split repo-slug fold lint at top-level && / || operands ([#2822](https://github.com/intent-hq/intentd/pull/2822))
+
+
+## [0.11.82] - 2026-10-30
+
+### 🧪 Testing
+
+- Prove no secret value survives any agent-facing egress ([#2827](https://github.com/intent-hq/intentd/pull/2827))
+
+
+## [0.11.81] - 2026-10-30
+
+### 🐛 Bug Fixes
+
+- *(agent)* Redrive a prompt the provider cancelled before any output ([#2817](https://github.com/intent-hq/intentd/pull/2817))
+- Resolve card-applied proposals inside workspace.create ([#2819](https://github.com/intent-hq/intentd/pull/2819))
+
+
+## [0.11.80] - 2026-10-30
+
+### 🚀 Features
+
+- Surface pending secret requests and advertise secretRequests ([#2813](https://github.com/intent-hq/intentd/pull/2813))
+
+### 🐛 Bug Fixes
+
+- *(services)* Stop the native review monitor from refusing stage checks ([#2815](https://github.com/intent-hq/intentd/pull/2815))
+- Bump Codex ACP fallback to v2.5.0 ([#2818](https://github.com/intent-hq/intentd/pull/2818))
+
+
+## [0.11.79] - 2026-10-30
+
+### 🐛 Bug Fixes
+
+- *(workspace)* Auto-purge lets merged PRs cover nested unpushed commits ([#2814](https://github.com/intent-hq/intentd/pull/2814))
+- *(js)* Refuse values JSON cannot represent at the host() bridge ([#2811](https://github.com/intent-hq/intentd/pull/2811))
+
+### 📚 Documentation
+
+- *(app-guide)* Describe which agent the Home preview opens ([#2812](https://github.com/intent-hq/intentd/pull/2812))
+
+
+## [0.11.78] - 2026-10-30
+
+### 🚀 Features
+
+- Let agents request memory-held secrets for ws.host.exec ([#2804](https://github.com/intent-hq/intentd/pull/2804))
+
+### 🐛 Bug Fixes
+
+- *(workspace)* Auto-archive merged-PR workspaces after the branch is pruned ([#2810](https://github.com/intent-hq/intentd/pull/2810))
+- *(browser)* Rehome tabs stranded under a device's superseded client id ([#2799](https://github.com/intent-hq/intentd/pull/2799))
+- Enforce disabled providers for quick actions ([#2806](https://github.com/intent-hq/intentd/pull/2806))
+
+
+## [0.11.77] - 2026-10-30
+
+### 🧪 Testing
+
+- *(services)* Isolate tests from the user's ~/intent ([#2790](https://github.com/intent-hq/intentd/pull/2790))
+
+
+## [0.11.76] - 2026-10-29
+
+### 🚀 Features
+
+- Guide visual authoring with screenshot feedback ([#2611](https://github.com/intent-hq/intentd/pull/2611))
+
+### 🐛 Bug Fixes
+
+- *(sourcecontrol)* Scope PR discovery to the repository owner's heads ([#2801](https://github.com/intent-hq/intentd/pull/2801))
+- *(acp)* Add a line-bounded ws.note.read so large notes can be read without OOM ([#2800](https://github.com/intent-hq/intentd/pull/2800))
+
+### 📚 Documentation
+
+- Explain workspace sidebar tabs and previews ([#2783](https://github.com/intent-hq/intentd/pull/2783))
+
+### 🧪 Testing
+
+- *(store)* Await cancelled renewal release before opening the doctor observer ([#2803](https://github.com/intent-hq/intentd/pull/2803))
+
+
+## [0.11.75] - 2026-10-29
+
+### 🧪 Testing
+
+- Drain orphan fixture stderr before the cleanup report ([#2796](https://github.com/intent-hq/intentd/pull/2796))
+
+
+## [0.11.74] - 2026-10-29
+
+### 🐛 Bug Fixes
+
+- *(workspace)* Default auto-archive to off and skip workspaces with local git work ([#2795](https://github.com/intent-hq/intentd/pull/2795))
+
+### 🧪 Testing
+
+- *(desktop)* Wait for the native end call in the watchdog lifecycle test ([#2794](https://github.com/intent-hq/intentd/pull/2794))
+
+
+## [0.11.73] - 2026-10-29
+
+### 🔧 Refactor
+
+- Remove unused provider access-token settings ([#2751](https://github.com/intent-hq/intentd/pull/2751))
+
+
+## [0.11.72] - 2026-10-29
+
+### 🚀 Features
+
+- *(browser)* Report the routed client as target on workspace.getBrowserClient ([#2788](https://github.com/intent-hq/intentd/pull/2788))
+
+### 🐛 Bug Fixes
+
+- *(models)* Report warningKind for missing CLI and npx on models.list ([#2787](https://github.com/intent-hq/intentd/pull/2787))
+- *(test)* Await one-off settlement before listing in out-of-band kill e2e ([#2785](https://github.com/intent-hq/intentd/pull/2785))
+
+
+## [0.11.71] - 2026-10-28
+
+### 📚 Documentation
+
+- *(assistant-guide)* Describe the primary client in the workspace menu ([#2778](https://github.com/intent-hq/intentd/pull/2778))
+
+
+## [0.11.70] - 2026-10-28
+
+### 🧪 Testing
+
+- Verify four protocol fixture copies with the shared lock tool ([#2774](https://github.com/intent-hq/intentd/pull/2774))
+
+
+## [0.11.69] - 2026-10-28
+
+### 🚀 Features
+
+- Persist and serve Workspace.label ([#2760](https://github.com/intent-hq/intentd/pull/2760))
+
+
+## [0.11.68] - 2026-10-28
+
+### 📚 Documentation
+
+- Explain local HTTP browsing on iOS ([#2691](https://github.com/intent-hq/intentd/pull/2691))
+
+
+## [0.11.67] - 2026-10-28
+
+### ⚙️ Miscellaneous Tasks
+
+- *(acp)* Win back room in the condensed ws.* prompt reference ([#2770](https://github.com/intent-hq/intentd/pull/2770))
+
+
+## [0.11.66] - 2026-10-27
+
+### 🔧 Refactor
+
+- *(services)* Move runtime into intent-svc-runtime ([#2767](https://github.com/intent-hq/intentd/pull/2767))
+
+### 📚 Documentation
+
+- Describe Multiplayer as always on in the assistant guide ([#2753](https://github.com/intent-hq/intentd/pull/2753))
+
+
+## [0.11.65] - 2026-10-27
+
+### 🧪 Testing
+
+- *(services)* Prepare runtime-side tests for the runtime crate move ([#2761](https://github.com/intent-hq/intentd/pull/2761))
+
+
+## [0.11.64] - 2026-10-27
+
+### 🚀 Features
+
+- Teach agents to link other workspaces instead of naming their IDs ([#2754](https://github.com/intent-hq/intentd/pull/2754))
+- Auto-archive idle workspaces and purge archived folders ([#2756](https://github.com/intent-hq/intentd/pull/2756))
+
+### 🧪 Testing
+
+- *(transport)* Run the shared browser-routing cases against the router ([#2752](https://github.com/intent-hq/intentd/pull/2752))
+
+
+## [0.11.63] - 2026-10-27
+
+### 🚀 Features
+
+- *(browser)* Add ws.browser.clients() to show live client connections and routes ([#2749](https://github.com/intent-hq/intentd/pull/2749))
+
+
+## [0.11.62] - 2026-10-27
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Report GitHub's updatedAt for monitor-only PR pool entries ([#2745](https://github.com/intent-hq/intentd/pull/2745))
+
+
+## [0.11.61] - 2026-10-27
+
+### 🧪 Testing
+
+- *(services)* Run core agent/watch tests against a runtime test double ([#2736](https://github.com/intent-hq/intentd/pull/2736))
+
+
+## [0.11.60] - 2026-10-27
+
+### 🚀 Features
+
+- *(desktop)* Accept windowId targets and add focusWindow ([#2734](https://github.com/intent-hq/intentd/pull/2734))
+
+### 🐛 Bug Fixes
+
+- Bump Codex ACP fallback to v2.3.0 ([#2739](https://github.com/intent-hq/intentd/pull/2739))
+- *(transport)* Route unpinned browser.exec to the client's newest connection ([#2733](https://github.com/intent-hq/intentd/pull/2733))
+
+### 🧪 Testing
+
+- *(pr-monitor)* Check every optional saved field survives an upgrade ([#2735](https://github.com/intent-hq/intentd/pull/2735))
+
+
+## [0.11.59] - 2026-10-27
+
+### 🧪 Testing
+
+- *(core)* Lint against hard-coded current harness version literals ([#2726](https://github.com/intent-hq/intentd/pull/2726))
+
+
+## [0.11.58] - 2026-10-26
+
+### 🚀 Features
+
+- *(discussions)* Add workspace-wide creation and role management ([#2616](https://github.com/intent-hq/intentd/pull/2616))
+
+
+## [0.11.57] - 2026-10-26
+
+### 🔧 Refactor
+
+- *(services)* Gather runtime-dependent core tests beside the runtime ([#2730](https://github.com/intent-hq/intentd/pull/2730))
+
+
+## [0.11.56] - 2026-10-26
+
+### 🔧 Refactor
+
+- *(services)* Route remaining runtime calls through ports before the crate move ([#2728](https://github.com/intent-hq/intentd/pull/2728))
+
+
+## [0.11.55] - 2026-10-26
+
+### 🔧 Refactor
+
+- *(services)* Route runtime through public core accessors ([#2719](https://github.com/intent-hq/intentd/pull/2719))
+- *(core)* Define harness guidance version sets in intent-core ([#2717](https://github.com/intent-hq/intentd/pull/2717))
+
+### 📚 Documentation
+
+- *(guide)* Describe the pinned Default profile in Settings → Providers ([#2718](https://github.com/intent-hq/intentd/pull/2718))
+
+
+## [0.11.54] - 2026-10-26
+
+### 🐛 Bug Fixes
+
+- *(agent)* Attach context notes by reference instead of inlining images ([#2710](https://github.com/intent-hq/intentd/pull/2710))
+
+### 🔧 Refactor
+
+- *(services)* Cut remaining lifecycle references into runtime ([#2714](https://github.com/intent-hq/intentd/pull/2714))
+
+
+## [0.11.53] - 2026-10-26
+
+### 🔧 Refactor
+
+- *(services)* Cut agent-side inbound references into runtime ([#2712](https://github.com/intent-hq/intentd/pull/2712))
+
+
+## [0.11.52] - 2026-10-26
+
+### 🔧 Refactor
+
+- *(services)* Add an agent-wake port for runtime ([#2707](https://github.com/intent-hq/intentd/pull/2707))
+
+
+## [0.11.51] - 2026-10-26
+
+### 🔧 Refactor
+
+- *(core)* Build Workspace rows with a shared Default ([#2699](https://github.com/intent-hq/intentd/pull/2699))
+
+
+## [0.11.50] - 2026-10-26
+
+### 🚀 Features
+
+- *(pr-monitor)* Report every new review and which commit it covers ([#2695](https://github.com/intent-hq/intentd/pull/2695))
+
+### 🐛 Bug Fixes
+
+- *(harness)* Stop duplicating the workspace block for default agents ([#2698](https://github.com/intent-hq/intentd/pull/2698))
+
+### 🔧 Refactor
+
+- *(services)* Route scripts and hooks through a runtime port ([#2697](https://github.com/intent-hq/intentd/pull/2697))
+- *(services)* Route terminals and browser tabs through the runtime port ([#2702](https://github.com/intent-hq/intentd/pull/2702))
+
+
+## [0.11.49] - 2026-10-26
+
+### 🐛 Bug Fixes
+
+- *(mcp)* State when ws.pr.unmonitor may stop a monitor in its summary ([#2694](https://github.com/intent-hq/intentd/pull/2694))
+- Bump claude-agent-acp pin to v0.95.0 ([#2543](https://github.com/intent-hq/intentd/pull/2543))
+
+
+## [0.11.48] - 2026-10-26
+
+### 🚀 Features
+
+- *(workspace)* Add backgroundTasksRunning flag for agent background tasks ([#2688](https://github.com/intent-hq/intentd/pull/2688))
+
+### 🧪 Testing
+
+- *(catalog)* Freeze protocol methods with a golden name list ([#2692](https://github.com/intent-hq/intentd/pull/2692))
+- Own every e2e daemon through GuardedChild so none outlives its test ([#2689](https://github.com/intent-hq/intentd/pull/2689))
+
+
+## [0.11.47] - 2026-10-25
+
+### 🚀 Features
+
+- Add consented desktop control sessions and agent API ([#2245](https://github.com/intent-hq/intentd/pull/2245))
+
+### 🐛 Bug Fixes
+
+- *(workspace-api)* Keep large-note reads and committed writes within the script heap ([#2685](https://github.com/intent-hq/intentd/pull/2685))
+
+
+## [0.11.46] - 2026-10-25
+
+### 🚀 Features
+
+- Add the Retired workspace state and workspace.retire ([#2605](https://github.com/intent-hq/intentd/pull/2605))
+
+### 🔧 Refactor
+
+- *(services)* Add a feature port registry and startup check ([#2682](https://github.com/intent-hq/intentd/pull/2682))
+
+### 🧪 Testing
+
+- *(intent-services)* Put every 64-record budget control on one load-proof script budget ([#2686](https://github.com/intent-hq/intentd/pull/2686))
+
+
+## [0.11.45] - 2026-10-25
+
+### 🐛 Bug Fixes
+
+- *(notes)* Serialize metadata writes on the note write lane ([#2683](https://github.com/intent-hq/intentd/pull/2683))
+
+### 🧪 Testing
+
+- *(intent-services)* Give the 64-record quota controls a load-proof script budget ([#2669](https://github.com/intent-hq/intentd/pull/2669))
+
+
+## [0.11.44] - 2026-10-25
+
+### 🚀 Features
+
+- Refresh PR state when agents go idle ([#2665](https://github.com/intent-hq/intentd/pull/2665))
+- *(agents)* Include nameExplicitlySet in agent:renamed events ([#2668](https://github.com/intent-hq/intentd/pull/2668))
+- *(agents)* Report persisted nameExplicitlySet on name-bearing agent:updated ([#2677](https://github.com/intent-hq/intentd/pull/2677))
+
+### 🔧 Refactor
+
+- *(services)* Move workspace transfer into intent-svc-transfer ([#2660](https://github.com/intent-hq/intentd/pull/2660))
+- *(notes)* Require the note write lock to save note content ([#2673](https://github.com/intent-hq/intentd/pull/2673))
+- *(services)* Add the intent-app composition root ([#2675](https://github.com/intent-hq/intentd/pull/2675))
+
+### 🧪 Testing
+
+- *(events)* Make the live watch wait the default and lint the settle-only one ([#2671](https://github.com/intent-hq/intentd/pull/2671))
+- Stop sitter fake daemons leaking past their tests ([#2667](https://github.com/intent-hq/intentd/pull/2667))
+- Catch fixed test waits held in consts and lets ([#2663](https://github.com/intent-hq/intentd/pull/2663))
+- Pin hermetic test daemons to resume-on-start off ([#2672](https://github.com/intent-hq/intentd/pull/2672))
+
+
+## [0.11.43] - 2026-10-25
+
+### 🐛 Bug Fixes
+
+- *(store)* Retry write-pool acquire timeouts in delete sweeps ([#2658](https://github.com/intent-hq/intentd/pull/2658))
+
+
+## [0.11.42] - 2026-10-25
+
+### 🚀 Features
+
+- *(scripts)* Arm a completion monitor when an agent starts a script ([#2617](https://github.com/intent-hq/intentd/pull/2617))
+
+### 📚 Documentation
+
+- *(guide)* Finished-agent toast skips the chat you're viewing ([#2654](https://github.com/intent-hq/intentd/pull/2654))
+
+### 🧪 Testing
+
+- *(intentd)* Wait for persisted idle before SIGKILL in codex effort e2e ([#2652](https://github.com/intent-hq/intentd/pull/2652))
+
+
+## [0.11.41] - 2026-10-24
+
+### 🐛 Bug Fixes
+
+- *(notes)* Serialize content writes per note so parallel edits stop conflicting ([#2649](https://github.com/intent-hq/intentd/pull/2649))
+
+### 🔧 Refactor
+
+- *(services)* Expose a feature API and test-hooks feature ([#2650](https://github.com/intent-hq/intentd/pull/2650))
+
+### 🧪 Testing
+
+- *(intent-services)* Share the liveness budget with git-metadata event waits ([#2655](https://github.com/intent-hq/intentd/pull/2655))
+
+
+## [0.11.40] - 2026-10-24
+
+### 🚀 Features
+
+- *(profiles)* Name and environment overrides for the Codex/Claude Code Default configuration ([#2640](https://github.com/intent-hq/intentd/pull/2640))
+
+### 🐛 Bug Fixes
+
+- Keep embedded arrows from ending a previewed prompts block ([#2625](https://github.com/intent-hq/intentd/pull/2625))
+
+### 🧪 Testing
+
+- *(intent-services)* Wait for live watches through a creation retry ([#2648](https://github.com/intent-hq/intentd/pull/2648))
+
+
+## [0.11.39] - 2026-10-24
+
+### 🚀 Features
+
+- *(failover)* Share provider quota state across conversations ([#2624](https://github.com/intent-hq/intentd/pull/2624))
+- *(workspace)* Add scriptsRunning flag and count script monitors as waiting ([#2637](https://github.com/intent-hq/intentd/pull/2637))
+
+### 🔧 Refactor
+
+- *(services)* Route workspace transfer through a feature port ([#2647](https://github.com/intent-hq/intentd/pull/2647))
+
+### ⚡ Performance
+
+- Shrink agent-turn poll frames to restore stack headroom ([#2642](https://github.com/intent-hq/intentd/pull/2642))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(intentd)* Build integration tests as a few suite executables ([#2635](https://github.com/intent-hq/intentd/pull/2635))
+
+
+## [0.11.38] - 2026-10-23
+
+### 🐛 Bug Fixes
+
+- *(agents)* Interrupt idle agents whose background workers a restart kills ([#2638](https://github.com/intent-hq/intentd/pull/2638))
+
+
+## [0.11.37] - 2026-10-23
+
+### 🚀 Features
+
+- *(acp)* Lower agent IO priority and demote ephemeral adapter runs ([#2634](https://github.com/intent-hq/intentd/pull/2634))
+
+
+## [0.11.36] - 2026-10-23
+
+### 📚 Documentation
+
+- *(guide)* Mention the in-app agent-finished notification ([#2629](https://github.com/intent-hq/intentd/pull/2629))
+
+### 🧪 Testing
+
+- Scale native request acquire and frame waits with the test timeout multiplier ([#2626](https://github.com/intent-hq/intentd/pull/2626))
+
+
+## [0.11.35] - 2026-10-23
+
+### 🐛 Bug Fixes
+
+- Report skipped PR checks separately from passed ([#2623](https://github.com/intent-hq/intentd/pull/2623))
+- *(store)* Create the database file before the write pool connects ([#2633](https://github.com/intent-hq/intentd/pull/2633))
+
+### 📚 Documentation
+
+- *(guide)* Drop the removed Collapse tool activity setting ([#2628](https://github.com/intent-hq/intentd/pull/2628))
+
+
+## [0.11.34] - 2026-10-23
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Report merge-queue ejections on cheap polls ([#2622](https://github.com/intent-hq/intentd/pull/2622))
+
+
+## [0.11.33] - 2026-10-23
+
+### 🚀 Features
+
+- *(sitter)* Send weekly/monthly/install flags and install age ([#2600](https://github.com/intent-hq/intentd/pull/2600))
+
+### 🐛 Bug Fixes
+
+- *(pr-monitor)* Ignore merge-queue ejections older than the current queue entry ([#2595](https://github.com/intent-hq/intentd/pull/2595))
+
+### 🧪 Testing
+
+- Classify every fixed test wait and empty the fixed-deadline baseline ([#2603](https://github.com/intent-hq/intentd/pull/2603))
+
+
+## [0.11.32] - 2026-10-23
+
+### 🐛 Bug Fixes
+
+- *(history)* Tell replayed models the XML escaping is not part of the text ([#2614](https://github.com/intent-hq/intentd/pull/2614))
+
+### 🧪 Testing
+
+- Check the quota classifier against real ACP adapter errors ([#2612](https://github.com/intent-hq/intentd/pull/2612))
+
+
+## [0.11.31] - 2026-10-23
+
+### 🚀 Features
+
+- *(pr-monitor)* Flag a PR head on which CI never started ([#2604](https://github.com/intent-hq/intentd/pull/2604))
+
+
+## [0.11.30] - 2026-10-22
+
+### 🚀 Features
+
+- Add workspace discussions, agent messaging and guest roles ([#2432](https://github.com/intent-hq/intentd/pull/2432))
+
+
+## [0.11.29] - 2026-10-22
+
+### 🐛 Bug Fixes
+
+- Treat Claude Code weekly/session limit errors as quota ([#7615](https://github.com/intent-hq/intentd/pull/7615)) ([#2607](https://github.com/intent-hq/intentd/pull/2607))
+
+### 📚 Documentation
+
+- *(browser)* Document background hosting and snapshot mount-on-demand ([#2541](https://github.com/intent-hq/intentd/pull/2541))
+
+
 ## [0.11.28] - 2026-10-22
 
 ### 🚀 Features

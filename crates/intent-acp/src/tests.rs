@@ -187,6 +187,51 @@ async fn structured_notices_are_negotiated_with_and_without_callbacks() {
     }
 }
 
+/// Cursor turns on native subagents when `clientCapabilities.subagents` or
+/// `clientCapabilities._meta.subagents` is present, and switches its model
+/// option to a parameterized picker on `_meta.parameterizedModelPicker`.
+/// Neither may be advertised, under any callback/monitoring offer, and the
+/// handshake must never send `authenticate` (Cursor's `cursor_login` starts
+/// a browser login on a signed-out host).
+#[tokio::test]
+async fn cursor_initialize_advertises_no_subagents_or_model_picker_and_skips_authenticate() {
+    use crate::callback_registration::CallbackOffer;
+    use crate::review_monitoring::ReviewMonitoringOffer;
+    let cursor = intent_providers::find_provider("cursor").unwrap();
+    for (offer, monitoring) in [
+        (CallbackOffer::Disabled, ReviewMonitoringOffer::Disabled),
+        (CallbackOffer::V1, ReviewMonitoringOffer::Disabled),
+        (CallbackOffer::V1, ReviewMonitoringOffer::V1),
+    ] {
+        let (conn, responder, _stderr) = connect_mock(ConnectionHooks::default());
+        let result = crate::handshake::handshake_with_review_monitoring(
+            std::sync::Arc::new(conn),
+            cursor,
+            offer,
+            monitoring,
+        )
+        .await
+        .unwrap();
+        assert!(!result.ordinary.authenticated);
+        drop(result);
+        let seen = responder.await.unwrap();
+        assert!(
+            seen.iter().all(|frame| frame["method"] != "authenticate"),
+            "{seen:?}"
+        );
+        let caps = &seen[0]["params"]["clientCapabilities"];
+        assert!(caps.get("subagents").is_none(), "{caps}");
+        let meta = caps.get("_meta").cloned().unwrap_or_else(|| json!({}));
+        assert!(meta.get("subagents").is_none(), "{meta}");
+        assert!(meta.get("parameterizedModelPicker").is_none(), "{meta}");
+        let text = caps.to_string();
+        assert!(
+            !text.contains("subagents") && !text.contains("parameterizedModelPicker"),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn structured_notices_are_consumed_without_becoming_chunks() {
     for severity in ["info", "warning", "error", "_custom"] {
@@ -232,47 +277,6 @@ fn structured_notices_without_description_and_legacy_text_remain_distinct() {
     assert!(!thought);
 }
 
-#[tokio::test]
-async fn antigravity_auth_marker_fails_pending_and_future_requests_without_url() {
-    let (client_write, mut agent_read) = tokio::io::duplex(4096);
-    let (mut agent_write, client_read) = tokio::io::duplex(4096);
-    let conn = Connection::new(
-        client_write,
-        client_read,
-        None,
-        ConnectionHooks {
-            auth_required_stdout_marker: Some("INTENT_ACP_AUTH_REQUIRED"),
-            ..Default::default()
-        },
-    );
-    let server = tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let mut buffer = [0u8; 4096];
-        assert!(agent_read.read(&mut buffer).await.unwrap() > 0);
-        agent_write
-            .write_all(b"INTENT_ACP_AUTH_REQUIRED\nhttps://accounts.google.com/secret-oauth-url\n")
-            .await
-            .unwrap();
-    });
-    let result = conn
-        .request("session/new", json!({}))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(result.contains("Authentication required"));
-    assert!(!result.contains("secret-oauth-url"));
-    server.await.unwrap();
-    assert!(conn
-        .request("session/new", json!({}))
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("Authentication required"));
-    assert_eq!(conn.pending_len(), 0);
-}
-
-/// An unparseable stdout line is attributed to its agent and measured, never
-/// echoed: the WARN carries the agent id and the line length only.
 #[tokio::test]
 async fn unparseable_stdout_line_warns_with_agent_and_length_only() {
     let capture = WarnCapture::default();
@@ -356,7 +360,6 @@ async fn routes_requests_and_notifications() {
         workers: None,
         auth_error_patterns: Vec::new(),
         stderr_log_dir: None,
-        auth_required_stdout_marker: None,
         agent_id: None,
     };
 
@@ -3168,6 +3171,7 @@ mod mcp_tests {
                     hash: "deadbeef".to_string(),
                     files: vec!["a.txt".to_string()],
                     file_count: 1,
+                    pushed: None,
                 })
             })
         }
@@ -3315,9 +3319,8 @@ mod mcp_tests {
             self.get_my_task_calls.lock().unwrap().push(key.clone());
             Box::pin(async move {
                 if key == "task-missing" {
-                    // Mirrors the services impl, which wraps the store's
-                    // NotFound as Error::Internal("Task note not found").
-                    return Err(Error::Internal("Task note not found".to_string()));
+                    // Mirrors the services impl: an unknown id is NotFound.
+                    return Err(Error::NotFound("task note task-missing".to_string()));
                 }
                 let task = TaskMetadata {
                     status: TaskStatus::InProgress,
@@ -4223,6 +4226,204 @@ mod client_served_tests {
             .contains(&"agent:permission:request".to_string()));
     }
 
+    /// A Codex session in a restricted sandbox still denies escalation under
+    /// every headless policy, but an interactive chat asks the user instead.
+    #[tokio::test]
+    async fn restricted_codex_escalation_asks_only_under_interactive() {
+        let modes: agent_client_protocol::schema::v1::SessionModeState = serde_json::from_value(
+            json!({"currentModeId":"workspace-write","availableModes":[{"id":"workspace-write","name":"Workspace"},{"id":"read-only","name":"Read"}]}),
+        )
+        .unwrap();
+        for policy in [
+            PermissionPolicy::AllowAll,
+            PermissionPolicy::AutoByRisk,
+            PermissionPolicy::Interactive,
+        ] {
+            let root = temp_dir();
+            let (handler, registry) = build_handler(
+                root.path(),
+                policy,
+                Arc::new(MockSink::default()),
+                PermissionRegistry::new(),
+            );
+            let (conn, mut req_rx, mut writer, mut reader) = connect_handler();
+            crate::codex_sandbox::configure(&conn, "codex", "acp-1", Some(&modes));
+            let req = send(
+                &mut writer,
+                &mut req_rx,
+                13,
+                "session/request_permission",
+                permission_params("Run curl outside the sandbox"),
+            )
+            .await;
+            let handler = Arc::new(handler);
+            let conn = Arc::new(conn);
+            let task = {
+                let (handler, conn) = (handler.clone(), conn.clone());
+                tokio::spawn(async move { handler.serve(&conn, req).await.unwrap() })
+            };
+            if policy == PermissionPolicy::Interactive {
+                let request_id = loop {
+                    if let Some(data) = registry.pending().first() {
+                        break data.request_id.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                assert!(registry.resolve(
+                    &request_id,
+                    PermissionOutcome::Selected {
+                        option_id: "allow_once".to_string()
+                    }
+                ));
+            }
+            task.await.unwrap();
+            let resp = read_frame(&mut reader).await;
+            let expected = if policy == PermissionPolicy::Interactive {
+                "allow_once"
+            } else {
+                "reject_once"
+            };
+            assert_eq!(
+                resp["result"]["outcome"]["optionId"],
+                json!(expected),
+                "{policy:?}"
+            );
+        }
+    }
+
+    /// Cursor's own permission request shape (cursor-agent 2026.11.05-86047df):
+    /// `allow-always` first would persist an allowlist entry in the user's
+    /// Cursor config, so it is deliberately listed ahead of `allow-once` here.
+    fn cursor_permission_params() -> Value {
+        json!({
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "tc-1", "title": "Run git status", "kind": "execute", "status": "pending" },
+            "options": [
+                { "optionId": "allow-always", "name": "Allow always", "kind": "allow_always" },
+                { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }
+            ]
+        })
+    }
+
+    /// With `auto_allow_once`, an auto-approved prompt answers `allow-once`;
+    /// without it the legacy first-non-destructive pick is unchanged.
+    #[tokio::test]
+    async fn auto_allow_once_selects_the_allow_once_option() {
+        for (allow_once, expected) in [(true, "allow-once"), (false, "allow-always")] {
+            let root = temp_dir();
+            let sink = Arc::new(MockSink::default());
+            let (handler, _reg) = build_handler(
+                root.path(),
+                PermissionPolicy::AllowAll,
+                sink.clone(),
+                PermissionRegistry::new(),
+            );
+            let handler = handler.with_auto_allow_once(allow_once);
+            let (conn, mut req_rx, mut writer, mut reader) = connect_handler();
+            let req = send(
+                &mut writer,
+                &mut req_rx,
+                11,
+                "session/request_permission",
+                cursor_permission_params(),
+            )
+            .await;
+            handler.serve(&conn, req).await.unwrap();
+            let resp = read_frame(&mut reader).await;
+            assert_eq!(resp["result"]["outcome"]["outcome"], json!("selected"));
+            assert_eq!(resp["result"]["outcome"]["optionId"], json!(expected));
+        }
+    }
+
+    /// Denials keep picking the reject option even with `auto_allow_once`.
+    #[tokio::test]
+    async fn auto_allow_once_does_not_change_denials() {
+        let root = temp_dir();
+        let (handler, _reg) = build_handler(
+            root.path(),
+            PermissionPolicy::DenyAll,
+            Arc::new(MockSink::default()),
+            PermissionRegistry::new(),
+        );
+        let handler = handler.with_auto_allow_once(true);
+        let (conn, mut req_rx, mut writer, mut reader) = connect_handler();
+        let req = send(
+            &mut writer,
+            &mut req_rx,
+            12,
+            "session/request_permission",
+            cursor_permission_params(),
+        )
+        .await;
+        handler.serve(&conn, req).await.unwrap();
+        let resp = read_frame(&mut reader).await;
+        assert_eq!(resp["result"]["outcome"]["optionId"], json!("reject-once"));
+    }
+
+    /// `cursor/ask_question` (params carry no sessionId) is answered with the
+    /// skipped outcome, never `method not found`, under every policy.
+    #[tokio::test]
+    async fn cursor_ask_question_is_answered_skipped() {
+        for policy in [PermissionPolicy::Interactive, PermissionPolicy::AllowAll] {
+            let root = temp_dir();
+            let sink = Arc::new(MockSink::default());
+            let (handler, _reg) =
+                build_handler(root.path(), policy, sink.clone(), PermissionRegistry::new());
+            let (conn, mut req_rx, mut writer, mut reader) = connect_handler();
+            let req = send(
+                &mut writer,
+                &mut req_rx,
+                13,
+                crate::CURSOR_ASK_QUESTION_METHOD,
+                json!({
+                    "toolCallId": "ask-1",
+                    "title": "Pick a framework",
+                    "questions": [{
+                        "id": "q1", "prompt": "Which one?", "allowMultiple": false,
+                        "options": [{ "id": "a", "label": "React" }, { "id": "b", "label": "Svelte" }]
+                    }]
+                }),
+            )
+            .await;
+            handler.serve(&conn, req).await.unwrap();
+            let resp = read_frame(&mut reader).await;
+            assert!(resp.get("error").is_none(), "{resp}");
+            assert_eq!(resp["id"], json!(13));
+            assert_eq!(resp["result"]["outcome"]["outcome"], json!("skipped"));
+            assert!(resp["result"]["outcome"]["reason"].is_string());
+            assert!(sink.types().is_empty(), "no permission prompt is raised");
+        }
+    }
+
+    /// `cursor/task` (captured: sent after a native Task tool call) gets an
+    /// empty success result, not `method not found`.
+    #[tokio::test]
+    async fn cursor_task_report_is_acknowledged_with_an_empty_result() {
+        let root = temp_dir();
+        let sink = Arc::new(MockSink::default());
+        let (handler, _reg) = build_handler(
+            root.path(),
+            PermissionPolicy::AllowAll,
+            sink.clone(),
+            PermissionRegistry::new(),
+        );
+        let (conn, mut req_rx, mut writer, mut reader) = connect_handler();
+        let req = send(
+            &mut writer,
+            &mut req_rx,
+            14,
+            crate::CURSOR_TASK_METHOD,
+            json!({"toolCallId":"call-27e9fb5d-2f35-4699-83db-5f3c01ce559a-3\nfc_93650954-f819-9d9f-9e36-f87a8cad6bd7_0","description":"Reply with HELLO","prompt":"Your only job is to reply with exactly the word HELLO and nothing else. Do not call any tools. Do not add punctuation or explanation.","subagentType":"unspecified","model":"default","agentId":"29a69723-caee-4eb1-ae48-1b5141dea32b","durationMs":1473}),
+        )
+        .await;
+        handler.serve(&conn, req).await.unwrap();
+        let resp = read_frame(&mut reader).await;
+        assert!(resp.get("error").is_none(), "{resp}");
+        assert_eq!(resp["result"], json!({}));
+        assert!(sink.types().is_empty());
+    }
+
     #[tokio::test]
     async fn permission_times_out_to_cancelled() {
         let root = temp_dir();
@@ -4475,10 +4676,10 @@ mod error_tests {
             ),
             (
                 AcpError::ProviderNotFound {
-                    command: "antigravity-acp".into(),
+                    command: "agy".into(),
                     launch: crate::spawn::LaunchMode::BareCommand,
                 },
-                "provider executable not found: `antigravity-acp` (bare command; no \
+                "provider executable not found: `agy` (bare command; no \
                  providers.paths override or discovered binary resolved, so it was looked up \
                  on the daemon PATH)",
             ),
@@ -5221,12 +5422,12 @@ mod _dead_dispatch_unit_tests {
     async fn get_my_task_arm_surfaces_not_found_error() {
         let (srv, api) = server();
         let resp = call(&srv, "get_my_task", json!({ "taskNoteId": "task-missing" })).await;
-        // Error::Internal → -32603 (matches services impl wrapping).
-        assert_eq!(resp["error"]["code"], json!(-32603));
+        // Error::NotFound → -32602 (a plain not-found, not an internal error).
+        assert_eq!(resp["error"]["code"], json!(-32602));
         assert!(resp["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("Task note not found"));
+            .contains("not found: task note task-missing"));
         assert_eq!(
             *api.get_my_task_calls.lock().unwrap(),
             vec!["task-missing".to_string()]
@@ -5389,7 +5590,7 @@ mod mcp_bridge_tests {
         let bridge = serve_workspace_mcp_tcp(build_bridge_server())
             .await
             .unwrap();
-        let stream = TcpStream::connect(bridge.connect_addr()).await.unwrap();
+        let stream = bridge.connect().await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
 
@@ -5412,12 +5613,129 @@ mod mcp_bridge_tests {
         assert_eq!(resp["result"]["protocolVersion"], json!("2024-11-05"));
     }
 
+    /// Read until EOF and return everything the listener sent: an
+    /// unauthenticated connection must be closed without any response line.
+    async fn read_to_eof(stream: TcpStream) -> String {
+        let (read, _w) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        let mut all = String::new();
+        // A reset (unread bytes at close) is as much a refusal as a clean EOF.
+        let _closed = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut all),
+        )
+        .await
+        .expect("the listener closes an unauthenticated connection");
+        all
+    }
+
+    async fn try_send_line(stream: &mut TcpStream, line: &str) {
+        let _ = stream.write_all(format!("{line}\n").as_bytes()).await;
+        let _ = stream.flush().await;
+    }
+
+    /// Security regression: any local process (another OS user, or a browser
+    /// cross-protocol POST) could reach the per-agent loopback listener and
+    /// run `workspace_api` with the agent's authority. A connection whose
+    /// first line is a JSON-RPC frame instead of the bridge secret is closed
+    /// without dispatching anything.
+    #[tokio::test]
+    async fn unauthenticated_connection_is_refused() {
+        let bridge = serve_workspace_mcp_tcp(build_bridge_server())
+            .await
+            .unwrap();
+        let mut stream = TcpStream::connect(bridge.addr()).await.unwrap();
+        try_send_line(
+            &mut stream,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+        )
+        .await;
+        try_send_line(
+            &mut stream,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+        )
+        .await;
+        assert_eq!(read_to_eof(stream).await, "", "no response may be served");
+    }
+
+    /// A wrong or truncated secret, or an HTTP request head (cross-protocol
+    /// abuse from a web page), is refused the same way.
+    #[tokio::test]
+    async fn wrong_secret_and_http_preamble_are_refused() {
+        let bridge = serve_workspace_mcp_tcp(build_bridge_server())
+            .await
+            .unwrap();
+        let token = bridge.auth_token().to_owned();
+        let wrong = format!("{}x", &token[..token.len() - 1]);
+        for first in [
+            crate::bridge_auth_line(&wrong),
+            crate::bridge_auth_line(&token[..token.len() - 1]),
+            crate::bridge_auth_line(""),
+            "POST / HTTP/1.1\r\n".to_string(),
+        ] {
+            let mut stream = TcpStream::connect(bridge.addr()).await.unwrap();
+            stream.write_all(first.as_bytes()).await.unwrap();
+            send_line(
+                &mut stream,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+            )
+            .await;
+            assert_eq!(
+                read_to_eof(stream).await,
+                "",
+                "refused first line: {first:?}"
+            );
+        }
+    }
+
+    /// An unauthenticated peer cannot grow memory with an endless first
+    /// line: the listener reads at most the auth line's length, then closes.
+    #[tokio::test]
+    async fn oversized_first_line_is_refused_without_buffering() {
+        let bridge = serve_workspace_mcp_tcp(build_bridge_server())
+            .await
+            .unwrap();
+        let mut stream = TcpStream::connect(bridge.addr()).await.unwrap();
+        let flood = vec![b'a'; 1024 * 1024];
+        let _ = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            stream.write_all(&flood),
+        )
+        .await;
+        assert_eq!(read_to_eof(stream).await, "");
+    }
+
+    /// Each listener mints its own secret, so one agent's secret never opens
+    /// another agent's bridge.
+    #[tokio::test]
+    async fn each_listener_has_a_distinct_secret() {
+        let a = serve_workspace_mcp_tcp(build_bridge_server())
+            .await
+            .unwrap();
+        let b = serve_workspace_mcp_tcp(build_bridge_server())
+            .await
+            .unwrap();
+        assert_eq!(a.auth_token().len(), 64);
+        assert_ne!(a.auth_token(), b.auth_token());
+        let mut stream = TcpStream::connect(b.addr()).await.unwrap();
+        stream
+            .write_all(crate::bridge_auth_line(a.auth_token()).as_bytes())
+            .await
+            .unwrap();
+        try_send_line(
+            &mut stream,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+        )
+        .await;
+        assert_eq!(read_to_eof(stream).await, "");
+    }
+
     #[tokio::test]
     async fn empty_and_malformed_lines_are_tolerated() {
         let bridge = serve_workspace_mcp_tcp(build_bridge_server())
             .await
             .unwrap();
-        let mut stream = TcpStream::connect(bridge.connect_addr()).await.unwrap();
+        let mut stream = bridge.connect().await.unwrap();
         // A blank line and a non-JSON line both produce no response and must not
         // close the connection; the follow-up request still gets answered.
         send_line(&mut stream, "").await;
@@ -5439,7 +5757,7 @@ mod mcp_bridge_tests {
         let bridge = serve_workspace_mcp_tcp(build_bridge_server())
             .await
             .unwrap();
-        let mut stream = TcpStream::connect(bridge.connect_addr()).await.unwrap();
+        let mut stream = bridge.connect().await.unwrap();
         // A notification (no `id`) yields no response, then a request still works.
         send_line(
             &mut stream,
@@ -5500,7 +5818,6 @@ mod mcp_bridge_tests {
         use serde_json::{json, Value};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-        use tokio::net::TcpStream;
         use tokio::sync::Notify;
         use tokio::time::timeout;
 
@@ -5594,7 +5911,7 @@ mod mcp_bridge_tests {
         ) {
             let dispatch = Arc::new(TestDispatch::default());
             let bridge = serve_mcp_tcp(dispatch.clone()).await.unwrap();
-            let stream = TcpStream::connect(bridge.connect_addr()).await.unwrap();
+            let stream = bridge.connect().await.unwrap();
             let (read, write) = stream.into_split();
             (dispatch, bridge, write, BufReader::new(read))
         }
@@ -5746,7 +6063,6 @@ mod mcp_bridge_tests {
         use serde_json::{json, Value};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-        use tokio::net::TcpStream;
         use tokio::time::timeout;
 
         use crate::mcp_bridge::{
@@ -5809,7 +6125,7 @@ mod mcp_bridge_tests {
             let bridge = serve_mcp_tcp_with_timeout(dispatch.clone(), TEST_DEADLINE)
                 .await
                 .unwrap();
-            let stream = TcpStream::connect(bridge.connect_addr()).await.unwrap();
+            let stream = bridge.connect().await.unwrap();
             let (read, write) = stream.into_split();
             (dispatch, bridge, write, BufReader::new(read))
         }
@@ -6020,7 +6336,7 @@ mod mcp_bridge_tests {
             let (stdin, stdin_remote) = tokio::io::duplex(64 * 1024);
             let (stdout_remote, stdout) = tokio::io::duplex(64 * 1024);
             let handle = tokio::spawn(async move {
-                run_bridge(&addr.to_string(), stdin_remote, stdout_remote, cfg).await
+                run_bridge(&addr.to_string(), stdin_remote, stdout_remote, cfg, None).await
             });
             BridgeHarness {
                 stdin,
@@ -6335,6 +6651,72 @@ mod mcp_bridge_tests {
             assert_eq!(resp["result"]["ok"], json!(true));
         }
 
+        /// The bridge authenticates on every connection, including a
+        /// mid-session reconnect: the listener refuses any connection whose
+        /// first line is not the secret, so a reconnect that skipped it would
+        /// silently lose the session.
+        #[tokio::test]
+        async fn every_connect_and_reconnect_presents_the_bridge_secret() {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stdin, stdin_remote) = tokio::io::duplex(64 * 1024);
+            let (stdout_remote, stdout) = tokio::io::duplex(64 * 1024);
+            let handle = tokio::spawn(async move {
+                run_bridge(
+                    &addr.to_string(),
+                    stdin_remote,
+                    stdout_remote,
+                    fast_cfg(),
+                    Some("s3cret".to_string()),
+                )
+                .await
+            });
+            let mut bridge = BridgeHarness {
+                stdin,
+                stdout: BufReader::new(stdout),
+                handle,
+            };
+            let expected = crate::bridge_auth_line("s3cret");
+            for id in [1, 2] {
+                let (conn, _) = timeout(
+                    intentd_test_support::test_timeout(Duration::from_secs(5)),
+                    listener.accept(),
+                )
+                .await
+                .expect("bridge connected")
+                .unwrap();
+                let (read, mut write) = conn.into_split();
+                let mut lines = BufReader::new(read).lines();
+                bridge.send_request(id).await;
+                let first = timeout(
+                    intentd_test_support::test_timeout(Duration::from_secs(5)),
+                    lines.next_line(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                assert_eq!(format!("{first}\n"), expected, "connection {id}");
+                let line = timeout(
+                    intentd_test_support::test_timeout(Duration::from_secs(5)),
+                    lines.next_line(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let resp = json!({"jsonrpc":"2.0","id":msg["id"],"result":{"ok":true}});
+                write
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(bridge.read_response().await["id"], json!(id));
+                // Drop the connection; the bridge must reconnect and
+                // authenticate again for the next request.
+            }
+        }
+
         /// Regression for monorepo#906: a stdin line that races a *pending*
         /// mid-session reconnect attempt must be decided by that attempt's
         /// outcome, not rejected against possibly stale readiness. The gated
@@ -6413,6 +6795,7 @@ mod mcp_bridge_tests {
             // the line before the gate opens, so the race is exercised).
             bridge.send_request(2).await;
             let mut peek = String::new();
+            // fixed-deadline: allow — stays under fast_cfg()'s 2s reconnect_window, after which the bridge may legitimately reject
             let silent = timeout(
                 Duration::from_millis(200),
                 bridge.stdout.read_line(&mut peek),
@@ -6519,6 +6902,7 @@ mod mcp_bridge_tests {
             // to consume the line before the gate opens).
             bridge.send_request(2).await;
             let mut peek = String::new();
+            // fixed-deadline: allow — stays under fast_cfg()'s 2s reconnect_window, after which the bridge may legitimately reject
             let silent = timeout(
                 Duration::from_millis(200),
                 bridge.stdout.read_line(&mut peek),
@@ -6830,6 +7214,7 @@ mod _dead_workspace_metadata_tool_tests {
                 scope: None,
                 skip_worktree: false,
                 setup_script: None,
+                skills: None,
                 is_remote: false,
                 default_model: None,
                 pr_number: None,
@@ -6839,6 +7224,7 @@ mod _dead_workspace_metadata_tool_tests {
                 pull_requests: None,
                 archived: false,
                 archived_at: None,
+                retired_at: None,
                 task_stats: None,
                 agent_summary: None,
                 diff_summary: None,
@@ -7083,10 +7469,7 @@ mod workspace_api_tool_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use intent_core::{
-        BoxFuture, Result, Workspace, WorkspaceActivity, WorkspaceApi, WorkspaceAttention,
-        WorkspaceId, WorkspaceStatus,
-    };
+    use intent_core::{BoxFuture, Result, Workspace, WorkspaceApi, WorkspaceId};
     use serde_json::{json, Value};
 
     use crate::WorkspaceMcpServer;
@@ -7108,49 +7491,10 @@ mod workspace_api_tool_tests {
                 id: WorkspaceId::from_string(id),
                 title: id.to_string(),
                 branch: id.to_string(),
-                base_ref: None,
-                base_commit_sha: None,
-                status: WorkspaceStatus::Active,
-                status_message: None,
-                status_image_asset_id: None,
-                activity: WorkspaceActivity::Idle,
-                attention: WorkspaceAttention::None,
                 created_at: now.clone(),
                 updated_at: now,
-                last_activity: None,
-                last_content_activity: None,
-                tags: Vec::new(),
                 path: path.map(str::to_string),
-                repository_path: None,
-                repository_owner: None,
-                repository_name: None,
-                worktree_path: None,
-                scope: None,
-                skip_worktree: false,
-                setup_script: None,
-                is_remote: false,
-                default_model: None,
-                pr_number: None,
-                pr_url: None,
-                pr_status: None,
-                active_pull_request: None,
-                pull_requests: None,
-                context_links: None,
-                archived: false,
-                archived_at: None,
-                task_stats: None,
-                agent_summary: None,
-                diff_summary: None,
-                token_usage: None,
-                cow_supported: None,
-                browser_client_id: None,
-                pull_requests_total: None,
-                display_status: None,
-                waiting: false,
-                checkout_mode: None,
-                disk_usage: None,
-                pending_delete_at: None,
-                membership: None,
+                ..Default::default()
             };
             Arc::new(Self {
                 ws: Mutex::new(ws),
@@ -7271,11 +7615,17 @@ mod workspace_api_tool_tests {
 
         assert_eq!(proposal["kind"], "workspace-create");
         assert_eq!(proposal["payload"]["operation"], "workspace.create");
-        assert_eq!(
-            first["proposalId"], "Create workspace: Follow up",
-            "top-level proposalId is the applyProposal handle (preview.title, no applyToolCallId)"
+        assert_eq!(proposal["preview"]["title"], "Create workspace: Follow up");
+        let first_id = first["proposalId"].as_str().expect("proposalId");
+        assert!(
+            first_id.starts_with("workspace-create-"),
+            "top-level proposalId is the card's unique applyToolCallId: {first_id}"
         );
-        assert_eq!(first["proposalId"], proposal["preview"]["title"]);
+        assert_eq!(first["proposalId"], proposal["applyToolCallId"]);
+        assert_ne!(
+            second["proposalId"], first["proposalId"],
+            "same-titled follow-up cards never share an identity"
+        );
         assert_eq!(create["mode"], "sibling");
         assert_eq!(create["title"], "Follow up");
         assert_eq!(
@@ -7955,8 +8305,14 @@ mod workspace_api_tool_tests {
             "un-gated surface must stay advertised"
         );
 
-        // Every gate is open by default.
-        let all_on_srv = server("amber-forest", None);
+        // Every gate open: the defaults plus the off-by-default
+        // `secretRequests` toggle (PROTOCOL §5.56).
+        let all_on_srv = server("amber-forest", None).with_agent_features(
+            intent_core::settings_file::AgentFeaturesSettings {
+                secret_requests: true,
+                ..Default::default()
+            },
+        );
         let resp = all_on_srv
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .await
@@ -8086,10 +8442,13 @@ mod workspace_api_tool_tests {
     #[tokio::test]
     async fn assistant_management_discovery_matches_workspace_scope() {
         for (workspace, is_assistant) in [("amber-forest", false), ("__chief__", true)] {
-            for mcp_tools in [false, true] {
+            for (mcp_tools, desktop_control) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
                 let srv = server(workspace, None).with_agent_features(
                     intent_core::settings_file::AgentFeaturesSettings {
                         mcp_tools,
+                        desktop_control,
                         ..Default::default()
                     },
                 );
@@ -8100,6 +8459,7 @@ mod workspace_api_tool_tests {
                 let description = response["result"]["tools"][0]["description"]
                     .as_str()
                     .unwrap();
+                assert_eq!(description.contains("ws.desktop.move("), desktop_control);
                 for (namespace, method) in [("mcp", "createServer"), ("chats", "rename")] {
                     assert_eq!(
                         description.contains(&format!("ws.app.{namespace}.{method}(")),
@@ -8107,14 +8467,14 @@ mod workspace_api_tool_tests {
                     );
                     let response = call_workspace_api(
                         &srv,
-                        &format!("let help; try {{ help = await ws.help('app.{namespace}'); }} catch (_) {{ help = ''; }} return {{ installed: typeof ws.app.{namespace} !== 'undefined', advertised: help.includes('ws.app.{namespace}.{method}(') }};"),
+                        &format!("let help; try {{ help = await ws.help('app.{namespace}'); }} catch (_) {{ help = ''; }} return {{ installed: typeof ws.app.{namespace} !== 'undefined', advertised: help.includes('ws.app.{namespace}.{method}('), desktopMove: typeof ws.desktop?.move === 'function' }};"),
                     )
                     .await;
                     assert_eq!(response["result"]["isError"], false, "{response}");
                     let body: Value = serde_json::from_str(tool_text(&response)).unwrap();
                     assert_eq!(
                         body,
-                        json!({ "installed": is_assistant, "advertised": is_assistant })
+                        json!({ "installed": is_assistant, "advertised": is_assistant, "desktopMove": desktop_control })
                     );
                 }
             }
@@ -8349,8 +8709,14 @@ mod workspace_api_tool_tests {
             "un-gated surface must stay advertised"
         );
 
-        // A default top-level bridge stays byte-identical to the static const.
-        let top = server("amber-forest", None).with_sub_agent(false);
+        // A top-level bridge with every gate open stays byte-identical to
+        // the static const.
+        let top = server("amber-forest", None)
+            .with_sub_agent(false)
+            .with_agent_features(intent_core::settings_file::AgentFeaturesSettings {
+                secret_requests: true,
+                ..Default::default()
+            });
         let resp = top
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .await
@@ -8667,10 +9033,19 @@ mod wsapi3_bindings_tests {
             asset: String,
         ) -> BoxFuture<'_, Result<ReadAssetResult>> {
             self.read_asset_calls.lock().unwrap().push(asset.clone());
+            let mime_type = if std::path::Path::new(&asset)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("webm"))
+            {
+                "video/webm"
+            } else {
+                "image/png"
+            };
             Box::pin(async move {
                 Ok(ReadAssetResult {
                     asset_id: asset,
-                    mime_type: "image/png".to_string(),
+                    mime_type: mime_type.to_string(),
                     data: "AAAA".to_string(),
                     size_kb: 1,
                 })
@@ -9430,6 +9805,19 @@ mod wsapi3_bindings_tests {
         assert!(text(&resp).contains("Note not found"));
     }
 
+    /// A bracketed title stays one Markdown link (shared escaping with the
+    /// workspace links).
+    #[tokio::test]
+    async fn note_create_markdown_link_escapes_brackets_in_the_title() {
+        let (srv, _api) = server();
+        let resp = call(&srv, "return await ws.note.create('Fix [beta]', 'x');").await;
+        let v = body(&resp);
+        assert_eq!(
+            v["markdownLink"],
+            json!(r"[Fix \[beta\]](intent://local/amber-forest/note/n-new)")
+        );
+    }
+
     #[tokio::test]
     async fn note_create_returns_link_and_markdown_link() {
         let (srv, api) = server();
@@ -9552,12 +9940,43 @@ mod wsapi3_bindings_tests {
             "return await ws.note.readAsset('workspace-asset://amber-forest/img-1');",
         )
         .await;
+        let content = resp["result"]["content"].as_array().unwrap();
+        let image = content
+            .iter()
+            .find(|item| item["type"] == "image")
+            .expect("image assets must return a native MCP image block");
+        assert_eq!(image["mimeType"], json!("image/png"));
+        assert_eq!(image["data"], json!("AAAA"));
+        assert_eq!(resp["result"]["isError"], json!(false));
+
+        let resp = call(
+            &srv,
+            "const a = await ws.note.readAsset('workspace-asset://amber-forest/img-1'); return { assetId: a.assetId, mimeType: a.mimeType, data: a.data, sizeKb: a.sizeKb };",
+        )
+        .await;
         let v = body(&resp);
+        assert_eq!(v["assetId"], json!("workspace-asset://amber-forest/img-1"));
         assert_eq!(v["mimeType"], json!("image/png"));
+        assert_eq!(v["data"], json!("AAAA"));
         assert_eq!(v["sizeKb"], json!(1));
+
+        let resp = call(
+            &srv,
+            "return await ws.note.readAsset('workspace-asset://amber-forest/clip.webm');",
+        )
+        .await;
+        let v = body(&resp);
+        assert_eq!(v["mimeType"], json!("video/webm"));
+        assert_eq!(v["data"], json!("AAAA"));
+        assert_eq!(v["sizeKb"], json!(1));
+        assert!(v.get("__mcpContentItems").is_none());
         assert_eq!(
-            api.read_asset_calls.lock().unwrap()[0],
-            "workspace-asset://amber-forest/img-1"
+            *api.read_asset_calls.lock().unwrap(),
+            vec![
+                "workspace-asset://amber-forest/img-1".to_string(),
+                "workspace-asset://amber-forest/img-1".to_string(),
+                "workspace-asset://amber-forest/clip.webm".to_string(),
+            ]
         );
     }
 
@@ -9855,6 +10274,30 @@ mod wsapi3_bindings_tests {
         assert_eq!(api.comment_list_calls.lock().unwrap()[0], "n-1");
     }
 
+    // The help line must advertise the object `comment.list` actually returns.
+    #[tokio::test]
+    async fn comment_list_result_matches_documented_shape() {
+        let (srv, _api) = server();
+        let resp = call(&srv, "return await ws.comment.list('n-1');").await;
+        let v = body(&resp);
+        let mut keys: Vec<&str> = v
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["threads", "totalComments", "totalThreads"]);
+        let line = crate::mcp_server::WORKSPACE_API_DESCRIPTION
+            .lines()
+            .find(|l| l.trim_start().starts_with("ws.comment.list("))
+            .expect("comment.list help line");
+        assert!(
+            line.contains("→ { threads, totalThreads, totalComments }"),
+            "{line}"
+        );
+    }
+
     #[tokio::test]
     async fn comment_get_thread_requires_id() {
         let (srv, _api) = server();
@@ -9994,7 +10437,9 @@ mod wsapi6_bindings_tests {
     struct FakeApi {
         pr_snapshot_calls: Mutex<Vec<PrSnapshotCall>>,
         cross_list_siblings_calls: Mutex<u32>,
+        cross_list_siblings_include_retired: Mutex<Vec<bool>>,
         cross_read_note_calls: Mutex<Vec<CrossReadCall>>,
+        cross_read_note_windows: Mutex<Vec<intent_core::note_read_bounds::LineWindow>>,
         cross_list_notes_calls: Mutex<Vec<String>>,
         browser_exec_calls: Mutex<Vec<BrowserExecCall>>,
         /// When set, `browser_exec` shapes this raw FE envelope through the
@@ -10002,6 +10447,9 @@ mod wsapi6_bindings_tests {
         /// seam the production `Services::browser_exec` uses — so the JS
         /// dispatch tests exercise real shaping instead of canned replies.
         browser_exec_fe_envelope: Mutex<Option<Value>>,
+        /// When set, `browser_exec` fails with this internal error.
+        browser_exec_error: Mutex<Option<String>>,
+        browser_clients_calls: Mutex<Vec<(String, Option<String>)>>,
     }
 
     impl WorkspaceApi for FakeApi {
@@ -10044,8 +10492,16 @@ mod wsapi6_bindings_tests {
             })
         }
 
-        fn cross_workspace_list_siblings(&self, _ws: WorkspaceId) -> BoxFuture<'_, Result<Value>> {
+        fn cross_workspace_list_siblings(
+            &self,
+            _ws: WorkspaceId,
+            include_retired: bool,
+        ) -> BoxFuture<'_, Result<Value>> {
             *self.cross_list_siblings_calls.lock().unwrap() += 1;
+            self.cross_list_siblings_include_retired
+                .lock()
+                .unwrap()
+                .push(include_retired);
             Box::pin(async {
                 Ok(json!([
                     { "id": "sibling-1", "title": "Sib One", "branch": "b/1", "status": "active" },
@@ -10058,7 +10514,11 @@ mod wsapi6_bindings_tests {
             _ws: WorkspaceId,
             target: WorkspaceId,
             note_id: NoteId,
+            window: intent_core::note_read_bounds::LineWindow,
+            bounded_default: bool,
         ) -> BoxFuture<'_, Result<Value>> {
+            assert!(bounded_default, "agents get bounded defaults");
+            self.cross_read_note_windows.lock().unwrap().push(window);
             self.cross_read_note_calls
                 .lock()
                 .unwrap()
@@ -10106,6 +10566,9 @@ mod wsapi6_bindings_tests {
                 agent_id.map(|a| a.as_str().to_string()),
             ));
             let fe_envelope = self.browser_exec_fe_envelope.lock().unwrap().clone();
+            if let Some(error) = self.browser_exec_error.lock().unwrap().clone() {
+                return Box::pin(async move { Err(intent_core::Error::Internal(error)) });
+            }
             // Reference parity: a single-action batch yields the sole action's
             // envelope; multi-action yields `{ results: [...] }`. The fake
             // stands in for what the reverse channel would have returned.
@@ -10135,6 +10598,37 @@ mod wsapi6_bindings_tests {
                             .collect::<Vec<_>>()
                     }))
                 }
+            })
+        }
+
+        fn browser_clients(
+            &self,
+            ws: WorkspaceId,
+            agent_id: Option<AgentId>,
+        ) -> BoxFuture<'_, Result<Value>> {
+            self.browser_clients_calls.lock().unwrap().push((
+                ws.as_str().to_string(),
+                agent_id.map(|a| a.as_str().to_string()),
+            ));
+            Box::pin(async {
+                Ok(json!({
+                    "clients": [{
+                        "clientId": "desktop-a",
+                        "name": "Desktop A",
+                        "canHostBrowser": true,
+                        "connections": [{
+                            "connectionId": 4,
+                            "transport": "wss",
+                            "connectedAt": "2026-10-27T09:00:00Z",
+                            "canHostBrowser": true,
+                        }],
+                    }],
+                    "unpinned": { "clientId": "desktop-a", "name": "Desktop A", "connectionId": 4 },
+                    "workspace": {
+                        "clientId": "desktop-a", "name": "Desktop A", "connectionId": 4,
+                        "source": "default",
+                    },
+                }))
             })
         }
     }
@@ -10191,6 +10685,70 @@ mod wsapi6_bindings_tests {
         assert_eq!(*api.cross_list_siblings_calls.lock().unwrap(), 1);
     }
 
+    /// Each sibling row carries a ready-made workspace link so agents can
+    /// reference the workspace by a clickable title instead of its bare ID.
+    #[tokio::test]
+    async fn cross_workspace_list_siblings_rows_carry_workspace_links() {
+        let (srv, _api) = server();
+        let resp = call(&srv, "return await ws.crossWorkspace.listSiblings();").await;
+        let v = body(&resp);
+        assert_eq!(v[0]["link"], json!("intent://local/workspace/sibling-1"));
+        assert_eq!(
+            v[0]["markdownLink"],
+            json!("[Sib One](intent://local/workspace/sibling-1)")
+        );
+    }
+
+    /// `includeRetired` is strictly boolean: omission and explicit `false`
+    /// list live siblings, `true` opts in, and any other value (`"true"`,
+    /// `null`, a number, an object) is an invalid-params error that never
+    /// reaches the service.
+    #[tokio::test]
+    async fn cross_workspace_list_siblings_rejects_a_non_boolean_include_retired() {
+        let (srv, api) = server();
+        for (arg, want) in [
+            ("", false),
+            ("{ includeRetired: false }", false),
+            ("{ includeRetired: true }", true),
+        ] {
+            let resp = call(
+                &srv,
+                &format!("return await ws.crossWorkspace.listSiblings({arg});"),
+            )
+            .await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{arg}: {resp}");
+            assert_eq!(
+                api.cross_list_siblings_include_retired
+                    .lock()
+                    .unwrap()
+                    .last(),
+                Some(&want),
+                "{arg}"
+            );
+        }
+        for bad in ["'true'", "null", "1", "{}"] {
+            let resp = call(
+                &srv,
+                &format!(
+                    "return await ws.crossWorkspace.listSiblings({{ includeRetired: {bad} }});"
+                ),
+            )
+            .await;
+            let text = resp.to_string();
+            assert_eq!(resp["result"]["isError"], json!(true), "{bad}: {text}");
+            assert!(
+                text.contains("includeRetired must be a boolean")
+                    || text.contains("`includeRetired` must be a boolean"),
+                "{bad}: {text}"
+            );
+        }
+        assert_eq!(
+            *api.cross_list_siblings_calls.lock().unwrap(),
+            3,
+            "bad values never reach the api"
+        );
+    }
+
     #[tokio::test]
     async fn cross_workspace_read_note_forwards_target_and_note_ids() {
         let (srv, api) = server();
@@ -10208,6 +10766,42 @@ mod wsapi6_bindings_tests {
             *api.cross_read_note_calls.lock().unwrap(),
             vec![("sibling-1".to_string(), "n-1".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn cross_workspace_read_note_forwards_line_window() {
+        let (srv, api) = server();
+        let resp = call(
+            &srv,
+            "return await ws.crossWorkspace.readNote('sibling-1', 'n-1', { startLine: 4, maxLines: 9, startOffset: 12 });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let resp = call(
+            &srv,
+            "return await ws.crossWorkspace.readNote('sibling-1', 'n-1');",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let windows = api.cross_read_note_windows.lock().unwrap().clone();
+        assert_eq!(
+            windows,
+            vec![
+                intent_core::note_read_bounds::LineWindow {
+                    start_line: Some(4),
+                    max_lines: Some(9),
+                    start_offset: Some(12),
+                },
+                intent_core::note_read_bounds::LineWindow::default(),
+            ]
+        );
+        let resp = call(
+            &srv,
+            "return await ws.crossWorkspace.readNote('sibling-1', 'n-1', { startLine: 0 });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert!(text(&resp).contains("startLine must be a positive integer"));
     }
 
     #[tokio::test]
@@ -10617,6 +11211,98 @@ mod wsapi6_bindings_tests {
         }
     }
 
+    // `ws.browser.clients()`: the services snapshot passes through unchanged,
+    // scoped to the server's workspace, with no browser.exec dispatch.
+    #[tokio::test]
+    async fn browser_clients_returns_the_services_snapshot() {
+        let (srv, api) = server_with_caller("agent-77");
+        let resp = call(&srv, "return await ws.browser.clients();").await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let v = body(&resp);
+        assert_eq!(v["clients"][0]["connections"][0]["connectionId"], json!(4));
+        assert_eq!(v["unpinned"]["connectionId"], json!(4));
+        assert_eq!(v["workspace"]["source"], json!("default"));
+        assert_eq!(
+            *api.browser_clients_calls.lock().unwrap(),
+            vec![("amber-forest".to_string(), Some("agent-77".to_string()))]
+        );
+        assert!(api.browser_exec_calls.lock().unwrap().is_empty());
+    }
+
+    // A timed-out `browser.exec` points to `ws.browser.clients()`; other
+    // failures are left as they were.
+    #[tokio::test]
+    async fn browser_exec_timeout_points_to_browser_clients() {
+        let (srv, api) = server();
+        *api.browser_exec_error.lock().unwrap() = Some(
+            "browser.exec: reverse request timed out: browser.exec: browser client \
+             \"Desktop A\" (desktop-a) on connection 4 over wss, connected \
+             2026-10-27T09:00:00Z did not accept or answer the request within 30s"
+                .to_string(),
+        );
+        let resp = call(
+            &srv,
+            "return await ws.browser.exec([{ action: 'screenshot' }]);",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(true));
+        let message = text(&resp);
+        assert!(message.contains("on connection 4 over wss"), "{message}");
+        assert!(
+            message.contains("Call ws.browser.clients() to see this client's live connections"),
+            "{message}"
+        );
+
+        // An error the client itself returned (no daemon deadline suffix)
+        // gets no hint, even though its text says "timed out".
+        *api.browser_exec_error.lock().unwrap() =
+            Some("browser.exec: reverse request timed out: browser.exec".to_string());
+        let resp = call(
+            &srv,
+            "return await ws.browser.exec([{ action: 'screenshot' }]);",
+        )
+        .await;
+        let message = text(&resp);
+        assert!(message.contains("timed out"), "{message}");
+        assert!(!message.contains("ws.browser.clients()"), "{message}");
+
+        *api.browser_exec_error.lock().unwrap() =
+            Some("browser.exec: no client connected".to_string());
+        let resp = call(
+            &srv,
+            "return await ws.browser.exec([{ action: 'screenshot' }]);",
+        )
+        .await;
+        let message = text(&resp);
+        assert!(message.contains("no client connected"), "{message}");
+        assert!(!message.contains("ws.browser.clients()"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn browser_docs_overview_explains_timeouts_and_clients() {
+        let (srv, _api) = server();
+        let resp = call(&srv, "return await ws.browser.docs('overview');").await;
+        let v = body(&resp);
+        let doc = v.as_str().expect("docs return string");
+        assert!(doc.contains("## Troubleshooting Timeouts"));
+        assert!(doc.contains("ws.browser.clients()"));
+        assert!(doc.contains("reverse request timed out"));
+    }
+
+    #[tokio::test]
+    async fn browser_docs_overview_states_full_frame_rate_during_agent_use() {
+        let (srv, _api) = server();
+        let resp = call(&srv, "return await ws.browser.docs('overview');").await;
+        let v = body(&resp);
+        let doc = v.as_str().expect("docs return string");
+        assert!(doc.contains("**Frame rate during agent use.**"));
+        assert!(doc.contains("draws at full\nframe rate"));
+        assert!(doc.contains("30 s\nafter your last action"));
+        // The idle rate is uneven (1-57 fps measured), not a fixed 1 fps.
+        assert!(doc.contains("throttled,\nuneven rate"));
+        assert!(!doc.contains("about 1 frame per second"));
+    }
+
     #[tokio::test]
     async fn browser_docs_rejects_unknown_topic() {
         let (srv, _api) = server();
@@ -10664,6 +11350,9 @@ mod wsapi4_bindings_tests {
         Option<bool>,
     );
 
+    /// `(caller, target, delete, reason)` of one `agent_end_descendant`.
+    type EndDescendantCall = (String, String, bool, Option<String>);
+
     #[derive(Default)]
     struct FakeApi {
         agent_list_calls: Mutex<u32>,
@@ -10685,6 +11374,16 @@ mod wsapi4_bindings_tests {
         agent_delete_calls: Mutex<Vec<(String, Option<String>)>>,
         agent_retire_calls: Mutex<Vec<RetireCall>>,
         agent_create_calls: Mutex<Vec<CreateCall>>,
+        /// `(method, placement)` of every create / delegate / wakeOrCreate.
+        placements: Mutex<Vec<(&'static str, Option<Value>)>>,
+        /// What `agent_placement_help` answers.
+        placement_help: Mutex<Option<String>>,
+        /// What `remote_machines_capability` answers.
+        machine_models: Mutex<bool>,
+        /// The params of every `agent_machine_models` call.
+        machine_models_calls: Mutex<Vec<Value>>,
+        /// What `is_plain_folder_workspace` answers.
+        plain_folder: Mutex<bool>,
         /// Count of `agent_watch_completion` (create-path auto-subscribe)
         /// calls — `create({ topLevel: true })` must never make one.
         agent_watch_completion_calls: Mutex<u32>,
@@ -10751,6 +11450,13 @@ mod wsapi4_bindings_tests {
         /// synchronously (before any hold) so a timed-out send's id is
         /// observable.
         agent_send_message_ids: Mutex<Vec<Option<String>>>,
+        /// Agent ids `agent_get` serves as running on an E2B sandbox.
+        e2b_agent_ids: Mutex<Vec<String>>,
+        /// `(agent id, placement)` pairs `agent_get` serves as placed but
+        /// not yet bound to a machine (no node id).
+        unbound_placed_agents: Mutex<Vec<(String, Value)>>,
+        /// `(caller, target, delete, reason)` of every `agent_end_descendant`.
+        end_descendant_calls: Mutex<Vec<EndDescendantCall>>,
     }
 
     fn stub_agent(id: &str, ws: &WorkspaceId) -> AgentLite {
@@ -10760,6 +11466,15 @@ mod wsapi4_bindings_tests {
             last_user_message_truncated: false,
             harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
             harness_features: None,
+            node_id: None,
+            lease_id: None,
+            node_name: None,
+            placement: None,
+            effective_isolation: None,
+            placement_error: None,
+            cloud_start: None,
+            submodules: None,
+            setup: None,
             id: AgentId::from(id),
             workspace_id: ws.clone(),
             parent_agent_id: None,
@@ -10806,6 +11521,9 @@ mod wsapi4_bindings_tests {
             provider_replacement_required: None,
             retired_at: None,
             notifications_muted: false,
+            pinned: false,
+            effective_permission_policy: None,
+            permission_policy: None,
             metadata: AgentMetadata {
                 attention_request_reason_truncated: false,
                 completion_report_truncated: false,
@@ -10819,13 +11537,11 @@ mod wsapi4_bindings_tests {
                 attention_request_reason: None,
                 attention_request_timestamp: None,
                 delegation_depth: None,
-                sandbox_id: None,
-                sandbox_path: None,
-                sandbox_branch: None,
                 dismissed_questions_message_id: None,
                 pending_questions_message_id: None,
                 pending_proposals: Vec::new(),
                 proposal_resolutions: serde_json::Map::new(),
+                proposal_created_workspaces: serde_json::Map::new(),
                 last_seen_message_id: None,
                 is_initial_agent: None,
                 sponsor_agent_id: None,
@@ -10930,6 +11646,14 @@ mod wsapi4_bindings_tests {
             let error = self.agent_get_error.lock().unwrap().clone();
             let is_background = self.background_agent_ids.lock().unwrap().contains(&id);
             let muted = self.muted_agent_ids.lock().unwrap().contains(&id);
+            let e2b = self.e2b_agent_ids.lock().unwrap().contains(&id);
+            let unbound = self
+                .unbound_placed_agents
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(agent, _)| *agent == id)
+                .map(|(_, placement)| placement.clone());
             Box::pin(async move {
                 if let Some(e) = error {
                     return Err(Error::NotFound(e));
@@ -10937,6 +11661,15 @@ mod wsapi4_bindings_tests {
                 let mut agent = stub_agent(&id, &ws);
                 agent.metadata.is_background = is_background;
                 agent.notifications_muted = muted;
+                if e2b {
+                    agent.node_id = Some("node-e2b".into());
+                    agent.node_name = Some("E2B sandbox".into());
+                    agent.placement =
+                        Some(serde_json::from_value(json!({ "target": "e2b" })).unwrap());
+                }
+                if let Some(placement) = unbound {
+                    agent.placement = Some(serde_json::from_value(placement).unwrap());
+                }
                 Ok(agent)
             })
         }
@@ -11094,6 +11827,14 @@ mod wsapi4_bindings_tests {
             context_message: String,
             input: intent_core::AgentWakeOrCreateInput,
         ) -> BoxFuture<'_, Result<Value>> {
+            self.placements.lock().unwrap().push((
+                "wakeOrCreate",
+                input
+                    .create
+                    .as_ref()
+                    .and_then(|create| create.placement.as_ref())
+                    .map(|p| serde_json::to_value(p).unwrap()),
+            ));
             self.agent_wake_or_create_calls.lock().unwrap().push((
                 task_note_id.as_str().to_string(),
                 context_message,
@@ -11115,6 +11856,14 @@ mod wsapi4_bindings_tests {
             idempotency_key: Option<String>,
             extra: intent_core::AgentCreateExtra,
         ) -> BoxFuture<'_, Result<Value>> {
+            let placed = extra.placement.is_some();
+            self.placements.lock().unwrap().push((
+                "create",
+                extra
+                    .placement
+                    .as_ref()
+                    .map(|p| serde_json::to_value(p).unwrap()),
+            ));
             self.agent_create_calls.lock().unwrap().push((
                 name,
                 specialist_id,
@@ -11123,7 +11872,38 @@ mod wsapi4_bindings_tests {
                 extra.metadata,
                 extra.is_background,
             ));
-            Box::pin(async move { Ok(json!({ "agent": { "id": "child-1", "name": "child" } })) })
+            Box::pin(async move {
+                if placed {
+                    return Ok(json!({
+                        "agent": { "id": "child-1", "name": "child", "nodeId": "node-1", "nodeName": "Mac" },
+                        "notice": "Uncommitted changes in the workspace are not carried",
+                    }));
+                }
+                Ok(json!({ "agent": { "id": "child-1", "name": "child" } }))
+            })
+        }
+
+        fn agent_placement_help(&self, _ws: WorkspaceId) -> BoxFuture<'_, Option<String>> {
+            let help = self.placement_help.lock().unwrap().clone();
+            Box::pin(async move { help })
+        }
+
+        fn remote_machines_capability(&self) -> bool {
+            *self.machine_models.lock().unwrap()
+        }
+
+        fn agent_machine_models(
+            &self,
+            _ws: WorkspaceId,
+            params: Value,
+        ) -> BoxFuture<'_, Result<Value>> {
+            self.machine_models_calls.lock().unwrap().push(params);
+            Box::pin(async { Ok(json!({ "machines": [] })) })
+        }
+
+        fn is_plain_folder_workspace(&self, _id: WorkspaceId) -> BoxFuture<'_, bool> {
+            let plain = *self.plain_folder.lock().unwrap();
+            Box::pin(async move { plain })
         }
 
         fn agent_watch_completion(
@@ -11142,11 +11922,32 @@ mod wsapi4_bindings_tests {
             input: AgentDelegateInput,
             caller: Option<AgentId>,
         ) -> BoxFuture<'_, Result<Value>> {
+            self.placements.lock().unwrap().push((
+                "delegate",
+                input
+                    .placement
+                    .as_ref()
+                    .map(|p| serde_json::to_value(p).unwrap()),
+            ));
             self.agent_delegate_calls.lock().unwrap().push((
                 input.wait_mode.clone(),
                 caller.as_ref().map(|c| c.as_str().to_string()),
             ));
-            Box::pin(async move { Ok(json!({ "agent": { "id": "child-1", "name": "child" } })) })
+            let batch = input.tasks.is_some();
+            let placed = input.placement.is_some();
+            Box::pin(async move {
+                if batch {
+                    return Ok(json!({
+                        "tasks": [{ "taskNoteId": "t-1", "agentId": "child-1", "disposition": "started" }]
+                    }));
+                }
+                if placed {
+                    return Ok(
+                        json!({ "agentId": "child-1", "agent": { "id": "child-1", "name": "child" } }),
+                    );
+                }
+                Ok(json!({ "agent": { "id": "child-1", "name": "child" } }))
+            })
         }
 
         fn agent_subscribe(
@@ -11254,6 +12055,28 @@ mod wsapi4_bindings_tests {
             Box::pin(
                 async move { Ok(json!({ "success": true, "retiredAt": "2026-01-01T00:00:00Z" })) },
             )
+        }
+
+        fn agent_end_descendant(
+            &self,
+            _ws: WorkspaceId,
+            caller: AgentId,
+            target: AgentId,
+            delete: bool,
+            reason: Option<String>,
+        ) -> BoxFuture<'_, Result<Value>> {
+            self.end_descendant_calls.lock().unwrap().push((
+                caller.as_str().to_string(),
+                target.as_str().to_string(),
+                delete,
+                reason,
+            ));
+            let key = if delete { "deleted" } else { "stopped" };
+            Box::pin(async move {
+                Ok(
+                    json!({ "ok": true, "agentId": target.as_str(), key: [target.as_str()], "failed": [] }),
+                )
+            })
         }
 
         fn agent_is_retired(&self, agent_id: AgentId) -> BoxFuture<'_, bool> {
@@ -12941,7 +13764,12 @@ mod wsapi4_bindings_tests {
                 "fromAgentName": "agent-caller-1",
             }))
         );
-        assert_eq!(api.agent_get_calls.lock().unwrap().len(), 1);
+        // One caller lookup (depth guard + attribution); `runsOn` reads the
+        // woken agent separately.
+        assert_eq!(
+            *api.agent_get_calls.lock().unwrap(),
+            vec!["caller-1".to_string(), "agent-woken".to_string()]
+        );
     }
 
     /// Explicit `messageMetadata` on `wakeOrCreate` (new optional 4th arg)
@@ -13009,6 +13837,315 @@ mod wsapi4_bindings_tests {
         let calls = api.agent_wake_or_create_calls.lock().unwrap();
         assert_eq!(calls[0].2.as_deref(), Some("opus"));
         assert_eq!(calls[0].3.as_ref().unwrap()["type"], json!("agent_message"));
+    }
+
+    /// `placement` reaches every create seam unchanged; `null` and invalid
+    /// objects are refused before any call; a remote create reports its
+    /// node and launch notice.
+    #[tokio::test]
+    async fn placement_is_threaded_through_create_delegate_and_wake_or_create() {
+        let (srv, api) = server_with_caller("caller-1");
+        let resp = call(
+            &srv,
+            "return await ws.agent.create('n', 'go', { placement: { target: 'remote', os: 'macos' } });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("\"nodeName\": \"Mac\"") || text.contains("\"nodeName\":\"Mac\""),
+            "{text}"
+        );
+        assert!(text.contains("not carried"), "{text}");
+        let resp = call(
+            &srv,
+            "return await ws.agent.delegate({ taskNoteId: 't-1', placement: { arch: 'aarch64' } });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let resp = call(
+            &srv,
+            "return await ws.agent.wakeOrCreate('tn-1', 'ctx', undefined, undefined, undefined, { create: { placement: { target: 'remote' } } });",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        let resp = call(&srv, "return await ws.agent.wakeOrCreate('tn-2', 'ctx');").await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        assert_eq!(
+            *api.placements.lock().unwrap(),
+            vec![
+                ("create", Some(json!({"target": "remote", "os": "macos"}))),
+                ("delegate", Some(json!({"arch": "aarch64"}))),
+                ("wakeOrCreate", Some(json!({"target": "remote"}))),
+                ("wakeOrCreate", None),
+            ]
+        );
+
+        for code in [
+            "return await ws.agent.create('n', 'go', { placement: null });",
+            "return await ws.agent.create('n', 'go', { placement: { node: 'x' } });",
+            "return await ws.agent.delegate({ taskNoteId: 't-1', placement: { os: 'windows' } });",
+            "return await ws.agent.wakeOrCreate('tn-1', 'ctx', undefined, undefined, undefined, { placement: {} });",
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(resp["result"]["isError"], json!(true), "{code}: {resp}");
+        }
+        assert_eq!(
+            api.placements.lock().unwrap().len(),
+            4,
+            "refused before any call"
+        );
+    }
+
+    /// A placement member beside `placement`, or any unknown option, is
+    /// refused before any create seam runs, naming the fix.
+    #[tokio::test]
+    async fn misplaced_and_unknown_create_options_are_refused() {
+        let (srv, api) = server_with_caller("caller-1");
+        for (code, expected) in [
+            (
+                "return await ws.agent.create('n', 'go', { target: 'remote' });",
+                "`target` belongs inside `placement`",
+            ),
+            (
+                "return await ws.agent.create('n', 'go', { nodeId: 'mac', placement: {} });",
+                "`nodeId` belongs inside `placement`",
+            ),
+            (
+                "return await ws.agent.create('n', 'go', { topLevel: true, os: 'macos' });",
+                "`os` belongs inside `placement`",
+            ),
+            (
+                "return await ws.agent.create('n', 'go', { createLinkedNote: true });",
+                "unknown option `createLinkedNote` for ws.agent.create",
+            ),
+            (
+                "return await ws.agent.delegate({ taskNoteId: 't-1', target: 'e2b' });",
+                "`target` belongs inside `placement`",
+            ),
+            (
+                "return await ws.agent.delegate({ taskNoteId: 't-1', machine: 'mac' });",
+                "unknown option `machine` for ws.agent.delegate",
+            ),
+            (
+                "return await ws.agent.delegate({ tasks: [{ taskNoteId: 't-1', arch: 'aarch64' }] });",
+                "`arch` belongs inside `placement`",
+            ),
+            (
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx', undefined, undefined, undefined, { create: { target: 'remote' } });",
+                "`target` belongs inside `placement`",
+            ),
+            (
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx', undefined, undefined, undefined, { create: { nmae: 'x' } });",
+                "unknown option `nmae` for wakeOrCreate options.create",
+            ),
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(resp["result"]["isError"], json!(true), "{code}: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or_default();
+            assert!(text.contains(expected), "{code}: {text}");
+        }
+        assert!(api.placements.lock().unwrap().is_empty());
+        assert!(api.agent_delegate_calls.lock().unwrap().is_empty());
+    }
+
+    /// Create, delegate and wakeOrCreate results say where the agent runs.
+    #[tokio::test]
+    async fn create_results_say_where_the_agent_runs() {
+        let (srv, api) = server_with_caller("caller-1");
+        let resp = call(&srv, "return await ws.agent.create('n', 'go');").await;
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("\"runsOn\":{\"target\":\"local\"}")
+                || text.contains("\"target\": \"local\""),
+            "{text}"
+        );
+        api.e2b_agent_ids
+            .lock()
+            .unwrap()
+            .push("agent-woken".to_string());
+        let resp = call(
+            &srv,
+            "const r = await ws.agent.wakeOrCreate('tn-1', 'ctx'); return JSON.stringify(r.runsOn);",
+        )
+        .await;
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("e2b") && text.contains("node-e2b"), "{text}");
+    }
+
+    /// A placed agent whose machine is not bound yet (an E2B sandbox still
+    /// starting, a remote machine not yet chosen) reports its placement
+    /// target, never `local`, and omits the unknown node.
+    #[tokio::test]
+    async fn create_results_report_the_placement_before_the_machine_is_bound() {
+        let (srv, api) = server_with_caller("caller-1");
+        let runs_on = |resp: Value| -> Value {
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            serde_json::from_str(text).unwrap_or_else(|_| panic!("{resp}"))
+        };
+        api.unbound_placed_agents.lock().unwrap().extend([
+            (
+                "child-1".to_string(),
+                json!({ "target": "e2b", "cloudMachineId": "box" }),
+            ),
+            ("agent-woken".to_string(), json!({ "target": "remote" })),
+        ]);
+        for code in [
+            "const r = await ws.agent.create('n', 'go', { placement: { target: 'e2b', cloudMachineId: 'box' } }); return r.runsOn;",
+            "const r = await ws.agent.create('n', 'go', { topLevel: true, placement: { target: 'e2b', cloudMachineId: 'box' } }); return r.runsOn;",
+            "const r = await ws.agent.delegate({ taskNoteId: 't-1', placement: { target: 'e2b', cloudMachineId: 'box' } }); return r.runsOn;",
+            "const r = await ws.agent.delegate({ tasks: [{ taskNoteId: 't-1', placement: { target: 'e2b', cloudMachineId: 'box' } }] }); return r.tasks[0].runsOn;",
+        ] {
+            assert_eq!(
+                runs_on(call(&srv, code).await),
+                json!({ "target": "e2b" }),
+                "{code}"
+            );
+        }
+        let resp = call(
+            &srv,
+            "const r = await ws.agent.wakeOrCreate('tn-1', 'ctx'); return r.runsOn;",
+        )
+        .await;
+        assert_eq!(runs_on(resp), json!({ "target": "remote" }));
+
+        api.unbound_placed_agents.lock().unwrap().clear();
+        let resp = call(
+            &srv,
+            "const r = await ws.agent.create('n', 'go'); return r.runsOn;",
+        )
+        .await;
+        assert_eq!(runs_on(resp), json!({ "target": "local" }));
+        api.unbound_placed_agents
+            .lock()
+            .unwrap()
+            .push(("child-1".to_string(), json!({ "target": "local" })));
+        let resp = call(
+            &srv,
+            "const r = await ws.agent.create('n', 'go', { placement: { target: 'local' } }); return r.runsOn;",
+        )
+        .await;
+        assert_eq!(runs_on(resp), json!({ "target": "local" }));
+    }
+
+    /// `ws.agent.stop` / `ws.agent.delete` reach the service as the caller,
+    /// with the target and mode; extra options are refused.
+    #[tokio::test]
+    async fn stop_and_delete_end_a_sub_agent_as_the_caller() {
+        let (srv, api) = server_with_caller("caller-1");
+        let resp = call(
+            &srv,
+            "await ws.agent.stop('agent-c', { reason: 'done' }); return await ws.agent.delete('agent-d');",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("deleted"),
+            "{resp}"
+        );
+        assert_eq!(
+            *api.end_descendant_calls.lock().unwrap(),
+            vec![
+                (
+                    "caller-1".into(),
+                    "agent-c".into(),
+                    false,
+                    Some("done".into())
+                ),
+                ("caller-1".into(), "agent-d".into(), true, None),
+            ]
+        );
+        for code in [
+            "return await ws.agent.stop();",
+            "return await ws.agent.stop('agent-c', { force: true });",
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(resp["result"]["isError"], json!(true), "{code}: {resp}");
+        }
+        assert_eq!(api.end_descendant_calls.lock().unwrap().len(), 2);
+    }
+
+    /// `ws.help("agent")` appends the daemon's live placement discovery when
+    /// it has an execution node, and nothing otherwise.
+    #[tokio::test]
+    async fn agent_help_includes_live_placement_discovery() {
+        let (srv, api) = server_with_caller("caller-1");
+        let resp = call(&srv, "return await ws.help('agent');").await;
+        let plain = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!plain.contains("Remote placement"), "{plain}");
+        *api.placement_help.lock().unwrap() =
+            Some("Remote placement (experimental): node \"Mac\"".into());
+        let resp = call(&srv, "return await ws.help('agent');").await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Remote placement (experimental)"), "{text}");
+        let resp = call(&srv, "return await ws.help('note');").await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Remote placement"), "{text}");
+
+        // Remote agents start from a git commit: a plain folder (§5.1)
+        // never lists placement.
+        *api.plain_folder.lock().unwrap() = true;
+        let resp = call(&srv, "return await ws.help('agent');").await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Remote placement"), "{text}");
+    }
+
+    /// `ws.agent.machineModels` exists only where the backend serves
+    /// `remoteMachines.models`, and maps `(nodeId?, { provider?, model? })`
+    /// (or the options object alone) onto its params. Through the `ws.*`
+    /// guard, an absent binding fails with an explanation instead of a
+    /// closest-match guess, and the installed one is the real binding.
+    #[tokio::test]
+    async fn machine_models_follows_the_capability_and_maps_its_arguments() {
+        let (srv, api) = server_with_caller("caller-1");
+        let resp = call(&srv, "return 'machineModels' in ws.agent;").await;
+        assert_eq!(text(&resp), "false", "{resp}");
+        let resp = call(&srv, "return await ws.agent.machineModels('m-1');").await;
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        assert!(
+            text(&resp).contains("this daemon does not serve remote machine model lookups"),
+            "{resp}"
+        );
+        assert!(api.machine_models_calls.lock().unwrap().is_empty());
+
+        *api.machine_models.lock().unwrap() = true;
+        let resp = call(&srv, "return 'machineModels' in ws.agent;").await;
+        assert_eq!(text(&resp), "true", "{resp}");
+        for code in [
+            "return await ws.agent.machineModels();",
+            "return await ws.agent.machineModels('m-1');",
+            "return await ws.agent.machineModels('m-1', { provider: 'codex', model: 'gpt-5' });",
+            "return await ws.agent.machineModels({ model: 'opus' });",
+            "return await ws.agent.machineModels(undefined, { provider: 'codex' });",
+        ] {
+            let resp = call(&srv, code).await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{code}: {resp}");
+        }
+        assert_eq!(
+            *api.machine_models_calls.lock().unwrap(),
+            vec![
+                json!({}),
+                json!({ "nodeId": "m-1" }),
+                json!({ "nodeId": "m-1", "provider": "codex", "model": "gpt-5" }),
+                json!({ "model": "opus" }),
+                json!({ "provider": "codex" }),
+            ]
+        );
+        let resp = call(&srv, "return await ws.agent.machineModels(7);").await;
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        assert!(text(&resp).contains("nodeId must be a string"), "{resp}");
     }
 
     #[tokio::test]
@@ -13760,10 +14897,7 @@ mod workspace_api_output_limit_tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use intent_core::{
-        BoxFuture, Result, Workspace, WorkspaceActivity, WorkspaceApi, WorkspaceAttention,
-        WorkspaceId, WorkspaceStatus,
-    };
+    use intent_core::{BoxFuture, Result, Workspace, WorkspaceApi, WorkspaceId};
     use serde_json::{json, Value};
 
     use crate::WorkspaceMcpServer;
@@ -13800,49 +14934,11 @@ mod workspace_api_output_limit_tests {
                     id: id.clone(),
                     title: id.as_str().to_string(),
                     branch: id.as_str().to_string(),
-                    base_ref: None,
-                    base_commit_sha: None,
-                    status: WorkspaceStatus::Active,
-                    status_message: None,
-                    status_image_asset_id: None,
-                    activity: WorkspaceActivity::Idle,
-                    attention: WorkspaceAttention::None,
                     created_at: now.clone(),
                     updated_at: now,
-                    last_activity: None,
-                    last_content_activity: None,
-                    tags: Vec::new(),
-                    path: None,
                     repository_path,
-                    repository_owner: None,
-                    repository_name: None,
                     worktree_path: checkout,
-                    scope: None,
-                    skip_worktree: false,
-                    setup_script: None,
-                    is_remote: false,
-                    default_model: None,
-                    pr_number: None,
-                    pr_url: None,
-                    pr_status: None,
-                    active_pull_request: None,
-                    pull_requests: None,
-                    context_links: None,
-                    archived: false,
-                    archived_at: None,
-                    task_stats: None,
-                    agent_summary: None,
-                    diff_summary: None,
-                    token_usage: None,
-                    cow_supported: None,
-                    browser_client_id: None,
-                    pull_requests_total: None,
-                    display_status: None,
-                    waiting: false,
-                    checkout_mode: None,
-                    disk_usage: None,
-                    pending_delete_at: None,
-                    membership: None,
+                    ..Default::default()
                 })
             })
         }
@@ -14087,8 +15183,8 @@ mod workspace_apply_proposal_tests {
 
     use intent_core::{
         AgentId, AgentLite, AgentMetadata, AgentStatus, BoxFuture, Error, PendingProposal, Result,
-        Workspace, WorkspaceActivity, WorkspaceApi, WorkspaceAttention, WorkspaceCreate,
-        WorkspaceCreateOrigin, WorkspaceCreateResult, WorkspaceId, WorkspaceStatus,
+        Workspace, WorkspaceApi, WorkspaceCreate, WorkspaceCreateOrigin, WorkspaceCreateResult,
+        WorkspaceId,
     };
     use serde_json::{json, Value};
 
@@ -14119,6 +15215,19 @@ mod workspace_apply_proposal_tests {
         /// Outcome the fake resolver echoes back instead of the requested one
         /// (models the real resolver's "already resolved" idempotent path).
         resolve_persisted_outcome: Mutex<Option<String>>,
+        /// `created_workspace_id` of each resolve call, in call order.
+        resolve_created: Mutex<Vec<Option<String>>>,
+        /// What `remote_machines_capability` answers.
+        remote_machines: Mutex<bool>,
+        /// The caller's `nodeId` and resolved `placement` on `agent_get`.
+        caller_location: Mutex<(
+            Option<String>,
+            Option<intent_core::placement::AgentPlacement>,
+        )>,
+        /// `repositoryPath` served on `get_workspace` (proposeSibling tests).
+        repository_path: Mutex<Option<String>>,
+        /// When set, `agent_get` fails.
+        agent_get_fails: Mutex<bool>,
     }
 
     fn workspace(id: &str, title: &str) -> Workspace {
@@ -14127,49 +15236,10 @@ mod workspace_apply_proposal_tests {
             id: WorkspaceId::from_string(id),
             title: title.to_string(),
             branch: format!("{id}-branch"),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: now.clone(),
             updated_at: now,
-            last_activity: None,
-            last_content_activity: None,
-            tags: Vec::new(),
             path: Some(format!("/checkouts/{id}")),
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            pull_requests_total: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         }
     }
 
@@ -14183,6 +15253,15 @@ mod workspace_apply_proposal_tests {
             last_user_message_truncated: false,
             harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
             harness_features: None,
+            node_id: None,
+            lease_id: None,
+            node_name: None,
+            placement: None,
+            effective_isolation: None,
+            placement_error: None,
+            cloud_start: None,
+            submodules: None,
+            setup: None,
             id: AgentId::from(CALLER),
             workspace_id: WorkspaceId::from_string(WS),
             parent_agent_id: None,
@@ -14229,6 +15308,9 @@ mod workspace_apply_proposal_tests {
             provider_replacement_required: None,
             retired_at: None,
             notifications_muted: false,
+            pinned: false,
+            effective_permission_policy: None,
+            permission_policy: None,
             metadata: AgentMetadata {
                 attention_request_reason_truncated: false,
                 completion_report_truncated: false,
@@ -14242,13 +15324,11 @@ mod workspace_apply_proposal_tests {
                 attention_request_reason: None,
                 attention_request_timestamp: None,
                 delegation_depth: None,
-                sandbox_id: None,
-                sandbox_path: None,
-                sandbox_branch: None,
                 dismissed_questions_message_id: None,
                 pending_questions_message_id: None,
                 pending_proposals: pending,
                 proposal_resolutions: resolutions,
+                proposal_created_workspaces: serde_json::Map::new(),
                 last_seen_message_id: None,
                 is_initial_agent: None,
                 sponsor_agent_id: None,
@@ -14270,7 +15350,16 @@ mod workspace_apply_proposal_tests {
         }
 
         fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Workspace>> {
-            Box::pin(async move { Ok(workspace(id.as_str(), "Amber Forest")) })
+            let repository_path = self.repository_path.lock().unwrap().clone();
+            Box::pin(async move {
+                let mut row = workspace(id.as_str(), "Amber Forest");
+                row.repository_path = repository_path;
+                Ok(row)
+            })
+        }
+
+        fn remote_machines_capability(&self) -> bool {
+            *self.remote_machines.lock().unwrap()
         }
 
         fn agent_get(
@@ -14280,14 +15369,22 @@ mod workspace_apply_proposal_tests {
         ) -> BoxFuture<'_, Result<AgentLite>> {
             let pending = self.pending.lock().unwrap().clone();
             let resolutions = self.resolutions.lock().unwrap().clone();
+            let (node_id, placement) = self.caller_location.lock().unwrap().clone();
+            let fails = *self.agent_get_fails.lock().unwrap();
             Box::pin(async move {
+                if fails {
+                    return Err(Error::Internal("agent store unavailable".to_string()));
+                }
                 assert_eq!(agent_id.as_str(), CALLER, "lookup is scoped to the caller");
                 assert_eq!(
                     workspace_id.as_ref().map(WorkspaceId::as_str),
                     Some(WS),
                     "lookup is workspace-scoped"
                 );
-                Ok(caller_lite(pending, resolutions))
+                let mut lite = caller_lite(pending, resolutions);
+                lite.node_id = node_id;
+                lite.placement = placement;
+                Ok(lite)
             })
         }
 
@@ -14353,6 +15450,9 @@ mod workspace_apply_proposal_tests {
                         "name": "Coordinator",
                         "notificationsMuted": false,
                     })),
+                    proposal_origin: None,
+                    notice: None,
+                    initial_agent_launch_failure: None,
                 })
             })
         }
@@ -14364,7 +15464,12 @@ mod workspace_apply_proposal_tests {
             proposal_id: String,
             outcome: String,
             detail: Option<String>,
+            created_workspace_id: Option<WorkspaceId>,
         ) -> BoxFuture<'_, Result<Value>> {
+            self.resolve_created
+                .lock()
+                .unwrap()
+                .push(created_workspace_id.map(|id| id.as_str().to_string()));
             self.resolve_calls.lock().unwrap().push((
                 workspace_id.as_str().to_string(),
                 agent_id.as_str().to_string(),
@@ -14474,6 +15579,257 @@ mod workspace_apply_proposal_tests {
         );
     }
 
+    fn git_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        std::fs::write(dir.path().join("README.md"), "test\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("README.md")).unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+            .unwrap();
+        dir
+    }
+
+    fn placement(value: Value) -> intent_core::placement::AgentPlacement {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// The proposal `proposeSibling` emits for a caller at `location`
+    /// (`nodeId`, resolved `placement`) on a backend whose
+    /// `remoteMachines` capability is `remote`.
+    async fn proposal_from(remote: bool, location: (Option<&str>, Option<Value>)) -> Value {
+        proposal_from_api(Arc::new(FakeApi::default()), remote, location).await
+    }
+
+    async fn proposal_from_api(
+        api: Arc<FakeApi>,
+        remote: bool,
+        location: (Option<&str>, Option<Value>),
+    ) -> Value {
+        let repo = git_repo();
+        *api.repository_path.lock().unwrap() = Some(repo.path().to_string_lossy().into_owned());
+        *api.remote_machines.lock().unwrap() = remote;
+        *api.caller_location.lock().unwrap() =
+            (location.0.map(str::to_string), location.1.map(placement));
+        let resp = call(
+            &server(api),
+            "return await ws.workspace.proposeSibling({ title: 'Follow up', initialPrompt: 'Do it.' });",
+        )
+        .await;
+        assert_ne!(resp["result"]["isError"], true, "{resp}");
+        tool_json(&resp)["proposal"].clone()
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_stamps_the_backend_for_a_local_proposer() {
+        let proposal = proposal_from(true, (None, None)).await;
+        assert_eq!(proposal["placement"], json!({ "target": "local" }));
+        assert!(
+            proposal["payload"]["params"]["initialAgent"]
+                .get("placement")
+                .is_none(),
+            "the stamp stays outside the create params: {proposal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_stamps_the_machine_of_a_remote_proposer() {
+        let proposal = proposal_from(
+            true,
+            (
+                Some("node-studio"),
+                Some(json!({ "target": "remote", "checkout": "isolated", "os": "macos" })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            proposal["placement"],
+            json!({ "target": "remote", "nodeId": "node-studio" })
+        );
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_stamps_a_new_sandbox_from_the_e2b_proposers_entry() {
+        let proposal = proposal_from(
+            true,
+            (
+                Some("sandbox-node-1"),
+                Some(json!({ "target": "e2b", "checkout": "isolated", "cloudMachineId": "team-e2b" })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            proposal["placement"],
+            json!({ "target": "e2b", "cloudMachineId": "team-e2b" })
+        );
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_stamps_an_e2b_proposer_without_an_entry_as_bare_e2b() {
+        let proposal = proposal_from(
+            true,
+            (
+                Some("sandbox-node-1"),
+                Some(json!({ "target": "e2b", "checkout": "isolated" })),
+            ),
+        )
+        .await;
+        assert_eq!(proposal["placement"], json!({ "target": "e2b" }));
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_stamps_an_e2b_proposer_still_waiting_for_its_sandbox() {
+        let proposal = proposal_from(
+            true,
+            (
+                Some(""),
+                Some(json!({ "target": "e2b", "checkout": "isolated", "cloudMachineId": "team-e2b" })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            proposal["placement"],
+            json!({ "target": "e2b", "cloudMachineId": "team-e2b" })
+        );
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_does_not_stamp_a_remote_proposer_not_yet_on_a_machine() {
+        let proposal = proposal_from(
+            true,
+            (
+                Some(""),
+                Some(json!({ "target": "remote", "checkout": "isolated" })),
+            ),
+        )
+        .await;
+        assert!(proposal.get("placement").is_none(), "{proposal}");
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_does_not_stamp_when_the_proposer_cannot_be_read() {
+        let api = Arc::new(FakeApi::default());
+        *api.agent_get_fails.lock().unwrap() = true;
+        let proposal = proposal_from_api(api, true, (None, None)).await;
+        assert!(proposal.get("placement").is_none(), "{proposal}");
+    }
+
+    #[tokio::test]
+    async fn propose_sibling_does_not_stamp_without_remote_initial_agent() {
+        let proposal = proposal_from(false, (Some("node-studio"), None)).await;
+        assert!(proposal.get("placement").is_none(), "{proposal}");
+    }
+
+    fn stamped_proposal(stamp: Value) -> Value {
+        let mut proposal = sibling_proposal();
+        proposal["placement"] = stamp;
+        proposal
+    }
+
+    const APPLY: &str = "return await ws.workspace.applyProposal('Create workspace: Follow up', { userRequested: true });";
+
+    #[tokio::test]
+    async fn apply_sends_the_stamp_as_the_initial_agent_placement() {
+        let stamp = json!({ "target": "remote", "nodeId": "node-studio" });
+        let api = api_with_pending(&stamped_proposal(stamp.clone()));
+        let resp = call(&server(api.clone()), APPLY).await;
+        assert_eq!(tool_json(&resp)["ok"], true, "{resp}");
+        let calls = api.create_calls.lock().unwrap();
+        let sent = calls[0].0.initial_agent.as_ref().unwrap().placement.clone();
+        assert_eq!(sent, Some(placement(stamp)));
+    }
+
+    #[tokio::test]
+    async fn apply_without_a_stamp_sends_no_placement() {
+        let api = api_with_pending(&sibling_proposal());
+        let resp = call(&server(api.clone()), APPLY).await;
+        assert_eq!(tool_json(&resp)["ok"], true, "{resp}");
+        let calls = api.create_calls.lock().unwrap();
+        assert_eq!(calls[0].0.initial_agent.as_ref().unwrap().placement, None);
+    }
+
+    #[tokio::test]
+    async fn apply_reports_an_admission_refusal_with_its_code_and_records_nothing() {
+        let api = api_with_pending(&stamped_proposal(
+            json!({ "target": "remote", "nodeId": "node-gone" }),
+        ));
+        let requested = placement(json!({ "target": "remote", "nodeId": "node-gone" }));
+        *api.create_error.lock().unwrap() = Some(Error::PlacementUnavailable(Box::new(
+            intent_core::placement::PlacementUnavailable {
+                requested,
+                reason: intent_core::placement::PlacementUnavailableReason::MachineUnreachable,
+                availability: intent_core::placement::PlatformAvailability {
+                    available_platforms: vec![],
+                    supported_platforms: vec![],
+                    available_os: vec![],
+                    observed_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                machine: Some(intent_core::placement::MachineRef {
+                    node_id: "node-gone".to_string(),
+                    name: "Studio".to_string(),
+                }),
+                capacity: None,
+                machines: vec![],
+                hint: None,
+            },
+        )));
+        let resp = call(&server(api.clone()), APPLY).await;
+        assert_error_contains(&resp, "placement-unavailable (machine-unreachable):");
+        assert_error_contains(&resp, "Studio is unreachable");
+        assert!(api.resolve_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_reports_a_removed_e2b_entry_with_its_reason() {
+        let api = api_with_pending(&stamped_proposal(
+            json!({ "target": "e2b", "cloudMachineId": "team-e2b" }),
+        ));
+        *api.create_error.lock().unwrap() = Some(intent_core::machines::cloud_machine_unavailable(
+            "not-configured",
+            false,
+            None,
+            "E2B is not set up.",
+        ));
+        let resp = call(&server(api.clone()), APPLY).await;
+        assert_error_contains(&resp, "cloud-machine-unavailable (not-configured):");
+        assert!(api.resolve_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_resolves_applied_when_the_first_agent_fails_after_the_workspace_commits() {
+        let api = api_with_pending(&stamped_proposal(
+            json!({ "target": "remote", "nodeId": "node-studio" }),
+        ));
+        *api.create_error.lock().unwrap() = Some(Error::remote_machine(
+            true,
+            "The first agent could not start on Studio",
+            json!({
+                "code": "launch-failed",
+                "retryable": false,
+                "workspaceId": "ws-new",
+                "launch": { "agentId": "agent-new", "state": "failed" },
+                "cause": { "code": "remote-launch-failed", "message": "checkout failed" },
+            }),
+        ));
+        let resp = call(&server(api.clone()), APPLY).await;
+        assert_error_contains(&resp, "launch-failed (remote-launch-failed):");
+        assert_error_contains(&resp, "[Follow up](intent://local/workspace/ws-new)");
+        let resolves = api.resolve_calls.lock().unwrap();
+        assert_eq!(resolves.len(), 1);
+        assert_eq!(resolves[0].3, "applied");
+        assert_eq!(
+            resolves[0].4.as_deref(),
+            Some("Created workspace ws-new; its first agent failed to start: remote-launch-failed")
+        );
+        assert_eq!(
+            api.resolve_created.lock().unwrap()[0].as_deref(),
+            Some("ws-new")
+        );
+    }
+
     #[tokio::test]
     async fn rejects_missing_or_false_user_requested_without_creating() {
         let api = api_with_pending(&sibling_proposal());
@@ -14543,6 +15899,11 @@ mod workspace_apply_proposal_tests {
         assert_eq!(out["workspace"]["title"], "Follow up");
         assert_eq!(out["workspace"]["branch"], "ws-new-branch");
         assert_eq!(out["workspace"]["path"], "/checkouts/ws-new");
+        assert_eq!(out["workspace"]["link"], "intent://local/workspace/ws-new");
+        assert_eq!(
+            out["workspace"]["markdownLink"],
+            "[Follow up](intent://local/workspace/ws-new)"
+        );
         assert_eq!(out["initialAgent"]["id"], "agent-new");
         assert!(
             out["initialAgent"].get("notificationsMuted").is_none(),
@@ -14596,6 +15957,12 @@ mod workspace_apply_proposal_tests {
         assert_eq!(
             detail.as_deref(),
             Some("Created workspace ws-new (Follow up) via ws.workspace.applyProposal")
+        );
+        drop(resolves);
+        assert_eq!(
+            *api.resolve_created.lock().unwrap(),
+            vec![Some("ws-new".to_string())],
+            "the applied card records the workspace it created"
         );
     }
 
@@ -14693,6 +16060,57 @@ mod workspace_apply_proposal_tests {
             &resp,
             "has no initialAgent; initialPrompt cannot be overridden",
         );
+        assert!(api.create_calls.lock().unwrap().is_empty());
+    }
+
+    /// A unique-id follow-up card whose pending entry is its `applyToolCallId`.
+    fn api_with_pending_ids(ids: &[&str]) -> Arc<FakeApi> {
+        let api = Arc::new(FakeApi::default());
+        for (index, id) in ids.iter().enumerate() {
+            let message_id = format!("m-{index}");
+            let mut proposal = sibling_proposal();
+            proposal["applyToolCallId"] = json!(id);
+            proposal["payload"]["params"]["idempotencyKey"] = json!(format!("{KEY}-{index}"));
+            api.pending.lock().unwrap().push(PendingProposal {
+                proposal_id: id.to_string(),
+                message_id: message_id.clone(),
+            });
+            api.messages
+                .lock()
+                .unwrap()
+                .insert(message_id, vec![proposal_block(&proposal)]);
+        }
+        api
+    }
+
+    #[tokio::test]
+    async fn lookup_by_title_applies_the_one_pending_unique_id_card() {
+        let api = api_with_pending_ids(&["workspace-create-a"]);
+        let srv = server(api.clone());
+        let out = tool_json(
+            &call(
+                &srv,
+                &format!(
+                    "return await ws.workspace.applyProposal({PENDING_ID:?}, {{ userRequested: true }});"
+                ),
+            )
+            .await,
+        );
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["proposalId"], "workspace-create-a");
+        assert_eq!(api.resolve_calls.lock().unwrap()[0].2, "workspace-create-a");
+    }
+
+    #[tokio::test]
+    async fn lookup_by_title_refuses_an_ambiguous_title() {
+        let api = api_with_pending_ids(&["workspace-create-a", "workspace-create-b"]);
+        let srv = server(api.clone());
+        let resp = call(
+            &srv,
+            &format!("return await ws.workspace.applyProposal({PENDING_ID:?}, {{ userRequested: true }});"),
+        )
+        .await;
+        assert_error_contains(&resp, "2 pending proposals are titled");
         assert!(api.create_calls.lock().unwrap().is_empty());
     }
 
@@ -15170,5 +16588,210 @@ mod app_navigation_sender_tests {
                 .contains("only available in the Assistant workspace"));
         }
         assert!(api.events.lock().unwrap().is_empty());
+    }
+}
+
+/// Cursor tool-call frames. The MCP, Task and shell frames are copied
+/// verbatim from captured cursor-agent 2026.11.05-86047df traffic (spike
+/// transcripts); edit/read/grep/glob/search shapes follow that build's
+/// `summarizeToolCall` / `extractToolCallInput` (not observed live).
+mod cursor_tool_mapping {
+    use crate::session::{self, MappedUpdate};
+    use agent_client_protocol::schema::v1::SessionNotification;
+    use serde_json::{json, Value};
+
+    fn map(update: &Value) -> (String, &'static str, Value, String) {
+        let note: SessionNotification =
+            serde_json::from_value(json!({ "sessionId": "s", "update": update })).unwrap();
+        let MappedUpdate::ToolCall(mut tc) = session::map_session_update(&note.update).unwrap()
+        else {
+            panic!("expected a tool call");
+        };
+        session::apply_cursor_tool_names(&mut tc);
+        (tc.tool_name, tc.tool_kind, tc.input, tc.tool_call_id)
+    }
+
+    #[test]
+    fn mcp_call_unwraps_server_and_tool_and_keeps_newline_ids_opaque() {
+        let id = "call-319b6c00-0bab-4561-a905-9e27aefbeb53-1\nfc_56615f74-5643-917a-ac9f-479d2fe25945_0";
+        let (name, kind, input, call_id) = map(
+            &json!({"sessionUpdate":"tool_call_update","toolCallId":id,"title":"intent-workspace: intent_ping","rawInput":{"providerIdentifier":"intent-workspace","toolName":"intent_ping","args":{}}}),
+        );
+        assert_eq!(name, "intent-workspace_intent_ping");
+        assert_eq!(kind, "other");
+        assert_eq!(input, json!({}));
+        assert_eq!(call_id, id);
+        let (name, _, input, _) = map(
+            &json!({"sessionUpdate":"tool_call","toolCallId":"replay-0-4","title":"workspace-mcp: workspace_api","kind":"other","status":"pending","rawInput":{"providerIdentifier":"workspace-mcp","toolName":"workspace_api","args":{"code":"return 1","summary":"probe"}}}),
+        );
+        assert_eq!(name, "workspace_api");
+        assert_eq!(input, json!({"code":"return 1","summary":"probe"}));
+    }
+
+    #[test]
+    fn shell_task_and_native_tools_get_names_and_kinds() {
+        let (name, kind, _, _) = map(
+            &json!({"sessionUpdate":"tool_call","toolCallId":"call-29f616b7-902c-482c-930d-030b5dc8add1-0\nfc_b4d77170-841c-9ece-ab40-6899e8653b27_0","title":"`sleep 47 && echo finished-sleep`","kind":"execute","status":"pending","rawInput":{"command":"sleep 47 && echo finished-sleep"}}),
+        );
+        assert_eq!((name.as_str(), kind), ("bash", "terminal"));
+        let (name, kind, _, _) = map(
+            &json!({"sessionUpdate":"tool_call","toolCallId":"call-d5f81713-ef9b-4563-81e1-9fccb289dc3b-0\nfc_4488f13b-7cc1-9ba7-9fe8-679b98c595e1_0","title":"`git status --short | head -5; echo \"EXIT:$?\"`","kind":"execute","status":"pending","rawInput":{"command":"git status --short | head -5; echo \"EXIT:$?\""}}),
+        );
+        assert_eq!((name.as_str(), kind), ("bash", "terminal"));
+        let (name, kind, _, _) = map(
+            &json!({"sessionUpdate":"tool_call","toolCallId":"call-27e9fb5d-2f35-4699-83db-5f3c01ce559a-3\nfc_93650954-f819-9d9f-9e36-f87a8cad6bd7_0","title":"Task: Reply with HELLO","kind":"other","status":"pending","rawInput":{"_toolName":"task","prompt":"Your only job is to reply with exactly the word HELLO and nothing else. Do not call any tools. Do not add punctuation or explanation.","description":"Reply with HELLO"}}),
+        );
+        assert_eq!((name.as_str(), kind), ("Subagent", "other"));
+        for (title, acp_kind, raw, expected_name, expected_kind) in [
+            (
+                "Edit `src/main.rs`",
+                "edit",
+                json!({"path":"src/main.rs"}),
+                "edit",
+                "file",
+            ),
+            (
+                "Read src/lib.rs (1 - 40)",
+                "read",
+                json!({"path":"src/lib.rs"}),
+                "read",
+                "file",
+            ),
+            (
+                "Delete `old.txt`",
+                "delete",
+                json!({"path":"old.txt"}),
+                "delete",
+                "file",
+            ),
+            (
+                "List the `src` directory's contents",
+                "search",
+                json!({"path":"src"}),
+                "ls",
+                "search",
+            ),
+            (
+                "grep -n \"TODO\"",
+                "search",
+                json!({"pattern":"TODO","path":"src"}),
+                "grep",
+                "search",
+            ),
+            (
+                "Find `**/*.rs`",
+                "search",
+                json!({"pattern":"**/*.rs"}),
+                "glob",
+                "search",
+            ),
+            (
+                "Search: \"auth flow\"",
+                "search",
+                json!({"query":"auth flow"}),
+                "codebase-search",
+                "search",
+            ),
+            (
+                "Web Search: \"acp spec\"",
+                "search",
+                json!({"searchTerm":"acp spec"}),
+                "web-search",
+                "search",
+            ),
+            (
+                "Web Fetch: https://example.com",
+                "fetch",
+                json!({"url":"https://example.com"}),
+                "web-fetch",
+                "other",
+            ),
+            (
+                "Update TODOs: a, b",
+                "other",
+                json!({"_toolName":"updateTodos","todos":[]}),
+                "updateTodos",
+                "other",
+            ),
+        ] {
+            let (name, kind, _, _) = map(
+                &json!({"sessionUpdate":"tool_call","toolCallId":"t","title":title,"kind":acp_kind,"status":"pending","rawInput":raw}),
+            );
+            assert_eq!(
+                (name.as_str(), kind),
+                (expected_name, expected_kind),
+                "{title}"
+            );
+        }
+    }
+
+    /// The Cursor rules are gated to Cursor sessions: the generic mapping
+    /// (every other provider) leaves Cursor-shaped frames exactly as the
+    /// pre-Cursor rules named them.
+    #[test]
+    fn generic_mapping_ignores_cursor_shapes() {
+        let generic = |update: &Value| {
+            let note: SessionNotification =
+                serde_json::from_value(json!({ "sessionId": "s", "update": update })).unwrap();
+            let MappedUpdate::ToolCall(tc) = session::map_session_update(&note.update).unwrap()
+            else {
+                panic!("expected a tool call");
+            };
+            (tc.tool_name, tc.tool_kind)
+        };
+        for (title, kind, raw, expected) in [
+            ("`ls`", "execute", json!({"command":"ls"}), "`ls`"),
+            ("Terminal", "execute", json!({"command":"ls"}), "Terminal"),
+            (
+                "Task: Reply",
+                "other",
+                json!({"_toolName":"task","prompt":"p","description":"Reply"}),
+                "Task",
+            ),
+            ("Edit `a.rs`", "edit", json!({"path":"a.rs"}), "Edit `a.rs`"),
+            (
+                "Find `*.rs`",
+                "search",
+                json!({"pattern":"*.rs"}),
+                "Find `*.rs`",
+            ),
+            (
+                "srv: tool",
+                "other",
+                json!({"providerIdentifier":"srv","toolName":"tool","args":{}}),
+                "srv",
+            ),
+        ] {
+            let (name, _) = generic(
+                &json!({"sessionUpdate":"tool_call","toolCallId":"t","title":title,"kind":kind,"status":"pending","rawInput":raw}),
+            );
+            assert_eq!(name, expected, "{title}");
+        }
+    }
+
+    #[test]
+    fn cursor_pass_keeps_unrelated_shapes_and_callback_names() {
+        let mut call = session::MappedToolCall {
+            tool_call_id: "t".into(),
+            tool_name: "workspace_api".into(),
+            name_authoritative: true,
+            title: "srv: workspace_api".into(),
+            tool_kind: "other",
+            input: json!({"code":"1","summary":"s"}),
+            output: None,
+            status: "started",
+            keeps_status: false,
+        };
+        session::apply_cursor_tool_names(&mut call);
+        assert_eq!(call.tool_name, "workspace_api");
+        call.tool_name = "`ls -la`".into();
+        call.name_authoritative = false;
+        call.title = "ls -la".into();
+        call.input = json!({"command":"ls"});
+        session::apply_cursor_tool_names(&mut call);
+        assert_eq!(
+            call.tool_name, "`ls -la`",
+            "title must be the backticked command"
+        );
     }
 }

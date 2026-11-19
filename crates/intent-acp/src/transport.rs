@@ -327,10 +327,12 @@ impl Drop for CaughtPromptAdmission<'_> {
     }
 }
 
-fn authentication_required() -> JsonRpcError {
+/// The error a request gets when the agent's stdout is closed: the shape the
+/// reader's EOF drain sends, shared by requests registered after the drain.
+fn stdout_closed_error() -> JsonRpcError {
     JsonRpcError {
-        code: -32000,
-        message: "Authentication required; run intentd provider login antigravity".into(),
+        code: 0,
+        message: "agent stdout closed".to_string(),
         data: None,
     }
 }
@@ -498,9 +500,6 @@ pub struct IncomingNotification {
 /// stderr drain matches against.
 #[derive(Default)]
 pub struct ConnectionHooks {
-    /// Exact out-of-band stdout signal from a configured browser guard.
-    /// Disabled by default. A match fails requests without exposing a URL.
-    pub auth_required_stdout_marker: Option<&'static str>,
     /// Sink for agent→client requests (client-served handlers).
     pub requests: Option<mpsc::UnboundedSender<IncomingRequest>>,
     /// Sink for agent notifications (streaming router).
@@ -837,6 +836,11 @@ pub struct Connection {
     /// [`WriteFences::count`] is nonzero, so ordinary traffic pays one load.
     write_fences: Arc<WriteFences>,
     pending: PendingMap,
+    /// Set by the reader at stdout EOF, under the `pending` lock and before
+    /// it drains the map (intent-hq/intent#8145). A request registered after
+    /// the drain checks it under the same lock, so a child that died before
+    /// the request was sent fails it at once instead of after its timeout.
+    stdout_closed: Arc<AtomicBool>,
     config_options: SessionConfigOptions,
     session_titles: watch::Receiver<SessionTitles>,
     title_controls: TitleControls,
@@ -849,7 +853,6 @@ pub struct Connection {
     auth_error: Arc<AtomicBool>,
     stderr_settled: watch::Receiver<bool>,
     stderr_captured: Arc<AtomicBool>,
-    auth_required: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -870,6 +873,7 @@ impl Connection {
         R: AsyncRead + Unpin + Send + 'static,
     {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let stdout_closed = Arc::new(AtomicBool::new(false));
         let config_options = SessionConfigOptions::default();
         let (titles_tx, session_titles) = watch::channel(SessionTitles::new());
         let title_controls = TitleControls::default();
@@ -879,7 +883,6 @@ impl Connection {
         let client_request_seq = Arc::new(AtomicU64::new(0));
         let stderr_buf = Arc::new(Mutex::new(StderrBuffer::default()));
         let auth_error = Arc::new(AtomicBool::new(false));
-        let auth_required = Arc::new(AtomicBool::new(false));
         let mut tasks = Vec::new();
         let review_monitoring = Arc::new(Mutex::new(
             crate::review_monitoring::ConnectionState::default(),
@@ -911,6 +914,7 @@ impl Connection {
 
         // Reader task: frame on `\n`, parse, dispatch.
         let pending_reader = Arc::clone(&pending);
+        let stdout_closed_reader = Arc::clone(&stdout_closed);
         let configs_reader = Arc::clone(&config_options);
         let title_controls_reader = Arc::clone(&title_controls);
         let prompt_pending_reader = Arc::clone(&prompt_pending);
@@ -920,30 +924,12 @@ impl Connection {
         let requests = hooks.requests;
         let notifications = hooks.notifications;
         let workers = hooks.workers;
-        let auth_marker = hooks.auth_required_stdout_marker;
-        let auth_required_reader = Arc::clone(&auth_required);
-        let auth_error_reader = Arc::clone(&auth_error);
         let agent_id_reader = hooks.agent_id;
         let review_reader = review_monitoring.clone();
         tasks.push(tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.trim().is_empty() {
-                    continue;
-                }
-                if auth_marker.is_some_and(|marker| line.trim() == marker) {
-                    review_reader.lock().unwrap().close();
-                    auth_required_reader.store(true, Ordering::SeqCst);
-                    auth_error_reader.store(true, Ordering::SeqCst);
-                    prompt_pending_reader.lock().unwrap().close();
-                    for (_, sender) in pending_reader.lock().unwrap().drain() {
-                        let _ = sender.sender.send(Err(authentication_required()));
-                    }
-                    // Continue draining stdout, but never parse OAuth banners
-                    // printed after the browser guard. The caller reaps the child.
-                    continue;
-                }
-                if auth_required_reader.load(Ordering::SeqCst) {
                     continue;
                 }
                 match serde_json::from_str::<Value>(&line) {
@@ -983,12 +969,9 @@ impl Connection {
             prompt_pending_reader.lock().unwrap().close();
             {
                 let mut map = pending_reader.lock().unwrap();
+                stdout_closed_reader.store(true, Ordering::SeqCst);
                 for (_, sender) in map.drain() {
-                    let _ = sender.sender.send(Err(JsonRpcError {
-                        code: 0,
-                        message: "agent stdout closed".to_string(),
-                        data: None,
-                    }));
+                    let _ = sender.sender.send(Err(stdout_closed_error()));
                 }
             }
             // Wake watermark waiters so they recheck instead of sleeping out
@@ -1065,6 +1048,7 @@ impl Connection {
             writer_tx,
             write_fences,
             pending,
+            stdout_closed,
             config_options,
             session_titles,
             title_controls,
@@ -1077,7 +1061,6 @@ impl Connection {
             auth_error,
             stderr_settled,
             stderr_captured,
-            auth_required,
             tasks,
         }
     }
@@ -1099,27 +1082,30 @@ impl Connection {
         tokio::pin!(deadline, cancelled);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(
-            id,
-            PendingRequest {
-                sender: tx,
-                session_id: params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            },
-        );
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.stdout_closed.load(Ordering::SeqCst) {
+                return CallbackRequestOutcome::NotSent(CallbackFailure::Connection(
+                    AcpError::Rpc(stdout_closed_error()),
+                ));
+            }
+            pending.insert(
+                id,
+                PendingRequest {
+                    sender: tx,
+                    session_id: params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                },
+            );
+        }
         let mut guard = CallbackPendingGuard {
             connection: self,
             id,
             queued: false,
             completed: false,
         };
-        if self.auth_required.load(Ordering::SeqCst) {
-            return CallbackRequestOutcome::NotSent(CallbackFailure::Connection(AcpError::Rpc(
-                authentication_required(),
-            )));
-        }
         let line = match encode_message(Some(id), method, &params) {
             Ok(line) => line,
             Err(error) => {
@@ -1307,16 +1293,24 @@ impl Connection {
         fence: Option<Arc<AtomicBool>>,
     ) -> AcpResult<Value> {
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(
-            id,
-            PendingRequest {
-                sender: tx,
-                session_id: params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            },
-        );
+        {
+            // Under the lock the reader drains with: either the EOF drain
+            // fails this entry, or the closed flag is already visible here.
+            let mut pending = self.pending.lock().unwrap();
+            if self.stdout_closed.load(Ordering::SeqCst) {
+                return Err(AcpError::Rpc(stdout_closed_error()));
+            }
+            pending.insert(
+                id,
+                PendingRequest {
+                    sender: tx,
+                    session_id: params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                },
+            );
+        }
         // Drop-guard cleanup: covers the error/timeout arms below AND the
         // caller dropping this future mid-flight (cancel-safety for the
         // pending map — see `PendingEntryGuard`).
@@ -1324,12 +1318,6 @@ impl Connection {
             pending: Arc::clone(&self.pending),
             id,
         };
-
-        // Check after insertion so a signal racing this request either drains
-        // its sender or is observed here. No request can miss the auth failure.
-        if self.auth_required.load(Ordering::SeqCst) {
-            return Err(AcpError::Rpc(authentication_required()));
-        }
 
         let line = encode_message(Some(id), method, &params)?;
         // Arm right before enqueueing. Until the line is queued the guard
@@ -1482,9 +1470,6 @@ impl Connection {
             prompts: &self.prompt_pending,
             state: Arc::clone(&state),
         };
-        if self.auth_required.load(Ordering::SeqCst) {
-            return Err(AcpError::Rpc(authentication_required()));
-        }
         if state.load(Ordering::SeqCst) != PROMPT_OPEN {
             return Err(AcpError::Transport("agent stdout closed".into()));
         }
@@ -1549,9 +1534,6 @@ impl Connection {
             }
         }
         if !slot.queued {
-            if self.auth_required.load(Ordering::SeqCst) {
-                return Err(AcpError::Rpc(authentication_required()));
-            }
             match rx.try_recv() {
                 Ok(response) => return prompt_response(Ok(response)),
                 Err(oneshot::error::TryRecvError::Closed) => {
@@ -1570,20 +1552,16 @@ impl Connection {
                 writer: &self.writer_tx,
                 slot: &mut slot,
             };
+            // Reader retirement precedes dispatch/drain. A retired transfer
+            // keeps the original receiver's exact result if it has not arrived yet.
             if !matches!(
                 packet.transfer(&boundary, PromptVariant::Base),
                 AcpPromptAdmissionOutcome::Transferred(_)
-            ) {
-                if self.auth_required.load(Ordering::SeqCst) {
-                    return Err(AcpError::Rpc(authentication_required()));
-                }
-                if state.load(Ordering::SeqCst) != PROMPT_RETIRED {
-                    return Err(AcpError::Transport(
-                        "original prompt transfer closed".into(),
-                    ));
-                }
-                // Reader retirement precedes dispatch/drain. Preserve that
-                // original receiver's exact result if it has not arrived yet.
+            ) && state.load(Ordering::SeqCst) != PROMPT_RETIRED
+            {
+                return Err(AcpError::Transport(
+                    "original prompt transfer closed".into(),
+                ));
             }
         }
         drop(slot);
@@ -1911,15 +1889,7 @@ mod prompt_transfer_tests {
     ) {
         let (input, output) = tokio::io::duplex(4096);
         let (reply, read) = tokio::io::duplex(4096);
-        let conn = Connection::new(
-            input,
-            read,
-            None,
-            ConnectionHooks {
-                auth_required_stdout_marker: Some("TEST_AUTH_REQUIRED"),
-                ..ConnectionHooks::default()
-            },
-        );
+        let conn = Connection::new(input, read, None, ConnectionHooks::default());
         (conn, BufReader::new(output), reply)
     }
 
@@ -1973,9 +1943,12 @@ mod prompt_transfer_tests {
     async fn no_frame(reader: &mut BufReader<tokio::io::DuplexStream>) {
         let mut extra = String::new();
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), reader.read_line(&mut extra))
-                .await
-                .is_err(),
+            tokio::time::timeout(
+                intentd_test_support::test_timeout(Duration::from_millis(30)),
+                reader.read_line(&mut extra)
+            )
+            .await
+            .is_err(),
             "unexpected frame: {extra}"
         );
     }
@@ -2209,36 +2182,6 @@ mod prompt_transfer_tests {
     }
 
     #[tokio::test]
-    async fn prompt_auth_drain_during_queue_or_admission_prevents_transfer() {
-        for during_queue in [true, false] {
-            let (conn, mut reader, mut writer) = fixture();
-            let reserved = if during_queue {
-                reserve_all(&conn)
-            } else {
-                Vec::new()
-            };
-            let (admission, seen) = policy(Mode::Hold);
-            let mut future = Box::pin(request(&conn, admission, Duration::from_secs(2)));
-            poll_pending(future.as_mut()).await;
-            writer.write_all(b"TEST_AUTH_REQUIRED\n").await.unwrap();
-            until(|| conn.auth_required.load(Ordering::SeqCst)).await;
-            seen.release.notify_one();
-            drop(reserved);
-            assert!(
-                matches!(future.await,Err(AcpError::Rpc(ref e)) if e.message.contains("Authentication required"))
-            );
-            assert_eq!(conn.pending_len(), 0);
-            no_frame(&mut reader).await;
-            let (admission, later) = policy(Mode::Accept);
-            assert!(matches!(
-                request(&conn, admission, Duration::from_secs(2)).await,
-                Err(AcpError::Rpc(_))
-            ));
-            assert_eq!(later.calls.load(Ordering::SeqCst), 0);
-        }
-    }
-
-    #[tokio::test]
     async fn prompt_stdout_close_and_writer_close_are_original_failures() {
         for close_writer in [false, true] {
             let (conn, reader, writer) = fixture();
@@ -2340,21 +2283,6 @@ mod prompt_transfer_tests {
     }
 
     #[tokio::test]
-    async fn prompt_auth_after_queue_preserves_one_effect_and_original_auth_failure() {
-        let (conn, mut reader, mut writer) = fixture();
-        let (admission, _) = policy(Mode::AfterHang);
-        let mut future = Box::pin(request(&conn, admission, Duration::from_secs(2)));
-        let frame = read_frame(&mut reader, future.as_mut()).await;
-        assert_eq!(frame["params"]["prompt"].as_array().unwrap().len(), 2);
-        writer.write_all(b"TEST_AUTH_REQUIRED\n").await.unwrap();
-        assert!(
-            matches!(future.await, Err(AcpError::Rpc(ref e)) if e.message.contains("Authentication required"))
-        );
-        assert_eq!(conn.pending_len(), 0);
-        no_frame(&mut reader).await;
-    }
-
-    #[tokio::test]
     async fn prompt_drained_original_pending_drops_unpolled_admission_without_send() {
         struct Drain {
             connection: Arc<Connection>,
@@ -2374,7 +2302,11 @@ mod prompt_transfer_tests {
                     .remove(&1)
                     .unwrap()
                     .sender
-                    .send(Err(authentication_required()))
+                    .send(Err(JsonRpcError {
+                        code: -32000,
+                        message: "Authentication required".into(),
+                        data: None,
+                    }))
                     .unwrap();
                 let cleanup = FutureDrop {
                     seen: Arc::clone(&self.seen),
@@ -2450,7 +2382,7 @@ mod prompt_retirement_tests {
         assert_eq!(conn.pending_len(), 0);
         let mut line = String::new();
         assert!(tokio::time::timeout(
-            Duration::from_millis(30),
+            intentd_test_support::test_timeout(Duration::from_millis(30)),
             BufReader::new(&mut reader).read_line(&mut line)
         )
         .await
@@ -2742,9 +2674,12 @@ mod cancel_on_timeout_tests {
         let request = read_json(&mut reader).await;
         assert_eq!(request["id"], json!(1));
         let mut extra = String::new();
-        let quiet = tokio::time::timeout(Duration::from_millis(100), reader.read_line(&mut extra))
-            .await
-            .is_err();
+        let quiet = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(100)),
+            reader.read_line(&mut extra),
+        )
+        .await
+        .is_err();
         assert!(quiet, "unexpected line after the request: {extra}");
     }
 }
@@ -3066,5 +3001,104 @@ mod write_fence_tests {
             "the fenced stop was written: {written}"
         );
         assert!(matches!(stop.await.unwrap(), Err(AcpError::Rpc(_))));
+    }
+}
+
+#[cfg(test)]
+mod request_after_stdout_eof_tests {
+    //! intent-hq/intent#8145: a child that exits before the daemon registers
+    //! its next request (an agent dying on launch, raced by a slow
+    //! instrumented daemon sending `initialize`) closes stdout BEFORE the
+    //! request is in the pending map. The reader's EOF drain cannot fail a
+    //! request it never saw, so the request must notice the closed stream
+    //! itself instead of waiting out its whole timeout.
+    use super::watermark_tests::silent_connection;
+    use super::*;
+    use serde_json::json;
+
+    /// Close the agent's stdout and wait until the reader has drained it: a
+    /// request already in flight is failed with "agent stdout closed".
+    async fn close_stdout_and_wait_for_drain(
+        conn: &Connection,
+        a2c_agent: tokio::io::DuplexStream,
+    ) {
+        let mut in_flight =
+            Box::pin(conn.request_timeout("session/ping", json!({}), Duration::from_secs(60)));
+        tokio::select! {
+            _ = &mut in_flight => panic!("request must still be pending"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        drop(a2c_agent);
+        let err = in_flight.await.unwrap_err();
+        assert!(
+            err.to_string().contains("agent stdout closed"),
+            "in-flight request failed by the EOF drain: {err}"
+        );
+    }
+
+    fn assert_stdout_closed(err: &AcpError) {
+        assert!(
+            matches!(err, AcpError::Rpc(e) if e.code == 0 && e.message == "agent stdout closed"),
+            "same error shape as the EOF drain, not a timeout: {err:?}"
+        );
+    }
+
+    /// Paused time: a request that waited on the dead stream would see its
+    /// 60s timer auto-advance and return `Timeout` — the bug — instead of
+    /// the immediate stdout-closed error.
+    #[tokio::test(start_paused = true)]
+    async fn request_after_stdout_eof_fails_fast_instead_of_timing_out() {
+        let (conn, _c2a_agent, a2c_agent) = silent_connection();
+        close_stdout_and_wait_for_drain(&conn, a2c_agent).await;
+
+        let err = conn
+            .request_timeout("session/new", json!({}), Duration::from_secs(60))
+            .await
+            .unwrap_err();
+        assert_stdout_closed(&err);
+        assert!(!conn.has_pending_requests(), "no slot left behind");
+    }
+
+    /// The handshake path the #8145 flake took: `initialize` sent to a child
+    /// that already exited fails with the stdout-closed error, so the spawn
+    /// retry classifies it as a child death (and names the stderr capture).
+    #[tokio::test(start_paused = true)]
+    async fn initialize_after_stdout_eof_fails_fast_instead_of_timing_out() {
+        let (conn, _c2a_agent, a2c_agent) = silent_connection();
+        close_stdout_and_wait_for_drain(&conn, a2c_agent).await;
+
+        let Err(err) = conn
+            .initialize_recipient(json!({}), Duration::from_secs(30))
+            .await
+        else {
+            panic!("initialize to a closed stdout must fail");
+        };
+        assert_stdout_closed(&err);
+    }
+
+    /// Callback requests register in the same pending map: one issued after
+    /// the drain is refused unsent instead of waiting out its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn callback_after_stdout_eof_is_refused_unsent() {
+        let (conn, _c2a_agent, a2c_agent) = silent_connection();
+        close_stdout_and_wait_for_drain(&conn, a2c_agent).await;
+
+        let outcome = conn
+            .request_callback(
+                "callback/test",
+                json!({}),
+                Duration::from_secs(60),
+                std::future::pending(),
+            )
+            .await;
+        match outcome {
+            CallbackRequestOutcome::NotSent(CallbackFailure::Connection(err)) => {
+                assert_stdout_closed(&err);
+            }
+            CallbackRequestOutcome::NotSent(_) => panic!("unsent, but not a connection error"),
+            CallbackRequestOutcome::Unknown(_) => panic!("sent to a dead child and timed out"),
+            CallbackRequestOutcome::Response(_) => panic!("no agent answered"),
+        }
+        assert!(!conn.has_pending_requests(), "no slot left behind");
     }
 }

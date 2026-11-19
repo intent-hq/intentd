@@ -282,9 +282,13 @@ pub(crate) async fn history_index(
             };
             Some(intent_store::UserMessageIndexItem {
                 qualified_monitor: true,
+                seq: item.seq,
                 id: message.id,
                 preview: text.chars().take(preview_chars).collect(),
-                metadata: message.metadata,
+                metadata: message
+                    .metadata
+                    .as_ref()
+                    .and_then(intent_store::project_user_message_index_metadata),
                 created_at: message.created_at,
             })
         })

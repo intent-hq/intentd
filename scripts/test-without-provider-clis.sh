@@ -32,13 +32,14 @@ set -euo pipefail
 # Keep in sync with the provider registry; intent-providers'
 # `hide_list_covers_every_provider_cli` test fails when a name is missing.
 PROVIDER_CLIS=(
-  antigravity-acp
+  agy
   auggie
   claude
   claude-agent-acp
   codex
   codex-acp
   cortex-acp
+  cursor-agent
   droid
   grok
   opencode
@@ -48,7 +49,7 @@ PROVIDER_CLIS=(
 )
 NODE_TOOLS=(node npx npm corepack)
 # Provider home folders: native installers, credentials and adapter state.
-PROVIDER_HOMES=(.augment .claude .codex .factory .grok .opencode .pi .unsloth)
+PROVIDER_HOMES=(.augment .claude .codex .cursor .factory .grok .local/share/cursor-agent .opencode .pi .unsloth)
 
 die() {
   echo "test-without-provider-clis: $*" >&2

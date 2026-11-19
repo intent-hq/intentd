@@ -89,7 +89,7 @@ mod tests {
             .await
             .unwrap();
         let bus = EventBus::new(store.clone());
-        (db, Services::new(store).with_event_bus(bus), ws)
+        (db, Services::new_isolated(store).with_event_bus(bus), ws)
     }
 
     #[intent_test_macros::daemon_test]
@@ -137,7 +137,10 @@ mod tests {
             serde_json::json!({ "branch": "feat/renamed" })
         );
         assert_eq!(
-            svc.list_workspaces_lite(false).await.unwrap()[0].branch,
+            svc.list_workspaces_lite(intent_core::WorkspaceListFilter::ACTIVE)
+                .await
+                .unwrap()[0]
+                .branch,
             "feat/renamed"
         );
         refresh(&svc, &ws).await;

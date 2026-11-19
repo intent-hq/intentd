@@ -3,6 +3,7 @@
 from copy import deepcopy
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -26,6 +27,24 @@ class ManagedCache(unittest.TestCase):
                                     cwd=ROOT, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('skipping the managed cache smoke test', result.stdout)
+
+    def test_smoke_skips_only_when_setup_could_not_download_sccache(self):
+        # setup-sccache.py marks a download outage with INTENT_SCCACHE_DISABLED=1
+        # and puts no sccache on PATH; the smoke test must not fail the job then.
+        with tempfile.TemporaryDirectory() as empty:
+            base = {'PATH': empty + ':/usr/bin:/bin', **{k: v for k, v in os.environ.items() if k == 'LD_LIBRARY_PATH'}}
+            if shutil.which('sccache', path=base['PATH']):
+                self.skipTest('sccache is installed system-wide')
+            for args in ([], ['--managed', '--phase', 'populate']):
+                env = {**base, 'INTENT_SCCACHE_DISABLED': '1', 'SCCACHE_WEBDAV_ENDPOINT': 'https://cache.example.com'}
+                result = subprocess.run(['python3', '-I', '-B', 'scripts/test-release-cache-smoke.py', *args],
+                                        cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('skipping the compiler cache smoke test', result.stdout)
+            result = subprocess.run(['python3', '-I', '-B', 'scripts/test-release-cache-smoke.py'],
+                                    cwd=ROOT, env=base, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('sccache is required', result.stderr)
 
     def test_no_archive_backend_or_local_cache_limits(self):
         text = (ROOT / 'scripts/setup-sccache.py').read_text()
@@ -51,6 +70,39 @@ class ManagedCache(unittest.TestCase):
         text = (ROOT / '.github/workflows/release-cache.yml').read_text()
         for forbidden in ['gh release', 'dist host', 'dist publish', 'git push', 'repository_dispatch']:
             self.assertNotIn(forbidden, text)
+
+    def test_warming_skips_release_metadata_pushes(self):
+        # release-plz version bumps touch Cargo.toml/Cargo.lock on every
+        # release, but the tree was already warmed and the tag's release build
+        # compiles the new versions itself; dispatch always warms.
+        warm = workflow('release-cache.yml')
+        plan = warm['jobs']['plan']
+        classify = next(step for step in plan['steps'] if step.get('id') == 'release')
+        self.assertEqual(classify['if'], "github.event_name == 'push'")
+        self.assertEqual(classify['env'], {'BASE_SHA': '${{ github.event.before }}'})
+        self.assertIn('./scripts/release-pr-fast-path.sh --exact-parent "$BASE_SHA" HEAD', classify['run'])
+        self.assertIn('|| out="fast_path=false"', classify['run'])
+        self.assertEqual(plan['outputs']['release_push'], '${{ steps.release.outputs.release_push }}')
+        for name in ('daemon', 'sitter'):
+            job = warm['jobs'][name]
+            self.assertIn('plan', job['needs'])
+            self.assertTrue(job['if'].endswith("&& needs.plan.outputs.release_push != 'true'"), name)
+        # The classifier's output line maps onto release_push; a miss or an
+        # unparseable result keeps warming.
+        body = classify['run'].replace('git fetch --no-tags --depth=2 origin "$GITHUB_SHA" || true\n', '')
+        for script, expected in (('echo fast_path=true', 'true'), ('echo fast_path=false', 'false'),
+                                 ('exit 3', 'false'), ('echo nonsense', 'false')):
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                (tmp / 'scripts').mkdir()
+                fake = tmp / 'scripts' / 'release-pr-fast-path.sh'
+                fake.write_text('#!/usr/bin/env bash\n' + script + '\n')
+                fake.chmod(0o755)
+                out = tmp / 'out'
+                subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', body], cwd=tmp, check=True,
+                               env={'PATH': os.environ['PATH'], 'GITHUB_OUTPUT': str(out), 'BASE_SHA': 'a' * 40,
+                                    **{k: v for k, v in os.environ.items() if k == 'LD_LIBRARY_PATH'}})
+                self.assertEqual(out.read_text(), f'release_push={expected}\n')
 
     def test_release_and_warming_use_identical_setup_and_targets(self):
         source = yaml.safe_load((ROOT / '.github/dist-build-setup.yml').read_text())

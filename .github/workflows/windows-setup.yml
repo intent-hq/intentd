@@ -22,7 +22,7 @@ jobs:
   headless-setup:
     if: github.event_name == 'workflow_dispatch'
     needs: [runner-route]
-    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['gh-windows-16x'] || fromJSON('["gh-windows-16x"]') }}
+    runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['gh-windows-16x'] || fromJSON('["warp-windows-2022-x64-16x"]') }}
     timeout-minutes: 45
     defaults:
       run:
@@ -49,7 +49,7 @@ jobs:
         run: |
           channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: x86_64-pc-windows-msvc
@@ -66,7 +66,7 @@ jobs:
           cargo test --locked -p intent-pty --lib --target x86_64-pc-windows-msvc conpty_startup::tests -- --nocapture 2>&1 | tee setup-headless-evidence/parser.log
       - name: Test setup without terminal input
         run: |
-          cargo test --locked -p intentd --test e2e_wss_setup_headless --target x86_64-pc-windows-msvc setup_finishes_without_terminal_client_input -- --exact --nocapture 2>&1 | tee setup-headless-evidence/runtime.log
+          cargo test --locked -p intentd --test suite_wss_s_z --target x86_64-pc-windows-msvc e2e_wss_setup_headless::setup_finishes_without_terminal_client_input -- --exact --nocapture 2>&1 | tee setup-headless-evidence/runtime.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:

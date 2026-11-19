@@ -94,6 +94,33 @@ impl WorkspaceId {
     pub fn is_chief(&self) -> bool {
         self.0 == CHIEF_WORKSPACE_ID
     }
+
+    /// A new, unguessable [`HOME_RECORD_PREFIX`] id for a machine's hidden
+    /// record of an open home checkout.
+    #[must_use]
+    pub fn new_home_record() -> Self {
+        Self(format!("{HOME_RECORD_PREFIX}{}", uuid::Uuid::new_v4()))
+    }
+
+    /// Whether this id names a machine's hidden home record
+    /// ([`HOME_RECORD_PREFIX`]).
+    #[must_use]
+    pub fn is_home_record(&self) -> bool {
+        is_home_record_id(&self.0)
+    }
+}
+
+/// The prefix of a machine's hidden workspace record of an open home
+/// checkout (monorepo `docs/protocol/node-link.md`, "Files and git on the
+/// home"): the machine answers a backend's `homeCall` by running the wire
+/// method against that record. The record is never listed, its events are
+/// never published, and no client or agent request may name it.
+pub const HOME_RECORD_PREFIX: &str = "__home__:";
+
+/// Whether `id` names a hidden home record ([`HOME_RECORD_PREFIX`]).
+#[must_use]
+pub fn is_home_record_id(id: &str) -> bool {
+    id.starts_with(HOME_RECORD_PREFIX)
 }
 id_newtype!(
     /// Identifier for a note.
@@ -134,6 +161,17 @@ id_newtype!(
     /// Identifier for a registered workspace git root (a secondary local git
     /// repository tracked for a workspace).
     WorkspaceGitRootId
+);
+id_newtype!(
+    /// Identifier for an executor credential: the scoped bearer credential a
+    /// machine mints for one backend so it can run remote agents there.
+    ExecutorCredentialId
+);
+id_newtype!(
+    /// Identifier for one generation of a workspace's home: a new id at
+    /// workspace create and at every home move, also a move to the same
+    /// machine.
+    HomeId
 );
 id_newtype!(
     /// Identifier for a principal (a person, keyed locally; stable across

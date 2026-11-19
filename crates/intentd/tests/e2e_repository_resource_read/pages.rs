@@ -19,12 +19,15 @@ impl intent_transport::SystemControl for HelperControl {
     fn daemon_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
     }
+    #[track_caller]
     fn status(&self) -> intent_transport::SystemStatus {
         panic!("helper control does not supply daemon status")
     }
+    #[track_caller]
     fn host_environment(&self) -> intent_transport::HostEnvironment {
         panic!("helper control does not supply host environment")
     }
+    #[track_caller]
     fn request_shutdown(&self) {
         panic!("helper control does not shut down the daemon")
     }
@@ -151,12 +154,15 @@ async fn repository_child_git_real_uds_partial_write_refuses_remainder_after_dis
     let mut helper = UnixStream::connect(h.dir.path().join("intentd.sock"))
         .await
         .unwrap();
-    tokio::time::timeout(ACQUIRE, helper.write_all(format!("{request}\n").as_bytes()))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(
+        acquire(),
+        helper.write_all(format!("{request}\n").as_bytes()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let mut received = vec![0; 128];
-    tokio::time::timeout(ACQUIRE, helper.read_exact(&mut received))
+    tokio::time::timeout(acquire(), helper.read_exact(&mut received))
         .await
         .unwrap()
         .unwrap();
@@ -167,7 +173,7 @@ async fn repository_child_git_real_uds_partial_write_refuses_remainder_after_dis
     let sentinel = json!({"jsonrpc":"2.0","id":"after-private-sentinel",
         "method":"test.publicSentinel","params":{}});
     tokio::time::timeout(
-        ACQUIRE,
+        acquire(),
         helper.write_all(format!("{sentinel}\n").as_bytes()),
     )
     .await
@@ -181,7 +187,7 @@ async fn repository_child_git_real_uds_partial_write_refuses_remainder_after_dis
         .await;
     assert_eq!(success(&disabled)["effective"], false);
 
-    tokio::time::timeout(ACQUIRE, helper.read_to_end(&mut received))
+    tokio::time::timeout(acquire(), helper.read_to_end(&mut received))
         .await
         .unwrap()
         .unwrap();

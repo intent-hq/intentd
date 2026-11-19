@@ -26,6 +26,43 @@ impl Store {
         server_id: &str,
         disabled: bool,
     ) -> Result<()> {
+        dispatch!(self, backend => backend.set_workspace_mcp_server_disabled(id, server_id, disabled).await)
+    }
+
+    /// Every server id disabled in workspace `id`, sorted ascending for a
+    /// stable wire order. Empty for unknown workspaces — reads are lenient so
+    /// list paths never fail on a stale id; writes go through the strict
+    /// [`Store::set_workspace_mcp_server_disabled`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn workspace_mcp_disabled_servers(&self, id: &WorkspaceId) -> Result<Vec<String>> {
+        dispatch!(self, backend => backend.workspace_mcp_disabled_servers(id).await)
+    }
+
+    /// Whether `server_id` is disabled in workspace `id`. Lenient like the
+    /// list read: `false` for unknown workspaces.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn workspace_mcp_server_disabled(
+        &self,
+        id: &WorkspaceId,
+        server_id: &str,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.workspace_mcp_server_disabled(id, server_id).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn set_workspace_mcp_server_disabled(
+        &self,
+        id: &WorkspaceId,
+        server_id: &str,
+        disabled: bool,
+    ) -> Result<()> {
         // Explicit existence check: an INSERT FK violation would surface as
         // an opaque `Error::Internal`, and the DELETE arm has no FK to trip.
         let exists = sqlx::query("SELECT 1 FROM workspace WHERE id = ?")
@@ -61,14 +98,6 @@ impl Store {
         Ok(())
     }
 
-    /// Every server id disabled in workspace `id`, sorted ascending for a
-    /// stable wire order. Empty for unknown workspaces — reads are lenient so
-    /// list paths never fail on a stale id; writes go through the strict
-    /// [`Store::set_workspace_mcp_server_disabled`].
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn workspace_mcp_disabled_servers(&self, id: &WorkspaceId) -> Result<Vec<String>> {
         let rows = sqlx::query(
             "SELECT server_id FROM workspace_mcp_disabled_server \
@@ -84,12 +113,6 @@ impl Store {
             .collect())
     }
 
-    /// Whether `server_id` is disabled in workspace `id`. Lenient like the
-    /// list read: `false` for unknown workspaces.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn workspace_mcp_server_disabled(
         &self,
         id: &WorkspaceId,
@@ -111,7 +134,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use intent_core::{Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus};
+    use intent_core::Workspace;
     use uuid::Uuid;
 
     /// A unique temp DB path cleaned up on drop (mirrors `crate::tests::TempDb`,
@@ -142,49 +165,9 @@ mod tests {
             id: ws_id.clone(),
             title: "Test".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.to_string(),
             updated_at: ts.to_string(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         }
     }
 

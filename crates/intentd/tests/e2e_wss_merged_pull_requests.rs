@@ -11,7 +11,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
@@ -19,9 +19,8 @@ use std::sync::{Arc, Mutex};
 use futures_util::{SinkExt, StreamExt};
 use intent_core::{
     now_iso, AgentId, AgentSession, AgentStatus, PrMonitor, PrMonitorId, PrMonitorState,
-    PullRequestInfo, PullRequestStatus, Result as CoreResult, Workspace, WorkspaceActivity,
-    WorkspaceApi, WorkspaceAttention, WorkspaceGitRoot, WorkspaceGitRootId, WorkspaceGitRootSource,
-    WorkspaceId, WorkspaceStatus,
+    PullRequestInfo, PullRequestStatus, Result as CoreResult, Workspace, WorkspaceApi,
+    WorkspaceGitRoot, WorkspaceGitRootId, WorkspaceGitRootSource, WorkspaceId,
 };
 use intent_services::{EventBus, Services};
 use intent_store::Store;
@@ -137,98 +136,24 @@ fn workspace(id: &WorkspaceId, title: &str) -> Workspace {
         id: id.clone(),
         title: title.into(),
         branch: "feature".into(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
         repository_owner: Some("o".into()),
         repository_name: Some("r".into()),
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }
 
 fn agent_session(ws: &WorkspaceId, id: &str) -> AgentSession {
     AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: AgentId::from(id),
         workspace_id: ws.clone(),
-        parent_agent_id: None,
-        backend_session_id: None,
-        acp_session_id: None,
         name: "Monitor Owner".into(),
         name_explicitly_set: true,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
-        provider: None,
-        system_prompt: None,
-        specialist: None,
         status: AgentStatus::Active,
-        is_active: false,
-        messages: vec![],
-        stats: None,
-        task_note_id: None,
-        skip_auto_commit: false,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
         created_at: now_iso(),
         updated_at: now_iso(),
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
+        ..Default::default()
     }
 }
 
@@ -393,7 +318,7 @@ async fn boot() -> Fixture {
         .expect("ws_plain root");
 
     let services = Arc::new(
-        Services::new(store)
+        Services::new_isolated(store)
             .with_workspaces_root(workspaces_root)
             .with_event_bus(bus.clone()),
     );

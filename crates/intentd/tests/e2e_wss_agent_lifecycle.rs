@@ -19,8 +19,12 @@ mod creation_preferences;
 #[path = "e2e_wss_agent_lifecycle/structured_notices.rs"]
 mod structured_notices;
 
+#[path = "e2e_wss_agent_lifecycle/permission_policy.rs"]
+mod permission_policy;
+
+use intentd_test_support::GuardedChild;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,27 +46,13 @@ const TOKEN: &str = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefe
 
 /// Live `intentd serve` process; killed on drop.
 struct Daemon {
-    child: Child,
+    child: GuardedChild,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        // Kill the whole process group (daemon + any Node.js ACP provider
-        // children) BEFORE removing the data dir, so an orphaned child can't
-        // re-create files (e.g. node-compile-cache under a redirected TMPDIR)
-        // after cleanup. The daemon is spawned with process_group(0).
-        #[cfg(unix)]
-        {
-            use nix::sys::signal::{self, Signal};
-            use nix::unistd::Pid;
-            let pid = Pid::from_raw(self.child.id().cast_signed());
-            let _ = signal::killpg(pid, Signal::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
+        // Kills the daemon's process group (ACP providers run in their own groups).
+        let _ = self.child.kill_tree();
     }
 }
 
@@ -83,12 +73,6 @@ fn lifecycle_command(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> std
         .env("INTENTD_ASSERT_HERMETIC_ROOT", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
-    // Group leader so Daemon::drop can killpg the daemon + ACP children.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -96,10 +80,8 @@ fn lifecycle_command(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> std
     cmd
 }
 
-fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> Child {
-    lifecycle_command(data_dir, listen, env)
-        .spawn()
-        .expect("spawn intentd serve")
+fn spawn_serve(data_dir: &Path, listen: &str, env: &[(&str, &str)]) -> GuardedChild {
+    GuardedChild::spawn(&mut lifecycle_command(data_dir, listen, env)).expect("spawn intentd serve")
 }
 
 /// Wait for the daemon's UDS to accept connections, up to the shared
@@ -247,9 +229,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let next = timeout(Duration::from_secs(secs), ws.next())
-            .await
-            .expect("wss event timed out");
+        let next = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(secs)),
+            ws.next(),
+        )
+        .await
+        .expect("wss event timed out");
         match next {
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
@@ -275,7 +260,8 @@ async fn wss_event_opt<S>(ws: &mut WebSocketStream<S>, secs: u64) -> Option<Valu
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    let deadline =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(secs));
     wss_event_opt_until(ws, deadline).await
 }
 
@@ -320,9 +306,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let next = timeout(Duration::from_secs(secs), ws.next())
-            .await
-            .expect("wss push timed out");
+        let next = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(secs)),
+            ws.next(),
+        )
+        .await
+        .expect("wss push timed out");
         match next {
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
@@ -2333,7 +2322,7 @@ async fn agent_notifications_muted_round_trip_and_idle_stamp_over_wss() {
         .await
         .unwrap();
     let id = intent_core::AgentId(agent_id.clone());
-    let mut seeded = store.get_agent_session(&id).await.unwrap();
+    let mut seeded = store.get_agent_session_with_transcript(&id).await.unwrap();
     let old = "2020-01-01T00:00:00.000Z";
     seeded.updated_at = old.to_string();
     store
@@ -2533,6 +2522,161 @@ async fn agent_notifications_muted_round_trip_and_idle_stamp_over_wss() {
     );
 }
 
+/// Per-agent sidebar `pinned` (PROTOCOL §5.5): `agent.update { changes:
+/// { pinned } }` persists the daemon-owned pin, returns it on the
+/// `AgentLite`, emits `agent:updated` carrying the change, never advances
+/// `updatedAt` (a preference, not activity), and rejects a non-boolean with
+/// `-32602`. `AgentLite` (`agent.create` / `agent.update` / `agent.get` /
+/// `agent.list`) always carries the boolean — its presence is the support
+/// signal — while `agent.getSession` serves it only when `true`.
+#[tokio::test]
+async fn agent_pinned_round_trip_over_wss() {
+    let Some(script) = gate("WSS pinned E2E") else {
+        return;
+    };
+    let data_dir_guard = temp_data_dir();
+    let data_dir = data_dir_guard.path().to_path_buf();
+    let ws_id = seed_workspace_only(&data_dir).await;
+    let env: [(&str, &str); 2] = [
+        ("INTENTD_AUTH_TOKEN", TOKEN),
+        ("MOCK_AGENT_SCRIPT_PATH", &script),
+    ];
+    let child = spawn_serve(&data_dir, "both", &env);
+    let _daemon = Daemon { child };
+    let socket = data_dir.join("intentd.sock");
+    assert!(await_uds(&socket).await, "daemon did not start");
+    let status = common::await_wss_status(&socket).await;
+    let port =
+        u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
+    let fingerprint = status["result"]["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_string();
+    let cfg = client_config(&fingerprint);
+
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    let sub_resp = wss_rpc(
+        &mut sub,
+        1,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    assert!(
+        sub_resp["subscriptionId"].is_string(),
+        "subscribed: {sub_resp}"
+    );
+
+    let mut rpc = connect_ws(port, cfg.clone()).await;
+    let created = wss_rpc(
+        &mut rpc,
+        10,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "WSS-Pinned", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let agent_id = created["agent"]["id"]
+        .as_str()
+        .expect("agent id")
+        .to_string();
+    assert_eq!(
+        created["agent"]["pinned"],
+        json!(false),
+        "fresh agent is unpinned and the field is present: {created}"
+    );
+    let fresh_session = wss_rpc(
+        &mut rpc,
+        12,
+        "agent.getSession",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    assert!(
+        fresh_session["session"].get("pinned").is_none(),
+        "agent.getSession omits an unset pin: {fresh_session}"
+    );
+
+    let rejected = wss_rpc_envelope(
+        &mut rpc,
+        11,
+        "agent.update",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "changes": { "pinned": "yes" } }),
+    )
+    .await;
+    assert_eq!(
+        rejected["error"]["code"],
+        json!(-32602),
+        "non-boolean pinned is -32602: {rejected}"
+    );
+
+    let store = intent_store::Store::open(&data_dir.join("intentd.db"))
+        .await
+        .unwrap();
+    let id = intent_core::AgentId(agent_id.clone());
+    let mut seeded = store.get_agent_session_with_transcript(&id).await.unwrap();
+    let old = "2020-01-01T00:00:00.000Z";
+    seeded.updated_at = old.to_string();
+    store
+        .update_agent_session(&seeded.workspace_id, &seeded)
+        .await
+        .unwrap();
+
+    for (rpc_id, pinned) in [(20, true), (21, true), (22, false), (23, true)] {
+        let response = wss_rpc_envelope(
+            &mut rpc,
+            rpc_id,
+            "agent.update",
+            json!({ "workspaceId": ws_id, "agentId": agent_id, "changes": { "pinned": pinned } }),
+        )
+        .await;
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response["id"], rpc_id);
+        assert_eq!(response["result"]["success"], true, "{response}");
+        let agent = &response["result"]["agent"];
+        assert_eq!(agent["updatedAt"], old, "pin is not activity: {agent}");
+        assert_eq!(agent["pinned"], json!(pinned), "{agent}");
+        let mut received = false;
+        for _ in 0..40 {
+            let frame = wss_event(&mut sub, 30).await;
+            let ev = &frame["params"]["event"];
+            if ev["type"] == "agent:updated" && ev["data"]["agentId"] == agent_id {
+                assert_eq!(ev["data"]["pinned"], json!(pinned), "{ev}");
+                assert!(ev["data"].get("updatedAt").is_none());
+                received = true;
+                break;
+            }
+        }
+        assert!(received, "pin change emits agent:updated");
+    }
+
+    let got = wss_rpc(
+        &mut rpc,
+        30,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    assert_eq!(got["agent"]["pinned"], json!(true), "{got}");
+    assert_eq!(got["agent"]["updatedAt"], old, "{got}");
+    let list = wss_rpc(&mut rpc, 31, "agent.list", json!({ "workspaceId": ws_id })).await;
+    let listed = list["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|a| a["id"] == json!(agent_id))
+        .expect("pinned agent listed")
+        .clone();
+    assert_eq!(listed["pinned"], json!(true), "{listed}");
+    let session = wss_rpc(
+        &mut rpc,
+        32,
+        "agent.getSession",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    assert_eq!(session["session"]["pinned"], json!(true), "{session}");
+}
+
 /// Direct user retirement cancels a real parked ACP turn over authenticated
 /// WSS and preserves the streamed conversation without sending a model message.
 #[intent_test_macros::daemon_test]
@@ -2588,6 +2732,15 @@ async fn agent_retire_stops_running_turn_over_wss() {
         .as_str()
         .expect("agent id")
         .to_string();
+    // A peer top-level agent, so the last-top-level guard allows the retire.
+    let peer = wss_rpc(
+        &mut rpc,
+        9_001,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "WSS peer", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    assert!(peer["agent"]["id"].is_string(), "peer created: {peer}");
 
     let sent = wss_rpc(
         &mut rpc,
@@ -7024,7 +7177,8 @@ async fn seed_workspace_and_note(data_dir: &Path) -> (String, String) {
     let db_path = data_dir.join("intentd.db");
     let store = Store::open(&db_path).await.expect("open store");
     let ws_root = common::hermetic_workspaces_root();
-    let services = Services::new(store.clone()).with_workspaces_root(ws_root.path().to_path_buf());
+    let services =
+        Services::new_isolated(store.clone()).with_workspaces_root(ws_root.path().to_path_buf());
     let ws = WorkspaceId::new();
     store
         .insert_workspace(&workspace_seed(&ws))
@@ -7104,55 +7258,15 @@ async fn seed_queue_collaborator(data_dir: &Path, workspace_id: &str) -> &'stati
 }
 
 fn workspace_seed(id: &intent_core::WorkspaceId) -> intent_core::Workspace {
-    use intent_core::{now_iso, Workspace, WorkspaceActivity, WorkspaceAttention, WorkspaceStatus};
+    use intent_core::{now_iso, Workspace};
     let ts = now_iso();
     Workspace {
         id: id.clone(),
         title: "WSS-E2E".to_string(),
         branch: "main".to_string(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }
 
@@ -7334,7 +7448,7 @@ async fn router_read_lifecycle_arms_over_wss() {
         .iter()
         .any(|n| n["id"] == json!(created_id)));
 
-    // `note.listTasks` returns a bare array (TS parity).
+    // `note.listTasks` returns one page (bounded reads).
     let tasks = wss_rpc(
         &mut rpc,
         7,
@@ -7342,7 +7456,8 @@ async fn router_read_lifecycle_arms_over_wss() {
         json!({ "workspaceId": ws_id, "noteId": created_id }),
     )
     .await;
-    assert!(tasks.is_array(), "note.listTasks bare array: {tasks}");
+    assert!(tasks["tasks"].is_array(), "note.listTasks page: {tasks}");
+    assert_eq!(tasks["nextToken"], Value::Null, "one page: {tasks}");
 
     // --- mcp.servers.list — empty on a fresh workspace ----------------------
     let mcp = wss_rpc(&mut rpc, 8, "mcp.servers.list", json!({})).await;
@@ -7737,6 +7852,137 @@ async fn terminal_create_env_over_wss() {
     )
     .await;
     assert_eq!(released["ok"], json!(true));
+}
+
+/// `terminal.list` rows carry `foregroundProcess` / `lastProcess`, and a
+/// `terminal:process` event fires when a job starts and when it ends.
+#[intent_test_macros::daemon_test]
+async fn terminal_process_fields_and_events_over_wss() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let (_data_dir, _daemon, ws_id, _note_id, port, fingerprint) =
+        boot_daemon_with_seeded_note().await;
+    let cfg = client_config(&fingerprint);
+
+    let mut sub = connect_ws(port, cfg.clone()).await;
+    let sub_resp = wss_rpc(
+        &mut sub,
+        1,
+        "events.subscribe",
+        json!({ "eventTypes": ["terminal:process"], "workspaceId": ws_id }),
+    )
+    .await;
+    assert!(sub_resp["subscriptionId"].is_string(), "{sub_resp}");
+
+    let mut rpc = connect_ws(port, cfg.clone()).await;
+    let created = wss_rpc(
+        &mut rpc,
+        2,
+        "terminal.create",
+        json!({ "workspaceId": ws_id, "cols": 80, "rows": 24, "command": "sh" }),
+    )
+    .await;
+    let terminal_id = created["terminalId"]
+        .as_str()
+        .expect("terminalId")
+        .to_string();
+
+    let listed = wss_rpc(
+        &mut rpc,
+        3,
+        "terminal.list",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    let row = listed["terminals"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == terminal_id))
+        .unwrap_or_else(|| panic!("terminal listed: {listed}"));
+    assert_eq!(row["foregroundProcess"], Value::Null, "{row}");
+    assert_eq!(row["lastProcess"], Value::Null, "{row}");
+
+    let _ = wss_rpc(
+        &mut rpc,
+        4,
+        "terminal.write",
+        // timing-guard: the shell job whose foreground state is observed, not a wait
+        json!({ "terminalId": terminal_id, "data": STANDARD.encode("sleep 30\n") }),
+    )
+    .await;
+
+    let mut events: Vec<Value> = Vec::new();
+    let deadline =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(30));
+    let started =
+        json!({ "terminalId": terminal_id, "foregroundProcess": "sleep", "lastProcess": null });
+    let ended =
+        json!({ "terminalId": terminal_id, "foregroundProcess": null, "lastProcess": "sleep" });
+    let mut interrupted = false;
+    while !events.contains(&ended) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(next) = timeout(remaining, sub.next()).await else {
+            break;
+        };
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let frame: Value = serde_json::from_str(&text).expect("json frame");
+                let event = &frame["params"]["event"];
+                if frame["method"] != "events.event" || event["type"] != "terminal:process" {
+                    continue;
+                }
+                events.push(event["data"].clone());
+                if !interrupted && events.contains(&started) {
+                    interrupted = true;
+                    let listed = wss_rpc(
+                        &mut rpc,
+                        5,
+                        "terminal.list",
+                        json!({ "workspaceId": ws_id }),
+                    )
+                    .await;
+                    let row = listed["terminals"]
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|row| row["id"] == terminal_id))
+                        .unwrap_or_else(|| panic!("terminal listed: {listed}"));
+                    assert_eq!(row["foregroundProcess"], "sleep", "{row}");
+                    let _ = wss_rpc(
+                        &mut rpc,
+                        6,
+                        "terminal.write",
+                        json!({ "terminalId": terminal_id, "data": STANDARD.encode("\u{3}") }),
+                    )
+                    .await;
+                }
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = sub.send(Message::Pong(p)).await;
+            }
+            Some(Ok(_)) => {}
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+    assert_eq!(events, vec![started, ended], "terminal:process payloads");
+
+    let listed = wss_rpc(
+        &mut rpc,
+        7,
+        "terminal.list",
+        json!({ "workspaceId": ws_id }),
+    )
+    .await;
+    let row = listed["terminals"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == terminal_id))
+        .unwrap_or_else(|| panic!("terminal listed: {listed}"));
+    assert_eq!(row["foregroundProcess"], Value::Null, "{row}");
+    assert_eq!(row["lastProcess"], "sleep", "{row}");
+    let _ = wss_rpc(
+        &mut rpc,
+        8,
+        "terminal.kill",
+        json!({ "terminalId": terminal_id }),
+    )
+    .await;
 }
 
 /// Regression (paste/echo throughput): `terminal:data` is transient /
@@ -8353,7 +8599,7 @@ async fn oversized_request_head_rejected_over_wss() {
     // upgrade success; it either drops silently or returns a non-101 status.
     let mut buf = [0u8; 1024];
     let mut total = Vec::new();
-    let deadline = Duration::from_secs(2);
+    let deadline = common::test_timeout(Duration::from_secs(2));
     loop {
         match timeout(deadline, tls.read(&mut buf)).await {
             Ok(Ok(0) | Err(_)) | Err(_) => break,
@@ -9054,6 +9300,7 @@ async fn sub_threshold_queued_message_drains_without_annotation_over_wss() {
              waitedMs={waited_ms}: {drained}"
         );
         assert!(
+            // elapsed-assert: allow — the limit is measured too: the test's clock spans the daemon's wait, so load stretches both and cannot break the containment
             u128::from(waited_ms) <= wait_upper_bound.as_millis() + WALL_CLOCK_SLACK_MS,
             "daemon-measured wait ({waited_ms}ms) exceeds the observed upper \
              bound {wait_upper_bound:?}: {drained}"
@@ -9825,7 +10072,7 @@ async fn workspace_create_orchestrates_initial_agent_over_wss() {
                 "prompt": "build the initial feature",
                 "name": "Initial agent",
                 "model": "default", "provider": "mock",
-                "specialist": "implementor",
+                "specialist": "developer",
             },
         }),
     )
@@ -11211,7 +11458,7 @@ async fn workspace_create_no_prompt_creates_agent_over_wss() {
             "initialAgent": {
                 "name": "Coordinator",
                 "model": "default", "provider": "mock",
-                "specialist": "implementor",
+                "specialist": "developer",
             },
         }),
     )
@@ -11272,7 +11519,7 @@ async fn workspace_create_no_prompt_creates_agent_over_wss() {
 /// Specialist-derived default name over WSS (PROTOCOL §5.1/§5.5):
 /// `workspace.create` with a name-less `initialAgent` carrying a specialist
 /// derives the agent's name from the specialist's resolved display name
-/// (frontmatter `name` — "Coordinator" for the embedded `spec-writer`) and
+/// (frontmatter `name` — "Developer" for the embedded `developer`) and
 /// leaves it generated, so the opening-turn `setAgentName` can give it a
 /// task-specific name.
 #[intent_test_macros::daemon_test]
@@ -11311,7 +11558,7 @@ async fn workspace_create_nameless_initial_agent_derives_specialist_name_over_ws
             "branch": "feat/initial-agent-specialist-name-e2e",
             "initialAgent": {
                 "model": "default", "provider": "mock",
-                "specialist": "spec-writer",
+                "specialist": "developer",
             },
         }),
     )
@@ -11321,8 +11568,8 @@ async fn workspace_create_nameless_initial_agent_derives_specialist_name_over_ws
         .expect("initial agent returned")
         .to_string();
     assert_eq!(
-        created["initialAgent"]["name"], "Coordinator",
-        "name derived from spec-writer's display name: {created}"
+        created["initialAgent"]["name"], "Developer",
+        "name derived from developer's display name: {created}"
     );
     assert_eq!(
         created["initialAgent"]["nameExplicitlySet"], false,
@@ -11331,7 +11578,7 @@ async fn workspace_create_nameless_initial_agent_derives_specialist_name_over_ws
 
     // The derived name is persisted, not just projected into the create result.
     let got = wss_rpc(&mut rpc, 11, "agent.get", json!({ "agentId": agent_id })).await;
-    assert_eq!(got["agent"]["name"], "Coordinator");
+    assert_eq!(got["agent"]["name"], "Developer");
     assert_eq!(got["agent"]["nameExplicitlySet"], false);
 }
 
@@ -14592,6 +14839,7 @@ async fn stab_133_send_message_persists_attachment_blocks_in_transcript() {
 }
 
 /// Walk a served payload and fail on any `file` block still carrying `data`.
+#[track_caller]
 fn assert_no_file_data(v: &Value, surface: &str) {
     match v {
         Value::Object(map) => {
@@ -14623,7 +14871,7 @@ async fn twenty_message_chat_snapshots_and_invalidation_over_wss() {
             .await
             .expect("store");
         let ws_root = common::hermetic_workspaces_root();
-        let services = Services::new(store.clone())
+        let services = Services::new_isolated(store.clone())
             .with_workspaces_root(ws_root.path().to_path_buf())
             .with_settings_registry(common::registry_with_default_provider(ws_root.path()));
         let ws = WorkspaceId::new();
@@ -14830,7 +15078,7 @@ async fn legacy_inline_file_blocks_served_as_text_over_wss() {
             .await
             .expect("open store");
         let ws_root = common::hermetic_workspaces_root();
-        let services = Services::new(store.clone())
+        let services = Services::new_isolated(store.clone())
             .with_workspaces_root(ws_root.path().to_path_buf())
             .with_settings_registry(common::registry_with_default_provider(ws_root.path()));
         let ws = WorkspaceId::new();
@@ -18242,22 +18490,25 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     F: FnMut(&Value) -> bool,
 {
-    timeout(Duration::from_secs(secs), async {
-        loop {
-            let frame = wss_push(chat, secs).await;
-            assert_eq!(frame["params"]["kind"], "delta", "push: {frame}");
-            let delta = frame["params"]["delta"].clone();
-            if let Some(entity) = delta["added"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(delta["updated"].as_array().into_iter().flatten())
-                .find(|e| pred(e))
-            {
-                return (entity.clone(), delta);
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(secs)),
+        async {
+            loop {
+                let frame = wss_push(chat, secs).await;
+                assert_eq!(frame["params"]["kind"], "delta", "push: {frame}");
+                let delta = frame["params"]["delta"].clone();
+                if let Some(entity) = delta["added"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(delta["updated"].as_array().into_iter().flatten())
+                    .find(|e| pred(e))
+                {
+                    return (entity.clone(), delta);
+                }
             }
-        }
-    })
+        },
+    )
     .await
     .expect("matching chat delta entity arrived in time")
 }
@@ -20119,8 +20370,8 @@ async fn specialist_placeholder_first_message_naming_over_wss() {
 
     for (index, (name, explicit, needs_name)) in [
         (None, false, true),
-        (Some("Implementor 2"), false, true),
-        (Some("Implementor"), true, false),
+        (Some("Developer 2"), false, true),
+        (Some("Developer"), true, false),
         (Some("Fix the sidebar"), false, false),
     ]
     .into_iter()
@@ -20128,7 +20379,7 @@ async fn specialist_placeholder_first_message_naming_over_wss() {
     {
         let mut params = json!({
             "workspaceId": ws_id, "provider": "mock", "model": "default",
-            "specialistId": "implementor",
+            "specialistId": "developer",
         });
         if let Some(name) = name {
             params["name"] = json!(name);
@@ -20136,7 +20387,7 @@ async fn specialist_placeholder_first_message_naming_over_wss() {
         }
         let created = wss_rpc(&mut rpc, 10, "agent.create", params).await;
         let agent_id = created["agent"]["id"].as_str().unwrap();
-        assert_eq!(created["agent"]["name"], name.unwrap_or("Implementor"));
+        assert_eq!(created["agent"]["name"], name.unwrap_or("Developer"));
         assert_eq!(created["agent"]["nameExplicitlySet"], explicit);
 
         for turn in 0..2 {
@@ -20193,7 +20444,7 @@ async fn specialist_placeholder_first_message_naming_over_wss() {
         let got = wss_rpc(&mut rpc, 12, "agent.get", json!({"agentId": agent_id})).await;
         assert_eq!(
             got["agent"]["name"],
-            name.unwrap_or("Implementor"),
+            name.unwrap_or("Developer"),
             "the hint itself never mutates the stored name"
         );
     }

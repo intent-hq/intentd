@@ -119,39 +119,7 @@ impl Store {
     /// # Errors
     /// Returns `Error::Internal` if the schema read or the write fails.
     pub async fn retired_note_paging_step(&self, batch_rows: u32) -> Result<RetiredNotePagingStep> {
-        for table in RETIRED_NOTE_PAGING_TABLES {
-            let present: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
-            )
-            .bind(table)
-            .fetch_one(self.read_pool())
-            .await
-            .map_err(|e| Error::Internal(format!("read retired note paging schema: {e}")))?;
-            if !present {
-                continue;
-            }
-            // `table` is one of two constants, never caller input.
-            let deleted = sqlx::query(&format!(
-                "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT ?)"
-            ))
-            .bind(i64::from(batch_rows.max(1)))
-            .execute(self.write_pool())
-            .await
-            .map_err(|e| Error::Internal(format!("delete retired {table} rows: {e}")))?
-            .rows_affected();
-            if deleted > 0 {
-                return Ok(RetiredNotePagingStep::Deleted {
-                    table,
-                    rows: deleted,
-                });
-            }
-            sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
-                .execute(self.write_pool())
-                .await
-                .map_err(|e| Error::Internal(format!("drop retired {table}: {e}")))?;
-            return Ok(RetiredNotePagingStep::Dropped { table });
-        }
-        Ok(RetiredNotePagingStep::Done)
+        dispatch!(self, backend => backend.retired_note_paging_step(batch_rows).await)
     }
 
     /// Remove the retired note paging tables in short, paced batches until
@@ -168,81 +136,139 @@ impl Store {
         &self,
         policy: NotePagingCleanupPolicy,
     ) -> NotePagingCleanupOutcome {
-        let started = Instant::now();
-        let mut last_progress = started;
-        let mut batch = policy.batch_rows.max(1);
-        let mut outcome = NotePagingCleanupOutcome::default();
-        let mut announced = false;
-        let mut consecutive_failures = 0u32;
-        loop {
-            let step_started = Instant::now();
-            let step = match self.retired_note_paging_step(batch).await {
-                Ok(step) => {
-                    consecutive_failures = 0;
-                    step
-                }
-                Err(e) => {
-                    consecutive_failures += 1;
-                    outcome.failed_steps += 1;
-                    let backoff = retry_backoff(&policy, consecutive_failures);
-                    tracing::warn!(
-                        error = %e,
-                        attempt = consecutive_failures,
-                        retry_in_ms = backoff.as_millis(),
-                        rows_removed = outcome.rows_removed,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "retired note paging cleanup step failed; retrying"
-                    );
-                    tokio::time::sleep(backoff).await;
-                    continue;
-                }
-            };
-            let elapsed = step_started.elapsed();
-            outcome.max_step = outcome.max_step.max(elapsed);
-            match step {
-                RetiredNotePagingStep::Done => {
-                    outcome.finished = true;
-                    if announced {
-                        tracing::info!(
-                            rows_removed = outcome.rows_removed,
-                            tables_dropped = outcome.tables_dropped,
-                            max_step_ms = outcome.max_step.as_millis(),
-                            elapsed_ms = started.elapsed().as_millis(),
-                            "retired note paging cleanup finished"
-                        );
-                    }
-                    return outcome;
-                }
-                RetiredNotePagingStep::Deleted { table, rows } => {
-                    if !announced {
-                        announced = true;
-                        tracing::info!(table, "retired note paging cleanup started");
-                    }
-                    outcome.rows_removed += rows;
-                    if elapsed > policy.hold_budget {
-                        batch = (batch / 2).max(policy.min_batch_rows.max(1));
-                    }
-                }
-                RetiredNotePagingStep::Dropped { table } => {
-                    if !announced {
-                        announced = true;
-                        tracing::info!(table, "retired note paging cleanup started");
-                    }
-                    outcome.tables_dropped += 1;
-                    tracing::info!(table, "retired note paging table dropped");
-                }
+        dispatch!(self, backend => backend.run_retired_note_paging_cleanup(policy).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn retired_note_paging_step(&self, batch_rows: u32) -> Result<RetiredNotePagingStep> {
+        for table in RETIRED_NOTE_PAGING_TABLES {
+            let present: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+            )
+            .bind(table)
+            .fetch_one(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("read retired note paging schema: {e}")))?;
+            if !present {
+                continue;
             }
-            if last_progress.elapsed() >= policy.progress_every {
-                last_progress = Instant::now();
-                tracing::info!(
-                    rows_removed = outcome.rows_removed,
-                    batch_rows = batch,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "retired note paging cleanup progress"
-                );
+            // `table` is one of two constants, never caller input.
+            let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT ?)"
+            )))
+            .bind(i64::from(batch_rows.max(1)))
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("delete retired {table} rows: {e}")))?
+            .rows_affected();
+            if deleted > 0 {
+                return Ok(RetiredNotePagingStep::Deleted {
+                    table,
+                    rows: deleted,
+                });
             }
-            tokio::time::sleep(elapsed.max(policy.min_pause)).await;
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .execute(self.write_pool())
+                .await
+                .map_err(|e| Error::Internal(format!("drop retired {table}: {e}")))?;
+            return Ok(RetiredNotePagingStep::Dropped { table });
         }
+        Ok(RetiredNotePagingStep::Done)
+    }
+
+    pub async fn run_retired_note_paging_cleanup(
+        &self,
+        policy: NotePagingCleanupPolicy,
+    ) -> NotePagingCleanupOutcome {
+        run_paced_cleanup(policy, |batch| self.retired_note_paging_step(batch)).await
+    }
+}
+
+/// The paced, retrying cleanup loop behind
+/// [`Store::run_retired_note_paging_cleanup`], over one backend's `step`.
+pub(crate) async fn run_paced_cleanup<F, Fut>(
+    policy: NotePagingCleanupPolicy,
+    mut run_step: F,
+) -> NotePagingCleanupOutcome
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<RetiredNotePagingStep>>,
+{
+    let started = Instant::now();
+    let mut last_progress = started;
+    let mut batch = policy.batch_rows.max(1);
+    let mut outcome = NotePagingCleanupOutcome::default();
+    let mut announced = false;
+    let mut consecutive_failures = 0u32;
+    loop {
+        let step_started = Instant::now();
+        let step = match run_step(batch).await {
+            Ok(step) => {
+                consecutive_failures = 0;
+                step
+            }
+            Err(e) => {
+                consecutive_failures += 1;
+                outcome.failed_steps += 1;
+                let backoff = retry_backoff(&policy, consecutive_failures);
+                tracing::warn!(
+                    error = %e,
+                    attempt = consecutive_failures,
+                    retry_in_ms = backoff.as_millis(),
+                    rows_removed = outcome.rows_removed,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "retired note paging cleanup step failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
+        let elapsed = step_started.elapsed();
+        outcome.max_step = outcome.max_step.max(elapsed);
+        match step {
+            RetiredNotePagingStep::Done => {
+                outcome.finished = true;
+                if announced {
+                    tracing::info!(
+                        rows_removed = outcome.rows_removed,
+                        tables_dropped = outcome.tables_dropped,
+                        max_step_ms = outcome.max_step.as_millis(),
+                        elapsed_ms = started.elapsed().as_millis(),
+                        "retired note paging cleanup finished"
+                    );
+                }
+                return outcome;
+            }
+            RetiredNotePagingStep::Deleted { table, rows } => {
+                if !announced {
+                    announced = true;
+                    tracing::info!(table, "retired note paging cleanup started");
+                }
+                outcome.rows_removed += rows;
+                if elapsed > policy.hold_budget {
+                    batch = (batch / 2).max(policy.min_batch_rows.max(1));
+                }
+            }
+            RetiredNotePagingStep::Dropped { table } => {
+                if !announced {
+                    announced = true;
+                    tracing::info!(table, "retired note paging cleanup started");
+                }
+                outcome.tables_dropped += 1;
+                tracing::info!(table, "retired note paging table dropped");
+            }
+        }
+        if last_progress.elapsed() >= policy.progress_every {
+            last_progress = Instant::now();
+            tracing::info!(
+                rows_removed = outcome.rows_removed,
+                batch_rows = batch,
+                elapsed_ms = started.elapsed().as_millis(),
+                "retired note paging cleanup progress"
+            );
+        }
+        tokio::time::sleep(elapsed.max(policy.min_pause)).await;
     }
 }
 
@@ -261,7 +287,7 @@ fn is_missing_table(error: &sqlx::Error) -> bool {
     error.to_string().contains("no such table")
 }
 
-impl Store {
+impl crate::SqliteStore {
     /// Delete one workspace's retired page-index rows in bounded batches
     /// before its notes are deleted, so a note batch never cascades
     /// note → `note_page_head` → `note_page_entry` over millions of rows in one
@@ -299,20 +325,24 @@ impl Store {
                  (SELECT rowid FROM {table} WHERE workspace_id = ? LIMIT ?)"
             );
             loop {
-                let removed = match sqlx::query(&sql)
-                    .bind(workspace_id)
-                    .bind(batch)
-                    .execute(self.write_pool())
-                    .await
-                {
-                    Ok(done) => done.rows_affected(),
-                    Err(e) if is_missing_table(&e) => break,
-                    Err(e) => {
-                        return Err(Error::Internal(format!(
+                // Busy-retry window: a saturated single writer must not fail
+                // the workspace delete sweep (intent-hq/intent#7705).
+                let removed = crate::with_write_txn_retry(|| async {
+                    match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .bind(workspace_id)
+                        .bind(batch)
+                        .execute(self.write_pool())
+                        .await
+                    {
+                        Ok(done) => Ok(Some(done.rows_affected())),
+                        Err(e) if is_missing_table(&e) => Ok(None),
+                        Err(e) => Err(Error::Internal(format!(
                             "delete workspace retired {table} rows: {e}"
-                        )))
+                        ))),
                     }
-                };
+                })
+                .await?;
+                let Some(removed) = removed else { break };
                 statements.push(removed);
                 if removed < batch.unsigned_abs() {
                     break;

@@ -56,7 +56,22 @@ async fn list(api: &Arc<dyn WorkspaceApi>, _args: &Value) -> Result<Value, Strin
 
     // The wire shape already matches the TS reference (id, name, description,
     // model, prompt, behaviorPrompt, source, isCustomized, etc.)
-    Ok(Value::Array(specialists.clone()))
+    Ok(Value::Array(
+        specialists
+            .iter()
+            .cloned()
+            .map(without_bundled_baseline)
+            .collect(),
+    ))
+}
+
+/// Drop the Settings-only `bundled` baseline: it repeats a built-in's prompt
+/// for every override, which the Assistant does not need.
+fn without_bundled_baseline(mut specialist: Value) -> Value {
+    if let Some(obj) = specialist.as_object_mut() {
+        obj.remove("bundled");
+    }
+    specialist
 }
 
 async fn get(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String> {
@@ -79,7 +94,7 @@ async fn get(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String>
         .get("specialist")
         .ok_or_else(|| "specialists.get returned invalid shape".to_string())?;
 
-    Ok(specialist.clone())
+    Ok(without_bundled_baseline(specialist.clone()))
 }
 
 /// MCP resource MIME type for proposals (parity with FE `proposal-resource.ts`).
@@ -329,8 +344,12 @@ async fn propose(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, Str
         "Review and edit the specialist fields before applying.".to_string()
     };
 
+    // A per-card identity (as for workspace-create): without it the card is
+    // keyed by its title, so a later card with the same title inherited an
+    // earlier card's pending/resolution and applied state (intent-hq/intent#8560).
     let proposal = json!({
         "kind": "specialist-edit",
+        "applyToolCallId": format!("specialist-edit-{}", uuid::Uuid::new_v4()),
         "payload": {
             "operation": operation,
             "id": draft_id,
@@ -652,6 +671,33 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Edit specialist:"));
+    }
+
+    /// Two edits of the same specialist share kind and title, so without a
+    /// per-card `applyToolCallId` the second card took the first card's
+    /// applied state and Undo (intent-hq/intent#8560).
+    #[tokio::test]
+    async fn test_propose_stamps_unique_apply_tool_call_id() {
+        let api: Arc<dyn WorkspaceApi> = Arc::new(FakeApi::default());
+        let chief_id = WorkspaceId::chief();
+        let args = json!({ "action": "edit", "id": "implementor", "prompt": "New prompt" });
+        let first = dispatch(&api, &chief_id, "propose", &args).await.unwrap();
+        let second = dispatch(&api, &chief_id, "propose", &args).await.unwrap();
+        let first_id = first["proposal"]["applyToolCallId"]
+            .as_str()
+            .expect("first id");
+        let second_id = second["proposal"]["applyToolCallId"]
+            .as_str()
+            .expect("second id");
+        assert!(first_id.starts_with("specialist-edit-"), "{first_id}");
+        assert_ne!(first_id, second_id);
+        assert_eq!(
+            first["proposal"]["preview"]["title"],
+            second["proposal"]["preview"]["title"]
+        );
+        assert!(super::super::proposal::is_valid_proposal(
+            &first["proposal"]
+        ));
     }
 
     #[tokio::test]

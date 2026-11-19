@@ -7,9 +7,8 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
-use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
@@ -139,7 +138,7 @@ async fn boot() -> Fixture {
     let bus = EventBus::new(store.clone());
     let workspaces_root = dir.join("workspaces");
     std::fs::create_dir_all(&workspaces_root).expect("mkdir hermetic root");
-    let services = Services::new(store.clone())
+    let services = Services::new_isolated(store.clone())
         .with_workspaces_root(workspaces_root)
         .with_settings_registry(common::registry_with_default_provider(&dir))
         .with_event_bus(bus.clone());
@@ -227,11 +226,12 @@ async fn next_push(ws: &mut TlsWs, sub_id: &str) -> Value {
 }
 
 /// 3,000 lines of mixed-width text, ~70 KB: large against the test limit.
+/// No trailing newline, so `note.create` stores it unchanged.
 fn large_body() -> String {
-    (0..3_000).fold(String::new(), |mut out, i| {
-        let _ = writeln!(out, "line {i}: é中😀");
-        out
-    })
+    (0..3_000)
+        .map(|i| format!("line {i}: é中😀"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 async fn create_note(rpc: &mut TlsWs, content: &str) -> (String, String) {
@@ -437,7 +437,7 @@ async fn truncated_base_write_is_refused_over_wss() {
         );
     }
 
-    let full = format!("{body}full-read edit\n");
+    let full = format!("{body}\nfull-read edit\n");
     let ok = wss_rpc(
         &mut rpc,
         7,
@@ -501,9 +501,13 @@ async fn note_subscribe_truncates_snapshot_and_live_updates() {
         json!({ "workspaceId": ws_id, "noteId": note_id, "maxContentBytes": limit }),
     )
     .await;
-    assert_eq!(row, &want["note"], "snapshot row matches note.get");
+    assert_eq!(
+        row,
+        &without_cursor(&want["note"]),
+        "snapshot row matches note.get"
+    );
 
-    let grown = format!("{body}live line\n");
+    let grown = format!("{body}\nlive line\n");
     wss_rpc(
         &mut rpc,
         6,
@@ -522,7 +526,11 @@ async fn note_subscribe_truncates_snapshot_and_live_updates() {
         json!({ "workspaceId": ws_id, "noteId": note_id, "maxContentBytes": limit }),
     )
     .await;
-    assert_eq!(updated, &want["note"], "live row matches note.get");
+    assert_eq!(
+        updated,
+        &without_cursor(&want["note"]),
+        "live row matches note.get"
+    );
 
     wss_rpc(
         &mut rpc,
@@ -535,4 +543,24 @@ async fn note_subscribe_truncates_snapshot_and_live_updates() {
     let updated = &delta["delta"]["updated"][0];
     assert_eq!(updated["content"], "short\n");
     assert!(updated.get("contentTruncated").is_none() && updated.get("contentBytes").is_none());
+}
+
+/// A cut `note.get` row minus its content cursor. `note.get` alone adds
+/// `contentOffset` / `nextContentOffset` (bounded reads); the subscription
+/// rows carry the same body and truncation markers without them. Asserts
+/// the cursor points just past the served prefix, so the rest is readable.
+fn without_cursor(note: &Value) -> Value {
+    assert_eq!(note["contentTruncated"], true, "{note}");
+    assert_eq!(note["contentOffset"], 0, "{note}");
+    let served = note["content"].as_str().expect("content").len();
+    assert_eq!(
+        note["nextContentOffset"].as_u64(),
+        Some(served as u64),
+        "{note}"
+    );
+    let mut row = note.clone();
+    let obj = row.as_object_mut().expect("note object");
+    obj.remove("contentOffset");
+    obj.remove("nextContentOffset");
+    row
 }

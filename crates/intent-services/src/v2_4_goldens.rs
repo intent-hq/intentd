@@ -126,8 +126,6 @@ const COMPARED_SURFACES: &[&str] = &[
     "join_prompt_layers",
     "user_rules_wrapper",
     "rtk_instruction_line",
-    "sandboxed_implementor_hint",
-    "coordinator_cow_hint",
     "specialist_role_section",
     "commit_policy_clause",
     "role_reminder_footer",
@@ -145,6 +143,7 @@ const COMPARED_SURFACES: &[&str] = &[
     "stale_redrive_note",
     "dequeue_wait_note",
     "a2a_sender_note",
+    "preemption_attribution_note",
     "collaborator_sender_preamble",
     "host_member_sender_preamble",
     "wait_duration",
@@ -152,7 +151,7 @@ const COMPARED_SURFACES: &[&str] = &[
     "truncation_redrive_nudge",
     "empty_wake_redrive_nudge",
     "empty_wake_attention_reason",
-    "note_images_notice",
+    "note_reference_notice",
     "attachment_reference_notice",
     "context_size_requeue_marker",
     "completion_wake",
@@ -268,8 +267,6 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     let subs = vec!["grep".to_string(), "ls".to_string()];
     same!(rtk_instruction_line(&subs));
     same!(rtk_instruction_line(&[]));
-    same!(sandboxed_implementor_hint("/sb", "sb/x"));
-    same!(coordinator_cow_hint());
     same!(specialist_role_section("Implement."));
     same!(commit_policy_clause());
     same!(role_reminder_footer("Implementor", Some("Stay in scope.")));
@@ -325,6 +322,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(dequeue_wait_note("2026-01-02T03:04:05Z", "5 minutes"));
     same!(a2a_sender_note(Some("Coordinator"), "agent-1"));
     same!(a2a_sender_note(None, "agent-1"));
+    same!(preemption_attribution_note());
     same!(collaborator_sender_preamble(
         Some("octocat"),
         Some("The Octocat"),
@@ -346,9 +344,10 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(empty_wake_attention_reason());
 
     // --- Prompt notices ---
-    for n in [1, 2] {
-        same!(note_images_notice(n));
-    }
+    let urls = ["workspace-asset://ws/a.png".to_string()];
+    same!(note_reference_notice("Spec", "note-1", &urls, 0));
+    same!(note_reference_notice("Spec", "note-1", &urls, 3));
+    same!(note_reference_notice("Plain", "note-2", &[], 0));
     same!(attachment_reference_notice(
         "a.png",
         Some("image/png"),

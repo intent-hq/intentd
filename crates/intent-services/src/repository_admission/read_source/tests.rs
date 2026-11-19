@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::time::timeout;
-const BUDGET: Duration = Duration::from_secs(10);
+fn budget() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(10))
+}
 const MR: &str = "/api/v4/projects/group%2Fproject/merge_requests/4";
 const PROJECT: &str = "/api/v4/projects/group%2Fproject";
 
@@ -223,7 +225,7 @@ pub(crate) fn call(code: &str) -> Value {
 }
 
 pub(crate) async fn run(server: &WorkspaceMcpServer, code: &str) -> Value {
-    timeout(BUDGET, server.handle_message(&call(code)))
+    timeout(budget(), server.handle_message(&call(code)))
         .await
         .unwrap()
         .unwrap()
@@ -1313,7 +1315,7 @@ async fn positive_github_control_discovery_needs_no_private_anchor_or_gitlab_acc
             "https://github.com/Actual/Repository.git",
         ],
     );
-    let services = Services::new(git.store.clone());
+    let services = Services::new_isolated(git.store.clone());
     intent_core::caller::with_caller(Caller::Daemon, async {
         let captured = CapturedReview::capture(&services, git.workspace.id.clone(), 4);
         assert!(captured.host.is_err());
@@ -1349,7 +1351,7 @@ async fn positive_github_control_discovery_needs_no_private_anchor_or_gitlab_acc
 #[intent_test_macros::daemon_test]
 async fn implicit_github_read_of_metadata_workspace_resolves_automatic_selection() {
     let git = GitFixture::with_repository_metadata("actual", "repository").await;
-    let services = Services::new(git.store.clone());
+    let services = Services::new_isolated(git.store.clone());
     let root = git.root();
     intent_core::caller::with_caller(Caller::Daemon, async {
         assert_eq!(
@@ -1420,7 +1422,7 @@ async fn implicit_github_read_refuses_unresolved_historical_selection() {
             "https://github.com/Actual/Repository.git",
         ],
     );
-    let services = Services::new(git.store.clone());
+    let services = Services::new_isolated(git.store.clone());
     intent_core::caller::with_caller(Caller::Daemon, async {
         assert!(matches!(
             SelectionFacts::read(&services, &git.root())
@@ -1477,7 +1479,7 @@ async fn unresolved_history_refusal_logs_stage_and_reason() {
             "https://github.com/Actual/Repository.git",
         ],
     );
-    let services = Services::new(git.store.clone());
+    let services = Services::new_isolated(git.store.clone());
     let agent = AgentId::new();
     let session: AgentSession = serde_json::from_value(json!({
         "id":agent,"workspaceId":git.workspace.id,"name":"refusal-log",
@@ -1799,7 +1801,7 @@ impl ReadServer {
         *self.replies.pause.lock().unwrap() = Some(path.into());
     }
     pub(crate) async fn entered(&self) {
-        timeout(BUDGET, self.replies.entered.notified())
+        timeout(budget(), self.replies.entered.notified())
             .await
             .unwrap();
     }
@@ -1866,9 +1868,14 @@ async fn detached_actual_file_read_cancellation_keeps_lease_and_never_dispatches
     assert!(task.await.unwrap_err().is_cancelled());
     let gate = f.auth.service.gitlab_credential_gate.lock();
     tokio::pin!(gate);
-    assert!(timeout(Duration::from_millis(40), &mut gate).await.is_err());
+    assert!(timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(40)),
+        &mut gate
+    )
+    .await
+    .is_err());
     file.resume();
-    drop(timeout(BUDGET, gate).await.unwrap());
+    drop(timeout(budget(), gate).await.unwrap());
     assert_eq!(http.count(), 0);
     let fresh = run(&f.server(), "return await ws.pr.snapshot(4);").await;
     assert!(fresh.to_string().contains("actual review"), "{fresh}");

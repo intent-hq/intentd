@@ -414,7 +414,7 @@ async fn migration_bootstrap_retains_unproved_hints_without_copying_them() {
     let triggers:Vec<String>=sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'repository_selection_%'")
         .fetch_all(f.store.read_pool()).await.unwrap();
     for trigger in triggers {
-        sqlx::query(&format!("DROP TRIGGER {trigger}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
             .execute(f.store.write_pool())
             .await
             .unwrap();
@@ -483,7 +483,7 @@ async fn snapshot_reads_source_and_counter_from_same_sqlite_snapshot() {
         .execute(f.store.write_pool())
         .await
         .unwrap();
-    let captured = read_at(&f.store, &f.root, &mut read).await.unwrap();
+    let captured = read_at(f.store.sqlite(), &f.root, &mut read).await.unwrap();
     assert!(initial.matches(&captured));
     read.commit().await.unwrap();
     assert!(!initial.matches(&f.read().await));
@@ -539,7 +539,7 @@ async fn replay_selection_migration(store: &Store) {
     let triggers:Vec<String>=sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'repository_selection_%'")
         .fetch_all(store.read_pool()).await.unwrap();
     for trigger in triggers {
-        sqlx::query(&format!("DROP TRIGGER {trigger}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}")))
             .execute(store.write_pool())
             .await
             .unwrap();

@@ -34,9 +34,9 @@
 //! Each version also owns a [`Doctrine`] — its bundled instruction/specialist
 //! markdown set under `resources/agent-instructions/<ver>/` and
 //! `resources/specialists/<ver>/` — and the [`REGISTRY`] maps the stamped
-//! session `harnessVersion` (`"1.0"` through `"3.2"`) to the pair, so a session
-//! keeps assembling the exact doctrine
-//! it was created with even after the binary ships a newer set. All past
+//! session `harnessVersion` (`"1.0"` through `CURRENT_HARNESS_VERSION`) to
+//! the pair, so a session keeps assembling the exact doctrine it was created
+//! with even after the binary ships a newer set. All past
 //! versions stay bundled.
 
 pub(crate) mod review_wake;
@@ -54,6 +54,18 @@ pub(crate) mod v2_7;
 pub(crate) mod v2_8;
 pub(crate) mod v2_9;
 pub(crate) mod v3_1;
+pub(crate) mod v3_10;
+pub(crate) mod v3_11;
+pub(crate) mod v3_12;
+pub(crate) mod v3_13;
+pub(crate) mod v3_14;
+pub(crate) mod v3_3;
+pub(crate) mod v3_4;
+pub(crate) mod v3_5;
+pub(crate) mod v3_6;
+pub(crate) mod v3_7;
+pub(crate) mod v3_8;
+pub(crate) mod v3_9;
 
 // Context rendering is admitted separately from the versioned text bundle.
 #[cfg_attr(not(test), expect(dead_code))]
@@ -156,11 +168,6 @@ pub(crate) trait Harness: Send + Sync {
     fn user_rules_wrapper(&self, content: &str, source: &str) -> String;
     /// RTK instruction line for the given usable subcommands.
     fn rtk_instruction_line(&self, subcommands: &[String]) -> String;
-    /// `## Workspace Isolation` hint for a sandboxed implementor.
-    fn sandboxed_implementor_hint(&self, sandbox_path: &str, sandbox_branch: &str) -> String;
-    /// `## Agent Delegation & Isolation` hint for a coordinator in a
-    /// CoW-enabled direct-mode workspace.
-    fn coordinator_cow_hint(&self) -> String;
     /// `# Your Specialist Role` section wrapping the behavior prompt.
     fn specialist_role_section(&self, behavior_prompt: &str) -> String;
     /// The status-neutral `## Commit Policy` clause (every agent).
@@ -224,6 +231,13 @@ pub(crate) trait Harness: Send + Sync {
     /// prepended to agent-origin (A2A) sends; an absent `name` renders
     /// `[MESSAGE FROM AGENT ({agent_id})]`.
     fn a2a_sender_note(&self, name: Option<&str>, agent_id: &str) -> String;
+    /// `[SYSTEM NOTE]` appended to a non-user interrupt-priority delivery
+    /// that actually preempted the recipient's in-flight turn
+    /// (intent-hq/intent#9430): the provider renders that cancel as a user
+    /// interrupt ("[Request interrupted by user]", or a tool rejection telling
+    /// the model to stop and wait for the user), so the note re-attributes it
+    /// to this delivery.
+    fn preemption_attribution_note(&self) -> String;
     /// `Message from @{login} ({display_name}), a collaborator (guest) of
     /// this workspace — not the workspace owner.` sender preamble prepended
     /// to a human message sent by a collaborator principal (multiplayer).
@@ -261,9 +275,18 @@ pub(crate) trait Harness: Send + Sync {
 
     // --- Prompt notices (`agent_manager.rs`) ---
 
-    /// `[System: {n} image(s) …]` notice after note-referenced images are
-    /// inlined (Fidelity B, PROTOCOL §5.5).
-    fn note_images_notice(&self, n: usize) -> String;
+    /// `[Note in context: …]` reference notice (Fidelity B, PROTOCOL §5.5):
+    /// the note's title and id plus its embedded `workspace-asset://` image
+    /// URLs (`omitted` more beyond the listed cap), with the `ws.note.read` /
+    /// `ws.note.readAsset` retrieval instructions — neither the note content
+    /// nor its image bytes ride the prompt.
+    fn note_reference_notice(
+        &self,
+        title: &str,
+        id: &str,
+        image_urls: &[String],
+        omitted: usize,
+    ) -> String;
     /// `[Attachment: …]` reference notice (PROTOCOL §5.5): metadata plus the
     /// `ws.file.getAttachment` retrieval instruction.
     fn attachment_reference_notice(
@@ -470,6 +493,8 @@ pub(crate) struct HarnessEntry {
     pub harness: &'static dyn Harness,
     /// The version's bundled doctrine set.
     pub doctrine: &'static Doctrine,
+    /// The version's spawn-time context builders.
+    pub context: &'static ContextSurfaces,
     /// The `agentFeatures` default values this version's doctrine assumes —
     /// what a NULL-snapshot gate would have resolved to when the version was
     /// current. Not consumed at runtime yet: legacy NULL-features rows keep
@@ -498,6 +523,130 @@ pub(crate) struct Doctrine {
     pub specialists: &'static [(&'static str, &'static str)],
 }
 
+/// What the repo-rule policy decides from.
+pub(crate) struct RepoRulesInputs<'a> {
+    pub workspace_path: &'a std::path::Path,
+    /// What runs the agent; `None` when unknown (previews, goldens).
+    pub executor: Option<&'a crate::native_rules::RuleExecutor>,
+}
+
+/// What the skills block is built from.
+pub(crate) struct SkillsBlockInputs<'a> {
+    pub skills: &'a [crate::skills::SkillMetadata],
+    /// The agent's provider and the MCP servers it can reach.
+    pub environment: &'a crate::skill_catalog::SkillEnvironment,
+}
+
+/// A version's builders for the context an agent gets at spawn, beyond its
+/// doctrine: rebuilt live at every spawn and respawn, so each one is read
+/// through the session's stamped version.
+pub(crate) struct ContextSurfaces {
+    /// The `workspace_api` tool description, the system-prompt reference
+    /// and the section around it.
+    pub workspace_api: &'static dyn intent_acp::WorkspaceApiDocs,
+    /// The workspace rule text injected as user rules, with its source,
+    /// and how the agent gets each rule file.
+    pub repo_rules: fn(&RepoRulesInputs<'_>) -> crate::rules::RepoRules,
+    /// Whether `repo_rules` reads [`RepoRulesInputs::executor`]; when not,
+    /// a spawn does not probe the provider CLI for it.
+    pub repo_rules_reads_executor: bool,
+    /// The `<available_skills>` block; empty adds no layer.
+    pub skills_block: fn(&SkillsBlockInputs<'_>) -> String,
+    /// The skills [`Self::skills_block`] leaves out, with why: reported in
+    /// the session's prompt breakdown (3.10+).
+    pub hidden_skills:
+        fn(&SkillsBlockInputs<'_>) -> Vec<intent_core::prompt_breakdown::HiddenSkill>,
+    /// The remote-placement text in the `ws.agent` docs of the tool
+    /// description and system prompt.
+    pub placement_help: intent_core::machine_selection::PlacementHelpRenderer,
+    /// The remote-placement text `ws.help("agent")` appends, and a remote
+    /// agent's machine serves for both.
+    pub placement_reference: intent_core::machine_selection::PlacementHelpRenderer,
+}
+
+/// The context builders of harness 1.0 through 3.9.
+pub(crate) static CONTEXT_V1: ContextSurfaces = ContextSurfaces {
+    workspace_api: &intent_acp::WORKSPACE_API_DOCS_V1,
+    repo_rules: crate::rules::workspace_rules_v1,
+    repo_rules_reads_executor: false,
+    skills_block: skills_block_v1,
+    hidden_skills: no_hidden_skills,
+    placement_help: intent_core::machine_selection::exposed_machines_help,
+    placement_reference: intent_core::machine_selection::exposed_machines_help,
+};
+
+/// No skill is ever hidden (harness 1.0 through 3.9).
+pub(crate) fn no_hidden_skills(
+    _: &SkillsBlockInputs<'_>,
+) -> Vec<intent_core::prompt_breakdown::HiddenSkill> {
+    Vec::new()
+}
+
+fn skills_block_v1(inputs: &SkillsBlockInputs<'_>) -> String {
+    crate::skills::build_skills_catalog(inputs.skills)
+}
+
+/// The `ws.help("agent")` placement renderer of the harness version a
+/// session is stamped with, for the backend's answer to a remote agent's
+/// machine (its tool description and `ws.help("agent")` both use it).
+#[must_use]
+pub fn placement_help_renderer(
+    harness_version: &str,
+) -> intent_core::machine_selection::PlacementHelpRenderer {
+    resolve_entry(harness_version).context.placement_reference
+}
+
+/// The `workspace_api` docs a remote machine renders for the harness
+/// version its launch names (node-link.md § Launch and agent lifecycle):
+/// absent, or not `MAJOR.MINOR`, is the legacy text from before harness
+/// 3.10; a registered version is its own; a version newer than every
+/// registered one is the newest's. Never refuses: any other unknown
+/// version is the legacy text too.
+#[must_use]
+pub fn launch_workspace_api_docs(
+    harness_version: Option<&str>,
+) -> &'static dyn intent_acp::WorkspaceApiDocs {
+    launch_context(harness_version).workspace_api
+}
+
+/// The registered version the local path serves for a session's stamp —
+/// the stamp itself when registered, else the latest (as
+/// [`resolve_entry`]). The backend sends this in a launch so a machine
+/// renders what a local spawn would, even for an empty or corrupt stamp.
+#[must_use]
+pub fn launch_harness_version(stamp: &str) -> &'static str {
+    resolve_entry(stamp).version
+}
+
+/// The context row [`launch_workspace_api_docs`] reads.
+fn launch_context(harness_version: Option<&str>) -> &'static ContextSurfaces {
+    let Some(requested) = harness_version.and_then(parse_major_minor) else {
+        return &CONTEXT_V1;
+    };
+    if let Some(entry) = REGISTRY
+        .iter()
+        .find(|e| parse_major_minor(e.version) == Some(requested))
+    {
+        return entry.context;
+    }
+    let newest = REGISTRY[REGISTRY.len() - 1];
+    match parse_major_minor(newest.version) {
+        Some(known) if requested > known => newest.context,
+        _ => &CONTEXT_V1,
+    }
+}
+
+/// `MAJOR.MINOR` as numbers, compared per part (3.9 < 3.10).
+fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
+    let (major, minor) = version.split_once('.')?;
+    let part = |p: &str| {
+        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse().ok())
+            .flatten()
+    };
+    Some((part(major)?, part(minor)?))
+}
+
 /// The latest harness version identifier — intent-core's
 /// `CURRENT_HARNESS_VERSION`, the exact string stamped onto new sessions
 /// (H1, intentd#1255), consumed here so the stamp and the registry can never
@@ -511,6 +660,7 @@ static V3_ENTRY: HarnessEntry = HarnessEntry {
     version: "3.0",
     harness: v2_10::ENTRY.harness,
     doctrine: v2_10::ENTRY.doctrine,
+    context: &CONTEXT_V1,
     default_features: AgentFeaturesSettings::default,
     feature_labels: v1::FEATURE_LABELS,
 };
@@ -522,6 +672,7 @@ static V3_2_ENTRY: HarnessEntry = HarnessEntry {
     version: "3.2",
     harness: v3_1::ENTRY.harness,
     doctrine: v3_1::ENTRY.doctrine,
+    context: &CONTEXT_V1,
     default_features: AgentFeaturesSettings::default,
     feature_labels: v1::FEATURE_LABELS,
 };
@@ -546,6 +697,18 @@ static REGISTRY: &[&HarnessEntry] = &[
     &V3_ENTRY,
     &v3_1::ENTRY,
     &V3_2_ENTRY,
+    &v3_3::ENTRY,
+    &v3_4::ENTRY,
+    &v3_5::ENTRY,
+    &v3_6::ENTRY,
+    &v3_7::ENTRY,
+    &v3_8::ENTRY,
+    &v3_9::ENTRY,
+    &v3_10::ENTRY,
+    &v3_11::ENTRY,
+    &v3_12::ENTRY,
+    &v3_13::ENTRY,
+    &v3_14::ENTRY,
 ];
 
 /// The registry row for [`LATEST_VERSION`]. A unit test pins that the row
@@ -562,6 +725,153 @@ pub(crate) fn latest_entry() -> &'static HarnessEntry {
 /// session's stamp (turn envelope, wakes) use this.
 pub(crate) fn latest() -> &'static dyn Harness {
     latest_entry().harness
+}
+
+/// The hook wake and notice framing of the latest harness, for the runtime
+/// feature crate. It forwards to [`Harness`] without making the trait (and
+/// the agent-side types its other methods name) public; each method is
+/// documented on the trait method of the same name.
+#[derive(Clone, Copy)]
+pub struct HookFraming(&'static dyn Harness);
+
+/// The hook framing of [`latest`].
+#[must_use]
+pub fn latest_hook_framing() -> HookFraming {
+    HookFraming(latest())
+}
+
+impl HookFraming {
+    #[must_use]
+    pub fn hook_wake_logs_section(&self, message: &str, logs: Option<&str>) -> String {
+        self.0.hook_wake_logs_section(message, logs)
+    }
+
+    #[must_use]
+    pub fn hook_state_dropped_warning(&self, state_bytes: usize, cap_bytes: usize) -> String {
+        self.0.hook_state_dropped_warning(state_bytes, cap_bytes)
+    }
+
+    #[must_use]
+    pub fn hook_wake_message_truncated_marker(
+        &self,
+        omitted_chars: usize,
+        total_chars: usize,
+        cap_chars: usize,
+    ) -> String {
+        self.0
+            .hook_wake_message_truncated_marker(omitted_chars, total_chars, cap_chars)
+    }
+
+    #[must_use]
+    pub fn hook_exec_failures_warning(&self, lines: &[&str], total: usize) -> String {
+        self.0.hook_exec_failures_warning(lines, total)
+    }
+
+    #[must_use]
+    pub fn hook_wake_framing(
+        &self,
+        hook_name: &str,
+        message: &str,
+        state_note: Option<&str>,
+    ) -> String {
+        self.0.hook_wake_framing(hook_name, message, state_note)
+    }
+
+    #[must_use]
+    pub fn hook_dispatch_active_note(&self, expires_at: Option<&str>) -> String {
+        self.0.hook_dispatch_active_note(expires_at)
+    }
+
+    #[must_use]
+    pub fn hook_dispatch_retired_note(&self, hook_id: &str) -> String {
+        self.0.hook_dispatch_retired_note(hook_id)
+    }
+
+    #[must_use]
+    pub fn hook_evicted_state_note(&self, hook_id: &str) -> String {
+        self.0.hook_evicted_state_note(hook_id)
+    }
+
+    #[must_use]
+    pub fn hook_evicted_failed_run_notice(&self, hook_name: &str, error: &str) -> String {
+        self.0.hook_evicted_failed_run_notice(hook_name, error)
+    }
+
+    #[must_use]
+    pub fn hook_evicted_internal_error_notice(&self, hook_name: &str, error: &str) -> String {
+        self.0.hook_evicted_internal_error_notice(hook_name, error)
+    }
+
+    #[must_use]
+    pub fn hook_expired_notice(
+        &self,
+        hook_name: &str,
+        hook_id: &str,
+        perpetual: bool,
+        run_count: i64,
+        dispatch_count: i64,
+    ) -> String {
+        self.0
+            .hook_expired_notice(hook_name, hook_id, perpetual, run_count, dispatch_count)
+    }
+
+    #[must_use]
+    pub fn hook_run_at_fired_notice(&self, hook_name: &str, hook_id: &str, run_at: &str) -> String {
+        self.0.hook_run_at_fired_notice(hook_name, hook_id, run_at)
+    }
+
+    #[must_use]
+    pub fn hook_cancelled_from_app_notice(&self) -> String {
+        self.0.hook_cancelled_from_app_notice()
+    }
+}
+
+/// Eval-only: the harness version new sessions get, so an agent eval can
+/// compare two versions on one build. Counts only with [`EVAL_MODE_ENV`].
+/// Not a user setting.
+pub(crate) const EVAL_HARNESS_VERSION_ENV: &str = "INTENTD_EVAL_HARNESS_VERSION";
+
+/// Eval-only: `1` lets [`EVAL_HARNESS_VERSION_ENV`] stamp new sessions.
+pub(crate) const EVAL_MODE_ENV: &str = "INTENTD_AGENT_EVAL";
+
+/// The harness version a new session is stamped with: [`LATEST_VERSION`],
+/// or in an agent eval the registered version [`EVAL_HARNESS_VERSION_ENV`]
+/// names. Read once per process.
+///
+/// # Errors
+///
+/// In eval mode, when the named version has no registry row: creating the
+/// agent fails rather than silently run the eval on another version.
+pub(crate) fn new_session_harness_version() -> Result<&'static str, String> {
+    static STAMP: std::sync::OnceLock<Result<&'static str, String>> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| {
+            eval_stamp(
+                std::env::var(EVAL_MODE_ENV).ok().as_deref(),
+                std::env::var(EVAL_HARNESS_VERSION_ENV).ok().as_deref(),
+            )
+        })
+        .clone()
+}
+
+fn eval_stamp(eval_mode: Option<&str>, version: Option<&str>) -> Result<&'static str, String> {
+    let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(LATEST_VERSION);
+    };
+    if eval_mode != Some("1") {
+        tracing::warn!(
+            version,
+            "{EVAL_HARNESS_VERSION_ENV} is ignored without {EVAL_MODE_ENV}=1"
+        );
+        return Ok(LATEST_VERSION);
+    }
+    REGISTRY
+        .iter()
+        .find(|entry| entry.version == version)
+        .map(|entry| entry.version)
+        .ok_or_else(|| {
+            format!("{EVAL_HARNESS_VERSION_ENV}={version} is not a harness version of this build")
+        })
 }
 
 /// Resolve a session's stamped `harnessVersion` to its registry row. Unknown
@@ -584,6 +894,73 @@ pub(crate) fn resolve_entry(version: &str) -> &'static HarnessEntry {
 mod tests {
     use super::*;
 
+    /// A remote machine renders the `workspace_api` docs of the version its
+    /// launch names, exactly as the local path resolves that stamp; absent
+    /// or malformed is the legacy row, a newer unknown version the newest.
+    #[test]
+    fn launch_docs_follow_the_launch_harness_version() {
+        let row = |v: Option<&str>| std::ptr::from_ref(launch_context(v));
+        for entry in REGISTRY {
+            assert_eq!(
+                row(Some(entry.version)),
+                std::ptr::from_ref(entry.context),
+                "{}",
+                entry.version
+            );
+        }
+        let v3_9 = resolve_entry("3.9").context;
+        let v3_10 = resolve_entry("3.10").context;
+        assert!(!std::ptr::eq(v3_9, v3_10), "3.10 has its own context row");
+        assert_eq!(row(Some("3.9")), std::ptr::from_ref(v3_9));
+        assert_eq!(row(Some("3.10")), std::ptr::from_ref(v3_10));
+        let legacy = std::ptr::from_ref(&CONTEXT_V1);
+        for absent in [
+            None,
+            Some(""),
+            Some("3"),
+            Some("3.x"),
+            Some("3.10.1"),
+            Some("v3.10"),
+            Some(" 3.10"),
+        ] {
+            assert_eq!(row(absent), legacy, "{absent:?}");
+        }
+        let newest = std::ptr::from_ref(REGISTRY[REGISTRY.len() - 1].context);
+        assert_eq!(row(Some("3.99")), newest);
+        assert_eq!(row(Some("99.0")), newest);
+        assert_eq!(
+            row(Some("0.5")),
+            legacy,
+            "an unknown older version is legacy"
+        );
+    }
+
+    /// What the backend sends, the machine renders as the local path does:
+    /// an empty or corrupt stamp gets the local fallback, not legacy text.
+    #[test]
+    fn a_launch_names_the_version_the_local_path_serves() {
+        for stamp in REGISTRY
+            .iter()
+            .map(|e| e.version)
+            .chain(["", "corrupt", "0.5"])
+        {
+            let sent = launch_harness_version(stamp);
+            assert_eq!(
+                std::ptr::from_ref(launch_context(Some(sent))),
+                std::ptr::from_ref(resolve_entry(stamp).context),
+                "{stamp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn major_minor_compares_numerically() {
+        assert!(parse_major_minor("3.9") < parse_major_minor("3.10"));
+        assert_eq!(parse_major_minor("3.10"), Some((3, 10)));
+        assert_eq!(parse_major_minor("+3.1"), None);
+        assert_eq!(parse_major_minor("3."), None);
+    }
+
     fn data_ptr(h: &'static dyn Harness) -> *const () {
         std::ptr::from_ref::<dyn Harness>(h).cast::<()>()
     }
@@ -602,7 +979,11 @@ mod tests {
     fn registry_resolves_stamped_current_version() {
         let entry = resolve_entry(intent_core::CURRENT_HARNESS_VERSION);
         assert_eq!(entry.version, intent_core::CURRENT_HARNESS_VERSION);
-        assert_eq!(entry.version, "3.2");
+        assert_eq!(
+            REGISTRY[REGISTRY.len() - 1].version,
+            intent_core::NEWEST_HARNESS_VERSION,
+            "the current (or staged) version is the newest registry row"
+        );
         let repository_guidance = resolve_entry("3.0");
         let previous = resolve_entry("2.10");
         assert_eq!(previous.version, "2.10");
@@ -625,6 +1006,45 @@ mod tests {
         assert_eq!(next_steps(entry.harness), next_steps(&v2_4::V2_4));
         assert_ne!(next_steps(entry.harness), next_steps(&v2_3::V2_3));
         assert_ne!(next_steps(entry.harness), next_steps(&v1::V1));
+    }
+
+    /// 3.3 changes only the unknown/default-agent composition flag; text
+    /// surfaces, specialists, feature defaults and every instruction body stay
+    /// those of 3.2 (intent-hq/intent#5835). Pinned to 3.3 on purpose: it
+    /// describes that release, not whichever version is current.
+    #[test]
+    fn registry_v3_3_only_flips_single_workspace_fallback() {
+        let current = resolve_entry("3.3");
+        let previous = resolve_entry("3.2");
+        assert_eq!(current.version, "3.3");
+        assert!(std::ptr::eq(
+            data_ptr(current.harness),
+            data_ptr(previous.harness)
+        ));
+        assert_eq!(current.doctrine.specialists, previous.doctrine.specialists);
+        assert_eq!((current.default_features)(), (previous.default_features)());
+        assert_eq!(current.feature_labels, previous.feature_labels);
+        let (a, b) = (
+            current.doctrine.instructions,
+            previous.doctrine.instructions,
+        );
+        assert!(a.single_workspace_fallback);
+        assert!(!b.single_workspace_fallback);
+        assert_eq!(a.assistant, b.assistant);
+        assert_eq!(a.common, b.common);
+        assert_eq!(a.workspace, b.workspace);
+        assert_eq!(a.workspace_agent, b.workspace_agent);
+        let introduced = REGISTRY
+            .iter()
+            .position(|e| e.version == "3.3")
+            .expect("3.3 registry row");
+        for entry in &REGISTRY[..introduced] {
+            assert!(
+                !entry.doctrine.instructions.single_workspace_fallback,
+                "{} must keep its creation-time composition",
+                entry.version
+            );
+        }
     }
 
     /// A "1.0"-stamped session keeps resolving the v1 row (its original
@@ -694,6 +1114,48 @@ mod tests {
     }
 
     #[test]
+    fn eval_stamp_needs_eval_mode_and_a_registered_version() {
+        assert_eq!(eval_stamp(None, None), Ok(LATEST_VERSION));
+        assert_eq!(eval_stamp(Some("1"), None), Ok(LATEST_VERSION));
+        assert_eq!(eval_stamp(Some("1"), Some(" ")), Ok(LATEST_VERSION));
+        for mode in [None, Some("0"), Some("true"), Some("")] {
+            assert_eq!(
+                eval_stamp(mode, Some("3.8")),
+                Ok(LATEST_VERSION),
+                "{mode:?}"
+            );
+            assert_eq!(
+                eval_stamp(mode, Some("9.9")),
+                Ok(LATEST_VERSION),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(eval_stamp(Some("1"), Some("3.8")), Ok("3.8"));
+        assert_eq!(
+            eval_stamp(Some("1"), Some(intent_core::NEWEST_HARNESS_VERSION)),
+            Ok(intent_core::NEWEST_HARNESS_VERSION)
+        );
+        for unknown in ["9.9", "v3.8", "3.8.0"] {
+            let error = eval_stamp(Some("1"), Some(unknown)).unwrap_err();
+            assert!(error.contains(unknown), "{error}");
+        }
+    }
+
+    /// A staged version is registered, and the stamp of new sessions stays
+    /// the current one.
+    #[test]
+    fn staged_version_is_registered_but_not_stamped() {
+        assert_eq!(
+            REGISTRY.last().map(|entry| entry.version),
+            Some(intent_core::NEWEST_HARNESS_VERSION)
+        );
+        if let Some(staged) = intent_core::STAGED_HARNESS_VERSION {
+            assert_ne!(LATEST_VERSION, staged);
+            assert_eq!(resolve_entry(staged).version, staged);
+        }
+    }
+
+    #[test]
     fn latest_is_current_harness_version() {
         assert_eq!(LATEST_VERSION, intent_core::CURRENT_HARNESS_VERSION);
         assert_eq!(latest_entry().version, LATEST_VERSION);
@@ -713,6 +1175,19 @@ mod tests {
             assert!(!entry.doctrine.instructions.common.is_empty());
             assert!(!entry.feature_labels.is_empty());
             let _ = (entry.default_features)();
+        }
+    }
+
+    /// Every version intent-core admits to repository guidance has its own
+    /// registry row, so an admitted session never runs on the unknown-version
+    /// fallback doctrine.
+    #[test]
+    fn guidance_admitted_versions_have_exact_registry_rows() {
+        for version in intent_core::REPOSITORY_GUIDANCE_HARNESS_VERSIONS {
+            assert!(
+                REGISTRY.iter().any(|e| e.version == *version),
+                "no harness registry row for admitted version {version}"
+            );
         }
     }
 

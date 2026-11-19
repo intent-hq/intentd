@@ -4,60 +4,33 @@
 Requires the version of dist pinned by dist-workspace.toml. No GitHub writes or
 native compilation; all generated artifacts live in a disposable local clone.
 
-Crates are fetched once up front, with retries, and every dist call then runs
-with CARGO_NET_OFFLINE=true so a crates.io blip cannot fail a dist step (runs
-39394522385 and 39355882408). scripts/test-optional-intel-dist-network.py
+Crates are fetched once up front, with retries (scripts/fetch-locked-crates.py),
+and every dist call then runs with CARGO_NET_OFFLINE=true so a crates.io blip
+cannot fail a dist step (runs 39394522385 and 39355882408). scripts/test-optional-intel-dist-network.py
 covers that handling offline.
 """
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 INTEL = 'x86_64-apple-darwin'
-FETCH = ['cargo', 'fetch', '--locked']
-# Worst case (deadline plus backoff) is under 8 minutes, inside the 15-minute
-# release-scripts job alongside its other steps.
-FETCH_ATTEMPTS = 4
-FETCH_ATTEMPT_TIMEOUT = 150
-FETCH_DEADLINE = 420
-
-
-def fetch_dependencies(root, env, attempts=FETCH_ATTEMPTS, sleep=time.sleep,
-                       attempt_timeout=FETCH_ATTEMPT_TIMEOUT, deadline=FETCH_DEADLINE, clock=time.monotonic):
-    """Download the locked crates, retrying transient network failures with backoff.
-
-    A hung attempt is killed after attempt_timeout and counts as a failure; no
-    attempt starts, or runs, past the overall deadline. HTTP/2 multiplexing is
-    off: it caused the crates.io "HTTP2 framing layer" error.
-    """
-    env = {**env, 'CARGO_NET_RETRY': '3', 'CARGO_HTTP_MULTIPLEXING': 'false'}
-    env.pop('CARGO_NET_OFFLINE', None)
-    end = clock() + deadline
-    tried = 0
-    for attempt in range(1, attempts + 1):
-        remaining = end - clock()
-        if remaining <= 0:
-            break
-        tried = attempt
-        try:
-            if subprocess.run(FETCH, cwd=root, env=env, timeout=min(attempt_timeout, remaining)).returncode == 0:
-                return
-        except subprocess.TimeoutExpired:
-            print(f'cargo fetch attempt {attempt} timed out', flush=True)
-        if attempt < attempts:
-            sleep(5 * 2 ** (attempt - 1))
-    raise SystemExit(f'FAIL: `{" ".join(FETCH)}` failed after {tried} attempts ({deadline}s limit); the network '
-                     '(crates.io) is unavailable, not the cargo-dist behaviour under test. Re-run the job.')
-
-
-def offline_env(env):
-    return {**env, 'CARGO_NET_OFFLINE': 'true'}
+_spec = importlib.util.spec_from_file_location('fetch_locked_crates', ROOT / 'scripts/fetch-locked-crates.py')
+_fetch = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_fetch)
+_spec = importlib.util.spec_from_file_location('script_helpers', ROOT / 'scripts/script_helpers.py')
+_helpers = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_helpers)
+# The scripts this harness runs in the clone; copy_into adds their helpers and
+# sibling loads so uncommitted edits to any of them are what runs (intentd#2896).
+RUN_IN_CLONE = ('optional-intel-release.py', 'configure-optional-intel-release.py',
+                'configure-release-host-network.py', 'configure-runner-routing.py')
+NOT_UNDER_TEST = ' A network failure here is not the cargo-dist behaviour under test.'
 
 
 def run_dist(root, env, *args):
@@ -72,10 +45,11 @@ def main():
         root = Path(temp) / 'repo'
         subprocess.run(['git', 'clone', '--quiet', '--shared', str(ROOT), str(root)], check=True)
         shutil.copy(ROOT / 'dist-workspace.toml', root / 'dist-workspace.toml')
-        shutil.copy(ROOT / 'scripts/optional-intel-release.py', root / 'scripts/optional-intel-release.py')
+        _helpers.copy_into(RUN_IN_CLONE, root / 'scripts')
         env = {**os.environ, 'CARGO_TERM_PROGRESS_WHEN': 'never'}
-        fetch_dependencies(root, env)
-        env = offline_env(env)
+        _fetch.install_toolchain(root, env)
+        _fetch.fetch_dependencies(root, env, hint=NOT_UNDER_TEST)
+        env = _fetch.offline_env(env)
 
         def dist(*args):
             return run_dist(root, env, *args)
@@ -123,13 +97,19 @@ def main():
         # already-customized fixture. Existing unrelated customizations are
         # outside this script's ownership.
         subprocess.run(['dist', 'generate'], cwd=root, env=env, check=True)
-        shutil.copy(ROOT / 'scripts/configure-optional-intel-release.py', root / 'scripts/configure-optional-intel-release.py')
         customize = ['python3', '-I', '-B', 'scripts/configure-optional-intel-release.py']
         subprocess.run(customize, cwd=root, check=True)
         generated = (root / '.github/workflows/v-release.yml').read_text()
         subprocess.run(customize, cwd=root, check=True)
         assert generated == (root / '.github/workflows/v-release.yml').read_text()
-        shutil.copy(ROOT / 'scripts/configure-runner-routing.py', root / 'scripts/configure-runner-routing.py')
+        host_network = ['python3', '-I', '-B', 'scripts/configure-release-host-network.py']
+        subprocess.run(host_network, cwd=root, check=True)
+        fetched = (root / '.github/workflows/v-release.yml').read_text()
+        subprocess.run(host_network, cwd=root, check=True)
+        assert fetched == (root / '.github/workflows/v-release.yml').read_text()
+        # Both the global `dist build` and `dist host` run offline after a retried fetch.
+        assert fetched.count('CARGO_NET_OFFLINE: "true"') == 2
+        assert fetched.count('run: python3 -I -B scripts/fetch-locked-crates.py') == 2
         route_command = ['python3', '-I', '-B', 'scripts/configure-runner-routing.py']
         subprocess.run(route_command, cwd=root, check=True)
         routed = (root / '.github/workflows/v-release.yml').read_text()

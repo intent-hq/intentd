@@ -23,6 +23,9 @@
 //!   restarts its expiry timer on a `(source, pulse)` it has not seen and
 //!   never compares wall clocks; `since` is the episode start only. The
 //!   connection learns its own handle from the `presence.update` reply.
+//!   Human rosters also carry `discussionTyping` entries for the workspace
+//!   discussion, sharing the same source with a separate pulse counter. Agent/daemon
+//!   snapshots omit that human-only field.
 //!   Emitted per workspace on every transition that can change the
 //!   roster: a principal's first hello'd connection / last connection gone
 //!   (to every member workspace), and a `presence.update` (to the workspaces
@@ -56,8 +59,8 @@ use std::time::{Duration, Instant};
 
 use intent_core::events::{NOTE_PRESENCE, PRESENCE_CHANGED};
 use intent_core::{
-    current_caller, now_iso, AgentId, Caller, Error, EventActor, NoteId, Principal, PrincipalId,
-    Result, WorkspaceId,
+    current_caller, now_iso, AgentId, Caller, ClientId, Error, EventActor, NoteId, Principal,
+    PrincipalId, Result, WorkspaceId,
 };
 use intent_store::NewEvent;
 use serde_json::{json, Value};
@@ -184,6 +187,15 @@ struct Typing {
     pulse: u64,
 }
 
+/// A connection typing in a workspace discussion; no draft text is retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscussionTyping {
+    workspace: String,
+    conversation: String,
+    since: String,
+    pulse: u64,
+}
+
 /// One live connection's presence row.
 #[derive(Debug)]
 struct Conn {
@@ -193,13 +205,27 @@ struct Conn {
     /// The connection's opaque typing source handle: a fresh random id per
     /// connection, unrelated to the client id, host or device.
     typing_source: String,
-    /// `presence.update`s naming a typing agent seen on this connection.
+    /// Agent activity counter, unchanged by discussion typing.
     typing_pulses: u64,
+    /// Discussion activity counter, never reset on clearing or workspace changes.
+    discussion_typing_pulses: u64,
     focus: Vec<Focus>,
     typing: Option<Typing>,
+    discussion_typing: Option<DiscussionTyping>,
     /// Note-presence leases held by this connection: lease id → note.
     leases: HashMap<String, (WorkspaceId, NoteId)>,
+    /// The logical client this connection hello'd as, once bound.
+    client: Option<ClientId>,
+    /// Focus history for browser routing (intent-hq/intent#7855), as
+    /// [`State::focus_clock`] ticks: when each workspace now in `focus`
+    /// entered it, and when each workspace that left it last did.
+    focus_since: HashMap<String, u64>,
+    focus_left: HashMap<String, u64>,
 }
+
+/// Workspaces whose focus departure a connection remembers; the oldest
+/// departure is forgotten first.
+const FOCUS_HISTORY_LIMIT: usize = 64;
 
 impl Conn {
     fn new(principal: PrincipalId) -> Self {
@@ -208,10 +234,55 @@ impl Conn {
             hello: false,
             typing_source: format!("ts-{}", uuid::Uuid::new_v4().simple()),
             typing_pulses: 0,
+            discussion_typing_pulses: 0,
             focus: Vec::new(),
             typing: None,
+            discussion_typing: None,
             leases: HashMap::new(),
+            client: None,
+            focus_since: HashMap::new(),
+            focus_left: HashMap::new(),
         }
+    }
+
+    /// Replace the focus set at `tick`, keeping the routing history: every
+    /// workspace in the new set is marked focused as of now (a repeated
+    /// update is fresh activity in this client), one leaving it records now.
+    fn set_focus(&mut self, focus: Vec<Focus>, tick: u64) {
+        let now: HashSet<String> = focus.iter().map(|f| f.workspace.clone()).collect();
+        self.focus_since.retain(|workspace, _| {
+            let stays = now.contains(workspace);
+            if !stays {
+                self.focus_left.insert(workspace.clone(), tick);
+            }
+            stays
+        });
+        for workspace in now {
+            self.focus_left.remove(&workspace);
+            self.focus_since.insert(workspace, tick);
+        }
+        while self.focus_left.len() > FOCUS_HISTORY_LIMIT {
+            let oldest = self
+                .focus_left
+                .iter()
+                .min_by_key(|(_, tick)| **tick)
+                .map(|(workspace, _)| workspace.clone());
+            match oldest {
+                Some(workspace) => self.focus_left.remove(&workspace),
+                None => break,
+            };
+        }
+        self.focus = focus;
+    }
+
+    /// This connection's routing rank for `workspace`: focusing it now
+    /// outranks any past focus; within each, the later tick (latest update
+    /// still naming it, or latest departure) wins.
+    fn focus_rank(&self, workspace: &str) -> Option<(bool, u64)> {
+        self.focus_since
+            .get(workspace)
+            .map(|tick| (true, *tick))
+            .or_else(|| self.focus_left.get(workspace).map(|tick| (false, *tick)))
     }
 
     /// The workspaces this connection's focus / typing state touches.
@@ -220,13 +291,18 @@ impl Conn {
             .iter()
             .map(|f| f.workspace.clone())
             .chain(self.typing.iter().map(|t| t.workspace.clone()))
+            .chain(self.discussion_typing.iter().map(|t| t.workspace.clone()))
             .collect()
     }
 
     /// Whether the row carries nothing worth keeping once its last lease
     /// is gone (an anonymous, never-hello'd connection).
     fn is_empty(&self) -> bool {
-        !self.hello && self.focus.is_empty() && self.typing.is_none() && self.leases.is_empty()
+        !self.hello
+            && self.focus.is_empty()
+            && self.typing.is_none()
+            && self.discussion_typing.is_none()
+            && self.leases.is_empty()
     }
 }
 
@@ -258,6 +334,9 @@ impl Default for Viewer {
 #[derive(Debug, Default)]
 struct State {
     focus_generation: u64,
+    /// Monotonic tick of `presence.update` focus changes; orders the focus
+    /// history browser routing reads.
+    focus_clock: u64,
     conns: HashMap<String, Conn>,
     profiles: HashMap<PrincipalId, Profile>,
     /// Bumped by every [`Services::presence_profile_changed`], cached entry
@@ -299,6 +378,7 @@ impl State {
         &self,
         workspace_id: &str,
         members: &[intent_store::EffectiveWorkspaceMember],
+        include_discussion_typing: bool,
     ) -> Vec<Value> {
         members
             .iter()
@@ -307,6 +387,7 @@ impl State {
                 let p = &m.principal.id;
                 let mut focus: Vec<Focus> = Vec::new();
                 let mut typing: Vec<(&str, &Typing)> = Vec::new();
+                let mut discussion_typing: Vec<(&str, &DiscussionTyping)> = Vec::new();
                 for c in self.conns.values().filter(|c| &c.principal == p) {
                     for f in c.focus.iter().filter(|f| f.workspace == workspace_id) {
                         if !focus.contains(f) {
@@ -315,6 +396,15 @@ impl State {
                     }
                     if let Some(t) = c.typing.as_ref().filter(|t| t.workspace == workspace_id) {
                         typing.push((c.typing_source.as_str(), t));
+                    }
+                    if include_discussion_typing {
+                        if let Some(t) = c
+                            .discussion_typing
+                            .as_ref()
+                            .filter(|t| t.workspace == workspace_id)
+                        {
+                            discussion_typing.push((c.typing_source.as_str(), t));
+                        }
                     }
                 }
                 typing.sort_by(|a, b| a.0.cmp(b.0));
@@ -339,6 +429,15 @@ impl State {
                     "focus": focus.iter().map(Focus::to_json).collect::<Vec<_>>(),
                     "typing": typing,
                 });
+                if include_discussion_typing {
+                    discussion_typing.sort_by(|a, b| a.0.cmp(b.0));
+                    row["discussionTyping"] = json!(discussion_typing
+                        .into_iter()
+                        .map(|(source, t)| {
+                            json!({"source":source,"since":t.since,"pulse":t.pulse,"conversationId":t.conversation})
+                        })
+                        .collect::<Vec<_>>());
+                }
                 if let Some(identity) = &profile.identity {
                     row["identity"] = json!(identity);
                 }
@@ -517,6 +616,29 @@ fn parse_update(params: &Value) -> Result<(Vec<Focus>, Option<String>)> {
     Ok((items, typing))
 }
 
+/// Discussion typing replaces the connection's prior target on every update.
+fn parse_discussion_typing(params: &Value) -> Result<Option<(String, String)>> {
+    let Some(target) = params.get("discussionTyping").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let workspace = target
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::InvalidParams("discussionTyping.workspaceId must be a non-empty string".into())
+        })?;
+    let conversation = match target.get("conversationId") {
+        None => "default",
+        Some(value) => value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+            Error::InvalidParams(
+                "discussionTyping.conversationId must be a non-empty string".into(),
+            )
+        })?,
+    };
+    Ok(Some((workspace.into(), conversation.into())))
+}
+
 /// Parse a `note.presence.update` caret: `{ rev, anchor, head }`, each a
 /// non-negative integer.
 fn parse_cursor(params: &Value) -> Result<Value> {
@@ -661,7 +783,7 @@ impl Services {
                 return;
             }
         };
-        let roster = self.presence.lock().roster(workspace_id, &members);
+        let roster = self.presence.lock().roster(workspace_id, &members, true);
         self.publish_presence(&presence_changed_event(workspace_id, &roster));
     }
 
@@ -712,6 +834,7 @@ impl Services {
     ) -> Result<Value> {
         let principal = wire_principal("presence.update")?;
         let (focus, typing) = parse_update(&params)?;
+        let discussion_typing = parse_discussion_typing(&params)?;
         let hello = self
             .presence
             .lock()
@@ -734,20 +857,29 @@ impl Services {
             }
             None => None,
         };
+        if let Some((workspace, _)) = &discussion_typing {
+            targets.insert(workspace.clone());
+        }
         for workspace_id in &targets {
             self.require_member(&WorkspaceId::from(workspace_id.as_str()))
+                .await?;
+        }
+        if let Some((workspace, conversation)) = &discussion_typing {
+            self.discussion_access(&WorkspaceId::from(workspace.as_str()), conversation)
                 .await?;
         }
         let (affected, typing_source): (HashSet<String>, String) = {
             let mut state = self.presence.lock();
             state.focus_generation = state.focus_generation.wrapping_add(1);
+            state.focus_clock += 1;
+            let tick = state.focus_clock;
             let Some(conn) = state.conns.get_mut(&connection_id) else {
                 return Err(Error::InvalidParams(
                     "presence.update: the connection is no longer registered".to_string(),
                 ));
             };
             let before = conn.workspaces();
-            conn.focus = focus;
+            conn.set_focus(focus, tick);
             conn.typing = typing.map(|(agent, workspace)| {
                 // Every update naming a typing agent is a keystroke pulse:
                 // it bumps this connection's `pulse` (the receiver's
@@ -765,6 +897,21 @@ impl Services {
                     pulse: conn.typing_pulses,
                 }
             });
+            conn.discussion_typing = discussion_typing.map(|(workspace, conversation)| {
+                conn.discussion_typing_pulses += 1;
+                let since = match &conn.discussion_typing {
+                    Some(t) if t.workspace == workspace && t.conversation == conversation => {
+                        t.since.clone()
+                    }
+                    _ => now_iso(),
+                };
+                DiscussionTyping {
+                    workspace,
+                    conversation,
+                    since,
+                    pulse: conn.discussion_typing_pulses,
+                }
+            });
             (
                 before.union(&conn.workspaces()).cloned().collect(),
                 conn.typing_source.clone(),
@@ -774,6 +921,74 @@ impl Services {
             self.emit_presence_changed(&workspace_id).await;
         }
         Ok(json!({ "ok": true, "typingSource": typing_source }))
+    }
+
+    /// See [`intent_core::WorkspaceApi::presence_bind_client`].
+    pub(crate) fn presence_bind_client_op(&self, connection_id: &str, client_id: ClientId) {
+        if let Some(conn) = self.presence.lock().conns.get_mut(connection_id) {
+            conn.client = Some(client_id);
+        }
+    }
+
+    /// The clients whose hello'd connections most recently focused
+    /// `workspace_id`, best first (REV-2 rule 5, intent-hq/intent#7855):
+    /// clients focusing it now (latest update naming it first), then clients
+    /// whose focus left it (latest departure first). Each client appears
+    /// once, at its best connection's rank; unbound connections are skipped.
+    pub(crate) fn presence_recent_focus_clients(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Vec<ClientId> {
+        let state = self.presence.lock();
+        let mut best: HashMap<&ClientId, (bool, u64)> = HashMap::new();
+        for conn in state.conns.values().filter(|conn| conn.hello) {
+            let (Some(client), Some(rank)) =
+                (conn.client.as_ref(), conn.focus_rank(workspace_id.as_str()))
+            else {
+                continue;
+            };
+            let entry = best.entry(client).or_insert(rank);
+            *entry = (*entry).max(rank);
+        }
+        let mut ranked: Vec<(&ClientId, (bool, u64))> = best.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        ranked
+            .into_iter()
+            .map(|(client, _)| client.clone())
+            .collect()
+    }
+
+    /// Test seam for the shared routing fixture: make `clients` (best first)
+    /// the workspace's focus history through hello'd, bound synthetic
+    /// connections whose focus entered and then left the workspace.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn presence_record_focus_for_test(&self, workspace_id: &WorkspaceId, clients: &[ClientId]) {
+        let mut state = self.presence.lock();
+        for client in clients.iter().rev() {
+            state.focus_clock += 1;
+            let entered = state.focus_clock;
+            state.focus_clock += 1;
+            let left = state.focus_clock;
+            let mut conn = Conn::new(PrincipalId::new());
+            conn.hello = true;
+            conn.client = Some(client.clone());
+            let focus = Focus {
+                workspace: workspace_id.as_str().to_string(),
+                agent: None,
+                note: None,
+            };
+            conn.set_focus(vec![focus], entered);
+            conn.set_focus(Vec::new(), left);
+            state.conns.insert(
+                format!(
+                    "focus-fixture-{}-{}",
+                    workspace_id.as_str(),
+                    client.as_str()
+                ),
+                conn,
+            );
+        }
     }
 
     /// The store checks caller, person, every destination and resource in one
@@ -827,8 +1042,15 @@ impl Services {
             .store
             .list_effective_workspace_members(&workspace_id)
             .await?;
-        let roster = self.presence.lock().roster(workspace_id.as_str(), &members);
-        Ok(json!({ "workspaceId": workspace_id.as_str(), "members": roster }))
+        let human = matches!(current_caller(), Some(Caller::Wire { .. }));
+        let roster = self
+            .presence
+            .lock()
+            .roster(workspace_id.as_str(), &members, human);
+        let mut data = json!({ "workspaceId": workspace_id.as_str(), "members": roster });
+        self.project_discussion_typing(&workspace_id, &mut data)
+            .await?;
+        Ok(data)
     }
 
     /// See [`intent_core::WorkspaceApi::presence_disconnect`].

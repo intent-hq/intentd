@@ -456,6 +456,28 @@ Paths are resolved via the `directories` crate and can be overridden with the
 `INTENTD_DATA_DIR` and `INTENTD_CONFIG` environment variables. The data dir holds the SQLite
 database (`intentd.db`) and the socket (`intentd.sock`).
 
+### Repairing a damaged search index
+
+Notes and chat messages are indexed for search by FTS5 tables (`note_fts`,
+`agent_message_fts`) that triggers update on every write. If one is damaged, writes that
+touch it fail with `database disk image is malformed` (code 267) although the notes and
+messages themselves are intact. `intentd doctor` attributes each `integrity_check` problem
+and names a damaged index; it exits non-zero while any integrity problem remains. To
+rebuild the index:
+
+```bash
+intentd stop             # quit the Intent app too; the repair needs exclusive ownership
+intentd repair-indexes   # add --all to rebuild every index even when none is damaged
+```
+
+The command refuses while a daemon holds the data dir or database lock. It checks the
+database read-only first and changes nothing when the schema version differs from the
+binary, when the check finds damage outside the search indexes (rebuilding could then
+overwrite damaged pages of canonical tables; copy the whole data folder before attempting
+recovery), or when no index is damaged. Otherwise it copies `intentd.db` and its WAL to
+`<data dir>/backups/intentd.db-<UTC timestamp>/`, rebuilds the damaged indexes from the
+canonical tables and runs the integrity check again (exit 0 when clean).
+
 ### Installed Codex and Claude CLIs
 
 Install and authenticate the canonical `codex` or `claude` executable on the
@@ -502,7 +524,7 @@ including their optional dependencies. Set `INTENTD_TEST_CODEX_ADAPTER` and
 `INTENTD_TEST_CLAUDE_ADAPTER` to their package directories (containing `package.json`), then:
 
 ```bash
-cargo nextest run -p intentd --test e2e_wss_installed_cli --run-ignored all --test-threads 1
+cargo nextest run -p intentd --test suite_wss_g_r -E 'test(/^e2e_wss_installed_cli::/)' --run-ignored all --test-threads 1
 ```
 
 This Unix fixture requires Node and Python 3. It excludes host tracing only for its
@@ -900,11 +922,13 @@ The design docs live in the monorepo under `docs/`:
 
 ### CI runners and compiler cache
 
-Routed jobs prefer the free self-hosted fleet and burst to GitHub-hosted runners
-when the fleet is unavailable or busy. Burst Linux checks use the `gh-linux-8x`
-org larger runner and coverage/release compilation uses `gh-linux-16x`; Windows
-uses `gh-windows-16x` and Apple Silicon uses `macos-26-xlarge`. The larger
-runners' group must allow public repositories. Physical-host pruning remains scheduled.
+Routed jobs prefer the free self-hosted fleet and burst to the matching WarpBuild
+runner when the fleet is unavailable or busy. GitHub's larger runners are off, so
+a paid size never runs on GitHub: a job whose route job failed falls back to the
+WarpBuild label, and fork pull requests (auto-closed) get free standard runners. `check` takes an 8-CPU heavy slot but bursts as
+`gh-linux-16x` (WarpBuild 16x), as do coverage and release compilation; Windows
+uses `gh-windows-16x` (WarpBuild 16x) and Apple Silicon uses `macos-26-xlarge`
+(WarpBuild 6x). Physical-host pruning remains scheduled.
 To bypass self-hosted runners during maintenance, set the repository variable
 `CI_LINUX_RUNNER_DISABLED=true`, `CI_WINDOWS_RUNNER_DISABLED=true`, or
 `CI_MACOS_RUNNER_DISABLED=true`.

@@ -5,16 +5,28 @@ When INTENT_SCCACHE_ENDPOINT is set, the self-hosted cache is used with
 INTENT_SCCACHE_TOKEN and INTENT_SCCACHE_MODE (READ_WRITE by default). It
 overwrites any SCCACHE_WEBDAV_* values the runner environment already carries.
 Without the variable or a token (for example fork pull requests) compilation
-is uncached.
+is uncached. The job's server is started here; when it cannot start, the
+WebDAV values are still exported but RUSTC_WRAPPER is not (and
+INTENT_SCCACHE_DISABLED=1 is), so compilation runs uncached instead of failing.
+When the release download still fails after its retries (a GitHub 5xx or
+network outage), the same marker is exported, no WebDAV values are, and the
+job compiles uncached: the cache only speeds builds up. A 4xx or a checksum
+mismatch or a rejected TLS certificate still fails, since it means a wrong
+pin or a tampered download.
 """
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import platform
+import shutil
 import socket
+import ssl
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
@@ -67,17 +79,72 @@ def configuration(env):
     return select(env)[2]
 
 
+DOWNLOAD_TIMEOUT = 60
+_spec = importlib.util.spec_from_file_location("download_retry", Path(__file__).with_name("download_retry.py"))
+download_retry = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(download_retry)
+# Bounded retry on transient failures (intent-hq/intent#8613); see download_retry.py.
+RETRY_DELAYS = download_retry.RETRY_DELAYS
+
+
+def fetch(url, dest):
+    """Download url to dest in one attempt."""
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, open(dest, "wb") as output:
+        shutil.copyfileobj(response, output)
+
+
+def download(url, dest, delays=RETRY_DELAYS, sleep=None):
+    """fetch() with bounded retries on transient failures; re-raises the last error."""
+    return download_retry.retrying(lambda: fetch(url, dest), "sccache download", delays=delays, sleep=sleep)
+
+
+# sccache 0.17 gives a new server a fixed 10 s to check the remote cache
+# and listen, then fails the compiler call ("Timed out waiting for server
+# startup"); SCCACHE_IGNORE_SERVER_IO_ERROR does not cover startup. A few
+# bounded attempts here absorb a slow cache before any compile depends on it.
+STARTUP_ATTEMPTS = 3
+STARTUP_RETRY_DELAY = 5
+# Bounds one client call in case it hangs instead of timing out.
+STARTUP_CALL_TIMEOUT = 60
+
+
+def binary_path(directory):
+    return directory / ("sccache.exe" if platform.system() == "Windows" else "sccache")
+
+
+def start_server(binary, env, run=subprocess.run, delay=None):
+    """Start (or reach) the job's server; True once it answers.
+
+    --zero-stats takes the same connect-or-start path as a compile, so it
+    also reuses a server an earlier timed-out attempt left starting, where
+    --start-server would collide with it on the port. --show-stats is no
+    probe: it succeeds without starting a server.
+    """
+    delay = STARTUP_RETRY_DELAY if delay is None else delay
+    for attempt in range(STARTUP_ATTEMPTS):
+        if attempt:
+            time.sleep(delay)
+        try:
+            result = run([str(binary), "--zero-stats"], env=env, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, timeout=STARTUP_CALL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return True
+    return False
+
+
 def install(directory):
     target, checksum = ASSETS[(platform.system(), platform.machine())]
     stem = f"sccache-v{VERSION}-{target}"
     suffix = ".exe" if platform.system() == "Windows" else ""
-    binary = directory / ("sccache" + suffix)
+    binary = binary_path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     # Keep downloads on the runner job volume; Windows system temp may be
     # on a different, nearly full drive than RUNNER_TEMP.
     with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
         archive = Path(scratch) / "sccache.tar.gz"
-        urllib.request.urlretrieve(f"https://github.com/mozilla/sccache/releases/download/v{VERSION}/{stem}.tar.gz", archive)
+        download(f"https://github.com/mozilla/sccache/releases/download/v{VERSION}/{stem}.tar.gz", archive)
         if hashlib.sha256(archive.read_bytes()).hexdigest() != checksum:
             raise RuntimeError("sccache release checksum mismatch")
         with tarfile.open(archive) as tar:
@@ -90,11 +157,46 @@ def install(directory):
     return directory
 
 
+def write_env(values):
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+        for key, value in values.items():
+            if "\n" in value or "\r" in value:
+                raise ValueError("Invalid cache configuration")
+            output.write(f"{key}={value}\n")
+
+
+def outage(error):
+    """True for a transient failure; a rejected certificate still fails the job."""
+    reason = getattr(error, "reason", error)
+    if isinstance(error, ssl.SSLCertVerificationError) or isinstance(reason, ssl.SSLCertVerificationError):
+        return False
+    return download_retry.transient(error)
+
+
+def unavailable(env, error):
+    """Values that leave the job uncached when the binary could not be fetched.
+
+    Inherited wrapper or WebDAV values are blanked so neither cargo nor the
+    managed smoke test reaches for a binary that is not on PATH.
+    """
+    values = {key: "" for key in ("RUSTC_WRAPPER", "SCCACHE_WEBDAV_ENDPOINT") if key in env}
+    values["INTENT_SCCACHE_DISABLED"] = "1"
+    print(f"::warning::Could not download sccache {VERSION} ({error}); "
+          "Rust compilation is uncached for this job.")
+    return values
+
+
 def main():
     backend, mode, values = select(os.environ)
     # The local WebDAV fixture smoke test needs the pinned binary even without
     # managed credentials. It supplies its own isolated cache configuration.
-    directory = install(Path(os.environ["RUNNER_TEMP"]) / "intent-sccache")
+    try:
+        directory = install(Path(os.environ["RUNNER_TEMP"]) / "intent-sccache")
+    except Exception as error:
+        if not outage(error):
+            raise
+        write_env(unavailable(os.environ, error))
+        return
     with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as output:
         output.write(str(directory) + "\n")
     if backend == "uncached-self-hosted":
@@ -113,13 +215,20 @@ def main():
     # is compiling. Long crates must not lose the server mid-request.
     # GitHub runners clean up job-owned processes at the end of the job.
     values["SCCACHE_IDLE_TIMEOUT"] = "0"
-    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-        for key, value in values.items():
-            if "\n" in value or "\r" in value:
-                raise ValueError("Invalid cache configuration")
-            output.write(f"{key}={value}\n")
     host = urllib.parse.urlsplit(values["SCCACHE_WEBDAV_ENDPOINT"]).hostname
-    print(f"Rust compilation uses self-hosted sccache at {host} ({mode}).")
+    server_env = {**os.environ, **values}
+    server_env.pop("RUSTC_WRAPPER")
+    if not start_server(binary_path(directory), server_env):
+        # Cache-specific steps still see the backend; compilation skips it.
+        # The marker stops the monorepo's scripts/with-sccache.sh re-adding
+        # the wrapper because the WebDAV endpoint is set.
+        del values["RUSTC_WRAPPER"]
+        values["INTENT_SCCACHE_DISABLED"] = "1"
+        print(f"::warning::The sccache server did not start after {STARTUP_ATTEMPTS} attempts "
+              f"(is the self-hosted cache at {host} reachable?); Rust compilation is uncached for this job.")
+    write_env(values)
+    if "RUSTC_WRAPPER" in values:
+        print(f"Rust compilation uses self-hosted sccache at {host} ({mode}).")
 
 
 if __name__ == "__main__":

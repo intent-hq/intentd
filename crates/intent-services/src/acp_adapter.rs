@@ -116,7 +116,7 @@ impl AdapterSlots {
     /// Claim a slot, waiting at most `wait` for one to free up. `None` means
     /// the caller's budget expired while queued — the caller turns that into
     /// its own distinguishable queue-timeout error rather than spawning.
-    async fn acquire(&self, wait: Duration) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn acquire(&self, wait: Duration) -> Option<OwnedSemaphorePermit> {
         // Fast path: a free slot costs no timer and no log line.
         if let Ok(permit) = self.permits.clone().try_acquire_owned() {
             return Some(permit);
@@ -194,7 +194,6 @@ pub(crate) struct AcpAdapterCommand {
     args: Vec<String>,
     envs: Vec<(String, OsString)>,
     envs_removed: Vec<String>,
-    auth_required_stdout_marker: Option<&'static str>,
     /// The `session/new` `cwd`, and the process cwd of a resolved binary.
     /// `None` means the system temp dir (the ephemeral default).
     cwd: Option<PathBuf>,
@@ -242,6 +241,10 @@ impl AcpAdapterCommand {
         }
         #[cfg(unix)]
         command.process_group(0);
+        // An ephemeral adapter chain (npx → adapter → provider CLI) competes
+        // for CPU and disk like a session agent does, so it starts at the
+        // same reduced priority and can never starve the daemon.
+        intent_acp::AgentPriority::from_env().apply(&mut command);
 
         command
     }
@@ -258,16 +261,22 @@ impl AcpAdapterCommand {
         self.prepare_with_context(context).await
     }
 
-    pub(crate) async fn prepare_installed_catalog(self) -> Result<Self, String> {
+    pub(crate) async fn prepare_installed_catalog(
+        self,
+    ) -> Result<Self, crate::installed_cli::DiscoveryError> {
+        use crate::installed_cli::DiscoveryError;
         let cli = self
             .installed_cli
-            .ok_or("catalog requires an installed CLI")?;
+            .ok_or_else(|| DiscoveryError::other("catalog requires an installed CLI"))?;
         let context =
-            crate::installed_cli::InstalledContext::discover_for(cli, self.profile.clone())
+            crate::installed_cli::InstalledContext::discover_classified(cli, self.profile.clone())
                 .await?
                 .with_catalog_fingerprint()
-                .await?;
-        self.prepare_with_context(context).await
+                .await
+                .map_err(DiscoveryError::other)?;
+        self.prepare_with_context(context)
+            .await
+            .map_err(DiscoveryError::other)
     }
 
     pub(crate) async fn prepare_with_context(
@@ -414,7 +423,6 @@ impl AcpAdapterCommand {
             ],
             envs: Vec::new(),
             envs_removed: Vec::new(),
-            auth_required_stdout_marker: None,
             cwd: None,
             via_npx: true,
             npx_launch_root: None,
@@ -433,7 +441,6 @@ impl AcpAdapterCommand {
             args,
             envs: Vec::new(),
             envs_removed: Vec::new(),
-            auth_required_stdout_marker: None,
             cwd: None,
             via_npx: false,
             npx_launch_root: None,
@@ -518,12 +525,6 @@ impl AcpAdapterCommand {
     /// Must be set before installed preparation.
     pub(crate) fn with_profile(mut self, profile: Option<Arc<intent_acp::ProfileEnv>>) -> Self {
         self.profile = profile;
-        self
-    }
-
-    /// Recognize the controlled browser helper's immediate auth signal.
-    pub(crate) fn auth_required_marker(mut self, marker: &'static str) -> Self {
-        self.auth_required_stdout_marker = Some(marker);
         self
     }
 
@@ -768,6 +769,11 @@ pub(crate) async fn spawn_adapter(
     spawn_adapter_in(adapter_slots(), cmd, queue_wait).await
 }
 
+tokio::task_local! {
+    /// Set around a spawn that must take a free adapter slot at once or fail.
+    pub(crate) static NEVER_QUEUE: ();
+}
+
 /// [`spawn_adapter`] against a caller-supplied bound instead of the
 /// process-global one. Production always goes through [`spawn_adapter`]; this
 /// seam exists so a test can run against a private [`AdapterSlots`] and stay
@@ -778,6 +784,13 @@ pub(crate) async fn spawn_adapter_in(
     cmd: &AcpAdapterCommand,
     queue_wait: Duration,
 ) -> Result<SpawnedAdapter, SpawnError> {
+    // A quick action a machine runs for an orchestrator never queues: it
+    // takes a free slot now or is refused (node-link.md rule 5).
+    let queue_wait = if NEVER_QUEUE.try_with(|()| ()).is_ok() {
+        Duration::ZERO
+    } else {
+        queue_wait
+    };
     let started = std::time::Instant::now();
     let Some(slot) = slots.acquire(queue_wait).await else {
         let waited = started.elapsed();
@@ -873,6 +886,8 @@ fn spawn_admitted_adapter(
     let mut child = command
         .spawn()
         .map_err(|e| format!("{}: {e}", cmd.program.display()))?;
+    intent_acp::AgentPriority::from_env()
+        .warn_on_shortfall(child.id(), &cmd.program.display().to_string());
     let spawn_pid = child
         .id()
         .ok_or_else(|| format!("{}: spawned child has no pid", cmd.program.display()))?;
@@ -892,7 +907,6 @@ fn spawn_admitted_adapter(
     let (note_tx, notifications) = mpsc::unbounded_channel();
     let (req_tx, requests) = mpsc::unbounded_channel();
     let hooks = ConnectionHooks {
-        auth_required_stdout_marker: cmd.auth_required_stdout_marker,
         notifications: Some(note_tx),
         requests: Some(req_tx),
         ..Default::default()
@@ -1328,6 +1342,37 @@ mod reap_tests {
     // Table-walk unit tests for the sweep live with the shared helper in
     // `intent_acp::descendant_sweep`; this module keeps the adapter-level
     // integration regression.
+
+    /// Ephemeral adapter runs (model probe, one-shot completion) start at
+    /// the same reduced CPU + IO priority as session agents: before this,
+    /// `command_in` spawned them at the daemon's own priority.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_in_starts_adapter_at_reduced_priority() {
+        let cmd = AcpAdapterCommand::binary(
+            PathBuf::from("sh"),
+            vec!["-c".into(), "exec sleep 30".into()],
+        );
+        let mut command = cmd.command_in(&std::env::temp_dir());
+        let child = command.spawn().expect("spawn sh");
+        let pid = child.id().expect("child pid");
+        let priority = intent_acp::AgentPriority::from_env();
+        assert_eq!(priority.shortfall(pid), None);
+        if priority.nice_increment > 0 {
+            // SAFETY: plain syscall wrappers with no pointer arguments.
+            let (own, got) = unsafe {
+                (
+                    libc::getpriority(libc::PRIO_PROCESS, 0),
+                    libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t),
+                )
+            };
+            assert!(
+                got > own || own >= 19,
+                "adapter child nice {got} not below daemon nice {own}"
+            );
+        }
+        drop(child);
+    }
 
     #[expect(clippy::similar_names)] // pid/pgid are the POSIX terms
     /// Regression for the live escape: an MCP-server-style grandchild that
@@ -2059,7 +2104,7 @@ wait
         slots: &Arc<AdapterSlots>,
     ) -> (tokio::task::JoinHandle<()>, PathBuf, i32) {
         let (adapter, npx_cwd, grandchild) = spawn_fake_npx(tmp, slots, LIVE_FAKE_NPX_SCRIPT).await;
-        let parked = tokio::spawn(park_forever(adapter)); // caller-binding: allow — test-only parking of a fake adapter; reaches no service layer
+        let parked = tokio::spawn(park_forever(adapter));
         (parked, npx_cwd, grandchild)
     }
 
@@ -2171,7 +2216,7 @@ wait
         let terminated = tmp.path().join(LEADER_TERMINATED_MARKER);
         assert!(!terminated.exists());
 
-        let reaping = tokio::spawn(reap_adapter(adapter)); // caller-binding: allow — test-only bounded reap of a fake adapter; reaches no service layer
+        let reaping = tokio::spawn(reap_adapter(adapter));
         let deadline = tokio::time::Instant::now()
             + intentd_test_support::test_timeout(Duration::from_secs(5));
         while !terminated.exists() {

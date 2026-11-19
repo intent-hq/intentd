@@ -25,15 +25,95 @@ fn repo_ref_from_parts(owner: Option<&str>, name: Option<&str>) -> Option<RepoRe
 
 /// Workspace lifecycle (§9.1; TS `WorkspaceStatus` in `src/shared/types.ts`).
 /// Wire values are the `PascalCase` variant names (`Active`/`Inactive`/`Archived`/
-/// `Deleted`), matching the TS string enum exactly; these are also the stored DB
-/// words (the column DEFAULT is unused — inserts always bind explicitly).
+/// `Retired`/`Deleted`), matching the TS string enum exactly; these are also the
+/// stored DB words (the column DEFAULT is unused — inserts always bind explicitly).
+///
+/// `Retired` (§5.1 `workspace.retire`): the checkout folder on disk was deleted
+/// to free space, but every DB row (agents, conversations, notes, assets,
+/// tasks) is kept and readable. A retired row stays `archived` and is hidden
+/// from every workspace list unless the caller opts in with
+/// [`WorkspaceListFilter::include_retired`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WorkspaceStatus {
     #[default]
     Active,
     Inactive,
     Archived,
+    Retired,
     Deleted,
+}
+
+/// Which lifecycle states a workspace list includes (§5.1 `workspace.list`
+/// `includeArchived` / `includeRetired`). Retired workspaces are opt-in only:
+/// [`Self::include_archived`] alone never includes them, so a caller sees a
+/// retired row only when it explicitly sets [`Self::include_retired`]. Every
+/// list surface (store, service, RPC, subscription, MCP bindings, internal
+/// sweeps) takes this type rather than a bare `bool` so no call site can pick
+/// up retired rows by accident.
+/// Default `workspace.list` page size when a paged read omits `limit`
+/// (PROTOCOL §5.1 "Paged workspace lists").
+pub const WORKSPACE_LIST_DEFAULT_LIMIT: usize = 100;
+/// Maximum `workspace.list` page size; larger `limit` values clamp down.
+pub const WORKSPACE_LIST_MAX_LIMIT: usize = 200;
+/// Serialized-size ceiling of one `workspace.list` page's rows (and of the
+/// paged workspace snapshot): the shared 480,000-byte page budget, so the
+/// frame stays under the 512,000-byte read budget. A page stops early at it
+/// and its `nextToken` resumes at the first row left out.
+pub const WORKSPACE_LIST_BUDGET_BYTES: usize = 480_000;
+
+/// One page of a paged `workspace.list` read (PROTOCOL §5.1).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkspacePage {
+    /// The page's rows, in `(createdAt, id)` ascending order.
+    pub workspaces: Vec<Workspace>,
+    /// Opaque token for the next page; `None` after the last page.
+    pub next_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorkspaceListFilter {
+    /// Include archived (non-retired) workspaces.
+    pub include_archived: bool,
+    /// Include retired workspaces (independent of `include_archived`).
+    pub include_retired: bool,
+}
+
+impl WorkspaceListFilter {
+    /// Live (non-archived, non-retired) workspaces only.
+    pub const ACTIVE: Self = Self {
+        include_archived: false,
+        include_retired: false,
+    };
+    /// Live and archived workspaces; retired ones stay excluded.
+    pub const WITH_ARCHIVED: Self = Self {
+        include_archived: true,
+        include_retired: false,
+    };
+    /// Every workspace row, retired included. Only for callers that must see
+    /// retired rows on purpose (explicit `includeRetired: true`, lifecycle
+    /// sweeps that act on retired rows).
+    pub const ALL: Self = Self {
+        include_archived: true,
+        include_retired: true,
+    };
+
+    /// Build from the wire flags (`includeArchived`, `includeRetired`).
+    #[must_use]
+    pub const fn new(include_archived: bool, include_retired: bool) -> Self {
+        Self {
+            include_archived,
+            include_retired,
+        }
+    }
+
+    /// Whether `ws` passes this filter.
+    #[must_use]
+    pub fn admits(&self, ws: &Workspace) -> bool {
+        if ws.is_retired() {
+            return self.include_retired;
+        }
+        self.include_archived || !ws.archived
+    }
 }
 
 /// Derived in-flight agent state (green dot; read-only, not persisted) (§9.9).
@@ -77,6 +157,23 @@ pub struct PullRequestWorkspace {
     pub title: String,
     pub archived: bool,
     pub linked_at: String,
+}
+
+/// `ws.crossWorkspace.search` input: free text and/or a pull-request
+/// reference, scoped to the caller's sibling workspaces (the
+/// `crossWorkspace.*` same-repository rule). When both are set a workspace
+/// must match both. `limit` caps the returned workspaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossWorkspaceSearch {
+    /// Case-insensitive free text: every whitespace-separated term must
+    /// appear in the workspace's metadata, or the note index must match it.
+    pub query: Option<String>,
+    /// A pull-request reference resolved against the PR link index.
+    pub pr: Option<crate::PullRequestSelector>,
+    /// Include retired siblings (archived siblings are always searched).
+    pub include_retired: bool,
+    /// Maximum workspaces returned.
+    pub limit: usize,
 }
 
 /// Pull-request metadata persisted on a [`Workspace`] as `activePullRequest`
@@ -244,14 +341,25 @@ pub enum WorkspaceDisplayStatus {
 }
 
 /// Workspace entity (§9.1).
+///
+/// `Default` is the one shared constructor: every field takes its type's
+/// default (a fresh [`WorkspaceId`], empty strings and timestamps, `Active`,
+/// `Idle`, no attention, `false`, `None`). Build rows with struct-update
+/// syntax — `Workspace { id, title, ..Default::default() }` — and set only
+/// the fields that matter, so a new optional field needs no edits outside
+/// this type. `full_literal_lint` rejects a full literal anywhere.
+/// Because the id is a fresh UUID, two default-built rows never compare
+/// equal; a test that compares or looks up rows should set `id` explicitly.
 // The bool fields mirror the protocol's wire shape; grouping them would
 // change the serialized contract.
 #[expect(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
     pub id: WorkspaceId,
     pub title: String,
+    /// The workspace's working branch. Empty (`""`) for plain-folder
+    /// workspaces (§5.1 "Plain-folder workspaces"), which have no git branch.
     pub branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
@@ -267,6 +375,29 @@ pub struct Workspace {
     /// Omitted (not `null`) until an agent sets one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_image_asset_id: Option<String>,
+    /// The workspace's single Home grouping label (§9.1): the reserved value
+    /// [`WORKSPACE_LABEL_PINNED`] for the built-in Pinned label, or a
+    /// trimmed free-form name of 1–[`WORKSPACE_LABEL_MAX_CHARS`] characters.
+    /// Set / cleared via `workspace.update { label }` (owner-only); there is
+    /// no label registry — the labels that exist are the distinct values
+    /// workspaces hold. Omitted (not `null`) when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Per-workspace auto-archive opt-out (§5.1 "Auto-archive opt-out"):
+    /// while `true` the automatic archive sweep never archives this
+    /// workspace. Off by default. Set via `workspace.update
+    /// { autoArchiveDisabled }` (owner-only). Omitted (not `false`) while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_archive_disabled: bool,
+    /// Plain-folder workspace (§5.1 "Plain-folder workspaces"): the workspace
+    /// works directly in the ordinary, non-git folder at `repositoryPath`
+    /// with no checkout and no forge. Set only by `workspace.create
+    /// { plainFolder: true }` and never changed afterwards (it stays `true`
+    /// if a `.git` later appears); it is the single source of truth for the
+    /// mode — never infer it from `worktreePath`, `checkoutMode` or
+    /// `skipWorktree`. Omitted (not `false`) on every other workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain_folder: bool,
     /// Derived, read-only; never persisted (§9.9).
     pub activity: WorkspaceActivity,
     pub attention: WorkspaceAttention,
@@ -336,6 +467,10 @@ pub struct Workspace {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// When the workspace was retired (§5.1 `workspace.retire`; RFC 3339).
+    /// Present only while `status` is `Retired`; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<String>,
     /// Card-aggregate rollups (§9.1). Populated only on the `workspace.list` /
     /// `workspace.get` emit paths (omitted elsewhere, e.g. `create`/`update`).
     /// The iOS coverflow cards read `taskStats`, `agentSummary`, and
@@ -368,18 +503,28 @@ pub struct Workspace {
     /// when no wait signal is live.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
+    /// Daemon-owned orthogonal script flag (PROTOCOL §5.1): `true` while the
+    /// workspace has a command-mode script run in flight (service-mode
+    /// scripts never count). Read live from the in-memory script registry on
+    /// the same emit path as `waiting`; never persisted; omitted (not
+    /// `false`) when nothing runs. Feeds neither `activity` nor
+    /// `displayStatus`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scripts_running: bool,
+    /// Daemon-owned orthogonal background-task flag (PROTOCOL §5.1): `true`
+    /// while any agent of the workspace has a §5.5b provider background task
+    /// (e.g. a backgrounded shell command) still running on a supported,
+    /// continuous connection. Read live from the in-memory worker
+    /// projections on the same emit path as `scripts_running`; never
+    /// persisted; omitted (not `false`) when none runs. Feeds neither
+    /// `activity` nor `displayStatus`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_tasks_running: bool,
     /// Durable token/credit usage accounting (§5.23 / §19.1), materialized by the
     /// daemon-internal periodic scan job and surfaced by `workspace.getTokenUsage`.
     /// Omitted (not `null`) until the first scan writes a snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<TokenUsage>,
-    /// Whether `CoW` isolation is supported on this machine. Computed as:
-    /// `cow_probe(workspacesRoot, workspacesRoot)` Supported — a machine
-    /// capability of the workspaces root's filesystem, independent of the
-    /// workspace or checkout mode. Used by the FE to gate the Copy-on-Write
-    /// opt-in toggle.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cow_supported: Option<bool>,
     /// How the workspace checkout was provisioned by `workspace.create` (§5.1):
     /// `worktree` (linked git worktree), `cow` (standalone copy-on-write
     /// clone), or `direct` (standalone plain repository — a local git clone
@@ -421,6 +566,67 @@ pub struct Workspace {
     /// row was not served through the service layer.
     #[serde(default, flatten, skip_serializing_if = "Option::is_none")]
     pub membership: Option<WorkspaceMembership>,
+    /// The workspace's home on an orchestrator (monorepo
+    /// `docs/protocol/methods/nodes.md`, "Workspace homes"): the machine that
+    /// holds its home checkout. Kept in its own table and overlaid by the
+    /// service layer; omitted on a regular daemon.
+    /// Boxed: the row is held by long-running futures (`workspace.create`
+    /// has a stack budget), and most rows have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Box<WorkspaceHome>>,
+}
+
+/// A workspace's home (nodes.md "Workspace homes").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceHome {
+    /// This home's generation: a new id at create and at every move.
+    pub home_id: crate::HomeId,
+    /// An exposed machine, or a running cloud home's machine row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// A cloud home's entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_machine_id: Option<String>,
+    /// The machine's or entry's name.
+    pub name: String,
+    pub state: HomeState,
+    /// When `state` last changed.
+    pub since: String,
+    /// The last push of `home/head` or `home/wip` the orchestrator holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup_at: Option<String>,
+    /// `true` once backups have failed for 15 minutes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backup_warning: bool,
+    /// Opening the home checkout on its machine (nodes.md "Opening the
+    /// home"). Never stored: the backend keeps it in memory and adds it when
+    /// it serves the home.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::remote_launch::RemoteSetupStatus>,
+}
+
+/// [`WorkspaceHome::state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomeState {
+    Attached,
+    Detached,
+    Moving,
+    /// A cloud home whose sandbox is starting, resuming or being rebuilt.
+    Starting,
+}
+
+impl HomeState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Attached => "attached",
+            Self::Detached => "detached",
+            Self::Moving => "moving",
+            Self::Starting => "starting",
+        }
+    }
 }
 
 /// The membership fields carried on a [`Workspace`] row (multiplayer w1).
@@ -503,6 +709,33 @@ pub const WORKSPACE_LIST_ROW_BUDGET_BYTES: usize = 7_680;
 /// `pullRequestsTotal`. `workspace.get` serves the full pool.
 pub const WORKSPACE_LIST_PR_CAP: usize = 5;
 
+/// Reserved [`Workspace::label`] value for the built-in Pinned label.
+pub const WORKSPACE_LABEL_PINNED: &str = "pinned";
+
+/// Maximum length, in characters, of a trimmed [`Workspace::label`].
+pub const WORKSPACE_LABEL_MAX_CHARS: usize = 64;
+
+/// Normalise a `workspace.update { label }` value: trim surrounding
+/// whitespace and require 1–[`WORKSPACE_LABEL_MAX_CHARS`] characters.
+///
+/// # Errors
+/// [`crate::Error::InvalidParams`] when the trimmed label is empty or too
+/// long.
+pub fn normalize_workspace_label(raw: &str) -> crate::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(crate::Error::InvalidParams(
+            "workspace.update: `label` must not be empty (pass null to clear it)".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > WORKSPACE_LABEL_MAX_CHARS {
+        return Err(crate::Error::InvalidParams(format!(
+            "workspace.update: `label` must be at most {WORKSPACE_LABEL_MAX_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Key allowlist golden for a serialized `workspace.list` row: the
 /// top-level keys a list row may carry after [`Workspace::slim_for_list`].
 /// The row-budget golden test compares every key of a worst-case row
@@ -528,6 +761,9 @@ pub const WORKSPACE_LIST_ROW_KEYS: &[&str] = &[
     "status",
     "statusMessage",
     "statusImageAssetId",
+    "label",
+    "autoArchiveDisabled",
+    "plainFolder",
     "activity",
     "attention",
     "createdAt",
@@ -551,12 +787,12 @@ pub const WORKSPACE_LIST_ROW_KEYS: &[&str] = &[
     "pullRequestsTotal",
     "archived",
     "archivedAt",
+    "retiredAt",
     "taskStats",
     "agentSummary",
     "diffSummary",
     "displayStatus",
     "waiting",
-    "cowSupported",
     "checkoutMode",
     "browserClientId",
     "pendingDeleteAt",
@@ -589,6 +825,14 @@ pub const WORKSPACE_LIST_PR_KEYS: &[&str] = &[
 ];
 
 impl Workspace {
+    /// Whether the workspace is retired (§5.1 `workspace.retire`): its
+    /// checkout folder is gone and disk-backed mutations are refused with
+    /// [`crate::Error::WorkspaceRetired`].
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.status == WorkspaceStatus::Retired
+    }
+
     /// List-frame slimming for `workspace.list` and the lite
     /// `workspace.subscribe` seq-0 snapshot (monorepo#3041, extended): drop
     /// the detail-only fields so a list row stays within the documented
@@ -771,50 +1015,10 @@ pub fn chief_workspace() -> Workspace {
     Workspace {
         id: WorkspaceId::chief(),
         title: "Assistant".to_string(),
-        branch: String::new(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: CHIEF_WORKSPACE_TIMESTAMP.to_string(),
         updated_at: CHIEF_WORKSPACE_TIMESTAMP.to_string(),
         last_activity: Some(CHIEF_WORKSPACE_TIMESTAMP.to_string()),
-        last_content_activity: None,
-        tags: Vec::new(),
-        path: None,
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
-        worktree_path: None,
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        pull_requests_total: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        display_status: None,
-        waiting: false,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }
 
@@ -1156,15 +1360,6 @@ pub struct RepoConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scripts: Option<Vec<RepoScript>>,
 
-    /// Repo-root-relative directory prefixes excluded from `CoW` checkout
-    /// provisioning (`workspace.create`/`workspace.duplicate`): matching
-    /// directories are not cloned into the checkout (e.g. huge caches that
-    /// slow the clone down). `.git` and the repo root itself cannot be
-    /// excluded (such entries are ignored with a warning). Absent ⇒ clone
-    /// everything (today's behavior).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cow_clone_exclude: Option<Vec<String>>,
-
     /// Unknown/extra keys preserved on round-trip to avoid dropping fields other tools add.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -1363,6 +1558,13 @@ pub struct WorkspaceCreate {
     /// Git remote used to resolve `baseRef` when provisioning the worktree
     /// (default `origin`; e.g. `upstream` for forks). Not persisted.
     pub remote: Option<String>,
+    /// Skip the base-branch fetch a local-repo worktree / `CoW` create runs
+    /// before checkout (PROTOCOL §5.1 worktree provisioning; §9.2): the base
+    /// resolves from local state, so a branch base starts at the existing
+    /// `refs/remotes/<remote>/<baseRef>` as last fetched. Used by "Continue
+    /// from last-fetched" after `base-refresh-failed`. Default `false`; not
+    /// persisted.
+    pub skip_base_refresh: Option<bool>,
     /// GitHub-style clone URL (https or ssh). When set and `repositoryPath` is
     /// not already an existing local git repo, the daemon clones the URL into
     /// `clonePath` (or a default derived from the workspaces root) *before*
@@ -1380,6 +1582,13 @@ pub struct WorkspaceCreate {
     /// keeps the legacy behavior (non-git paths skip provisioning); `true` on
     /// an existing git repo is a no-op.
     pub is_new_repo: Option<bool>,
+    /// Plain-folder mode (§5.1 "Plain-folder workspaces"): `true` creates a
+    /// workspace that works directly in the non-git folder named by
+    /// `repositoryPath` — an existing folder (row only) or a new one (the
+    /// daemon creates that one directory, no `.git`). Refused with git-only
+    /// options or a path the folder cannot live at. `false` / absent keeps
+    /// the legacy behavior exactly.
+    pub plain_folder: Option<bool>,
     /// Client-supplied correlation id (PROTOCOL §5.1): when present, every
     /// `git:clone:progress` / `git:clone:done` frame this create emits echoes
     /// it as `data.progressId`, and provisioning paths that stream nothing
@@ -1399,6 +1608,15 @@ pub struct WorkspaceCreate {
     /// set it, so clients can surface the new workspace next to its source.
     #[serde(skip)]
     pub origin: Option<WorkspaceCreateOrigin>,
+    /// Wire `origin` param (PROTOCOL §5.1 "Proposal origin",
+    /// intent-hq/intent#8086): the proposal card a client's create applies.
+    /// The service validates it, derives the source workspace from the
+    /// agent, records it as [`Self::origin`] and resolves the proposal
+    /// `applied` after a successful create. Its shape is always validated;
+    /// it is otherwise ignored when an in-process caller already set
+    /// [`Self::origin`] (such callers clear it to be safe).
+    #[serde(rename = "origin")]
+    pub origin_request: Option<WorkspaceCreateOriginRequest>,
 }
 
 /// Provenance of a `workspace.create` (see [`WorkspaceCreate::origin`]),
@@ -1413,6 +1631,22 @@ pub enum WorkspaceCreateOrigin {
         proposal_id: String,
         agent_id: AgentId,
         source_workspace_id: WorkspaceId,
+    },
+}
+
+/// Wire shape of `workspace.create`'s `origin` param (PROTOCOL §5.1). Only
+/// `kind: "proposal"` exists; any other `kind` fails deserialization
+/// (`-32602`). A client-sent `sourceWorkspaceId` is ignored: the daemon
+/// derives it from the agent's session.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WorkspaceCreateOriginRequest {
+    /// The `workspace-create` proposal `proposalId` (its `pendingProposals`
+    /// key) that agent `agentId` emitted.
+    #[serde(rename_all = "camelCase")]
+    Proposal {
+        agent_id: String,
+        proposal_id: String,
     },
 }
 
@@ -1445,6 +1679,35 @@ pub struct WorkspaceCreateInitialAgent {
     pub image_blocks: Option<serde_json::Value>,
     pub file_blocks: Option<serde_json::Value>,
     pub metadata: Option<serde_json::Value>,
+    /// Start the initial agent on another machine (the closed placement
+    /// object of `agent.create`); omitted means local, `null` is `-32602`.
+    #[serde(deserialize_with = "present_placement")]
+    pub placement: Option<crate::placement::AgentPlacement>,
+}
+
+/// A present `placement` must be the placement object: `null` is refused
+/// rather than read as omitted.
+fn present_placement<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<crate::placement::AgentPlacement>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::placement::AgentPlacement::deserialize(deserializer).map(Some)
+}
+
+/// Why `workspace.create`'s placed initial agent could not start after the
+/// workspace committed: the `-32603` `launch-failed` error the create
+/// reports instead of a result, kept with the idempotent result so a keyed
+/// retry replays it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitialAgentLaunchFailure {
+    /// Human message naming the machine and the cause.
+    pub message: String,
+    /// `error.data`: `{ code: "launch-failed", retryable, workspaceId,
+    /// launch: { agentId, state }, cause: { code, message } }`.
+    pub data: serde_json::Value,
 }
 
 /// Result of `workspace.create` (PROTOCOL §5.1): the created workspace plus,
@@ -1459,7 +1722,42 @@ pub struct WorkspaceCreateResult {
     pub workspace: Workspace,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_agent: Option<serde_json::Value>,
+    /// What this request's wire `origin` did (PROTOCOL §5.1 "Proposal
+    /// origin"): present whenever the request carried a well-formed
+    /// `origin`, so a client knows the daemon handled the card and must not
+    /// fall back to its own `agent.resolveProposal` — except after a failed
+    /// resolution write of an accepted origin, where it is omitted so that
+    /// fallback retries. Computed per request (an idempotent replay reports
+    /// its own `origin`), never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_origin: Option<WorkspaceCreateProposalOutcome>,
+    /// The launch notice of an initial agent started on another machine
+    /// (the `agent.create` `notice` text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// Set when the placed initial agent could not start after the
+    /// workspace committed: the create then fails with this error. Never on
+    /// the wire as a result field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_agent_launch_failure: Option<InitialAgentLaunchFailure>,
 }
+
+/// `workspace.create` result `proposalOrigin` (PROTOCOL §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCreateProposalOutcome {
+    /// The request's `origin.proposalId`.
+    pub proposal_id: String,
+    /// The proposal's persisted outcome after this create: `"applied"` or
+    /// `"dismissed"` (an earlier resolution is kept), or `"notResolved"`
+    /// when the daemon declined the origin (unknown agent, no access, not a
+    /// pending `workspace-create` card, or another card's idempotency key).
+    pub outcome: String,
+}
+
+/// [`WorkspaceCreateProposalOutcome::outcome`] when the daemon declined the
+/// origin and left the proposal as it was.
+pub const PROPOSAL_ORIGIN_NOT_RESOLVED: &str = "notResolved";
 
 /// Wire input for `workspace.update` (PROTOCOL §5.1). Every field is optional;
 /// an absent field leaves the stored value unchanged (`workspaceId` is supplied
@@ -1491,6 +1789,38 @@ pub struct WorkspaceUpdate {
         deserialize_with = "deserialize_optional_field"
     )]
     pub status_image_asset_id: Option<Option<String>>,
+    /// Clearable Home label (§9.1 `Workspace.label`): a wire `null`
+    /// (`Some(None)`) clears it, `Some(Some(label))` sets it (trimmed and
+    /// validated by the service), missing (`None`) leaves it untouched.
+    /// Owner-only — not in the collaborator-editable allowlist.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_field"
+    )]
+    pub label: Option<Option<String>>,
+    /// Auto-archive opt-out (§5.1 `Workspace.autoArchiveDisabled`): `true`
+    /// exempts the workspace from the automatic archive sweep, `false`
+    /// re-enables it, missing leaves it untouched; an explicit `null` (or any
+    /// other non-boolean) is a deserialize error (`-32602`). Owner-only — not
+    /// in the collaborator-editable allowlist.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_field"
+    )]
+    pub auto_archive_disabled: Option<bool>,
+    /// `Workspace.plainFolder` is create-only (§5.1 "Plain-folder
+    /// workspaces"): any `plainFolder` key on an update fails
+    /// deserialization (`-32602`, `error.data.code = "invalid-params"`), so
+    /// nothing is written. Never set on a successful parse and never
+    /// serialized, so `workspace:updated` carries no `plainFolder` change.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "reject_plain_folder_update"
+    )]
+    pub plain_folder: Option<serde::de::IgnoredAny>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1563,6 +1893,30 @@ pub struct WorkspaceUpdate {
     pub attention: Option<WorkspaceAttention>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+}
+
+/// `workspace.update` never writes `plainFolder` (§5.1): reject the key
+/// whatever its value.
+fn reject_plain_folder_update<'de, D>(
+    _deserializer: D,
+) -> std::result::Result<Option<serde::de::IgnoredAny>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::custom(
+        "plainFolder is set only by workspace.create and cannot be changed",
+    ))
+}
+
+/// A field that is optional but, when present, must hold a non-null `T`:
+/// missing (via `#[serde(default)]`) is `None`, a present value is
+/// `Some(value)`, and a wire `null` fails like any other wrong type.
+fn deserialize_present_field<'de, T, D>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Deserialize a JSON `null` as `Some(None)` (explicit clear) and a missing
@@ -2353,6 +2707,18 @@ pub struct TaskListResult {
     pub stats: WorkspaceTaskStats,
 }
 
+/// A paged `task.list` reply (`limit` / `nextToken`): one bounded page of
+/// `WorkspaceTask` rows in `(createdAt, id)` order, the unchanged
+/// workspace-wide `stats`, and the token for the rest (`None` on the last
+/// page).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskListPage {
+    pub tasks: Vec<serde_json::Value>,
+    pub stats: WorkspaceTaskStats,
+    pub next_token: Option<String>,
+}
+
 /// Result of `task.markAsTask`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2957,16 +3323,21 @@ pub const SLIM_PROJECTION_BUDGET_BYTES: usize = 2048;
 /// to multiple MB (observed: 3,672 capped blocks → 2.87MB frame). A slim
 /// `agent.getConversation` page (and the seq-0 chat snapshot that reuses it)
 /// stops early once its cumulative serialized size would exceed this budget,
-/// re-minting the continuation token at the first excluded message — so the
-/// worst-case slim frame is this budget plus one message's slim size. That
-/// stays under the transport's 1 MiB large-frame warn for typical messages,
-/// but is NOT a hard bound: per-message slim size is unbounded (blocks are
-/// capped individually, block count is not), so a single block-heavy message
-/// can exceed the warn alone — which the at-least-one-message floor accepts
-/// by design, degrading to one whole message per page rather than an
-/// unpageable transcript. Serve-time only; the full (absent-projection) read
-/// is never budgeted.
-pub const SLIM_PAGE_BUDGET_BYTES: usize = 512 * 1024;
+/// re-minting the continuation token at the first excluded message. The page
+/// always serves at least one message; a message that alone is over budget
+/// is cut to fit (`intent_services::tool_block::fit_oversized_slim_row`:
+/// text previews with `textTruncated`, then `bodyOmitted` block stubs, all
+/// still readable through `agent.getMessageBlock`), so the page stays within
+/// the budget. Serve-time only; the full (absent-projection) read is never
+/// budgeted.
+///
+/// Sized at 480,000 bytes like the other bounded reads, so a whole page's
+/// JSON-RPC frame — the messages plus their separators, the result fields
+/// (`agentId`, `totalMessages`, cursors) and the response or
+/// `subscription.push` envelope — stays within the 500 KiB (512,000-byte)
+/// read payload budget. The old 512 × 1024 value was larger than that frame
+/// budget before any envelope was added.
+pub const SLIM_PAGE_BUDGET_BYTES: usize = 480_000;
 
 /// Byte size of a `tool_use.input` / `tool_result.output` body for the slim
 /// budget check: string bodies by length, everything else by serialized JSON
@@ -3277,6 +3648,48 @@ pub fn note_bounded_row(mut note: Note, max_content_bytes: usize) -> serde_json:
 /// fetch a bin's rows only on expand (the same pattern as the v8.3 retired
 /// bin). Retired sessions are their own bin (`retiredOnly`), never part of
 /// any scope.
+/// Default `agent.list` page size when a paged read omits `limit`
+/// (PROTOCOL §5.5 "Paged agent lists").
+pub const AGENT_LIST_DEFAULT_LIMIT: usize = 100;
+/// Maximum `agent.list` page size; larger `limit` values clamp down.
+pub const AGENT_LIST_MAX_LIMIT: usize = 200;
+/// Serialized-size ceiling of one `agent.list` page's rows (and of the paged
+/// agent snapshot); a page stops early at it and its `nextToken` resumes at
+/// the first row left out.
+pub const AGENT_LIST_PAGE_BUDGET_BYTES: usize = 480_000;
+
+/// Default `agent.getQueue` page size when a paged read omits `limit`
+/// (PROTOCOL §5.5 "Paged queue reads").
+pub const AGENT_QUEUE_DEFAULT_LIMIT: usize = 50;
+/// Maximum `agent.getQueue` page size; larger `limit` values clamp down.
+pub const AGENT_QUEUE_MAX_LIMIT: usize = 200;
+/// Serialized-size ceiling of one `agent.getQueue` page's entries; a page
+/// stops early at it (always serving at least one entry).
+pub const AGENT_QUEUE_PAGE_BUDGET_BYTES: usize = 480_000;
+
+/// Which sessions an `agent.list` read serves (PROTOCOL §5.5): the four
+/// wire variants (`includeRetired`, `retiredOnly`, `scope`, default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentListSelection {
+    /// Default read: active (not soft-retired) sessions.
+    Active,
+    /// `includeRetired: true`: every session.
+    All,
+    /// `retiredOnly: true`: soft-retired sessions only.
+    RetiredOnly,
+    /// `scope`: one bin of the active sessions.
+    Scoped(AgentListRowScope),
+}
+
+/// One page of a paged `agent.list` read (PROTOCOL §5.5).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AgentListPage {
+    /// The page's rows, in `(createdAt, id)` ascending order.
+    pub agents: Vec<AgentLite>,
+    /// Opaque token for the next page; `None` after the last page.
+    pub next_token: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentListRowScope {
     /// `parent_agent_id IS NULL AND is_background = 0` — the rows the FE
@@ -3400,23 +3813,13 @@ pub const AGENT_LIST_PREVIEW_BUDGET_BYTES: usize = 400;
 /// ([`AgentLite::cap_list_previews`]); `agent.get` serves full values.
 pub const AGENT_LIST_NAME_CAP_BYTES: usize = 128;
 
-/// List-row byte cap for `metadata.sandboxPath` and `metadata.sandboxBranch`
-/// (intent-hq/intent#5383): filesystem paths and branch names run longer
-/// than labels but well under a preview — a sandbox checkout under a
-/// deep home directory is ≈ 70 B, a `sandbox/<workspace>/<sbx-id>` branch
-/// ≈ 50 B — so 256 B keeps every realistic value intact while bounding the
-/// row. Same truncation as [`AGENT_LIST_NAME_CAP_BYTES`]; `agent.get`
-/// serves full values.
-pub const AGENT_LIST_PATH_CAP_BYTES: usize = 256;
-
 /// Whole-row byte budget for one serialized `agent.list` row
 /// (intent-hq/intent#5383): the per-field caps above bound each string,
 /// but the row is the unit the transport frames, so a
 /// worst-case-realistic row — every optional field present, every capped
 /// string at its cap ([`AGENT_LIST_PREVIEW_BUDGET_BYTES`] for the previews
 /// and `metadata.attentionRequestReason`, [`AGENT_LIST_NAME_CAP_BYTES`]
-/// for `name` / `model`, [`AGENT_LIST_PATH_CAP_BYTES`] for
-/// `metadata.sandboxPath` / `metadata.sandboxBranch`), two active hooks
+/// for `name` / `model`), two active hooks
 /// and two PR monitors, the detail-only fields stripped
 /// ([`AgentLite::strip_detail_only_fields`]) — must serialize at or under
 /// this many bytes, enforced by the row-budget golden test in
@@ -3445,7 +3848,14 @@ pub const AGENT_LIST_PATH_CAP_BYTES: usize = 256;
 /// (`lastAgentResponseTruncated` …
 /// `metadata.attentionRequestReasonTruncated`, all set on the worst-case
 /// row) add ≈ 190 B, putting the measured row at ≈ 6,030 B — inside the
-/// budget with ≈ 2% margin left. Typical rows are far smaller (the issue's 404-row
+/// budget with ≈ 2% margin left. Placed-agent rows then gained the remote
+/// placement (`nodeId`, `nodeName` at [`AGENT_LIST_NAME_CAP_BYTES`],
+/// `placement`, `effectiveIsolation`, and `placementError` at its write-time
+/// caps) so the agent list can show a remote agent's node and provisioning
+/// state without opening it: ≈ 1,110 B more, a measured ≈ 7,160 B worst case,
+/// and the budget rose to 7.5 KiB (≈ 7% margin). Only remote agents carry
+/// these fields, and only a failed start carries the ≈ 570 B
+/// `placementError`. Typical rows are far smaller (the issue's 404-row
 /// measurement averaged 2.6 KB/row BEFORE slimming; few sessions carry an
 /// attention request, sandbox fields, hooks AND monitors at once, and
 /// previews rarely all hit the cap), and the per-key allowlist
@@ -3456,7 +3866,7 @@ pub const AGENT_LIST_PATH_CAP_BYTES: usize = 256;
 /// paging `agent.list` — separate protocol decisions. The response-level
 /// frame fit ([`fit_agent_list_frame`]) is the non-protocol half of that:
 /// it lowers the preview cap per response when the row count demands it.
-pub const AGENT_LIST_ROW_BUDGET_BYTES: usize = 6 * 1024;
+pub const AGENT_LIST_ROW_BUDGET_BYTES: usize = 7 * 1024 + 512;
 
 /// Response-level byte budget for the serialized `agent.list` rows array
 /// (intent-hq/intent#5531, fourth recurrence of the oversize frame): the
@@ -3616,7 +4026,17 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "pendingDeleteAt",
     "retiredAt",
     "notificationsMuted",
+    "pinned",
+    "permissionPolicy",
+    "effectivePermissionPolicy",
     "harnessVersion",
+    "nodeId",
+    "nodeName",
+    "placement",
+    "effectiveIsolation",
+    "placementError",
+    "setup",
+    "cloudStart",
     "metadata",
 ];
 
@@ -3638,9 +4058,6 @@ pub const AGENT_LIST_ROW_METADATA_KEYS: &[&str] = &[
     "attentionRequestReasonTruncated",
     "attentionRequestTimestamp",
     "delegationDepth",
-    "sandboxId",
-    "sandboxPath",
-    "sandboxBranch",
     "dismissedQuestionsMessageId",
     "pendingQuestionsMessageId",
     "lastSeenMessageId",
@@ -3778,12 +4195,196 @@ pub fn lift_from_principal_id(metadata: Option<&serde_json::Value>) -> Option<Pr
 /// doctrine text or feature defaults change materially; existing sessions keep their stamped version
 /// for life (no upgrade/migration path). Pre-feature rows backfill to "1.0"
 /// (migration 0096).
-pub const CURRENT_HARNESS_VERSION: &str = "3.2";
+pub const CURRENT_HARNESS_VERSION: &str = "3.14";
+
+/// A harness experiment while it is built: registered and admitted
+/// like a released one, but stamped only through the eval-only override
+/// (`INTENTD_EVAL_HARNESS_VERSION`). Making it [`CURRENT_HARNESS_VERSION`]
+/// sets this back to `None`. A later narrow release may bypass this version
+/// without promoting the experiment or changing its existing session pins.
+pub const STAGED_HARNESS_VERSION: Option<&str> = None;
+
+/// The numerically newest registered version, regardless of rollout status.
+pub const NEWEST_HARNESS_VERSION: &str = match STAGED_HARNESS_VERSION {
+    Some(version) if version_is_newer(version, CURRENT_HARNESS_VERSION) => version,
+    _ => CURRENT_HARNESS_VERSION,
+};
+
+// Constants here are validated MAJOR.MINOR strings with small numeric parts.
+const fn version_is_newer(a: &str, b: &str) -> bool {
+    const fn parts(version: &str) -> (u32, u32) {
+        let bytes = version.as_bytes();
+        let (mut major, mut minor, mut after_dot, mut i) = (0, 0, false, 0);
+        while i < bytes.len() {
+            if bytes[i] == b'.' {
+                after_dot = true;
+            } else if after_dot {
+                minor = minor * 10 + (bytes[i] - b'0') as u32;
+            } else {
+                major = major * 10 + (bytes[i] - b'0') as u32;
+            }
+            i += 1;
+        }
+        (major, minor)
+    }
+    let (a_major, a_minor) = parts(a);
+    let (b_major, b_minor) = parts(b);
+    a_major > b_major || (a_major == b_major && a_minor > b_minor)
+}
+
+/// Harness versions that receive repository guidance, oldest first. The single
+/// source for every admission gate and boundary test: bumping
+/// [`CURRENT_HARNESS_VERSION`] means appending the new version here (and to
+/// [`REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS`]), and the compile-time
+/// check below fails the build until that is done. Exact strings only, so
+/// malformed or unknown stamps are never admitted.
+pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
+    "3.0", "3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12",
+    "3.13", "3.14",
+];
+
+/// Harness versions that receive monitor-style repository guidance and the
+/// repository-callback prompt envelope, oldest first. Always the newest part
+/// of [`REPOSITORY_GUIDANCE_HARNESS_VERSIONS`] (checked at compile time).
+pub const REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
+    "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14",
+];
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `versions` ends with the newest registered version and includes both
+/// current and staged, even when a narrow release bypasses an experiment.
+const fn ends_with_current(versions: &[&str]) -> bool {
+    let n = versions.len();
+    if n == 0 || !const_str_eq(versions[n - 1], NEWEST_HARNESS_VERSION) {
+        return false;
+    }
+    match STAGED_HARNESS_VERSION {
+        Some(staged) => {
+            let other = if const_str_eq(staged, NEWEST_HARNESS_VERSION) {
+                CURRENT_HARNESS_VERSION
+            } else {
+                staged
+            };
+            let mut i = 0;
+            while i + 1 < n {
+                if const_str_eq(versions[i], other) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        None => true,
+    }
+}
+
+const fn is_suffix_of(suffix: &[&str], list: &[&str]) -> bool {
+    if suffix.len() > list.len() {
+        return false;
+    }
+    let offset = list.len() - suffix.len();
+    let mut i = 0;
+    while i < suffix.len() {
+        if !const_str_eq(suffix[i], list[offset + i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn is_major_minor(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    let (mut i, mut dots, mut digits_in_part) = (0, 0, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => digits_in_part += 1,
+            b'.' if digits_in_part > 0 => {
+                dots += 1;
+                digits_in_part = 0;
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    dots == 1 && digits_in_part > 0
+}
+
+const _: () = {
+    assert!(
+        is_major_minor(CURRENT_HARNESS_VERSION),
+        "CURRENT_HARNESS_VERSION must be MAJOR.MINOR (e.g. \"3.3\")"
+    );
+    assert!(
+        match STAGED_HARNESS_VERSION {
+            Some(version) => is_major_minor(version),
+            None => true,
+        },
+        "STAGED_HARNESS_VERSION must be MAJOR.MINOR (e.g. \"3.3\")"
+    );
+    assert!(
+        ends_with_current(REPOSITORY_GUIDANCE_HARNESS_VERSIONS),
+        "CURRENT_HARNESS_VERSION changed: append it to REPOSITORY_GUIDANCE_HARNESS_VERSIONS"
+    );
+    assert!(
+        ends_with_current(REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS),
+        "CURRENT_HARNESS_VERSION changed: append it to REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS"
+    );
+    assert!(
+        is_suffix_of(
+            REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS,
+            REPOSITORY_GUIDANCE_HARNESS_VERSIONS
+        ),
+        "REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS must be the newest part of REPOSITORY_GUIDANCE_HARNESS_VERSIONS"
+    );
+};
 
 /// Explicit admission preserves repository guidance without admitting unknown versions.
 #[must_use]
 pub fn harness_supports_repository_guidance(version: &str) -> bool {
-    matches!(version, "3.0" | "3.1" | "3.2")
+    REPOSITORY_GUIDANCE_HARNESS_VERSIONS.contains(&version)
+}
+
+/// Whether a session stamped with `version` gets monitor-style repository
+/// guidance and the repository-callback prompt envelope. Exact match against
+/// [`REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS`].
+#[must_use]
+pub fn harness_uses_repository_monitor_guidance(version: &str) -> bool {
+    REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS.contains(&version)
+}
+
+/// Test support: the next minor and next major harness version after
+/// [`NEWEST_HARNESS_VERSION`] (for "3.3": `["3.4", "4.0"]`). Boundary tests
+/// use these as "not yet admitted" stamps instead of hard-coding a version
+/// that a bump would silently admit.
+#[doc(hidden)]
+#[must_use]
+pub fn harness_versions_after_current() -> [String; 2] {
+    harness_versions_after(NEWEST_HARNESS_VERSION)
+        .expect("NEWEST_HARNESS_VERSION is MAJOR.MINOR (checked at compile time)")
+}
+
+fn harness_versions_after(version: &str) -> Option<[String; 2]> {
+    let (major, minor) = version.split_once('.')?;
+    let (major, minor): (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
+    Some([
+        format!("{major}.{}", minor.checked_add(1)?),
+        format!("{}.0", major.checked_add(1)?),
+    ])
 }
 
 /// Serde default for [`AgentSession::harness_version`]: payloads persisted or
@@ -3836,15 +4437,29 @@ pub const PENDING_PROPOSALS_KEY: &str = "pendingProposals";
 /// `proposalId -> "applied" | "dismissed"` map recording how each formerly
 /// pending proposal was resolved. Doubles as the durable idempotency marker
 /// for `agent.resolveProposal`: re-resolving an id that is no longer pending
-/// succeeds without a duplicate notice, across daemon restarts. A
-/// re-proposed id re-enters the pending list; its re-resolution overwrites
-/// the earlier outcome (latest wins). Bounded: the resolver evicts the
+/// succeeds without a duplicate notice, across daemon restarts. An id is
+/// never both pending and resolved: a re-proposed id re-enters the pending
+/// list as a fresh card and its earlier outcome is dropped; its
+/// re-resolution records a new one. Legacy metadata holding an id in both
+/// reads as resolved ([`AgentSession::pending_proposals`]). Bounded: the resolver evicts the
 /// oldest entries past its retention cap, so the map (and the `AgentLite`
 /// projection lifting it into hot `agent.list` / `agent.get` payloads) never
 /// grows without bound. No schema migration — the map rides the existing
 /// free-form `metadata` column. Read back by
 /// [`AgentSession::proposal_resolutions`].
 pub const PROPOSAL_RESOLUTIONS_KEY: &str = "proposalResolutions";
+
+/// Metadata key under which the workspaces created by applied
+/// `workspace-create` proposals are persisted on the `agent_session.metadata`
+/// JSON (PROTOCOL §5.5): a `proposalId -> workspaceId` map written when the
+/// daemon resolves a card `applied` for a create it ran (`workspace.create
+/// { origin }`, `ws.workspace.applyProposal`). Lets every client open the
+/// created workspace from an applied card, including cards applied by the
+/// agent, another client, or before a restart. Bounded to the ids still in
+/// [`PROPOSAL_RESOLUTIONS_KEY`]. No schema migration — the map rides the
+/// existing free-form `metadata` column. Read back by
+/// [`AgentSession::proposal_created_workspaces`].
+pub const PROPOSAL_CREATED_WORKSPACES_KEY: &str = "proposalCreatedWorkspaces";
 
 /// The only two `outcome` values `agent.resolveProposal` accepts and the
 /// [`PROPOSAL_RESOLUTIONS_KEY`] map may carry. The reader
@@ -3862,6 +4477,28 @@ pub const PROPOSAL_OUTCOME_DISMISSED: &str = "dismissed";
 /// free-form `metadata` column and survives daemon restarts. Read back by
 /// [`AgentSession::last_seen_message_id`].
 pub const LAST_SEEN_MESSAGE_ID_KEY: &str = "lastSeenMessageId";
+
+/// Metadata key under which a one-time "workspace folder purged" prompt
+/// notice waits on `agent_session.metadata` (PROTOCOL §5.1 Revive): written
+/// for the workspace's agents when a retired workspace is revived, and taken
+/// (read + removed atomically) by the agent's next turn, which appends it as
+/// a trailing `[SYSTEM NOTICE]`. No schema migration — it rides the existing
+/// free-form `metadata` column and survives daemon restarts.
+pub const PENDING_WORKSPACE_PURGE_NOTICE_KEY: &str = "pendingWorkspacePurgeNotice";
+
+/// Metadata key under which a one-time "archive script ran" prompt notice
+/// waits on `agent_session.metadata` (intent-hq/intent#8850): written for the
+/// workspace's agents after its `archiveScript` runs at archive or purge, and
+/// taken by the agent's next turn — which only starts once the workspace is
+/// unarchived — so the model knows to check `.intent/config.json` before it
+/// relies on resources the script removed.
+pub const PENDING_ARCHIVE_SCRIPT_NOTICE_KEY: &str = "pendingArchiveScriptNotice";
+
+/// Metadata key under which a one-time "the home moved" prompt notice waits
+/// on `agent_session.metadata`: written when an agent that shared the
+/// workspace's home checkout starts in a checkout of its own after a home
+/// move (nodes.md "Moving the home" step 4), and taken by that start's turn.
+pub const PENDING_HOME_MOVED_NOTICE_KEY: &str = "pendingHomeMovedNotice";
 
 /// Metadata key under which the initial-agent flag is persisted on the
 /// `agent_session.metadata` JSON (PROTOCOL §5.1/§5.5): stamped `true` by the
@@ -3940,6 +4577,12 @@ pub const MAX_DELEGATION_DEPTH: i64 = 2;
 /// `set_workspace_status_message` tool enforces this cap before calling
 /// `update_workspace`, matching the reference `ws.workspace.setStatusMessage`.
 pub const WORKSPACE_STATUS_MESSAGE_MAX_LENGTH: usize = 500;
+
+/// The workspace `statusMessage` a retire (the "purge workspace folder"
+/// operation, PROTOCOL §5.1 Retired workspaces) writes, so the workspace card
+/// shows the user that the folder is gone. A revive clears it only while
+/// the message still equals this text.
+pub const WORKSPACE_PURGED_STATUS_MESSAGE: &str = "Workspace folder purged to free disk space.";
 
 /// Agent runtime session (§9.1). Field names/casing match the TS `AgentSession`
 /// (`agent-session.ts`): `backendSessionId`, `acpSessionId` (write-once after
@@ -4055,18 +4698,6 @@ pub struct AgentSession {
     /// legacy inline entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_blocks: Option<serde_json::Value>,
-    /// Sandbox ID when this agent runs in a CoW-isolated sandbox (direct-mode
-    /// workspaces with `CoW` support). `None` for shared-mode agents.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_id: Option<String>,
-    /// Sandbox path when this agent runs in a CoW-isolated sandbox. The full path
-    /// to the `CoW` clone of the workspace directory that serves as this agent's
-    /// working root.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_path: Option<String>,
-    /// Sandbox branch name (e.g., "sb/<agentId>") when this agent runs in a sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_branch: Option<String>,
     /// Whether the agent runs in the background (FE `metadata.isBackground`;
     /// G-A1/P3-1.2c). Persisted at `agent.create`/`agent.delegate` and served
     /// as `metadata.isBackground` in the [`AgentLite`] projection — the FE
@@ -4131,6 +4762,21 @@ pub struct AgentSession {
     /// `ws.event.*` MCP result).
     #[serde(default)]
     pub notifications_muted: bool,
+    /// Daemon-owned per-session sidebar pin, so every client lists the same
+    /// agents first. Toggled through `agent.update { pinned }`. The session
+    /// wire form serves it only when `true` (absent means unpinned), while
+    /// `AgentLite.pinned` is always present. A user preference, not agent
+    /// activity: toggling it never advances `updated_at`, and ordinary
+    /// full-row session writes never revert it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Per-session permission policy override (PROTOCOL §8):
+    /// `interactive` | `allow` | `auto` | `deny`, or `None` to follow the
+    /// daemon default. Set through `agent.update { permissionPolicy }`; a
+    /// user preference like [`Self::pinned`], so ordinary full-row session
+    /// writes never revert it. Applied when the agent's process next starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<String>,
     /// Harness version this session was stamped with at creation
     /// (intent-hq/monorepo#2459). Immutable for the session's life — a daemon
     /// upgrade never changes it, and there is no upgrade/migration/pinning
@@ -4151,6 +4797,65 @@ pub struct AgentSession {
     pub harness_features: Option<serde_json::Value>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// The one shared starting record: fresh [`AgentId`] / [`WorkspaceId`],
+/// [`AgentStatus::default`], the [`CURRENT_HARNESS_VERSION`] stamp, empty
+/// strings and timestamps, no messages, `false`, `None`. Build rows with
+/// struct-update syntax — `AgentSession { id, workspace_id, name,
+/// ..Default::default() }` — and set only the fields that matter, so a new
+/// field needs an edit here and nowhere else. `full_literal_lint` rejects a
+/// full literal anywhere. Because the ids are fresh UUIDs, two default-built
+/// rows never compare equal; a test that compares or looks up rows should set
+/// `id` (and `workspace_id`) explicitly.
+impl Default for AgentSession {
+    fn default() -> Self {
+        Self {
+            id: AgentId::new(),
+            workspace_id: WorkspaceId::new(),
+            parent_agent_id: None,
+            backend_session_id: None,
+            acp_session_id: None,
+            name: String::new(),
+            name_explicitly_set: false,
+            model: None,
+            reasoning_effort: None,
+            effort_levels: None,
+            provider: None,
+            system_prompt: None,
+            specialist: None,
+            status: AgentStatus::default(),
+            is_active: false,
+            messages: Vec::new(),
+            stats: None,
+            task_note_id: None,
+            skip_auto_commit: false,
+            completion_report: None,
+            completion_report_timestamp: None,
+            attention_request_kind: None,
+            attention_request_reason: None,
+            attention_request_timestamp: None,
+            delegation_depth: None,
+            initial_message: None,
+            context_references: None,
+            image_blocks: None,
+            file_blocks: None,
+            is_background: false,
+            metadata: None,
+            stop_reason: None,
+            stop_reason_timestamp: None,
+            session_corrupted: false,
+            pending_delete_at: None,
+            retired_at: None,
+            notifications_muted: false,
+            pinned: false,
+            permission_policy: None,
+            harness_version: CURRENT_HARNESS_VERSION.to_string(),
+            harness_features: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
 }
 
 impl AgentSession {
@@ -4199,13 +4904,37 @@ impl AgentSession {
             .is_some_and(serde_json::Value::is_string)
     }
 
-    /// The pending-proposals list persisted under [`PENDING_PROPOSALS_KEY`]
-    /// in the session's free-form `metadata`: the ordered
-    /// `{ proposalId, messageId }` entries still awaiting resolution. Order
-    /// is preserved; malformed entries (non-object, missing/empty ids) are
+    /// The effective pending-proposals list: [`Self::pending_proposals_raw`]
+    /// minus every id that also has an outcome in
+    /// [`Self::proposal_resolutions`]. Invariant (PROTOCOL §5.5): a proposal
+    /// id is never both pending and resolved. Legacy metadata can still hold
+    /// such a contradiction (an id-less card re-proposed under a resolved
+    /// title before re-recording cleared the stale outcome, or a resolve that
+    /// failed between its two writes); it reads as RESOLVED here, matching
+    /// what clients render for the card. Every reader (the `AgentLite`
+    /// projection, `agent.resolveProposal`, `workspace.create { origin }`,
+    /// `ws.workspace.applyProposal`) goes through this view; only the
+    /// pending-list writers read the raw list so they can drop the stale
+    /// entry on their next write.
+    #[must_use]
+    pub fn pending_proposals(&self) -> Vec<PendingProposal> {
+        let resolutions = self.proposal_resolutions();
+        let mut pending = self.pending_proposals_raw();
+        if !resolutions.is_empty() {
+            pending.retain(|p| !resolutions.contains_key(&p.proposal_id));
+        }
+        pending
+    }
+
+    /// The pending-proposals list exactly as persisted under
+    /// [`PENDING_PROPOSALS_KEY`] in the session's free-form `metadata`: the
+    /// ordered `{ proposalId, messageId }` entries recorded as awaiting
+    /// resolution, NOT filtered against [`Self::proposal_resolutions`] — use
+    /// [`Self::pending_proposals`] for what is really pending. Order is
+    /// preserved; malformed entries (non-object, missing/empty ids) are
     /// skipped defensively. Absent key, non-array value, or an empty array
     /// all read as an empty list.
-    pub fn pending_proposals(&self) -> Vec<PendingProposal> {
+    pub fn pending_proposals_raw(&self) -> Vec<PendingProposal> {
         self.metadata
             .as_ref()
             .and_then(|m| m.get(PENDING_PROPOSALS_KEY))
@@ -4246,6 +4975,26 @@ impl AgentSession {
                             })
                     })
                     .map(|(id, outcome)| (id.clone(), outcome.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The created-workspace ids persisted under
+    /// [`PROPOSAL_CREATED_WORKSPACES_KEY`] in the session's free-form
+    /// `metadata`: a `proposalId -> workspaceId` map. Entries with an empty
+    /// id or a non-string / empty workspace id are skipped defensively.
+    /// Absent key or a non-object value reads as an empty map.
+    pub fn proposal_created_workspaces(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get(PROPOSAL_CREATED_WORKSPACES_KEY))
+            .and_then(serde_json::Value::as_object)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(id, ws)| !id.is_empty() && ws.as_str().is_some_and(|w| !w.is_empty()))
+                    .map(|(id, ws)| (id.clone(), ws.clone()))
                     .collect()
             })
             .unwrap_or_default()
@@ -4354,15 +5103,6 @@ pub struct AgentMetadata {
     pub attention_request_timestamp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_depth: Option<i64>,
-    /// Sandbox ID when this agent runs in a CoW-isolated sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_id: Option<String>,
-    /// Sandbox path when this agent runs in a CoW-isolated sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_path: Option<String>,
-    /// Sandbox branch name when this agent runs in a sandbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox_branch: Option<String>,
     /// Question-dismissal marker (PROTOCOL §5.5, pending questions): the id of the
     /// assistant message whose trailing question resource blocks the user
     /// dismissed via `agent.dismissQuestions`. Clients gate the Q&A wizard on
@@ -4390,6 +5130,12 @@ pub struct AgentMetadata {
     /// transcript proposal cards from it. Omitted when empty.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub proposal_resolutions: serde_json::Map<String, serde_json::Value>,
+    /// Workspaces created by applied `workspace-create` proposals
+    /// (PROTOCOL §5.5): a `proposalId -> workspaceId` map, mirroring
+    /// [`AgentSession::proposal_created_workspaces`]. Clients open the
+    /// created workspace from an applied card with it. Omitted when empty.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub proposal_created_workspaces: serde_json::Map<String, serde_json::Value>,
     /// Per-conversation seen marker (PROTOCOL §5.5): the id of the newest
     /// transcript message the user has seen, advanced monotonically by
     /// `agent.markSeen`. Clients position the "New messages" divider right
@@ -4647,6 +5393,23 @@ pub struct AgentLite {
     /// `metadata.isBackground`) so clients can gate alerts from the list row.
     #[serde(default)]
     pub notifications_muted: bool,
+    /// Per-session sidebar pin; mirrors [`AgentSession::pinned`]. Always
+    /// emitted (like `notificationsMuted`), so its presence tells clients the
+    /// daemon accepts `agent.update { pinned }`; older daemons omit it.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Per-session permission policy override; mirrors
+    /// [`AgentSession::permission_policy`]. Always emitted (`null` = the
+    /// daemon default), so its presence tells clients the daemon accepts
+    /// `agent.update { permissionPolicy }`.
+    #[serde(default)]
+    pub permission_policy: Option<String>,
+    /// The policy the agent's next process start uses: the override, else
+    /// the daemon default. Overlaid by the service projection (no runtime
+    /// context here); omitted for remote agents, whose machine applies
+    /// `remoteAgents.permission`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_permission_policy: Option<String>,
     /// Harness version the session was stamped with at creation; mirrors
     /// [`AgentSession::harness_version`] (intent-hq/monorepo#2459).
     #[serde(default = "default_harness_version")]
@@ -4658,6 +5421,38 @@ pub struct AgentLite {
     /// from `agent.list` rows by [`Self::strip_detail_only_fields`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_features: Option<serde_json::Value>,
+    /// Execution node of a remote agent (PROTOCOL `methods/nodes.md`
+    /// placed-agent projection). Omitted for local agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// Lease the remote agent runs under. Omitted for local agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    /// The configured display name of the remote agent's node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    /// The resolved `placement` of a remote agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<crate::placement::AgentPlacement>,
+    /// `pending` until the remote agent's isolated checkout is ready, then
+    /// `isolated`. Omitted for local agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_isolation: Option<crate::remote_launch::EffectiveIsolation>,
+    /// Why the remote agent could not start on its node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_error: Option<crate::remote_launch::PlacementError>,
+    /// The submodule pins a remote agent was placed with, parents first.
+    /// Detail-only; omitted for local agents and agents placed before pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodules: Option<Vec<crate::remote_launch::RemoteSubmodulePin>>,
+    /// The setup of a remote agent's checkout on its machine; rows omit its
+    /// output. Absent for local agents and before the first nodeProtocol 10
+    /// launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::remote_launch::RemoteSetupStatus>,
+    /// While the agent's cloud machine starts: `{ step }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_start: Option<crate::machines::CloudStart>,
     pub metadata: AgentMetadata,
 }
 
@@ -4683,10 +5478,13 @@ impl AgentLite {
         });
         let pending_proposals = session.pending_proposals();
         let proposal_resolutions = session.proposal_resolutions();
+        let proposal_created_workspaces = session.proposal_created_workspaces();
         let last_seen_message_id = session.last_seen_message_id().map(str::to_string);
         let is_initial_agent = session.is_initial_agent().then_some(true);
         let sponsor_agent_id = session.sponsor_agent_id().map(str::to_string);
         let chief_prompt_version = session.metadata.as_ref().and_then(chief_prompt_version);
+        let remote =
+            crate::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref());
         let metadata = AgentMetadata {
             attention_request_reason_truncated: false,
             completion_report_truncated: false,
@@ -4700,13 +5498,11 @@ impl AgentLite {
             attention_request_reason: session.attention_request_reason,
             attention_request_timestamp: session.attention_request_timestamp,
             delegation_depth: session.delegation_depth,
-            sandbox_id: session.sandbox_id.clone(),
-            sandbox_path: session.sandbox_path.clone(),
-            sandbox_branch: session.sandbox_branch.clone(),
             dismissed_questions_message_id,
             pending_questions_message_id,
             pending_proposals,
             proposal_resolutions,
+            proposal_created_workspaces,
             last_seen_message_id,
             is_initial_agent,
             sponsor_agent_id,
@@ -4764,16 +5560,50 @@ impl AgentLite {
             provider_replacement_required: None,
             retired_at: session.retired_at,
             notifications_muted: session.notifications_muted,
+            pinned: session.pinned,
+            permission_policy: session.permission_policy,
+            effective_permission_policy: None,
             harness_version: session.harness_version,
             harness_features: session.harness_features,
+            node_id: remote
+                .as_ref()
+                .filter(|r| !r.is_unlinked())
+                .map(|r| r.node_id.clone()),
+            lease_id: remote
+                .as_ref()
+                .filter(|r| !r.is_unlinked())
+                .map(|r| r.lease_id.clone()),
+            cloud_start: remote.as_ref().and_then(|r| r.cloud_start),
+            node_name: remote.as_ref().map(|r| r.node_name.clone()),
+            placement: remote.as_ref().map(|r| r.placement.clone()),
+            effective_isolation: remote.as_ref().map(|r| r.effective_isolation),
+            submodules: remote
+                .as_ref()
+                .filter(|_| crate::node_link::offers_prepared_checkout())
+                .and_then(|r| {
+                    r.submodules.as_ref().map(|pins| {
+                        pins.iter()
+                            .map(|pin| crate::remote_launch::RemoteSubmodulePin {
+                                path: pin.path.clone(),
+                                commit: pin.commit.clone(),
+                            })
+                            .collect()
+                    })
+                }),
+            setup: remote
+                .as_ref()
+                .filter(|_| crate::node_link::offers_prepared_checkout())
+                .and_then(|r| r.setup.clone()),
+            placement_error: remote.and_then(|r| r.placement_error),
             metadata,
         }
     }
 
     /// List-path detail-field strip (intent-hq/intent#5383): drop the fields
     /// that only the open-agent (detail) UI reads — `harnessFeatures`,
-    /// `effortLevels`, `contextReferences`, `fileBlocks`, `stats`,
-    /// `metadata.pendingProposals`, `metadata.proposalResolutions` — so an
+    /// `effortLevels`, `contextReferences`, `fileBlocks`, `stats`, the
+    /// placed agent's `leaseId`, `metadata.pendingProposals`,
+    /// `metadata.proposalResolutions`, `metadata.proposalCreatedWorkspaces` — so an
     /// `agent.list` row carries only what list contexts render. Every one of
     /// these is presence-detected on the wire (`skip_serializing_if`), so a
     /// stripped row simply omits the key (absent, never `null`). `agent.list`
@@ -4782,14 +5612,27 @@ impl AgentLite {
     /// serving the full values. Serve-time projection only — nothing changes
     /// at write time. The key allowlist goldens [`AGENT_LIST_ROW_KEYS`] /
     /// [`AGENT_LIST_ROW_METADATA_KEYS`] pin the resulting shape.
+    ///
+    /// The other placed-agent fields (`nodeId`, `nodeName`, `placement`,
+    /// `effectiveIsolation`, `placementError`) stay on the row: the agent
+    /// list badges remote agents and shows their provisioning state, which
+    /// must follow `effectiveIsolation` from `pending` to `isolated` without
+    /// the agent being opened.
     pub fn strip_detail_only_fields(&mut self) {
         self.harness_features = None;
+        self.lease_id = None;
+        self.submodules = None;
+        if let Some(setup) = self.setup.as_mut() {
+            setup.output = None;
+            setup.output_truncated = None;
+        }
         self.effort_levels = None;
         self.context_references = None;
         self.file_blocks = None;
         self.stats = None;
         self.metadata.pending_proposals.clear();
         self.metadata.proposal_resolutions.clear();
+        self.metadata.proposal_created_workspaces.clear();
     }
 
     /// List-path preview capping (list-payload cost contract, extending
@@ -4802,10 +5645,11 @@ impl AgentLite {
     /// list row carries get the same truncation at a cap sized for
     /// the field — `metadata.attentionRequestReason` (a long reason blew
     /// the row budget in production, intent-hq/intent#5383) at the preview
-    /// budget, `name` / `model` at [`AGENT_LIST_NAME_CAP_BYTES`], and
-    /// `metadata.sandboxPath` / `metadata.sandboxBranch` at
-    /// [`AGENT_LIST_PATH_CAP_BYTES`] — so every free-text string a list row
-    /// carries is bounded (`lastToolUse.name` is the one string left
+    /// budget, and `name` / `model` / `nodeName` at [`AGENT_LIST_NAME_CAP_BYTES`]
+    /// — so every free-text string a list row
+    /// carries is bounded (`placementError` is capped at write time,
+    /// [`crate::remote_launch::PLACEMENT_ERROR_DETAIL_MAX_BYTES`];
+    /// `lastToolUse.name` is the one string left
     /// untouched: it is a tool identifier, not free text, and the FE keys
     /// its tool classification on it). `lastToolUse` keeps the documented §5.5
     /// preview contract (`{ name, input?, inputTruncated?, inputBytes? }`):
@@ -4820,7 +5664,8 @@ impl AgentLite {
     /// `metadata.completionReportTruncated`,
     /// `metadata.attentionRequestReasonTruncated`; intent-hq/intent#7250
     /// follow-up) so clients never mistake a prefix for the full value; the
-    /// identifier-sized `name` / `model` / sandbox caps stay unflagged.
+    /// identifier-sized `name` / `model` / `nodeName` caps stay
+    /// unflagged.
     /// `name` is never touched, so the FE's tool
     /// classification keeps working. These fields exist to render a one-line
     /// summary in list contexts, so `agent.list` applies this to every row;
@@ -4838,8 +5683,8 @@ impl AgentLite {
     /// `agent.list` response harder. Only the six preview slots
     /// (`lastAgentResponse`, `lastUserMessage`, `digest`,
     /// `metadata.completionReport`, `metadata.attentionRequestReason`,
-    /// `lastToolUse.input`) follow `preview_budget`; `name` / `model` and the
-    /// sandbox strings keep their own fixed caps. Monotone: re-capping an
+    /// `lastToolUse.input`) follow `preview_budget`; `name` / `model` keep their
+    /// own fixed cap. Monotone: re-capping an
     /// already-capped row at a smaller budget only shortens it.
     pub fn cap_list_previews_to(&mut self, preview_budget: usize) {
         use serde_json::Value;
@@ -4919,8 +5764,7 @@ impl AgentLite {
         // Identifier-sized caps stay unflagged: realistic values never reach them.
         cap_str(&mut self.name, AGENT_LIST_NAME_CAP_BYTES);
         cap_string(&mut self.model, AGENT_LIST_NAME_CAP_BYTES);
-        cap_string(&mut self.metadata.sandbox_path, AGENT_LIST_PATH_CAP_BYTES);
-        cap_string(&mut self.metadata.sandbox_branch, AGENT_LIST_PATH_CAP_BYTES);
+        cap_string(&mut self.node_name, AGENT_LIST_NAME_CAP_BYTES);
         match self.last_tool_use.as_mut() {
             Some(Value::Object(preview)) => {
                 if let Some(input) = preview.get("input") {
@@ -4983,6 +5827,11 @@ pub struct AgentCreateExtra {
     /// like send/queue.
     pub file_blocks: Option<serde_json::Value>,
     pub is_background: Option<bool>,
+    /// The documented `placement` object (PROTOCOL `model-platform-routing`):
+    /// present only when the caller chose one, so an omitted placement keeps
+    /// today's local launch. `null` is rejected rather than read as omitted.
+    #[serde(deserialize_with = "crate::placement::present")]
+    pub placement: Option<crate::placement::AgentPlacement>,
     /// Internal override for the created session's `nameExplicitlySet` flag.
     /// Not accepted from the wire (`#[serde(skip)]`): `agent_delegate_op`
     /// sets `Some(false)` so a delegated child keeps its task-derived name
@@ -5021,14 +5870,23 @@ pub struct AgentDelegateInput {
     pub behavior_prompt: Option<String>,
     pub wait_mode: Option<String>,
     pub skip_auto_commit: Option<bool>,
-    /// Sandbox isolation mode: "cow" (copy-on-write sandbox) or "shared" (default).
-    /// When "cow" and `CoW` is supported, the agent runs in an isolated `CoW` clone of
-    /// the workspace directory. Falls back to shared mode if `CoW` is unsupported.
+    /// Retired per-agent isolation selector. `"cow"` is rejected with
+    /// `-32602` / `data.code: "isolation-removed"` before any side effect
+    /// (per-agent `CoW` sandboxes were removed in protocol 16); `"direct"` and
+    /// `"shared"` are accepted as no-ops, except on a sub-agent that inherits
+    /// a remote parent's placement, where any `isolation` is rejected. An
+    /// agent that is not placed on a remote machine works in the workspace
+    /// checkout.
     pub isolation: Option<String>,
     /// Occupancy override: a task that already has a live assigned agent
     /// rejects a second delegation unless `force: true` is passed to
     /// intentionally add another agent.
     pub force: Option<bool>,
+    /// The documented `placement` object for the delegated child, or the
+    /// default of every batch task (an entry's own wins). `null` is
+    /// rejected rather than read as omitted.
+    #[serde(deserialize_with = "crate::placement::present")]
+    pub placement: Option<crate::placement::AgentPlacement>,
     /// Batch form (PROTOCOL §5.5): a list of tasks to classify and start
     /// together — each entry either a bare task-note id or a
     /// [`BatchTaskEntry::Options`] object carrying per-task
@@ -5075,8 +5933,8 @@ impl BatchTaskEntry {
 }
 
 /// Object form of a batch `tasks` entry (PROTOCOL §5.5): per-task
-/// `specialist`/`model`/`provider`/`reasoningEffort` override the call's top-level
-/// defaults for that task only. `agentInstructions` is carried solely so the
+/// `specialist`/`model`/`provider`/`reasoningEffort`/`placement` override the
+/// call's top-level defaults for that task only. `agentInstructions` is carried solely so the
 /// delegate op can reject it with a clear error — it is never honored (each
 /// started task's first message resolves from its own task note).
 /// `deny_unknown_fields` so a typo'd or unsupported per-entry key (e.g.
@@ -5100,6 +5958,10 @@ pub struct BatchTaskOptions {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub agent_instructions: Option<String>,
+    /// This task's `placement`, replacing the call's whole object; `null`
+    /// is rejected rather than read as omitted.
+    #[serde(default, deserialize_with = "crate::placement::present")]
+    pub placement: Option<crate::placement::AgentPlacement>,
 }
 
 /// Optional `create.*` payload on [`AgentWakeOrCreateInput`] — the fields the
@@ -5127,6 +5989,10 @@ pub struct AgentWakeCreateOptions {
     pub context_references: Option<serde_json::Value>,
     pub metadata: Option<serde_json::Value>,
     pub skip_auto_commit: Option<bool>,
+    /// The documented `placement` object, used only when a new agent is
+    /// created; an existing assigned agent keeps where it runs.
+    #[serde(deserialize_with = "crate::placement::present")]
+    pub placement: Option<crate::placement::AgentPlacement>,
 }
 
 /// Wire input for `agent.wakeOrCreate` (PROTOCOL §5.5, widened by C1d-10a).
@@ -5299,6 +6165,10 @@ pub struct GitAgentCommitResult {
     pub hash: String,
     pub files: Vec<String>,
     pub file_count: i64,
+    /// A remote agent's commit only: whether its machine pushed the commit
+    /// to the backend before answering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<bool>,
 }
 
 /// `git.checkMergeConflicts` result, mirroring the TS `ws.git.checkMergeConflicts`
@@ -5469,6 +6339,20 @@ pub struct Script {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// The remote agent that created this script (`remoteScripts: 1`).
+    /// Daemon-owned: no `script.create` param sets it and an upsert keeps the
+    /// stored value. A remote agent changes only definitions it authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_author: Option<ScriptRemoteAuthor>,
+}
+
+/// `Script.remoteAuthor`: the remote agent that created the script and its
+/// machine (the `remoteMachines` row id, the agent's placement `nodeId`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScriptRemoteAuthor {
+    pub agent_id: AgentId,
+    pub node_id: String,
 }
 
 /// Wire input for `script.create` (PROTOCOL §5.8); built by the router from
@@ -5915,7 +6799,10 @@ impl Principal {
 #[serde(rename_all = "lowercase")]
 pub enum WorkspaceRole {
     Owner,
+    /// Participant in the UI; retain the original wire/database word.
     Collaborator,
+    /// A guest allowed to create agents and operate saved scripts, not an owner.
+    Manager,
 }
 
 impl WorkspaceRole {
@@ -5925,6 +6812,7 @@ impl WorkspaceRole {
         match self {
             WorkspaceRole::Owner => "owner",
             WorkspaceRole::Collaborator => "collaborator",
+            WorkspaceRole::Manager => "manager",
         }
     }
 }
@@ -6356,6 +7244,19 @@ pub struct KnownRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_session_default_is_a_fresh_current_harness_row() {
+        let a = AgentSession::default();
+        let b = AgentSession::default();
+        assert_eq!(a.harness_version, CURRENT_HARNESS_VERSION);
+        assert_eq!(a.status, AgentStatus::default());
+        assert!(a.messages.is_empty() && a.name.is_empty() && a.created_at.is_empty());
+        assert!(a.parent_agent_id.is_none() && a.permission_policy.is_none());
+        assert!(!a.is_active && !a.pinned && !a.skip_auto_commit);
+        assert_ne!(a.id, b.id, "each default row mints a fresh agent id");
+        assert_ne!(a.workspace_id, b.workspace_id, "and a fresh workspace id");
+    }
 
     use serde_json::json;
 
@@ -7493,6 +8394,7 @@ mod tests {
             (WorkspaceStatus::Active, "\"Active\""),
             (WorkspaceStatus::Inactive, "\"Inactive\""),
             (WorkspaceStatus::Archived, "\"Archived\""),
+            (WorkspaceStatus::Retired, "\"Retired\""),
             (WorkspaceStatus::Deleted, "\"Deleted\""),
         ] {
             assert_eq!(serde_json::to_string(&variant).unwrap(), wire);
@@ -7513,49 +8415,9 @@ mod tests {
             id: WorkspaceId::from("ws-1"),
             title: "WS".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: WorkspaceActivity::Idle,
-            attention: WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts.clone(),
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
-            path: None,
-            repository_path: None,
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            display_status: None,
-            waiting: false,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         };
         let v = serde_json::to_value(&ws).unwrap();
         assert_eq!(v["status"], "Active");
@@ -7587,6 +8449,30 @@ mod tests {
         assert_eq!(v["waiting"], serde_json::json!(true));
         let back: Workspace = serde_json::from_value(v).unwrap();
         assert_eq!(back, waiting_ws);
+
+        // Presence-detected `scriptsRunning`: omitted when false.
+        assert!(serde_json::to_value(&ws)
+            .unwrap()
+            .get("scriptsRunning")
+            .is_none());
+        let mut running_ws = ws.clone();
+        running_ws.scripts_running = true;
+        let v = serde_json::to_value(&running_ws).unwrap();
+        assert_eq!(v["scriptsRunning"], serde_json::json!(true));
+        let back: Workspace = serde_json::from_value(v).unwrap();
+        assert_eq!(back, running_ws);
+
+        // Presence-detected `backgroundTasksRunning`: omitted when false.
+        assert!(serde_json::to_value(&ws)
+            .unwrap()
+            .get("backgroundTasksRunning")
+            .is_none());
+        let mut background_ws = ws.clone();
+        background_ws.background_tasks_running = true;
+        let v = serde_json::to_value(&background_ws).unwrap();
+        assert_eq!(v["backgroundTasksRunning"], serde_json::json!(true));
+        let back: Workspace = serde_json::from_value(v).unwrap();
+        assert_eq!(back, background_ws);
     }
 
     /// The card aggregates serialize with the exact nested field names + casing
@@ -8056,10 +8942,6 @@ mod tests {
                 env: None,
                 auto_start: None,
             }]),
-            cow_clone_exclude: Some(vec![
-                "node_modules".to_string(),
-                "packages/big/cache".to_string(),
-            ]),
             extra: {
                 let mut m = BTreeMap::new();
                 m.insert("customKey".to_string(), serde_json::json!("customValue"));
@@ -8074,10 +8956,6 @@ mod tests {
         assert_eq!(v["archiveScript"], "docker compose down");
         assert_eq!(v["scripts"][0]["name"], "build");
         assert_eq!(v["scripts"][0]["mode"], "command");
-        assert_eq!(
-            v["cowCloneExclude"],
-            serde_json::json!(["node_modules", "packages/big/cache"])
-        );
         assert_eq!(v["customKey"], "customValue");
         let back: RepoConfig = serde_json::from_value(v).unwrap();
         assert_eq!(back, cfg);
@@ -8091,7 +8969,6 @@ mod tests {
         assert_eq!(v.get("runScript"), None);
         assert_eq!(v.get("archiveScript"), None);
         assert_eq!(v.get("scripts"), None);
-        assert_eq!(v.get("cowCloneExclude"), None);
         let back: RepoConfig = serde_json::from_value(v).unwrap();
         assert_eq!(back, bare);
 
@@ -8109,6 +8986,23 @@ mod tests {
         assert_eq!(v["branchPrefix"], "bugfix/");
         assert_eq!(v["unknownField"], "some-value");
         assert_eq!(v["anotherUnknown"], 42);
+    }
+
+    /// The retired `cowCloneExclude` key is no longer a typed field: a repo
+    /// config file that still holds it keeps the key verbatim in `extra`, so
+    /// a read→write round-trip neither drops nor reshapes it.
+    #[test]
+    fn repo_config_retired_cow_clone_exclude_round_trips_via_extra() {
+        let json = serde_json::json!({
+            "branchPrefix": "feature/",
+            "cowCloneExclude": ["node_modules", "packages/big/cache"],
+        });
+        let parsed: RepoConfig = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(
+            parsed.extra.get("cowCloneExclude"),
+            Some(&serde_json::json!(["node_modules", "packages/big/cache"]))
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
     }
 
     /// `WorkspaceAgentInfo` omits the optional `specialist`/`lastActivity`/
@@ -8151,54 +9045,24 @@ mod tests {
     fn agent_lite_metadata_and_activity_wire_shape() {
         let ts = "t1".to_string();
         let session = AgentSession {
-            harness_version: CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId::from("agent-1"),
             workspace_id: WorkspaceId::from("ws-1"),
             parent_agent_id: Some(AgentId::from("agent-parent")),
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Builder".to_string(),
             name_explicitly_set: true,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
-            system_prompt: None,
             specialist: Some("implementor".to_string()),
             status: AgentStatus::Active,
             is_active: true,
-            messages: vec![],
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
             is_background: true,
             metadata: Some(json!({
                 DISMISSED_QUESTIONS_MESSAGE_ID_KEY: "msg-q1",
                 LAST_SEEN_MESSAGE_ID_KEY: "msg-seen",
                 IS_INITIAL_AGENT_KEY: true,
             })),
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
             notifications_muted: true,
             created_at: "t0".to_string(),
             updated_at: ts.clone(),
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
+            ..Default::default()
         };
         let lite = AgentLite::from_session(
             session,
@@ -8244,60 +9108,26 @@ mod tests {
     /// bounded [`cap_json_value`] preview with the small `name` key
     /// surviving, and under-budget values pass through untouched. The
     /// non-preview strings get their own smaller caps: `name` / `model` at
-    /// [`AGENT_LIST_NAME_CAP_BYTES`], `sandboxPath` / `sandboxBranch` at
-    /// [`AGENT_LIST_PATH_CAP_BYTES`].
+    /// [`AGENT_LIST_NAME_CAP_BYTES`].
     #[test]
     fn agent_lite_cap_list_previews_bounds_preview_fields() {
         let session = AgentSession {
-            harness_version: CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId::from("agent-1"),
             workspace_id: WorkspaceId::from("ws-1"),
-            parent_agent_id: None,
-            backend_session_id: None,
-            acp_session_id: None,
             name: "n".repeat(AGENT_LIST_NAME_CAP_BYTES + 1),
             name_explicitly_set: true,
             model: Some("claude-sonnet-4-5-20250929".to_string()),
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
-            system_prompt: None,
-            specialist: None,
             status: AgentStatus::Active,
             is_active: true,
-            messages: vec![],
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
             // Multi-byte tail: truncation must land on a char boundary.
             completion_report: Some(format!(
                 "{}{}",
                 "r".repeat(AGENT_LIST_PREVIEW_BUDGET_BYTES - 1),
                 "é".repeat(8)
             )),
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
             created_at: "t0".to_string(),
             updated_at: "t1".to_string(),
-            sandbox_id: None,
-            sandbox_path: Some("/p/".repeat(AGENT_LIST_PATH_CAP_BYTES)),
-            sandbox_branch: Some("sandbox/short".to_string()),
+            ..Default::default()
         };
         let mut lite = AgentLite::from_session(
             session,
@@ -8317,6 +9147,7 @@ mod tests {
         }));
         let long_reason = format!("blocked on {}", "q".repeat(AGENT_LIST_PREVIEW_BUDGET_BYTES));
         lite.metadata.attention_request_reason = Some(long_reason.clone());
+        lite.node_name = Some("N".repeat(AGENT_LIST_NAME_CAP_BYTES * 2));
 
         lite.cap_list_previews();
 
@@ -8357,15 +9188,11 @@ mod tests {
         // The non-preview strings land on their own smaller caps; realistic
         // values (a model slug, a short branch) pass through untouched.
         assert_eq!(lite.name.len(), AGENT_LIST_NAME_CAP_BYTES);
+        assert_eq!(
+            lite.node_name.as_deref().map(str::len),
+            Some(AGENT_LIST_NAME_CAP_BYTES)
+        );
         assert_eq!(lite.model.as_deref(), Some("claude-sonnet-4-5-20250929"));
-        assert_eq!(
-            lite.metadata.sandbox_path.as_deref().map(str::len),
-            Some(AGENT_LIST_PATH_CAP_BYTES)
-        );
-        assert_eq!(
-            lite.metadata.sandbox_branch.as_deref(),
-            Some("sandbox/short")
-        );
         // The multi-byte report truncates on a char boundary at or under the
         // budget (never mid-`é`).
         let report = lite.metadata.completion_report.as_deref().unwrap();
@@ -8402,50 +9229,15 @@ mod tests {
     fn agent_lite_cap_list_previews_keeps_write_time_truncation_flags() {
         let mk = |tool_use: serde_json::Value| {
             let session = AgentSession {
-                harness_version: CURRENT_HARNESS_VERSION.to_string(),
-                harness_features: None,
                 id: AgentId::from("agent-1"),
                 workspace_id: WorkspaceId::from("ws-1"),
-                parent_agent_id: None,
-                backend_session_id: None,
-                acp_session_id: None,
                 name: "Builder".to_string(),
                 name_explicitly_set: true,
-                model: None,
-                reasoning_effort: None,
-                effort_levels: None,
-                provider: None,
-                system_prompt: None,
-                specialist: None,
                 status: AgentStatus::Active,
                 is_active: true,
-                messages: vec![],
-                stats: None,
-                task_note_id: None,
-                skip_auto_commit: false,
-                completion_report: None,
-                completion_report_timestamp: None,
-                attention_request_kind: None,
-                attention_request_reason: None,
-                attention_request_timestamp: None,
-                delegation_depth: None,
-                initial_message: None,
-                context_references: None,
-                image_blocks: None,
-                file_blocks: None,
-                is_background: false,
-                metadata: None,
-                stop_reason: None,
-                stop_reason_timestamp: None,
-                session_corrupted: false,
-                pending_delete_at: None,
-                retired_at: None,
-                notifications_muted: false,
                 created_at: "t0".to_string(),
                 updated_at: "t1".to_string(),
-                sandbox_id: None,
-                sandbox_path: None,
-                sandbox_branch: None,
+                ..Default::default()
             };
             let mut lite = AgentLite::from_session(session, 1, None, None, None, None, None);
             lite.last_tool_use = Some(tool_use);
@@ -8492,50 +9284,15 @@ mod tests {
     #[test]
     fn agent_lite_cap_list_previews_bounds_serialized_bytes() {
         let session = AgentSession {
-            harness_version: CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId::from("agent-1"),
             workspace_id: WorkspaceId::from("ws-1"),
-            parent_agent_id: None,
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Builder".to_string(),
             name_explicitly_set: true,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
-            system_prompt: None,
-            specialist: None,
             status: AgentStatus::Active,
             is_active: true,
-            messages: vec![],
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
             created_at: "t0".to_string(),
             updated_at: "t1".to_string(),
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
+            ..Default::default()
         };
         let mut lite = AgentLite::from_session(
             session,
@@ -8566,6 +9323,33 @@ mod tests {
         );
     }
 
+    /// Per-agent `CoW` sandboxes are retired (protocol 16): neither a session
+    /// nor its `AgentLite` row emits a sandbox field on the wire.
+    #[test]
+    fn retired_sandbox_fields_are_not_emitted() {
+        let session = AgentSession {
+            id: AgentId::from("agent-1"),
+            workspace_id: WorkspaceId::from("ws-1"),
+            name: "Builder".to_string(),
+            name_explicitly_set: true,
+            status: AgentStatus::Active,
+            is_active: true,
+            created_at: "t0".to_string(),
+            updated_at: "t1".to_string(),
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&session).unwrap();
+        let lite = serde_json::to_string(&AgentLite::from_session(
+            session, 0, None, None, None, None, None,
+        ))
+        .unwrap();
+        for text in [&wire, &lite] {
+            for key in ["sandboxId", "sandboxPath", "sandboxBranch", "sandbox_path"] {
+                assert!(!text.contains(key), "{key} emitted: {text}");
+            }
+        }
+    }
+
     /// [`fit_agent_list_frame`] (intent-hq/intent#5531): a rows array that
     /// fits [`AGENT_LIST_FRAME_BUDGET_BYTES`] at the default preview cap is
     /// left untouched (`None`); one that overflows — the motivating shape,
@@ -8579,52 +9363,25 @@ mod tests {
     fn fit_agent_list_frame_tightens_previews_until_rows_fit() {
         let row = |i: usize| {
             let session = AgentSession {
-                harness_version: CURRENT_HARNESS_VERSION.to_string(),
-                harness_features: None,
                 id: AgentId::from(format!("agent-{i:0>36}").as_str()),
                 workspace_id: WorkspaceId::from("ws-1"),
                 parent_agent_id: Some(AgentId::from("agent-parent-0000-0000-0000-000000000000")),
-                backend_session_id: None,
                 acp_session_id: Some(format!("acp-{i:0>36}")),
                 name: "Delegated worker".to_string(),
-                name_explicitly_set: false,
                 model: Some("claude-sonnet-4-5-20250929".to_string()),
-                reasoning_effort: None,
-                effort_levels: None,
                 provider: Some("auggie".to_string()),
-                system_prompt: None,
                 specialist: Some("implementor".to_string()),
                 status: AgentStatus::Idle,
-                is_active: false,
-                messages: vec![],
-                stats: None,
                 task_note_id: Some(format!("task-{i:0>32}").into()),
-                skip_auto_commit: false,
                 completion_report: Some("r".repeat(AGENT_LIST_PREVIEW_BUDGET_BYTES * 2)),
                 completion_report_timestamp: Some("2026-09-21T05:00:00.000000000Z".to_string()),
-                attention_request_kind: None,
-                attention_request_reason: None,
-                attention_request_timestamp: None,
                 delegation_depth: Some(1),
-                initial_message: None,
-                context_references: None,
-                image_blocks: None,
-                file_blocks: None,
-                is_background: false,
                 metadata: Some(
                     json!({ "createdByAgentId": "agent-parent-0000-0000-0000-000000000000" }),
                 ),
-                stop_reason: None,
-                stop_reason_timestamp: None,
-                session_corrupted: false,
-                pending_delete_at: None,
-                retired_at: None,
-                notifications_muted: false,
                 created_at: "2026-09-21T04:00:00.000000000Z".to_string(),
                 updated_at: "2026-09-21T05:00:00.000000000Z".to_string(),
-                sandbox_id: None,
-                sandbox_path: None,
-                sandbox_branch: None,
+                ..Default::default()
             };
             let mut lite = AgentLite::from_session(
                 session,
@@ -8733,50 +9490,16 @@ mod tests {
     #[test]
     fn agent_lite_presence_sensitive_metadata_wire_shape() {
         let session = |metadata: Option<serde_json::Value>| AgentSession {
-            harness_version: CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId::from("agent-1"),
             workspace_id: WorkspaceId::from("ws-1"),
-            parent_agent_id: None,
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Builder".to_string(),
             name_explicitly_set: true,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
-            system_prompt: None,
-            specialist: None,
             status: AgentStatus::Active,
             is_active: true,
-            messages: vec![],
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
             metadata,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
             created_at: "t0".to_string(),
             updated_at: "t1".to_string(),
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
+            ..Default::default()
         };
         let project = |metadata: Option<serde_json::Value>| {
             let lite = AgentLite::from_session(session(metadata), 0, None, None, None, None, None);
@@ -8834,6 +9557,128 @@ mod tests {
     }
 
     #[test]
+    fn harness_guidance_version_sets_admit_exact_listed_versions() {
+        for version in REPOSITORY_GUIDANCE_HARNESS_VERSIONS {
+            assert!(harness_supports_repository_guidance(version), "{version}");
+        }
+        for version in REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS {
+            assert!(
+                harness_uses_repository_monitor_guidance(version),
+                "{version}"
+            );
+            assert!(REPOSITORY_GUIDANCE_HARNESS_VERSIONS.contains(version));
+        }
+        assert!(harness_supports_repository_guidance(
+            CURRENT_HARNESS_VERSION
+        ));
+        assert!(harness_uses_repository_monitor_guidance(
+            CURRENT_HARNESS_VERSION
+        ));
+        let first_monitor = REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS[0];
+        for version in REPOSITORY_GUIDANCE_HARNESS_VERSIONS
+            .iter()
+            .take_while(|v| **v != first_monitor)
+        {
+            assert!(
+                !harness_uses_repository_monitor_guidance(version),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_guidance_version_sets_reject_unknown_and_malformed_stamps() {
+        let after = harness_versions_after_current();
+        let malformed = [
+            "", "1.0", "2.9", "2.10", "3", "3.0.0", " 3.0", "3.0 ", "v3.0", "03.0", "unknown",
+        ];
+        for version in after.iter().map(String::as_str).chain(malformed) {
+            assert!(
+                !harness_supports_repository_guidance(version),
+                "{version:?}"
+            );
+            assert!(
+                !harness_uses_repository_monitor_guidance(version),
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_versions_after_are_next_minor_and_major() {
+        let after = |v: &str| harness_versions_after(v).map(|[a, b]| (a, b));
+        assert_eq!(after("3.3"), Some(("3.4".into(), "4.0".into())));
+        assert_eq!(after("3.9"), Some(("3.10".into(), "4.0".into())));
+        assert_eq!(after("12.0"), Some(("12.1".into(), "13.0".into())));
+        for malformed in ["", "3", "3.", ".3", "3.3.1", "v3.3", "3.x"] {
+            assert_eq!(after(malformed), None, "{malformed:?}");
+        }
+        assert_eq!(
+            harness_versions_after_current(),
+            harness_versions_after(NEWEST_HARNESS_VERSION).unwrap()
+        );
+        for version in harness_versions_after_current() {
+            assert!(!REPOSITORY_GUIDANCE_HARNESS_VERSIONS.contains(&version.as_str()));
+        }
+    }
+
+    /// Versions that already shipped with guidance keep it for life: sessions
+    /// stamped with them persist. These literals are history, not the
+    /// current version, so a bump only appends to the lists and never
+    /// edits this test; dropping an entry fails it.
+    #[test]
+    fn harness_guidance_never_drops_shipped_versions() {
+        for version in ["3.0", "3.1", "3.2", "3.3"] {
+            assert!(harness_supports_repository_guidance(version), "{version}");
+        }
+        for version in ["3.2", "3.3"] {
+            assert!(
+                harness_uses_repository_monitor_guidance(version),
+                "{version}"
+            );
+        }
+        for version in ["3.0", "3.1"] {
+            assert!(
+                !harness_uses_repository_monitor_guidance(version),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_version_set_const_helpers_compare_exactly() {
+        assert!(const_str_eq("3.3", "3.3"));
+        assert!(!const_str_eq("3.3", "3.30"));
+        assert!(!const_str_eq("3.3", "3.4"));
+        let newest: &[&str] = match STAGED_HARNESS_VERSION {
+            Some(staged) if NEWEST_HARNESS_VERSION == staged => {
+                &["2.9", CURRENT_HARNESS_VERSION, staged]
+            }
+            Some(staged) => &["2.9", staged, CURRENT_HARNESS_VERSION],
+            None => &["2.9", CURRENT_HARNESS_VERSION],
+        };
+        assert!(ends_with_current(newest));
+        assert!(!ends_with_current(&[]));
+        assert!(!ends_with_current(&[NEWEST_HARNESS_VERSION, "9.9"]));
+        if let Some(staged) = STAGED_HARNESS_VERSION {
+            assert!(
+                !ends_with_current(&["2.9", staged]),
+                "both current and staged must be present"
+            );
+        }
+        assert!(is_suffix_of(&["b", "c"], &["a", "b", "c"]));
+        assert!(is_suffix_of(&[], &["a"]));
+        assert!(!is_suffix_of(&["a", "b"], &["a", "b", "c"]));
+        assert!(!is_suffix_of(&["a", "b", "c", "d"], &["b", "c", "d"][..]));
+        for valid in ["3.3", "10.0", "3.10"] {
+            assert!(is_major_minor(valid), "{valid}");
+        }
+        for invalid in ["", "3", "3.", ".3", "3.3.1", "v3.3", "3.x", " 3.3"] {
+            assert!(!is_major_minor(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn harness_stamps_preserve_missing_and_saved_versions() {
         for stamp in [
             None,
@@ -8874,21 +9719,15 @@ mod tests {
     #[test]
     fn agent_session_camel_case_parity() {
         let session = AgentSession {
-            harness_version: CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: AgentId::from("agent-1"),
             workspace_id: WorkspaceId::from("ws-1"),
-            parent_agent_id: None,
             backend_session_id: Some(AgentId::from("backend-9")),
             acp_session_id: Some("acp-uuid".to_string()),
             name: "Builder".to_string(),
             name_explicitly_set: true,
             model: Some("opus".to_string()),
-            reasoning_effort: None,
             effort_levels: Some(vec!["low".to_string(), "high".to_string()]),
             provider: Some("auggie".to_string()),
-            system_prompt: None,
-            specialist: None,
             status: AgentStatus::Active,
             is_active: true,
             messages: vec![AgentMessage {
@@ -8902,32 +9741,9 @@ mod tests {
                 author: None,
                 created_at: "t0".to_string(),
             }],
-            stats: None,
-            task_note_id: None,
-            skip_auto_commit: false,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            is_background: false,
-            metadata: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
             created_at: "t0".to_string(),
             updated_at: "t1".to_string(),
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_value(&session).unwrap(),

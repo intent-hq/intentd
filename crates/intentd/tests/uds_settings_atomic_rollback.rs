@@ -7,7 +7,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -124,7 +124,7 @@ async fn mixed_batch_full_rollback_on_hook_failure() {
     let store = Store::open(&tmpdb.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
     let ws_root = common::hermetic_workspaces_root();
-    let services = Services::new(store.clone())
+    let services = Services::new_isolated(store.clone())
         .with_event_bus(bus.clone())
         .with_secret_store(Arc::new(InMemorySecretStore::default()))
         .with_workspaces_root(ws_root.path().to_path_buf());
@@ -260,7 +260,7 @@ async fn successful_mixed_batch_persists_all() {
     let store = Store::open(&tmpdb.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
     let ws_root = common::hermetic_workspaces_root();
-    let services = Services::new(store)
+    let services = Services::new_isolated(store)
         .with_event_bus(bus.clone())
         .with_secret_store(Arc::new(InMemorySecretStore::default()))
         .with_workspaces_root(ws_root.path().to_path_buf());
@@ -331,7 +331,7 @@ async fn single_key_failure_reverts() {
     let store = Store::open(&tmpdb.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
     let ws_root = common::hermetic_workspaces_root();
-    let services = Services::new(store)
+    let services = Services::new_isolated(store)
         .with_event_bus(bus.clone())
         .with_secret_store(Arc::new(InMemorySecretStore::default()))
         .with_workspaces_root(ws_root.path().to_path_buf());
@@ -392,7 +392,7 @@ async fn mixed_batch_with_sensitive_setting_full_rollback() {
     let store = Store::open(&tmpdb.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
     let ws_root = common::hermetic_workspaces_root();
-    let services = Services::new(store)
+    let services = Services::new_isolated(store)
         .with_event_bus(bus.clone())
         .with_secret_store(Arc::new(InMemorySecretStore::default()))
         .with_workspaces_root(ws_root.path().to_path_buf());
@@ -526,7 +526,7 @@ async fn gitlab_token_rollback_restores_device_grant_siblings() {
     let bus = EventBus::new(store.clone());
     let ws_root = common::hermetic_workspaces_root();
     let secrets = Arc::new(InMemorySecretStore::default());
-    let services = Services::new(store)
+    let services = Services::new_isolated(store)
         .with_event_bus(bus.clone())
         .with_secret_store(secrets.clone())
         .with_workspaces_root(ws_root.path().to_path_buf());
@@ -605,7 +605,7 @@ async fn db_read_error_during_capture_fails_batch() {
     let store = Store::open(&tmpdb.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
     let ws_root = common::hermetic_workspaces_root();
-    let services = Services::new(store.clone())
+    let services = Services::new_isolated(store.clone())
         .with_event_bus(bus.clone())
         .with_secret_store(Arc::new(InMemorySecretStore::default()))
         .with_workspaces_root(ws_root.path().to_path_buf());
@@ -641,7 +641,7 @@ async fn db_read_error_during_capture_fails_batch() {
         "settings.update",
         json!({ "changes": [
             { "path": "git.autoCommit", "value": false },
-            { "path": "workspace.cowIsolation", "value": true },
+            { "path": "mcp.enableUserServers", "value": false },
         ] }),
     )
     .await;
@@ -661,10 +661,10 @@ async fn db_read_error_during_capture_fails_batch() {
         &mut reader,
         3,
         "settings.get",
-        json!({ "path": "workspace.cowIsolation" }),
+        json!({ "path": "mcp.enableUserServers" }),
     )
     .await;
-    assert_eq!(v2["value"], true);
+    assert_eq!(v2["value"], false);
 
     // Close both DB pools to inject failures into subsequent get_setting calls
     store.write_pool().close().await;
@@ -678,7 +678,7 @@ async fn db_read_error_during_capture_fails_batch() {
         "settings.update",
         json!({ "changes": [
             { "path": "git.autoCommit", "value": true },
-            { "path": "workspace.cowIsolation", "value": false },
+            { "path": "mcp.enableUserServers", "value": true },
         ] }),
     )
     .await;
@@ -691,7 +691,7 @@ async fn db_read_error_during_capture_fails_batch() {
     let err = &resp["error"];
     let err_data = err["data"].as_str().unwrap_or("");
     assert!(
-        err_data.contains("git.autoCommit") || err_data.contains("workspace.cowIsolation"),
+        err_data.contains("git.autoCommit") || err_data.contains("mcp.enableUserServers"),
         "error should name the failing key in data field: {err}"
     );
     assert!(
@@ -711,9 +711,9 @@ async fn db_read_error_during_capture_fails_batch() {
         .await
         .expect("read git.autoCommit");
     let v2_after = store2
-        .get_setting("workspace.cowIsolation")
+        .get_setting("mcp.enableUserServers")
         .await
-        .expect("read workspace.cowIsolation");
+        .expect("read mcp.enableUserServers");
     assert_eq!(
         v1_after,
         Some("false".to_string()),
@@ -721,7 +721,7 @@ async fn db_read_error_during_capture_fails_batch() {
     );
     assert_eq!(
         v2_after,
-        Some("true".to_string()),
-        "workspace.cowIsolation should still be true (baseline)"
+        Some("false".to_string()),
+        "mcp.enableUserServers should still be false (baseline)"
     );
 }

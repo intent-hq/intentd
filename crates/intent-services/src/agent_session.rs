@@ -41,6 +41,7 @@ use crate::image_dimensions::{self, ProbeContext};
 use crate::repository_admission::lifecycle::physical_owner::{
     RepositoryCreationOwner, RepositoryPhysicalOwner,
 };
+use crate::stack_frame::boxed_await;
 use crate::{file_ops, token_usage, usage_stats, Services};
 
 /// Preserve live provider diagnostics without adding assistant content or
@@ -165,6 +166,21 @@ mod tests_meta;
 /// the error through the terminal-failure path, which emits the pair itself.
 pub(crate) const PROMPT_PRE_OUTPUT_TRANSPORT_PREFIX: &str =
     "session/prompt transport closed before output:";
+
+/// Prefix marking a prompt ended by a stale daemon cancel: it resolved
+/// `stopReason: "cancelled"` before any `session/update` or client request,
+/// on a turn-worker attempt that started shortly after the daemon wrote
+/// `session/cancel` for this agent (`AgentManager::stale_cancels`). Every daemon-initiated cancel aborts the
+/// turn worker (`interrupt_inner`) or drops the prompt future first
+/// (idle-timeout settle), so the worker never sees the cancel it asked for —
+/// but ACP cancels are notifications, and an adapter that applies one late
+/// (the Claude adapter processes cancels asynchronously) ends the NEXT
+/// prompt instead. [`Services::run_prompt_turn`] returns this for
+/// turn-worker turns, without the empty marker row or any terminal event, so
+/// the worker redrives the prompt once instead of leaving a silent idle
+/// agent.
+pub(crate) const PROMPT_SPURIOUS_CANCEL_PREFIX: &str =
+    "session/prompt cancelled before output without a daemon cancel:";
 
 /// Suffix appended to the wrapped idle-timeout error when the timed-out turn
 /// DID receive `session/update` traffic before going silent (`session/prompt
@@ -432,6 +448,9 @@ impl ThoughtLevelOption {
 /// order.
 struct Transcript {
     callback_routes: Arc<CallbackToolRoutes>,
+    /// Apply Cursor's tool-naming pass ([`intent_acp::session::apply_cursor_tool_names`])
+    /// to this turn's tool calls; set only for Cursor sessions.
+    cursor_tool_names: bool,
     /// Assistant `AgentMessage` id minted at turn start (the block-id prefix).
     message_id: String,
     blocks: Vec<Value>,
@@ -479,6 +498,9 @@ struct Transcript {
     /// Image references examined for the pending buffer (cap, see
     /// [`MAX_IMAGE_REFS_PER_BLOCK`]).
     media_refs_seen: usize,
+    /// Whether this turn's first provider output was already reported to
+    /// the shared quota cache (once per turn, off the per-chunk path).
+    provider_output_seen: bool,
 }
 
 /// Cap on Markdown image references examined per text block — bounds both
@@ -505,6 +527,7 @@ impl Transcript {
     fn new(message_id: String) -> Self {
         Self {
             callback_routes: Arc::default(),
+            cursor_tool_names: false,
             message_id,
             blocks: Vec::new(),
             text: String::new(),
@@ -520,11 +543,17 @@ impl Transcript {
             pending_media: BTreeMap::new(),
             media_scan_pos: 0,
             media_refs_seen: 0,
+            provider_output_seen: false,
         }
     }
 
     fn with_callback_routes(mut self, routes: Arc<CallbackToolRoutes>) -> Self {
         self.callback_routes = routes;
+        self
+    }
+
+    fn with_cursor_tool_names(mut self, enabled: bool) -> Self {
+        self.cursor_tool_names = enabled;
         self
     }
 
@@ -990,6 +1019,106 @@ impl Transcript {
     fn final_text_block_open(&self) -> bool {
         !self.text.is_empty() && !self.pending_thought
     }
+}
+
+/// One Intent chat message rebuilt from a provider's `session/load` replay
+/// (`agent.importSession`): `role` is `user` or `assistant`, `blocks` the
+/// content blocks, without ids (the read path stamps `{messageId}:{index}`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReplayedMessage {
+    pub(crate) role: &'static str,
+    pub(crate) blocks: Vec<Value>,
+}
+
+/// Rebuild the visible conversation from the notifications a `session/load`
+/// replayed, in order. `user_message_chunk` text opens (or extends) a user
+/// message; agent text, thoughts and tool calls accumulate into one
+/// assistant message per run, through the same [`Transcript`] a live turn
+/// uses, so imported blocks have the shape of native ones. Non-text user
+/// content, plans, modes, usage and notices are skipped.
+pub(crate) fn replay_to_messages(notes: &[IncomingNotification]) -> Vec<ReplayedMessage> {
+    fn strip_ids(mut blocks: Vec<Value>) -> Vec<Value> {
+        for block in &mut blocks {
+            if let Some(obj) = block.as_object_mut() {
+                obj.remove("id");
+            }
+        }
+        blocks
+    }
+    let mut out: Vec<ReplayedMessage> = Vec::new();
+    let mut user_text = String::new();
+    let mut assistant: Option<Transcript> = None;
+    let flush_user = |text: &mut String, out: &mut Vec<ReplayedMessage>| {
+        if !text.trim().is_empty() {
+            out.push(ReplayedMessage {
+                role: "user",
+                blocks: vec![json!({ "type": "text", "text": std::mem::take(text) })],
+            });
+        }
+        text.clear();
+    };
+    let flush_assistant = |t: &mut Option<Transcript>, out: &mut Vec<ReplayedMessage>| {
+        if let Some(t) = t.take() {
+            let blocks = strip_ids(t.into_blocks());
+            if !blocks.is_empty() {
+                out.push(ReplayedMessage {
+                    role: "assistant",
+                    blocks,
+                });
+            }
+        }
+    };
+    for note in notes {
+        if note.method != "session/update" {
+            continue;
+        }
+        let update = &note.params["update"];
+        if update["sessionUpdate"] == "user_message_chunk" {
+            flush_assistant(&mut assistant, &mut out);
+            if let Some(text) = update["content"]["text"].as_str() {
+                user_text.push_str(text);
+            }
+            continue;
+        }
+        let Some(mapped) = session::map_notification(note) else {
+            continue;
+        };
+        match mapped {
+            MappedUpdate::Chunk {
+                content,
+                text,
+                thought,
+            } => {
+                flush_user(&mut user_text, &mut out);
+                let t = assistant.get_or_insert_with(|| Transcript::new(String::new()));
+                match text {
+                    Some(text) => {
+                        t.push_chunk(&text, thought);
+                    }
+                    None => {
+                        t.push_block(content);
+                    }
+                }
+            }
+            MappedUpdate::ToolCall(mut call) => {
+                flush_user(&mut user_text, &mut out);
+                // A replay often carries the result only as `content`
+                // (no `rawOutput`): keep it as the tool's output.
+                if call.output.is_none() {
+                    call.output = update
+                        .get("content")
+                        .filter(|c| c.as_array().is_some_and(|a| !a.is_empty()))
+                        .cloned();
+                }
+                let t = assistant.get_or_insert_with(|| Transcript::new(String::new()));
+                t.record_tool(&call, Vec::new());
+            }
+            MappedUpdate::Usage(_) | MappedUpdate::Notice(_) => {}
+        }
+    }
+    flush_user(&mut user_text, &mut out);
+    flush_assistant(&mut assistant, &mut out);
+    out
 }
 
 /// The per-agent in-flight ("live") turn slot (CS-0 D5): the assistant message
@@ -1557,7 +1686,11 @@ pub(crate) fn agent_actor(agent_id: &AgentId) -> EventActor {
 /// The deprecated `providers.active` is deliberately NOT consulted — the
 /// boot migration ([`crate::settings::migrate_active_provider_setting`])
 /// carries a legacy value into `model.defaultProvider` once at startup.
-pub(crate) fn derived_default_provider(
+#[expect(
+    clippy::must_use_candidate,
+    reason = "internal doc-hidden feature API, not a public library API"
+)]
+pub fn derived_default_provider(
     settings: &intent_core::settings_file::SettingsFile,
 ) -> Option<String> {
     settings.model.default_provider.as_deref().and_then(|id| {
@@ -1589,7 +1722,7 @@ pub(crate) fn derived_default_provider(
 /// that may not be installed. Spawn-adjacent callers surface
 /// [`no_default_provider_error`] instead; stats-attribution callers (which
 /// pass `configured_default: None`) fall to their existing `"unknown"` tail.
-pub(crate) fn resolve_provider_id(
+pub fn resolve_provider_id(
     provider: Option<&str>,
     configured_default: Option<&str>,
 ) -> Option<String> {
@@ -1741,7 +1874,7 @@ pub(crate) fn no_default_provider_error(context: &str) -> Error {
 /// gracefully to today's opaque `Internal` error — the transient classifiers
 /// keep their broader match because their retry/fail-fast outcome is cheap
 /// to get wrong in comparison.
-fn is_acp_auth_required(e: &AcpError) -> bool {
+pub(crate) fn is_acp_auth_required(e: &AcpError) -> bool {
     match e {
         AcpError::Auth(_) => true,
         AcpError::Rpc(rpc) => {
@@ -1800,6 +1933,9 @@ fn map_acp_session_error(context: &str, e: &AcpError, provider_id: &str) -> Erro
 pub(crate) struct AuthOwner {
     selection: String,
     profile: Option<intent_acp::ProfileEnv>,
+    /// The selection may run with an overlay that could not be read: its
+    /// verdict is unknown, so nothing is demoted (never the bare Default).
+    unresolved: bool,
 }
 
 impl AuthOwner {
@@ -1808,10 +1944,14 @@ impl AuthOwner {
         Self {
             selection: provider_id.to_owned(),
             profile: None,
+            unresolved: false,
         }
     }
 
-    fn demote(&self) {
+    pub(crate) fn demote(&self) {
+        if self.unresolved {
+            return;
+        }
         match &self.profile {
             Some(profile) => crate::provider_auth::demote_profile_auth_verdict(profile),
             None => crate::provider_auth::demote_auth_verdict(&self.selection),
@@ -1820,20 +1960,34 @@ impl AuthOwner {
 }
 
 impl Services {
-    /// The [`AuthOwner`] of a resolved selection. A profile whose saved
-    /// settings cannot be read demotes nothing (and never the Default).
-    pub(crate) async fn auth_owner(&self, selection: &str) -> AuthOwner {
-        let profile = if crate::provider_profiles::is_qualified_ref(selection) {
-            Box::pin(self.resolve_profile_env(selection))
-                .await
-                .ok()
-                .flatten()
+    /// The [`AuthOwner`] of `agent_id`'s resolved selection. A profile (or
+    /// overridden Default) whose saved settings cannot be read demotes
+    /// nothing. Neither does a live process still running with earlier
+    /// settings (PROTOCOL §5.54 activation): its failure says nothing about
+    /// the saved account, which a newer process would use, nor about the
+    /// bare installation once overrides are cleared.
+    pub(crate) async fn auth_owner(&self, agent_id: &AgentId, selection: &str) -> AuthOwner {
+        let (profile, mut unresolved) = if crate::provider_profiles::may_have_overlay(selection) {
+            match Box::pin(self.resolve_profile_env(selection)).await {
+                Ok(profile) => (profile, false),
+                Err(_) => (None, true),
+            }
         } else {
-            None
+            (None, false)
         };
+        if let Some(live) = self
+            .profile_activation()
+            .live_fingerprint(agent_id, selection)
+        {
+            let saved = profile
+                .as_ref()
+                .map_or("", |p: &intent_acp::ProfileEnv| p.fingerprint());
+            unresolved |= live != saved;
+        }
         AuthOwner {
             selection: selection.to_owned(),
             profile,
+            unresolved,
         }
     }
 }
@@ -1842,7 +1996,7 @@ fn map_acp_session_error_for(context: &str, e: &AcpError, owner: &AuthOwner) -> 
     let provider_id = owner.selection.as_str();
     if is_acp_auth_required(e) {
         owner.demote();
-        return crate::host_execution::ai_authorization_error(
+        return crate::execution_call::ai_authorization_error(
             Error::InvalidParams(format!(
                 "{context}: {}",
                 crate::provider_auth::not_authenticated_message(provider_id)
@@ -2072,6 +2226,17 @@ impl Services {
     /// `media`): the workspace root (or the agent's sandbox path, `CoW`
     /// containment) plus the assets root, resolved ONCE per turn so the
     /// per-chunk probe does no store reads.
+    /// Whether the agent runs on the Cursor provider (one store read per
+    /// turn); gates Cursor's tool-naming pass.
+    async fn is_cursor_session(&self, agent_id: &AgentId) -> bool {
+        self.store
+            .get_agent_session_without_messages(agent_id)
+            .await
+            .ok()
+            .and_then(|session| session.provider)
+            .is_some_and(|p| intent_providers::base_provider_id(&p) == "cursor")
+    }
+
     async fn image_probe_context(
         &self,
         agent_id: &AgentId,
@@ -2079,7 +2244,13 @@ impl Services {
     ) -> ProbeContext {
         ProbeContext {
             workspace_id: workspace_id.0.clone(),
-            workspace_root: file_ops::resolve_root(&self.store, workspace_id, Some(agent_id)).await,
+            workspace_root: file_ops::resolve_root(
+                &self.store,
+                workspace_id,
+                Some(agent_id),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await,
             assets_root: self.assets_root.clone(),
         }
     }
@@ -2304,7 +2475,7 @@ impl Services {
     /// automatic turn on the user's behalf, so uncertainty must fall through
     /// to the observable idle path, never spin a turn on stale state.
     pub(crate) async fn truncation_redrive_eligible(&self, agent_id: &AgentId) -> bool {
-        let Ok(session) = self.store.get_agent_session(agent_id).await else {
+        let Ok(session) = self.store.get_agent_session_summary(agent_id).await else {
             return false;
         };
         if session.parent_agent_id.is_none() {
@@ -2883,7 +3054,7 @@ impl Services {
             Ok(true) => {
                 // Report what actually landed: a column a concurrent write
                 // set first keeps that writer's value.
-                let landed = match self.store.get_agent_session(&stored.id).await {
+                let landed = match self.store.get_agent_session_summary(&stored.id).await {
                     Ok(row) => row,
                     Err(e) => {
                         tracing::warn!(agent = %stored.id, error = %e, "re-read filled session failed");
@@ -3059,7 +3230,10 @@ impl Services {
         // workspace (the store's `set_acp_session_id` now requires it as a
         // defense-in-depth guard). This call is only reached after the caller
         // resolved this agent id inside a workspace-scoped path.
-        let stored = self.store.get_agent_session(agent_id).await?;
+        let stored = self
+            .store
+            .get_agent_session_without_messages(agent_id)
+            .await?;
         let workspace_id = stored.workspace_id.clone();
         // Resolve provider using the same precedence as spawn path (provider
         // field → configured default), then build provider-specific _meta.
@@ -3074,7 +3248,7 @@ impl Services {
         // Protocol shaping keys on the base; auth failures belong to the
         // selection (a profile never demotes the Default verdict).
         let provider_id = intent_providers::base_provider_id(&selection).to_owned();
-        let owner = self.auth_owner(&selection).await;
+        let owner = self.auth_owner(agent_id, &selection).await;
         let is_orchestrator = self
             .resolve_session_is_orchestrator(&provider_id, &stored)
             .await;
@@ -3159,50 +3333,6 @@ impl Services {
             query: opened.query,
             stored,
         })
-    }
-
-    /// Commit only a confirmed Antigravity candidate. A concurrent winner is
-    /// never used with this candidate's configuration or first-turn context.
-    pub(crate) async fn commit_antigravity_acp_session(
-        &self,
-        prepared: PreparedAcpSession,
-        expected_old: Option<&str>,
-    ) -> Result<AcpSessionOpened> {
-        let candidate = prepared.response.session_id.0.to_string();
-        if candidate.is_empty() {
-            return Err(Error::InvalidParams(
-                "Antigravity returned an empty session ID".into(),
-            ));
-        }
-        let canonical = self
-            .store
-            .replace_acp_session_id(
-                &prepared.stored.workspace_id,
-                &prepared.stored.id,
-                expected_old.unwrap_or(""),
-                &candidate,
-            )
-            .await?;
-        self.finish_antigravity_acp_session(prepared, expected_old, canonical)
-            .await
-    }
-
-    /// Finish the original Antigravity candidate after its one persistence
-    /// operation. A canonical loser is never paired with this candidate's config.
-    pub(crate) async fn finish_antigravity_acp_session(
-        &self,
-        prepared: PreparedAcpSession,
-        expected_old: Option<&str>,
-        canonical: String,
-    ) -> Result<AcpSessionOpened> {
-        if canonical != prepared.response.session_id.0.as_ref() {
-            return Err(Error::Conflict {
-                current: json!({"acpSessionId": canonical}),
-            });
-        }
-        Ok(self
-            .finish_created_acp_session(prepared, canonical, expected_old.is_some())
-            .await)
     }
 
     /// Open the first session with the ordinary write-once behavior when no
@@ -3314,8 +3444,12 @@ impl Services {
             .profile_process_fingerprint(&stored.id, &selection)
             .await
         {
-            self.bind_native_session_settings(&stored.workspace_id, &stored.id, &fingerprint)
-                .await;
+            // An unbound session already reads as the empty Default
+            // fingerprint, so a Default without overrides writes nothing.
+            if Self::native_session_binding_differs(stored, &fingerprint) {
+                self.bind_native_session_settings(&stored.workspace_id, &stored.id, &fingerprint)
+                    .await;
+            }
         }
     }
 
@@ -3382,13 +3516,14 @@ impl Services {
         cwd: impl Into<PathBuf>,
         mcp_servers: Vec<McpServer>,
     ) -> Result<Option<AcpSessionOpened>> {
+        // `prepare_acp_load` boxes its body; its own future is pointer-sized.
         let Some(prepared) = self
             .prepare_acp_load(conn, None, init, agent_id, cwd, mcp_servers)
             .await?
         else {
             return Ok(None);
         };
-        Ok(Some(self.finish_acp_load(prepared).await))
+        Ok(Some(boxed_await(|| self.finish_acp_load(prepared)).await))
     }
 
     pub(crate) async fn resume_repository_acp_session(
@@ -3401,7 +3536,7 @@ impl Services {
         creation: RepositoryCreationOwner,
     ) -> Result<Option<RepositorySessionOutcome<AcpSessionOpened>>> {
         let (conn, callbacks) = conn;
-        let stored = self.store.get_agent_session(agent_id).await?;
+        let stored = self.store.get_agent_session_summary(agent_id).await?;
         if let Some(session_id) = &stored.acp_session_id {
             if self
                 .store
@@ -3464,15 +3599,17 @@ impl Services {
         cwd: impl Into<PathBuf>,
         mcp_servers: Vec<McpServer>,
     ) -> Result<Option<PreparedAcpLoad>> {
-        self.prepare_acp_load_with_review(
-            conn,
-            callbacks,
-            init,
-            agent_id,
-            cwd.into(),
-            mcp_servers,
-            None,
-        )
+        boxed_await(|| {
+            self.prepare_acp_load_with_review(
+                conn,
+                callbacks,
+                init,
+                agent_id,
+                cwd.into(),
+                mcp_servers,
+                None,
+            )
+        })
         .await
     }
 
@@ -3493,17 +3630,19 @@ impl Services {
             &crate::repository_admission::lifecycle::native_allocation::NativeAllocation,
         )>,
     ) -> Result<Option<PreparedAcpLoad>> {
-        let stored = self.store.get_agent_session(agent_id).await?;
+        let stored =
+            boxed_await(|| self.store.get_agent_session_without_messages(agent_id)).await?;
         let workspace_id = stored.workspace_id.clone();
         let Some(acp_session_id) = stored.acp_session_id.clone() else {
             return Ok(None);
         };
         if review.is_none()
-            && self
-                .store
-                .get_review_context_enrollment(&workspace_id, agent_id, &acp_session_id)
-                .await?
-                .is_some()
+            && boxed_await(|| {
+                self.store
+                    .get_review_context_enrollment(&workspace_id, agent_id, &acp_session_id)
+            })
+            .await?
+            .is_some()
         {
             return Err(Error::Unsupported(
                 "Private native history requires original admission".into(),
@@ -3543,10 +3682,11 @@ impl Services {
         // id here may be a legacy default alias (`acp`/`augment`/`default`)
         // from a persisted row — an alias spawns the same default binary, so
         // it must not read as a provider change.
-        let (_, last_turn_provider) = self
-            .store
-            .get_agent_session_last_turn_model(&workspace_id, agent_id)
-            .await?;
+        let (_, last_turn_provider) = boxed_await(|| {
+            self.store
+                .get_agent_session_last_turn_model(&workspace_id, agent_id)
+        })
+        .await?;
         if let Some(owner) = last_turn_provider {
             // A profile reference is its own owner: a native session never
             // crosses profiles or a profile and Default (PROTOCOL §5.54).
@@ -3572,7 +3712,7 @@ impl Services {
         // opened under: after an edit takes effect (account or home may
         // differ) recreate with Intent history instead of loading it.
         if let Some(fingerprint) =
-            Box::pin(self.profile_process_fingerprint(agent_id, &provider_id)).await
+            boxed_await(|| self.profile_process_fingerprint(agent_id, &provider_id)).await
         {
             if !Self::native_session_bound_to(&stored, &fingerprint) {
                 tracing::info!(
@@ -3583,26 +3723,27 @@ impl Services {
                 return Ok(None);
             }
         }
-        let owner = self.auth_owner(&provider_id).await;
+        let owner = boxed_await(|| self.auth_owner(agent_id, &provider_id)).await;
         let provider_id = intent_providers::base_provider_id(&provider_id).to_owned();
         // Resume path: no `sessionTitle` — the durable thread already has its
         // title and `session/load` behavior must stay unchanged (monorepo#3151).
-        let is_orchestrator = self
-            .resolve_session_is_orchestrator(&provider_id, &stored)
-            .await;
+        let is_orchestrator =
+            boxed_await(|| self.resolve_session_is_orchestrator(&provider_id, &stored)).await;
         let meta = build_session_meta(
             &provider_id,
             stored.system_prompt.as_deref(),
             None,
             is_orchestrator,
         );
-        self.publish_status_event(
-            &workspace_id,
-            agent_id,
-            "session-load",
-            "Resuming session\u{2026}",
-            "info",
-        )
+        boxed_await(|| {
+            self.publish_status_event(
+                &workspace_id,
+                agent_id,
+                "session-load",
+                "Resuming session\u{2026}",
+                "info",
+            )
+        })
         .await;
         let opened = if let Some((bootstrap, native)) = review {
             let unavailable =
@@ -3616,33 +3757,27 @@ impl Services {
             bootstrap
                 .with_current(|| Ok(()))
                 .map_err(|_| unavailable())?;
-            let prepared = callbacks
-                .prepare_review_history(&acp_session_id, native.context().clone())
-                .await
-                .map_err(|_| unavailable())?;
+            let prepared = boxed_await(|| {
+                callbacks.prepare_review_history(&acp_session_id, native.context().clone())
+            })
+            .await
+            .map_err(|_| unavailable())?;
             let target = prepared
                 .load_target(cwd.clone(), mcp_servers.clone(), meta.clone())
                 .map_err(|_| unavailable())?;
-            let verified = bootstrap
-                .verify_history(prepared.messages())
+            let verified = boxed_await(|| bootstrap.verify_history(prepared.messages()))
                 .await
                 .map_err(|_| unavailable())?;
-            let admitted = verified
-                .admit(Arc::new(self.clone()))
+            let admitted = boxed_await(|| verified.admit(Arc::new(self.clone())))
                 .await
                 .map_err(|_| unavailable())?;
             admitted
                 .retain_native_context()
                 .map_err(|_| unavailable())?;
-            let opened = prepared
-                .load(
-                    callbacks,
-                    cwd,
-                    mcp_servers,
-                    meta,
-                    admitted.bind_load(target),
-                )
-                .await;
+            let opened = boxed_await(|| {
+                prepared.load(callbacks, cwd, mcp_servers, meta, admitted.bind_load(target))
+            })
+            .await;
             if let Ok(opened) = &opened {
                 if native.is_retired()
                     || !opened
@@ -3651,7 +3786,7 @@ impl Services {
                         .and_then(intent_acp::callback_registration::CallbackQuery::pending_review_monitoring)
                         .is_some_and(|receipt| receipt.matches_context(native.context()))
                 {
-                    native.join().await.map_err(|_| {
+                    boxed_await(|| native.join()).await.map_err(|_| {
                         Error::Internal("Private native retirement unconfirmed".into())
                     })?;
                     return Err(unavailable());
@@ -3659,11 +3794,10 @@ impl Services {
             }
             opened
         } else if let Some(callbacks) = callbacks {
-            callbacks
-                .load_session(&acp_session_id, cwd, mcp_servers, meta)
+            boxed_await(|| callbacks.load_session(&acp_session_id, cwd, mcp_servers, meta))
                 .await
         } else {
-            session::load_session(conn, &acp_session_id, cwd, mcp_servers, meta)
+            boxed_await(|| session::load_session(conn, &acp_session_id, cwd, mcp_servers, meta))
                 .await
                 .map(
                     |response| intent_acp::callback_registration::CallbackSession {
@@ -3674,12 +3808,14 @@ impl Services {
         }
         .map_err(|e| map_acp_session_error_for("session/load", &e, &owner))?;
         if provider_id == "codex" {
-            crate::codex_session_title::confirm(
-                conn,
-                &acp_session_id,
-                &stored.name,
-                std::time::Duration::from_secs(20),
-            )
+            boxed_await(|| {
+                crate::codex_session_title::confirm(
+                    conn,
+                    &acp_session_id,
+                    &stored.name,
+                    std::time::Duration::from_secs(20),
+                )
+            })
             .await
             .map_err(|e| map_acp_session_error_for("Codex title setup", &e, &owner))?;
         }
@@ -3812,6 +3948,7 @@ impl Services {
             prompt,
             turn_id,
             None,
+            false,
         )
         .await
     }
@@ -3830,6 +3967,7 @@ impl Services {
         prompt: crate::provider_images::PreparedPrompt,
         turn_id: Option<&str>,
         mut local: Option<LocalPromptInput<'_>>,
+        redrive_spurious_cancel: bool,
     ) -> Result<StopReason> {
         // The worker prepares this outbound copy before committing its
         // first-turn context. Persisted originals and local capture are untouched.
@@ -3846,7 +3984,8 @@ impl Services {
                     .map(|input| input.connection.callback_tool_routes())
                     .unwrap_or_default(),
             )
-            .with_probe_context(self.image_probe_context(agent_id, workspace_id).await);
+            .with_probe_context(self.image_probe_context(agent_id, workspace_id).await)
+            .with_cursor_tool_names(self.is_cursor_session(agent_id).await);
         // Turn wall-clock start, for the global usage-stats longest-run MAX.
         let turn_started = std::time::Instant::now();
         // Publish the in-flight turn so a `chat.subscribe` arriving mid-turn can
@@ -4302,8 +4441,39 @@ impl Services {
         // BEFORE the terminal emits below, so a redriven attempt never
         // flashes a failed turn at the FE. Any error after streamed content
         // keeps the existing terminal emit path unchanged.
+        // A remote agent's automatic switch (quota failover, or the timed
+        // return home) is unconfirmed until the node runs it: the node
+        // starts the agent asynchronously, so a start failure (a backup not
+        // signed in there, a failed checkout) surfaces as this first prompt
+        // failing before any output. Undo the switch and fail with what to
+        // do — never a silent redrive or a further failover
+        // (intent-hq/intent#8317).
+        let remote_switch_failed = match &result {
+            Err(e)
+                if !updates_applied
+                    && blocks.is_empty()
+                    && !matches!(e, AcpError::PromptIdleTimeout(_))
+                    && self.remote_switch_pending(agent_id) =>
+            {
+                self.fail_remote_failover(workspace_id, agent_id, &e.to_string())
+                    .await
+            }
+            _ => None,
+        };
         let pre_output_transport_failure = matches!(&result, Err(e) if transport_closed_error(e))
             && !updates_applied
+            && blocks.is_empty()
+            && remote_switch_failed.is_none();
+        // Stale-cancel classification (see [`PROMPT_SPURIOUS_CANCEL_PREFIX`]).
+        // `redrive_spurious_cancel` is set only when the turn worker took a
+        // fresh stale-cancel mark for this attempt. A client request
+        // (permission prompt, fs write, terminal) means the turn may have had
+        // side effects or a user decision, so it settles instead.
+        let spurious_cancel = redrive_spurious_cancel
+            && matches!(&result, Ok(StopReason::Cancelled))
+            && !closed
+            && !any_update_received
+            && conn.client_request_seq() == client_request_watermark
             && blocks.is_empty();
         // Idle-timeout classification (warn-and-continue): the turn went the
         // whole idle window with no `session/update` traffic. The partial
@@ -4324,6 +4494,7 @@ impl Services {
         // blocks (`ws.app.question.ask`) — computed BEFORE the append consumes
         // `blocks`, used for the pending-questions marker write below.
         let questions_persisted = crate::agent_ops::question_block_count_in(&blocks) > 0;
+        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
         // Proposal ids carried by this turn's lifted proposal-resource blocks
         // (both the registry/array path and the wrapped-echo path in
         // `record_tool` land as persisted blocks) — computed BEFORE the
@@ -4365,6 +4536,20 @@ impl Services {
                 )
                 .await;
         }
+        if spurious_cancel {
+            tracing::warn!(
+                agent = %agent_id,
+                "prompt resolved cancelled before any output right after a daemon cancel — handing it back to the worker for one redrive"
+            );
+            trace_stream_lifecycle(
+                Some(message_id.as_str()),
+                "message",
+                "spurious_cancel",
+                Some(turn_started.elapsed()),
+                block_count,
+                "redrive",
+            );
+        }
         // Record the silent tail for `agent.diagnostics`
         // (intent-hq/monorepo#2669). A pre-output transport failure is
         // excluded: the attempt is invisible (the worker may silently
@@ -4377,6 +4562,7 @@ impl Services {
         // insert leaves one stale u64, which the diagnostics read (it
         // iterates live sessions) never serves.
         if !pre_output_transport_failure
+            && !spurious_cancel
             && self.store.get_agent_session_summary(agent_id).await.is_ok()
         {
             self.record_turn_silent_tail(agent_id, silent_tail_ms);
@@ -4474,7 +4660,7 @@ impl Services {
             .ok()
             .map(|stop| serde_json::to_value(stop).unwrap_or(Value::Null))
             .filter(|v| !matches!(v.as_str(), Some("end_turn" | "stream_complete") | None));
-        if !blocks.is_empty() || abnormal_finish_reason.is_some() {
+        if !spurious_cancel && (!blocks.is_empty() || abnormal_finish_reason.is_some()) {
             let row_metadata = abnormal_finish_reason
                 .as_ref()
                 .map(|reason| json!({ "finishReason": reason }));
@@ -4557,6 +4743,12 @@ impl Services {
         if marker_moved {
             self.maybe_emit_display_status_changed(workspace_id).await;
         }
+        // Persisted secret-request cards (§5.56) put their requests in front
+        // of the user: surface them for the needs_attention derivation.
+        if message_persisted {
+            self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
+                .await;
+        }
         // Stored-on-write pending-proposals recording (PROTOCOL §5.5): a
         // proposal-bearing tail merges its `{ proposalId, messageId }`
         // entries into the session's ordered pending set (dedupe by id,
@@ -4593,8 +4785,12 @@ impl Services {
         // its predecessor via [`TurnBookkeeping`]) so a delayed task from
         // turn N can neither skew turn N+1's stats delta nor overwrite its
         // newer cumulative snapshot.
-        let run_completed = result.is_ok();
-        if turn_usage.is_some() || turn_cost.is_some() || run_completed {
+        // A stale-cancel attempt is not a completed run (the redrive is), but
+        // any usage the provider reported for it is still recorded —
+        // including a `_meta`-only bill (grok), which the task below resolves
+        // via `prompt_meta_turn_usage`, so `turn_meta` alone also schedules it.
+        let run_completed = result.is_ok() && !spurious_cancel;
+        if turn_usage.is_some() || turn_cost.is_some() || turn_meta.is_some() || run_completed {
             let services = self.clone();
             let agent_id_task = agent_id.clone();
             let workspace_id_task = workspace_id.clone();
@@ -4666,6 +4862,14 @@ impl Services {
                     chain.insert(agent_id.clone(), handle);
                 }
             }
+        }
+        // Stale daemon cancel: nothing was persisted and no terminal event
+        // fires — the turn worker redrives the prompt and that attempt closes
+        // the turn (see [`PROMPT_SPURIOUS_CANCEL_PREFIX`]).
+        if spurious_cancel {
+            return Err(Error::Internal(format!(
+                "{PROMPT_SPURIOUS_CANCEL_PREFIX} stopReason cancelled"
+            )));
         }
         // Post-output transient fetch failure (intent-hq/intent#5419): the
         // turn is about to fail terminally exactly as today (Error status,
@@ -4814,13 +5018,13 @@ impl Services {
                         derived_default_provider(&self.effective_settings()).as_deref(),
                     ) {
                         Some(provider_id) => {
-                            self.auth_owner(&provider_id).await.demote();
+                            self.auth_owner(agent_id, &provider_id).await.demote();
                             Some(provider_id)
                         }
                         None => None,
                     }
                     .map(|provider_id| {
-                        crate::host_execution::ai_authorization_error(
+                        crate::execution_call::ai_authorization_error(
                             Error::InvalidParams(format!(
                                 "session/prompt: {}",
                                 crate::provider_auth::not_authenticated_message(&provider_id)
@@ -4837,8 +5041,9 @@ impl Services {
             }
             _ => None,
         };
-        let prompt_actionable_error =
-            prompt_auth_error.or_else(|| result.as_ref().err().and_then(prompt_size_error));
+        let prompt_actionable_error = remote_switch_failed
+            .or(prompt_auth_error)
+            .or_else(|| result.as_ref().err().and_then(prompt_size_error));
         // Quota-exhaustion observation: resolved in the SAME pre-persist seam
         // as the auth mapping above, for the same reason — this is the last
         // place the structured `AcpError` still exists, before the final
@@ -4874,20 +5079,26 @@ impl Services {
         // redrives the same user message on the backup. Output this attempt
         // already persisted stays in the transcript. Only a worker-armed turn
         // can fail over, and the chain is bounded per user turn.
-        let quota_failover = prompt_quota_failure
-            && prompt_actionable_error.is_none()
-            && self
-                .try_quota_failover(
-                    workspace_id,
-                    agent_id,
-                    prompt_quota_provider.as_deref(),
-                    &result
-                        .as_ref()
-                        .err()
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                )
-                .await;
+        let quota_outcome = if prompt_quota_failure && prompt_actionable_error.is_none() {
+            self.try_quota_failover(
+                workspace_id,
+                agent_id,
+                prompt_quota_provider.as_deref(),
+                &result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+            )
+            .await
+        } else {
+            crate::quota_failover::QuotaFailoverOutcome::Terminal
+        };
+        let quota_failover = quota_outcome.switched();
+        // A remote agent whose backups cannot run on its machine fails with
+        // the actionable message instead of the raw quota error.
+        let prompt_actionable_error =
+            prompt_actionable_error.or_else(|| quota_outcome.into_refusal());
         if let Err(e) = &result {
             if !pre_output_transport_failure && !prompt_idle_timeout && !quota_failover {
                 let fallback = Error::Internal(format!("session/prompt failed: {e}"));
@@ -5050,8 +5261,8 @@ impl Services {
                 // without a follow-up read. The lookup is a single indexed row
                 // read per idle event; a store error is swallowed and the
                 // event still fires with the base payload.
-                if let Ok(session) = self.store.get_agent_session(agent_id).await {
-                    data["agentName"] = Value::String(session.name);
+                if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+                    data["agentName"] = Value::String(session.name.clone());
                     data["isBackground"] = Value::Bool(session.is_background);
                     // Mute hint: present only when true (absent ≠ false, like
                     // `workspaceArchived`) so notification clients stay quiet
@@ -5059,7 +5270,7 @@ impl Services {
                     if session.notifications_muted {
                         data["notificationsMuted"] = Value::Bool(true);
                     }
-                    if let Some(report) = session.completion_report {
+                    if let Some(report) = session.completion_report.clone() {
                         data["completionReport"] = Value::String(report.clone());
                         data["report"] = Value::String(report);
                     }
@@ -5075,7 +5286,10 @@ impl Services {
                 // (scheduled/running) background hooks is waiting, not
                 // stalled — stamp `waitingOnHooks` (omitted when none) so
                 // subscribers and the completion-watch wake can surface it.
-                self.annotate_waiting_on_hooks(agent_id, &mut data).await;
+                self.ports
+                    .runtime()
+                    .annotate_waiting_on_hooks(self, agent_id, &mut data)
+                    .await;
                 // Idle-visibility (unified external-wait, mirrors the hook
                 // stamp above): same `waitingOnPrMonitors` stamp for active
                 // PR monitors (omitted when none).
@@ -5456,7 +5670,8 @@ impl Services {
         let message_id = Uuid::now_v7().to_string();
         let mut transcript = Transcript::new(message_id.clone())
             .with_callback_routes(routes)
-            .with_probe_context(self.image_probe_context(agent_id, workspace_id).await);
+            .with_probe_context(self.image_probe_context(agent_id, workspace_id).await)
+            .with_cursor_tool_names(self.is_cursor_session(agent_id).await);
         // Live-turn slot + abort-safe guard, same contract as a prompt turn:
         // a `chat.subscribe` arriving mid-wake reconstructs the partial
         // message, and an abort (preempting prompt / stop) clears the slot.
@@ -5531,6 +5746,7 @@ impl Services {
         let block_count = blocks.len();
         let preview_text_blocks = text_block_strings(&blocks);
         let questions_persisted = crate::agent_ops::question_block_count_in(&blocks) > 0;
+        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
         // Same pre-append proposal-id scan as the prompt-turn persist
         // (PROTOCOL §5.5, pending proposals).
         let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
@@ -5609,6 +5825,11 @@ impl Services {
         // question-bearing tail moves the pending-questions derivation.
         if marker_moved {
             self.maybe_emit_display_status_changed(workspace_id).await;
+        }
+        // Same §5.56 surfacing as the prompt-turn persist.
+        if message_persisted {
+            self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
+                .await;
         }
         // Same stored-on-write pending-proposals recording as the prompt-turn
         // persist (PROTOCOL §5.5).
@@ -5828,13 +6049,13 @@ impl Services {
         if empty_wake_response {
             data["emptyWakeResponse"] = Value::Bool(true);
         }
-        if let Ok(session) = self.store.get_agent_session(agent_id).await {
-            data["agentName"] = Value::String(session.name);
+        if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+            data["agentName"] = Value::String(session.name.clone());
             data["isBackground"] = Value::Bool(session.is_background);
             if session.notifications_muted {
                 data["notificationsMuted"] = Value::Bool(true);
             }
-            if let Some(report) = session.completion_report {
+            if let Some(report) = session.completion_report.clone() {
                 data["completionReport"] = Value::String(report.clone());
                 data["report"] = Value::String(report);
             }
@@ -5845,7 +6066,10 @@ impl Services {
             Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
         // Idle-visibility: same `waitingOnHooks` stamp as the prompt-turn
         // idle (omitted when the agent owns no active hook).
-        self.annotate_waiting_on_hooks(agent_id, &mut data).await;
+        self.ports
+            .runtime()
+            .annotate_waiting_on_hooks(self, agent_id, &mut data)
+            .await;
         // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
         // stamp as the prompt-turn idle (omitted when the agent owns no
         // active monitor).
@@ -6285,17 +6509,32 @@ impl Services {
         workspace_id: &WorkspaceId,
         transcript: &mut Transcript,
     ) -> bool {
-        let Some(mapped) =
+        let Some(mut mapped) =
             session::map_notification_with_callback_routes(note, &transcript.callback_routes)
         else {
             return false;
         };
+        if transcript.cursor_tool_names {
+            if let MappedUpdate::ToolCall(call) = &mut mapped {
+                session::apply_cursor_tool_names(call);
+            }
+        }
         // A timed return home is announced at home's first output, ahead of
-        // it (PROTOCOL §5.54 backup failover).
+        // it, and the output proves the configuration's quota to every
+        // conversation (PROTOCOL §5.54 backup failover).
         if matches!(
             mapped,
             MappedUpdate::Chunk { .. } | MappedUpdate::ToolCall(_)
         ) {
+            if !transcript.provider_output_seen {
+                transcript.provider_output_seen = true;
+                self.note_provider_working(agent_id);
+            }
+            // A remote agent's pending quota failover is confirmed (and
+            // announced) by its first output on the backup; so is a switch
+            // its user made, once the run producing it is the switched one.
+            self.confirm_remote_model_switch(agent_id);
+            Box::pin(self.complete_remote_failover(workspace_id, agent_id)).await;
             Box::pin(self.announce_provider_return_if_pending(workspace_id, agent_id)).await;
         }
         let message_id = transcript.message_id.clone();
@@ -6701,14 +6940,14 @@ impl Services {
         if event_type == AGENT_FAILED
             && (data.get("parentAgentId").is_none() || data.get("agentName").is_none())
         {
-            if let Ok(session) = self.store.get_agent_session(agent_id).await {
+            if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
                 if let Some(map) = data.as_object_mut() {
-                    if let Some(parent) = session.parent_agent_id {
+                    if let Some(parent) = session.parent_agent_id.clone() {
                         map.entry("parentAgentId".to_string())
                             .or_insert(Value::String(parent.0));
                     }
                     map.entry("agentName".to_string())
-                        .or_insert(Value::String(session.name));
+                        .or_insert(Value::String(session.name.clone()));
                 }
             }
         }

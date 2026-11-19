@@ -17,15 +17,19 @@ use serde_json::{json, Value};
 use crate::tool_restrictions::get_tool_denylist_for_agent_type;
 
 pub(crate) mod bindings;
+mod call_ledger;
+mod compact_reference;
 mod dispatch;
 pub mod private_results;
 pub mod repository_guidance;
 pub mod request_context;
 mod tools;
+pub mod workspace_api_docs;
 
 use private_results::DeliveryResponse;
 use repository_guidance::{BridgeResponse, GuidanceBinding, RepositoryGuidanceSource};
 use request_context::{CapturedRequestContext, McpRequestContext};
+use workspace_api_docs::{WorkspaceApiDocs, WorkspaceApiDocsInputs, WorkspaceApiDocsV1};
 
 pub(crate) use tools::ToolDef;
 pub use tools::{
@@ -49,19 +53,26 @@ pub use bindings::app::proposal::{
 // `intent-services` reuses this so question detection cannot drift from what
 // `ws.app.question.ask` emits.
 pub use bindings::app::question::QUESTION_RESOURCE_MIME_TYPE;
+pub use bindings::secret::SECRET_REQUEST_RESOURCE_MIME_TYPE;
 
 // Hook-scheduler seam: the background hook runner in `intent-services`
 // evaluates agent scripts with the same `ws.*` prelude + host dispatch the
 // `workspace_api` tool installs, so the two environments cannot drift.
 pub use bindings::prelude_for_bridge as bindings_prelude_for_bridge;
 pub use bindings::prelude_for_workspace as bindings_prelude_for_workspace;
-pub use dispatch::make_workspace_host_for_bridge;
+/// The `ws.script.<method>` binding dispatch, for the backend's handling of a
+/// remote agent's forwarded script calls.
+pub use bindings::script::dispatch as dispatch_script_method;
+pub use dispatch::{default_workspace_api_timeout, make_workspace_host_for_bridge};
 
 /// Protocol version advertised on `initialize` (matches the TS server).
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// The agent→BE MCP server: a fixed workspace context, the shared service
 /// surface, and the set of tool names denied for this agent's type.
+// Each bool is an independent spawn-time capture (chief-ness, sub-agent,
+// compact descriptions, plain folder), not a state machine.
+#[expect(clippy::struct_excessive_bools)]
 pub struct WorkspaceMcpServer {
     api: Arc<dyn WorkspaceApi>,
     workspace_id: WorkspaceId,
@@ -98,6 +109,14 @@ pub struct WorkspaceMcpServer {
     /// docs. Only specialists that carry options appear; empty — the default
     /// — leaves the description byte-identical.
     specialist_model_options: Vec<tools::SpecialistModelOptions>,
+    /// Remote-placement discovery for the `ws.agent.create` docs, captured
+    /// at bridge creation: present only when the daemon has a configured
+    /// execution node, so the default description stays byte-identical.
+    remote_placement_help: Option<String>,
+    /// Whether to install `ws.agent.machineModels` when this server's API
+    /// does not itself serve `remoteMachines.models`: a remote agent's
+    /// machine forwards the call to its backend. Defaults to `false`.
+    machine_models: bool,
     /// Whether this server front-doors a sub-agent (a session with a
     /// `parent_agent_id` or `is_background`), captured once at bridge
     /// creation like `agent_features`. Sub-agents don't own a user-facing
@@ -113,10 +132,54 @@ pub struct WorkspaceMcpServer {
     /// every non-flagged provider keeps today's full description
     /// byte-identical.
     compact_tool_descriptions: bool,
+    /// Whether this server front-doors a plain-folder workspace
+    /// (`Workspace.plainFolder`, §5.1), captured at bridge creation. Its
+    /// `workspace_api` description leaves out the git and forge surfaces
+    /// (`ws.git.*`, `ws.pr.*`, `ws.mr.*`, `ws.workspace.proposeSibling`);
+    /// dispatch and `ws.help` read the persisted flag themselves. Defaults
+    /// to `false`, which keeps every description byte-identical.
+    plain_folder: bool,
+    /// The session's harness-versioned `workspace_api` text surfaces.
+    /// Defaults to [`workspace_api_docs::WORKSPACE_API_DOCS_V1`].
+    workspace_api_docs: &'static dyn WorkspaceApiDocs,
     /// Optional trusted producer; disabled for all existing construction paths.
     repository_guidance: Option<GuidanceBinding>,
     /// Original endpoint context; no runtime construction path installs it yet.
     request_context: Option<Arc<dyn McpRequestContext>>,
+    /// Sees every `host({method, args})` frame before the local dispatch;
+    /// `None` (every head-side bridge) dispatches all frames locally.
+    frame_router: Option<Arc<dyn HostFrameRouter>>,
+}
+
+/// Decides, per `host({method, args})` frame, whether the bridge handles it
+/// itself. A remote agent's node uses it to forward control-plane calls to
+/// head and refuse the namespaces a node cannot serve.
+pub trait HostFrameRouter: Send + Sync {
+    /// The frame's result when the router handles it; `None` dispatches the
+    /// frame to the bridge's `WorkspaceApi` as usual.
+    fn route(
+        &self,
+        method: &str,
+        args: &Value,
+    ) -> Option<intent_core::BoxFuture<'static, std::result::Result<Value, String>>>;
+
+    /// Whether [`Self::publish_attachments`] takes the cards a
+    /// `workspace_api` call produced, for a bridge with no turn-attachment
+    /// registry of its own (a remote agent's node, whose transcript is on
+    /// head).
+    fn publishes_attachments(&self) -> bool {
+        false
+    }
+
+    /// Publish one `workspace_api` call's cards as one batch, before the
+    /// call answers the provider. Best effort: the cards are already in the
+    /// tool output.
+    fn publish_attachments(
+        &self,
+        _batch: Vec<intent_core::TurnAttachment>,
+    ) -> intent_core::BoxFuture<'static, ()> {
+        Box::pin(async {})
+    }
 }
 
 impl WorkspaceMcpServer {
@@ -135,10 +198,15 @@ impl WorkspaceMcpServer {
             turn_attachments: None,
             agent_features: AgentFeaturesSettings::default(),
             specialist_model_options: Vec::new(),
+            remote_placement_help: None,
+            machine_models: false,
             is_sub_agent: false,
             compact_tool_descriptions: false,
+            plain_folder: false,
+            workspace_api_docs: &workspace_api_docs::WORKSPACE_API_DOCS_V1,
             repository_guidance: None,
             request_context: None,
+            frame_router: None,
         }
     }
 
@@ -183,6 +251,14 @@ impl WorkspaceMcpServer {
     #[must_use]
     pub fn with_request_context(mut self, context: Arc<dyn McpRequestContext>) -> Self {
         self.request_context = Some(context);
+        self
+    }
+
+    /// Route `host` frames through `router` before the local dispatch (the
+    /// remote node's wiring point).
+    #[must_use]
+    pub fn with_frame_router(mut self, router: Arc<dyn HostFrameRouter>) -> Self {
+        self.frame_router = Some(router);
         self
     }
 
@@ -252,6 +328,24 @@ impl WorkspaceMcpServer {
         self
     }
 
+    /// Set the remote-placement discovery text appended to the
+    /// `ws.agent.create` docs (the spawn-time wiring point). `None` — no
+    /// configured execution node — keeps the default description.
+    #[must_use]
+    pub fn with_remote_placement_help(mut self, help: Option<String>) -> Self {
+        self.remote_placement_help = help;
+        self
+    }
+
+    /// Install `ws.agent.machineModels` even though this server's API does
+    /// not serve `remoteMachines.models` itself (a remote agent's machine,
+    /// whose `ws.agent.*` calls its backend answers).
+    #[must_use]
+    pub fn with_machine_models(mut self, machine_models: bool) -> Self {
+        self.machine_models = machine_models;
+        self
+    }
+
     /// Mark this bridge as serving a sub-agent (the spawn-time wiring point —
     /// derived once at bridge creation from the session:
     /// `parent_agent_id.is_some() || is_background`). Sub-agent bridges prune
@@ -274,19 +368,81 @@ impl WorkspaceMcpServer {
         self
     }
 
+    /// Mark this bridge as serving a plain-folder workspace (the spawn-time
+    /// wiring point, read from the persisted `Workspace.plainFolder`): the
+    /// `workspace_api` description in every variant (full, compact,
+    /// condensed) leaves out the git and forge surfaces.
+    #[must_use]
+    pub fn with_plain_folder(mut self, plain_folder: bool) -> Self {
+        self.plain_folder = plain_folder;
+        self
+    }
+
+    /// Render the `workspace_api` text surfaces with `docs`, the session's
+    /// harness version's (the spawn-time wiring point).
+    #[must_use]
+    pub fn with_workspace_api_docs(mut self, docs: &'static dyn WorkspaceApiDocs) -> Self {
+        self.workspace_api_docs = docs;
+        self
+    }
+
+    /// Whether the prelude installs `ws.agent.machineModels`: set on a
+    /// remote machine whose head serves it, or the backend serves
+    /// `remoteMachines.models` itself.
+    pub(crate) fn installs_machine_models(&self) -> bool {
+        self.machine_models || self.api.remote_machines_capability()
+    }
+
+    /// This bridge's captured spawn state, rendered by a docs version.
+    fn render_docs<T>(&self, render: impl FnOnce(&WorkspaceApiDocsInputs<'_>) -> T) -> T {
+        let features = self.effective_agent_features();
+        render(&WorkspaceApiDocsInputs {
+            is_chief: self.is_chief,
+            features: &features,
+            model_options: &self.specialist_model_options,
+            is_sub_agent: self.is_sub_agent,
+            plain_folder: self.plain_folder,
+            remote_placement_help: self.remote_placement_help.as_deref(),
+            truncating_provider: self.compact_tool_descriptions,
+            capability_methods: if self.installs_machine_models() {
+                &["agent.machineModels"]
+            } else {
+                &[]
+            },
+        })
+    }
+
     /// The fully assembled `workspace_api` description for THIS bridge —
     /// chief-ness, effective `[agentFeatures]` gating (sub-agent question
     /// gate folded in), and specialist model options all applied — exactly
-    /// what a non-truncating provider's `tools/list` serves.
+    /// what a non-truncating provider's `tools/list` serves on harness 1.0
+    /// through 3.9.
     #[must_use]
     pub fn full_workspace_api_description(&self) -> String {
-        tools::workspace_api_description_with_model_options(
-            self.is_chief,
-            &self.effective_agent_features(),
-            &self.specialist_model_options,
-            self.is_sub_agent,
-        )
-        .into_owned()
+        self.render_docs(WorkspaceApiDocsV1::full)
+    }
+
+    /// The `workspace_api` description `tools/list` serves on THIS bridge:
+    /// the compact variant for a provider that truncates tool descriptions,
+    /// else [`Self::full_workspace_api_description`].
+    #[must_use]
+    pub fn workspace_api_tool_description(&self) -> String {
+        self.render_docs(|inputs| self.workspace_api_docs.tool_description(inputs))
+    }
+
+    /// The `workspace_api` reference the session's system prompt carries,
+    /// as this bridge's docs version renders it; `None` when the tool
+    /// description carries everything.
+    #[must_use]
+    pub fn workspace_api_prompt_reference(&self) -> Option<String> {
+        self.render_docs(|inputs| self.workspace_api_docs.prompt_reference(inputs))
+    }
+
+    /// The remote-placement text this bridge's `ws.agent` docs carry, if
+    /// any: the machine list a prompt breakdown reports as its own section.
+    #[must_use]
+    pub fn remote_placement_help(&self) -> Option<&str> {
+        self.remote_placement_help.as_deref()
     }
 
     /// The condensed `workspace_api` reference for THIS bridge — the same
@@ -295,21 +451,19 @@ impl WorkspaceMcpServer {
     /// its first summary sentence and continuation lines dropped (full docs
     /// stay reachable via `ws.help()`). Used by the spawn path to append the
     /// reference to the system prompt when `tools/list` serves the compact
-    /// variant.
+    /// variant, on harness 1.0 through 3.9.
     #[must_use]
     pub fn condensed_workspace_api_description(&self) -> String {
-        tools::condensed_workspace_api_description(
-            self.is_chief,
-            &self.effective_agent_features(),
-            &self.specialist_model_options,
-        )
+        self.render_docs(WorkspaceApiDocsV1::condensed)
     }
 
     /// Override the wall-clock budget for one `workspace_api` invocation
     /// (testing) — compresses the 30s production default so timeout-path
-    /// tests finish in milliseconds.
-    #[cfg(test)]
-    pub(crate) fn with_workspace_api_timeout(mut self, timeout: Duration) -> Self {
+    /// tests finish in milliseconds, or widens it for load-bound controls in
+    /// other crates (the dev-only `test-hooks` feature).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_workspace_api_timeout(mut self, timeout: Duration) -> Self {
         self.workspace_api_timeout = timeout;
         self
     }
@@ -318,7 +472,10 @@ impl WorkspaceMcpServer {
     /// (30s default, `INTENTD_WORKSPACE_API_TIMEOUT_MS` override, or the
     /// builder override above). The bridge derives its dispatch watchdog
     /// deadline from this so the two budgets can never cross (monorepo#2709).
-    pub(crate) fn workspace_api_timeout(&self) -> Duration {
+    /// Public so other crates' load-bound controls can prove which budget the
+    /// server they actually serve carries.
+    #[must_use]
+    pub fn workspace_api_timeout(&self) -> Duration {
         self.workspace_api_timeout
     }
 
@@ -336,11 +493,7 @@ impl WorkspaceMcpServer {
     /// so a raw `host({...})` frame gets the explicit top-level-only
     /// redirect error rather than a misleading "disabled in settings".
     fn effective_agent_features(&self) -> AgentFeaturesSettings {
-        let mut features = self.agent_features.clone();
-        if self.is_sub_agent {
-            features.structured_questions = false;
-        }
-        features
+        effective_agent_features(&self.agent_features, self.is_sub_agent, self.is_chief)
     }
 
     /// Names exposed to this caller, for provider-native policy configuration.
@@ -458,14 +611,7 @@ impl WorkspaceMcpServer {
                 // the condensed reference rides the system prompt
                 // (`condensed_workspace_api_description`).
                 let description = if t.name == "workspace_api" {
-                    if self.compact_tool_descriptions {
-                        tools::compact_workspace_api_description(
-                            self.is_chief,
-                            &self.effective_agent_features(),
-                        )
-                    } else {
-                        self.full_workspace_api_description()
-                    }
+                    self.workspace_api_tool_description()
                 } else {
                     t.description.to_string()
                 };
@@ -524,4 +670,24 @@ fn ok(id: &Value, result: Value) -> Value {
 
 fn err(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// A bridge's `[agentFeatures]` with its sub-agent and Assistant gates
+/// folded in.
+pub(crate) fn effective_agent_features(
+    configured: &AgentFeaturesSettings,
+    is_sub_agent: bool,
+    is_chief: bool,
+) -> AgentFeaturesSettings {
+    let mut features = configured.clone();
+    if is_sub_agent {
+        features.structured_questions = false;
+        features.secret_requests = false;
+    }
+    // Secret requests (PROTOCOL §5.56) are usable only through
+    // `ws.host.exec`, which the chief description never advertises.
+    if !features.host_exec || is_chief {
+        features.secret_requests = false;
+    }
+    features
 }

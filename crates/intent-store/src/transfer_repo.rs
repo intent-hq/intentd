@@ -29,7 +29,7 @@ use crate::Store;
 ///    predicate, or to [`TRANSFER_EXCLUDED_TABLES`] with a rationale.
 /// 2. Does any column hold machine-local values (absolute paths, client ids,
 ///    daemon-local ids)? If so, add an import-side transformation in
-///    `intent-services/src/transfer_import.rs` (see its path/ID rewriting).
+///    `intent-svc-transfer/src/transfer_import.rs` (see its path/ID rewriting).
 /// 3. Is there matching non-DB state? Assets dir and git bundle ride the
 ///    archive separately (`transfer_export.rs` / `transfer_git.rs`); runtime
 ///    state (hooks, PR monitors, agent queues) is rehydrated from these rows
@@ -46,6 +46,13 @@ pub const TRANSFER_TABLES: &[(&str, &str)] = &[
     ("note_version", "workspace_id = ?1"),
     ("note_line_attribution", "workspace_id = ?1"),
     ("comment", "workspace_id = ?1"),
+    // Historical human identity is immutable attribution, not a grant or a
+    // principal FK. Import clears the private retry principal to avoid rebinding.
+    ("discussion_conversation", "workspace_id = ?1"),
+    ("workspace_discussion_conversation", "workspace_id = ?1"),
+    ("discussion_participant", "workspace_id = ?1"),
+    ("workspace_discussion_message", "workspace_id = ?1"),
+    ("discussion_reaction", "workspace_id = ?1"),
     ("draft", "workspace_id = ?1"),
     ("agent_session", "workspace_id = ?1"),
     // Ownership must precede queue restoration; history is imported separately
@@ -70,7 +77,7 @@ pub const TRANSFER_TABLES: &[(&str, &str)] = &[
     ),
     (
         "agent_queue",
-        "agent_id IN (SELECT id FROM agent_session WHERE workspace_id = ?1) AND NOT EXISTS (SELECT 1 FROM agent_queue_admission d WHERE d.id=agent_queue.id AND d.phase='completed')",
+        "agent_id IN (SELECT id FROM agent_session WHERE workspace_id = ?1) AND NOT EXISTS (SELECT 1 FROM agent_queue_admission d WHERE d.id=agent_queue.id AND d.phase='completed') AND NOT EXISTS (SELECT 1 FROM json_tree(payload) ref WHERE ref.key='discussionMessageId')",
     ),
     ("interrupted_agent", "workspace_id = ?1"),
     ("agent_flipped_completion", "workspace_id = ?1"),
@@ -84,7 +91,6 @@ pub const TRANSFER_TABLES: &[(&str, &str)] = &[
     ("pr_monitor", "workspace_id = ?1"),
     ("script", "workspace_id = ?1"),
     ("task_agent_link", "workspace_id = ?1"),
-    ("sandbox", "workspace_id = ?1"),
     ("tracked_changes", "workspace_id = ?1"),
     ("diffs", "workspace_id = ?1"),
     ("workspace_metrics", "workspace_id = ?1"),
@@ -112,6 +118,9 @@ pub const TRANSFER_TABLES: &[(&str, &str)] = &[
 /// new table cannot silently skip the transfer decision.
 #[cfg(test)]
 pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
+    ("discussion_agent_grant", "local explicit addressing authority is never restored on import"),
+    ("discussion_agent_activity", "local invocation receipts are not restored on import"),
+    ("discussion_agent_delivery", "pending addressed messages must not replay on a destination"),
     ("pull_request_workspace_candidate", "write-only trigger funnel; its BEFORE INSERT trigger ignores every row, so it never holds data"),
     ("review_context_private_family", "installation-private denial history; never imported or transferred"),
     ("review_context_enrollment", "installation-private native family; never imported or transferred"),
@@ -169,6 +178,64 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
         "checkpoint metadata and replay receipts bind source-head assignments to immutable \
          hub refs, manifests and blobs not carried by the workspace archive; importing these \
          rows alone would create dangling recovery pointers and cannot transfer ownership",
+    ),
+    (
+        "remote_agent",
+        "binds agents to a source-head node lease; the target head has its own node and lease, \
+         and an imported agent does not run on the source head's node",
+    ),
+    (
+        "workspace_home",
+        "the machine (exposed machine or cloud entry of this daemon) holding the workspace's \
+         home checkout on an orchestrator; the target daemon has neither, so the workspace \
+         gets a home of its own there",
+    ),
+    (
+        "home_move",
+        "a move in progress of the workspace's home between this daemon's own machines; the \
+         target head has neither the machines nor the home",
+    ),
+    (
+        "home_stop",
+        "pending home stops this head owes one of its own machines (stop ids, orphan ref \
+         names); the target head has neither the machine nor the home, so it could neither \
+         send nor receive them",
+    ),
+    (
+        "home_rebuild",
+        "a rebuild pending for a cloud home this daemon deleted (its own home ids); the \
+         target head has neither the cloud entry's sandbox nor the home",
+    ),
+    (
+        "remote_final_stop",
+        "pending final stops this head owes a machine under its own lease (stop ids, a local \
+         repository path); the target head has no such lease, so it could neither send nor \
+         receive them",
+    ),
+    (
+        "executor_credential",
+        "credentials this machine minted for backends are daemon-wide execution authority \
+         bound to this installation's owner, not workspace state; a target must mint its own",
+    ),
+    (
+        "node_invite",
+        "node invites this machine minted are its owner's consent to lend it to a backend; \
+         they follow the executor credentials they mint, which never transfer",
+    ),
+    (
+        "executor_binding",
+        "per-credential link bindings and generations of this machine's executor credentials; \
+         they follow the credentials, which never transfer",
+    ),
+    (
+        "cloud_machine_provider",
+        "this backend's cloud machine provider settings; its API key is in this backend's \
+         secret store, and its sandboxes are this backend's machines",
+    ),
+    (
+        "exposed_machine",
+        "machines exposed to this backend: routes, pins and credentials minted for this \
+         backend's head id; the target is a different backend and holds no such credential",
     ),
     (
         "client",
@@ -323,8 +390,12 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
 impl Store {
     /// Per-table row count + approximate serialized byte size for one
     /// workspace, over [`TRANSFER_TABLES`]. `approx_bytes` sums
-    /// `LENGTH(CAST(col AS BLOB))` across every column of every scoped row —
+    /// `OCTET_LENGTH(col)` across every column of every scoped row —
     /// an estimate of the payload carried by an export, not on-disk size.
+    /// `OCTET_LENGTH` on a bare column reads the length from the record
+    /// header, so values spilled to overflow pages are never loaded; the
+    /// former `LENGTH(CAST(col AS BLOB))` loaded every value and made a plan
+    /// read roughly the whole export (intent-hq/intent#9144).
     /// Read-only. Tables with zero rows are still listed (count 0), so the
     /// manifest shape is stable across workspaces.
     ///
@@ -337,6 +408,83 @@ impl Store {
     /// # Errors
     ///
     /// Returns `Error::Internal` if either aggregate query fails.
+    pub async fn transfer_table_stats(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<TransferTableStat>> {
+        dispatch!(self, backend => backend.transfer_table_stats(workspace_id).await)
+    }
+
+    /// Export every [`TRANSFER_TABLES`] row for one workspace as JSON objects
+    /// (`column name → value`), in table order. Values map `SQLite` storage
+    /// classes to JSON: NULL → `null`, INTEGER → number, REAL → number,
+    /// TEXT → string, BLOB → `{ "$base64": "<bytes>" }`. This is the row
+    /// payload the export archive writes to `rows/<table>.jsonl` and
+    /// [`Store::transfer_import_rows`] round-trips on the target.
+    ///
+    /// Every table is read inside ONE deferred read transaction on a single
+    /// read-pool connection, so the whole export observes a single WAL
+    /// snapshot: a write committing mid-export can no longer land a `note`
+    /// row and a `note_version` snapshot from different revisions in the
+    /// same archive (intent-hq/intent#4876). Readers never block the writer
+    /// in WAL mode, so concurrent writes still proceed; the cost is that a
+    /// checkpoint cannot advance past this snapshot while it is held, so the
+    /// WAL can grow for the duration of a large export under sustained
+    /// writes (one-shot RPC, reclaimed at the next checkpoint after commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn transfer_export_rows(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<(String, Vec<serde_json::Value>)>> {
+        dispatch!(self, backend => backend.transfer_export_rows(workspace_id).await)
+    }
+
+    /// Read retained monitor envelopes for transfer preflight, without changing
+    /// agents or creating an export. This is not the authoritative archive
+    /// snapshot; the caller must also check its final `transfer_export_rows`.
+    ///
+    /// # Errors
+    /// Returns an error if the read snapshot or row decoding fails.
+    pub async fn transfer_monitor_rows(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Vec<(String, Vec<serde_json::Value>)>> {
+        dispatch!(self, backend => backend.transfer_monitor_rows(workspace_id).await)
+    }
+
+    /// Insert transformed transfer rows into their tables inside ONE
+    /// transaction — the atomic heart of `workspace.import.commit`. `rows`
+    /// entries must name [`TRANSFER_TABLES`] members (anything else —
+    /// including `event` — is rejected before any write) and are inserted in
+    /// canonical [`TRANSFER_TABLES`] order regardless of input order, so FK
+    /// parents (`workspace`, `agent_session`, `note`) always land before
+    /// their children. Every row's keys are validated against the live
+    /// schema. Nothing is visible unless the whole batch commits. Returns
+    /// the number of rows inserted.
+    ///
+    /// Invariant the caller owns: `agent_session` rows must arrive with the
+    /// 0103 stats counter columns (`message_count`,
+    /// `assistant_message_count`, `conversation_bytes`) zeroed — the
+    /// `agent_message` inserts in the same batch rebuild them through the
+    /// 0103 triggers, so importing exported values double-counts. The
+    /// production transform (`transfer_import.rs::transform_rows`) does
+    /// this; any new direct caller must too.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidParams` when a row names a table outside the transfer set, is not a JSON object, or carries a key with no matching column; `Error::Internal` if the transaction fails.
+    pub async fn transfer_import_rows(
+        &self,
+        rows: &[(String, Vec<serde_json::Value>)],
+    ) -> Result<usize> {
+        dispatch!(self, backend => backend.transfer_import_rows(rows).await)
+    }
+}
+
+impl crate::SqliteStore {
     pub async fn transfer_table_stats(
         &self,
         workspace_id: &WorkspaceId,
@@ -355,12 +503,12 @@ impl Store {
             .map(|(t, _)| format!("'{t}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        let col_rows = sqlx::query_as::<_, (String, String)>(&format!(
+        let col_rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
             "SELECT m.name, p.name FROM sqlite_master m \
              JOIN pragma_table_info(m.name) p \
              WHERE m.type = 'table' AND m.name IN ({names}) \
              ORDER BY m.name, p.cid"
-        ))
+        )))
         .fetch_all(self.read_pool())
         .await
         .map_err(|e| Error::Internal(format!("transfer stats table_info failed: {e}")))?;
@@ -380,7 +528,9 @@ impl Store {
                 let size_expr = match columns.get(*table) {
                     Some(cols) if !cols.is_empty() => cols
                         .iter()
-                        .map(|c| format!("COALESCE(LENGTH(CAST(\"{c}\" AS BLOB)), 0)"))
+                        // The argument must stay a bare column: any wrapper
+                        // (CAST, COLLATE, an expression) loads the value again.
+                        .map(|c| format!("COALESCE(OCTET_LENGTH(\"{c}\"), 0)"))
                         .collect::<Vec<_>>()
                         .join(" + "),
                     _ => "0".to_string(),
@@ -392,7 +542,7 @@ impl Store {
             })
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
-        let rows = sqlx::query_as::<_, (i64, i64, i64)>(&sql)
+        let rows = sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await
@@ -420,35 +570,15 @@ impl Store {
 
     /// Column names of `table` in declaration order (via `PRAGMA table_info`).
     async fn table_columns(&self, table: &str) -> Result<Vec<String>> {
-        let rows = sqlx::query_as::<_, (i64, String)>(&format!(
+        let rows = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(format!(
             "SELECT cid, name FROM pragma_table_info('{table}') ORDER BY cid"
-        ))
+        )))
         .fetch_all(self.read_pool())
         .await
         .map_err(|e| Error::Internal(format!("table_info for {table} failed: {e}")))?;
         Ok(rows.into_iter().map(|(_, name)| name).collect())
     }
 
-    /// Export every [`TRANSFER_TABLES`] row for one workspace as JSON objects
-    /// (`column name → value`), in table order. Values map `SQLite` storage
-    /// classes to JSON: NULL → `null`, INTEGER → number, REAL → number,
-    /// TEXT → string, BLOB → `{ "$base64": "<bytes>" }`. This is the row
-    /// payload the export archive writes to `rows/<table>.jsonl` and
-    /// [`Store::transfer_import_rows`] round-trips on the target.
-    ///
-    /// Every table is read inside ONE deferred read transaction on a single
-    /// read-pool connection, so the whole export observes a single WAL
-    /// snapshot: a write committing mid-export can no longer land a `note`
-    /// row and a `note_version` snapshot from different revisions in the
-    /// same archive (intent-hq/intent#4876). Readers never block the writer
-    /// in WAL mode, so concurrent writes still proceed; the cost is that a
-    /// checkpoint cannot advance past this snapshot while it is held, so the
-    /// WAL can grow for the duration of a large export under sustained
-    /// writes (one-shot RPC, reclaimed at the next checkpoint after commit).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn transfer_export_rows(
         &self,
         workspace_id: &WorkspaceId,
@@ -461,7 +591,7 @@ impl Store {
         let mut out = Vec::with_capacity(TRANSFER_TABLES.len());
         for (table, predicate) in TRANSFER_TABLES {
             let sql = format!("SELECT * FROM \"{table}\" WHERE {predicate}");
-            let rows = sqlx::query(&sql)
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(&workspace_id.0)
                 .fetch_all(&mut *tx)
                 .await
@@ -491,12 +621,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Read retained monitor envelopes for transfer preflight, without changing
-    /// agents or creating an export. This is not the authoritative archive
-    /// snapshot; the caller must also check its final `transfer_export_rows`.
-    ///
-    /// # Errors
-    /// Returns an error if the read snapshot or row decoding fails.
     pub async fn transfer_monitor_rows(
         &self,
         workspace_id: &WorkspaceId,
@@ -511,11 +635,13 @@ impl Store {
             .iter()
             .filter(|(table, _)| matches!(*table, "pr_monitor" | "agent_message"))
         {
-            let rows = sqlx::query(&format!("SELECT * FROM \"{table}\" WHERE {predicate}"))
-                .bind(&workspace_id.0)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| Error::Internal(format!("transfer preflight failed: {e}")))?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT * FROM \"{table}\" WHERE {predicate}"
+            )))
+            .bind(&workspace_id.0)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("transfer preflight failed: {e}")))?;
             let objects = rows
                 .iter()
                 .map(|row| row_to_json(table, row))
@@ -528,27 +654,6 @@ impl Store {
         Ok(out)
     }
 
-    /// Insert transformed transfer rows into their tables inside ONE
-    /// transaction — the atomic heart of `workspace.import.commit`. `rows`
-    /// entries must name [`TRANSFER_TABLES`] members (anything else —
-    /// including `event` — is rejected before any write) and are inserted in
-    /// canonical [`TRANSFER_TABLES`] order regardless of input order, so FK
-    /// parents (`workspace`, `agent_session`, `note`) always land before
-    /// their children. Every row's keys are validated against the live
-    /// schema. Nothing is visible unless the whole batch commits. Returns
-    /// the number of rows inserted.
-    ///
-    /// Invariant the caller owns: `agent_session` rows must arrive with the
-    /// 0103 stats counter columns (`message_count`,
-    /// `assistant_message_count`, `conversation_bytes`) zeroed — the
-    /// `agent_message` inserts in the same batch rebuild them through the
-    /// 0103 triggers, so importing exported values double-counts. The
-    /// production transform (`transfer_import.rs::transform_rows`) does
-    /// this; any new direct caller must too.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::InvalidParams` when a row names a table outside the transfer set, is not a JSON object, or carries a key with no matching column; `Error::Internal` if the transaction fails.
     pub async fn transfer_import_rows(
         &self,
         rows: &[(String, Vec<serde_json::Value>)],
@@ -684,13 +789,21 @@ impl Store {
                     "{verb} INTO \"{table}\" ({}) VALUES ({placeholders})",
                     columns.join(",")
                 );
-                let mut query = sqlx::query(&sql);
+                let empty_activity = serde_json::json!("[]");
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                 for (key, value) in map {
                     query = bind_json_value(
                         query,
                         table,
                         key,
-                        if history_metadata.is_some() && key == "metadata" {
+                        if *table == "workspace_discussion_message"
+                            && matches!(
+                                key.as_str(),
+                                "agent_activity_json" | "principal_mentions_json"
+                            )
+                        {
+                            &empty_activity
+                        } else if history_metadata.is_some() && key == "metadata" {
                             &serde_json::Value::Null
                         } else {
                             value
@@ -945,10 +1058,10 @@ async fn reclaim_imported_metadata(
             } else {
                 ""
             };
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE {key} = ?1 AND workspace_id = ?2 \
                  AND NOT EXISTS (SELECT 1 FROM workspace WHERE id = ?2){agent_guard}"
-            ))
+            )))
             .bind(id)
             .bind(workspace)
             .execute(&mut **tx)
@@ -998,11 +1111,11 @@ fn row_to_json(table: &str, row: &sqlx::sqlite::SqliteRow) -> Result<serde_json:
 /// Bind one exported JSON value back to its `SQLite` storage class (the inverse
 /// of [`row_to_json`]).
 fn bind_json_value<'q>(
-    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     table: &str,
     key: &str,
     value: &serde_json::Value,
-) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>> {
+) -> Result<sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>> {
     Ok(match value {
         serde_json::Value::Null => query.bind(Option::<String>::None),
         serde_json::Value::Bool(b) => query.bind(i64::from(*b)),
@@ -1041,7 +1154,7 @@ fn bind_json_value<'q>(
 /// session with 0108 `agent_message_payload` rows (externalized heavy
 /// bodies / write-time thumbnails, `body` BLOB); other transfer tables
 /// declare no BLOB columns.
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -1070,7 +1183,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 /// Inverse of [`base64_encode`]; `None` on any malformed input.
 // Byte extraction from a 24-bit accumulator: truncation is the point.
 #[expect(clippy::cast_possible_truncation)]
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some(u32::from(c - b'A')),
@@ -1427,7 +1540,7 @@ mod tests {
     }
 
     async fn run(store: &Store, sql: String) {
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .execute(store.write_pool())
             .await
             .unwrap_or_else(|e| panic!("seed failed: {sql}: {e}"));
@@ -1453,6 +1566,11 @@ mod tests {
             format!("INSERT INTO note_version (note_id, workspace_id, v, date, author_id, author_name, author_type, title, content) VALUES ('n1', '{ws}', 1, '{t}', 'u', 'U', 'user', 'N', 'body')"),
             format!("INSERT INTO note_line_attribution (note_id, workspace_id, computed_at, attributions_json) VALUES ('n1', '{ws}', '{t}', '[]')"),
             format!("INSERT INTO comment (id, thread_id, note_id, workspace_id, kind, content, author, author_type, anchor_json, created_at, updated_at) VALUES ('c-{ws}', 'th', 'n1', '{ws}', 'comment', 'hi', 'u', 'user', '{{}}', '{t}', '{t}')"),
+            format!("INSERT INTO discussion_conversation(id,workspace_id,kind,participants_json,created_at) VALUES ('conversation-{ws}','{ws}','direct','[]','{t}')"),
+            format!("INSERT INTO workspace_discussion_conversation(workspace_id,id,name,created_at) VALUES ('{ws}','shared-{ws}','Plans','{t}')"),
+            format!("INSERT INTO discussion_participant(conversation_id,workspace_id,source_principal_id,principal_id) VALUES ('conversation-{ws}','{ws}','human-{ws}','human-{ws}')"),
+            format!(r#"INSERT INTO workspace_discussion_message (id,workspace_id,sequence,principal_id,client_message_id,body,author_json,created_at) VALUES ('discussion-{ws}','{ws}',1,'human-{ws}','retry','hello','{{"principalId":"human-{ws}","login":"human","displayName":null,"avatarUrl":null}}','{t}')"#),
+            format!("INSERT INTO discussion_reaction(id,workspace_id,message_id,principal_id,reaction) VALUES ('reaction-{ws}','{ws}','discussion-{ws}','human-{ws}','👍')"),
             format!("INSERT INTO draft (workspace_id, agent_id, client_id, text, updated_at) VALUES ('{ws}', '{agent}', '{client}', 'd', '{t}')"),
             format!("INSERT INTO agent_message (id, agent_id, seq, role, content, created_at, usage_model, usage_origin) VALUES ('m-{ws}', '{agent}', 1, 'user', '[]', '{t}', 'test-model', 'human')"),
             format!("INSERT INTO agent_message_payload (message_id, agent_id, block_ordinal, kind, encoding, body) VALUES ('m-{ws}', '{agent}', 0, 'tool_result_output', 'none', X'227822')"),
@@ -1472,7 +1590,6 @@ mod tests {
             format!("INSERT INTO script_notification_job (wake_id,workspace_id,agent_id,script_id,run_id,metadata,body,phase,created_at) VALUES ('script-monitor:job-{ws}','{ws}','{agent}','s-{ws}','run-{ws}','{{}}','wake','pending','{t}')"),
             format!("INSERT INTO agent_queue_admission (id,agent_id,workspace_id,turn_id,payload,created_at,phase) VALUES ('script-monitor:admitted-{ws}','{agent}','{ws}','turn-{ws}','{{}}','{t}','pending')"),
             format!("INSERT INTO task_agent_link (workspace_id, note_id, task_key, task_text, agent_id, created_at) VALUES ('{ws}', 'n1', 'k', 'do', '{agent}', 1)"),
-            format!("INSERT INTO sandbox (id, workspace_id, agent_id, path, branch, base_commit_sha, created_at, updated_at) VALUES ('sb-{ws}', '{ws}', '{agent}', '/tmp/sb', 'sb/a', 'abc', '{t}', '{t}')"),
             format!("INSERT INTO tracked_changes (id, workspace_id, path, stage, status, created_at, updated_at) VALUES ('tc-{ws}', '{ws}', 'a.txt', 'unstaged', 'modified', '{t}', '{t}')"),
             format!("INSERT INTO diffs (id, workspace_id, file_path, created_at, updated_at) VALUES ('df-{ws}', '{ws}', 'a.txt', '{t}', '{t}')"),
             format!("INSERT INTO workspace_metrics (workspace_id, updated_at) VALUES ('{ws}', '{t}')"),
@@ -1629,6 +1746,54 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn discussion_import_clears_principal_notification_identities_and_keeps_text() {
+        let source_db = TempDb::new();
+        let source = Store::open(&source_db.path).await.unwrap();
+        seed(&source, "ws-mention-import").await;
+        let ws = WorkspaceId::from("ws-mention-import");
+        let mentions =
+            serde_json::json!([{"principalId":"collision","name":"Bob","start":0,"end":4}])
+                .to_string();
+        sqlx::query("UPDATE workspace_discussion_message SET body='@Bob',principal_mentions_json=? WHERE workspace_id=?")
+            .bind(&mentions).bind(ws.as_str()).execute(source.write_pool()).await.unwrap();
+        let exported = source.transfer_export_rows(&ws).await.unwrap();
+        let messages = exported
+            .iter()
+            .find(|(t, _)| t == "workspace_discussion_message")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(messages[0]["principal_mentions_json"], mentions);
+        for legacy in [false, true] {
+            let destination_db = TempDb::new();
+            let destination = Store::open(&destination_db.path).await.unwrap();
+            seed(&destination, "ws-mention-import").await;
+            sqlx::query("DELETE FROM workspace_discussion_message WHERE workspace_id=?")
+                .bind(ws.as_str())
+                .execute(destination.write_pool())
+                .await
+                .unwrap();
+            let mut rows = messages.clone();
+            if legacy {
+                rows[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("principal_mentions_json");
+            }
+            destination
+                .transfer_import_rows(&[("workspace_discussion_message".into(), rows)])
+                .await
+                .unwrap();
+            let history = destination
+                .list_discussion_messages(&ws, None, None, 50)
+                .await
+                .unwrap();
+            assert_eq!(history.messages[0].body, "@Bob");
+            assert!(history.messages[0].principal_mentions.is_empty());
+        }
+    }
+
     /// Regression for intent-hq/intent#4876: the export reads every table
     /// from ONE snapshot. A writer commits versioned note updates (`note.rev`
     /// bump + matching `note_version` row, one write transaction each) in a
@@ -1676,7 +1841,7 @@ mod tests {
                         format!("DELETE FROM note_version WHERE note_id = 'hot' AND workspace_id = '{ws}' AND v < {k} - 20"),
                         "COMMIT".to_string(),
                     ] {
-                        sqlx::query(&sql)
+                        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                             .execute(&mut *conn)
                             .await
                             .unwrap_or_else(|e| panic!("writer failed: {sql}: {e}"));
@@ -1985,7 +2150,7 @@ mod tests {
              If it transfers and any column holds machine-local values \
              (absolute paths, client ids, daemon-local ids), also add an \
              import-side transformation in \
-             intent-services/src/transfer_import.rs, and update the column \
+             intent-svc-transfer/src/transfer_import.rs, and update the column \
              snapshot in transferred_table_columns_match_snapshot. See the \
              'Transfer checklist' on TRANSFER_TABLES."
         );
@@ -2008,13 +2173,18 @@ mod tests {
     /// `transferred_table_columns_match_snapshot` after deciding what the
     /// column change means for transfer (see that test's message).
     const TRANSFERRED_COLUMNS: &str = "\
-workspace: id, title, branch, base_ref, base_commit_sha, status, status_message, attention, repository_owner, repository_name, worktree_path, scope, skip_worktree, is_remote, default_model, pr_number, pr_url, archived, archived_at, tags, created_at, updated_at, last_activity, pr_status, active_pull_request, path, repository_path, token_usage, setup_script, branch_auto_generated, pull_requests, checkout_mode, status_image_asset_id, auto_commit_enabled, context_links, browser_client_id, legacy_author_principal_id, owner_principal_id, last_content_activity, scripts_initialized
+workspace: id, title, branch, base_ref, base_commit_sha, status, status_message, attention, repository_owner, repository_name, worktree_path, scope, skip_worktree, is_remote, default_model, pr_number, pr_url, archived, archived_at, tags, created_at, updated_at, last_activity, pr_status, active_pull_request, path, repository_path, token_usage, setup_script, branch_auto_generated, pull_requests, checkout_mode, status_image_asset_id, auto_commit_enabled, context_links, browser_client_id, legacy_author_principal_id, owner_principal_id, last_content_activity, scripts_initialized, retired_at, label, auto_archive_disabled, plain_folder
 note: id, workspace_id, title, content, content_type, tags, is_pinned, is_archived, is_default, parent_id, visibility, task_json, created_at, updated_at, rev
 note_version: note_id, workspace_id, v, date, author_id, author_name, author_type, title, content, rev
 note_line_attribution: note_id, workspace_id, computed_at, attributions_json
 comment: id, thread_id, note_id, workspace_id, kind, content, author, author_type, status, parent_id, anchor_json, anchor_text, extra_json, created_at, updated_at
+discussion_conversation: id, workspace_id, kind, participants_json, created_at
+workspace_discussion_conversation: workspace_id, id, name, first_message_id, first_principal_id, first_client_message_id, created_at, deleted_at
+discussion_participant: conversation_id, workspace_id, source_principal_id, principal_id
+workspace_discussion_message: id, workspace_id, conversation_id, sequence, principal_id, client_message_id, body, author_json, created_at, reply_to_message_id, reply_to_json, reactions_json, reaction_version, agent_id, recipient_agent_ids_json, agent_activity_json, agent_mentions_json, principal_mentions_json
+discussion_reaction: id, workspace_id, message_id, principal_id, agent_id, reaction, author_json
 draft: workspace_id, agent_id, client_id, text, updated_at, attachments
-agent_session: id, workspace_id, backend_session_id, acp_session_id, name, name_explicitly_set, model, provider, status, is_active, system_prompt, created_at, updated_at, parent_agent_id, specialist, task_note_id, skip_auto_commit, completion_report, completion_report_timestamp, delegation_depth, initial_message, context_references, image_blocks, is_background, metadata, sandbox_id, sandbox_path, sandbox_branch, stop_reason, token_usage, token_usage_baseline, resolved_model, last_turn_model, last_turn_provider, last_assistant_preview, last_user_preview, attention_request_kind, attention_request_reason, attention_request_timestamp, last_message_role, stop_reason_timestamp, reasoning_effort, effort_levels, last_message_id, file_blocks, task_graph_enabled, harness_version, harness_features, last_tool_use_preview, retired_at, message_count, assistant_message_count, conversation_bytes, notifications_muted, last_turn_effort, reasoning_effort_auto
+agent_session: id, workspace_id, backend_session_id, acp_session_id, name, name_explicitly_set, model, provider, status, is_active, system_prompt, created_at, updated_at, parent_agent_id, specialist, task_note_id, skip_auto_commit, completion_report, completion_report_timestamp, delegation_depth, initial_message, context_references, image_blocks, is_background, metadata, stop_reason, token_usage, token_usage_baseline, resolved_model, last_turn_model, last_turn_provider, last_assistant_preview, last_user_preview, attention_request_kind, attention_request_reason, attention_request_timestamp, last_message_role, stop_reason_timestamp, reasoning_effort, effort_levels, last_message_id, file_blocks, task_graph_enabled, harness_version, harness_features, last_tool_use_preview, retired_at, message_count, assistant_message_count, conversation_bytes, notifications_muted, last_turn_effort, reasoning_effort_auto, pinned, prompt_breakdown, permission_policy
 script_monitor: id, workspace_id, agent_id, script_id, run_id, state, row_json, created_at, cancel_intent
 script_notification_job: wake_id, workspace_id, agent_id, script_id, run_id, metadata, body, phase, created_at
 agent_queue_admission: id, agent_id, workspace_id, turn_id, payload, created_at, phase
@@ -2029,9 +2199,8 @@ completion_watch: id, parent_workspace_id, child_workspace_id, parent_agent_id, 
 event_subscription: id, workspace_id, subscriber_agent_id, event_types, exclude_self, batch_window_ms, created_at
 hook: hook_id, workspace_id, agent_id, name, code, delay_ms, state, created_at, last_run_at, next_run_at, run_count, last_error, last_logs, last_state, expires_at, perpetual, dispatch_count, cron, run_at
 pr_monitor: monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, state, last_snapshot, pending_changes, pending_since, last_change_at, last_polled_at, last_error, created_at, updated_at, baseline_snapshot, target_provider, target_instance_base_url, target_project_path, target_kind, target_provenance, target_unresolved_reason
-script: id, workspace_id, name, command, cwd, env, mode, category, source, auto_start, created_at, updated_at, was_running, purpose, archived_at, last_run, pending_run_id, pending_started_at, latest_run_id, latest_run_result
+script: id, workspace_id, name, command, cwd, env, mode, category, source, auto_start, created_at, updated_at, was_running, purpose, archived_at, last_run, pending_run_id, pending_started_at, latest_run_id, latest_run_result, remote_author
 task_agent_link: workspace_id, note_id, task_key, task_text, agent_id, created_at
-sandbox: id, workspace_id, agent_id, path, branch, base_commit_sha, snapshot_commit_sha, status, created_at, updated_at, retry_count
 tracked_changes: id, workspace_id, path, stage, status, agent_id, session_id, turn, commit_hash, old_blob_sha, new_blob_sha, additions, deletions, created_at, updated_at
 diffs: id, workspace_id, file_path, staged, old_content, new_content, hunks_json, created_at, updated_at
 workspace_metrics: workspace_id, additions, deletions, files_changed, updated_at
@@ -2051,9 +2220,9 @@ pull_request_workspace: pr_key, workspace_id, source, linked_at";
         let store = Store::open(&db.path).await.expect("open");
         let mut actual = String::new();
         for (table, _) in TRANSFER_TABLES {
-            let cols: Vec<String> = sqlx::query_scalar(&format!(
+            let cols: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
-            ))
+            )))
             .fetch_all(store.read_pool())
             .await
             .expect("table_info");
@@ -2069,7 +2238,7 @@ pull_request_workspace: pr_key, workspace_id, source, linked_at";
              transfer:\n\
              - does the new column hold machine-local values (absolute paths, \
              client ids, daemon-local ids)? If so, add an import-side \
-             transformation in intent-services/src/transfer_import.rs (see \
+             transformation in intent-svc-transfer/src/transfer_import.rs (see \
              its existing path/ID rewriting);\n\
              - exported archives created before this change lack the column — \
              make sure the import path tolerates its absence (or defaults it);\n\

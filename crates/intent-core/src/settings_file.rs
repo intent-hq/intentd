@@ -73,6 +73,7 @@ pub struct SettingsFile {
     pub mcp: McpSettings,
     pub notifications: NotificationsSettings,
     pub rtk: RtkSettings,
+    pub push: PushSettings,
     pub server: ServerSettings,
     pub sharing: SharingSettings,
     pub source_control: SourceControlSettings,
@@ -93,6 +94,8 @@ pub struct SettingsFile {
     pub pr_monitor: PrMonitorSettings,
     pub pr_cache: PrCacheSettings,
     pub updates: UpdatesSettings,
+    pub remote_agents: RemoteAgentsSettings,
+    pub daemon: DaemonSettings,
 }
 
 /// `[providers]` — agent-provider selection (`providers.*`).
@@ -138,19 +141,21 @@ pub struct ModelSettings {
 }
 
 /// `[quickActions]` — model config for single-shot quick actions
-/// (`quickActions.*`): commit messages, PR descriptions, quick tasks. These
+/// (`quickActions.*`): commit messages and PR descriptions. These
 /// keys never apply to interactive or delegated agent sessions
 /// (monorepo#1729); the group was named `backgroundAgents` before that
 /// rename (see [`LEGACY_SETTINGS_PATHS`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct QuickActionsSettings {
-    /// `quickActions.defaultModel` — model for quick actions.
+    /// `quickActions.defaultModel` — deprecated shared model; boot copies it
+    /// into `type_overrides` and removes it. Never consulted.
     pub default_model: Option<String>,
     /// `quickActions.typeOverrides` — per-quick-action model overrides
     /// (`commit`, `pr`, `review`, `fast`).
     pub type_overrides: BTreeMap<String, String>,
-    /// Shared effort for quick actions; blank reads as unset.
+    /// Deprecated shared effort; boot copies it into
+    /// `type_reasoning_effort_overrides` and removes it. Never consulted.
     #[serde(deserialize_with = "de_blank_as_none")]
     pub default_reasoning_effort: Option<String>,
     /// Per-action effort, independent of the per-action model override.
@@ -173,8 +178,12 @@ pub struct SpecialistsSettings {
     pub dir: Option<String>,
 }
 
+/// Default `workspace.autoArchiveIdleAfterDays`: `0`, the idle auto-archive
+/// sweep is off until the user picks a number of days.
+pub const DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS: u32 = 0;
+
 /// `[workspace]` — workspace/git-adjacent knobs (`workspace.*`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct WorkspaceSettings {
     /// `workspace.branchPrefix` — prefix for agent-created branches.
@@ -185,12 +194,34 @@ pub struct WorkspaceSettings {
     pub ssh_key_path: Option<String>,
     /// `workspace.defaultShell` — shell used for terminals/scripts.
     pub default_shell: Option<String>,
-    /// `workspace.cowIsolation` — `CoW` workspace provisioning and per-agent
-    /// sandboxing (requires `CoW` filesystem support on the workspaces root).
-    /// A preference, not a guarantee: when the filesystem cannot `CoW`-clone,
-    /// `workspace.create` falls back to a linked worktree (local repository)
-    /// or a plain local clone (repo-cache hydration) instead of failing.
-    pub cow_isolation: bool,
+    /// `workspace.autoArchiveIdleAfterDays` — archive workspaces idle for
+    /// this many days (PROTOCOL §5.12). Defaults to
+    /// [`DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS`] (`0`, off).
+    pub auto_archive_idle_after_days: u32,
+    /// `workspace.purgeArchivedAfterDays` — purge (retire) the folders of
+    /// workspaces archived longer than this many days (PROTOCOL §5.12).
+    /// Absent (`None`, the default) = off; a hand-edited `0` also reads as
+    /// off.
+    pub purge_archived_after_days: Option<u32>,
+    /// `workspace.autoRetireArchivedAfterDays` — the deprecated predecessor
+    /// of `purgeArchivedAfterDays`. Still parsed so an upgraded config.toml
+    /// loads; the boot migration rewrites it to the new key, and the purge
+    /// sweep falls back to it while the new key is unset.
+    pub auto_retire_archived_after_days: Option<u32>,
+}
+
+impl Default for WorkspaceSettings {
+    fn default() -> Self {
+        Self {
+            branch_prefix: None,
+            worktrees_location: None,
+            ssh_key_path: None,
+            default_shell: None,
+            auto_archive_idle_after_days: DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS,
+            purge_archived_after_days: None,
+            auto_retire_archived_after_days: None,
+        }
+    }
 }
 
 /// `[git]` — git behavior (`git.*`).
@@ -260,6 +291,16 @@ impl Default for NotificationsSettings {
 pub struct RtkSettings {
     /// `rtk.enabled` — enable RTK compressed CLI output mode in agent prompts.
     pub enabled: bool,
+}
+
+/// `[push]` — the push relay that keeps iOS Live Activities and alerts current
+/// while the app is closed (`push.*`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct PushSettings {
+    /// `push.relayEnabled` — publish workspace activity to the push relay
+    /// and allow `push.createLink`.
+    pub relay_enabled: bool,
 }
 
 /// `server.bindAddress` — a single IP string (back-compat) or a list of IP
@@ -885,6 +926,37 @@ pub struct AgentsSettings {
     /// resumes, `off` never resumes. The `--resume-all` flag forces the
     /// sweep regardless of this setting.
     pub resume_interrupted_on_start: ResumeInterruptedOnStart,
+    /// `agents.permissionPolicy` — how local agents' provider permission
+    /// prompts are answered by default: `interactive` asks the user,
+    /// `allow` approves, `auto` approves reads only, `deny` refuses. A
+    /// chat's `agent.update { permissionPolicy }` overrides it, and the
+    /// `INTENTD_PERMISSION_POLICY` env var overrides this setting. Applies
+    /// at each agent's next turn.
+    pub permission_policy: AgentPermissionPolicy,
+}
+
+/// `agents.permissionPolicy` values (PROTOCOL §8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentPermissionPolicy {
+    Interactive,
+    #[default]
+    Allow,
+    Auto,
+    Deny,
+}
+
+impl AgentPermissionPolicy {
+    /// The wire/TOML string for this value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Allow => "allow",
+            Self::Auto => "auto",
+            Self::Deny => "deny",
+        }
+    }
 }
 
 impl Default for AgentsSettings {
@@ -900,9 +972,22 @@ impl Default for AgentsSettings {
             history_replay_tool_content_chars: DEFAULT_HISTORY_REPLAY_TOOL_CONTENT_CHARS,
             tool_payload_retention_days: DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
             resume_interrupted_on_start: ResumeInterruptedOnStart::Auto,
+            permission_policy: AgentPermissionPolicy::Allow,
         }
     }
 }
+
+/// Test-only env seam that resolves an `agents.resumeInterruptedOnStart` of
+/// `auto` (the schema default, also written out by the generated config
+/// template); an explicit `on` / `off`, `--resume-all`, and update restarts
+/// keep precedence, and a value other than `auto` / `on` / `off` fails daemon
+/// startup. The intentd
+/// hermetic test launcher pins it to `off`: the `auto` default resumes only
+/// on display-less hosts, so restart suites otherwise picked up an extra
+/// agent turn on CI alone (intent-hq/intent#6058, intent-hq/intent#7706).
+/// Production never sets it. Shared here so the daemon and the harness
+/// cannot drift apart on the name.
+pub const RESUME_ON_START_TEST_DEFAULT_ENV: &str = "INTENTD_TEST_RESUME_ON_START_DEFAULT";
 
 /// `agents.resumeInterruptedOnStart` values. Serializes as lowercase strings
 /// (`"auto"`, `"on"`, `"off"`). Governs plain starts only: update-triggered
@@ -930,6 +1015,15 @@ impl ResumeInterruptedOnStart {
             ResumeInterruptedOnStart::On => "on",
             ResumeInterruptedOnStart::Off => "off",
         }
+    }
+
+    /// Parse the exact wire/TOML spelling ([`Self::as_str`]); anything else
+    /// (other casing, `true`/`false`, surrounding whitespace) is `None`.
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        [Self::Auto, Self::On, Self::Off]
+            .into_iter()
+            .find(|value| value.as_str() == raw)
     }
 }
 
@@ -1040,12 +1134,19 @@ pub struct AgentFeaturesSettings {
     /// `agentFeatures.browserAutomation` — expose browser automation
     /// (`ws.browser.*`) to agents.
     pub browser_automation: bool,
+    /// `agentFeatures.desktopControl` — desktop consent and actions for new sessions.
+    pub desktop_control: bool,
     /// `agentFeatures.richChatBlocks` — include rich chat block guidance
     /// (mermaid, ws-block, nav-link) in agent prompts.
     pub rich_chat_blocks: bool,
     /// `agentFeatures.structuredQuestions` — expose structured questions
     /// (`ws.app.question.ask`) to agents.
     pub structured_questions: bool,
+    /// `agentFeatures.secretRequests` — expose agent secret requests
+    /// (`ws.secret.*` and the `ws.host.exec` `secretEnv` option) to new
+    /// top-level sessions (PROTOCOL §5.56). Defaults **off**; effective only
+    /// while `hostExec` is also on.
+    pub secret_requests: bool,
     /// `agentFeatures.attentionRequests` — expose attention requests
     /// (`ws.agent.reportBlocker` / `ws.agent.requestDiscussion`) to agents.
     pub attention_requests: bool,
@@ -1088,8 +1189,10 @@ impl Default for AgentFeaturesSettings {
             scripts: true,
             terminal_access: true,
             browser_automation: true,
+            desktop_control: true,
             rich_chat_blocks: true,
             structured_questions: true,
+            secret_requests: false,
             attention_requests: true,
             state_snapshot: true,
             pr_monitor: true,
@@ -1183,6 +1286,86 @@ impl Default for PrCacheSettings {
             max_age_seconds: DEFAULT_PR_CACHE_MAX_AGE_SECONDS,
         }
     }
+}
+
+/// `[remoteAgents]` — machine side of daemon-to-daemon remote agents
+/// (`remoteAgents.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct RemoteAgentsSettings {
+    /// `remoteAgents.permission` — how remote agents' provider permission
+    /// prompts are answered, since no client is attached.
+    pub permission: RemoteAgentPermission,
+    /// `remoteAgents.allowHomes` — whether this machine may hold workspace
+    /// homes for the backends it is exposed to (default `true`).
+    pub allow_homes: bool,
+}
+
+impl Default for RemoteAgentsSettings {
+    fn default() -> Self {
+        Self {
+            permission: RemoteAgentPermission::default(),
+            allow_homes: true,
+        }
+    }
+}
+
+impl RemoteAgentsSettings {
+    /// The effective `remoteAgents.allowHomes`.
+    #[must_use]
+    pub fn allows_homes(&self) -> bool {
+        self.allow_homes
+    }
+}
+
+/// `remoteAgents.permission` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteAgentPermission {
+    #[default]
+    AllowAll,
+    AutoByRisk,
+    DenyAll,
+}
+
+/// `[daemon]` — how this daemon runs (`daemon.*`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct DaemonSettings {
+    /// `daemon.mode` — `regular` (default), `node` or `orchestrator`.
+    /// Changeable only over the local UDS seat; read once at startup.
+    pub mode: DaemonMode,
+}
+
+/// Wire path of the `daemon.mode` setting.
+pub const DAEMON_MODE_SETTING: &str = "daemon.mode";
+
+/// The `settings.*` key families a daemon in node mode reads and writes;
+/// any other key is refused with `node-mode`.
+pub const NODE_MODE_SETTING_PREFIXES: &[&str] = &["remoteAgents.", "daemon.", "server."];
+
+/// Whether a daemon in node mode reads and writes the setting at `path`.
+#[must_use]
+pub fn node_mode_setting_allowed(path: &str) -> bool {
+    NODE_MODE_SETTING_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+/// `daemon.mode` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DaemonMode {
+    /// The full daemon: workspaces, local agents and their background work.
+    #[default]
+    Regular,
+    /// Orchestration off: the daemon serves only the node-mode method list
+    /// and runs agents for the backends it is exposed to.
+    Node,
+    /// Orchestration on, local agent execution off: every agent runs on an
+    /// exposed machine or a cloud machine, and the daemon never starts a
+    /// provider process itself.
+    Orchestrator,
 }
 
 /// `[updates]` — idle-triggered update-check knobs (`updates.*`). The raw
@@ -1284,7 +1467,12 @@ where
 /// feature was removed) — discarded and stripped. `backgroundAgents` covers
 /// the whole renamed `[backgroundAgents]` table (monorepo#1729): its captured
 /// values are migrated into the `quickActions.*` keys at boot and the table is
-/// then stripped.
+/// then stripped. `remoteAgents.enabled` and the `[experimental]` table (its
+/// only key was `remoteAgents`) are the retired remote-agent switches: remote
+/// agents need no daemon setting, so both are discarded and stripped.
+/// `workspace.cowIsolation` is retired outright too: local-repository
+/// workspaces are always linked worktrees and `CoW` is used only to hydrate
+/// from the repo cache — discarded and stripped.
 pub const LEGACY_SETTINGS_PATHS: &[&str] = &[
     "model.workspaceOverrides",
     "ai",
@@ -1292,6 +1480,9 @@ pub const LEGACY_SETTINGS_PATHS: &[&str] = &[
     "workspace.autoFetch",
     "backgroundAgents",
     "agents.flushQueuedMessages",
+    "remoteAgents.enabled",
+    "experimental",
+    "workspace.cowIsolation",
 ];
 
 /// Whether `key` is a valid `providers.fastMode` key: a Fast mode capable
@@ -1742,21 +1933,19 @@ providerDefaults = {}
 # defaultReasoningEffort = "high"
 
 [quickActions]
-# Quick action default model -- model for single-shot quick actions (commit
-# messages, PR descriptions, quick tasks); never applied to agent sessions.
-# defaultModel = "claude-sonnet-4-5"
-# Quick action type overrides -- per-quick-action model overrides.
+# Quick action models -- model per single-shot quick action (commit, pr,
+# review, walkthrough); never applied to agent sessions. Blank or absent
+# uses the provider default.
 typeOverrides = {}
-# Quick action effort -- provider-defined; blank means provider default.
-# defaultReasoningEffort = "high"
-# Per-action effort overrides; blank or absent inherits the shared effort.
+# Per-action effort -- provider-defined; blank or absent uses the provider
+# default.
 typeReasoningEffortOverrides = {}
 # Quick action provider settings -- per-provider quick-action settings.
 providerSettings = {}
 
 [specialists]
 # Default specialist -- specialist applied when none is chosen.
-# default = "implementor"
+# default = "developer"
 
 [workspace]
 # Branch prefix -- prefix for agent-created branches.
@@ -1767,9 +1956,13 @@ providerSettings = {}
 # sshKeyPath = "~/.ssh/id_ed25519"
 # Default shell -- shell used for terminals/scripts.
 # defaultShell = "/bin/zsh"
-# Copy-on-Write Isolation -- CoW workspaces + per-agent sandboxes (requires
-# CoW filesystem support on the workspaces root).
-cowIsolation = false
+# Auto-archive -- archive workspaces idle for this many days (0 = off);
+# workspaces with uncommitted changes or unpushed commits are skipped.
+autoArchiveIdleAfterDays = 0
+# Purge archived workspaces -- delete the folders of workspaces archived
+# longer than this many days; conversations, notes and the git branch are
+# kept, and folders with uncommitted changes are skipped (absent = off).
+# purgeArchivedAfterDays = 7
 
 [git]
 # Auto-commit -- allow agents to commit without explicit user request.
@@ -1795,6 +1988,11 @@ volume = 0.5
 [rtk]
 # RTK enabled -- enable RTK compressed CLI output mode in agent prompts.
 enabled = false
+
+[push]
+# Push relay -- publish workspace activity to the push relay for iOS Live
+# Activities and alerts.
+relayEnabled = false
 
 [server]
 # Socket path -- Unix socket path for the UDS listener.
@@ -2084,12 +2282,17 @@ scripts = true
 terminalAccess = true
 # Browser automation -- expose browser automation (ws.browser.*) to agents.
 browserAutomation = true
+# Desktop control -- consent-based primary desktop control (ws.desktop.*).
+desktopControl = true
 # Rich chat blocks -- include rich chat block guidance (mermaid, ws-block,
 # nav-link) in agent prompts.
 richChatBlocks = true
 # Structured questions -- expose structured questions (ws.app.question.ask)
 # to agents.
 structuredQuestions = true
+# Secret requests -- let new top-level agents ask the user for secrets
+# (ws.secret.*) that intentd holds in memory for ws.host.exec.
+secretRequests = false
 # Attention requests -- expose attention requests (ws.agent.reportBlocker /
 # ws.agent.requestDiscussion) to agents.
 attentionRequests = true
@@ -2203,7 +2406,6 @@ mod tests {
         assert_eq!(d.model.default_provider, None);
         assert_eq!(d.model.default_reasoning_effort, None);
         assert!(d.quick_actions.provider_settings.is_empty());
-        assert!(!d.workspace.cow_isolation);
         assert!(d.git.auto_commit);
         assert!(d.mcp.enable_user_servers);
         assert!(d.mcp.disabled_servers.is_empty());
@@ -2283,8 +2485,10 @@ mod tests {
         assert!(d.agent_features.scripts);
         assert!(d.agent_features.terminal_access);
         assert!(d.agent_features.browser_automation);
+        assert!(d.agent_features.desktop_control);
         assert!(d.agent_features.rich_chat_blocks);
         assert!(d.agent_features.structured_questions);
+        assert!(!d.agent_features.secret_requests);
         assert!(d.agent_features.attention_requests);
         assert!(d.agent_features.state_snapshot);
         assert!(d.agent_features.peer_agents);
@@ -2318,6 +2522,7 @@ mod tests {
         assert!(parsed.agent_features.scripts);
         assert!(parsed.agent_features.terminal_access);
         assert!(parsed.agent_features.browser_automation);
+        assert!(parsed.agent_features.desktop_control);
         assert!(parsed.agent_features.structured_questions);
         assert!(parsed.agent_features.attention_requests);
         assert!(parsed.agent_features.state_snapshot);
@@ -2446,6 +2651,23 @@ mod tests {
                 SettingsFile::parse_str(&format!("[agents]\nresumeInterruptedOnStart = {raw}\n"))
                     .expect("parses");
             assert_eq!(parsed.agents.resume_interrupted_on_start, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn resume_interrupted_on_start_from_wire_is_exact() {
+        for value in [
+            ResumeInterruptedOnStart::Auto,
+            ResumeInterruptedOnStart::On,
+            ResumeInterruptedOnStart::Off,
+        ] {
+            assert_eq!(
+                ResumeInterruptedOnStart::from_wire(value.as_str()),
+                Some(value)
+            );
+        }
+        for raw in ["", "OFF", " off", "true", "false", "0", "maybe"] {
+            assert_eq!(ResumeInterruptedOnStart::from_wire(raw), None, "{raw:?}");
         }
     }
 
@@ -2740,15 +2962,102 @@ mod tests {
     }
 
     #[test]
+    fn auto_retire_archived_after_days_still_parses_for_migration() {
+        assert_eq!(
+            SettingsFile::default()
+                .workspace
+                .auto_retire_archived_after_days,
+            None
+        );
+        let file =
+            SettingsFile::parse_str("[workspace]\nautoRetireArchivedAfterDays = 7\n").unwrap();
+        assert_eq!(file.workspace.auto_retire_archived_after_days, Some(7));
+        assert!(!DEFAULT_CONFIG_TEMPLATE.contains("autoRetireArchivedAfterDays"));
+    }
+
+    #[test]
+    fn purge_archived_after_days_parses_and_defaults_to_off() {
+        assert_eq!(
+            SettingsFile::default().workspace.purge_archived_after_days,
+            None
+        );
+        let file = SettingsFile::parse_str("[workspace]\npurgeArchivedAfterDays = 3\n").unwrap();
+        assert_eq!(file.workspace.purge_archived_after_days, Some(3));
+        assert!(DEFAULT_CONFIG_TEMPLATE.contains("# purgeArchivedAfterDays = 7"));
+    }
+
+    #[test]
+    fn auto_archive_idle_after_days_defaults_to_off_and_accepts_a_window() {
+        assert_eq!(
+            SettingsFile::default()
+                .workspace
+                .auto_archive_idle_after_days,
+            DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS
+        );
+        assert_eq!(DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS, 0, "off by default");
+        let absent = SettingsFile::parse_str("[workspace]\n").unwrap();
+        assert_eq!(absent.workspace.auto_archive_idle_after_days, 0);
+        let on = SettingsFile::parse_str("[workspace]\nautoArchiveIdleAfterDays = 7\n").unwrap();
+        assert_eq!(on.workspace.auto_archive_idle_after_days, 7);
+        assert!(SettingsFile::parse_str("[workspace]\nautoArchiveIdleAfterDays = -1\n").is_err());
+        let template = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
+        assert_eq!(template.workspace.auto_archive_idle_after_days, 0);
+        assert_eq!(template.workspace.purge_archived_after_days, None);
+    }
+
+    #[test]
     fn legacy_parse_captures_and_tolerates_auto_fetch() {
-        let text = "[workspace]\nautoFetch = false\ncowIsolation = true\n";
+        let text = "[workspace]\nautoFetch = false\nbranchPrefix = \"me/\"\n";
         let (file, legacy) = SettingsFile::parse_str_with_legacy(text).expect("tolerant parse");
-        assert!(file.workspace.cow_isolation);
+        assert_eq!(file.workspace.branch_prefix.as_deref(), Some("me/"));
         assert_eq!(
             legacy.get("workspace.autoFetch"),
             Some(&serde_json::json!(false))
         );
         assert_eq!(legacy.len(), 1);
+    }
+
+    /// The retired `workspace.cowIsolation` preference still loads from an
+    /// older file as a legacy key (stripped at boot) and is gone from the
+    /// template; the strict parse refuses it like any other unknown key.
+    #[test]
+    fn legacy_parse_captures_and_tolerates_cow_isolation() {
+        let text = "[workspace]\ncowIsolation = true\nbranchPrefix = \"me/\"\n";
+        let (file, legacy) = SettingsFile::parse_str_with_legacy(text).expect("tolerant parse");
+        assert_eq!(file.workspace.branch_prefix.as_deref(), Some("me/"));
+        assert_eq!(
+            legacy.get("workspace.cowIsolation"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(legacy.len(), 1);
+        assert!(SettingsFile::parse_str(text).is_err());
+        assert!(!DEFAULT_CONFIG_TEMPLATE.contains("cowIsolation"));
+    }
+
+    /// The retired remote-agent switches (`remoteAgents.enabled`,
+    /// `experimental.remoteAgents`) still load from an older file: they are
+    /// captured as legacy keys (logged once, then stripped at boot) while
+    /// `remoteAgents.permission` keeps parsing. The strict parse refuses
+    /// them like any other unknown key.
+    #[test]
+    fn legacy_parse_tolerates_retired_remote_agent_switches() {
+        let text = "[remoteAgents]\nenabled = true\npermission = \"denyAll\"\n\n[experimental]\nremoteAgents = true\n";
+        let (file, legacy) = SettingsFile::parse_str_with_legacy(text).expect("tolerant parse");
+        assert_eq!(
+            file.remote_agents.permission,
+            RemoteAgentPermission::DenyAll
+        );
+        assert_eq!(
+            legacy.get("remoteAgents.enabled"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            legacy.get("experimental"),
+            Some(&serde_json::json!({ "remoteAgents": true }))
+        );
+        assert_eq!(legacy.len(), 2);
+        assert!(SettingsFile::parse_str("[remoteAgents]\nenabled = true\n").is_err());
+        assert!(SettingsFile::parse_str("[experimental]\nremoteAgents = true\n").is_err());
     }
 
     #[test]
@@ -3671,5 +3980,37 @@ mod tests {
             Some(&serde_json::json!({ "ws1": "m1" }))
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn node_mode_settings_are_limited_to_three_families() {
+        for path in [
+            "remoteAgents.permission",
+            "daemon.mode",
+            "server.wsApi.enabled",
+            "server.tunnel.enabled",
+        ] {
+            assert!(node_mode_setting_allowed(path), "{path} must be allowed");
+        }
+        for path in [
+            "",
+            "remoteAgents",
+            "daemonx.mode",
+            "experimental.remoteAgents",
+            "agents.maxConcurrent",
+            "sourceControl.github.token",
+            "providers.active",
+            "serverx.port",
+        ] {
+            assert!(!node_mode_setting_allowed(path), "{path} must be refused");
+        }
+    }
+
+    #[test]
+    fn daemon_mode_defaults_to_regular_and_parses_node() {
+        assert_eq!(SettingsFile::default().daemon.mode, DaemonMode::Regular);
+        let parsed: SettingsFile = toml::from_str("[daemon]\nmode = \"node\"\n").unwrap();
+        assert_eq!(parsed.daemon.mode, DaemonMode::Node);
+        assert!(toml::from_str::<SettingsFile>("[daemon]\nmode = \"hub\"\n").is_err());
     }
 }

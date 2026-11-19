@@ -33,6 +33,38 @@ too_many_lines = "allow"
 large_futures = "allow"
 
 [workspace.dependencies]
+# Internal crates. Members inherit these with `workspace = true` (adding their
+# own `features` / `optional`), so each release-plz version bump rewrites only
+# these lines and member-manifest edits stop conflicting with releases
+# (intentd#3524 hit two). A versioned path dependency on a release-plz
+# version_group member in crates/*/Cargo.toml fails
+# scripts/test-version-group.py. Path-only
+# dev-dependencies (test support, dev cycles) stay in the member manifest:
+# cargo package strips them, and releases never touch them. intentd-sitter
+# stays in crates/intentd/Cargo.toml for its major-only requirement.
+intent-acp = { path = "crates/intent-acp", version = "0.11.252" }
+intent-app = { path = "crates/intent-app", version = "0.11.252" }
+intent-context = { path = "crates/intent-context", version = "0.11.252" }
+intent-core = { path = "crates/intent-core", version = "0.11.252" }
+intent-git = { path = "crates/intent-git", version = "0.11.252" }
+intent-js = { path = "crates/intent-js", version = "0.11.252" }
+intent-linear = { path = "crates/intent-linear", version = "0.11.252" }
+intent-nodes = { path = "crates/intent-nodes", version = "0.11.252" }
+intent-providers = { path = "crates/intent-providers", version = "0.11.252" }
+intent-pty = { path = "crates/intent-pty", version = "0.11.252" }
+intent-search = { path = "crates/intent-search", version = "0.11.252" }
+intent-sentry = { path = "crates/intent-sentry", version = "0.11.252" }
+intent-services = { path = "crates/intent-services", version = "0.11.252" }
+intent-sourcecontrol = { path = "crates/intent-sourcecontrol", version = "0.11.252" }
+intent-store = { path = "crates/intent-store", version = "0.11.252" }
+intent-svc-remote = { path = "crates/intent-svc-remote", version = "0.11.252" }
+intent-svc-runtime = { path = "crates/intent-svc-runtime", version = "0.11.252" }
+intent-svc-transfer = { path = "crates/intent-svc-transfer", version = "0.11.252" }
+intent-transport = { path = "crates/intent-transport", version = "0.11.252" }
+intent-voice = { path = "crates/intent-voice", version = "0.4.1" }
+
+# Terminal column widths for `intentd agents` (already locked through miette).
+unicode-width = "0.1"
 tokio = { version = "1", features = ["full"] }
 # Consumed from the intent-hq fork's `deflate` branch (RFC 7692 permessage-deflate,
 # enabled via the fork's default features). The fork's tokio-tungstenite pulls the
@@ -55,10 +87,30 @@ base64 = "0.23"
 # snapshot on `PromptResponse` (cumulative-per-session token counts).
 # `unstable_session_notices` keeps provider diagnostics separate from assistant text.
 agent-client-protocol = { version = "2.0", features = ["unstable_end_turn_token_usage", "unstable_session_notices"] }
-octocrab = "0.54"
+# octocrab 0.54.9 switched its default JWT backend to aws-lc-rs, whose aws-lc-sys
+# build needs NASM and breaks the x86_64-pc-windows-gnu cross lint. Keep the
+# pre-0.54.9 defaults (ring TLS, RustCrypto JWT) spelled out explicitly, and
+# re-check this list against octocrab's [features].default on every bump.
+octocrab = { version = "0.54.9", default-features = false, features = [
+    "default-client",
+    "follow-redirect",
+    "jwt-rust-crypto",
+    "retry",
+    "rustls",
+    "rustls-ring",
+    "timeout",
+    "tracing",
+] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 git2 = { version = "0.21", features = ["https", "ssh"] }
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "macros", "migrate", "chrono"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono"] }
+# SQLite >= 3.51.3 fixes the WAL-reset corruption bug (3.7.0-3.51.2, see
+# https://sqlite.org/wal.html and intent-hq/intent#8592). libsqlite3-sys 0.37
+# bundles 3.51.3 and sqlx 0.9 requires ^0.37; `links = "sqlite3"` makes this
+# the same copy sqlx links. sqlx's `sqlite` feature turns on `bundled`; no
+# feature is forced here, so intent-store's tests/sqlite_version.rs links the
+# same SQLite the daemon ships (a switch to system SQLite would fail it).
+libsqlite3-sys = "0.37"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
@@ -91,6 +143,8 @@ debug = "line-tables-only"
 # Preserve line-tables-only for workspace crates (panic backtraces)
 [profile.dev.package.intent-acp]
 debug = "line-tables-only"
+[profile.dev.package.intent-app]
+debug = "line-tables-only"
 [profile.dev.package.intent-context]
 debug = "line-tables-only"
 [profile.dev.package.intent-core]
@@ -116,6 +170,12 @@ debug = "line-tables-only"
 [profile.dev.package.intent-sourcecontrol]
 debug = "line-tables-only"
 [profile.dev.package.intent-store]
+debug = "line-tables-only"
+[profile.dev.package.intent-svc-remote]
+debug = "line-tables-only"
+[profile.dev.package.intent-svc-runtime]
+debug = "line-tables-only"
+[profile.dev.package.intent-svc-transfer]
 debug = "line-tables-only"
 [profile.dev.package.intent-transport]
 debug = "line-tables-only"

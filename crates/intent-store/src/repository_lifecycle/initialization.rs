@@ -11,17 +11,17 @@ use crate::{Result, Store};
 /// A pending owner's opaque proof bound to the actual managed database/observer.
 /// Only that observer authenticates the erased proof; this envelope is no grant.
 pub struct RepositoryInitializationClaim {
-    domain: Arc<LifecycleDomain>,
-    observer: Arc<dyn RepositoryLifecycleObserver>,
-    original_owner: Box<dyn Any + Send>,
+    pub(crate) domain: Arc<LifecycleDomain>,
+    pub(crate) observer: Arc<dyn RepositoryLifecycleObserver>,
+    pub(crate) original_owner: Box<dyn Any + Send>,
 }
 
 /// A committed original initialization, still subject to owner retirement.
 /// The service must consume its private proof and allocate a NEW live origin;
 /// neither this receipt nor a stored ID upgrades any old/pending callback.
 pub struct RepositoryInitializationConfirmation {
-    domain: Arc<LifecycleDomain>,
-    observer: Arc<dyn RepositoryLifecycleObserver>,
+    pub(crate) domain: Arc<LifecycleDomain>,
+    pub(crate) observer: Arc<dyn RepositoryLifecycleObserver>,
     binding: RepositoryInitializationBinding,
     completion: Box<dyn Any + Send>,
 }
@@ -278,14 +278,7 @@ impl Store {
         observer: Arc<dyn RepositoryLifecycleObserver>,
         original_owner: Box<dyn Any + Send>,
     ) -> Result<RepositoryInitializationClaim> {
-        if !self.has_repository_lifecycle_observer(&observer) {
-            return Err(lifecycle_error("original observer is unavailable"));
-        }
-        Ok(RepositoryInitializationClaim {
-            domain: self.repository_lifecycle.clone(),
-            observer,
-            original_owner,
-        })
+        dispatch!(self, backend => backend.bind_repository_initialization_claim(observer, original_owner))
     }
 
     /// Confirm only the original physical owner's real winning write or load.
@@ -301,15 +294,86 @@ impl Store {
         claim: RepositoryInitializationClaim,
         binding: RepositoryInitializationBinding,
     ) -> Result<RepositoryInitializationConfirmation> {
-        self.initialize_repository_acp_session_outcome(claim, binding)
-            .await
-            .confirmation
+        dispatch!(self, backend => backend.initialize_repository_acp_session(claim, binding).await)
     }
 
     /// Preserve original persistence facts even when owner confirmation fails.
     /// Executes the same strict transaction once; no fallback read or write is
     /// used to recover a canonical ID. A canceled future yields no receipt and
     /// retains the existing unknown-worker protection.
+    pub async fn initialize_repository_acp_session_outcome(
+        &self,
+        claim: RepositoryInitializationClaim,
+        binding: RepositoryInitializationBinding,
+    ) -> RepositoryInitializationOutcome {
+        dispatch!(self, backend => backend.initialize_repository_acp_session_outcome(claim, binding).await)
+    }
+
+    /// Atomically bind an original private native family to the winning session
+    /// write, or verify an exact loaded association without inserting one.
+    /// Persistence remains distinct from later physical-owner confirmation.
+    pub async fn initialize_repository_review_session_outcome(
+        &self,
+        claim: RepositoryInitializationClaim,
+        binding: RepositoryInitializationBinding,
+        enrollment: crate::ReviewContextEnrollmentIntent,
+    ) -> RepositoryInitializationOutcome {
+        dispatch!(self, backend => backend.initialize_repository_review_session_outcome(claim, binding, enrollment).await)
+    }
+
+    /// Preserve ordinary ACP result/accounting behavior in one transaction.
+    /// Optional proof never authorizes the ordinary write: existing service
+    /// gates still apply. Callers must retain their ORIGINAL Store and producer
+    /// result. Strict initialization APIs above are unchanged.
+    pub async fn initialize_repository_acp_session_compatible(
+        &self,
+        claim: Option<RepositoryInitializationClaim>,
+        binding: RepositoryInitializationBinding,
+    ) -> RepositoryAcpCompatibilityOutcome {
+        dispatch!(self, backend => backend.initialize_repository_acp_session_compatible(claim, binding).await)
+    }
+
+    /// Consume a receipt only in its original managed domain/observer.
+    /// The observer's owner must STILL validate its private completion proof
+    /// against intervening retirement before allocating any new live origin.
+    ///
+    /// # Errors
+    /// Rejects a receipt from another or retired database/observer allocation.
+    pub fn consume_repository_initialization_confirmation(
+        &self,
+        observer: &Arc<dyn RepositoryLifecycleObserver>,
+        confirmation: RepositoryInitializationConfirmation,
+    ) -> Result<(RepositoryInitializationBinding, Box<dyn Any + Send>)> {
+        dispatch!(self, backend => backend.consume_repository_initialization_confirmation(observer, confirmation))
+    }
+}
+
+impl crate::SqliteStore {
+    pub fn bind_repository_initialization_claim(
+        &self,
+        observer: Arc<dyn RepositoryLifecycleObserver>,
+        original_owner: Box<dyn Any + Send>,
+    ) -> Result<RepositoryInitializationClaim> {
+        if !self.has_repository_lifecycle_observer(&observer) {
+            return Err(lifecycle_error("original observer is unavailable"));
+        }
+        Ok(RepositoryInitializationClaim {
+            domain: self.repository_lifecycle.clone(),
+            observer,
+            original_owner,
+        })
+    }
+
+    pub async fn initialize_repository_acp_session(
+        &self,
+        claim: RepositoryInitializationClaim,
+        binding: RepositoryInitializationBinding,
+    ) -> Result<RepositoryInitializationConfirmation> {
+        self.initialize_repository_acp_session_outcome(claim, binding)
+            .await
+            .confirmation
+    }
+
     pub async fn initialize_repository_acp_session_outcome(
         &self,
         claim: RepositoryInitializationClaim,
@@ -325,9 +389,6 @@ impl Store {
         }
     }
 
-    /// Atomically bind an original private native family to the winning session
-    /// write, or verify an exact loaded association without inserting one.
-    /// Persistence remains distinct from later physical-owner confirmation.
     pub async fn initialize_repository_review_session_outcome(
         &self,
         claim: RepositoryInitializationClaim,
@@ -511,10 +572,6 @@ impl Store {
         })
     }
 
-    /// Preserve ordinary ACP result/accounting behavior in one transaction.
-    /// Optional proof never authorizes the ordinary write: existing service
-    /// gates still apply. Callers must retain their ORIGINAL Store and producer
-    /// result. Strict initialization APIs above are unchanged.
     pub async fn initialize_repository_acp_session_compatible(
         &self,
         claim: Option<RepositoryInitializationClaim>,
@@ -779,12 +836,6 @@ impl Store {
         Ok(result)
     }
 
-    /// Consume a receipt only in its original managed domain/observer.
-    /// The observer's owner must STILL validate its private completion proof
-    /// against intervening retirement before allocating any new live origin.
-    ///
-    /// # Errors
-    /// Rejects a receipt from another or retired database/observer allocation.
     pub fn consume_repository_initialization_confirmation(
         &self,
         observer: &Arc<dyn RepositoryLifecycleObserver>,
@@ -800,17 +851,20 @@ impl Store {
     }
 }
 
-struct CompatibilityBody {
-    canonical: String,
-    observed: RepositoryInitializationObservation,
-    effect: Option<RepositoryAcpCompatibilityEffect>,
-    rows: u64,
-    dispatched: bool,
-    strict_winner: bool,
+pub(crate) struct CompatibilityBody {
+    pub(crate) canonical: String,
+    pub(crate) observed: RepositoryInitializationObservation,
+    pub(crate) effect: Option<RepositoryAcpCompatibilityEffect>,
+    pub(crate) rows: u64,
+    pub(crate) dispatched: bool,
+    pub(crate) strict_winner: bool,
 }
 
 impl CompatibilityBody {
-    fn observed(canonical: String, observed: RepositoryInitializationObservation) -> Self {
+    pub(crate) fn observed(
+        canonical: String,
+        observed: RepositoryInitializationObservation,
+    ) -> Self {
         Self {
             canonical,
             observed,
@@ -821,7 +875,7 @@ impl CompatibilityBody {
         }
     }
 
-    fn into_result(self) -> RepositoryAcpCompatibilityResult {
+    pub(crate) fn into_result(self) -> RepositoryAcpCompatibilityResult {
         if !matches!(&self.observed, RepositoryInitializationObservation::Present {
             session_id: Some(session_id),
         } if *session_id == self.canonical)
@@ -844,7 +898,7 @@ impl CompatibilityBody {
     }
 }
 
-fn observation(stored: Option<&Option<String>>) -> RepositoryInitializationObservation {
+pub(crate) fn observation(stored: Option<&Option<String>>) -> RepositoryInitializationObservation {
     stored.map_or(RepositoryInitializationObservation::Missing, |session_id| {
         RepositoryInitializationObservation::Present {
             session_id: session_id.clone(),

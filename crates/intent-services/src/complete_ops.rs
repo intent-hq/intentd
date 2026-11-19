@@ -126,6 +126,8 @@ pub(crate) fn one_shot_session_shape(
 
 /// Effort is independent of model selection, and saved choices belong only
 /// to the active provider. Never filter these against cached capabilities.
+/// The deprecated shared `quickActions.defaultReasoningEffort` is never a
+/// candidate: boot copies it into each action.
 fn resolve_quick_action_effort(
     settings: &intent_core::settings_file::SettingsFile,
     quick_action_type: Option<&str>,
@@ -146,22 +148,20 @@ fn resolve_quick_action_effort(
         {
             saved.push(value);
         }
-        if let Some(value) = quick.default_reasoning_effort.as_deref().and_then(nonblank) {
-            saved.push(value);
-        }
     }
     OneShotEffort { explicit, saved }
 }
 
 /// Resolve the quick-action model for a one-shot completion the caller sent no
 /// `model` for (monorepo#1734): `quickActions.typeOverrides[type]`, then
-/// `quickActions.defaultModel`, then `None` — the provider CLI default.
-/// `quick_action_type` is the caller's optional `type` hint (`commit`, `pr`,
-/// `review`, `fast`); the override map is FE-owned, so an unknown key simply
-/// misses and falls through to the default.
+/// `None` — the provider CLI default. The deprecated shared
+/// `quickActions.defaultModel` is not a rung: boot copies it into each
+/// action. `quick_action_type` is the caller's optional `type` hint
+/// (`commit`, `pr`, `review`, `walkthrough`); the override map is FE-owned,
+/// so an unknown key simply misses and falls through to the CLI default.
 ///
 /// `quickActions.providerSettings` is deliberately NOT a rung: it is the FE's
-/// opaque per-provider snapshot cache (restored into the two keys above on a
+/// opaque per-provider snapshot cache (restored into the override map on a
 /// provider switch), not an additional precedence tier.
 ///
 /// The result is a `(provider, bare model)` pair — quick-action settings
@@ -171,7 +171,7 @@ fn resolve_quick_action_effort(
 /// the prefix names the provider to run on when it is registered AND can
 /// serve one-shots (auggie or [`ACP_ONE_SHOT_PROVIDERS`]) — a registered but
 /// one-shot-incapable prefix (e.g. `grok:m`) drops the rung so stale
-/// settings degrade gracefully to the next rung instead of routing to a
+/// settings degrade gracefully to the CLI default instead of routing to a
 /// hard `{ available: false }` — the remainder is the bare model. Either
 /// shape is provider-guarded — the CLI must never be fed a foreign model id
 /// — via `agent.create`'s asymmetric cached-catalog evidence rule
@@ -187,11 +187,9 @@ fn resolve_quick_action_effort(
 /// when the chain produces no pair AND there is no effective provider to
 /// fall back to — the caller's closed gate.
 ///
-/// Every drop is PER RUNG and falls to the next one rather than erroring or
-/// skipping the chain: a dropped type override still tries
-/// `quickActions.defaultModel`, and only when every rung drops does the
-/// effective provider's CLI default apply — a `-32602` here would reject a
-/// model the caller never sent.
+/// A dropped override falls through to the effective provider's CLI default
+/// rather than erroring — a `-32602` here would reject a model the caller
+/// never sent.
 ///
 /// This chain is scoped to one-shot quick actions only — agent sessions,
 /// delegated ones included, keep the background-agnostic creation-time chain
@@ -250,14 +248,6 @@ fn resolve_quick_action_model(
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .and_then(vet)
-        .or_else(|| {
-            quick
-                .default_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .and_then(vet)
-        })
         .map(|(provider, model)| (provider, Some(model)))
         .or_else(|| effective_provider.map(|p| (p.to_string(), None)))
 }
@@ -410,8 +400,8 @@ impl Services {
     ///
     /// With no explicit `model`, the daemon resolves the user's quick-action
     /// settings itself ([`resolve_quick_action_model`], monorepo#1734) so any
-    /// client — not just the FE — gets `quickActions.typeOverrides[type]` /
-    /// `quickActions.defaultModel` for free; `quick_action_type` is the
+    /// client — not just the FE — gets `quickActions.typeOverrides[type]`
+    /// for free; `quick_action_type` is the
     /// caller's optional `type` hint keying the override map. The chain
     /// resolves to a `(provider, model)` pair, so a legacy compound value
     /// naming another registered provider routes the one-shot there.
@@ -459,6 +449,18 @@ impl Services {
             },
         };
 
+        // Keep named-profile replacement errors intact; a bare selection uses
+        // the existing one-shot unavailable result. Check the resolved route,
+        // since a legacy quick-action override can name a different provider.
+        self.ensure_provider_ref_selectable_in(&run_provider, &settings.providers)?;
+        if let Err(error) = crate::agent_ops::ensure_provider_enabled(
+            "agent.completeOnce",
+            &run_provider,
+            settings.providers.enabled.as_ref(),
+        ) {
+            return Ok(unavailable(error));
+        }
+
         let effort = resolve_quick_action_effort(
             &settings,
             quick_action_type.as_deref(),
@@ -466,6 +468,27 @@ impl Services {
             &run_provider,
             reasoning_effort.as_deref(),
         );
+
+        // An orchestrator runs the one-shot on a machine (agent-aux.md
+        // "Quick actions on an orchestrator"), never here.
+        if !self.may_spawn_provider_locally() {
+            let system_prompt = system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
+            return self
+                .complete_once_on_machine(
+                    &run_provider,
+                    &prompt,
+                    system_prompt,
+                    model.as_deref(),
+                    workspace_id,
+                    timeout,
+                    &effort,
+                )
+                .await;
+        }
 
         // Optional cwd pin: unknown workspace surfaces as -32602 (NotFound);
         // a workspace without a filesystem root just runs without a cwd
@@ -488,20 +511,15 @@ impl Services {
         let timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
 
         if run_provider != "auggie" {
-            // A named profile default runs the one-shot with that profile's
-            // saved overlay on its base provider's installation; a missing
-            // profile or disabled base needs a replacement (PROTOCOL §5.54).
-            let profile = Box::pin(self.resolve_selected_profile(&run_provider)).await?;
             return self
-                .complete_once_via_acp(
-                    intent_providers::base_provider_id(&run_provider),
+                .complete_once_failing_over(
+                    &run_provider,
                     &prompt,
                     system_prompt,
                     model.as_deref(),
                     cwd,
                     timeout,
                     &effort,
-                    profile,
                 )
                 .await;
         }
@@ -515,9 +533,31 @@ impl Services {
         }
         let full_prompt = compose_prompt(&prompt, system_prompt);
 
+        let auggie = self.one_shot_auggie_bin()?;
+        let stdout = run_auggie_print(
+            &auggie,
+            model.as_deref(),
+            cwd.as_deref(),
+            &full_prompt,
+            timeout,
+            "One-shot completion",
+        )
+        .await?;
+        let text = clean_agent_message(&stdout);
+        Ok(json!({ "text": text }))
+    }
+
+    /// The auggie CLI for a one-shot: the test seam, else
+    /// `context.auggiePath` (exclusive when set), else discovery.
+    ///
+    /// # Errors
+    ///
+    /// A set `context.auggiePath` that is not a file, or no CLI found.
+    pub(crate) fn one_shot_auggie_bin(&self) -> Result<PathBuf> {
         // Binary resolution order (per spec Design): self.auggie_bin (test seam) →
         // context.auggiePath (user setting, EXCLUSIVE when set) → find_auggie().
-        let auggie = match &self.auggie_bin {
+        let settings = self.effective_settings();
+        Ok(match &self.auggie_bin {
             Some(bin) => bin.clone(),
             None => {
                 // Check context.auggiePath first; when set and non-empty, use it
@@ -546,27 +586,160 @@ impl Services {
                     }
                 }
             }
-        };
-        let stdout = run_auggie_print(
-            &auggie,
-            model.as_deref(),
-            cwd.as_deref(),
-            &full_prompt,
-            timeout,
-            "One-shot completion",
-        )
-        .await?;
-        let text = clean_agent_message(&stdout);
-        Ok(json!({ "text": text }))
+        })
     }
 
-    /// The non-auggie route: run `prompt` (+ `system_prompt`, shaped per
-    /// provider by [`one_shot_session_shape`]) through an ephemeral ACP
-    /// session on the provider's adapter. A provider with no one-shot support
-    /// and one whose adapter cannot be resolved (no binary, no npx) both
-    /// return `{ available: false, reason }`; a resolved adapter that then
-    /// fails the turn surfaces as an error, matching the auggie route's
-    /// spawn/exit failures.
+    /// The non-auggie route with backup failover (PROTOCOL §5.54 Backup
+    /// failover). A quick action whose configuration is out of quota runs
+    /// again on the next `backup: true` profile of the same base provider,
+    /// in saved order, each at most once, with the same prompt and model and
+    /// within the caller's one time budget. The configured selection plays
+    /// the part of a conversation's home: once on a backup, it is a
+    /// candidate again. Like a chat turn, the action starts on the first
+    /// configuration the shared quota cache does not mark exhausted and
+    /// reports what it sees to that cache. Every other failure is returned
+    /// at once. The last quota error is returned when no candidate is left,
+    /// when less than [`MIN_BACKUP_BUDGET`] remains (a backup could not
+    /// finish, yet its account would pay for the prompt), and when a backup
+    /// times out or cannot be resolved.
+    ///
+    /// A named profile runs with its saved overlay on its base provider's
+    /// installation; a missing profile or disabled base needs a replacement.
+    #[expect(clippy::too_many_arguments)]
+    async fn complete_once_failing_over(
+        &self,
+        selection: &str,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        model: Option<&str>,
+        cwd: Option<PathBuf>,
+        timeout_ms: u64,
+        effort: &OneShotEffort,
+    ) -> Result<Value> {
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let home = crate::provider_profiles::canonical_selection(selection);
+        let mut current = home.clone();
+        if self
+            .provider_quota_cache
+            .is_exhausted(&current, chrono::Utc::now())
+        {
+            if let Some(start) = self.quick_action_backup(&current, &home, None) {
+                tracing::info!(from_provider = %current, to_provider = %start, "quick action starts on a backup: provider marked out of quota");
+                current = start;
+            }
+        }
+        let mut tried = Vec::new();
+        let mut last_quota: Option<Error> = None;
+        loop {
+            tried.push(current.clone());
+            let attempt = async {
+                let selected = Box::pin(self.resolve_selected_profile(&current)).await?;
+                let started = chrono::Utc::now();
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let result = self
+                    .complete_once_attempt(
+                        intent_providers::base_provider_id(&current),
+                        prompt,
+                        system_prompt,
+                        model,
+                        cwd.clone(),
+                        u64::try_from(remaining.as_millis())
+                            .unwrap_or(u64::MAX)
+                            .max(1),
+                        effort,
+                        selected.overlay,
+                    )
+                    .await;
+                Ok::<_, Error>((selected.read, started, result))
+            };
+            // A backup is bounded by the call's deadline as a whole, setup
+            // included; dropping the attempt reaps its adapter. The first
+            // attempt keeps the adapter's own setup budgets.
+            let outcome = match &last_quota {
+                Some(_) => tokio::time::timeout_at(deadline.into(), attempt).await,
+                None => Ok(attempt.await),
+            };
+            let (read, started, result) = match outcome {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => return Err(last_quota.unwrap_or(error)),
+                Err(_) => {
+                    tracing::info!(provider = %current, "quick action deadline reached on a backup; returning the quota error");
+                    return Err(last_quota.unwrap_or_else(|| {
+                        Error::Internal(format!("{current}: one-shot prompt timed out"))
+                    }));
+                }
+            };
+            let quota_error = match result {
+                Ok(value) => {
+                    if value.get("text").is_some() {
+                        self.provider_quota_cache
+                            .mark_working(&read, started, chrono::Utc::now());
+                    }
+                    return Ok(value);
+                }
+                Err(failure) => match failure.kind {
+                    FailureKind::Quota => failure.error,
+                    FailureKind::Timeout => return Err(last_quota.unwrap_or(failure.error)),
+                    FailureKind::Other => return Err(failure.error),
+                },
+            };
+            let now = chrono::Utc::now();
+            let reported = crate::provider_return::parse_reset_time(&quota_error.to_string(), now);
+            self.provider_quota_cache
+                .mark_exhausted(&read, reported, now);
+            if deadline.saturating_duration_since(std::time::Instant::now()) < MIN_BACKUP_BUDGET {
+                return Err(quota_error);
+            }
+            let Some(next) = self.quick_action_backup(&current, &home, Some(&tried)) else {
+                return Err(quota_error);
+            };
+            tracing::info!(from_provider = %current, to_provider = %next, "provider quota exhausted; quick action retries on backup profile");
+            last_quota = Some(quota_error);
+            current = next;
+        }
+    }
+
+    /// The next configuration of `current`'s backup rotation for a quick
+    /// action whose configured selection is `home` (a candidate again once
+    /// the action is on a backup). With `tried`, the walk after a quota failure
+    /// ([`crate::quota_failover::next_candidate_avoiding`]); without, where
+    /// to start instead of a configuration marked exhausted
+    /// ([`crate::quota_failover::first_unmarked_candidate`]).
+    fn quick_action_backup(
+        &self,
+        current: &str,
+        home: &str,
+        tried: Option<&[String]>,
+    ) -> Option<String> {
+        let profiles = self
+            .provider_profiles
+            .profiles()
+            .inspect_err(|e| tracing::warn!(error = %e, "quick-action failover skipped: profiles unreadable"))
+            .ok()?;
+        let settings = self.effective_settings();
+        let enabled = settings.providers.enabled.as_ref();
+        let exhausted = self.exhausted_providers();
+        match tried {
+            Some(tried) => crate::quota_failover::next_candidate_avoiding(
+                current,
+                Some(home),
+                tried,
+                &exhausted,
+                &profiles,
+                enabled,
+            ),
+            None => crate::quota_failover::first_unmarked_candidate(
+                current,
+                Some(home),
+                &exhausted,
+                &profiles,
+                enabled,
+            ),
+        }
+    }
+
+    /// [`Self::complete_once_attempt`] without the failure kind.
+    #[cfg(all(test, unix))]
     #[expect(clippy::too_many_arguments)]
     async fn complete_once_via_acp(
         &self,
@@ -579,6 +752,39 @@ impl Services {
         effort: &OneShotEffort,
         profile: Option<std::sync::Arc<intent_acp::ProfileEnv>>,
     ) -> Result<Value> {
+        self.complete_once_attempt(
+            provider_id,
+            prompt,
+            system_prompt,
+            model,
+            cwd,
+            timeout_ms,
+            effort,
+            profile,
+        )
+        .await
+        .map_err(|failure| failure.error)
+    }
+
+    /// One attempt on the non-auggie route: run `prompt` (+ `system_prompt`,
+    /// shaped per provider by [`one_shot_session_shape`]) through an
+    /// ephemeral ACP session on the provider's adapter. A provider with no
+    /// one-shot support and one whose adapter cannot be resolved (no binary,
+    /// no npx) both return `{ available: false, reason }`; a resolved adapter
+    /// that then fails the turn surfaces as an error, matching the auggie
+    /// route's spawn/exit failures, flagged when it is a quota rejection.
+    #[expect(clippy::too_many_arguments)]
+    async fn complete_once_attempt(
+        &self,
+        provider_id: &str,
+        prompt: &str,
+        system_prompt: Option<&str>,
+        model: Option<&str>,
+        cwd: Option<PathBuf>,
+        timeout_ms: u64,
+        effort: &OneShotEffort,
+        profile: Option<std::sync::Arc<intent_acp::ProfileEnv>>,
+    ) -> std::result::Result<Value, AttemptFailure> {
         if !ACP_ONE_SHOT_PROVIDERS.contains(&provider_id) {
             return Ok(unavailable(format!(
                 "completeOnce is not supported for the resolved provider: {provider_id}"
@@ -675,21 +881,111 @@ impl Services {
             // failure: the caller waited out its whole timeout for a slot in
             // the daemon-wide adapter bound and no provider was ever launched,
             // so the client can back off and retry safely (monorepo#2062).
-            Err(OneShotError::QueueTimeout { waited_ms, limit }) => Err(Error::AdapterBusy {
-                provider: provider_id.to_string(),
-                waited_ms,
-                limit,
+            Err(OneShotError::QueueTimeout { waited_ms, limit }) => Err(AttemptFailure {
+                error: Error::AdapterBusy {
+                    provider: provider_id.to_string(),
+                    waited_ms,
+                    limit,
+                },
+                kind: FailureKind::Timeout,
             }),
-            Err(OneShotError::InvalidEffort(message)) => Err(Error::InvalidParams(message)),
-            Err(err) => Err(Error::Internal(format!("{provider_id}: {err}"))),
+            Err(OneShotError::InvalidEffort(message)) => Err(Error::InvalidParams(message).into()),
+            Err(err) => Err(AttemptFailure {
+                kind: if is_quota_rejection(&err) {
+                    FailureKind::Quota
+                } else if matches!(
+                    err,
+                    OneShotError::SetupTimeout | OneShotError::PromptTimeout
+                ) {
+                    FailureKind::Timeout
+                } else {
+                    FailureKind::Other
+                },
+                error: Error::Internal(format!("{provider_id}: {err}")),
+            }),
         }
     }
 }
+
+/// The least time a quota failover leaves a backup: with less, a quick
+/// action returns the quota error instead of starting a prompt it cannot
+/// wait for.
+const MIN_BACKUP_BUDGET: Duration = Duration::from_secs(5);
+
+/// A failed one-shot attempt and its kind.
+struct AttemptFailure {
+    error: Error,
+    kind: FailureKind,
+}
+
+/// What a failed one-shot attempt means for backup failover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    /// The provider rejected it for quota ([`is_quota_rejection`]).
+    Quota,
+    /// It ran out of time: queued for an adapter slot, in setup, or in the
+    /// prompt.
+    Timeout,
+    Other,
+}
+
+impl From<Error> for AttemptFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            kind: FailureKind::Other,
+        }
+    }
+}
+
+/// Whether a one-shot failure is a provider quota rejection: an adapter
+/// error, or an adapter exit whose stderr says so, read with the message
+/// classifier chat uses. Spawn and transport failures are local, like the
+/// variants [`intent_acp::is_quota_exceeded`] excludes.
+fn is_quota_rejection(err: &OneShotError) -> bool {
+    matches!(err, OneShotError::Rpc(_) | OneShotError::Exited(_))
+        && intent_acp::message_is_quota_exceeded(&err.to_string())
+}
+
+mod remote;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use intent_store::Store;
+
+    /// Only a provider rejection counts as quota: a local failure never
+    /// moves a quick action to a backup, whatever its text says.
+    #[test]
+    fn only_adapter_errors_and_exits_can_be_quota_rejections() {
+        let rate_limited = intent_acp::JsonRpcError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: Some(json!(
+                r#"{"type":"rate_limit_error","message":"usage limit reached"}"#
+            )),
+        };
+        let usage = "429 Too Many Requests: usage limit reached";
+        assert!(is_quota_rejection(&OneShotError::Rpc(rate_limited)));
+        assert!(is_quota_rejection(&OneShotError::Exited(format!(
+            "exit 1: {usage}"
+        ))));
+        for local in [
+            OneShotError::Spawn(usage.into()),
+            OneShotError::Transport(usage.into()),
+            OneShotError::Exited("exit 1: write failed: Disk quota exceeded (os error 122)".into()),
+            OneShotError::PromptTimeout,
+            OneShotError::Empty,
+        ] {
+            assert!(!is_quota_rejection(&local), "{local}");
+        }
+        let plain = intent_acp::JsonRpcError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: Some(json!("model not found")),
+        };
+        assert!(!is_quota_rejection(&OneShotError::Rpc(plain)));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -702,7 +998,10 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             let (_tmp, services) = services_with_settings(&[
                 ("model.defaultProvider", json!(provider)),
-                ("quickActions.defaultReasoningEffort", json!("high")),
+                (
+                    "quickActions.typeReasoningEffortOverrides",
+                    json!({"commit":"high"}),
+                ),
                 ("providers.paths", json!({provider:bin})),
             ])
             .await;
@@ -718,7 +1017,7 @@ mod tests {
                         "inspect".into(),
                         None,
                         Some("supported".into()),
-                        None,
+                        Some("commit".into()),
                         None,
                         None,
                         None,
@@ -785,7 +1084,7 @@ mod tests {
     /// RAII temp `SQLite` store: the db (and its `-wal`/`-shm` sidecars) live in
     /// a guarded temp dir removed on drop — including on panic — unless
     /// `INTENTD_TEST_KEEP_TMP` (non-empty) is set.
-    struct TempDb {
+    pub(super) struct TempDb {
         dir: tempfile::TempDir,
         path: PathBuf,
     }
@@ -815,7 +1114,7 @@ mod tests {
                 serde_json::json!("auggie"),
             )])
             .expect("set model.defaultProvider");
-        let services = Services::new(store)
+        let services = Services::new_isolated(store)
             .with_auggie_bin(bin)
             .with_settings_registry(registry);
         (tmp, services)
@@ -854,8 +1153,8 @@ mod tests {
         // `model.defaultProvider` unset.
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
-        let services =
-            Services::new(store).with_auggie_bin(PathBuf::from("/nonexistent/intentd-test/auggie"));
+        let services = Services::new_isolated(store)
+            .with_auggie_bin(PathBuf::from("/nonexistent/intentd-test/auggie"));
         let v = services
             .agent_complete_once_op("hi".into(), None, None, None, None, None, None)
             .await
@@ -873,7 +1172,9 @@ mod tests {
     /// Services wired to a settings registry seeded with `keys`, with no
     /// auggie test seam — the routing tests drive the provider gate purely
     /// from settings.
-    async fn services_with_settings(keys: &[(&str, serde_json::Value)]) -> (TempDb, Services) {
+    pub(super) async fn services_with_settings(
+        keys: &[(&str, serde_json::Value)],
+    ) -> (TempDb, Services) {
         let tmp = TempDb::new();
         let store = Store::open(&tmp.path).await.expect("open store");
         let registry = std::sync::Arc::new(
@@ -885,7 +1186,7 @@ mod tests {
             .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect();
         registry.apply(&applied).expect("apply settings");
-        let services = Services::new(store).with_settings_registry(registry);
+        let services = Services::new_isolated(store).with_settings_registry(registry);
         // Installed providers use a pinned adapter through npx. Route their
         // fixture executables through the explicit npx test seam as well.
         let fixture_npx = keys
@@ -902,12 +1203,69 @@ mod tests {
         (tmp, services)
     }
 
+    #[tokio::test]
+    async fn complete_once_disabled_provider_never_launches_default_or_override() {
+        for provider in ["auggie", "codex", "claude-code", "pi"] {
+            for explicit_model in [None, Some("default".to_string())] {
+                let (_tmp, services) = services_with_settings(&[
+                    ("model.defaultProvider", json!(provider)),
+                    ("providers.enabled", json!({ provider: false })),
+                ])
+                .await;
+                let result = services
+                    .agent_complete_once_op(
+                        "hi".into(),
+                        None,
+                        explicit_model,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result["available"], false, "{provider}: {result}");
+                let reason = result["reason"].as_str().unwrap();
+                assert!(reason.contains("is not enabled"), "{result}");
+                assert!(reason.contains("Settings > Providers"), "{result}");
+            }
+        }
+
+        // The override's route is disabled even though the app default is not.
+        let (_tmp, services) = services_with_settings(&[
+            ("model.defaultProvider", json!("codex")),
+            (
+                "quickActions.typeOverrides",
+                json!({ "commit": "auggie:sonnet4.5" }),
+            ),
+            ("providers.enabled", json!({ "auggie": false })),
+        ])
+        .await;
+        let result = services
+            .agent_complete_once_op(
+                "hi".into(),
+                None,
+                None,
+                Some("commit".into()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["available"], false);
+        assert!(
+            result["reason"].as_str().unwrap().contains("\"auggie\""),
+            "{result}"
+        );
+    }
+
     /// Executable stand-in for a provider's ACP adapter: a shell wrapper that
     /// execs node on an inline mock adapter answering `initialize`,
     /// `session/new`, and one `session/prompt` with `reply` streamed as an
     /// `agent_message_chunk`.
     #[cfg(unix)]
-    fn fake_acp_adapter(tag: &str, reply: &str) -> (tempfile::TempDir, PathBuf) {
+    pub(super) fn fake_acp_adapter(tag: &str, reply: &str) -> (tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let dir = crate::tests::test_tempdir(&format!("intentd-complete-acp-{tag}-"));
         let script = dir.path().join("adapter.mjs");
@@ -1720,7 +2078,8 @@ rl.on('line', (line) => {
                 json!(fake.to_str().unwrap()),
             )])
             .expect("set setting");
-        let services = Services::new(store.clone()).with_settings_registry(registry.clone());
+        let services =
+            Services::new_isolated(store.clone()).with_settings_registry(registry.clone());
         let result = services
             .agent_complete_once_op("test".into(), None, None, None, None, None, None)
             .await
@@ -1734,7 +2093,8 @@ rl.on('line', (line) => {
                 json!("/nonexistent/auggie"),
             )])
             .expect("set setting");
-        let services = Services::new(store.clone()).with_settings_registry(registry.clone());
+        let services =
+            Services::new_isolated(store.clone()).with_settings_registry(registry.clone());
         let err = services
             .agent_complete_once_op("test".into(), None, None, None, None, None, None)
             .await
@@ -1794,18 +2154,25 @@ rl.on('line', (line) => {
         assert_eq!(v["text"], "System: be terse\n\nwhy?");
     }
 
-    /// A `SettingsFile` carrying only the quick-action model keys.
+    /// A `SettingsFile` carrying only the per-action quick-action models.
     fn quick_action_settings(
-        default_model: Option<&str>,
         type_overrides: &[(&str, &str)],
     ) -> intent_core::settings_file::SettingsFile {
         let mut settings = intent_core::settings_file::SettingsFile::default();
-        settings.quick_actions.default_model = default_model.map(str::to_string);
         settings.quick_actions.type_overrides = type_overrides
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         settings
+    }
+
+    /// Resolve the `commit` action against `settings` on the given catalog.
+    fn commit_model(
+        settings: &intent_core::settings_file::SettingsFile,
+        catalog: &crate::model_catalog::ModelCatalogCache,
+        effective: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        resolve_quick_action_model(settings, &catalog.reader(None), Some("commit"), effective)
     }
 
     /// Empty catalog cache: no cached entry for any provider, so bare ids pass
@@ -1831,64 +2198,44 @@ rl.on('line', (line) => {
 
     #[test]
     fn quick_action_model_precedence() {
-        // typeOverrides[type] outranks defaultModel; an absent/blank override
-        // (and an unknown type key) falls through to the default; nothing
-        // configured resolves to the CLI default. Bare values pair with the
-        // effective provider.
+        // typeOverrides[type] is the only rung; an absent/blank override, an
+        // unknown type key, or no type resolves to the CLI default. Bare
+        // values pair with the effective provider.
         let catalog = empty_catalog();
-        let settings = quick_action_settings(Some("sonnet4.5"), &[("commit", "haiku4.5")]);
+        let settings = quick_action_settings(&[("commit", "haiku4.5")]);
         assert_eq!(
-            resolve_quick_action_model(
-                &settings,
-                &catalog.reader(None),
-                Some("commit"),
-                Some("auggie")
-            ),
+            commit_model(&settings, &catalog, Some("auggie")),
             on("auggie", "haiku4.5")
         );
+        for kind in [Some("pr"), Some("not-a-type"), None] {
+            assert_eq!(
+                resolve_quick_action_model(&settings, &catalog.reader(None), kind, Some("auggie")),
+                cli_default("auggie"),
+                "{kind:?} has no override"
+            );
+        }
+        let blank = quick_action_settings(&[("commit", "  ")]);
         assert_eq!(
-            resolve_quick_action_model(
-                &settings,
-                &catalog.reader(None),
-                Some("pr"),
-                Some("auggie")
-            ),
-            on("auggie", "sonnet4.5")
-        );
-        assert_eq!(
-            resolve_quick_action_model(
-                &settings,
-                &catalog.reader(None),
-                Some("not-a-type"),
-                Some("auggie")
-            ),
-            on("auggie", "sonnet4.5")
-        );
-        assert_eq!(
-            resolve_quick_action_model(&settings, &catalog.reader(None), None, Some("auggie")),
-            on("auggie", "sonnet4.5")
-        );
-
-        let blank = quick_action_settings(Some("  "), &[("commit", "")]);
-        assert_eq!(
-            resolve_quick_action_model(
-                &blank,
-                &catalog.reader(None),
-                Some("commit"),
-                Some("auggie")
-            ),
+            commit_model(&blank, &catalog, Some("auggie")),
             cli_default("auggie"),
             "blank values read as unset, not as an empty model id"
         );
-        assert_eq!(
-            resolve_quick_action_model(
-                &intent_core::settings_file::SettingsFile::default(),
-                &catalog.reader(None),
-                Some("commit"),
-                Some("auggie")
-            ),
-            cli_default("auggie")
-        );
+    }
+
+    #[test]
+    fn quick_action_shared_model_is_never_a_rung() {
+        // The deprecated shared model is copied into each action at boot; a
+        // value left in the file must not change any resolution.
+        let catalog = empty_catalog();
+        let mut settings = quick_action_settings(&[("commit", "not-a-provider:haiku")]);
+        settings.quick_actions.default_model = Some("sonnet4.5".into());
+        for kind in [Some("commit"), Some("pr"), None] {
+            assert_eq!(
+                resolve_quick_action_model(&settings, &catalog.reader(None), kind, Some("auggie")),
+                cli_default("auggie"),
+                "{kind:?} must not fall back to the shared model"
+            );
+        }
     }
 
     #[test]
@@ -1897,14 +2244,14 @@ rl.on('line', (line) => {
         // pair: a registered prefix routes the one-shot to that provider —
         // even a foreign one — instead of being dropped.
         let catalog = empty_catalog();
-        let settings = quick_action_settings(Some("auggie:sonnet4.5"), &[]);
+        let settings = quick_action_settings(&[("commit", "auggie:sonnet4.5")]);
         assert_eq!(
-            resolve_quick_action_model(&settings, &catalog.reader(None), None, Some("auggie")),
+            commit_model(&settings, &catalog, Some("auggie")),
             on("auggie", "sonnet4.5")
         );
-        let settings = quick_action_settings(Some("codex:gpt-5"), &[]);
+        let settings = quick_action_settings(&[("commit", "codex:gpt-5")]);
         assert_eq!(
-            resolve_quick_action_model(&settings, &catalog.reader(None), None, Some("auggie")),
+            commit_model(&settings, &catalog, Some("auggie")),
             on("codex", "gpt-5"),
             "a foreign registered prefix routes the one-shot to that provider"
         );
@@ -1916,23 +2263,22 @@ rl.on('line', (line) => {
         // pair when the default provider is undecidable; a bare rung has
         // nothing to pair with and the chain resolves to None (closed gate).
         let catalog = empty_catalog();
-        let compound = quick_action_settings(Some("codex:gpt-5"), &[]);
+        let compound = quick_action_settings(&[("commit", "codex:gpt-5")]);
         assert_eq!(
-            resolve_quick_action_model(&compound, &catalog.reader(None), None, None),
+            commit_model(&compound, &catalog, None),
             on("codex", "gpt-5"),
             "a decidable compound rung must open the gate on its own"
         );
-        let bare = quick_action_settings(Some("sonnet4.5"), &[]);
+        let bare = quick_action_settings(&[("commit", "sonnet4.5")]);
         assert_eq!(
-            resolve_quick_action_model(&bare, &catalog.reader(None), None, None),
+            commit_model(&bare, &catalog, None),
             None,
             "a bare rung with no effective provider must close the gate"
         );
         assert_eq!(
-            resolve_quick_action_model(
+            commit_model(
                 &intent_core::settings_file::SettingsFile::default(),
-                &catalog.reader(None),
-                None,
+                &catalog,
                 None
             ),
             None,
@@ -1952,9 +2298,9 @@ rl.on('line', (line) => {
             "auggie:",
             "codex:org:model",
         ] {
-            let settings = quick_action_settings(Some(legacy), &[]);
+            let settings = quick_action_settings(&[("commit", legacy)]);
             assert_eq!(
-                resolve_quick_action_model(&settings, &catalog.reader(None), None, Some("auggie")),
+                commit_model(&settings, &catalog, Some("auggie")),
                 cli_default("auggie"),
                 "{legacy} must fall through to the CLI default"
             );
@@ -1969,58 +2315,18 @@ rl.on('line', (line) => {
         // hard `{ available: false }`.
         let catalog = empty_catalog();
         for legacy in ["grok:m", "droid:m", "opencode:m"] {
-            let settings = quick_action_settings(Some(legacy), &[]);
+            let settings = quick_action_settings(&[("commit", legacy)]);
             assert_eq!(
-                resolve_quick_action_model(&settings, &catalog.reader(None), None, Some("auggie")),
+                commit_model(&settings, &catalog, Some("auggie")),
                 cli_default("auggie"),
                 "{legacy} must fall through to the CLI default"
             );
             assert_eq!(
-                resolve_quick_action_model(&settings, &catalog.reader(None), None, None),
+                commit_model(&settings, &catalog, None),
                 None,
                 "{legacy} with no effective provider must close the gate"
             );
         }
-        // The dropped override still falls to a capable default rung.
-        let settings = quick_action_settings(Some("codex:gpt-5"), &[("commit", "grok:m")]);
-        assert_eq!(
-            resolve_quick_action_model(&settings, &catalog.reader(None), Some("commit"), None),
-            on("codex", "gpt-5"),
-            "a dropped non-one-shot override must fall to the default-model rung"
-        );
-    }
-
-    #[test]
-    fn quick_action_dropped_override_falls_to_default_model() {
-        // A drop is per rung: a malformed type override still falls through
-        // to a valid quickActions.defaultModel — the documented override →
-        // default → CLI-default chain — rather than skipping straight to the
-        // CLI default.
-        let catalog = empty_catalog();
-        let settings =
-            quick_action_settings(Some("sonnet4.5"), &[("commit", "not-a-provider:haiku")]);
-        assert_eq!(
-            resolve_quick_action_model(
-                &settings,
-                &catalog.reader(None),
-                Some("commit"),
-                Some("auggie")
-            ),
-            on("auggie", "sonnet4.5"),
-            "a dropped override must fall to the default-model rung"
-        );
-        // Both rungs malformed ⇒ CLI default.
-        let settings =
-            quick_action_settings(Some("bogus:gpt-5"), &[("commit", "not-a-provider:haiku")]);
-        assert_eq!(
-            resolve_quick_action_model(
-                &settings,
-                &catalog.reader(None),
-                Some("commit"),
-                Some("auggie")
-            ),
-            cli_default("auggie")
-        );
     }
 
     #[test]
@@ -2029,14 +2335,9 @@ rl.on('line', (line) => {
         // cached catalog for the effective provider the id passes, and it is
         // dropped only when that provider's own catalog disproves ownership
         // while another provider claims it.
-        let settings = quick_action_settings(Some("grok-4"), &[]);
+        let settings = quick_action_settings(&[("commit", "grok-4")]);
         assert_eq!(
-            resolve_quick_action_model(
-                &settings,
-                &empty_catalog().reader(None),
-                None,
-                Some("auggie")
-            ),
+            commit_model(&settings, &empty_catalog(), Some("auggie")),
             on("auggie", "grok-4"),
             "no cached evidence must not drop a bare id"
         );
@@ -2054,13 +2355,13 @@ rl.on('line', (line) => {
             vec![serde_json::json!({ "id": "grok-4", "provider": "grok" })],
         );
         assert_eq!(
-            resolve_quick_action_model(&settings, &catalog.reader(None), None, Some("auggie")),
+            commit_model(&settings, &catalog, Some("auggie")),
             cli_default("auggie"),
             "a bare id the effective provider's catalog disproves is dropped"
         );
-        let owned = quick_action_settings(Some("sonnet4.5"), &[]);
+        let owned = quick_action_settings(&[("commit", "sonnet4.5")]);
         assert_eq!(
-            resolve_quick_action_model(&owned, &catalog.reader(None), None, Some("auggie")),
+            commit_model(&owned, &catalog, Some("auggie")),
             on("auggie", "sonnet4.5")
         );
         // The ownership guard applies to a compound rung's own pair too: a
@@ -2076,9 +2377,9 @@ rl.on('line', (line) => {
             &codex_version,
             vec![serde_json::json!({ "id": "gpt-5", "provider": "codex" })],
         );
-        let foreign = quick_action_settings(Some("codex:sonnet4.5"), &[]);
+        let foreign = quick_action_settings(&[("commit", "codex:sonnet4.5")]);
         assert_eq!(
-            resolve_quick_action_model(&foreign, &catalog.reader(None), None, Some("auggie")),
+            commit_model(&foreign, &catalog, Some("auggie")),
             cli_default("auggie"),
             "a split pair failing its own provider's ownership guard drops"
         );
@@ -2095,8 +2396,8 @@ rl.on('line', (line) => {
     #[tokio::test]
     async fn complete_once_applies_quick_action_settings_when_model_omitted() {
         // monorepo#1734: with no explicit `model`, the daemon resolves the
-        // user's quick-action settings itself — the `type` override first,
-        // then the default — so any client gets the setting for free.
+        // user's quick-action settings itself — the `type` override, else the
+        // CLI default — so any client gets the setting for free.
         let (_bin_dir, bin) = fake_auggie_echoing_args("quick-actions");
         let (tmp, services) = services_with_bin(bin).await;
         let registry = crate::SettingsRegistry::load(tmp.dir.path().join("config.toml"))
@@ -2106,10 +2407,6 @@ rl.on('line', (line) => {
                 (
                     "model.defaultProvider".to_string(),
                     serde_json::json!("auggie"),
-                ),
-                (
-                    "quickActions.defaultModel".to_string(),
-                    serde_json::json!("sonnet4.5"),
                 ),
                 (
                     "quickActions.typeOverrides".to_string(),
@@ -2141,8 +2438,8 @@ rl.on('line', (line) => {
             .await
             .unwrap();
         assert!(
-            v["text"].as_str().unwrap().contains("--model sonnet4.5"),
-            "an unset override falls through to the quick-action default, got {v:?}"
+            !v["text"].as_str().unwrap().contains("--model"),
+            "an unset override falls through to the CLI default, got {v:?}"
         );
 
         // An explicit client model always wins over the settings chain.
@@ -2227,7 +2524,11 @@ rl.on('line', (line) => {
                 "codex",
                 explicit,
             );
-            assert_eq!(resolved.saved, ["high", "low"]);
+            assert_eq!(
+                resolved.saved,
+                ["high"],
+                "the shared effort is never a candidate"
+            );
             assert_eq!(
                 resolved.explicit.as_deref(),
                 explicit.filter(|s| !s.trim().is_empty())
@@ -2236,7 +2537,7 @@ rl.on('line', (line) => {
         assert_eq!(
             resolve_quick_action_effort(&settings, Some(" commit "), Some("codex"), "codex", None)
                 .saved,
-            ["high", "low"],
+            ["high"],
             "action type normalization must match model resolution"
         );
         let other = resolve_quick_action_effort(
@@ -2248,9 +2549,10 @@ rl.on('line', (line) => {
         );
         assert!(other.saved.is_empty());
         assert_eq!(other.explicit.as_deref(), Some("high"));
-        assert_eq!(
-            resolve_quick_action_effort(&settings, None, Some("codex"), "codex", None).saved,
-            ["low"]
+        assert!(
+            resolve_quick_action_effort(&settings, None, Some("codex"), "codex", None)
+                .saved
+                .is_empty()
         );
     }
 
@@ -2261,19 +2563,19 @@ rl.on('line', (line) => {
         let (_tmp, svc) = services_with_settings(&[
             ("model.defaultProvider", json!("claude-code")),
             ("providers.paths", json!({"claude-code":bin})),
-            ("quickActions.defaultReasoningEffort", json!("low")),
             (
                 "quickActions.typeReasoningEffortOverrides",
-                json!({"commit":"high", "pr":"stale", "fast":""}),
+                json!({"commit":"high", "pr":"low", "fast":""}),
             ),
             ("model.defaultReasoningEffort", json!("ordinary-agent-only")),
         ])
         .await;
+        // "medium" is the adapter's own default: nothing was applied.
         for (kind, explicit, expected) in [
             (Some("commit"), None, "high"),
             (Some("pr"), None, "low"),
-            (Some("fast"), None, "low"),
-            (None, None, "low"),
+            (Some("fast"), None, "medium"),
+            (None, None, "medium"),
             (Some("commit"), Some("low"), "low"),
             (Some("commit"), Some("  "), "high"),
         ] {
@@ -2315,10 +2617,21 @@ rl.on('line', (line) => {
         svc.settings_registry
             .as_ref()
             .unwrap()
-            .apply(&[("quickActions.defaultReasoningEffort".into(), json!("high"))])
+            .apply(&[(
+                "quickActions.typeReasoningEffortOverrides".into(),
+                json!({"commit":"high"}),
+            )])
             .unwrap();
         let reply = svc
-            .agent_complete_once_op("hi".into(), None, None, None, None, None, None)
+            .agent_complete_once_op(
+                "hi".into(),
+                None,
+                None,
+                Some("commit".into()),
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(!reply["text"].as_str().unwrap().contains("effort"));
@@ -2326,14 +2639,15 @@ rl.on('line', (line) => {
     #[cfg(unix)]
     #[tokio::test]
     async fn quick_action_effort_live_selector_overrules_nonempty_cached_levels() {
-        for (cached, live, expected) in [("low", "high", "high"), ("high", "low", "low")] {
+        // An unsupported saved effort is skipped: no shared fallback remains,
+        // so the adapter keeps its own default ("medium").
+        for (cached, live, expected) in [("low", "high", "high"), ("high", "low", "medium")] {
             let (_dir, bin, _, _cli_env) =
                 crate::test_support::quick_action_effort_adapter(&json!({"modelValues":[live]}));
             let (_tmp, svc) = services_with_settings(&[
                 ("model.defaultProvider", json!("claude-code")),
                 ("providers.paths", json!({"claude-code":bin})),
-                ("quickActions.defaultModel", json!("chosen")),
-                ("quickActions.defaultReasoningEffort", json!("low")),
+                ("quickActions.typeOverrides", json!({"commit":"chosen"})),
                 (
                     "quickActions.typeReasoningEffortOverrides",
                     json!({"commit":"high"}),
@@ -2394,7 +2708,7 @@ rl.on('line', (line) => {
         let (tmp, svc) =
             services_with_settings(&[("providers.paths", json!({"claude-code":bin}))]).await;
         let config = tmp.dir.path().join("legacy.toml");
-        std::fs::write(&config, format!("[model]\ndefaultProvider = \"codex\"\n[quickActions]\ndefaultModel = \"claude-code:chosen\"\ndefaultReasoningEffort = \"low\"\n[quickActions.typeReasoningEffortOverrides]\ncommit = \"high\"\n[providers.paths]\nclaude-code = {bin:?}\n")).unwrap();
+        std::fs::write(&config, format!("[model]\ndefaultProvider = \"codex\"\n[quickActions.typeOverrides]\ncommit = \"claude-code:chosen\"\n[quickActions.typeReasoningEffortOverrides]\ncommit = \"high\"\n[providers.paths]\nclaude-code = {bin:?}\n")).unwrap();
         let svc = svc.with_settings_registry(std::sync::Arc::new(
             crate::SettingsRegistry::load(config).unwrap(),
         ));

@@ -30,6 +30,7 @@ async fn list(srv: &Server, id: &WorkspaceId) -> Value {
     reply["result"].clone()
 }
 
+#[track_caller]
 fn named<'a>(skills: &'a Value, name: &str) -> &'a Value {
     let matches: Vec<_> = skills
         .as_array()
@@ -78,7 +79,7 @@ async fn wss_linked_skills_external_edits_additions_deletions_and_root_retarget_
     .await
     .expect("subscription reply");
     assert!(sub["result"]["subscriptionId"].is_string(), "{sub}");
-    let cache = Services::new(srv.store.clone()).git_status_cache();
+    let cache = Services::new_isolated(srv.store.clone()).git_status_cache();
     let refresher = Arc::new(GitStatusRefresher::start(
         srv.bus.clone(),
         srv.api.clone(),
@@ -494,7 +495,8 @@ async fn wss_linked_skills_custom_config_directory_and_empty_fallback() {
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
         std::fs::create_dir_all(data.join("workspaces")).unwrap();
-        let mut daemon = common::DaemonGuard::process_only(command.spawn().unwrap());
+        let mut daemon =
+            common::DaemonGuard::process_only(common::spawn_guarded(&mut command).unwrap());
         let socket = data.join("intentd.sock");
         common::await_daemon_listening(daemon.child_mut(), &socket, &log_path).await;
         let status = common::await_wss_status_logged(&socket, &log_path).await;

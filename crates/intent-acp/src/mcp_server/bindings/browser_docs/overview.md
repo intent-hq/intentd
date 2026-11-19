@@ -128,6 +128,20 @@ navigation are deterministic offscreen thanks to viewport emulation. Reveal a ta
 only when the user should see it, and prefer the default `focus: false` so you never
 steal focus.
 
+**Frame rate during agent use.** While you act on a tab you own, it draws at full
+frame rate (requestAnimationFrame, CSS animations, timers) even when it is hidden or
+the app window is minimized or covered. Content actions on it (`evaluate`,
+`screenshot`, `snapshot`, `getAccessibilityTree`, the input actions, `navigate`, `focusTab`,
+`startSession`, and the `startCapture` / `captureStep` / `startTrace` session steps)
+keep it at full rate for as long as they run and for 30 s
+after your last action; after that an idle hidden tab drops back to a throttled,
+uneven rate to save battery. So animation, flicker and timing measured
+inside one `evaluate`, or across calls a few seconds apart, are real. After a longer
+gap, the first frames of the next action can still be throttled: send a cheap action
+first (e.g. `evaluate` of `1`). A trace or capture whose steps are more than 30 s apart
+is throttled in between, so keep its start and stop close together. Tabs you do not
+own keep the browser's normal throttling.
+
 **Capture ops and workspace visibility.** Layout-only actions (`openTab` hidden or
 visible, `closeTab`, `showTab`, `focusTab`, `claimTab`, `resizeTab`, …) do not need
 the workspace to be open/visible in the app: they apply their effects to the
@@ -138,7 +152,7 @@ succeed, skip the UI focus attempt, and the action result carries an additive
 `warning` string stating that the workspace is not visible so no UI focus was
 attempted (the field is absent when the workspace is visible).
 
-Capture ops (`screenshot`, `getAccessibilityTree`, `evaluate`) and `navigate` (which
+Capture ops (`screenshot`, `getAccessibilityTree`, `evaluate`, and the input actions) and `navigate` (which
 runs through `evaluate`) need a mounted webview. A tab whose webview is not mounted —
 typically a **visible** tab whose workspace is not in view or that sits behind another
 tab in its panel, but also a tab opened while its workspace was not in view, whatever
@@ -147,15 +161,20 @@ the tab to register). For the three capture ops the whole pipeline — mount, wa
 the page to finish loading, capture — is bounded by one request deadline, so the op
 is designed not to outlive the request; `navigate` runs only the mount step with no
 deadline (its mount wait has its own cap), never waits for the page to settle, and
-does no origin check; `snapshot` does not go through the mount path at all. A mount
-on demand against a not-in-view workspace succeeds with the same additive `warning`
-string. When a mount, settle, or paint cannot happen, the op fails as an
+does no origin check; `snapshot` and the session actions (`startSession`,
+`startCapture`, `captureStep`, `startTrace`) run the same mount step under the request
+deadline, without the settle or origin check. A workspace that is not open in any
+window (its tab was closed, or it was not reopened since a restart) is hosted in the
+background by an open app window on the same host — no workspace tab, navigation, or
+focus — so tab ops and captures work without opening it. Captures also keep painting
+while the app window is minimized or covered by other apps. A mount on demand against
+a not-in-view workspace succeeds with the same additive `warning` string. When a mount, settle, or paint cannot happen, the op fails as an
 action-result error (`success: false`, `error` naming the cause and remedy) with an
 additive structured `errorCode`: `workspace-not-visible` (the tab could not be
-mounted while the workspace is not displayed in any window — either no window hosts
-it at all, or a background window hosts it but the offscreen mount wait ran out at
-its cap; retry shortly or `listTabs`, and open the workspace in a window if it is
-open nowhere), `deadline-exhausted` (capture ops only: the request deadline ran out
+mounted while the workspace is not displayed in any window — either no app window is
+connected to its host to host it at all, or a background window hosts it but the
+offscreen mount wait ran out at its cap; retry shortly or `listTabs`, and open an
+Intent window if none is open), `deadline-exhausted` (capture ops only: the request deadline ran out
 at a named stage — retry), `still-loading` (capture ops only: the page was still
 loading after the bounded wait — retry, or `snapshot` with `waitFor: { networkIdle }`
 first), `navigated-away` (capture ops only, and only checked right after a mount on
@@ -179,6 +198,33 @@ naming the "action execution" stage instead of a per-action `errorCode`.
 - `{ action: "screenshot", tabId? }` - Take a screenshot
 - `{ action: "evaluate", expression, tabId? }` - Run JavaScript in the page
 - `{ action: "focusTab", tabId? }` - Focus/remount a visible tab (fails on a hidden tab — use showTab)
+- `{ action: "previewHtml", html, width?, appearance? }` - Check a self-contained `ws-block:html` visual before showing it, in an invisible window with the app sandbox, fonts and themes (no tab, server or focus change). `width` is CSS pixels, 320 to 1600 (default 800; about 390 for phones). `appearance` is `"light"` (default) or `"dark"`. As a single action, `r.result` has `assetUrl`, `width`, `height`, `contentHeight`, `truncated` (full-height PNG capped at 8000px), `appearance` and `consoleMessages` (`[{ level, message }]`); view it with `return await ws.note.readAsset(r.result.assetUrl)`. Without `assetUrl`, the result keeps `base64` and `mimeType`. Frontends without this action report it as unsupported.
+
+## Input Actions
+`click`, `hover`, `type` and `press` send real mouse and keyboard input through the
+DevTools Input domain (`selectOption` is the exception, see below). The page gets
+`isTrusted: true` events with native editing and selection, so these work on controls
+that ignore events made in `evaluate`: sectioned date pickers, masked inputs, rich-text
+editors and `isTrusted` checks. Input goes only to the tab's page. It never moves the
+user's focus and works on hidden tabs: the page is told it has focus, and it keeps acting
+focused after you stop. `selector` is a CSS selector, searched in the page and its open
+shadow roots (not inside iframes); `x`/`y` are CSS pixels in the tab's viewport.
+- `{ action: "click", selector | x+y, button?, clickCount?, tabId? }` - Scroll the element into view and click the middle of its visible part. `button` is `left` (default), `right` or `middle`; `clickCount` is 1–3
+- `{ action: "hover", selector | x+y, tabId? }` - Move the mouse over the element
+- `{ action: "type", text, selector?, clear?, mode?, tabId? }` - Type into the focused element, or focus `selector` first. Types at the caret; `clear: true` selects all and deletes first. `mode: "keys"` (default) sends one US-layout key press per character (`\n` is Enter, `\t` is Tab); `"insert"` inserts the text in one step (no key events; use it for long text)
+- `{ action: "press", key, modifiers?, tabId? }` - Press one key: a single character or a named key (`Enter`, `Tab`, `Backspace`, `Delete`, `Escape`, `Insert`, `ArrowUp`/`Down`/`Left`/`Right`, `Home`, `End`, `PageUp`, `PageDown`, `F1`–`F12`). `modifiers` is a list of `Shift`, `Control`, `Alt`, `Meta`, `ControlOrMeta` (Meta on macOS, else Control), e.g. `{ key: "a", modifiers: ["ControlOrMeta"] }` selects all
+- `{ action: "selectOption", selector, value, tabId? }` - Choose options of a native `<select>` by value or label (`value` is a string or a list for `multiple`). Not trusted: it sets the value and fires synthetic `input` and `change` events (`isTrusted: false`), since native dropdown popups cannot be driven. For a select that checks `isTrusted`, focus it with `click` and choose with `press` (`ArrowDown`, `Enter`); for custom dropdowns, use `click`
+
+Input failures carry an `errorCode`: `element-not-found`, `invalid-selector`,
+`element-not-visible` (no part of it in the viewport, or `visibility: hidden`),
+`element-obscured` (another element covers it; the error names it — dismiss it first,
+because `x`/`y` would click it too), `element-disabled`, `not-focusable`, `not-a-select`,
+`option-not-found` or `unknown-key`. These checks run before any input is sent. A
+request that runs out of time part-way can leave input half done: a failed `type` says
+how many characters landed. Take a `screenshot` or `getAccessibilityTree` after input to
+see the result. Pass `tabId`; without it the action uses the first tab. The user can
+still use a tab you drive, and their input is not blocked: work in your own hidden tabs
+when you can.
 
 ## Capture Actions (for debugging)
 - `{ action: "snapshot", workspaceId, name?, reload?, waitFor? }` - Quick point-in-time capture
@@ -283,4 +329,134 @@ port, call idempotent `openTunnel { remotePort }`, and use the returned current
 `http://127.0.0.1:<localPort>` URL. This works whether the previous forward survived or
 had to be re-created.
 
-Use `browser_docs` with topic="capture" or topic="examples" for detailed usage.
+## Troubleshooting Timeouts
+
+A `ws.browser.exec` call that gets no answer fails with `reverse request timed out:
+browser.exec: browser client "<name>" (<clientId>) on connection <n> over <transport>,
+connected <time> did not accept or answer the request within <s>s`. Call the read-only
+`ws.browser.clients()` to see what the daemon holds right now:
+
+- `clients` — every connected app (`clientId`, `name?`, `canHostBrowser`) with its live
+  `connections`, oldest first: `connectionId` (the `<n>` in the error), `transport`
+  (`uds` / `wss`), `connectedAt`, `canHostBrowser`. `clientId` matches `listTabs`
+  `hostClientId`.
+- `unpinned` — where a request with no pin would go: the first-connected client that can
+  host a browser, via its newest connection.
+- `workspace` — where this workspace's `ws.browser.exec` goes, with `source`:
+  `workspace` (the workspace's browser-client pin), `desktop` (the client controlling
+  this workspace's desktop), `tabs` (the host of this workspace's claimed tabs),
+  `focus` (the connected app that most recently showed this workspace) or `default`
+  (same as `unpinned`, also when no app that showed it is connected).
+
+A route names `clientId` and `connectionId`; when nothing would answer it has
+`connectionId: null` and an `error` (for example `no client connected`). If the
+connection that timed out is not the newest one of its client, or several connections
+of one app are listed, include the `ws.browser.clients()` output when you report it.
+
+Use `ws.browser.docs("capture")` or `ws.browser.docs("examples")` for detailed usage.
+
+## Inline visuals
+
+Intent desktop v2.253.0 and later renders completed assistant `ws-block:html`
+fences as interactive visuals in chat. For a request such as “visualize how
+seasons work,” use this format to explain the mechanism with linked diagrams and
+controls. Image generation is appropriate when the user asks for a bitmap image;
+it does not replace an interactive explanation in chat. Keep simple answers in
+prose; use Mermaid for a small static diagram and a saved chart or PNG when the
+user needs an image to share elsewhere.
+
+Use `previewHtml` to check the connected desktop before showing the visual. If
+it reports the action as unsupported, explain that inline preview is unavailable
+in that client and offer a saved image or text explanation. Do not claim that a
+newer daemon or harness version proves installed frontend support. Do not start
+a server or substitute another endpoint for this preview.
+
+Fence raw, self-contained HTML/CSS/JavaScript with `ws-block:html` (not JSON). An ordinary `html` fence remains source code. Close the fence on its own line with the same delimiter and at least the opening length; incomplete fences never execute. Include inline styles/scripts, accessible labels, and a responsive layout. Keep controls compact and content readable in both themes.
+
+Asked to show a visual here: check its HTML with the browser `previewHtml` action, then reply with that HTML in a `ws-block:html` fence. If the visual is a file, use that file's HTML. A screenshot on disk or a text description does not show it. Never start a server for it. Do not announce or restate the visual in prose. Asked for an image to post, send, or use elsewhere: a `.png` file and its path, never `ws-block:html`.
+
+Call `const r = await ws.browser.exec([{ action: "previewHtml", html, width: 800, appearance: "dark" }])`, then view the screenshot with `return await ws.note.readAsset(r.result.assetUrl)`. `r.result` also has `contentHeight`, `truncated` and `consoleMessages`. `width` is 320 to 1600 (default 800); `appearance` is `light` (default) or `dark`. Preview at the chat width and at about 390 for phones, in both appearances when color or layout matters. Fix console errors, clipped or overlapping labels, and overflow before replying. If the frontend reports `previewHtml` as unsupported, say preview is unavailable; do not substitute another tool or endpoint.
+
+Leave html, body, and the outer element with no background color, no outer card, border, banner title, or side padding. This wins over any rule that sets a page background. A box that needs its own background gets `var(--space-4)` padding and `var(--radius-medium)` corners. Give canvas charts fixed pixel heights; SVG keeps its viewBox ratio. Let content set the height. Do not use vh units or height:100% on html or body; the preview fits its height to the body and they can loop.
+
+The supporting preview inherits app body typography and provides an optional composition kit:
+
+- `.visual`: vertical content stack; `.visual-controls`: wrapping inline controls; `.visual-field`: label/value row with a full-width control; `.visual-row`: label and end-aligned value with tabular numbers.
+- `.visual-grid`: responsive columns that stack at narrow widths; `.visual-note`: quiet supporting text. Native buttons, inputs, selects and sliders already have compact, theme-aware styling, hover, selection and keyboard focus states. Use these defaults rather than restyling every control.
+- `.diagram-surface`: quiet neutral figure without an extra inset; `.diagram-node`: soft filled SVG shape; `.diagram-connector`: thin SVG connector; `.diagram-guide`: dashed SVG guide; `.diagram-label`: readable SVG text.
+
+Use the layout classes before adding custom CSS. The neutral diagram classes suit structural diagrams such as flows and architecture; explanatory drawings of real things use meaningful chart colors instead of gray shapes. Authored styles can override the defaults. Prefer body-sized HTML labels outside SVG so text stays readable when the drawing shrinks. Use short connections, soft rounded shapes and thin strokes; avoid oversized canvases, heavy outlines and redundant captions. Keep the SVG viewBox close to its drawing bounds. Reflow controls and labels on narrow screens without overlap or nested scrolling. The wrapper adds no default heading or caption.
+
+Use one content gutter: align headings, chart labels, plot edges, control groups and summaries to the same left edge; align row values to the same right edge. Use `.visual-row` for label/value pairs instead of unrelated margins or spaces. Avoid adding padding or browser-default figure margins inside a transparent chart. If a distinct panel needs padding, keep its labels, controls and results on the same inner edges. Let long labels wrap while values stay in their column; inspect both edges at narrow widths and after values change.
+
+Compose the visual around the thing the user can explore. Let the drawing or chart lead, group related controls close to it, and show the changing result beside the relevant input. Prefer a short live explanation over a repeated title and a paragraph below the visual. Use `aria-pressed` for preset buttons so the selected option is clear. Keep marks expressive and controls neutral; avoid turning each value into a card, filling every preset button, or stretching a sparse diagram across a tall canvas. Custom CSS should shape the subject and layout, while the shared defaults handle ordinary controls.
+
+For playback or scrubbing, put the button, range input and output directly in `.visual-controls`. They share one row, with the value beside the track. Keep Play/Pause button width stable. Use `.visual-field` for fields that need a visible label; give an obvious scene-position slider an `aria-label` instead of a redundant Position heading.
+
+For data series and depicted things, use `var(--chart-1)` to `var(--chart-6)`; they are full CSS colors, never `hsl(var(--chart-…))`. Give each distinct thing its own color and keep it consistent across views, such as the Sun versus Earth or day versus night. When a mechanism matters, link views so one control updates every view of the cause and its effect. Label marks directly at the point they describe, in readable text, rather than relying on a legend or color alone. For structural diagrams, use existing diagram colors directly: `var(--diagram-node-surface)`, `var(--diagram-node-outline)`, `var(--diagram-node-title)`, `var(--diagram-connector)`, and `var(--diagram-canvas)` are full CSS colors, never `hsl(var(--diagram-…))`. Ordinary app variables remain HSL channels: `hsl(var(--background))`, `hsl(var(--foreground))`, `hsl(var(--muted))`, `hsl(var(--muted-foreground))`, `hsl(var(--border))`, `hsl(var(--primary))`, and `hsl(var(--primary-foreground))`. Use theme CSS variables, not fixed colors. The base sheet sets background, text, and font. Reserve semantic accents for meaningful data or state, with text or shape cues as well as color. Prefer direct manipulation and native keyboard-accessible controls; give range inputs an accessible name, a visible value and neutral styling. Preserve focus and local inputs during updates, and respect reduced motion.
+
+For persistent configurations, use only the supporting host's narrow `window.intentVisual` capability. `window.intentVisual.state` is saved JSON state (`null` initially), restored before authored scripts run on reopen or reload. Initialize one local model from that state, validate its expected shape, and use defaults only when no usable saved state exists. Render controls and derive computed results from the live model; never recompute the model from initial defaults after restore.
+
+Call `window.intentVisual.publish({ state, title, inputs, results })` initially and on each user change. It returns a boolean for acceptance. Use JSON-compatible state, a nonblank title of at most 160 characters, and `inputs`/`results` records with at most 32 entries each. The entire snapshot must fit within 64 KiB and a maximum nesting depth of 12. Publish compact semantic inputs and explicitly derived results with units, not DOM nodes, functions, secrets or large file bytes. Handle a rejected publication visibly without discarding the local edit or claiming it was saved.
+
+Use raw DOM controls with accessible labels inside authored HTML; app components are not available there. Direct manipulation can use pointer dragging, with a typed or keyboard alternative for every editable value. Keep controls, rows and results on the shared content edges. After every edit, update the live model, render from it and publish the corresponding inputs/results.
+
+When published `inputs` differ from those first shown in this view, the trusted host shows **→ Add configuration to message** as a suggested message. Restoring the starting inputs hides it again; results-only updates do not show it. It appends the current inputs/results to the editable composer draft without replacing existing text or sending automatically. Its **Actions** menu holds **Source**, **Reload**, **Save scenario**, **Compare**, and **Export JSON**. Scenario comparison supports restore and removal (up to six scenarios); export saves JSON and editable source through fixed workspace paths. Do not duplicate these actions or add a save-status bar inside authored HTML, choose filesystem paths, call app APIs or send messages from the visual. This extension does not promise arbitrary SVG/PNG export.
+
+An explicit user-picked local CSV, JSON or image may be read with the browser File API through a labeled file input. Validate its contents locally; file access is limited to the user's selection, with no automatic path or network access. Keep any published representation within the snapshot limits; do not imply that selected files themselves are durably stored.
+
+Small starting template; copy its contents into a `ws-block:html` fence:
+
+```html
+<style>
+  .travel-diagram { display: block; width: 100%; height: auto; }
+</style>
+<div class="visual">
+  <div class="diagram-surface">
+    <svg class="travel-diagram" viewBox="0 0 320 88" role="img" aria-label="Position along a path">
+      <path class="diagram-guide" d="M24 44H296" />
+      <path id="travel-path" class="diagram-connector" d="M24 44H160" />
+      <rect id="travel-node" class="diagram-node" x="148" y="32" width="24" height="24" rx="8" />
+    </svg>
+    <div class="visual-row"><span>Start</span><span>Finish</span></div>
+  </div>
+  <div class="visual-controls">
+    <input id="travel-position" type="range" aria-label="Position" min="0" max="100" value="50">
+    <output id="travel-value" for="travel-position">50%</output>
+  </div>
+  <div id="travel-status" role="status"></div>
+</div>
+<script>
+  const position = document.getElementById('travel-position');
+  const value = document.getElementById('travel-value');
+  const node = document.getElementById('travel-node');
+  const path = document.getElementById('travel-path');
+  const saved = window.intentVisual.state;
+  const model = {
+    position: saved && Number.isFinite(saved.position)
+      ? Math.max(0, Math.min(100, saved.position)) : 50
+  };
+  function updatePosition() {
+    position.value = String(model.position);
+    const x = 24 + model.position * 2.72;
+    node.setAttribute('x', String(x - 12));
+    path.setAttribute('d', `M24 44H${x}`);
+    value.textContent = `${model.position}%`;
+    const accepted = window.intentVisual.publish({
+      state: model,
+      title: 'Position along a path',
+      inputs: { positionPercent: model.position },
+      results: { remainingPercent: 100 - model.position }
+    });
+    status.textContent = accepted ? '' : 'Changes could not be saved.';
+  }
+  const status = document.getElementById('travel-status');
+  position.addEventListener('input', () => {
+    model.position = Number(position.value);
+    updatePosition();
+  });
+  updatePosition();
+</script>
+```
+
+The preview is isolated: no external libraries, imports, network requests, remote fonts/assets, app APIs beyond the narrow `intentVisual` capability, parent DOM/storage, navigation, form submissions, popups, or embedded frames. Keep data and interactions local to the block. Do not put secrets in it.

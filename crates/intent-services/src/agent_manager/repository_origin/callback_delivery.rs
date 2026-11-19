@@ -41,6 +41,10 @@ pub(in crate::agent_manager) struct ServerBlueprint {
     original: Option<(Arc<Services>, AgentSession)>,
     #[cfg(test)]
     context_decorator: Option<ContextDecorator>,
+    /// Test-only `workspace_api` budget for every server this builds (the
+    /// 63/64 acquisition controls: `test_support::quota_script`).
+    #[cfg(test)]
+    workspace_api_timeout: Option<std::time::Duration>,
 }
 
 impl ServerBlueprint {
@@ -54,6 +58,8 @@ impl ServerBlueprint {
             original: None,
             #[cfg(test)]
             context_decorator: None,
+            #[cfg(test)]
+            workspace_api_timeout: None,
         }
     }
 
@@ -67,11 +73,19 @@ impl ServerBlueprint {
     }
 
     pub(in crate::agent_manager) fn server(&self) -> WorkspaceMcpServer {
-        (self.build)()
+        let server = (self.build)();
+        #[cfg(test)]
+        let server = match self.workspace_api_timeout {
+            Some(timeout) => server.with_workspace_api_timeout(timeout),
+            None => server,
+        };
+        server
     }
 
     /// Standard ACP confirms an original physical owner without registering a
-    /// private callback. Only new 3.2 sessions opt into this prompt envelope;
+    /// private callback. Only sessions stamped with a version admitted by
+    /// [`intent_core::harness_uses_repository_monitor_guidance`] (3.2 and
+    /// newer) opt into this prompt envelope;
     /// it never upgrades the initial MCP endpoint or acknowledges a Query.
     pub(super) fn bind_prompt_context(
         &self,
@@ -81,7 +95,7 @@ impl ServerBlueprint {
         agent: &intent_core::AgentId,
     ) -> Option<Arc<LiveContext>> {
         let (services, session) = self.original.as_ref()?;
-        if session.harness_version != "3.2"
+        if !intent_core::harness_uses_repository_monitor_guidance(&session.harness_version)
             || session.retired_at.is_some()
             || &session.workspace_id != workspace
             || &session.id != agent
@@ -197,13 +211,21 @@ impl EndpointBlueprint {
         }))
     }
 
-    fn registration(&self, address: String) -> intent_acp::AcpResult<CallbackStdioServer> {
+    fn registration(
+        &self,
+        address: String,
+        token: &str,
+    ) -> intent_acp::AcpResult<CallbackStdioServer> {
         let mut args = self.args_before_address.clone();
         args.push(address);
+        // This endpoint serves its own listener: carry its secret, not the
+        // original session bridge's.
+        let mut env = self.env.clone();
+        env.insert(intent_acp::BRIDGE_TOKEN_ENV.to_string(), token.to_string());
         CallbackStdioServer::new(
             self.command.clone(),
             args,
-            Some(self.env.clone()),
+            Some(env),
             [CallbackTool::WorkspaceApi],
         )
     }
@@ -336,6 +358,9 @@ pub(super) struct Endpoint {
     changed: Notify,
     bridge: Mutex<Option<McpBridge>>,
     live: Option<Arc<LiveContext>>,
+    /// The `workspace_api` budget of the server this endpoint actually serves.
+    #[cfg(test)]
+    served_workspace_api_timeout: Mutex<Option<std::time::Duration>>,
 }
 
 impl Endpoint {
@@ -346,6 +371,8 @@ impl Endpoint {
             changed: Notify::new(),
             bridge: Mutex::new(None),
             live,
+            #[cfg(test)]
+            served_workspace_api_timeout: Mutex::new(None),
         }
     }
 
@@ -374,7 +401,7 @@ impl Endpoint {
         }
     }
 
-    fn install_bridge(&self, bridge: McpBridge) -> Option<String> {
+    fn install_bridge(&self, bridge: McpBridge) -> Option<(String, String)> {
         let mut slot = self.bridge.lock().unwrap();
         if self.cancelled.load(Ordering::SeqCst) {
             drop(slot);
@@ -383,8 +410,9 @@ impl Endpoint {
             return None;
         }
         let address = bridge.connect_addr();
+        let token = bridge.auth_token().to_owned();
         *slot = Some(bridge);
-        Some(address)
+        Some((address, token))
     }
 
     async fn cancelled(&self) {
@@ -464,6 +492,12 @@ impl ConfirmedCallbackAttempt {
             self.context.take().expect("one original context"),
             self.live.as_ref(),
         );
+        #[cfg(test)]
+        endpoint
+            .served_workspace_api_timeout
+            .lock()
+            .unwrap()
+            .replace(server.workspace_api_timeout());
         let bridge = match serve_workspace_mcp_tcp(Arc::new(server)).await {
             Ok(bridge) => bridge,
             Err(error) => {
@@ -471,11 +505,11 @@ impl ConfirmedCallbackAttempt {
                 return None;
             }
         };
-        let address = endpoint.install_bridge(bridge)?;
+        let (address, token) = endpoint.install_bridge(bridge)?;
         if !self.current() {
             return None;
         }
-        let server = match self.blueprint.registration(address) {
+        let server = match self.blueprint.registration(address, &token) {
             Ok(server) => server,
             Err(error) => {
                 tracing::debug!(%error, "optional callback command unavailable");

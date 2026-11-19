@@ -15,7 +15,8 @@
 // session/update `update` objects echoed verbatim before the text response.
 import readline from 'node:readline';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
+import os from 'node:os';
 
 const SESSION_ID = 'mock-session-1';
 
@@ -93,6 +94,25 @@ function log(msg) {
 // to this fixture, excluding the Node executable and script path, so tests
 // can verify provider selection. MOCK_AGENT_LOG_CODEX_POLICY opts into only
 // the daemon-owned policy JSON and selected CODEX_PATH, never other env values.
+// MOCK_AGENT_LOG_TMPDIR opts into `tmp`: the child's TMPDIR / TMP / TEMP,
+// Node's `os.tmpdir()` and a file `mktemp` created from a shell, so tests can
+// prove each agent gets its own temp folder that shells and tools honor.
+function tmpReport() {
+  let mktemp = null;
+  try {
+    mktemp = execFileSync('sh', ['-c', 'mktemp'], { encoding: 'utf8' }).trim();
+  } catch (err) {
+    log(`mktemp failed: ${err.message}`);
+  }
+  return {
+    TMPDIR: process.env.TMPDIR ?? null,
+    TMP: process.env.TMP ?? null,
+    TEMP: process.env.TEMP ?? null,
+    osTmpdir: os.tmpdir(),
+    mktemp,
+  };
+}
+
 function logSessionCall(method, sessionId, meta, cwd) {
   const path = process.env.MOCK_AGENT_SESSION_LOG;
   if (!path) return;
@@ -115,6 +135,7 @@ function logSessionCall(method, sessionId, meta, cwd) {
               codexPath: process.env.CODEX_PATH ?? null,
             } }
           : {}),
+        ...(process.env.MOCK_AGENT_LOG_TMPDIR === '1' ? { tmp: tmpReport() } : {}),
       }) + '\n'
     );
   } catch (err) {
@@ -571,7 +592,20 @@ async function handlePrompt(id, params) {
     typeof behavior.exitDuringPromptOnAttempt === 'number' && behavior.exitDuringPromptOnAttempt > 0
       ? behavior.exitDuringPromptOnAttempt
       : 0;
-  const attempt = exitGate > 0 || rpcGate > 0 || exitOn > 0 ? getAndIncrementAttempt() : 0;
+  // `cancelledBeforeOutputAttempts` answers the first N prompt attempts with
+  // `stopReason: "cancelled"` and no session/update at all, modelling a late
+  // `session/cancel` from a preempted turn landing on the NEW prompt (the
+  // Claude adapter handles the cancel notification asynchronously). With
+  // `cancelledAfterChunk` the gated attempts stream one text
+  // chunk first, so the cancelled turn is NOT output-free. The gate itself
+  // is applied after the exit gates below.
+  const cancelGate =
+    typeof behavior.cancelledBeforeOutputAttempts === 'number' &&
+    behavior.cancelledBeforeOutputAttempts > 0
+      ? behavior.cancelledBeforeOutputAttempts
+      : 0;
+  const attempt =
+    exitGate > 0 || rpcGate > 0 || exitOn > 0 || cancelGate > 0 ? getAndIncrementAttempt() : 0;
   if (exitOn > 0 && attempt === exitOn) {
     log(`exiting during prompt (attempt ${attempt} = exitDuringPromptOnAttempt)`);
     process.exit(1);
@@ -591,6 +625,35 @@ async function handlePrompt(id, params) {
     }
     log(`exiting during prompt (attempt ${attempt}/${exitGate})`);
     process.exit(1);
+  }
+  // Checked after the exit gates above so combining them keeps their meaning.
+  if (cancelGate > 0 && attempt <= cancelGate) {
+    if (typeof behavior.cancelledAfterChunk === 'string') {
+      note('session/update', {
+        sessionId: SESSION_ID,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: behavior.cancelledAfterChunk },
+        },
+      });
+    }
+    // `cancelledAfterClientRequest` makes one client request (an fs read)
+    // first, modelling a turn that may have had side effects before the
+    // cancel landed.
+    if (behavior.cancelledAfterClientRequest) {
+      await callClientService('fs/read_text_file', {
+        sessionId: SESSION_ID,
+        path: 'cancelled-after-client-request-probe',
+      }).catch(() => {});
+    }
+    log(`resolving prompt as cancelled (attempt ${attempt}/${cancelGate})`);
+    // `cancelledPromptMeta` is echoed as the cancelled response's `_meta`
+    // (e.g. a grok `_meta.usage` bill for the cancelled attempt).
+    const cancelled = { stopReason: 'cancelled' };
+    if (behavior.cancelledPromptMeta && typeof behavior.cancelledPromptMeta === 'object') {
+      cancelled._meta = behavior.cancelledPromptMeta;
+    }
+    return result(id, cancelled);
   }
   // Provider prompt failure (monorepo#479): optionally stream one
   // agent_message_chunk (the provider's pre-failure warning) and then answer
@@ -1144,11 +1207,141 @@ function getAndIncrementAttempt() {
   return count;
 }
 
+// Session import (`agent.importableSessions.list` / `agent.importSession`):
+// with `behavior.sessionImport` set, the mock keeps a Claude-style store under
+// `$CLAUDE_CONFIG_DIR` or `$HOME/.claude`: `projects/<slug(cwd)>/<id>.jsonl`.
+// It advertises `sessionCapabilities.list` (and `fork` when
+// `sessionImport.fork`), pages `session/list` by `sessionImport.pageSize`
+// (default 2) — and stops answering it after `sessionImport.stallAfterPages`
+// pages, as an adapter swamped by a huge store does — and `session/load`
+// replays a stored transcript as
+// `session/update`s — found ONLY under the slug of the requested cwd, as
+// Claude Code does — then answers. Returns true when it handled `msg`.
+function claudeProjectsRoot() {
+  const config = process.env.CLAUDE_CONFIG_DIR || `${os.homedir()}/.claude`;
+  return `${config}/projects`;
+}
+function claudeSlug(cwd) {
+  return String(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+}
+function readJsonl(path) {
+  return fs.readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap((line) => {
+    try { return [JSON.parse(line)]; } catch { return []; }
+  });
+}
+function storedSessions() {
+  const root = claudeProjectsRoot();
+  let dirs = [];
+  try { dirs = fs.readdirSync(root); } catch { return []; }
+  const out = [];
+  for (const dir of dirs) {
+    let files = [];
+    try { files = fs.readdirSync(`${root}/${dir}`); } catch { continue; }
+    for (const file of files.filter((f) => f.endsWith('.jsonl'))) {
+      const path = `${root}/${dir}/${file}`;
+      const rows = readJsonl(path);
+      const cwd = rows.find((r) => typeof r.cwd === 'string')?.cwd;
+      if (!cwd) continue;
+      const titles = rows.filter((r) => r.type === 'ai-title' || r.type === 'custom-title');
+      const last = titles[titles.length - 1];
+      out.push({
+        sessionId: file.slice(0, -'.jsonl'.length),
+        cwd,
+        title: last ? (last.customTitle || last.aiTitle) : undefined,
+        updatedAt: fs.statSync(path).mtime.toISOString(),
+      });
+    }
+  }
+  return out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+}
+function replayStoredSession(sessionId, rows) {
+  const update = (u) => note('session/update', { sessionId, update: u });
+  for (const row of rows) {
+    if (row.isSidechain || row.isMeta) continue;
+    const content = row.message?.content;
+    if (row.type === 'user') {
+      if (typeof content === 'string') {
+        update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: content } });
+        continue;
+      }
+      for (const block of content || []) {
+        if (block.type === 'text') {
+          update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: block.text } });
+        } else if (block.type === 'tool_result') {
+          const text = typeof block.content === 'string' ? block.content
+            : (block.content || []).map((c) => c.text || '').join('');
+          update({ sessionUpdate: 'tool_call_update', toolCallId: block.tool_use_id,
+            status: block.is_error ? 'failed' : 'completed',
+            content: [{ type: 'content', content: { type: 'text', text } }] });
+        }
+      }
+    } else if (row.type === 'assistant') {
+      for (const block of content || []) {
+        if (block.type === 'text') {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: block.text } });
+        } else if (block.type === 'tool_use') {
+          update({ sessionUpdate: 'tool_call', toolCallId: block.id, title: block.name,
+            kind: 'other', status: 'pending', rawInput: block.input });
+        }
+      }
+    }
+  }
+}
+let listPagesServed = 0;
+function handleSessionImport(msg, behavior) {
+  const opts = behavior.sessionImport;
+  if (!opts) return false;
+  const params = msg.params || {};
+  if (msg.method === 'session/list') {
+    if (opts.stallAfterPages != null && listPagesServed >= opts.stallAfterPages) return true;
+    listPagesServed += 1;
+    const size = opts.pageSize || 2;
+    const offset = params.cursor ? parseInt(String(params.cursor).slice('page:'.length), 10) || 0 : 0;
+    const all = storedSessions();
+    const page = all.slice(offset, offset + size);
+    result(msg.id, {
+      sessions: page,
+      ...(offset + size < all.length ? { nextCursor: `page:${offset + size}` } : {}),
+    });
+    return true;
+  }
+  if (msg.method === 'session/fork' && opts.fork) {
+    const source = storedSessions().find((s) => s.sessionId === params.sessionId);
+    if (!source) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'Session not found' } });
+      return true;
+    }
+    const newId = `fork-${process.pid}-${Date.now()}`;
+    const from = `${claudeProjectsRoot()}/${claudeSlug(source.cwd)}/${source.sessionId}.jsonl`;
+    const dir = `${claudeProjectsRoot()}/${claudeSlug(params.cwd)}`;
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(`${dir}/${newId}.jsonl`, readJsonl(from)
+      .map((r) => JSON.stringify({ ...r, ...(r.sessionId ? { sessionId: newId } : {}), ...(r.cwd ? { cwd: params.cwd } : {}) }))
+      .join('\n') + '\n');
+    result(msg.id, { sessionId: newId });
+    return true;
+  }
+  if (msg.method === 'session/load') {
+    logSessionCall('session/load', params.sessionId, params._meta, params.cwd);
+    const path = `${claudeProjectsRoot()}/${claudeSlug(params.cwd)}/${params.sessionId}.jsonl`;
+    if (!fs.existsSync(path)) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: `Session not found: ${params.sessionId}` } });
+      return true;
+    }
+    sessionFromLoad = true;
+    sessionMcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
+    replayStoredSession(params.sessionId, readJsonl(path));
+    result(msg.id, {});
+    return true;
+  }
+  return false;
+}
+
 async function dispatch(msg) {
   if (process.env.MOCK_AGENT_RPC_LOG) {
     fs.appendFileSync(process.env.MOCK_AGENT_RPC_LOG, JSON.stringify({
       method: msg.method, params: msg.params, pid: process.pid,
-      geminiHome: process.env.GEMINI_HOME,
+      argv: process.argv.slice(2),
     }) + '\n');
   }
   let behavior = {};
@@ -1158,6 +1351,7 @@ async function dispatch(msg) {
     behavior = {};
   }
 
+  if (handleSessionImport(msg, behavior)) return;
   switch (msg.method) {
     case 'initialize':
       clientSupportsNotices = typeof msg.params?.clientCapabilities?.session?.notices === 'object'
@@ -1187,7 +1381,12 @@ async function dispatch(msg) {
       return result(msg.id, {
         protocolVersion: 1,
         agentCapabilities: {
-          loadSession: behavior.loadSession === true || behavior.advertiseLoadSession === true,
+          loadSession: behavior.loadSession === true || behavior.advertiseLoadSession === true
+            || Boolean(behavior.sessionImport),
+          ...(behavior.sessionImport ? { sessionCapabilities: {
+            list: {},
+            ...(behavior.sessionImport.fork ? { fork: {} } : {}),
+          } } : {}),
         },
         ...(behavior.agentInfo ? { agentInfo: behavior.agentInfo } : {}),
       });

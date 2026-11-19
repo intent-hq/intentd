@@ -13,7 +13,7 @@
 /// only this literal and refresh `data/adapter-cli-packages.json`.
 macro_rules! claude_agent_acp_version {
     () => {
-        "0.81.1"
+        "0.95.0"
     };
 }
 
@@ -52,7 +52,7 @@ pub const NPX_NPM_REQUIREMENT: &str = "npm 7+";
 /// This adapter ignores `-c` argv and applies `CODEX_CONFIG` JSON on each
 /// thread start/resume. Its Codex dependency permits patch releases;
 /// verify actual runtime versions and policy precedence when updating the pin.
-pub const CODEX_ACP_NPX_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.2.2";
+pub const CODEX_ACP_NPX_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.7.0";
 
 /// Daemon-owned Codex subagent denial shared by persistent agents, model
 /// probes, and one-shot launches. Explicit agent denial takes precedence over
@@ -141,6 +141,30 @@ pub enum ToolRemovalStyle {
     CommaJoined,
 }
 
+/// How far an approval granted with a provider's `allow_always` option
+/// reaches (PROTOCOL §8 option `scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowAlwaysScope {
+    /// The current agent session only.
+    Chat,
+    /// Saved in the agent's workspace checkout.
+    Workspace,
+    /// Saved in the user's own CLI configuration.
+    AllWorkspaces,
+}
+
+impl AllowAlwaysScope {
+    /// The wire value.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Workspace => "workspace",
+            Self::AllWorkspaces => "allWorkspaces",
+        }
+    }
+}
+
 /// Configuration for an ACP provider (port of `ACPProviderConfig`).
 ///
 /// UI-only fields from the TS interface (`ipcChannelPrefix`, `iconPath`) are
@@ -189,6 +213,10 @@ pub struct ProviderConfig {
     /// bare base ids, and the effort rides the separate `reasoning_effort`
     /// option). Only meaningful alongside `supports_config_option_model`.
     pub config_option_model_strips_effort: bool,
+    /// Whether a rejected `session/set_config_option` model fails setup and
+    /// discards the child before any prompt, instead of continuing on the
+    /// provider default. Only meaningful alongside `supports_config_option_model`.
+    pub config_option_model_required: bool,
     /// Whether the provider supports MCP server configuration via CLI args.
     pub supports_mcp_config: bool,
     /// Whether the provider consumes MCP servers from the ACP `session/new` /
@@ -295,6 +323,12 @@ pub struct ProviderConfig {
     /// `workspace_api` tool is served a compact description and the full
     /// `ws.*` API reference is appended to the system prompt instead.
     pub truncates_tool_descriptions: bool,
+    /// Variables set on every launch of this provider on a remote machine
+    /// (never locally), as Intent wiring a profile cannot override. Claude
+    /// Code's background shells end the turn with nothing to wake the agent
+    /// there (the node does not forward async-task reports), so they are
+    /// off and long commands go through `ws.script`.
+    pub remote_launch_env: &'static [(&'static str, &'static str)],
     /// When true, the keep-alive interrupt (`agent.stop` / message
     /// preemption) tears the child process down AFTER sending the polite
     /// `session/cancel`, instead of keeping it alive for an in-place resume.
@@ -310,68 +344,31 @@ pub struct ProviderConfig {
     /// by onboarding to verify the provider actually answers. `false` for
     /// unsloth — its first prompt can trigger a very long model
     /// download/load cycle, so a bounded probe would time out spuriously.
-    /// Antigravity also opts out because it requires a private guarded profile.
     pub supports_test_prompt: bool,
+    /// When true, an auto-approved permission prompt (headless `AllowAll` /
+    /// `AutoByRisk` policies) selects the provider's `allow_once` option
+    /// rather than the first non-destructive one. For providers whose
+    /// `allow_always` answer writes the approval into the user's own CLI
+    /// configuration (Cursor persists it to `~/.cursor/cli-config.json`'s
+    /// allowlist): the daemon must never change user settings.
+    pub auto_allow_once: bool,
+    /// Where the provider keeps an `allow_always` approval, by option-id
+    /// prefix. An option labelled "this session" / "this conversation"
+    /// reaches the chat only; an option no prefix matches has no scope.
+    pub allow_always_scopes: &'static [(&'static str, AllowAlwaysScope)],
+    /// Provider-specific section appended to the assembled system prompt
+    /// (prompt-only policy for a provider with no tool-level knob). Cursor:
+    /// its native `Task` subagent tool stays callable without the
+    /// `subagents` client capability and `cursor-agent acp` has no
+    /// disable-tool flag.
+    pub system_prompt_note: Option<&'static str>,
 }
 
-/// Supported optional credentials for the reviewed ACP adapters. These are
-/// credential kinds, not token values; secrets remain in the shared secret store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderAccessTokenKind {
-    ClaudeSetupToken,
-    CodexAccessToken,
-}
-
-impl ProviderAccessTokenKind {
-    #[must_use]
-    pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::ClaudeSetupToken => "claudeSetupToken",
-            Self::CodexAccessToken => "codexAccessToken",
-        }
-    }
-
-    /// Environment variable consumed by the provider CLI through its pinned adapter.
-    #[must_use]
-    pub const fn env_var(self) -> &'static str {
-        match self {
-            Self::ClaudeSetupToken => "CLAUDE_CODE_OAUTH_TOKEN",
-            Self::CodexAccessToken => "CODEX_ACCESS_TOKEN",
-        }
-    }
-}
-
-/// Static token-entry metadata shared by settings, catalog and launch consumers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProviderAccessToken {
-    pub kind: ProviderAccessTokenKind,
-    /// Also the `SecretStore` account. Never a config.toml setting.
-    pub setting_path: &'static str,
-    pub label: &'static str,
-    pub guidance: &'static str,
-}
+/// Cursor's prompt-only native-subagent restriction
+/// ([`ProviderConfig::system_prompt_note`]).
+pub const CURSOR_SUBAGENT_PROMPT_NOTE: &str = "## Subagents\n\nDo not use Cursor's native Task (subagent) tool. To hand work to another agent, use Intent's delegation through the workspace tools (`ws.agent.create` or `ws.agent.delegate`), so the work stays visible in Intent.";
 
 impl ProviderConfig {
-    /// Only advertise credential kinds verified through the pinned adapters.
-    #[must_use]
-    pub fn access_token(&self) -> Option<ProviderAccessToken> {
-        match self.id {
-            "claude-code" => Some(ProviderAccessToken {
-                kind: ProviderAccessTokenKind::ClaudeSetupToken,
-                setting_path: "providers.claude-code.accessToken",
-                label: "Claude setup token",
-                guidance: "Run claude setup-token on a machine with a browser and paste the generated token. Optional; without a saved token, authenticate on each target machine. Changes apply to subsequent launches.",
-            }),
-            "codex" => Some(ProviderAccessToken {
-                kind: ProviderAccessTokenKind::CodexAccessToken,
-                setting_path: "providers.codex.accessToken",
-                label: "Codex access token",
-                guidance: "Create a Codex access token in the ChatGPT admin console. Requires a ChatGPT Business or Enterprise workspace and a compatible Codex CLI on the target machine. Optional; without a saved token, authenticate on each target machine. Changes apply to subsequent launches.",
-            }),
-            _ => None,
-        }
-    }
-
     /// ACP session selector supported by the pinned adapter. This is a
     /// capability, not a guarantee of model or account eligibility.
     #[must_use]
@@ -402,6 +399,7 @@ impl ProviderConfig {
             supports_set_model: false,
             supports_config_option_model: false,
             config_option_model_strips_effort: false,
+            config_option_model_required: false,
             supports_mcp_config: false,
             supports_session_mcp_servers: false,
             mcp_via_pi_extension: false,
@@ -428,8 +426,12 @@ impl ProviderConfig {
             terminal_requires_shell: false,
             requests_agent_workers: false,
             truncates_tool_descriptions: false,
+            remote_launch_env: &[],
             kills_child_on_interrupt: false,
             supports_test_prompt: true,
+            auto_allow_once: false,
+            allow_always_scopes: &[],
+            system_prompt_note: None,
         }
     }
 
@@ -529,6 +531,17 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // claude-agent-acp gates each AIR capability on its own flag, so
         // requesting `asyncTasks` changes nothing but the worker reports.
         requests_agent_workers: true,
+        // The pinned CLI drops `run_in_background` from its Bash and Agent
+        // tools and their prompt text when this is set.
+        remote_launch_env: &[("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")],
+        // claude-agent-acp 0.95.0: command, web, MCP and skill rules go to the
+        // checkout's `.claude/settings.local.json`; plan-exit modes last for
+        // the session.
+        allow_always_scopes: &[
+            ("allow-with-updates", AllowAlwaysScope::Workspace),
+            ("allow-skill-", AllowAlwaysScope::Workspace),
+            ("exit-plan-", AllowAlwaysScope::Chat),
+        ],
         ..ProviderConfig::empty("claude-code", "Anthropic Claude Code", "claude-agent-acp")
     },
     ProviderConfig {
@@ -560,6 +573,7 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // generic `thought_level` option (`reasoning_effort`).
         supports_config_option_model: true,
         config_option_model_strips_effort: true,
+        config_option_model_required: true,
         auth_check_args: Some(&["login", "status"]),
         // The auth-remedy hint must name the real `codex` CLI — the auth
         // probe runs `codex login status` on it — not the adapter `command`
@@ -571,6 +585,18 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         requires_secondary_binary: Some("codex"),
         npx_only_package: Some(CODEX_ACP_NPX_PACKAGE),
         short_name: "Codex",
+        // codex-acp 2.6.0: session approvals last for the session; exec-policy
+        // amendments are saved under `CODEX_HOME`. Network amendments and MCP
+        // `allow_always` have no known scope.
+        allow_always_scopes: &[
+            ("allow_for_session", AllowAlwaysScope::Chat),
+            ("allow_permissions_session", AllowAlwaysScope::Chat),
+            ("allow_session", AllowAlwaysScope::Chat),
+            (
+                "accept_execpolicy_amendment",
+                AllowAlwaysScope::AllWorkspaces,
+            ),
+        ],
         ..ProviderConfig::empty("codex", "OpenAI Codex", "codex-acp")
     },
     ProviderConfig {
@@ -727,18 +753,82 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
     },
     ProviderConfig {
         short_name: "Antigravity",
+        // `agy acp` (agy >= 1.5.0) is the official ACP server.
+        base_args: &["acp"],
         can_be_disabled: true,
-        // Generic one-shot probes bypass the private Antigravity profile.
-        supports_test_prompt: false,
-        supports_config_option_model: true,
         supports_session_mcp_servers: true,
         injection_mechanism: InjectionMechanism::FirstTurnPrepend,
-        auth_error_patterns: Some(&["authentication required", "intent_acp_auth_required"]),
-        login_command_hint: Some("intentd provider login antigravity"),
-        login_docs_url: Some("https://antigravity.google/docs/ide/extensions"),
-        // Saved personal OAuth is reused by session/new. Do not send the
-        // generic authenticate method "none", or map AllowAll to yolo.
-        ..ProviderConfig::empty("antigravity", "Google Antigravity", "antigravity-acp")
+        // `configOptions[id="model"]` takes the base id ("gemini-3.8-flash")
+        // or an effort variant ("gemini-3.8-flash-low"); `thought_level`
+        // carries the effort. A saved model agy no longer offers fails setup
+        // instead of silently running on the default.
+        supports_config_option_model: true,
+        config_option_model_required: true,
+        // A saved sign-in is reused by `session/new`. `authenticate` starts
+        // a browser login, which a headless daemon must not do.
+        supports_authenticate: false,
+        // `session/new` signed out: "Authentication required".
+        auth_error_patterns: Some(&["authentication required"]),
+        login_command_hint: Some("agy acp --login"),
+        login_docs_url: Some("https://antigravity.google/docs"),
+        // No spawn-time tool removal: `agy acp` has no disable-tool flag.
+        // Role restrictions are prompt-only; MCP-side filtering still covers
+        // workspace tools.
+        ..ProviderConfig::empty(
+            "antigravity",
+            "Google Antigravity",
+            crate::antigravity::COMMAND,
+        )
+    },
+    ProviderConfig {
+        // `cursor-agent` is a bash launcher that runs Cursor's bundled `node`
+        // on `index.js`, so the V8 heap cap applies.
+        runtime: ProviderRuntime::Node,
+        // `acp` is a hidden subcommand ("Start the Cursor Agent as an ACP
+        // server"; verified on 2026.11.05-86047df).
+        base_args: &["acp"],
+        can_be_disabled: true,
+        // No `_meta` system-prompt path and no rules flag on `cursor-agent
+        // acp`, so the prompt rides the first fresh turn.
+        injection_mechanism: InjectionMechanism::FirstTurnPrepend,
+        // `session/new` / `session/load` pass `mcpServers` straight into the
+        // session's MCP lease; stdio is the ACP baseline (only http/sse are
+        // advertised in `mcpCapabilities`).
+        supports_session_mcp_servers: true,
+        // The `session/new` result advertises the model as a
+        // `configOptions[id="model"]` select of variants (`<base>[…]`; no
+        // `parameterizedModelPicker` capability is advertised). The catalog
+        // lists base ids from `cursor/list_available_models`; the daemon maps
+        // the pick onto the session's variant (`apply_cursor_session_model`).
+        // Cursor saves the applied model as the user's CLI default.
+        supports_config_option_model: true,
+        // Never send ACP `authenticate`: a stored login already marks the
+        // agent authenticated at startup, and `cursor_login` on a signed-out
+        // host starts a browser login flow from a headless daemon.
+        supports_authenticate: false,
+        // Auth probe. Signed in: `cursor-agent models` exits 0 with
+        // `id - Name` rows; signed out: exit 1, "Authentication required…".
+        // Parsed by `cursor::parse_cursor_models_command_output`; works for
+        // both a stored login and `CURSOR_API_KEY`, and starts no chat.
+        auth_check_args: Some(&["models"]),
+        // `session/new` signed out: -32000 "Authentication required".
+        auth_error_patterns: Some(&["authentication required"]),
+        // The CLI's own help says `agent login`, but a bare `agent` may be
+        // another tool (or the Grok agent host), so name the real command.
+        login_command_hint: Some("cursor-agent login"),
+        login_docs_url: Some("https://cursor.com/docs/cli/reference/authentication"),
+        short_name: "Cursor",
+        // Cursor's `allow-always` writes the approval into the user's
+        // `~/.cursor/cli-config.json` allowlist.
+        auto_allow_once: true,
+        // No spawn-time tool stripping: `cursor-agent acp` has no
+        // disable-tool flag, and the native `Task` tool stays callable even
+        // though initialize never advertises `clientCapabilities.subagents`.
+        // The restriction is prompt-only (user decision 2026-11-05).
+        system_prompt_note: Some(CURSOR_SUBAGENT_PROMPT_NOTE),
+        // Cursor's `allow-always` writes `~/.cursor/cli-config.json`.
+        allow_always_scopes: &[("allow-always", AllowAlwaysScope::AllWorkspaces)],
+        ..ProviderConfig::empty("cursor", "Cursor", "cursor-agent")
     },
     ProviderConfig {
         runtime: ProviderRuntime::Node,

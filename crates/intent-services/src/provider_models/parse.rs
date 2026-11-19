@@ -338,7 +338,24 @@ fn collect_codex_model_groups(
 /// and the adapter's `default` pseudo-row is dropped whenever a real row
 /// exists (kept only when it is the catalog's sole row).
 pub(super) fn parse_acp_models(payload: &Value, provider: &str) -> Vec<Value> {
-    let Some(candidates) = extract_available_models(payload) else {
+    acp_model_rows(payload, provider, extract_available_models(payload))
+}
+
+/// [`parse_acp_models`] preferring the `configOptions` model select. For
+/// agents whose `models.availableModels` lists one row per effort variant
+/// while the select lists base models and `thought_level` holds the effort.
+pub(super) fn parse_acp_config_option_models(payload: &Value, provider: &str) -> Vec<Value> {
+    let update = payload
+        .get("update")
+        .or_else(|| payload.get("sessionUpdate"))
+        .unwrap_or(payload);
+    let candidates =
+        extract_config_options_models(update).or_else(|| extract_standard_available_models(update));
+    acp_model_rows(payload, provider, candidates)
+}
+
+fn acp_model_rows(payload: &Value, provider: &str, candidates: Option<&Vec<Value>>) -> Vec<Value> {
+    let Some(candidates) = candidates else {
         return Vec::new();
     };
     let session_effort_levels = extract_thought_level_values(payload);
@@ -555,6 +572,36 @@ pub(super) fn grok_wire_rows(models: &[intent_providers::GrokModel]) -> Vec<Valu
     models
         .iter()
         .map(|m| wire_row(&m.model_id, &m.name, "grok", m.description.as_deref()))
+        .collect()
+}
+
+/// Map a `cursor/list_available_models` result (`{ models: [{ value, name,
+/// configOptions }] }`) onto wire rows: id = the base model (`value`),
+/// name with Cursor's zero-width padding stripped, `default` (Auto) marked
+/// `isDefault`. Rows without a value are dropped.
+pub(super) fn parse_cursor_available_models(result: &Value) -> Vec<Value> {
+    result
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m.get("value").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .map(intent_providers::cursor::clean_display_text)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| id.to_string());
+            let mut row = wire_row(id, &name, "cursor", None);
+            if id == intent_providers::cursor::CURSOR_AUTO_MODEL {
+                row["isDefault"] = json!(true);
+            }
+            Some(row)
+        })
         .collect()
 }
 

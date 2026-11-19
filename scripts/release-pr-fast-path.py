@@ -2,7 +2,8 @@
 """Recognize release-plz metadata without executing anything from the PR.
 
 Each crate may advance independently. Only package versions and exact matching
-local dependency versions may change; external dependencies, features, sources,
+local dependency versions (in crates/*/Cargo.toml and the root
+[workspace.dependencies]) may change; external dependencies, features, sources,
 checksums, file modes and code remain unchanged. Unknown shapes fail closed.
 """
 import copy
@@ -36,13 +37,19 @@ def dependency_tables(doc):
             yield section.get(key, {})
 
 
-def matches(base, head):
+def matches(base, head, exact_parent=False):
     base = git('rev-parse', '--verify', f'{base}^{{commit}}').strip()
     head = git('rev-parse', '--verify', f'{head}^{{commit}}').strip()
-    try:
-        base = git('merge-base', base, head).strip()
-    except subprocess.CalledProcessError:
-        pass  # Keep the existing shallow-checkout fallback to the supplied base.
+    if exact_parent:
+        # Main pushes: head must be one non-merge commit directly on base. A
+        # shallow head without its parent lists none and fails closed.
+        parents = git('rev-list', '--parents', '-n', '1', head).split()[1:]
+        require(parents == [base], f'head is not a single commit on {base[:12]} (parents: {parents})')
+    else:
+        try:
+            base = git('merge-base', base, head).strip()
+        except subprocess.CalledProcessError:
+            pass  # Keep the existing shallow-checkout fallback to the supplied base.
     changes = git('diff', '--raw', '--no-abbrev', '--no-renames', base, head).splitlines()
     require(changes, 'empty diff')
     paths = []
@@ -50,7 +57,7 @@ def matches(base, head):
         meta, path = change.split('\t')
         old_mode, new_mode, _, _, status = meta.lstrip(':').split()
         require(status == 'M' and old_mode == new_mode == '100644', f'not a regular-file modification: {path}')
-        require(path in ('CHANGELOG.md', 'Cargo.lock') or re.fullmatch(r'crates/[^/]+/Cargo\.toml', path), f'disallowed file: {path}')
+        require(path in ('CHANGELOG.md', 'Cargo.lock', 'Cargo.toml') or re.fullmatch(r'crates/[^/]+/Cargo\.toml', path), f'disallowed file: {path}')
         paths.append(path)
 
     crate_paths = [p for p in git('ls-tree', '-r', '--name-only', base, '--', 'crates').splitlines() if re.fullmatch(r'crates/[^/]+/Cargo\.toml', p)]
@@ -89,6 +96,22 @@ def matches(base, head):
                     dep['version'] = a
         require(norm == old, f'non-release manifest change: {path}')
 
+    if 'Cargo.toml' in paths:
+        # Members inherit internal crates from the root [workspace.dependencies]
+        # (intentd#3524), so a release rewrites their versions there.
+        old, norm = manifest(base, 'Cargo.toml'), manifest(head, 'Cargo.toml')
+        for alias, dep in norm.get('workspace', {}).get('dependencies', {}).items():
+            if not isinstance(dep, dict) or not isinstance(dep.get('path'), str):
+                continue
+            target = posixpath.normpath(posixpath.join(dep['path'], 'Cargo.toml'))
+            package = dep.get('package', alias)
+            if target != names.get(package) or package not in bumps or 'git' in dep or 'registry' in dep:
+                continue
+            a, b = bumps[package]
+            if dep.get('version') == b:
+                dep['version'] = a
+        require(norm == old, 'non-release workspace manifest change: Cargo.toml')
+
     # Every bumped workspace package recorded in the base lockfile must carry
     # its new version in the head lockfile, whether or not Cargo.lock is in
     # the diff: a stale lockfile breaks every `--locked` build, and release
@@ -120,11 +143,15 @@ def matches(base, head):
 
 
 def main():
-    if not 2 <= len(sys.argv) <= 3:
-        print(f'usage: {sys.argv[0]} <base> [<head>]', file=sys.stderr)
+    args = sys.argv[1:]
+    exact_parent = bool(args) and args[0] == '--exact-parent'
+    if exact_parent:
+        args = args[1:]
+    if not 1 <= len(args) <= 2:
+        print(f'usage: {sys.argv[0]} [--exact-parent] <base> [<head>]', file=sys.stderr)
         return 2
     try:
-        matches(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else 'HEAD')
+        matches(args[0], args[1] if len(args) == 2 else 'HEAD', exact_parent)
     except (NoMatch, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
         print(f'release-pr-fast-path: no match: {error}', file=sys.stderr)
         print('fast_path=false')

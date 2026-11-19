@@ -6,8 +6,7 @@ use git2::{Repository, Signature};
 use intent_core::events::AGENT_IDLE;
 use intent_core::{
     now_iso, AgentId, AgentSession, AgentStatus, ContentType, Error, Event, EventActor, Note,
-    NoteId, NoteMetadata, NoteVisibility, Workspace, WorkspaceActivity, WorkspaceAttention,
-    WorkspaceId, WorkspaceStatus,
+    NoteId, NoteMetadata, NoteVisibility, Workspace, WorkspaceId,
 };
 use intent_store::{NewTrackedChange, Store};
 use serde_json::json;
@@ -67,49 +66,10 @@ fn workspace_with_repo(id: &WorkspaceId, repo: &GitRepo) -> Workspace {
         id: id.clone(),
         title: "WS".to_string(),
         branch: "main".to_string(),
-        base_ref: None,
-        base_commit_sha: None,
-        status: WorkspaceStatus::Active,
-        status_message: None,
-        status_image_asset_id: None,
-        activity: WorkspaceActivity::Idle,
-        attention: WorkspaceAttention::None,
         created_at: ts.clone(),
         updated_at: ts,
-        last_activity: None,
-        last_content_activity: None,
-        tags: vec![],
-        path: None,
-        repository_path: None,
-        repository_owner: None,
-        repository_name: None,
         worktree_path: Some(repo.dir.to_string_lossy().to_string()),
-        scope: None,
-        skip_worktree: false,
-        setup_script: None,
-        is_remote: false,
-        default_model: None,
-        pr_number: None,
-        pr_url: None,
-        pr_status: None,
-        active_pull_request: None,
-        pull_requests: None,
-        context_links: None,
-        archived: false,
-        archived_at: None,
-        task_stats: None,
-        agent_summary: None,
-        diff_summary: None,
-        token_usage: None,
-        cow_supported: None,
-        browser_client_id: None,
-        pull_requests_total: None,
-        display_status: None,
-        waiting: false,
-        checkout_mode: None,
-        disk_usage: None,
-        pending_delete_at: None,
-        membership: None,
+        ..Default::default()
     }
 }
 
@@ -144,50 +104,17 @@ fn session(
 ) -> AgentSession {
     let ts = now_iso();
     AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: AgentId::from(id),
         workspace_id: ws.clone(),
-        parent_agent_id: None,
-        backend_session_id: None,
-        acp_session_id: None,
         name: name.to_string(),
         name_explicitly_set,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
-        provider: None,
-        system_prompt: None,
-        specialist: None,
         status: AgentStatus::Active,
         is_active: true,
-        messages: vec![],
-        stats: None,
         task_note_id: task_note_id.map(NoteId::from),
         skip_auto_commit,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
         created_at: ts.clone(),
         updated_at: ts,
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
+        ..Default::default()
     }
 }
 
@@ -361,8 +288,8 @@ async fn repository_only_workspace_auto_commits_via_repository_path() {
     ws.repository_path = Some(repo.dir.to_string_lossy().to_string());
     store.insert_workspace(&ws).await.expect("insert ws");
     std::fs::write(repo.dir.join("change.txt"), "agent edit\n").unwrap();
-    let svc =
-        Services::new(store).with_auggie_bin(PathBuf::from("/nonexistent/intentd-test/auggie"));
+    let svc = Services::new_isolated(store)
+        .with_auggie_bin(PathBuf::from("/nonexistent/intentd-test/auggie"));
 
     let agent = session("agent-r1", &ws_id, None, false, "Builder", true);
     svc.store().insert_agent_session(&agent).await.unwrap();
@@ -474,7 +401,7 @@ async fn clean_tree_is_silent_skip() {
     let ws_id = WorkspaceId::new();
     let ws = workspace_with_repo(&ws_id, &repo);
     store.insert_workspace(&ws).await.unwrap();
-    let svc = Services::new(store);
+    let svc = Services::new_isolated(store);
     let agent = session("agent-c1", &ws_id, None, false, "X", true);
     svc.store().insert_agent_session(&agent).await.unwrap();
     let event = idle_event(&ws_id, "agent-c1", "end_turn");
@@ -836,15 +763,19 @@ async fn generation_timeout_falls_back_to_subject() {
     svc.store().insert_agent_session(&agent).await.unwrap();
     attribute_dirty_change(&svc, &ws_id, "agent-t1").await;
     let event = idle_event(&ws_id, "agent-t1", "end_turn");
-    let started = std::time::Instant::now();
+    let warnings = crate::test_tracing::Warnings::default();
+    let guard = warnings.install();
     svc.handle_agent_idle_auto_commit(&event).await;
+    drop(guard);
     // monorepo#4032: a stalled CLI must be cut off at the auto-commit budget
     // (250 ms here) — not any interactive-enhancement default — and still
-    // yield a non-error commit. Generous slack for slow CI.
+    // yield a non-error commit. The CLI hangs, so only a budget can end the
+    // run, and the failure names the budget that did.
+    let failures = warnings.containing("generate_auto_commit_message: generation failed");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
-        "auto-commit was not bounded by its own budget: {:?}",
-        started.elapsed()
+        matches!(failures.as_slice(), [line]
+            if line.contains("One-shot completion timed out after 250ms")),
+        "auto-commit was not cut off by its own 250 ms budget: {failures:?}"
     );
     let (_a, _l, message) = last_commit_trailers(&repo.dir);
     // Fell back to the agent name.
@@ -1155,7 +1086,7 @@ async fn no_changes_skips_generation_and_commit() {
     store.insert_workspace(&ws).await.unwrap();
     // No dirty files — the CLI should not be spawned.
     let (_bin_dir, bin) = fake_auggie("nochanges", "exit 99");
-    let svc = Services::new(store).with_auggie_bin(bin);
+    let svc = Services::new_isolated(store).with_auggie_bin(bin);
     let agent = session("agent-n1", &ws_id, None, false, "X", true);
     svc.store().insert_agent_session(&agent).await.unwrap();
     let event = idle_event(&ws_id, "agent-n1", "end_turn");
@@ -1205,7 +1136,6 @@ async fn generation_applies_commit_quick_action_effort_before_prompt() {
         .apply(&[
             ("model.defaultProvider".into(), json!("claude-code")),
             ("providers.paths".into(), json!({"claude-code":bin})),
-            ("quickActions.defaultReasoningEffort".into(), json!("low")),
             (
                 "quickActions.typeReasoningEffortOverrides".into(),
                 json!({"commit":"high"}),
@@ -1499,5 +1429,36 @@ printf '{"subject": "feat: committed after remount"}'"#,
     assert_eq!(
         capture.count(tracing::Level::WARN, "workspace checkout missing"),
         1
+    );
+}
+
+/// Plain-folder workspaces (PROTOCOL §5.1 "Plain-folder workspaces") never
+/// auto-commit, even when the folder later gained a `.git` and holds an
+/// attributed change: the persisted flag decides, not the folder contents.
+#[intent_test_macros::daemon_test]
+async fn plain_folder_workspace_never_auto_commits() {
+    let repo = init_git_repo();
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.expect("open store");
+    let ws_id = WorkspaceId::new();
+    let mut ws = workspace_with_repo(&ws_id, &repo);
+    ws.plain_folder = true;
+    store.insert_workspace(&ws).await.expect("insert ws");
+    std::fs::write(repo.dir.join("change.txt"), "agent edit\n").unwrap();
+    let svc = Services::new_isolated(store)
+        .with_auggie_bin(PathBuf::from("/nonexistent/intentd-test/auggie"));
+
+    let agent = session("agent-p1", &ws_id, None, false, "Builder", true);
+    svc.store().insert_agent_session(&agent).await.unwrap();
+    attribute_dirty_change(&svc, &ws_id, "agent-p1").await;
+    svc.handle_agent_idle_auto_commit(&idle_event(&ws_id, "agent-p1", "end_turn"))
+        .await;
+
+    let (agent_id, _, message) = last_commit_trailers(&repo.dir);
+    assert_eq!(agent_id, None, "no agent commit in a plain folder");
+    assert_eq!(message.trim(), "seed", "HEAD is still the seed commit");
+    assert!(
+        repo.dir.join("change.txt").exists(),
+        "the user's file is untouched"
     );
 }

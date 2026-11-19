@@ -958,7 +958,8 @@ fn exact_install_reports_a_concurrent_newer_winner_without_downgrading() {
 #[derive(Clone)]
 enum Endpoint {
     NotFound,
-    /// Holds the connection open past the client timeout.
+    /// Never answers: holds the connection until the client gives up and
+    /// closes it, so only the client's own timeout can end the request.
     Slow,
     /// 302 to `Location`.
     Redirect(String),
@@ -1009,9 +1010,8 @@ fn serve_endpoint(behaviour: Endpoint) -> (String, RequestLog) {
                 let (head, body) = match behaviour {
                     Endpoint::NotFound => ("404 Not Found".to_string(), b"nope".to_vec()),
                     Endpoint::Slow => {
-                        // timing-guard: simulates a slow endpoint; the client times out long before this
-                        thread::sleep(std::time::Duration::from_secs(5));
-                        ("200 OK".to_string(), Vec::new())
+                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                        return;
                     }
                     Endpoint::Redirect(location) => {
                         (format!("302 Found\r\nLocation: {location}"), Vec::new())
@@ -1054,6 +1054,7 @@ fn install_with_endpoint(
     (dir, paths, outcome)
 }
 
+#[track_caller]
 fn assert_installed_from_github(outcome: &UpdateOutcome, paths: &SitterPaths) {
     assert_eq!(
         *outcome,
@@ -1087,14 +1088,18 @@ fn endpoint_404_installs_from_github_fallback() {
 #[test]
 fn slow_endpoint_installs_from_github_fallback() {
     let (url, seen) = serve_endpoint(Endpoint::Slow);
-    let started = std::time::Instant::now();
-    let (_dir, paths, outcome) = install_with_endpoint(&url, CheckTrigger::Daily);
+    // The endpoint never answers, so the check can only reach the GitHub
+    // fallback through the endpoint timeout; without one it hangs here.
+    let (done, installed) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(install_with_endpoint(&url, CheckTrigger::Daily));
+    });
+    let (_dir, paths, outcome) = installed
+        .recv_timeout(intentd_test_support::test_timeout(
+            std::time::Duration::from_secs(30),
+        ))
+        .expect("the endpoint timeout never cut the stalled request short");
     assert_installed_from_github(&outcome, &paths);
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(4),
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
@@ -1107,7 +1112,7 @@ fn endpoint_request_carries_only_allowlisted_params_and_user_agent() {
     assert_eq!(
         *target,
         format!(
-            "/channel/stable.json?p={TARGET_TRIPLE}&v={}&src=script&k=manual&d=1",
+            "/channel/stable.json?p={TARGET_TRIPLE}&v={}&src=script&k=manual&d=1&w=1&m=1&i=1&a=0d",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -1118,7 +1123,66 @@ fn endpoint_request_carries_only_allowlisted_params_and_user_agent() {
             env!("CARGO_PKG_VERSION")
         )
     );
-    assert_eq!(state::load(&paths.state_path).last_check_day, None);
+    let state = state::load(&paths.state_path);
+    assert_eq!(state.last_check_day, None);
+    assert_eq!(state.last_week, None);
+    assert_eq!(state.last_month, None);
+}
+
+/// The query of the `n`th request the stub endpoint received.
+fn query_of(seen: &RequestLog, n: usize) -> String {
+    let seen = seen.lock().unwrap();
+    seen[n].0.split_once('?').unwrap().1.to_string()
+}
+
+#[test]
+fn fresh_install_keeps_install_flag_until_a_check_succeeds() {
+    let (url, seen) = serve_endpoint(Endpoint::NotFound);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths_in(dir.path());
+    let github = serve_release("0.2.0", b"fake daemon 0.2.0", false);
+    let updater = Updater::with_base_url(paths.clone(), &github)
+        .unwrap()
+        .with_update_endpoint(Some(endpoint(&url)));
+    updater
+        .check_and_install(Channel::Stable, CheckTrigger::Startup)
+        .unwrap();
+    // The first-seen date is recorded up front as a fresh install, so the
+    // GitHub fallback installing a daemon does not turn it into an upgrade.
+    let state = state::load(&paths.state_path);
+    assert!(state.first_seen_day.is_some());
+    assert!(!state.first_seen_estimated);
+    assert_eq!(state.current_version.as_deref(), Some("0.2.0"));
+    updater
+        .check_and_install(Channel::Stable, CheckTrigger::Daily)
+        .unwrap();
+    // The failed endpoint check advanced nothing: the retry carries the
+    // same flags.
+    assert!(query_of(&seen, 0).ends_with("&d=1&w=1&m=1&i=1&a=0d"));
+    assert!(query_of(&seen, 1).ends_with("&d=1&w=1&m=1&i=1&a=0d"));
+    let state = state::load(&paths.state_path);
+    assert_eq!(state.last_week, None);
+    assert_eq!(state.last_month, None);
+}
+
+#[test]
+fn upgraded_install_is_estimated_and_never_sends_install() {
+    let (url, seen) = serve_endpoint(Endpoint::NotFound);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths_in(dir.path());
+    preinstall(&paths, "0.1.0", Channel::Stable);
+    let github = serve_release("0.2.0", b"fake daemon 0.2.0", false);
+    let updater = Updater::with_base_url(paths.clone(), &github)
+        .unwrap()
+        .with_update_endpoint(Some(endpoint(&url)));
+    updater
+        .check_and_install(Channel::Stable, CheckTrigger::Daily)
+        .unwrap();
+    // The sitter dir was created just now, so the estimate is today.
+    assert!(query_of(&seen, 0).ends_with("&d=1&w=1&m=1&i=0&a=0d"));
+    let state = state::load(&paths.state_path);
+    assert!(state.first_seen_estimated);
+    assert!(state.first_seen_day.is_some());
 }
 
 #[test]

@@ -48,6 +48,19 @@ pub trait ServerPairingInfo: Send + Sync {
     fn data_dir(&self) -> &std::path::Path;
     /// Token store for get/generate operations.
     fn token_store(&self) -> &crate::AsyncTokenStore;
+    /// Whether the running daemon is in node mode: `pairing.getInfo` reports
+    /// it as `daemonMode` and adds the `mode=node` link hint.
+    fn node_mode(&self) -> bool {
+        false
+    }
+    /// The running daemon's mode, reported as `pairing.getInfo` `daemonMode`.
+    fn daemon_mode(&self) -> intent_core::settings_file::DaemonMode {
+        if self.node_mode() {
+            intent_core::settings_file::DaemonMode::Node
+        } else {
+            intent_core::settings_file::DaemonMode::Regular
+        }
+    }
 }
 
 /// Point-in-time snapshot of pairing-relevant server state.
@@ -194,6 +207,47 @@ async fn rotate_token_json(provider: &dyn ServerPairingInfo) -> Result<Value> {
 
     crate::generate_token(provider.token_store()).await?;
     pairing_info_json(provider).await
+}
+
+/// The services layer's [`intent_core::machines::MachineRoutesSource`] over
+/// the listener's pairing provider, for `executor.mint`: the same port,
+/// hosts, tunnel address and certificate fingerprint `server.pairingInfo`
+/// reports, plus the display name. Never the bearer token.
+pub struct MachineRoutesResolver {
+    provider: Arc<dyn ServerPairingInfo>,
+}
+
+impl MachineRoutesResolver {
+    #[must_use]
+    pub fn new(provider: Arc<dyn ServerPairingInfo>) -> Self {
+        Self { provider }
+    }
+}
+
+impl intent_core::machines::MachineRoutesSource for MachineRoutesResolver {
+    fn machine_routes(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<intent_core::machines::MachineRoutes>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let snapshot = self.provider.pairing_snapshot().await;
+            let port = snapshot.port.ok_or(Error::ListenerDown)?;
+            let cert = crate::ensure_tls_certificate(self.provider.data_dir())?;
+            let host = self.provider.host_environment();
+            let name = if host.pretty_hostname.trim().is_empty() {
+                host.hostname
+            } else {
+                host.pretty_hostname
+            };
+            Ok(intent_core::machines::MachineRoutes {
+                name,
+                port,
+                hosts: pairing_hosts(&snapshot),
+                tc_address: snapshot.tc_address,
+                fingerprint: cert.fingerprint256,
+            })
+        })
+    }
 }
 
 /// Hosts the pairing payload should advertise for `snapshot`: a listener

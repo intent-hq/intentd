@@ -623,7 +623,7 @@ mod tests {
         // A recursive co-subscriber widens the ancestor's OS watch and leaves;
         // the hub keeps the root recursive for the ancestor watch's lifetime.
         let (sub_wide, _rx_wide, _) = hub.subscribe(&dir.path);
-        sub_wide.wait_established(LIVENESS).await;
+        sub_wide.probe().wait_live(LIVENESS).await;
         drop(sub_wide);
 
         std::fs::create_dir_all(&root).expect("create root");
@@ -704,22 +704,21 @@ mod tests {
         std::fs::create_dir_all(&root).expect("mk root");
 
         let hub = SharedWatchHub::new();
-        let start = std::time::Instant::now();
         let watch = watch_root(&hub, root.clone(), md_only, || {});
-        let elapsed = start.elapsed();
-        // Deterministic only under the current-thread runtime `#[tokio::test]`
-        // defaults to: the spawned `watch_loop` cannot be polled before this
-        // test's first `.await`. Under `flavor = "multi_thread"` a worker
-        // could land registration first and this would flake in the passing
-        // direction of the bug — the `elapsed` bound below is the
-        // flavor-independent part of the assertion.
+        // Deterministic under the current-thread runtime `#[tokio::test]`
+        // defaults to — keep this test on it: the spawned `watch_loop` cannot
+        // be polled before this test's first `.await`, so a watch already
+        // registered here was registered on the caller's thread. (Under
+        // `flavor = "multi_thread"` a worker could land registration first
+        // and this would flake in the passing direction of the bug.)
+        assert_eq!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread,
+            "the deferral check below needs the current-thread runtime"
+        );
         assert!(
             watch.watched().is_none(),
             "registration must be deferred, not performed on the caller's thread"
-        );
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "watch_root must return immediately, took {elapsed:?}"
         );
 
         assert!(
@@ -759,6 +758,60 @@ mod tests {
         assert!(
             wait_for(|| hits.load(Ordering::SeqCst) > 0, LIVENESS).await,
             "a change landing before registration must still trigger a flush"
+        );
+    }
+
+    /// intent-hq/intent#9484: a discovery scan reads the files and lists the
+    /// directories it watches. inotify reports those reads (`IN_OPEN`), and a
+    /// watch that took them as changes re-ran the scan forever. Reads must
+    /// not fire `on_change`; a write still must. Linux only: `FSEvents`
+    /// reports no reads.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::await_holding_lock)]
+    async fn reading_watched_files_does_not_fire_on_change() {
+        let _serial = crate::events::WATCHER_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new("reads");
+        let root = dir.path.join("specialists");
+        let nested = root.join("team");
+        std::fs::create_dir_all(&nested).expect("mk nested");
+        std::fs::write(root.join("a.md"), "x").expect("write a.md");
+        std::fs::write(nested.join("b.md"), "y").expect("write b.md");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let hub = SharedWatchHub::new();
+        let _watch = watch_root(&hub, root.clone(), md_only, move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(
+            wait_for(|| hits.load(Ordering::SeqCst) >= 1, LIVENESS).await,
+            "the catch-up flush must fire once the watch is live"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = hits.load(Ordering::SeqCst);
+
+        for _ in 0..10 {
+            for d in [&root, &nested] {
+                let _ = std::fs::read_dir(d).expect("list dir").count();
+            }
+            std::fs::read_to_string(root.join("a.md")).expect("read a.md");
+            std::fs::read_to_string(nested.join("b.md")).expect("read b.md");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before,
+            "reading or listing watched paths must not count as a change"
+        );
+
+        std::fs::write(nested.join("b.md"), "z").expect("rewrite b.md");
+        assert!(
+            wait_for(|| hits.load(Ordering::SeqCst) > before, LIVENESS).await,
+            "a write must still count as a change"
         );
     }
 }

@@ -45,7 +45,7 @@ pub(super) async fn setup() -> (TempDb, Services, WorkspaceId) {
         "pinned",
         "codingAgent: auggie\nmodel: pinned-model\naliases: [\"pin-alias\"]\nreasoningEffort: low\nmodelOptions: [{\"provider\":\"auggie\",\"model\":\"pinned-model\",\"reasoningEffort\":\"high\"}]\n",
     );
-    let svc = Services::new(store)
+    let svc = Services::new_isolated(store)
         .with_settings_registry(Arc::new(
             crate::SettingsRegistry::load(root.join("config.toml")).expect("registry"),
         ))
@@ -97,7 +97,7 @@ async fn create(
 async fn assert_pinned(svc: &Services, id: &str) {
     let session = svc
         .store()
-        .get_agent_session(&AgentId::from(id))
+        .get_agent_session_with_transcript(&AgentId::from(id))
         .await
         .expect("persisted session");
     assert_eq!(session.provider.as_deref(), Some("auggie"));
@@ -230,7 +230,7 @@ async fn specialist_provider_wake_create_preserves_explicit_choices() {
             .expect("wake creates with explicit choices");
         let session = svc
             .store()
-            .get_agent_session(&AgentId::from(result["agentId"].as_str().unwrap()))
+            .get_agent_session_with_transcript(&AgentId::from(result["agentId"].as_str().unwrap()))
             .await
             .expect("persisted session");
         let use_pin = provider.is_none() && model.is_none();
@@ -468,7 +468,12 @@ async fn specialist_provider_invalid_pins_leave_no_creation_side_effects() {
         );
         set(&svc, "providers.enabled", json!({"auggie": false}));
         let sessions = svc.store().list_all_agent_sessions().await.unwrap().len();
-        let workspaces = svc.store().list_workspaces(true).await.unwrap().len();
+        let workspaces = svc
+            .store()
+            .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
+            .await
+            .unwrap()
+            .len();
         let notes = svc.store().list_all_notes().await.unwrap().len();
         let events = svc
             .store()
@@ -530,7 +535,11 @@ async fn specialist_provider_invalid_pins_leave_no_creation_side_effects() {
             sessions
         );
         assert_eq!(
-            svc.store().list_workspaces(true).await.unwrap().len(),
+            svc.store()
+                .list_workspaces(intent_core::WorkspaceListFilter::WITH_ARCHIVED)
+                .await
+                .unwrap()
+                .len(),
             workspaces
         );
         assert_eq!(svc.store().list_all_notes().await.unwrap().len(), notes);

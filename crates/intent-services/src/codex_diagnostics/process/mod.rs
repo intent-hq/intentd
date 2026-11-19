@@ -26,13 +26,15 @@ pub(super) fn ensure_supported() -> Result<(), UnknownReason> {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) mod test_control;
+pub(crate) mod test_control;
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::fallback::dispatch as dispatch_fallback_owner;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;

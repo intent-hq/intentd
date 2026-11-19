@@ -51,6 +51,12 @@ pub struct PiCliStatus {
 pub fn probe_pi_cli() -> PiCliStatus {
     let command = resolve_real_pi_command();
     let resolved_path = intent_providers::find_pi_cli(&command);
+    probe_pi_cli_at(command, resolved_path)
+}
+
+/// [`probe_pi_cli`] on an already resolved `command`: `--version` on
+/// `resolved_path`, then the gate. Blocking.
+pub(crate) fn probe_pi_cli_at(command: String, resolved_path: Option<PathBuf>) -> PiCliStatus {
     let (version_output, probe) = match &resolved_path {
         // A RELATIVE separator-carrying override (e.g. `./bin/pi`) validates
         // against the daemon's CWD, but the wrapper/child may exec it from a
@@ -108,7 +114,7 @@ pub(crate) fn check_pi_cli_for_spawn(status: &PiCliStatus) -> crate::Result<()> 
 /// Run `<path> --version` with a 3s budget and return the trimmed first
 /// stdout line, or `None` on spawn failure, nonzero exit, timeout, or empty
 /// output (the same shape as the npx version probe in `lib.rs`).
-fn run_version_probe(path: &std::path::Path) -> Option<String> {
+pub(crate) fn run_version_probe(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::Duration;

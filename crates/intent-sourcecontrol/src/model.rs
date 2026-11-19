@@ -125,6 +125,9 @@ pub enum CheckState {
     Failure,
     Neutral,
     Cancelled,
+    /// The check was skipped without running (GitHub conclusion / GitLab job
+    /// status `skipped`). Distinct from [`CheckState::Neutral`], which ran.
+    Skipped,
 }
 
 /// A pull/merge/change request, normalized across hosts.
@@ -256,6 +259,16 @@ pub struct Review {
     pub verdict: ReviewVerdict,
     pub body: Option<String>,
     pub submitted_at: String,
+    /// The forge's review identity (GitHub REST `id` / GraphQL
+    /// `databaseId`), when reported. Distinguishes two reviews by the same
+    /// author with the same verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The commit the review was submitted against (GitHub `commit_id` /
+    /// GraphQL `commit.oid`); `None` when the host does not report it
+    /// (GitLab approvals).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
 }
 
 /// One changed PR file; absent patches include binary or forge-omitted diffs.
@@ -596,6 +609,30 @@ pub struct MergeQueueEntry {
     /// counting it down, so it is a duration estimate, not a deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_time_to_merge: Option<u64>,
+    /// The first failed check on the entry's merge-group commit (GitHub
+    /// GraphQL `MergeQueueEntry.headCommit`), when one has failed. GitHub
+    /// marks an entry whose merge-group CI failed `unmergeable` before it
+    /// ejects it, so this tells a CI failure from a conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_check: Option<Box<MergeGroupFailedCheck>>,
+}
+
+/// A check on a merge-queue entry's merge-group commit that ended in a
+/// failing conclusion. When several failed, this is the one that finished
+/// first: a fail-fast job cancels the rest after it, and a gate job fails
+/// last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeGroupFailedCheck {
+    /// Check-run name, or the status context.
+    pub name: String,
+    /// The conclusion, lowercased (GitHub: `failure`, `timed_out`,
+    /// `cancelled`, `startup_failure`, `action_required`; a status context's
+    /// `failure` / `error`).
+    pub conclusion: String,
+    /// The check's details link (a GitHub Actions job URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Per-PR merge-requirement signals a host can report beyond the plain
@@ -622,6 +659,13 @@ pub struct MergeRequirementSignals {
     /// This is adapter bookkeeping, not an addition to the public wire payload.
     #[serde(skip)]
     pub checks_head_sha: Option<String>,
+    /// When the PR head commit was committed (GitHub GraphQL
+    /// `Commit.committedDate`, RFC 3339) — the clock anchor for flagging a
+    /// head on which CI never started. The host exposes no push time, so the
+    /// commit time is the closest available evidence. `None` when the host
+    /// does not report it (GitLab, REST-only reads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_committed_at: Option<String>,
     /// Base-branch rules, or `None` when they are unreadable (missing scope,
     /// unsupported endpoint) — a degraded but non-fatal probe. Quota
     /// exhaustion on that read is never folded into `None`; it fails the

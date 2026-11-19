@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Exercise self-hosted cache selection and checksum verification without networking."""
 import contextlib
+import http.client
 import importlib.util
 import io
 import re
 from pathlib import Path
+import ssl
 import tempfile
+import time
 import unittest
+import unittest.mock
 from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('cache', ROOT / 'scripts/setup-sccache.py')
@@ -27,7 +31,7 @@ class Install(unittest.TestCase):
     def test_corrupt_download_is_not_installed(self):
         def download(url, dest):
             Path(dest).write_bytes(b'corrupt archive')
-        with tempfile.TemporaryDirectory() as temp, patch.object(cache.urllib.request, 'urlretrieve', download):
+        with tempfile.TemporaryDirectory() as temp, patch.object(cache, 'fetch', download):
             with self.assertRaisesRegex(RuntimeError, 'checksum mismatch'):
                 cache.install(Path(temp))
             self.assertFalse((Path(temp)/'sccache').exists())
@@ -38,7 +42,7 @@ class Install(unittest.TestCase):
             def download(url, dest):
                 self.assertTrue(Path(dest).is_relative_to(directory.parent))
                 Path(dest).write_bytes(b'corrupt archive')
-            with patch.object(cache.urllib.request, 'urlretrieve', download):
+            with patch.object(cache, 'fetch', download):
                 with self.assertRaisesRegex(RuntimeError, 'checksum mismatch'):
                     cache.install(directory)
 
@@ -46,6 +50,7 @@ class Install(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             env = {'RUNNER_TEMP': temp, 'GITHUB_PATH': temp + '/path',
                    'GITHUB_ENV': temp + '/env', **SELF_HOSTED}
+            fake_sccache(temp, (0,))
             with patch.dict(cache.os.environ, env, clear=True), patch.object(cache, 'install', return_value=Path(temp)):
                 cache.main()
             values = dict(line.split('=', 1) for line in Path(env['GITHUB_ENV']).read_text().splitlines())
@@ -58,16 +63,230 @@ class Install(unittest.TestCase):
             self.assertNotIn('Swatinem/rust-cache', path.read_text(), str(path))
             self.assertNotIn('mozilla-actions/sccache-action', path.read_text(), str(path))
 
-def run_main(env):
+def http_error(code):
+    return cache.urllib.error.HTTPError('https://github.com/x', code, 'error', {}, None)
+
+
+class Download(unittest.TestCase):
+    """Bounded retry around the release download (intent-hq/intent#8613)."""
+
+    def run_download(self, failures, delays=(1, 2, 3)):
+        calls, sleeps = [], []
+        def fetch(url, dest):
+            calls.append(url)
+            if failures:
+                raise failures.pop(0)
+            Path(dest).write_bytes(b'ok')
+        with tempfile.TemporaryDirectory() as temp, patch.object(cache, 'fetch', fetch), \
+                contextlib.redirect_stderr(io.StringIO()):
+            dest = Path(temp) / 'archive'
+            try:
+                cache.download('https://github.com/x', dest, delays=delays, sleep=sleeps.append)
+                return calls, sleeps, dest.read_bytes(), None
+            except Exception as error:
+                return calls, sleeps, None, error
+
+    def test_gateway_timeout_is_retried(self):
+        calls, sleeps, data, error = self.run_download([http_error(504), http_error(502)])
+        self.assertIsNone(error)
+        self.assertEqual((len(calls), sleeps, data), (3, [1, 2], b'ok'))
+
+    def test_network_errors_and_timeouts_are_retried(self):
+        failures = [cache.urllib.error.URLError('reset'), TimeoutError('timed out'), ConnectionResetError(),
+                    ssl.SSLError('bad record mac'), http.client.IncompleteRead(b'')]
+        calls, sleeps, data, error = self.run_download(failures, delays=(1,) * 5)
+        self.assertIsNone(error)
+        self.assertEqual((len(calls), data), (6, b'ok'))
+
+    def test_client_errors_fail_without_retry(self):
+        for code in (403, 404, 429):
+            calls, sleeps, data, error = self.run_download([http_error(code)])
+            self.assertEqual((len(calls), sleeps), (1, []), code)
+            self.assertEqual(error.code, code)
+
+    def test_retries_are_bounded_and_last_error_raised(self):
+        calls, sleeps, data, error = self.run_download([http_error(504)] * 10)
+        self.assertEqual((len(calls), sleeps), (4, [1, 2, 3]))
+        self.assertEqual(error.code, 504)
+
+    def test_non_network_errors_are_not_retried(self):
+        for failure in (ValueError('bad'), PermissionError('read-only volume')):
+            calls, sleeps, data, error = self.run_download([failure])
+            self.assertEqual((len(calls), sleeps), (1, []))
+            self.assertIs(error, failure)
+
+    def test_install_survives_one_gateway_timeout(self):
+        # The defect: install() made a single attempt, so one 504 failed the step.
+        attempts = []
+        def fetch(url, dest):
+            attempts.append(url)
+            if len(attempts) == 1:
+                raise http_error(504)
+            Path(dest).write_bytes(b'corrupt archive')
+        with tempfile.TemporaryDirectory() as temp, patch.object(cache, 'fetch', fetch), \
+                patch.object(time, 'sleep') as sleep, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'checksum mismatch'):
+                cache.install(Path(temp))
+        self.assertEqual(len(attempts), 2)
+        sleep.assert_called_once_with(cache.RETRY_DELAYS[0])
+        self.assertIn('/mozilla/sccache/releases/download/v', attempts[0])
+
+
+def fake_sccache(directory, exits):
+    """An sccache stand-in exiting with exits[n] on its nth call and logging each call's arguments and env."""
+    binary = Path(directory) / 'sccache'
+    binary.write_text('#!/bin/sh\n'
+                      'n=$(wc -l < "$0.log" 2>/dev/null || echo 0)\n'
+                      'echo "$* port=$SCCACHE_SERVER_PORT idle=$SCCACHE_IDLE_TIMEOUT '
+                      'endpoint=$SCCACHE_WEBDAV_ENDPOINT wrapper=$RUSTC_WRAPPER" >> "$0.log"\n'
+                      f'set -- {" ".join(str(code) for code in exits)}\n'
+                      'shift $((n < $# - 1 ? n : $# - 1)); exit "$1"\n')
+    binary.chmod(0o755)
+    return Path(str(binary) + '.log')
+
+
+def run_main(env, exits=(0,), calls=None):
     with tempfile.TemporaryDirectory() as temp:
         env = {'RUNNER_TEMP': temp, 'GITHUB_PATH': temp + '/path', 'GITHUB_ENV': temp + '/env', **env}
+        log = fake_sccache(temp, exits)
         out = io.StringIO()
         with patch.dict(cache.os.environ, env, clear=True), patch.object(cache, 'install', return_value=Path(temp)), \
-                contextlib.redirect_stdout(out):
+                patch.object(cache, 'STARTUP_RETRY_DELAY', 0), contextlib.redirect_stdout(out):
             cache.main()
+        if calls is not None:
+            calls.extend(log.read_text().splitlines() if log.exists() else [])
         path = Path(env['GITHUB_ENV'])
         lines = path.read_text().splitlines() if path.exists() else []
         return dict(line.split('=', 1) for line in lines), out.getvalue()
+
+
+class ServerStartup(unittest.TestCase):
+    """A server that cannot start in sccache's fixed 10 s must not fail the build
+    (intentd CI runs 42356371788 and 42358341904, cloudlands-fe merge_group run 42397918944)."""
+
+    def test_server_is_started_with_the_job_configuration_before_any_compile(self):
+        calls = []
+        written, output = run_main(SELF_HOSTED, exits=(0,), calls=calls)
+        self.assertEqual(written['RUSTC_WRAPPER'], 'sccache')
+        self.assertEqual(len(calls), 1)
+        # --show-stats would answer without ever starting a server.
+        self.assertTrue(calls[0].startswith('--zero-stats '), calls[0])
+        self.assertIn(f"port={written['SCCACHE_SERVER_PORT']} idle=0 endpoint=https://cache.example.com wrapper=",
+                      calls[0])
+        self.assertNotIn('wrapper=sccache', calls[0])
+        self.assertNotIn('INTENT_SCCACHE_DISABLED', written)
+        self.assertNotIn('::warning::', output)
+
+    def test_unreachable_cache_compiles_uncached_instead_of_failing(self):
+        calls = []
+        written, output = run_main(SELF_HOSTED, exits=(2,), calls=calls)
+        self.assertNotIn('RUSTC_WRAPPER', written)
+        self.assertEqual(len(calls), cache.STARTUP_ATTEMPTS)
+        self.assertIn('::warning::', output)
+        self.assertIn('uncached', output)
+        self.assertNotIn('intent-secret', output)
+        # Cache-specific steps still see the backend; only compilation stops using it.
+        self.assertEqual(written['SCCACHE_WEBDAV_ENDPOINT'], 'https://cache.example.com')
+        # The monorepo's with-sccache.sh would otherwise re-export RUSTC_WRAPPER from the endpoint.
+        self.assertEqual(written['INTENT_SCCACHE_DISABLED'], '1')
+
+    def test_a_server_that_finishes_starting_late_is_kept(self):
+        calls = []
+        written, output = run_main(SELF_HOSTED, exits=(2, 0), calls=calls)
+        self.assertEqual(written['RUSTC_WRAPPER'], 'sccache')
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn('::warning::', output)
+
+    def test_hung_or_missing_client_counts_as_a_failed_start(self):
+        def hung(*args, **kwargs):
+            raise cache.subprocess.TimeoutExpired(args[0], 1)
+        for failure in (hung, FileNotFoundError('sccache')):
+            with self.subTest(failure=failure):
+                run = unittest.mock.Mock(side_effect=failure)
+                self.assertFalse(cache.start_server(Path('sccache'), {}, run=run, delay=0))
+                self.assertEqual(run.call_count, cache.STARTUP_ATTEMPTS)
+
+    def test_uncached_configurations_never_start_a_server(self):
+        for env in ({}, {'INTENT_SCCACHE_ENDPOINT': 'https://cache.example.com'}):
+            with self.subTest(env=env):
+                calls = []
+                run_main(env, calls=calls)
+                self.assertEqual(calls, [])
+
+
+class DownloadOutage(unittest.TestCase):
+    """A release-download outage must leave the job uncached, not failed: the
+    merge queue ejected intentd#3153 on GitHub 504s (runs 42464112397,
+    42464451320, 42465984903) although no test failed."""
+
+    def run_outage(self, error, env=SELF_HOSTED):
+        attempts = []
+        def fetch(url, dest):
+            attempts.append(url)
+            raise error
+        with tempfile.TemporaryDirectory() as temp:
+            env = {'RUNNER_TEMP': temp, 'GITHUB_PATH': temp + '/path', 'GITHUB_ENV': temp + '/env', **env}
+            out = io.StringIO()
+            with patch.dict(cache.os.environ, env, clear=True), patch.object(cache, 'fetch', fetch), \
+                    patch.object(time, 'sleep'), contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                cache.main()
+            written = Path(env['GITHUB_ENV']).read_text().splitlines()
+            self.assertFalse(Path(env['GITHUB_PATH']).exists())
+            return dict(line.split('=', 1) for line in written), out.getvalue(), attempts
+
+    def test_gateway_timeouts_after_retries_compile_uncached(self):
+        written, output, attempts = self.run_outage(http_error(504))
+        self.assertEqual(len(attempts), len(cache.RETRY_DELAYS) + 1)
+        self.assertEqual(written, {'INTENT_SCCACHE_DISABLED': '1'})
+        self.assertIn('::warning::', output)
+        self.assertIn('uncached', output)
+        self.assertNotIn('intent-secret', output)
+
+    def test_network_outage_compiles_uncached(self):
+        written, _, _ = self.run_outage(cache.urllib.error.URLError('connection refused'))
+        self.assertEqual(written['INTENT_SCCACHE_DISABLED'], '1')
+
+    def test_inherited_wrapper_and_endpoint_are_cleared(self):
+        # A runner that already exports them would otherwise call a missing
+        # sccache from cargo or run the managed smoke test against it.
+        written, _, _ = self.run_outage(http_error(503), {**SELF_HOSTED, **INHERITED, 'RUSTC_WRAPPER': 'sccache'})
+        self.assertEqual(written, {'RUSTC_WRAPPER': '', 'SCCACHE_WEBDAV_ENDPOINT': '',
+                                   'INTENT_SCCACHE_DISABLED': '1'})
+
+    def test_wrong_pin_still_fails(self):
+        with self.assertRaises(cache.urllib.error.HTTPError):
+            self.run_outage(http_error(404))
+
+    def test_rejected_certificate_still_fails(self):
+        error = cache.urllib.error.URLError(ssl.SSLCertVerificationError('certificate verify failed'))
+        with self.assertRaises(cache.urllib.error.URLError):
+            self.run_outage(error)
+
+    def test_tampered_asset_still_fails(self):
+        def fetch(url, dest):
+            Path(dest).write_bytes(b'corrupt archive')
+        with tempfile.TemporaryDirectory() as temp, patch.object(cache, 'fetch', fetch), \
+                patch.dict(cache.os.environ, {'RUNNER_TEMP': temp, 'GITHUB_PATH': temp + '/path',
+                                              'GITHUB_ENV': temp + '/env', **SELF_HOSTED}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'checksum mismatch'):
+                cache.main()
+            self.assertFalse(Path(temp, 'env').exists())
+
+
+class CleanupOrder(unittest.TestCase):
+    def test_runner_cleanup_runs_before_the_cache_server_starts(self):
+        # setup-sccache.py leaves the job's server running, and the macOS
+        # cleanup refuses to run beside any sccache process.
+        checked = 0
+        for path in sorted((ROOT/'.github/workflows').glob('*.yml')):
+            for job in re.split(r'\n  [A-Za-z0-9_-]+:\n', path.read_text()):
+                cleanup = job.find('scripts/macos-ci-cleanup.py --apply')
+                setup = job.find('scripts/setup-sccache.py\n')
+                if cleanup >= 0 and setup >= 0:
+                    checked += 1
+                    self.assertLess(cleanup, setup, path.name)
+        self.assertGreaterEqual(checked, 2)
 
 
 class SelfHostedCache(unittest.TestCase):

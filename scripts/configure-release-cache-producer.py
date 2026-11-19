@@ -18,12 +18,32 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / '.github/workflows/release-cache.yml'
 MAIN_ONLY = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+# A release-metadata push (release-plz version bumps on the tree the previous
+# push already warmed) changes only workspace crate versions, which the tag's
+# release build compiles at the same time, so warming it buys nothing. Pushes
+# of that shape skip the build jobs; workflow_dispatch always warms.
+NOT_RELEASE_PUSH = "needs.plan.outputs.release_push != 'true'"
+CLASSIFY_RUN = '''# Same classifier and contract as ci.yml's release-fast-path job: any
+# failure or unknown shape is a miss, so the warm still runs.
+git fetch --no-tags --depth=2 origin "$GITHUB_SHA" || true
+out=$(./scripts/release-pr-fast-path.sh --exact-parent "$BASE_SHA" HEAD) || out="fast_path=false"
+printf '%s\\n' "$out"
+line=$(printf '%s\\n' "$out" | grep -E '^fast_path=(true|false)$' | tail -n1 || true)
+line=${line:-fast_path=false}
+echo "release_push=${line#fast_path=}" >> "$GITHUB_OUTPUT"
+'''
 CACHE_RUN = 'python3 scripts/setup-sccache.py'
 # Producers run on main with secrets, so they write the self-hosted cache when
 # INTENT_SCCACHE_ENDPOINT is set (INTENT_SCCACHE_MODE unset means READ_WRITE).
 CACHE_ENV = {'INTENT_SCCACHE_ENDPOINT': '${{ vars.INTENT_SCCACHE_ENDPOINT }}',
              'INTENT_SCCACHE_TOKEN': '${{ secrets.INTENT_SCCACHE_TOKEN }}',
              'INTENT_SCCACHE_MODE': '${{ vars.INTENT_SCCACHE_MODE }}'}
+# setup-sccache.py leaves no binary on PATH after a download outage.
+STATS_RUN = ('if command -v sccache >/dev/null; then\n'
+             '  sccache --show-stats >> "$GITHUB_STEP_SUMMARY"\n'
+             'else\n'
+             '  echo "sccache was unavailable; the build was uncached." >> "$GITHUB_STEP_SUMMARY"\n'
+             'fi\n')
 CHECKOUT = {'uses': 'actions/checkout@v7', 'with': {'persist-credentials': False}}
 
 
@@ -53,14 +73,14 @@ def cache_steps(flavor, target, runner, builds):
         {'name': 'Configure the self-hosted compiler cache', 'shell': 'bash', 'env': deepcopy(CACHE_ENV), 'run': CACHE_RUN},
         *[timed_build(step) for step in builds],
         {'name': 'Report compiler cache statistics', 'shell': 'bash',
-         'run': 'sccache --show-stats >> "$GITHUB_STEP_SUMMARY"'},
+         'run': STATS_RUN},
     ]
 
 
 def generate():
     config = tomllib.loads((ROOT / 'dist-workspace.toml').read_text())['dist']
     version = config['cargo-dist-version']
-    install = f'curl --proto \'=https\' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v{version}/cargo-dist-installer.sh | sh'
+    install = f'curl --proto \'=https\' --tlsv1.2 --retry 5 --retry-connrefused -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v{version}/cargo-dist-installer.sh | sh'
     # Consumers append the cache setup script. Exclude that step
     # here: producers call it exactly once below.
     daemon_setup = [s for s in yaml.safe_load((ROOT / '.github/dist-build-setup.yml').read_text())
@@ -82,7 +102,8 @@ def generate():
                 'Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/config*',
                 'dist-workspace.toml', '**/build.rs', '**/*.c', '**/*.cc', '**/*.cpp', '**/*.h',
                 '.github/dist-build-setup.yml',
-                'scripts/setup-sccache.py', '.github/workflows/release-cache.yml',
+                'scripts/setup-sccache.py', 'scripts/download_retry.py', 'scripts/install-dist.sh',
+                '.github/workflows/release-cache.yml',
                 '.github/workflows/release-sitter.yml', 'scripts/*release*cache*.py', 'scripts/optional-intel-release.py',
             ]},
             'workflow_dispatch': {},
@@ -93,8 +114,11 @@ def generate():
         'jobs': {
             'plan': {
                 'if': MAIN_ONLY, 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
-                'outputs': {'matrix': '${{ steps.plan.outputs.matrix }}'},
+                'outputs': {'matrix': '${{ steps.plan.outputs.matrix }}',
+                            'release_push': '${{ steps.release.outputs.release_push }}'},
                 'steps': [deepcopy(CHECKOUT),
+                          {'id': 'release', 'name': 'Classify release-metadata push', 'if': "github.event_name == 'push'",
+                           'shell': 'bash', 'env': {'BASE_SHA': '${{ github.event.before }}'}, 'run': CLASSIFY_RUN},
                           {'name': 'Install dist', 'shell': 'bash', 'run': install},
                           {'id': 'plan', 'name': 'Plan build-only matrix', 'shell': 'bash',
                            'run': '''dist plan --output-format=json > cache-plan.json
@@ -103,11 +127,14 @@ echo "matrix=$(jq -c '.ci.github.artifacts_matrix' cache-plan.json)" >> "$GITHUB
 '''}],
             },
             'daemon': {
-                'if': MAIN_ONLY, 'needs': 'plan',
+                'if': f'{MAIN_ONLY} && {NOT_RELEASE_PUSH}', 'needs': 'plan',
                 'strategy': {'fail-fast': False, 'matrix': '${{ fromJson(needs.plan.outputs.matrix) }}'},
                 'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 60,
                 'steps': [{'name': 'Enable Windows long paths', 'shell': 'bash', 'run': 'git config --global core.longpaths true'}, deepcopy(CHECKOUT), *daemon_setup,
-                          {'name': 'Install dist (Unix)', 'if': "runner.os != 'Windows'", 'shell': 'bash', 'run': '${{ matrix.install_dist.run }}'},
+                          {'name': 'Install dist (Unix)', 'if': "runner.os != 'Windows'", 'shell': 'bash',
+                           'env': {'INSTALL_DIST_RUN': '${{ matrix.install_dist.run }}',
+                                   'INSTALL_DIST_SHELL': '${{ matrix.install_dist.shell }}'},
+                           'run': 'bash scripts/install-dist.sh'},
                           {'name': 'Install dist (Windows)', 'if': "runner.os == 'Windows'", 'shell': 'pwsh', 'run': '${{ matrix.install_dist.run }}'},
                           {'name': 'Install native build dependencies', 'shell': 'bash', 'run': '${{ matrix.packages_install }}'},
                           *cache_steps('daemon-dist', "${{ join(matrix.targets, ' ') }}", '${{ matrix.runner }}',
@@ -115,7 +142,7 @@ echo "matrix=$(jq -c '.ci.github.artifacts_matrix' cache-plan.json)" >> "$GITHUB
                                          'run': 'dist build --output-format=json ${{ matrix.dist_args }} > cache-build-manifest.json'}])],
             },
             'sitter': {
-                'if': MAIN_ONLY, 'strategy': sitter_strategy,
+                'if': f'{MAIN_ONLY} && {NOT_RELEASE_PUSH}', 'needs': 'plan', 'strategy': sitter_strategy,
                 'runs-on': '${{ matrix.os }}', 'timeout-minutes': 30,
                 'env': deepcopy(sitter_source.get('env', {})),
                 'steps': [*sitter_setup,

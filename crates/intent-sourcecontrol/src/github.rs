@@ -17,12 +17,12 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 use crate::model::{
     AuthStatus, Branch, BranchRules, CheckRun, CheckState, Comment, CommentAnchor, Issue,
-    IssueQuery, MergeMethod, MergeOptions, MergeOutcome, MergeQueueEntry, MergeQueueRemoval,
-    MergeRequirementSignals, Mergeability, NewPullRequest, Page, PageParams, PrAncestry,
-    PrAncestryIdentity, PrInvolvement, PrObservation, PrPatch, PrQuery, PrState, PullRequest,
-    PullRequestFile, PullRequestFilesPage, PullRequestReview, RateLimitStatus, Repo, RepoRef,
-    Review, ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment, ReviewThreadTally,
-    ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
+    IssueQuery, MergeGroupFailedCheck, MergeMethod, MergeOptions, MergeOutcome, MergeQueueEntry,
+    MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest, Page, PageParams,
+    PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation, PrPatch, PrQuery, PrState,
+    PullRequest, PullRequestFile, PullRequestFilesPage, PullRequestReview, RateLimitStatus, Repo,
+    RepoRef, Review, ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment,
+    ReviewThreadTally, ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
 };
 use crate::SourceControl;
 
@@ -215,6 +215,62 @@ impl GitHubSourceControl {
             matches!(&result, Err(octocrab::Error::Graphql { .. })),
         );
         result
+    }
+
+    /// One raw `GET /repos/{o}/{r}/pulls` page for `query` (no search
+    /// routing, no author filter) and its validated continuation cursor.
+    async fn list_pulls_rest(
+        &self,
+        repo: &RepoRef,
+        query: &PrQuery,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let per_page = rest_per_page(query.limit.unwrap_or(30));
+        let page_no = rest_page(query.cursor.as_deref());
+        let mut params: Vec<(&str, String)> = vec![(
+            "state",
+            match query.state {
+                Some(PrState::Open) => "open",
+                Some(PrState::Closed) => "closed",
+                _ => "all",
+            }
+            .to_string(),
+        )];
+        if let Some(base) = &query.base {
+            params.push(("base", base.clone()));
+        }
+        if let Some(head) = &query.head {
+            params.push(("head", head.clone()));
+        }
+        params.push(("per_page", per_page.to_string()));
+        params.push(("page", page_no.to_string()));
+        let route = Self::repo_path(repo, "/pulls");
+        let page: octocrab::Page<Value> = self.client().get(&route, Some(&params)).await?;
+        // Consume GitHub's continuation when supplied, but never follow its URL
+        // with credentials. Only a strictly advancing numeric page is accepted;
+        // the next request reconstructs this same repository route and filters.
+        let next_cursor = if let Some(next) = page.next.as_ref() {
+            let next = reqwest::Url::parse(&next.to_string())
+                .map_err(|_| Error::Decode("invalid PR pagination link".into()))?;
+            let pages: Vec<_> = next.query_pairs().filter(|(k, _)| k == "page").collect();
+            let number = if pages.len() == 1 {
+                pages[0].1.parse::<u64>().ok()
+            } else {
+                None
+            };
+            Some(
+                number
+                    .filter(|n| Some(*n) == page_no.checked_add(1))
+                    .ok_or_else(|| Error::Decode("non-advancing PR pagination link".into()))?
+                    .to_string(),
+            )
+        } else if page.prev.is_some() || page.first.is_some() || page.last.is_some() {
+            None
+        } else {
+            // Hosts/fixtures omitting Link need the empty sentinel page at an
+            // exact page-size boundary; a full page alone cannot prove absence.
+            rest_next_cursor(page_no, page.items.len(), per_page)
+        };
+        Ok((page.items, next_cursor))
     }
 
     fn repo_path(repo: &RepoRef, suffix: &str) -> String {
@@ -423,7 +479,8 @@ pub(crate) fn derive_check_state(status: &str, conclusion: Option<&str>) -> Chec
     }
     match conclusion {
         Some("success") => CheckState::Success,
-        Some("neutral" | "skipped") => CheckState::Neutral,
+        Some("neutral") => CheckState::Neutral,
+        Some("skipped") => CheckState::Skipped,
         Some("cancelled") => CheckState::Cancelled,
         _ => CheckState::Failure,
     }
@@ -444,6 +501,22 @@ fn verdict_event(verdict: ReviewVerdict) -> &'static str {
         ReviewVerdict::Approve => "APPROVE",
         ReviewVerdict::RequestChanges => "REQUEST_CHANGES",
         ReviewVerdict::Comment => "COMMENT",
+    }
+}
+
+/// Whether a REST pull's head repository belongs to `repo`'s owner (folded
+/// as [`RepoRef`] identity). `head.repo: null` (deleted fork) is not; an
+/// absent `head.repo` is unknown and kept.
+fn head_owned_by(pull: &Value, repo: &RepoRef) -> bool {
+    match pull.pointer("/head/repo") {
+        None => true,
+        Some(head) => head
+            .pointer("/owner/login")
+            .and_then(Value::as_str)
+            .is_some_and(|login| {
+                RepoRef::new(login, repo.name.as_str()).identity_parts().0
+                    == repo.identity_parts().0
+            }),
     }
 }
 
@@ -733,6 +806,8 @@ pub(crate) fn map_review(value: Value) -> Result<Review> {
         verdict: verdict_from_state(r.state.as_deref().unwrap_or_default()),
         body: r.body,
         submitted_at: r.submitted_at.unwrap_or_default(),
+        id: r.id.map(|id| id.to_string()),
+        commit_sha: r.commit_id.filter(|sha| !sha.is_empty()),
     })
 }
 
@@ -984,10 +1059,14 @@ mod dto {
 
     #[derive(Deserialize)]
     pub(super) struct Review {
+        #[serde(default)]
+        pub id: Option<u64>,
         pub user: Option<User>,
         pub state: Option<String>,
         pub body: Option<String>,
         pub submitted_at: Option<String>,
+        #[serde(default)]
+        pub commit_id: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -1087,6 +1166,17 @@ query GetMergeRequirements($owner: String!, $repo: String!, $prNumber: Int!, $ch
         enqueuedAt
         estimatedTimeToMerge
         mergeQueue { entries { totalCount } }
+        headCommit {
+          statusCheckRollup {
+            contexts(first: 100) {
+              nodes {
+                __typename
+                ... on CheckRun { name conclusion completedAt detailsUrl }
+                ... on StatusContext { context state createdAt targetUrl }
+              }
+            }
+          }
+        }
       }
       timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
         nodes {
@@ -1102,6 +1192,7 @@ query GetMergeRequirements($owner: String!, $repo: String!, $prNumber: Int!, $ch
         nodes {
           commit {
             oid
+            committedDate
             statusCheckRollup {
               contexts(first: 100, after: $checksCursor) {
                 pageInfo { hasNextPage endCursor }
@@ -1150,8 +1241,9 @@ const MERGE_QUEUE_TIMELINE_SELECTION: &str = "
 /// The merge-queue entry selection of [`MERGE_REQUIREMENTS_QUERY`] and
 /// [`PR_OBSERVATION_QUERY`], verbatim, so the schema fallback can strip it:
 /// the PR's queue position, entry state, enqueue time, the host's
-/// time-to-merge estimate and the queue's size, in the same round trip
-/// (`null` while the PR is not queued; measured `rateLimit.cost` stays 1).
+/// time-to-merge estimate, the queue's size and the merge-group commit's
+/// checks (to name a failed one), in the same round trip (`null` while the
+/// PR is not queued; measured `rateLimit.cost` stays 1).
 const MERGE_QUEUE_ENTRY_SELECTION: &str = "
       mergeQueueEntry {
         position
@@ -1159,6 +1251,17 @@ const MERGE_QUEUE_ENTRY_SELECTION: &str = "
         enqueuedAt
         estimatedTimeToMerge
         mergeQueue { entries { totalCount } }
+        headCommit {
+          statusCheckRollup {
+            contexts(first: 100) {
+              nodes {
+                __typename
+                ... on CheckRun { name conclusion completedAt detailsUrl }
+                ... on StatusContext { context state createdAt targetUrl }
+              }
+            }
+          }
+        }
       }";
 
 /// A per-PR `query` ([`MERGE_REQUIREMENTS_QUERY`] or
@@ -1223,6 +1326,17 @@ query GetPrObservation($owner: String!, $repo: String!, $prNumber: Int!, $checks
         enqueuedAt
         estimatedTimeToMerge
         mergeQueue { entries { totalCount } }
+        headCommit {
+          statusCheckRollup {
+            contexts(first: 100) {
+              nodes {
+                __typename
+                ... on CheckRun { name conclusion completedAt detailsUrl }
+                ... on StatusContext { context state createdAt targetUrl }
+              }
+            }
+          }
+        }
       }
       timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
         nodes {
@@ -1239,6 +1353,7 @@ query GetPrObservation($owner: String!, $repo: String!, $prNumber: Int!, $checks
         nodes {
           commit {
             oid
+            committedDate
             statusCheckRollup {
               contexts(first: 100, after: $checksCursor) {
                 pageInfo { hasNextPage endCursor }
@@ -1267,7 +1382,7 @@ query GetPrObservation($owner: String!, $repo: String!, $prNumber: Int!, $checks
       }
       reviews(last: 100) {
         pageInfo { hasPreviousPage }
-        nodes { author { login } state submittedAt }
+        nodes { author { login } state submittedAt commit { oid } }
       }
       reviewThreads(first: 100) {
         pageInfo { hasNextPage }
@@ -1277,35 +1392,6 @@ query GetPrObservation($owner: String!, $repo: String!, $prNumber: Int!, $checks
         }
       }
       comments { totalCount }
-    }
-  }
-}
-";
-
-/// Open PRs of one head branch from ANY head repository: the REST `head`
-/// filter needs `owner:branch` (a bare branch is ignored), so it cannot find
-/// a contributor's fork PR without knowing the fork owner.
-const OPEN_PRS_BY_HEAD_QUERY: &str = r"
-query OpenPrsByHead($owner: String!, $repo: String!, $head: String!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequests(headRefName: $head, states: OPEN, first: 100) {
-      pageInfo { hasNextPage }
-      nodes {
-        number
-        url
-        title
-        body
-        state
-        isDraft
-        headRefName
-        headRefOid
-        author { login }
-        mergeable
-        createdAt
-        updatedAt
-        mergeStateStatus
-        baseRefName
-      }
     }
   }
 }
@@ -1396,6 +1482,7 @@ fn parse_merge_requirement_signals(data: &Value) -> MergeRequirementSignals {
             .and_then(|p| p.get("headRefOid"))
             .and_then(Value::as_str)
             .map(String::from),
+        head_committed_at: parse_head_committed_at(data),
         branch_rules: None,
         // Absent on hosts that do not report it: degrades to `None`.
         is_in_merge_queue: pr
@@ -1431,6 +1518,16 @@ fn parse_observed_reviews(pr: &Value) -> Option<Vec<Review>> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                // `databaseId` is a 32-bit GraphQL Int that current review
+                // ids overflow, and `fullDatabaseId` is missing on older GHES
+                // schemas, so this window carries no id; consumers key
+                // reviews on `submitted_at`, which both read paths report.
+                id: None,
+                commit_sha: r
+                    .pointer("/commit/oid")
+                    .and_then(Value::as_str)
+                    .filter(|sha| !sha.is_empty())
+                    .map(String::from),
             })
             .collect(),
     )
@@ -1524,7 +1621,60 @@ fn parse_merge_queue_entry(pr: Option<&Value>) -> Option<MergeQueueEntry> {
             .and_then(Value::as_str)
             .map(String::from),
         estimated_time_to_merge: entry.get("estimatedTimeToMerge").and_then(Value::as_u64),
+        failed_check: parse_merge_group_failed_check(entry),
     })
+}
+
+/// The merge-group commit's first failed check, from the entry's
+/// `headCommit.statusCheckRollup` selection: of the checks with a failing
+/// conclusion, the one that finished earliest (a fail-fast job cancels the
+/// others after it; a gate job fails last). A check without a finish time
+/// sorts after the timed ones, and on a tie a non-cancelled failure wins.
+/// `None` when nothing failed or the rollup is absent.
+fn parse_merge_group_failed_check(entry: &Value) -> Option<Box<MergeGroupFailedCheck>> {
+    const FAILING: [&str; 6] = [
+        "failure",
+        "timed_out",
+        "cancelled",
+        "startup_failure",
+        "action_required",
+        "error",
+    ];
+    let nodes = entry
+        .pointer("/headCommit/statusCheckRollup/contexts/nodes")?
+        .as_array()?;
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let str_at = |key: &str| node.get(key).and_then(Value::as_str);
+            let (name, conclusion, at, url) = match str_at("__typename")? {
+                "CheckRun" => (
+                    str_at("name")?,
+                    str_at("conclusion")?,
+                    str_at("completedAt"),
+                    str_at("detailsUrl"),
+                ),
+                "StatusContext" => (
+                    str_at("context")?,
+                    str_at("state")?,
+                    str_at("createdAt"),
+                    str_at("targetUrl"),
+                ),
+                _ => return None,
+            };
+            let conclusion = conclusion.to_ascii_lowercase();
+            FAILING
+                .contains(&conclusion.as_str())
+                .then_some((at, name, conclusion, url))
+        })
+        .min_by_key(|(at, _, conclusion, _)| (at.is_none(), *at, conclusion == "cancelled"))
+        .map(|(_, name, conclusion, url)| {
+            Box::new(MergeGroupFailedCheck {
+                name: name.to_string(),
+                conclusion,
+                url: url.filter(|u| !u.is_empty()).map(String::from),
+            })
+        })
 }
 
 /// Extract the PR's latest merge-queue removal event from the probe's
@@ -1539,6 +1689,27 @@ fn parse_merge_queue_removal(pr: Option<&Value>) -> Option<MergeQueueRemoval> {
             reason: node.get("reason").and_then(Value::as_str).map(String::from),
         })
     })
+}
+
+/// The PR's last commit in the merge-requirements-shaped GraphQL payload.
+const HEAD_COMMIT_POINTER: &str = "/repository/pullRequest/commits/nodes/0/commit";
+
+/// The head commit's `committedDate`, only when the commit node IS the PR's
+/// head (`oid == headRefOid`): a commit time read off any other commit would
+/// start the never-started-CI clock for the wrong head.
+fn parse_head_committed_at(data: &Value) -> Option<String> {
+    let head = data
+        .pointer("/repository/pullRequest/headRefOid")
+        .and_then(Value::as_str)?;
+    let commit = data.pointer(HEAD_COMMIT_POINTER)?;
+    if commit.get("oid").and_then(Value::as_str) != Some(head) {
+        return None;
+    }
+    commit
+        .get("committedDate")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 /// The GraphQL pointer to the PR's status-check rollup contexts (the last
@@ -2034,55 +2205,8 @@ impl SourceControl for GitHubSourceControl {
                 next_cursor: rest_next_cursor(page_no, fetched, per_page),
             });
         }
-        let mut params: Vec<(&str, String)> = vec![(
-            "state",
-            match query.state {
-                Some(PrState::Open) => "open",
-                Some(PrState::Closed) => "closed",
-                _ => "all",
-            }
-            .to_string(),
-        )];
-        if let Some(base) = &query.base {
-            params.push(("base", base.clone()));
-        }
-        if let Some(head) = &query.head {
-            params.push(("head", head.clone()));
-        }
-        params.push(("per_page", per_page.to_string()));
-        params.push(("page", page_no.to_string()));
-        let route = Self::repo_path(repo, "/pulls");
-        let page: octocrab::Page<Value> = self.client().get(&route, Some(&params)).await?;
-        // Consume GitHub's continuation when supplied, but never follow its URL
-        // with credentials. Only a strictly advancing numeric page is accepted;
-        // the next request reconstructs this same repository route and filters.
-        let next_cursor = if let Some(next) = page.next.as_ref() {
-            let next = reqwest::Url::parse(&next.to_string())
-                .map_err(|_| Error::Decode("invalid PR pagination link".into()))?;
-            let pages: Vec<_> = next.query_pairs().filter(|(k, _)| k == "page").collect();
-            let number = if pages.len() == 1 {
-                pages[0].1.parse::<u64>().ok()
-            } else {
-                None
-            };
-            Some(
-                number
-                    .filter(|n| Some(*n) == page_no.checked_add(1))
-                    .ok_or_else(|| Error::Decode("non-advancing PR pagination link".into()))?
-                    .to_string(),
-            )
-        } else if page.prev.is_some() || page.first.is_some() || page.last.is_some() {
-            None
-        } else {
-            // Hosts/fixtures omitting Link need the empty sentinel page at an
-            // exact page-size boundary; a full page alone cannot prove absence.
-            rest_next_cursor(page_no, page.items.len(), per_page)
-        };
-        let prs = page
-            .items
-            .into_iter()
-            .map(map_pull)
-            .collect::<Result<Vec<_>>>()?;
+        let (raw, next_cursor) = self.list_pulls_rest(repo, &query).await?;
+        let prs = raw.into_iter().map(map_pull).collect::<Result<Vec<_>>>()?;
         let items = match &query.author {
             Some(author) => prs.into_iter().filter(|p| &p.author == author).collect(),
             None => prs,
@@ -2090,42 +2214,63 @@ impl SourceControl for GitHubSourceControl {
         Ok(Page { items, next_cursor })
     }
 
+    /// Open PRs whose head is `head_ref` in the workspace repository owner's
+    /// account (intent-hq/intent#8010). GitHub's REST `head=<owner>:<branch>`
+    /// filter is applied server-side on the head repository owner (not the PR
+    /// author), so other forks' same-name heads (`main`, `patch-1`) neither
+    /// fill the page nor match. A PR from another owner's fork is never this
+    /// workspace's: the workspace tracks no separate push identity.
     async fn list_open_prs_by_head(
         &self,
         repo: &RepoRef,
         head_ref: &str,
     ) -> Result<Vec<PullRequest>> {
-        let payload = json!({
-            "query": OPEN_PRS_BY_HEAD_QUERY,
-            "variables": { "owner": repo.owner, "repo": repo.name, "head": head_ref },
-        });
-        let data = graphql_data(
-            self.graphql_accounted_as(&payload, crate::traffic::Operation::Discovery)
-                .await?,
-        )?;
-        let prs = data
-            .pointer("/repository/pullRequests")
-            .ok_or_else(|| Error::Decode("repository pullRequests missing".into()))?;
-        if prs
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool)
-            != Some(false)
-        {
+        let page = self
+            .list_prs(
+                repo,
+                PrQuery {
+                    state: Some(PrState::Open),
+                    head: Some(format!("{}:{head_ref}", repo.owner)),
+                    limit: Some(100),
+                    ..PrQuery::default()
+                },
+            )
+            .await?;
+        if page.next_cursor.is_some() {
             return Err(Error::Api(
                 "more than one page of open PRs for one head".into(),
             ));
         }
-        prs.get("nodes")
-            .and_then(Value::as_array)
-            .ok_or_else(|| Error::Decode("pullRequests nodes missing".into()))?
-            .iter()
-            .map(map_graphql_pull)
-            .filter(|pr| {
-                pr.as_ref().map_or(true, |pr| {
-                    pr.state == PrState::Open && pr.source_branch == head_ref
-                })
-            })
-            .collect()
+        Ok(page
+            .items
+            .into_iter()
+            .filter(|pr| pr.state == PrState::Open && pr.source_branch == head_ref)
+            .collect())
+    }
+
+    /// One page of open PRs whose head repository is owned by `repo.owner`
+    /// (intent-hq/intent#8010): another fork's same-name branch is never the
+    /// workspace's. A head whose repository was deleted (`head.repo: null`)
+    /// is excluded; a payload without `head.repo` at all carries no owner
+    /// evidence and is kept, as before.
+    async fn list_own_open_prs(
+        &self,
+        repo: &RepoRef,
+        cursor: Option<String>,
+    ) -> Result<Page<PullRequest>> {
+        let query = PrQuery {
+            state: Some(PrState::Open),
+            limit: Some(100),
+            cursor,
+            ..PrQuery::default()
+        };
+        let (raw, next_cursor) = self.list_pulls_rest(repo, &query).await?;
+        let items = raw
+            .into_iter()
+            .filter(|pr| head_owned_by(pr, repo))
+            .map(map_pull)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Page { items, next_cursor })
     }
 
     async fn list_org_prs(&self, org: &str, query: PrQuery) -> Result<Page<PullRequest>> {
@@ -2985,6 +3130,10 @@ mod tests {
         );
         assert_eq!(
             derive_check_state("completed", Some("skipped")),
+            CheckState::Skipped
+        );
+        assert_eq!(
+            derive_check_state("completed", Some("neutral")),
             CheckState::Neutral
         );
         assert_eq!(
@@ -3029,6 +3178,21 @@ mod tests {
         .unwrap();
         assert_eq!(r.author, "rev");
         assert_eq!(r.verdict, ReviewVerdict::RequestChanges);
+        assert_eq!(
+            (r.id, r.commit_sha),
+            (None, None),
+            "absent fields stay unknown"
+        );
+        let r = map_review(json!({
+            "id": 5_639_064_405_u64,
+            "user": { "login": "rev" },
+            "state": "CHANGES_REQUESTED",
+            "submitted_at": "2026-10-24T17:01:00Z",
+            "commit_id": "c0f1e6f11"
+        }))
+        .unwrap();
+        assert_eq!(r.id.as_deref(), Some("5639064405"));
+        assert_eq!(r.commit_sha.as_deref(), Some("c0f1e6f11"));
         assert_eq!(verdict_from_state("APPROVED"), ReviewVerdict::Approve);
         assert_eq!(verdict_from_state("COMMENTED"), ReviewVerdict::Comment);
     }
@@ -3118,6 +3282,8 @@ mod tests {
     #[test]
     fn pr_observation_query_embeds_the_probe_and_strips_the_same_way() {
         assert!(PR_OBSERVATION_QUERY.contains("baseRef { target { oid } }"));
+        // `databaseId` is a 32-bit Int that current review ids overflow.
+        assert!(!PR_OBSERVATION_QUERY.contains("databaseId"));
         assert!(!PR_OBSERVATION_QUERY.contains("baseRefOid"));
         // The folded read carries every probe selection verbatim (so the
         // same parser serves both) and the schema fallback strips exactly
@@ -3200,7 +3366,7 @@ mod tests {
             "reviews": {
                 "pageInfo": { "hasPreviousPage": false },
                 "nodes": [
-                    { "author": { "login": "a" }, "state": "APPROVED", "submittedAt": "2026-01-01T00:00:00Z" },
+                    { "author": { "login": "a" }, "state": "APPROVED", "submittedAt": "2026-01-01T00:00:00Z", "commit": { "oid": "abc123" } },
                     { "author": null, "state": "COMMENTED", "submittedAt": null },
                 ]
             },
@@ -3215,6 +3381,15 @@ mod tests {
         let reviews = parse_observed_reviews(&pr).expect("window complete");
         assert_eq!(reviews.len(), 2);
         assert_eq!(reviews[0].verdict, ReviewVerdict::Approve);
+        assert_eq!(
+            reviews[0].id, None,
+            "the GraphQL window selects no review id"
+        );
+        assert_eq!(reviews[0].commit_sha.as_deref(), Some("abc123"));
+        assert_eq!(
+            (reviews[1].id.as_deref(), reviews[1].commit_sha.as_deref()),
+            (None, None)
+        );
         assert_eq!(reviews[1].author, "unknown");
         assert_eq!(reviews[1].verdict, ReviewVerdict::Comment);
         assert_eq!(
@@ -3443,6 +3618,7 @@ mod tests {
             }],
             checks_head_sha: None,
             checks_known: true,
+            head_committed_at: None,
             branch_rules: Some(BranchRules {
                 required_approving_review_count: Some(1),
                 required_conversation_resolution: Some(true),
@@ -3459,6 +3635,7 @@ mod tests {
                 state: Some("queued".into()),
                 enqueued_at: None,
                 estimated_time_to_merge: Some(600),
+                failed_check: None,
             }),
         };
         let wire = serde_json::to_value(&signals).unwrap();
@@ -3524,6 +3701,7 @@ mod tests {
                 state: Some("awaiting_checks".into()),
                 enqueued_at: Some("2026-10-20T03:50:26Z".into()),
                 estimated_time_to_merge: Some(2254),
+                failed_check: None,
             })
         );
         // The full signal parse carries it.
@@ -3534,6 +3712,51 @@ mod tests {
                 .map(|e| e.position),
             Some(2)
         );
+    }
+
+    #[test]
+    fn parses_head_committed_at_only_for_the_head_commit() {
+        let head = "8c0e5137c0000000000000000000000000000000";
+        let data = |oid: &str, date: Value| {
+            json!({ "repository": { "pullRequest": {
+                "headRefOid": head,
+                "commits": { "nodes": [ { "commit": {
+                    "oid": oid,
+                    "committedDate": date,
+                    "statusCheckRollup": null
+                } } ] }
+            } } })
+        };
+        // The intentd#2531 head: its commit time anchors the stall clock.
+        assert_eq!(
+            parse_merge_requirement_signals(&data(head, json!("2026-10-20T23:12:00Z")))
+                .head_committed_at
+                .as_deref(),
+            Some("2026-10-20T23:12:00Z")
+        );
+        // A commit node that is not the head, a null or empty date, or no
+        // commit node at all: unknown, never a stale anchor.
+        for (oid, date) in [
+            (
+                "ffffffffffffffffffffffffffffffffffffffff",
+                json!("2026-10-20T23:12:00Z"),
+            ),
+            (head, Value::Null),
+            (head, json!("")),
+        ] {
+            assert_eq!(
+                parse_merge_requirement_signals(&data(oid, date)).head_committed_at,
+                None
+            );
+        }
+        let no_commits = json!({ "repository": { "pullRequest": { "headRefOid": head } } });
+        assert_eq!(
+            parse_merge_requirement_signals(&no_commits).head_committed_at,
+            None
+        );
+        // Both folded queries select it.
+        assert!(MERGE_REQUIREMENTS_QUERY.contains("committedDate"));
+        assert!(PR_OBSERVATION_QUERY.contains("committedDate"));
     }
 
     #[test]
@@ -3548,6 +3771,7 @@ mod tests {
                 state: None,
                 enqueued_at: None,
                 estimated_time_to_merge: None,
+                failed_check: None,
             })
         );
         // Not queued (`null`), selection absent (schema fallback), no PR,
@@ -3564,6 +3788,104 @@ mod tests {
         }
     }
 
+    /// intentd#3154 (2026-11-08): the entry turned UNMERGEABLE minutes after
+    /// its merge-group run failed, so the entry carries the job that failed
+    /// first — the cause, not the gate that failed last or the jobs the
+    /// fail-fast watcher cancelled after it.
+    #[test]
+    fn merge_queue_entry_names_the_first_failed_merge_group_check() {
+        let run = |name: &str, conclusion: Value, at: Value| {
+            json!({
+                "__typename": "CheckRun",
+                "name": name,
+                "conclusion": conclusion,
+                "completedAt": at,
+                "detailsUrl": format!("https://github.com/o/r/actions/runs/1/job/{name}"),
+            })
+        };
+        let entry = |nodes: Vec<Value>| {
+            json!({ "mergeQueueEntry": {
+                "position": 1,
+                "state": "UNMERGEABLE",
+                "headCommit": { "statusCheckRollup": { "contexts": { "nodes": nodes } } }
+            } })
+        };
+        let failed = |pr: Value| parse_merge_queue_entry(Some(&pr)).unwrap().failed_check;
+        let check = |name: &str, conclusion: &str| {
+            Some(Box::new(MergeGroupFailedCheck {
+                name: name.into(),
+                conclusion: conclusion.into(),
+                url: Some(format!("https://github.com/o/r/actions/runs/1/job/{name}")),
+            }))
+        };
+
+        // A failed job, then fail-fast cancels the rest, then the gate fails.
+        let fail_fast = entry(vec![
+            run("CI Gate", json!("FAILURE"), json!("2026-11-08T11:08:00Z")),
+            run("check", json!("CANCELLED"), json!("2026-11-08T11:07:00Z")),
+            run("route", json!("SUCCESS"), json!("2026-11-08T11:00:00Z")),
+            run(
+                "cache-smoke / verify",
+                json!("FAILURE"),
+                json!("2026-11-08T11:06:00Z"),
+            ),
+            run("coverage-e2e", Value::Null, Value::Null),
+        ]);
+        assert_eq!(failed(fail_fast), check("cache-smoke / verify", "failure"));
+
+        // A job hits its timeout (reported cancelled) before fail-fast
+        // cancels the others.
+        let timeout = entry(vec![
+            run("check", json!("CANCELLED"), json!("2026-11-08T11:45:30Z")),
+            run(
+                "release-scripts",
+                json!("CANCELLED"),
+                json!("2026-11-08T11:45:00Z"),
+            ),
+            run("CI Gate", json!("FAILURE"), json!("2026-11-08T11:46:00Z")),
+        ]);
+        assert_eq!(failed(timeout), check("release-scripts", "cancelled"));
+
+        // On a tie a real failure beats a cancellation; an untimed failure
+        // sorts after a timed one; a status context counts.
+        let tie = entry(vec![
+            run("a", json!("CANCELLED"), json!("2026-11-08T11:00:00Z")),
+            run("b", json!("TIMED_OUT"), json!("2026-11-08T11:00:00Z")),
+        ]);
+        assert_eq!(failed(tie), check("b", "timed_out"));
+        let untimed = entry(vec![
+            run("late", json!("FAILURE"), Value::Null),
+            json!({
+                "__typename": "StatusContext",
+                "context": "ci/legacy",
+                "state": "ERROR",
+                "createdAt": "2026-11-08T11:00:00Z",
+                "targetUrl": "",
+            }),
+        ]);
+        assert_eq!(
+            failed(untimed),
+            Some(Box::new(MergeGroupFailedCheck {
+                name: "ci/legacy".into(),
+                conclusion: "error".into(),
+                url: None,
+            }))
+        );
+
+        // Nothing failed (yet), no rollup, or no merge-group commit: none.
+        for pr in [
+            entry(vec![
+                run("check", json!("SUCCESS"), json!("2026-11-08T11:00:00Z")),
+                run("CI Gate", Value::Null, Value::Null),
+                json!({ "__typename": "StatusContext", "context": "x", "state": "PENDING" }),
+            ]),
+            json!({ "mergeQueueEntry": { "position": 1, "headCommit": { "statusCheckRollup": null } } }),
+            json!({ "mergeQueueEntry": { "position": 1, "headCommit": null } }),
+        ] {
+            assert_eq!(failed(pr.clone()), None, "{pr}");
+        }
+    }
+
     #[test]
     fn merge_queue_entry_serializes_camel_case_and_omits_unknowns() {
         let wire = serde_json::to_value(MergeQueueEntry {
@@ -3572,6 +3894,7 @@ mod tests {
             state: Some("queued".into()),
             enqueued_at: Some("2026-10-20T03:50:26Z".into()),
             estimated_time_to_merge: Some(2254),
+            failed_check: None,
         })
         .unwrap();
         assert_eq!(
@@ -3590,9 +3913,27 @@ mod tests {
             state: None,
             enqueued_at: None,
             estimated_time_to_merge: None,
+            failed_check: None,
         })
         .unwrap();
         assert_eq!(sparse, json!({ "position": 1 }));
+        let failed = serde_json::to_value(MergeQueueEntry {
+            failed_check: Some(Box::new(MergeGroupFailedCheck {
+                name: "check".into(),
+                conclusion: "failure".into(),
+                url: None,
+            })),
+            position: 1,
+            queue_size: None,
+            state: None,
+            enqueued_at: None,
+            estimated_time_to_merge: None,
+        })
+        .unwrap();
+        assert_eq!(
+            failed,
+            json!({ "position": 1, "failedCheck": { "name": "check", "conclusion": "failure" } })
+        );
     }
 
     #[test]

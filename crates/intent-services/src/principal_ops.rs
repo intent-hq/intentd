@@ -188,11 +188,18 @@ pub(crate) fn no_caller() -> Error {
     Error::Internal("forbidden: request is not bound to a principal".to_string())
 }
 
+/// The refusal for an executor credential reaching a principal-scoped
+/// operation: it may only send executor link frames.
+pub(crate) fn executor_forbidden() -> Error {
+    Error::Forbidden("executor credentials may only run remote agents".into())
+}
+
 /// Resolve the current request's caller to a principal id. `None` when no
-/// caller is bound.
+/// caller is bound, or for an executor credential.
 pub(crate) async fn caller_principal_id(store: &Store) -> Result<Option<PrincipalId>> {
     match current_caller() {
-        None => Ok(None),
+        // An executor credential is not a person and acts for no principal.
+        None | Some(Caller::Executor { .. }) => Ok(None),
         Some(Caller::Wire { principal_id, .. }) => Ok(Some(principal_id)),
         Some(Caller::Agent { .. } | Caller::Daemon) => {
             Ok(Some(store.get_primary_principal().await?.id))
@@ -206,7 +213,7 @@ pub(crate) async fn caller_principal_id(store: &Store) -> Result<Option<Principa
 fn stamping_principal_id() -> Option<PrincipalId> {
     match current_caller() {
         Some(Caller::Wire { principal_id, .. }) => Some(principal_id),
-        Some(Caller::Agent { .. } | Caller::Daemon) | None => None,
+        Some(Caller::Agent { .. } | Caller::Daemon | Caller::Executor { .. }) | None => None,
     }
 }
 
@@ -409,7 +416,13 @@ impl Services {
                     .store
                     .get_workspace_member_role(workspace_id, &principal_id)
                     .await?;
-                if role != Some(intent_core::WorkspaceRole::Collaborator) {
+                if !matches!(
+                    role,
+                    Some(
+                        intent_core::WorkspaceRole::Collaborator
+                            | intent_core::WorkspaceRole::Manager
+                    )
+                ) {
                     return Ok(None);
                 }
                 false
@@ -832,6 +845,7 @@ impl Services {
         let principal = match &caller {
             Caller::Wire { principal_id, .. } => self.store.get_principal(principal_id).await?,
             Caller::Agent { .. } | Caller::Daemon => self.store.get_primary_principal().await?,
+            Caller::Executor { .. } => return Err(executor_forbidden()),
         };
         if principal.is_primary {
             self.spawn_primary_identity_refresh(principal.clone()).await;
@@ -904,7 +918,7 @@ impl Services {
         let caller_is_primary = match current_caller() {
             Some(Caller::Wire { principal_id, .. }) => principal_id == primary.id,
             Some(Caller::Agent { .. } | Caller::Daemon) => true,
-            None => false,
+            Some(Caller::Executor { .. }) | None => false,
         };
         if caller_is_primary {
             self.spawn_primary_identity_refresh(primary.clone()).await;
@@ -1058,7 +1072,11 @@ impl Services {
 
     /// The bound GitLab instance (`sourceControl.gitlab.host`) when it
     /// parses.
-    pub(crate) fn bound_gitlab_host(&self) -> Option<GitlabHost> {
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "internal doc-hidden feature API, not a public library API"
+    )]
+    pub fn bound_gitlab_host(&self) -> Option<GitlabHost> {
         self.resolve_source_control_target("gitlab", None)
             .ok()
             .and_then(|t| match t {
@@ -1533,7 +1551,8 @@ impl Services {
     }
 
     /// Attach the membership summary to one `workspace.get` row, relative
-    /// to the current caller (one SQL query; a failure omits the fields).
+    /// to the current caller (one SQL query; a failure omits the fields),
+    /// and on an orchestrator its home (one more).
     pub(crate) async fn attach_workspace_membership(&self, ws: &mut Workspace) {
         let viewer = caller_principal_id(&self.store).await.ok().flatten();
         match self
@@ -1544,10 +1563,22 @@ impl Services {
             Ok(mut map) => ws.membership = map.remove(&ws.id),
             Err(e) => tracing::debug!(error = %e, "workspace.get: membership summary failed"),
         }
+        if self.workspace_homes() {
+            match self.store.get_shown_workspace_home(&ws.id).await {
+                Ok(home) => {
+                    ws.home = home.map(|mut home| {
+                        self.home_setups.attach(&ws.id, &mut home, false);
+                        Box::new(home)
+                    });
+                }
+                Err(e) => tracing::debug!(error = %e, "workspace.get: home failed"),
+            }
+        }
     }
 
     /// Attach membership summaries to `workspace.list` rows in one query
-    /// scoped to exactly the rows being returned (an empty list issues none).
+    /// scoped to exactly the rows being returned (an empty list issues none),
+    /// and on an orchestrator their homes (one more).
     pub(crate) async fn attach_workspace_memberships(&self, list: &mut [Workspace]) {
         if list.is_empty() {
             return;
@@ -1565,6 +1596,19 @@ impl Services {
                 }
             }
             Err(e) => tracing::debug!(error = %e, "workspace.list: membership summary failed"),
+        }
+        if self.workspace_homes() {
+            match self.store.list_shown_workspace_homes().await {
+                Ok(mut homes) => {
+                    for ws in list.iter_mut() {
+                        ws.home = homes.remove(&ws.id).map(|mut home| {
+                            self.home_setups.attach(&ws.id, &mut home, false);
+                            Box::new(home)
+                        });
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "workspace.list: homes failed"),
+            }
         }
     }
 }
@@ -1635,7 +1679,7 @@ mod tests {
             .revoke_all_principal_credentials(&revoked.id)
             .await
             .expect("revoke");
-        let services = Services::new(store);
+        let services = Services::new_isolated(store);
 
         let listed = services.principal_list_op().await.expect("daemon lists");
         assert_eq!(
@@ -1689,7 +1733,7 @@ mod tests {
         store.insert_workspace(&workspace(&ws)).await.expect("ws");
         let primary = store.get_primary_principal().await.expect("primary");
         assert!(primary.login.is_none(), "fixture precondition: {primary:?}");
-        let services = Services::new(store).with_source_control(sc);
+        let services = Services::new_isolated(store).with_source_control(sc);
         (tmp, services, ws)
     }
 
@@ -2169,7 +2213,7 @@ mod tests {
         let primary = store.get_primary_principal().await.expect("primary");
         let guest = principal("guest");
         store.upsert_principal(&guest).await.expect("guest");
-        let services = Services::new(store);
+        let services = Services::new_isolated(store);
 
         let stamped = json!({ "fromPrincipalId": guest.id.0 });
         let mut resolver = MessageAuthorResolver::new(&services, &ws);
@@ -2254,7 +2298,7 @@ mod tests {
         for g in &guests {
             store.upsert_principal(g).await.expect("guest");
         }
-        let services = Services::new(store);
+        let services = Services::new_isolated(store);
 
         let row = |role: &str, metadata: Option<Value>| intent_core::AgentMessage {
             id: "m".to_string(),
@@ -2335,7 +2379,7 @@ mod tests {
         let primary = store.get_primary_principal().await.expect("primary");
         let guest = principal("guest");
         store.upsert_principal(&guest).await.expect("guest");
-        let services = Services::new(store);
+        let services = Services::new_isolated(store);
 
         let mut queue = vec![
             json!({ "id": "q1", "content": "hi", "queuedAt": now_iso(), "position": 0,

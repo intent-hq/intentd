@@ -8,6 +8,7 @@ use crate::repository_admission::lifecycle::RepositorySourceLifetime;
 use crate::repository_admission::read_request::RepositoryReadRequest;
 use crate::repository_admission::request_context::{current_read_request, current_source_lifetime};
 use crate::repository_admission::AdmissionError;
+use crate::test_support::quota_script;
 use intent_acp::callback_registration::CallbackOffer;
 use intent_acp::mcp_server::request_context::{McpRequestContext, McpRequestScope};
 use intent_acp::{Connection, ConnectionHooks, IncomingNotification};
@@ -18,7 +19,9 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as TokioMutex};
 
-const WAIT: Duration = Duration::from_secs(15);
+fn fixture_wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(15))
+}
 
 const METHOD: &str = "_intent/session/register_mcp_callback";
 
@@ -143,7 +146,7 @@ impl McpRequestContext for ObservedPendingContext {
 }
 
 async fn wait_count(counter: &AtomicUsize, changed: &Notify, wanted: usize) {
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(fixture_wait(), async {
         loop {
             let notification = changed.notified();
             tokio::pin!(notification);
@@ -190,7 +193,7 @@ impl PeerWriterGate {
         self.blocked.store(true, Ordering::SeqCst);
     }
     async fn reached(&self) {
-        tokio::time::timeout(WAIT, self.entered.notified())
+        tokio::time::timeout(fixture_wait(), self.entered.notified())
             .await
             .unwrap();
     }
@@ -414,7 +417,7 @@ if (capability === "missing-receipt") delete response._meta?.intentCallbackRegis
 
     async fn call(&self, method: &str, params: Value) -> Value {
         self.connection
-            .request_timeout(method, params, crate::test_support::fixture_timeout(WAIT))
+            .request_timeout(method, params, fixture_wait())
             .await
             .unwrap_or_else(|error| {
                 panic!("{method}: {error}: {:?}", self.connection.recent_stderr())
@@ -516,8 +519,8 @@ impl Harness {
             resources.notifications = node.notes.clone();
         }
         child.session_mcp_servers = serde_json::from_value(json!([
-            {"name":"workspace-mcp","command":"fixture-mcp","args":[bridge.connect_addr()],"env":[]},
-            {"name":"user-kept","command":"fixture-mcp","args":[user.connect_addr()],"env":[]},
+            {"name":"workspace-mcp","command":"fixture-mcp","args":[bridge.connect_addr()],"env":[{"name":intent_acp::BRIDGE_TOKEN_ENV,"value":bridge.auth_token()}]},
+            {"name":"user-kept","command":"fixture-mcp","args":[user.connect_addr()],"env":[{"name":intent_acp::BRIDGE_TOKEN_ENV,"value":user.auth_token()}]},
         ])).unwrap();
         #[expect(
             clippy::used_underscore_binding,
@@ -582,6 +585,8 @@ impl Harness {
         .await
         .unwrap();
         servers[0]["args"] = json!([bridge.connect_addr()]);
+        servers[0]["env"] =
+            json!([{"name": intent_acp::BRIDGE_TOKEN_ENV, "value": bridge.auth_token()}]);
         let (mut child, _, _) = handle(origin.clone());
         {
             let mut resources = child
@@ -823,7 +828,7 @@ async fn uncertain_sdk_completion_keeps_the_committed_response_without_retry_or_
     let task = start_task(&h);
     h.node.call("fixture/entered", json!({})).await;
     let captured = callback(&h.origin).unwrap().capture();
-    let id = tokio::time::timeout(WAIT, task)
+    let id = tokio::time::timeout(fixture_wait(), task)
         .await
         .unwrap()
         .unwrap()
@@ -1061,7 +1066,7 @@ async fn pending_request_queued_before_permit_never_adopts_new_endpoint_authorit
                 .request_timeout(
                     "fixture/call",
                     json!({"name":"workspace-mcp","code":format!("return 'queued-{i}'")}),
-                    WAIT,
+                    fixture_wait(),
                 )
                 .await
                 .unwrap()
@@ -1238,12 +1243,12 @@ async fn metadata_delivery_ordering(replace_handle: bool, install_before_old: bo
             };
             if let Some((entered, resume)) = gate {
                 let _ = entered.send(());
-                let _ = resume.recv_timeout(WAIT);
+                let _ = resume.recv_timeout(fixture_wait());
             }
         });
     drop(writer);
     let original = start_task(&h);
-    tokio::time::timeout(WAIT, model_wait)
+    tokio::time::timeout(fixture_wait(), model_wait)
         .await
         .unwrap()
         .unwrap();
@@ -1313,7 +1318,7 @@ async fn metadata_delivery_ordering(replace_handle: bool, install_before_old: bo
         assert!(delivery.is_some());
         deliver_optional(delivery).await;
     }
-    tokio::time::timeout(WAIT, effort_wait)
+    tokio::time::timeout(fixture_wait(), effort_wait)
         .await
         .unwrap()
         .unwrap();
@@ -1448,6 +1453,7 @@ async fn prompt_transcript_uses_only_original_connection_exact_routes_and_preser
                     captured: None,
                     required: None,
                 }),
+                false,
             )
             .await
             .unwrap();
@@ -1505,6 +1511,7 @@ async fn prompt_transcript_uses_only_original_connection_exact_routes_and_preser
                     captured: None,
                     required: None,
                 }),
+                false,
             )
             .await
             .unwrap();
@@ -1544,7 +1551,7 @@ async fn idle_wake_and_zero_settle_transcripts_keep_captured_connection_routes()
             .wake_listener_tick(&h.f.row.id, &h.f.row.workspace_id)
             .await
     );
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(fixture_wait(), async {
         loop {
             if !h.f.manager.is_busy(&h.f.row.id) && !transcript_tools(&h).await.is_empty() {
                 break;
@@ -1674,13 +1681,13 @@ async fn hard_stop_joins_real_source_dispatch_before_dropping_confirmed_bridge()
             Ok(())
         })
     });
-    inside.recv_timeout(WAIT).unwrap();
+    inside.recv_timeout(fixture_wait()).unwrap();
     let endpoint = h.origin.state.lock().unwrap().endpoint.clone().unwrap();
     let fixture = h.f.clone();
     let runtime = tokio::runtime::Handle::current();
     let stopping =
         std::thread::spawn(move || runtime.block_on(fixture.manager.stop(&fixture.row.id)));
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(fixture_wait(), async {
         loop {
             if h.origin.state.lock().unwrap().retired {
                 break;
@@ -1950,7 +1957,7 @@ impl NativeHold {
     }
 
     async fn reached(&self) {
-        tokio::time::timeout(WAIT, self.entered.notified())
+        tokio::time::timeout(fixture_wait(), self.entered.notified())
             .await
             .unwrap();
     }
@@ -2008,17 +2015,10 @@ struct BudgetRequestTrace<'a> {
 
 impl<'a> BudgetRequestTrace<'a> {
     fn new(control: &'a NativeControl, subcase: &'static str, count: usize) -> Self {
-        let override_ms = std::env::var("INTENTD_WORKSPACE_API_TIMEOUT_MS").ok();
-        let budget_ms = override_ms
-            .as_deref()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-            .unwrap_or(30_000);
-        assert_eq!(
-            budget_ms, 30_000,
-            "these controls preserve the original server budget"
+        eprintln!(
+            "budget-request begin subcase={subcase} iterations={count} fixture_wait_ms={}",
+            fixture_wait().as_millis()
         );
-        eprintln!("budget-request begin subcase={subcase} iterations={count} fixture_wait_ms={} server_budget_ms={budget_ms}", WAIT.as_millis());
         Self {
             control,
             subcase,
@@ -2266,9 +2266,52 @@ struct NativeHarness {
     user: McpBridge,
 }
 
+/// The `workspace_api` budget of the confirmed server `origin` actually serves.
+fn served_budget(origin: &RepositoryOrigin) -> Duration {
+    origin
+        .state
+        .lock()
+        .unwrap()
+        .endpoint
+        .as_ref()
+        .expect("a delivered callback endpoint")
+        .served_workspace_api_timeout
+        .lock()
+        .unwrap()
+        .expect("the endpoint served a confirmed server")
+}
+
+/// One 63/64 acquisition-budget control script over the fixture peer's
+/// `fixture/call`, guarded by the shared quota script budget.
+async fn quota_fixture_call(
+    subcase: &str,
+    origin: &RepositoryOrigin,
+    connection: Arc<Connection>,
+    query: usize,
+    name: &str,
+    code: &str,
+) -> Value {
+    let params = json!({"query":query,"name":name,"code":code});
+    quota_script::guard(subcase, served_budget(origin), async move {
+        connection
+            .request_timeout("fixture/call", params, quota_script::QUOTA_TRANSPORT_WAIT)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("fixture/call: {error}: {:?}", connection.recent_stderr())
+            })
+    })
+    .await
+}
+
 impl NativeHarness {
     async fn new(stamp: &str, opt_in: bool, failed_anchor: bool) -> Self {
         Self::observed(stamp, opt_in, failed_anchor, None, None).await
+    }
+
+    /// A harness for a 63/64 acquisition control: every server its blueprint
+    /// builds carries the shared quota script budget; use [`Self::quota_call`].
+    async fn quota(control: Option<Arc<NativeControl>>) -> Self {
+        Self::build("3.0", true, false, control, None, true).await
     }
 
     async fn observed(
@@ -2277,6 +2320,25 @@ impl NativeHarness {
         failed_anchor: bool,
         control: Option<Arc<NativeControl>>,
         pending_control: Option<Arc<NativeControl>>,
+    ) -> Self {
+        Self::build(
+            stamp,
+            opt_in,
+            failed_anchor,
+            control,
+            pending_control,
+            false,
+        )
+        .await
+    }
+
+    async fn build(
+        stamp: &str,
+        opt_in: bool,
+        failed_anchor: bool,
+        control: Option<Arc<NativeControl>>,
+        pending_control: Option<Arc<NativeControl>>,
+        quota: bool,
     ) -> Self {
         use crate::agent_manager::{AgentManager, BusEventSink};
         use crate::events::EventBus;
@@ -2345,7 +2407,11 @@ impl NativeHarness {
                 intent_core::CURRENT_HARNESS_VERSION
             );
             let id = intent_core::AgentId::from(created["agent"]["id"].as_str().unwrap());
-            let row = original.store.get_agent_session(&id).await.unwrap();
+            let row = original
+                .store
+                .get_agent_session_with_transcript(&id)
+                .await
+                .unwrap();
             assert_eq!(
                 row.harness_features.as_ref(),
                 Some(&created["agent"]["harnessFeatures"])
@@ -2394,6 +2460,9 @@ impl NativeHarness {
                 .with_turn_attachments(Some(attachments.clone()))
         })
         .with_original_services(original.clone(), f.row.clone());
+        if quota {
+            blueprint.workspace_api_timeout = Some(quota_script::QUOTA_SCRIPT_BUDGET);
+        }
         if let Some(control) = control {
             blueprint.context_decorator = Some(Arc::new(move |context| control.wrap(context)));
         }
@@ -2421,8 +2490,8 @@ impl NativeHarness {
             resources.notifications = node.notes.clone();
         }
         child.session_mcp_servers = serde_json::from_value(json!([
-            {"name":"workspace-mcp","command":"fixture-mcp","args":[bridge.connect_addr()],"env":[]},
-            {"name":"user-kept","command":"fixture-mcp","args":[user.connect_addr()],"env":[]}
+            {"name":"workspace-mcp","command":"fixture-mcp","args":[bridge.connect_addr()],"env":[{"name":intent_acp::BRIDGE_TOKEN_ENV,"value":bridge.auth_token()}]},
+            {"name":"user-kept","command":"fixture-mcp","args":[user.connect_addr()],"env":[{"name":intent_acp::BRIDGE_TOKEN_ENV,"value":user.auth_token()}]}
         ]))
         .unwrap();
         #[expect(
@@ -2499,7 +2568,7 @@ impl NativeHarness {
         let params = json!({"query":query,"name":name,"code":code});
         tokio::spawn(async move {
             connection
-                .request_timeout("fixture/call", params, WAIT)
+                .request_timeout("fixture/call", params, fixture_wait())
                 .await
                 .unwrap()
         })
@@ -2537,6 +2606,8 @@ impl NativeHarness {
         .await
         .unwrap();
         servers[0]["args"] = json!([bridge.connect_addr()]);
+        servers[0]["env"] =
+            json!([{"name": intent_acp::BRIDGE_TOKEN_ENV, "value": bridge.auth_token()}]);
         let (mut child, _, _) = handle(origin.clone());
         {
             let mut resources = child
@@ -2610,6 +2681,11 @@ impl NativeHarness {
                 json!({"query":query,"name":name,"code":code}),
             )
             .await
+    }
+
+    async fn quota_call(&self, subcase: &str, query: usize, name: &str, code: &str) -> Value {
+        let connection = self.node.connection.clone();
+        quota_fixture_call(subcase, &self.origin, connection, query, name, code).await
     }
 
     async fn finish(self) {
@@ -2882,7 +2958,7 @@ async fn confirmed_read_escaped_handles_retire_only_after_their_original_scope()
     drop(cloned);
     gate.release.add_permits(1);
     assert!(first.await.unwrap().to_string().contains("actual review"));
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(fixture_wait(), async {
         while source.retirement().check_current().is_ok() {
             tokio::task::yield_now().await;
         }
@@ -2983,12 +3059,12 @@ async fn confirmed_read_caught_discarded_shared_root_and_budget_bind_every_origi
             budget_hosts: Some(Arc::new(BudgetHosts::default())),
             ..NativeControl::default()
         });
-        let h = NativeHarness::observed("3.0", true, false, Some(control.clone()), None).await;
+        let h = NativeHarness::quota(Some(control.clone())).await;
         h.start().await;
         let code = format!("for(let i=0;i<{count};i++) {{await ws.pr.snapshot(4);}} return 'bounded original success';");
         let name = h.confirmed(0).await;
         let mut trace = BudgetRequestTrace::new(&control, "original-read-budget", count);
-        let reply = h.call(0, &name, &code).await;
+        let reply = h.quota_call("original-read-budget", 0, &name, &code).await;
         trace.returned = true;
         drop(trace);
         assert_eq!(
@@ -3205,7 +3281,7 @@ async fn confirmed_read_claimed_delete_retires_original_manager_before_late_outp
             .schedule_workspace_delete(h.git.workspace.id.clone(), 0)
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             while h
                 .original
                 .pending_workspace_deletes
@@ -3227,7 +3303,7 @@ async fn confirmed_read_claimed_delete_retires_original_manager_before_late_outp
     .await;
     // Taking the pending-delete claim precedes manager retirement. Wait for the
     // original endpoint to retire before releasing its held response.
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(fixture_wait(), async {
         while !h.origin.state.lock().unwrap().retired
             || !endpoint.cancelled.load(Ordering::Acquire)
             || endpoint.bridge.lock().unwrap().is_some()
@@ -3245,7 +3321,7 @@ async fn confirmed_read_claimed_delete_retires_original_manager_before_late_outp
             .contains("Private result delivery refused"),
         "{reply}"
     );
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(fixture_wait(), async {
         while h
             .original
             .store
@@ -3375,12 +3451,12 @@ async fn native_metadata_delivery_ordering(replace_handle: bool, install_before_
             };
             if let Some((entered, resume)) = gate {
                 let _ = entered.send(());
-                let _ = resume.recv_timeout(WAIT);
+                let _ = resume.recv_timeout(fixture_wait());
             }
         });
     drop(writer);
     let original = h.start_task();
-    tokio::time::timeout(WAIT, model_wait)
+    tokio::time::timeout(fixture_wait(), model_wait)
         .await
         .unwrap()
         .unwrap();
@@ -3448,7 +3524,7 @@ async fn native_metadata_delivery_ordering(replace_handle: bool, install_before_
         assert!(delivery.is_some());
         deliver_optional(delivery).await;
     }
-    tokio::time::timeout(WAIT, effort_wait)
+    tokio::time::timeout(fixture_wait(), effort_wait)
         .await
         .unwrap()
         .unwrap();
@@ -3628,7 +3704,7 @@ async fn confirmed_read_registration_failure_cancel_and_uncertainty_never_replay
             start.abort();
             assert!(start.await.unwrap_err().is_cancelled());
         } else {
-            let id = tokio::time::timeout(WAIT, start)
+            let id = tokio::time::timeout(fixture_wait(), start)
                 .await
                 .unwrap()
                 .unwrap()
@@ -3925,6 +4001,7 @@ async fn confirmed_read_prompt_transcript_uses_only_original_connection_exact_ro
                     captured: None,
                     required: None,
                 }),
+                false,
             )
             .await
             .unwrap();
@@ -3982,6 +4059,7 @@ async fn confirmed_read_prompt_transcript_uses_only_original_connection_exact_ro
                     captured: None,
                     required: None,
                 }),
+                false,
             )
             .await
             .unwrap();
@@ -4031,7 +4109,7 @@ async fn confirmed_read_idle_wake_and_zero_settle_transcripts_keep_captured_conn
             .wake_listener_tick(&h.f.row.id, &h.f.row.workspace_id)
             .await
     );
-    tokio::time::timeout(WAIT, async {
+    tokio::time::timeout(fixture_wait(), async {
         loop {
             if !h.f.manager.is_busy(&h.f.row.id) && !native_transcript_tools(&h).await.is_empty() {
                 break;
@@ -4304,7 +4382,7 @@ mod confirmed_aliases {
                 budget_hosts: Some(Arc::new(BudgetHosts::default())),
                 ..NativeControl::default()
             });
-            let h = NativeHarness::observed("3.0", true, false, Some(control.clone()), None).await;
+            let h = NativeHarness::quota(Some(control.clone())).await;
             no_spill(&h);
             h.start().await;
             let code = format!(
@@ -4321,7 +4399,7 @@ mod confirmed_aliases {
             );
             let name = h.confirmed(0).await;
             let mut trace = BudgetRequestTrace::new(&control, "mixed-alias-budget", count);
-            let reply = h.call(0, &name, &code).await;
+            let reply = h.quota_call("mixed-alias-budget", 0, &name, &code).await;
             trace.returned = true;
             drop(trace);
             if count == 63 {
@@ -4592,7 +4670,7 @@ mod live_context {
         h: &NativeHarness,
         body: impl std::future::Future<Output = T> + Send + 'static,
     ) -> T {
-        intent_core::spawn_daemon(crate::host_execution::background_execution(
+        intent_core::spawn_daemon(crate::execution_call::background_execution(
             h.original.as_ref().clone(),
             None,
             body,
@@ -4667,7 +4745,7 @@ mod live_context {
             )
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             loop {
                 if !h.f.manager.is_busy(&row.id) && h.f.manager.workers.lock().unwrap().is_empty() {
                     break;
@@ -4774,11 +4852,12 @@ mod live_context {
         assert_eq!(failed.http.count(), 0);
         failed.finish().await;
 
-        let qualified = selected(None).await;
+        let qualified = NativeHarness::quota(None).await;
+        select(&qualified, RepositorySelectionChange::Automatic).await;
         qualified.start().await;
         // One lazy read plus 64 calls overflows the real original ledger.
         // Catching the acquisition error cannot manufacture a successful zero.
-        let refused = qualified.call(0, &qualified.confirmed(0).await,
+        let refused = qualified.quota_call("context-failed-seal", 0, &qualified.confirmed(0).await,
             "for(let i=0;i<64;i++){try{await ws.pr.snapshot(4);}catch(e){}} return 'must-not-escape-failed-seal';").await;
         assert!(
             refused
@@ -4839,10 +4918,13 @@ mod live_context {
     }
 
     #[intent_test_macros::daemon_test]
-    async fn confirmed_context_actual_created_3_2_reaches_original_guidance_boundary() {
+    async fn confirmed_context_actual_created_current_reaches_original_guidance_boundary() {
         let h = NativeHarness::observed("<created>", true, false, None, None).await;
         let created = h.f.stored().await;
-        assert_eq!(created.harness_version, "3.2");
+        assert_eq!(
+            created.harness_version,
+            intent_core::CURRENT_HARNESS_VERSION
+        );
         assert!(created.harness_features.is_some());
         select(&h, RepositorySelectionChange::Automatic).await;
         let id = h.start().await;
@@ -4875,7 +4957,7 @@ mod live_context {
             .agent_get_session_op(created.id.clone())
             .await
             .unwrap();
-        assert_eq!(full.harness_version, "3.2");
+        assert_eq!(full.harness_version, intent_core::CURRENT_HARNESS_VERSION);
         assert_eq!(full.harness_features, created.harness_features);
         h.finish().await;
     }
@@ -5297,7 +5379,7 @@ mod live_context {
             let f = h.f.clone();
             let session = id.clone();
             let (entered, ready) = tokio::sync::oneshot::channel();
-            let task = intent_core::spawn_daemon(crate::host_execution::background_execution(
+            let task = intent_core::spawn_daemon(crate::execution_call::background_execution(
                 h.original.as_ref().clone(),
                 None,
                 async move {
@@ -5438,7 +5520,9 @@ mod live_context {
         .await;
         held.release();
         holder.await.unwrap();
-        tokio::time::timeout(WAIT, draining).await.unwrap();
+        tokio::time::timeout(fixture_wait(), draining)
+            .await
+            .unwrap();
         dispatch(&h, &id, capture(&h).await, "fresh after real drain")
             .await
             .unwrap();
@@ -5619,7 +5703,7 @@ mod normal_launch {
                 _ => {}
             }
             h.rpc("fixture/release-prompt", json!({})).await;
-            tokio::time::timeout(WAIT, async {
+            tokio::time::timeout(fixture_wait(), async {
                 while h.f.manager.is_busy(&h.f.row.id)
                     || h.f.manager.services.has_ready_to_send(&h.f.row.id)
                     || !h.f.manager.workers.lock().unwrap().is_empty()
@@ -5721,9 +5805,11 @@ mod normal_launch {
             .unwrap();
         let index = h
             .original
-            .agent_list_user_messages_op(
+            .agent_list_user_messages_page_op(
                 h.f.row.id.clone(),
                 Some(h.f.row.workspace_id.clone()),
+                None,
+                None,
                 None,
             )
             .await
@@ -5779,7 +5865,7 @@ mod normal_launch {
             }
         })
         .await;
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             while h.f.manager.is_busy(&h.f.row.id)
                 || h.f.manager.services.has_ready_to_send(&h.f.row.id)
             {
@@ -5933,7 +6019,15 @@ mod normal_launch {
                     .take(80)
                     .collect::<String>()
             );
-            assert_eq!(item["metadata"], message.metadata.as_ref().unwrap().clone());
+            // The index serves the admitted message's own metadata, projected
+            // to the classification fields (PROTOCOL §5.5, intent-hq/intent#8278).
+            assert_eq!(
+                item["metadata"],
+                intent_store::project_user_message_index_metadata(
+                    message.metadata.as_ref().unwrap()
+                )
+                .unwrap()
+            );
         } else {
             assert!(
                 history["messages"]
@@ -6085,7 +6179,7 @@ mod normal_launch {
             "freshly admitted native Check and Flush must use the original destination: {result:?}"
         );
         assert_eq!(result.unwrap()["flushed"], true);
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             while h.f.manager.is_busy(&h.f.row.id)
                 || h.f.manager.services.has_ready_to_send(&h.f.row.id)
             {
@@ -6208,7 +6302,7 @@ mod normal_launch {
                 _ => {}
             }
             h.rpc("fixture/release-prompt", json!({})).await;
-            tokio::time::timeout(WAIT, async {
+            tokio::time::timeout(fixture_wait(), async {
                 while h.f.manager.is_busy(&h.f.row.id)
                     || h.f.manager.services.has_ready_to_send(&h.f.row.id)
                     || !h.f.manager.workers.lock().unwrap().is_empty()
@@ -6300,7 +6394,7 @@ mod normal_launch {
                 .unwrap()["flushed"],
             true
         );
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             while h.f.manager.is_busy(&h.f.row.id)
                 || h.f.manager.services.has_ready_to_send(&h.f.row.id)
                 || !h.f.manager.workers.lock().unwrap().is_empty()
@@ -6581,7 +6675,7 @@ mod normal_launch {
             .await;
         assert!(result.is_ok(),"explicit recovery requires fresh original admission, not the current remote: {result:?}");
         assert_eq!(result.unwrap()["flushed"], !no_net_change);
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             while h.f.manager.is_busy(&h.f.row.id)
                 || h.f.manager.services.has_ready_to_send(&h.f.row.id)
                 || !h.f.manager.workers.lock().unwrap().is_empty()
@@ -6718,7 +6812,7 @@ mod normal_launch {
                 }
             })
             .await;
-            tokio::time::timeout(WAIT, async {
+            tokio::time::timeout(fixture_wait(), async {
                 while h.f.manager.is_busy(&h.f.row.id)
                     || h.f.manager.services.has_ready_to_send(&h.f.row.id)
                 {
@@ -6768,7 +6862,7 @@ mod normal_launch {
                 }
             })
             .await;
-            tokio::time::timeout(WAIT, async {
+            tokio::time::timeout(fixture_wait(), async {
                 while h.f.manager.is_busy(&h.f.row.id)
                     || h.f.manager.services.has_ready_to_send(&h.f.row.id)
                 {
@@ -6879,283 +6973,165 @@ mod normal_launch {
         }
     }
 
-    #[intent_test_macros::daemon_test]
-    async fn normal_callback_monitor_prepared_turn_uses_original_runtime() {
-        for mode in [
-            "accepted",
-            "retired",
-            "stale-row",
-            "lost-slot",
-            "queued",
-            "queued-retired",
-            "refused-queue",
-            "queue-idle",
-            "queue-busy",
-            "queue-drain-retired",
-            "unsupported-read",
-            "tracked",
-            "tracked-ack-failure",
-        ] {
-            let h = NormalHarness::new(None, json!({})).await;
-            let _started = h.start().await.unwrap();
-            h.call(0, &h.confirmed(0).await, "return await ws.mr.monitor(4);")
-                .await;
-            let authority = h
-                .original
-                .review_monitor_authorities
+    async fn monitor_prepared_turn_uses_original_runtime(mode: &'static str) {
+        let h = NormalHarness::new(None, json!({})).await;
+        let _started = h.start().await.unwrap();
+        h.call(0, &h.confirmed(0).await, "return await ws.mr.monitor(4);")
+            .await;
+        let authority = h
+            .original
+            .review_monitor_authorities
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let original = authority.original_services().unwrap();
+        if mode.starts_with("tracked") {
+            sqlx::query("UPDATE pr_monitor SET pending_changes = '[\"new commits pushed\"]' WHERE agent_id = ?")
+                .bind(&h.f.row.id.0).execute(original.store.write_pool()).await.unwrap();
+        }
+        let row = original
+            .store
+            .load_active_qualified_pr_monitors()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let metadata = serde_json::from_value(json!({
+            "type":"pr_monitor_wake", "monitorId":row.monitor().monitor_id,
+            "repo":authority.binding.resource.repository.project_path,
+            "prNumber":authority.binding.resource.number,
+            "reason":"changes", "resource":authority.binding.resource,
+        }))
+        .unwrap();
+        let observation = h
+            .daemon({
+                let original = original.clone();
+                let authority = authority.clone();
+                async move {
+                    authority
+                        .run_poll(Box::pin(authority.read_poll(&original)))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                }
+            })
+            .await;
+        let manager = h.f.manager.clone();
+        let prepared = h
+            .daemon({
+                let manager = manager.clone();
+                let row = row.clone();
+                async move {
+                    manager
+                        .prepare_monitor_turn(
+                            row,
+                            authority,
+                            observation.delivery,
+                            "original queued wake".into(),
+                            metadata,
+                        )
+                        .await
+                        .unwrap()
+                }
+            })
+            .await;
+        let prepared = if mode.starts_with("tracked") {
+            let prepared = prepared.track(&manager.services).unwrap();
+            assert!(manager
+                .services
+                .review_monitor_deliveries
                 .lock()
                 .unwrap()
-                .values()
-                .next()
+                .get(&row.monitor().monitor_id)
                 .unwrap()
-                .clone();
-            let original = authority.original_services().unwrap();
-            if mode.starts_with("tracked") {
-                sqlx::query("UPDATE pr_monitor SET pending_changes = '[\"new commits pushed\"]' WHERE agent_id = ?")
-                    .bind(&h.f.row.id.0).execute(original.store.write_pool()).await.unwrap();
-            }
-            let row = original
-                .store
-                .load_active_qualified_pr_monitors()
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
-            let metadata = serde_json::from_value(json!({
-                "type":"pr_monitor_wake", "monitorId":row.monitor().monitor_id,
-                "repo":authority.binding.resource.repository.project_path,
-                "prNumber":authority.binding.resource.number,
-                "reason":"changes", "resource":authority.binding.resource,
-            }))
-            .unwrap();
-            let observation = h
-                .daemon({
-                    let original = original.clone();
-                    let authority = authority.clone();
-                    async move {
-                        authority
-                            .run_poll(Box::pin(authority.read_poll(&original)))
-                            .await
-                            .unwrap()
-                            .unwrap()
-                    }
-                })
-                .await;
-            let manager = h.f.manager.clone();
-            let prepared = h
+                .active());
+            prepared
+        } else {
+            prepared
+        };
+        if mode == "tracked-ack-failure" {
+            sqlx::query("CREATE TRIGGER reject_ack BEFORE UPDATE ON pr_monitor BEGIN SELECT RAISE(ABORT, 'acknowledgement failure'); END")
+                .execute(original.store.write_pool()).await.unwrap();
+        }
+        if matches!(mode, "retired" | "refused-queue") {
+            h.origin().retire();
+        }
+        let prepared = if mode.contains("queue") {
+            let queued = h
                 .daemon({
                     let manager = manager.clone();
-                    let row = row.clone();
-                    async move {
-                        manager
-                            .prepare_monitor_turn(
-                                row,
-                                authority,
-                                observation.delivery,
-                                "original queued wake".into(),
-                                metadata,
-                            )
-                            .await
-                            .unwrap()
-                    }
+                    async move { prepared.enqueue(&manager.services).await }
                 })
                 .await;
-            let prepared = if mode.starts_with("tracked") {
-                let prepared = prepared.track(&manager.services).unwrap();
-                assert!(manager
+            if mode == "refused-queue" {
+                assert!(queued.is_err());
+                assert!(manager.services.dequeue_message(&h.f.row.id).is_none());
+                h.finish().await;
+                return;
+            }
+            queued.unwrap();
+            assert!(manager.services.queue_snapshot(&h.f.row.id).is_empty());
+            manager.services.persist_queue_snapshot(&h.f.row.id).await;
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM agent_queue WHERE agent_id = ?")
+                    .bind(&h.f.row.id.0)
+                    .fetch_one(original.store.read_pool())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                count, 0,
+                "original authority cannot become a restored plain queue payload"
+            );
+            assert!(
+                manager
                     .services
-                    .review_monitor_deliveries
-                    .lock()
-                    .unwrap()
-                    .get(&row.monitor().monitor_id)
-                    .unwrap()
-                    .active());
-                prepared
-            } else {
-                prepared
-            };
-            if mode == "tracked-ack-failure" {
-                sqlx::query("CREATE TRIGGER reject_ack BEFORE UPDATE ON pr_monitor BEGIN SELECT RAISE(ABORT, 'acknowledgement failure'); END")
-                    .execute(original.store.write_pool()).await.unwrap();
-            }
-            if matches!(mode, "retired" | "refused-queue") {
-                h.origin().retire();
-            }
-            let prepared = if mode.contains("queue") {
-                let queued = h
-                    .daemon({
-                        let manager = manager.clone();
-                        async move { prepared.enqueue(&manager.services).await }
-                    })
-                    .await;
-                if mode == "refused-queue" {
-                    assert!(queued.is_err());
-                    assert!(manager.services.dequeue_message(&h.f.row.id).is_none());
-                    h.finish().await;
-                    continue;
+                    .dequeue_ready_batch(&h.f.row.id, false, 1)
+                    .is_none(),
+                "private wake cannot join an ordinary prompt batch"
+            );
+            if matches!(mode, "queue-idle" | "queue-busy" | "queue-drain-retired") {
+                if mode == "queue-drain-retired" {
+                    h.origin().retire();
                 }
-                queued.unwrap();
-                assert!(manager.services.queue_snapshot(&h.f.row.id).is_empty());
-                manager.services.persist_queue_snapshot(&h.f.row.id).await;
-                let count: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM agent_queue WHERE agent_id = ?")
-                        .bind(&h.f.row.id.0)
-                        .fetch_one(original.store.read_pool())
-                        .await
-                        .unwrap();
-                assert_eq!(
-                    count, 0,
-                    "original authority cannot become a restored plain queue payload"
-                );
-                assert!(
-                    manager
-                        .services
-                        .dequeue_ready_batch(&h.f.row.id, false, 1)
-                        .is_none(),
-                    "private wake cannot join an ordinary prompt batch"
-                );
-                if matches!(mode, "queue-idle" | "queue-busy" | "queue-drain-retired") {
-                    if mode == "queue-drain-retired" {
-                        h.origin().retire();
-                    }
-                    h.daemon({
-                        let manager = manager.clone();
-                        let agent = h.f.row.id.clone();
-                        let workspace = h.f.row.workspace_id.clone();
-                        async move {
-                            if mode == "queue-busy" {
-                                let slot =
-                                    manager.try_begin_turn(&agent, &workspace).await.unwrap();
-                                manager
-                                    .clone()
-                                    .try_drain_queue(agent.clone(), workspace.clone())
-                                    .await;
-                                assert!(manager.services.has_ready_to_send(&agent));
-                                manager.release_slot(&agent, slot).await;
-                            }
+                h.daemon({
+                    let manager = manager.clone();
+                    let agent = h.f.row.id.clone();
+                    let workspace = h.f.row.workspace_id.clone();
+                    async move {
+                        if mode == "queue-busy" {
+                            let slot = manager.try_begin_turn(&agent, &workspace).await.unwrap();
                             manager
                                 .clone()
                                 .try_drain_queue(agent.clone(), workspace.clone())
                                 .await;
-                            tokio::time::timeout(WAIT, async {
-                                while manager.is_busy(&agent)
-                                    || manager.services.has_ready_to_send(&agent)
-                                {
-                                    tokio::task::yield_now().await;
-                                }
-                            })
-                            .await
-                            .unwrap();
-                            manager.clone().try_drain_queue(agent, workspace).await;
+                            assert!(manager.services.has_ready_to_send(&agent));
+                            manager.release_slot(&agent, slot).await;
                         }
-                    })
-                    .await;
-                    assert_eq!(
-                        h.prompts().await.len(),
-                        usize::from(mode != "queue-drain-retired"),
-                        "{mode}"
-                    );
-                    assert_eq!(
-                        original
-                            .store
-                            .get_pr_monitor(&row.monitor().monitor_id)
-                            .await
-                            .unwrap()
-                            .pending_changes,
-                        row.monitor().pending_changes,
-                        "queue drain must not consume pending delivery"
-                    );
-                    h.finish().await;
-                    continue;
-                }
-                let entry_id = manager
-                    .services
-                    .agent_queues
-                    .lock()
-                    .unwrap()
-                    .get(&h.f.row.id)
-                    .unwrap()
-                    .first()
-                    .unwrap()
-                    .id
-                    .clone();
-                assert!(manager
-                    .services
-                    .take_queued_message_draining_gated(&h.f.row.id, &entry_id, None, None,)
-                    .is_err());
-                assert!(manager
-                    .services
-                    .take_queued_messages_draining_gated(&h.f.row.id, &[entry_id], None, true,)
-                    .is_err());
-                let (entry, draining) = manager
-                    .services
-                    .dequeue_message_draining(&h.f.row.id)
-                    .unwrap();
-                assert!(entry.to_value(0).is_null());
-                let encoded = serde_json::to_string(&entry).unwrap();
-                assert!(!encoded.contains("original queued wake"));
-                assert!(!encoded.contains("group/project"));
-                assert!(!format!("{entry:?}").contains("original queued wake"));
-                manager
-                    .services
-                    .publish_queue_processing(
-                        &h.f.row.id,
-                        &h.f.row.workspace_id,
-                        std::slice::from_ref(&entry),
-                    )
-                    .await;
-                let owner = entry.monitor_turn.as_ref().unwrap();
-                let prepared = owner.take().unwrap();
-                assert!(
-                    owner.take().is_none(),
-                    "queue clones cannot duplicate the original owner"
-                );
-                drop(draining);
-                if mode == "queued-retired" {
-                    h.origin().retire();
-                }
-                prepared
-            } else {
-                prepared
-            };
-            if mode == "stale-row" {
-                sqlx::query(
-                    "UPDATE pr_monitor SET last_error = 'intervening poll' WHERE monitor_id = ?",
-                )
-                .bind(&row.monitor().monitor_id.0)
-                .execute(original.store.write_pool())
-                .await
-                .unwrap();
-            }
-            let agent = h.f.row.id.clone();
-            let workspace = h.f.row.workspace_id.clone();
-            let result = h
-                .daemon(async move {
-                    let slot = manager.try_begin_turn(&agent, &workspace).await.unwrap();
-                    if mode == "lost-slot" {
-                        manager.release_slot(&agent, slot).await;
+                        manager
+                            .clone()
+                            .try_drain_queue(agent.clone(), workspace.clone())
+                            .await;
+                        tokio::time::timeout(fixture_wait(), async {
+                            while manager.is_busy(&agent)
+                                || manager.services.has_ready_to_send(&agent)
+                            {
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        manager.clone().try_drain_queue(agent, workspace).await;
                     }
-                    let result = prepared.run(&manager, slot).await;
-                    manager.release_slot(&agent, slot).await;
-                    result
                 })
                 .await;
-            let accepted = matches!(
-                mode,
-                "accepted" | "queued" | "unsupported-read" | "tracked" | "tracked-ack-failure"
-            );
-            if mode == "tracked-ack-failure" {
-                assert!(result.is_err());
-                let record = original
-                    .review_monitor_deliveries
-                    .lock()
-                    .unwrap()
-                    .get(&row.monitor().monitor_id)
-                    .cloned()
-                    .unwrap();
-                assert!(!record.active());
-                assert!(record.transferred());
-                assert!(!record.acknowledged());
+                assert_eq!(
+                    h.prompts().await.len(),
+                    usize::from(mode != "queue-drain-retired"),
+                    "{mode}"
+                );
                 assert_eq!(
                     original
                         .store
@@ -7163,104 +7139,171 @@ mod normal_launch {
                         .await
                         .unwrap()
                         .pending_changes,
-                    row.monitor().pending_changes
+                    row.monitor().pending_changes,
+                    "queue drain must not consume pending delivery"
                 );
-                sqlx::query("DROP TRIGGER reject_ack")
-                    .execute(original.store.write_pool())
-                    .await
-                    .unwrap();
-                h.daemon(async move {
-                    assert!(record.acknowledge("2026-10-09T23:10:00Z").await.unwrap());
-                })
-                .await;
-                assert_eq!(
-                    h.prompts().await.len(),
-                    1,
-                    "retry acknowledgement without another prompt"
-                );
-            } else if accepted {
-                assert!(result.unwrap());
-            } else if mode == "stale-row" {
-                assert!(!result.unwrap());
-            } else {
-                assert!(result.is_err());
+                h.finish().await;
+                return;
             }
-            assert_eq!(h.prompts().await.len(), usize::from(accepted));
-            if accepted {
-                let prompts = h.prompts().await;
-                let params = prompts[0]["params"].clone();
-                let marker = &params["_meta"]["reviewMonitoringMessage"];
-                assert_eq!(
-                    marker["version"], 1,
-                    "committed monitor classification: {mode}"
-                );
-                let proof = original
+            let entry_id = manager
+                .services
+                .agent_queues
+                .lock()
+                .unwrap()
+                .get(&h.f.row.id)
+                .unwrap()
+                .first()
+                .unwrap()
+                .id
+                .clone();
+            assert!(manager
+                .services
+                .take_queued_message_draining_gated(&h.f.row.id, &entry_id, None, None,)
+                .is_err());
+            assert!(manager
+                .services
+                .take_queued_messages_draining_gated(&h.f.row.id, &[entry_id], None, true,)
+                .is_err());
+            let (entry, draining) = manager
+                .services
+                .dequeue_message_draining(&h.f.row.id)
+                .unwrap();
+            assert!(entry.to_value(0).is_null());
+            let encoded = serde_json::to_string(&entry).unwrap();
+            assert!(!encoded.contains("original queued wake"));
+            assert!(!encoded.contains("group/project"));
+            assert!(!format!("{entry:?}").contains("original queued wake"));
+            manager
+                .services
+                .publish_queue_processing(
+                    &h.f.row.id,
+                    &h.f.row.workspace_id,
+                    std::slice::from_ref(&entry),
+                )
+                .await;
+            let owner = entry.monitor_turn.as_ref().unwrap();
+            let prepared = owner.take().unwrap();
+            assert!(
+                owner.take().is_none(),
+                "queue clones cannot duplicate the original owner"
+            );
+            drop(draining);
+            if mode == "queued-retired" {
+                h.origin().retire();
+            }
+            prepared
+        } else {
+            prepared
+        };
+        if mode == "stale-row" {
+            sqlx::query(
+                "UPDATE pr_monitor SET last_error = 'intervening poll' WHERE monitor_id = ?",
+            )
+            .bind(&row.monitor().monitor_id.0)
+            .execute(original.store.write_pool())
+            .await
+            .unwrap();
+        }
+        let agent = h.f.row.id.clone();
+        let workspace = h.f.row.workspace_id.clone();
+        let result = h
+            .daemon(async move {
+                let slot = manager.try_begin_turn(&agent, &workspace).await.unwrap();
+                if mode == "lost-slot" {
+                    manager.release_slot(&agent, slot).await;
+                }
+                let result = prepared.run(&manager, slot).await;
+                manager.release_slot(&agent, slot).await;
+                result
+            })
+            .await;
+        let accepted = matches!(
+            mode,
+            "accepted" | "queued" | "unsupported-read" | "tracked" | "tracked-ack-failure"
+        );
+        if mode == "tracked-ack-failure" {
+            assert!(result.is_err());
+            let record = original
+                .review_monitor_deliveries
+                .lock()
+                .unwrap()
+                .get(&row.monitor().monitor_id)
+                .cloned()
+                .unwrap();
+            assert!(!record.active());
+            assert!(record.transferred());
+            assert!(!record.acknowledged());
+            assert_eq!(
+                original
                     .store
-                    .get_monitor_message_provenance(
-                        &h.f.row.id,
-                        marker["messageId"].as_str().unwrap(),
-                    )
+                    .get_pr_monitor(&row.monitor().monitor_id)
                     .await
                     .unwrap()
-                    .unwrap();
-                let digest = proof.envelope_sha256.iter().fold(
-                    String::with_capacity(64),
-                    |mut output, byte| {
+                    .pending_changes,
+                row.monitor().pending_changes
+            );
+            sqlx::query("DROP TRIGGER reject_ack")
+                .execute(original.store.write_pool())
+                .await
+                .unwrap();
+            h.daemon(async move {
+                assert!(record.acknowledge("2026-10-09T23:10:00Z").await.unwrap());
+            })
+            .await;
+            assert_eq!(
+                h.prompts().await.len(),
+                1,
+                "retry acknowledgement without another prompt"
+            );
+        } else if accepted {
+            assert!(result.unwrap());
+        } else if mode == "stale-row" {
+            assert!(!result.unwrap());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(h.prompts().await.len(), usize::from(accepted));
+        if accepted {
+            let prompts = h.prompts().await;
+            let params = prompts[0]["params"].clone();
+            let marker = &params["_meta"]["reviewMonitoringMessage"];
+            assert_eq!(
+                marker["version"], 1,
+                "committed monitor classification: {mode}"
+            );
+            let proof = original
+                .store
+                .get_monitor_message_provenance(&h.f.row.id, marker["messageId"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let digest =
+                proof
+                    .envelope_sha256
+                    .iter()
+                    .fold(String::with_capacity(64), |mut output, byte| {
                         std::fmt::Write::write_fmt(&mut output, format_args!("{byte:02x}"))
                             .expect("writing to a String cannot fail");
                         output
-                    },
-                );
-                let mut plain = params.clone();
-                plain.as_object_mut().unwrap().remove("_meta");
-                assert_eq!(
-                    params,
-                    intent_acp::review_monitoring::payload::classify_prompt(
-                        plain,
-                        &proof.message.id,
-                        &digest,
-                    )
-                    .unwrap(),
-                    "actual ACP payload must match exact committed evidence"
-                );
-                assert_eq!(proof.workspace_id, h.f.row.workspace_id);
-            }
-            if mode == "unsupported-read" {
-                let conversation =
-                    h.f.manager
-                        .services
-                        .agent_get_conversation_op(
-                            h.f.row.id.clone(),
-                            None,
-                            Some(h.f.row.workspace_id.clone()),
-                            None,
-                            None,
-                            None,
-                            None,
-                            false,
-                        )
-                        .await
-                        .unwrap();
-                assert!(
-                    !conversation.to_string().contains("original queued wake"),
-                    "unsupported transcript reader must withhold the whole private wake"
-                );
-                let index =
-                    h.f.manager
-                        .services
-                        .agent_list_user_messages_op(
-                            h.f.row.id.clone(),
-                            Some(h.f.row.workspace_id.clone()),
-                            None,
-                        )
-                        .await
-                        .unwrap();
-                assert!(
-                    !index.to_string().contains("original queued wake"),
-                    "unsupported message index must withhold private preview and metadata"
-                );
-                let services = &h.f.manager.services;
-                let slim = services
+                    });
+            let mut plain = params.clone();
+            plain.as_object_mut().unwrap().remove("_meta");
+            assert_eq!(
+                params,
+                intent_acp::review_monitoring::payload::classify_prompt(
+                    plain,
+                    &proof.message.id,
+                    &digest,
+                )
+                .unwrap(),
+                "actual ACP payload must match exact committed evidence"
+            );
+            assert_eq!(proof.workspace_id, h.f.row.workspace_id);
+        }
+        if mode == "unsupported-read" {
+            let conversation =
+                h.f.manager
+                    .services
                     .agent_get_conversation_op(
                         h.f.row.id.clone(),
                         None,
@@ -7268,89 +7311,153 @@ mod normal_launch {
                         None,
                         None,
                         None,
-                        Some(intent_core::ConversationProjection::Slim),
+                        None,
                         false,
                     )
                     .await
                     .unwrap();
-                let history = services
-                    .agent_history_batch_op(h.f.row.id.clone(), None, 100)
-                    .await
-                    .unwrap();
-                let summary = serde_json::to_value(
-                    services
-                        .agent_get_op(h.f.row.id.clone(), Some(h.f.row.workspace_id.clone()))
-                        .await
-                        .unwrap(),
-                )
-                .unwrap();
-                for value in [&conversation, &index, &slim, &history, &summary] {
-                    let encoded = value.to_string();
-                    assert!(!encoded.contains("original queued wake"));
-                    assert!(!encoded.contains("pr_monitor_wake"));
-                }
-                let stored = original
-                    .store
-                    .get_agent_messages_page(&h.f.row.id, 0, 100)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .find(|message| {
-                        message
-                            .metadata
-                            .as_ref()
-                            .is_some_and(|m| m["type"] == "pr_monitor_wake")
-                    })
-                    .unwrap();
-                assert!(stored.content.to_string().contains("original queued wake"));
-                assert!(services
-                    .agent_get_message_block_op(
+            assert!(
+                !conversation.to_string().contains("original queued wake"),
+                "unsupported transcript reader must withhold the whole private wake"
+            );
+            let index =
+                h.f.manager
+                    .services
+                    .agent_list_user_messages_page_op(
                         h.f.row.id.clone(),
-                        stored.id.clone(),
-                        format!("{}:0", stored.id),
                         Some(h.f.row.workspace_id.clone()),
+                        None,
+                        None,
+                        None,
                     )
                     .await
-                    .is_err());
-                let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event")
-                    .fetch_one(original.store.read_pool())
-                    .await
                     .unwrap();
-                services
-                    .publish_agent_message_events(&h.f.row.workspace_id, &h.f.row.id, &stored, None)
-                    .await;
-                let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event")
-                    .fetch_one(original.store.read_pool())
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    before, after,
-                    "generic message events must withhold the whole envelope"
-                );
-            }
-            let pending = original
-                .store
-                .get_pr_monitor(&row.monitor().monitor_id)
+            assert!(
+                !index.to_string().contains("original queued wake"),
+                "unsupported message index must withhold private preview and metadata"
+            );
+            let services = &h.f.manager.services;
+            let slim = services
+                .agent_get_conversation_op(
+                    h.f.row.id.clone(),
+                    None,
+                    Some(h.f.row.workspace_id.clone()),
+                    None,
+                    None,
+                    None,
+                    Some(intent_core::ConversationProjection::Slim),
+                    false,
+                )
                 .await
                 .unwrap();
-            if mode.starts_with("tracked") {
-                assert!(pending.pending_changes.is_empty());
-                assert_eq!(pending.baseline_snapshot, pending.last_snapshot);
-                if mode == "tracked" {
-                    assert!(!original
-                        .review_monitor_deliveries
-                        .lock()
-                        .unwrap()
-                        .contains_key(&row.monitor().monitor_id));
-                }
-            } else {
-                assert_eq!(
-                    pending.pending_changes,
-                    row.monitor().pending_changes,
-                    "transfer alone is not acknowledgement"
-                );
+            let history = services
+                .agent_history_batch_op(h.f.row.id.clone(), None, 100)
+                .await
+                .unwrap();
+            let summary = serde_json::to_value(
+                services
+                    .agent_get_op(h.f.row.id.clone(), Some(h.f.row.workspace_id.clone()))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            for value in [&conversation, &index, &slim, &history, &summary] {
+                let encoded = value.to_string();
+                assert!(!encoded.contains("original queued wake"));
+                assert!(!encoded.contains("pr_monitor_wake"));
             }
-            h.finish().await;
+            let stored = original
+                .store
+                .get_agent_messages_page(&h.f.row.id, 0, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|message| {
+                    message
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m["type"] == "pr_monitor_wake")
+                })
+                .unwrap();
+            assert!(stored.content.to_string().contains("original queued wake"));
+            assert!(services
+                .agent_get_message_block_op(
+                    h.f.row.id.clone(),
+                    stored.id.clone(),
+                    format!("{}:0", stored.id),
+                    Some(h.f.row.workspace_id.clone()),
+                )
+                .await
+                .is_err());
+            let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event")
+                .fetch_one(original.store.read_pool())
+                .await
+                .unwrap();
+            services
+                .publish_agent_message_events(&h.f.row.workspace_id, &h.f.row.id, &stored, None)
+                .await;
+            let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event")
+                .fetch_one(original.store.read_pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                before, after,
+                "generic message events must withhold the whole envelope"
+            );
+        }
+        let pending = original
+            .store
+            .get_pr_monitor(&row.monitor().monitor_id)
+            .await
+            .unwrap();
+        if mode.starts_with("tracked") {
+            assert!(pending.pending_changes.is_empty());
+            assert_eq!(pending.baseline_snapshot, pending.last_snapshot);
+            if mode == "tracked" {
+                assert!(!original
+                    .review_monitor_deliveries
+                    .lock()
+                    .unwrap()
+                    .contains_key(&row.monitor().monitor_id));
+            }
+        } else {
+            assert_eq!(
+                pending.pending_changes,
+                row.monitor().pending_changes,
+                "transfer alone is not acknowledgement"
+            );
+        }
+        h.finish().await;
+    }
+
+    // One test per mode: each case builds its own harness, and running them
+    // in one loop exceeded the default slow-timeout on loaded hosts.
+    mod normal_callback_monitor_prepared_turn_uses_original_runtime {
+        use super::monitor_prepared_turn_uses_original_runtime;
+
+        macro_rules! cases {
+            ($($name:ident => $mode:literal,)+) => {$(
+                #[intent_test_macros::daemon_test]
+                async fn $name() {
+                    monitor_prepared_turn_uses_original_runtime($mode).await;
+                }
+            )+};
+        }
+
+        cases! {
+            accepted => "accepted",
+            retired => "retired",
+            stale_row => "stale-row",
+            lost_slot => "lost-slot",
+            queued => "queued",
+            queued_retired => "queued-retired",
+            refused_queue => "refused-queue",
+            queue_idle => "queue-idle",
+            queue_busy => "queue-busy",
+            queue_drain_retired => "queue-drain-retired",
+            unsupported_read => "unsupported-read",
+            tracked => "tracked",
+            tracked_ack_failure => "tracked-ack-failure",
         }
     }
 
@@ -7477,13 +7584,13 @@ mod normal_launch {
             .set_commit_hook(move || {
                 if let Some(wait) = wait.take() {
                     signal.notify_one();
-                    wait.recv_timeout(WAIT).unwrap();
+                    wait.recv_timeout(fixture_wait()).unwrap();
                 }
                 !abort_commit
             });
         drop(writer);
         let completed = completion.clone();
-        let write = intent_core::spawn_daemon(crate::host_execution::background_execution(
+        let write = intent_core::spawn_daemon(crate::execution_call::background_execution(
             h.original.as_ref().clone(),
             None,
             async move {
@@ -7502,7 +7609,7 @@ mod normal_launch {
                     .map(|message| message.is_some())
             },
         ));
-        tokio::time::timeout(WAIT, entered.notified())
+        tokio::time::timeout(fixture_wait(), entered.notified())
             .await
             .expect("actual monitor SQL COMMIT entered");
         if drop_caller {
@@ -7511,7 +7618,7 @@ mod normal_launch {
         let origin = h.origin();
         let probe = origin.state.lock().unwrap().retirement.clone().unwrap();
         let retired = tokio::task::spawn_blocking(move || origin.retire());
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             while !probe.detached_for_test() {
                 tokio::task::yield_now().await;
             }
@@ -7538,8 +7645,11 @@ mod normal_launch {
             before
         );
         release.send(()).unwrap();
-        tokio::time::timeout(WAIT, retired).await.unwrap().unwrap();
-        let outcome = tokio::time::timeout(WAIT, write).await.unwrap();
+        tokio::time::timeout(fixture_wait(), retired)
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = tokio::time::timeout(fixture_wait(), write).await.unwrap();
         if drop_caller {
             assert!(outcome.unwrap_err().is_cancelled());
         } else if abort_commit {
@@ -7547,7 +7657,7 @@ mod normal_launch {
         } else {
             assert!(outcome.unwrap().unwrap());
         }
-        let mut writer = tokio::time::timeout(WAIT, pool.acquire())
+        let mut writer = tokio::time::timeout(fixture_wait(), pool.acquire())
             .await
             .unwrap()
             .unwrap();
@@ -7569,7 +7679,7 @@ mod normal_launch {
         if acknowledge && !abort_commit {
             assert!(saved.pending_changes.is_empty());
             assert_eq!(saved.baseline_snapshot, saved.last_snapshot);
-            tokio::time::timeout(WAIT, async {
+            tokio::time::timeout(fixture_wait(), async {
                 while !completion.acknowledged() {
                     tokio::task::yield_now().await;
                 }
@@ -7698,7 +7808,7 @@ mod normal_launch {
                 let pool = original.store.write_pool();
                 let writer = pool.acquire().await.unwrap();
                 let row_for_write = row.clone();
-                let write = intent_core::spawn_daemon(crate::host_execution::background_execution(
+                let write = intent_core::spawn_daemon(crate::execution_call::background_execution(
                     h.original.as_ref().clone(),
                     None,
                     async move {
@@ -7712,7 +7822,9 @@ mod normal_launch {
                             .await
                     },
                 ));
-                tokio::time::timeout(WAIT, ready.notified()).await.unwrap();
+                tokio::time::timeout(fixture_wait(), ready.notified())
+                    .await
+                    .unwrap();
                 assert!(
                     !write.is_finished(),
                     "original writer reservation is blocked"
@@ -7726,14 +7838,14 @@ mod normal_launch {
                     _ => unreachable!(),
                 }
                 drop(writer);
-                let outcome = tokio::time::timeout(WAIT, write).await.unwrap();
+                let outcome = tokio::time::timeout(fixture_wait(), write).await.unwrap();
                 if mode == "waiting-cancel" {
                     assert!(outcome.unwrap_err().is_cancelled());
                 } else {
                     assert!(outcome.unwrap().is_err());
                 }
                 drop(
-                    tokio::time::timeout(WAIT, pool.acquire())
+                    tokio::time::timeout(fixture_wait(), pool.acquire())
                         .await
                         .unwrap()
                         .unwrap(),
@@ -7796,189 +7908,146 @@ mod normal_launch {
         }
     }
 
-    #[intent_test_macros::daemon_test]
-    async fn normal_callback_monitor_prompt_requires_original_live_destination() {
-        for retire_at in [
-            "never",
-            "before-prepare",
-            "before-send",
-            "wrong-session",
-            "wrong-connection",
-            "wrong-content",
-            "wrong-attachment",
-            "wrong-metadata",
-            "stream",
-            "stream-retired",
-            "stream-wrong-content",
-            "stream-wrong-attachment",
-            "stream-wrong-metadata",
-            "acknowledge",
-            "acknowledge-retired",
-            "acknowledge-stale",
-            "message-replaced",
-            "message-recreated",
-            "message-payload",
-        ] {
-            let h = NormalHarness::new(None, json!({})).await;
-            h.auth
-                .registry
-                .apply(&[
-                    ("workspaceApi.toonOutput".into(), json!(false)),
-                    ("workspaceApi.maxOutputChars".into(), json!(0)),
-                ])
-                .unwrap();
-            let mut started = h.start().await.unwrap();
-            let registered = h
-                .call(0, &h.confirmed(0).await, "return await ws.mr.monitor(4);")
-                .await;
-            let authorities = h
-                .original
-                .review_monitor_authorities
-                .lock()
-                .unwrap()
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            assert_eq!(authorities.len(), 1, "{registered}");
-            let authority = authorities[0].clone();
-            let original = authority.original_services().unwrap();
-            if retire_at.starts_with("acknowledge") || retire_at.contains("wrong-") {
-                sqlx::query("UPDATE pr_monitor SET pending_changes = '[\"new commits pushed\"]', baseline_snapshot = '{\"fixture\":\"older baseline\"}' WHERE agent_id = ?")
-                    .bind(&h.f.row.id.0).execute(original.store.write_pool()).await.unwrap();
-            }
-            let row = original
-                .store
-                .load_active_qualified_pr_monitors()
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
-            let metadata = serde_json::from_value(json!({
-                "type":"pr_monitor_wake", "monitorId":row.monitor().monitor_id,
-                "repo":authority.binding.resource.repository.project_path,
-                "prNumber":authority.binding.resource.number,
-                "reason":"changes", "resource":authority.binding.resource,
-            }))
+    async fn monitor_prompt_requires_original_live_destination(retire_at: &'static str) {
+        let h = NormalHarness::new(None, json!({})).await;
+        h.auth
+            .registry
+            .apply(&[
+                ("workspaceApi.toonOutput".into(), json!(false)),
+                ("workspaceApi.maxOutputChars".into(), json!(0)),
+            ])
             .unwrap();
-            let observation = h
-                .daemon({
-                    let authority = authority.clone();
-                    async move {
-                        authority
-                            .run_poll(Box::pin(authority.read_poll(&original)))
-                            .await
-                            .unwrap()
-                            .unwrap()
-                    }
-                })
-                .await;
-            if retire_at == "before-prepare" {
-                h.origin().retire();
-            }
-            let origin = h.origin();
-            let services = h.original.clone();
-            let agent_id = h.f.row.id.clone();
-            let workspace_id = h.f.row.workspace_id.clone();
-            let outcome = h
-                .daemon(async move {
-                    let prepared = started
-                        .turn
-                        .prompt
-                        .as_mut()
+        let mut started = h.start().await.unwrap();
+        let registered = h
+            .call(0, &h.confirmed(0).await, "return await ws.mr.monitor(4);")
+            .await;
+        let authorities = h
+            .original
+            .review_monitor_authorities
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(authorities.len(), 1, "{registered}");
+        let authority = authorities[0].clone();
+        let original = authority.original_services().unwrap();
+        if retire_at.starts_with("acknowledge") || retire_at.contains("wrong-") {
+            sqlx::query("UPDATE pr_monitor SET pending_changes = '[\"new commits pushed\"]', baseline_snapshot = '{\"fixture\":\"older baseline\"}' WHERE agent_id = ?")
+                .bind(&h.f.row.id.0).execute(original.store.write_pool()).await.unwrap();
+        }
+        let row = original
+            .store
+            .load_active_qualified_pr_monitors()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let metadata = serde_json::from_value(json!({
+            "type":"pr_monitor_wake", "monitorId":row.monitor().monitor_id,
+            "repo":authority.binding.resource.repository.project_path,
+            "prNumber":authority.binding.resource.number,
+            "reason":"changes", "resource":authority.binding.resource,
+        }))
+        .unwrap();
+        let observation = h
+            .daemon({
+                let authority = authority.clone();
+                async move {
+                    authority
+                        .run_poll(Box::pin(authority.read_poll(&original)))
+                        .await
                         .unwrap()
-                        .prepare_monitor(authority, observation.delivery, "private monitor wake".into())
-                        .await;
-                    if retire_at == "before-prepare" {
-                        assert!(prepared.is_err());
-                        return false;
-                    }
-                    let prepared = prepared.unwrap();
-                    let completion = prepared.completion(&row);
-                    if retire_at.starts_with("acknowledge") {
-                        assert!(completion.acknowledge("2026-10-09T23:00:00Z").await.is_err(),
-                            "persistence or preparation cannot acknowledge a transfer");
-                    }
-                    let message = prepared.commit_message(&row, "original-wake", &metadata, "2026-10-09T22:00:00Z").await.unwrap().unwrap();
-                    prepared.bind_committed(&message).await.unwrap();
-                    if retire_at.starts_with("message-") {
-                        let saved = services.store.get_agent_message_by_id(&agent_id, "original-wake").await.unwrap().unwrap();
-                        if retire_at == "message-payload" {
-                            let block = json!({"type":"tool_result","tool_use_id":"modified-monitor","output":"x".repeat(32_000)});
-                            assert!(services.store.prestage_agent_message_payload(&agent_id, &saved.id, 0, &block).await.unwrap().is_some());
-                        } else {
-                            services.store.replace_agent_messages(&agent_id, &[]).await.unwrap();
-                            if retire_at == "message-recreated" {
-                                services.store.append_agent_message_with_id(
-                                    &agent_id, &saved.id, &saved.role, &saved.content,
-                                    saved.metadata.as_ref(), &saved.created_at,
-                                ).await.unwrap();
-                            }
-                        }
-                    }
-                    if matches!(retire_at, "before-send" | "stream-retired") {
-                        origin.retire();
-                    }
-                    let (input, mut foreign_reader) = tokio::io::duplex(4096);
-                    let (_foreign_writer, output) = tokio::io::duplex(4096);
-                    let foreign = Connection::new(input, output, None, intent_acp::ConnectionHooks::default());
-                    let destination: &Connection = if retire_at == "wrong-connection" {
-                        &foreign
+                        .unwrap()
+                }
+            })
+            .await;
+        if retire_at == "before-prepare" {
+            h.origin().retire();
+        }
+        let origin = h.origin();
+        let services = h.original.clone();
+        let agent_id = h.f.row.id.clone();
+        let workspace_id = h.f.row.workspace_id.clone();
+        let outcome = h
+            .daemon(async move {
+                let prepared = started
+                    .turn
+                    .prompt
+                    .as_mut()
+                    .unwrap()
+                    .prepare_monitor(authority, observation.delivery, "private monitor wake".into())
+                    .await;
+                if retire_at == "before-prepare" {
+                    assert!(prepared.is_err());
+                    return false;
+                }
+                let prepared = prepared.unwrap();
+                let completion = prepared.completion(&row);
+                if retire_at.starts_with("acknowledge") {
+                    assert!(completion.acknowledge("2026-10-09T23:00:00Z").await.is_err(),
+                        "persistence or preparation cannot acknowledge a transfer");
+                }
+                let message = prepared.commit_message(&row, "original-wake", &metadata, "2026-10-09T22:00:00Z").await.unwrap().unwrap();
+                prepared.bind_committed(&message).await.unwrap();
+                if retire_at.starts_with("message-") {
+                    let saved = services.store.get_agent_message_by_id(&agent_id, "original-wake").await.unwrap().unwrap();
+                    if retire_at == "message-payload" {
+                        let block = json!({"type":"tool_result","tool_use_id":"modified-monitor","output":"x".repeat(32_000)});
+                        assert!(services.store.prestage_agent_message_payload(&agent_id, &saved.id, 0, &block).await.unwrap().is_some());
                     } else {
-                        started.turn.connection.as_ref().unwrap()
-                    };
-                    let mut blocks = json!([{"type":"text","text": if matches!(retire_at, "wrong-content" | "stream-wrong-content") {"substituted private wake"} else {"private monitor wake"}}]);
-                    if retire_at.ends_with("wrong-attachment") {
-                        blocks.as_array_mut().unwrap().push(json!({
-                            "type":"resource", "resource":{
-                                "uri":"file:///private-monitor-attachment.txt",
-                                "mimeType":"text/plain", "text":"substituted attachment"
-                            }
-                        }));
-                    }
-                    if retire_at.ends_with("wrong-metadata") {
-                        blocks[0]["_meta"] = json!({"monitorPayload":"substituted metadata"});
-                    }
-                    let prompt = serde_json::from_value(blocks.clone()).unwrap();
-                    assert_eq!(serde_json::to_value(&prompt).unwrap(), blocks,
-                        "mutation must survive ACP serialization: {retire_at}");
-                    if retire_at.starts_with("stream") {
-                        let mut notifications = started.turn.notifications.lock().await;
-                        let result = services.run_prompt_turn_captured(
-                            started.turn.runtime.as_ref(),
-                            &mut notifications,
-                            &agent_id,
-                            &workspace_id,
-                            &started.session_id,
-                            crate::provider_images::PreparedPrompt::new(prompt).await.unwrap(),
-                            None,
-                            Some(crate::agent_session::LocalPromptInput {
-                                connection: destination,
-                                captured: None,
-                                required: Some(Box::new(prepared)),
-                            }),
-                        ).await.is_ok();
-                        if retire_at.contains("wrong-") {
-                            assert!(!result);
-                            assert!(completion.acknowledge("2026-10-09T23:00:01Z").await.is_err());
-                            let saved = services.store.get_pr_monitor(&row.monitor().monitor_id).await.unwrap();
-                            assert_eq!(saved.pending_changes, row.monitor().pending_changes);
-                            assert_eq!(saved.baseline_snapshot, row.monitor().baseline_snapshot);
+                        services.store.replace_agent_messages(&agent_id, &[]).await.unwrap();
+                        if retire_at == "message-recreated" {
+                            services.store.append_agent_message_with_id(
+                                &agent_id, &saved.id, &saved.role, &saved.content,
+                                saved.metadata.as_ref(), &saved.created_at,
+                            ).await.unwrap();
                         }
-                        return result;
                     }
-                    let result = intent_acp::session::prompt_with_required_admission(
-                        destination,
-                        if retire_at == "wrong-session" {
-                            "another-session"
-                        } else {
-                            &started.session_id
-                        },
-                        prompt,
-                        &intent_acp::session::ActivityTracker::new(),
-                        Box::new(prepared),
-                    )
-                    .await
-                    .is_ok();
+                }
+                if matches!(retire_at, "before-send" | "stream-retired") {
+                    origin.retire();
+                }
+                let (input, mut foreign_reader) = tokio::io::duplex(4096);
+                let (_foreign_writer, output) = tokio::io::duplex(4096);
+                let foreign = Connection::new(input, output, None, intent_acp::ConnectionHooks::default());
+                let destination: &Connection = if retire_at == "wrong-connection" {
+                    &foreign
+                } else {
+                    started.turn.connection.as_ref().unwrap()
+                };
+                let mut blocks = json!([{"type":"text","text": if matches!(retire_at, "wrong-content" | "stream-wrong-content") {"substituted private wake"} else {"private monitor wake"}}]);
+                if retire_at.ends_with("wrong-attachment") {
+                    blocks.as_array_mut().unwrap().push(json!({
+                        "type":"resource", "resource":{
+                            "uri":"file:///private-monitor-attachment.txt",
+                            "mimeType":"text/plain", "text":"substituted attachment"
+                        }
+                    }));
+                }
+                if retire_at.ends_with("wrong-metadata") {
+                    blocks[0]["_meta"] = json!({"monitorPayload":"substituted metadata"});
+                }
+                let prompt = serde_json::from_value(blocks.clone()).unwrap();
+                assert_eq!(serde_json::to_value(&prompt).unwrap(), blocks,
+                    "mutation must survive ACP serialization: {retire_at}");
+                if retire_at.starts_with("stream") {
+                    let mut notifications = started.turn.notifications.lock().await;
+                    let result = services.run_prompt_turn_captured(
+                        started.turn.runtime.as_ref(),
+                        &mut notifications,
+                        &agent_id,
+                        &workspace_id,
+                        &started.session_id,
+                        crate::provider_images::PreparedPrompt::new(prompt).await.unwrap(),
+                        None,
+                        Some(crate::agent_session::LocalPromptInput {
+                            connection: destination,
+                            captured: None,
+                            required: Some(Box::new(prepared)),
+                        }),
+                        false,
+                    ).await.is_ok();
                     if retire_at.contains("wrong-") {
                         assert!(!result);
                         assert!(completion.acknowledge("2026-10-09T23:00:01Z").await.is_err());
@@ -7986,72 +8055,130 @@ mod normal_launch {
                         assert_eq!(saved.pending_changes, row.monitor().pending_changes);
                         assert_eq!(saved.baseline_snapshot, row.monitor().baseline_snapshot);
                     }
-                    if retire_at.starts_with("acknowledge") {
-                        assert!(result);
-                        if retire_at == "acknowledge-retired" { origin.retire(); }
-                        if retire_at == "acknowledge-stale" {
-                            sqlx::query("UPDATE pr_monitor SET last_error = 'intervening poll' WHERE monitor_id = ?")
-                                .bind(&row.monitor().monitor_id.0).execute(services.store.write_pool()).await.unwrap();
-                        }
-                        let acknowledged = completion.acknowledge("2026-10-09T23:00:01Z").await;
-                        if retire_at == "acknowledge" {
-                            assert!(acknowledged.unwrap());
-                            assert!(!completion.acknowledge("2026-10-09T23:00:02Z").await.unwrap());
-                        } else if retire_at == "acknowledge-stale" {
-                            assert!(!acknowledged.unwrap());
-                        } else {
-                            assert!(acknowledged.is_err());
-                        }
-                        let saved = services.store.get_pr_monitor(&row.monitor().monitor_id).await.unwrap();
-                        if retire_at == "acknowledge" {
-                            assert!(saved.pending_changes.is_empty());
-                            assert_eq!(saved.baseline_snapshot, saved.last_snapshot);
-                        } else {
-                            assert_eq!(saved.pending_changes, row.monitor().pending_changes);
-                            assert_eq!(saved.baseline_snapshot, row.monitor().baseline_snapshot);
-                        }
-                    }
-                    if retire_at == "wrong-connection" {
-                        let mut byte = [0];
-                        assert!(
-                            tokio::time::timeout(
-                                std::time::Duration::from_millis(30),
-                                tokio::io::AsyncReadExt::read(&mut foreign_reader, &mut byte)
-                            )
-                            .await
-                            .is_err(),
-                            "private frame reached another connection"
-                        );
-                    }
-                    result
-                })
-                .await;
-            let accepted =
-                matches!(retire_at, "never" | "stream") || retire_at.starts_with("acknowledge");
-            assert_eq!(outcome, accepted, "{retire_at}");
-            let frames = h.prompts().await;
-            assert_eq!(
-                frames.len(),
-                usize::from(accepted),
-                "no substituted frame or base fallback: {retire_at}"
-            );
-            if retire_at.contains("wrong-") {
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM agent_message WHERE agent_id = ? AND role = 'user'",
+                    return result;
+                }
+                let result = intent_acp::session::prompt_with_required_admission(
+                    destination,
+                    if retire_at == "wrong-session" {
+                        "another-session"
+                    } else {
+                        &started.session_id
+                    },
+                    prompt,
+                    &intent_acp::session::ActivityTracker::new(),
+                    Box::new(prepared),
                 )
-                .bind(&h.f.row.id.0)
-                .fetch_one(h.original.store.read_pool())
                 .await
-                .unwrap();
-                assert_eq!(
-                    count, 1,
-                    "rejection must not duplicate the persisted wake: {retire_at}"
-                );
-            }
-            if accepted {
-                assert!(frames[0].to_string().contains("private monitor wake"));
-            }
-            h.finish().await;
+                .is_ok();
+                if retire_at.contains("wrong-") {
+                    assert!(!result);
+                    assert!(completion.acknowledge("2026-10-09T23:00:01Z").await.is_err());
+                    let saved = services.store.get_pr_monitor(&row.monitor().monitor_id).await.unwrap();
+                    assert_eq!(saved.pending_changes, row.monitor().pending_changes);
+                    assert_eq!(saved.baseline_snapshot, row.monitor().baseline_snapshot);
+                }
+                if retire_at.starts_with("acknowledge") {
+                    assert!(result);
+                    if retire_at == "acknowledge-retired" { origin.retire(); }
+                    if retire_at == "acknowledge-stale" {
+                        sqlx::query("UPDATE pr_monitor SET last_error = 'intervening poll' WHERE monitor_id = ?")
+                            .bind(&row.monitor().monitor_id.0).execute(services.store.write_pool()).await.unwrap();
+                    }
+                    let acknowledged = completion.acknowledge("2026-10-09T23:00:01Z").await;
+                    if retire_at == "acknowledge" {
+                        assert!(acknowledged.unwrap());
+                        assert!(!completion.acknowledge("2026-10-09T23:00:02Z").await.unwrap());
+                    } else if retire_at == "acknowledge-stale" {
+                        assert!(!acknowledged.unwrap());
+                    } else {
+                        assert!(acknowledged.is_err());
+                    }
+                    let saved = services.store.get_pr_monitor(&row.monitor().monitor_id).await.unwrap();
+                    if retire_at == "acknowledge" {
+                        assert!(saved.pending_changes.is_empty());
+                        assert_eq!(saved.baseline_snapshot, saved.last_snapshot);
+                    } else {
+                        assert_eq!(saved.pending_changes, row.monitor().pending_changes);
+                        assert_eq!(saved.baseline_snapshot, row.monitor().baseline_snapshot);
+                    }
+                }
+                if retire_at == "wrong-connection" {
+                    let mut byte = [0];
+                    assert!(
+                        tokio::time::timeout(
+                            intentd_test_support::test_timeout(std::time::Duration::from_millis(30)),
+                            tokio::io::AsyncReadExt::read(&mut foreign_reader, &mut byte)
+                        )
+                        .await
+                        .is_err(),
+                        "private frame reached another connection"
+                    );
+                }
+                result
+            })
+            .await;
+        let accepted =
+            matches!(retire_at, "never" | "stream") || retire_at.starts_with("acknowledge");
+        assert_eq!(outcome, accepted, "{retire_at}");
+        let frames = h.prompts().await;
+        assert_eq!(
+            frames.len(),
+            usize::from(accepted),
+            "no substituted frame or base fallback: {retire_at}"
+        );
+        if retire_at.contains("wrong-") {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM agent_message WHERE agent_id = ? AND role = 'user'",
+            )
+            .bind(&h.f.row.id.0)
+            .fetch_one(h.original.store.read_pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                count, 1,
+                "rejection must not duplicate the persisted wake: {retire_at}"
+            );
+        }
+        if accepted {
+            assert!(frames[0].to_string().contains("private monitor wake"));
+        }
+        h.finish().await;
+    }
+
+    // One test per mode: each case builds its own harness, and running them
+    // in one loop exceeded the default slow-timeout on loaded hosts.
+    mod normal_callback_monitor_prompt_requires_original_live_destination {
+        use super::monitor_prompt_requires_original_live_destination;
+
+        macro_rules! cases {
+            ($($name:ident => $mode:literal,)+) => {$(
+                #[intent_test_macros::daemon_test]
+                async fn $name() {
+                    monitor_prompt_requires_original_live_destination($mode).await;
+                }
+            )+};
+        }
+
+        cases! {
+            never => "never",
+            before_prepare => "before-prepare",
+            before_send => "before-send",
+            wrong_session => "wrong-session",
+            wrong_connection => "wrong-connection",
+            wrong_content => "wrong-content",
+            wrong_attachment => "wrong-attachment",
+            wrong_metadata => "wrong-metadata",
+            stream => "stream",
+            stream_retired => "stream-retired",
+            stream_wrong_content => "stream-wrong-content",
+            stream_wrong_attachment => "stream-wrong-attachment",
+            stream_wrong_metadata => "stream-wrong-metadata",
+            acknowledge => "acknowledge",
+            acknowledge_retired => "acknowledge-retired",
+            acknowledge_stale => "acknowledge-stale",
+            message_replaced => "message-replaced",
+            message_recreated => "message-recreated",
+            message_payload => "message-payload",
         }
     }
     use crate::agent_manager::{
@@ -8095,6 +8222,9 @@ class NormalQueryProcess extends ScriptedQueryProcess {
         const socket = connect(Number(match[1]), '127.0.0.1');
         await new Promise((resolve,reject)=>{socket.once('connect',resolve);socket.once('error',reject);});
         socket.on('error',()=>{});
+        const token = config.env?.INTENTD_MCP_BRIDGE_TOKEN;
+        assert.ok(token, 'the bridge secret rides in the server env');
+        socket.write(`intentd-mcp-bridge-auth ${token}\n`);
         const rpc = new RpcLines(socket,socket);
         await rpc.request('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'normal-launch-scripted-native',version:'1'}});
         const tools = await rpc.request('tools/list');
@@ -8312,10 +8442,13 @@ if(frame.method==='session/prompt' && promptErrors.length) {
                     )
                     .await
                     .unwrap();
-                assert_eq!(result["agent"]["harnessVersion"], "3.2");
+                assert_eq!(
+                    result["agent"]["harnessVersion"],
+                    intent_core::CURRENT_HARNESS_VERSION
+                );
                 original
                     .store
-                    .get_agent_session(&intent_core::AgentId::from(
+                    .get_agent_session_with_transcript(&intent_core::AgentId::from(
                         result["agent"]["id"].as_str().unwrap(),
                     ))
                     .await
@@ -8383,7 +8516,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
             &self,
             body: impl std::future::Future<Output = T> + Send + 'static,
         ) -> T {
-            intent_core::spawn_daemon(crate::host_execution::background_execution(
+            intent_core::spawn_daemon(crate::execution_call::background_execution(
                 self.original.as_ref().clone(),
                 None,
                 body,
@@ -8452,7 +8585,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
         }
         async fn rpc(&self, method: &str, params: Value) -> Value {
             let c = self.connection();
-            c.request_timeout(method, params, crate::test_support::fixture_timeout(WAIT))
+            c.request_timeout(method, params, fixture_wait())
                 .await
                 .unwrap_or_else(|e| panic!("{method}: {e}; {:?}", c.recent_stderr()))
         }
@@ -8508,6 +8641,20 @@ if(frame.method==='session/prompt' && promptErrors.length) {
         }
         async fn prompts(&self) -> Vec<Value> {
             serde_json::from_value(self.rpc("fixture/prompts", json!({})).await).unwrap()
+        }
+        /// Serve this launch's confirmed servers with the shared quota script
+        /// budget (before `start`); use [`Self::quota_call`].
+        fn quota_budget(&self) {
+            let origin = self.origin();
+            let mut state = origin.state.lock().unwrap();
+            Arc::get_mut(state.blueprint.as_mut().unwrap())
+                .unwrap()
+                .server
+                .workspace_api_timeout = Some(quota_script::QUOTA_SCRIPT_BUDGET);
+        }
+        async fn quota_call(&self, subcase: &str, query: usize, name: &str, code: &str) -> Value {
+            let origin = self.origin();
+            quota_fixture_call(subcase, &origin, self.connection(), query, name, code).await
         }
         fn decorate(&self, control: Arc<NativeControl>) {
             let origin = self.origin();
@@ -8572,9 +8719,12 @@ if(frame.method==='session/prompt' && promptErrors.length) {
                 .trim(),
             launch_cwd.to_str().unwrap()
         );
+        // The launch's identity probe, plus harness 3.10's native repo-rule
+        // check (`native_rules::local_executor`), whose process-wide cache
+        // probes the CLI once per daemon and CLI build.
         assert_eq!(
             std::fs::read_to_string(h.scratch.path().join("cli-versions")).unwrap(),
-            "version\n"
+            "version\nversion\n"
         );
         let name = h.confirmed(0).await;
         let a = h.call(0, &name, "const a=await ws.mr.snapshot(4); const b=await ws.pr.snapshot(4); if(JSON.stringify(a)!==JSON.stringify(b)) throw Error('alias mismatch'); return a;").await;
@@ -8606,7 +8756,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
             )
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, async {
+        tokio::time::timeout(fixture_wait(), async {
             while h.f.manager.is_busy(&h.f.row.id)
                 || !h.f.manager.workers.lock().unwrap().is_empty()
             {
@@ -8622,7 +8772,10 @@ if(frame.method==='session/prompt' && promptErrors.length) {
             .all(|p| p.to_string().contains(FACTS) && p["params"]["sessionId"] == s.session_id));
         assert_ne!(prompts[0]["id"], prompts[1]["id"]);
         assert_eq!(h.f.writes().await, 1);
-        assert_eq!(h.f.stored().await.harness_version, "3.2");
+        assert_eq!(
+            h.f.stored().await.harness_version,
+            intent_core::CURRENT_HARNESS_VERSION
+        );
         {
             let origin = h.origin();
             let state = origin.state.lock().unwrap();
@@ -8742,7 +8895,11 @@ if(frame.method==='session/prompt' && promptErrors.length) {
                 let s = started.unwrap();
                 let prompt_only = matches!(mode, "absent" | "wrong" | "malformed");
                 if prompt_only {
-                    let prompt = s.turn.prompt.as_ref().expect("original 3.2 prompt capture");
+                    let prompt = s
+                        .turn
+                        .prompt
+                        .as_ref()
+                        .expect("original current prompt capture");
                     assert!(!prompt.binding.requires_callback_ack);
                     assert!(!prompt.binding.acknowledged.load(Ordering::SeqCst));
                 } else {
@@ -8882,6 +9039,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
             h.create_only().await;
             let control = Arc::new(NativeControl::default());
             h.decorate(control.clone());
+            h.quota_budget();
             h.start().await.unwrap();
             let name = h.confirmed(0).await;
             let zero = h.call(0, &name, "return 'authentic zero';").await;
@@ -8891,7 +9049,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
             let gate = control.at(Boundary::TcpResponse, false);
             let conn = h.connection();
             let task = tokio::spawn(async move {
-                conn.request_timeout("fixture/call",json!({"query":0,"name":name,"code":"await ws.workspace.setStatusMessage('completed original effect'); await ws.pr.snapshot(4); return 'completed private result';"}),WAIT).await.unwrap()
+                conn.request_timeout("fixture/call",json!({"query":0,"name":name,"code":"await ws.workspace.setStatusMessage('completed original effect'); await ws.pr.snapshot(4); return 'completed private result';"}),fixture_wait()).await.unwrap()
             });
             gate.reached().await;
             if required {
@@ -8929,7 +9087,8 @@ if(frame.method==='session/prompt' && promptErrors.length) {
                     .contains("Private result delivery refused"));
                 h.select(RepositorySelectionChange::Automatic).await;
                 let failed = h
-                    .call(
+                    .quota_call(
+                        "normal-launch-failed-seal",
                         0,
                         &h.confirmed(0).await,
                         "for(let i=0;i<64;i++){try{await ws.pr.snapshot(4)}catch(e){}} return 'caught is not zero';",
@@ -9000,7 +9159,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
         .await;
         held.release();
         holder.await.unwrap();
-        tokio::time::timeout(WAIT, drain).await.unwrap();
+        tokio::time::timeout(fixture_wait(), drain).await.unwrap();
         assert_eq!(h.http.count(), 0);
         h.finish().await;
     }
@@ -9032,7 +9191,7 @@ if(frame.method==='session/prompt' && promptErrors.length) {
         let f = h.f.clone();
         let id = fresh.session_id.clone();
         let conn = turn.connection.clone();
-        let task = intent_core::spawn_daemon(crate::host_execution::background_execution(
+        let task = intent_core::spawn_daemon(crate::execution_call::background_execution(
             h.original.as_ref().clone(),
             None,
             async move {
@@ -9131,8 +9290,8 @@ mod genuine_native_startup {
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
 
-    const RUNTIME_ID: &str = "a08355be6f7f7aafd77977b0cdf030dc32f3fdce9178ec1883e0b04d71629597";
-    const MANIFEST_SHA: &str = "6bb9e9870a2268114f1fe6281ffc0bc06cc07edb8fa3abd8367d4949492ab098";
+    const RUNTIME_ID: &str = "7380cac4fc2afa570b234326bbfd7a1a416c9c72c6c788b4ea2d1a9e314354d1";
+    const MANIFEST_SHA: &str = "e0f2dbba8ea948c8986e60845187bb4dda81eda3fede18ba3ae77bc25768fdb0";
     const BRIDGE_SHA: &str = "1f27c8d949c33878ee43e5d129d817f26cb985383d184be337599a9e9a8aad20";
     const LAUNCHER: &str = "/runtime/bin/claude-agent-acp";
     const BRIDGE: &str = "/bridge/intentd";
@@ -9426,7 +9585,7 @@ mod genuine_native_startup {
                 .unwrap();
             let bus = crate::events::EventBus::new(store.clone());
             let services = Arc::new(
-                Services::new(store)
+                Services::new_isolated(store)
                     .with_settings_registry(registry)
                     .with_event_bus(bus.clone())
                     .with_workspaces_root(scratch.path().join("workspaces")),
@@ -9456,10 +9615,13 @@ mod genuine_native_startup {
                     )
                     .await
                     .unwrap();
-                assert_eq!(created["agent"]["harnessVersion"], "3.2");
+                assert_eq!(
+                    created["agent"]["harnessVersion"],
+                    intent_core::CURRENT_HARNESS_VERSION
+                );
                 services
                     .store
-                    .get_agent_session(&intent_core::AgentId::from(
+                    .get_agent_session_with_transcript(&intent_core::AgentId::from(
                         created["agent"]["id"].as_str().unwrap(),
                     ))
                     .await
@@ -9490,7 +9652,7 @@ mod genuine_native_startup {
             let row = self.row.clone();
             let execution = self.services.as_ref().clone();
             let subscriber = tracing_subscriber::registry().with(self.acknowledgments.clone());
-            intent_core::spawn_daemon(crate::host_execution::background_execution(
+            intent_core::spawn_daemon(crate::execution_call::background_execution(
                 execution,
                 None,
                 async move {
@@ -9510,14 +9672,21 @@ mod genuine_native_startup {
             let stored = self
                 .services
                 .store
-                .get_agent_session(&self.row.id)
+                .get_agent_session_with_transcript(&self.row.id)
                 .await
                 .unwrap();
             assert_eq!(
                 stored.acp_session_id.as_deref(),
                 Some(first.session_id.as_str())
             );
-            assert_eq!(stored.harness_version, if legacy { "2.9" } else { "3.2" });
+            assert_eq!(
+                stored.harness_version,
+                if legacy {
+                    "2.9"
+                } else {
+                    intent_core::CURRENT_HARNESS_VERSION
+                }
+            );
             let (origin, pending, pid) = {
                 let handles = self.manager.handles.lock().unwrap();
                 let handle = &handles[&self.row.id];
@@ -9713,7 +9882,7 @@ mod genuine_native_startup {
             assert_eq!(
                 self.services
                     .store
-                    .get_agent_session(&self.row.id)
+                    .get_agent_session_with_transcript(&self.row.id)
                     .await
                     .unwrap()
                     .acp_session_id,

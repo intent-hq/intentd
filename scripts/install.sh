@@ -37,6 +37,36 @@
 # The prompt and both of those accept the obvious yes/no spellings for on/off
 # (y/yes/true, n/no/false), in any case.
 #
+# Before the service question it asks how the computer will be used: run
+# Intent here (the default), as a node that only runs agents for another
+# Intent, or as an orchestrator that holds the workspaces and runs every agent
+# on other machines. A node install sets daemon.mode=node and turns the Tailcat tunnel
+# on, restarts the daemon, then runs `intentd pair --node --tunnel` — the interface
+# picker on a terminal, a tunnel-only link without one — and ends with the QR
+# code and the intent://node link. An unattended node install sets the service up
+# unless told not to. An orchestrator install sets daemon.mode=orchestrator,
+# restarts the daemon and pairs like a full install, on a fresh install only:
+# a re-install never switches to or from orchestrator mode (it warns and keeps
+# the current mode). An unattended
+# orchestrator install sets the service up unless told not to. Force an answer:
+#
+#   INTENTD_DAEMON_MODE=full|node|orchestrator  (or --daemon-mode=<value>, on direct runs)
+#
+# A full or orchestrator install can end by pairing, so the link a desktop app needs is on
+# screen: once the service's daemon answers, it runs `intentd pair --yes
+# --tunnel` (the Tailcat tunnel, so the link works from any network) and
+# shows its QR code and intent://pair link. Off by default:
+#
+#   INTENTD_PAIR=1  (or --pair, on direct runs)
+#
+# For a program that drives the install (the desktop app's SSH setup), the
+# link can instead be printed as exactly one machine-readable line, with the
+# QR code, URL and Token lines left out, for full (with the pair option) and
+# node installs alike:
+#
+#   INTENTD_LINK_MARKER=1  (or --link-marker, on direct runs)
+#                          prints: INTENT_LINK=<intent:// link>
+#
 # The release channel the daemon is installed from — and updated on — defaults
 # to stable. Choose another with:
 #
@@ -56,6 +86,8 @@
 # service onto the new binary, so proceeding is an upgrade, not a conflict.
 #
 # INTENTD_SERVICE_NAME overrides the unit name / launchd label (testing).
+# INTENTD_RESTART_TIMEOUT bounds the wait for a restarted daemon, in seconds
+# (default 120; testing).
 # INTENTD_DATA_DIR, when set, is baked into the unit/plist so the service
 # serves the same data dir the install-time CLI used. A relative value is
 # anchored to the directory this installer runs in, since the service has no
@@ -78,6 +110,24 @@ systemd_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/
 
 # Escape a value for XML text content (launchd plist).
 xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# wget_download <url> <dest> — the wget fallback of download(), retried: a
+# single GitHub/CDN 5xx or dropped connection would otherwise fail the
+# install (the curl path gets the same from --retry). Flag-minimal for busybox
+# wget, whose exit status does not tell a 5xx from a 404, so every failure is
+# retried: four attempts, 1s/2s/3s apart. Only the last attempt's error is
+# shown, so the output matches the single attempt this replaced.
+wget_download() {
+  wget_attempt=1
+  while [ "$wget_attempt" -lt 4 ]; do
+    if wget -qO "$2" "$1" 2>/dev/null; then
+      return 0
+    fi
+    sleep "$wget_attempt"
+    wget_attempt=$((wget_attempt + 1))
+  done
+  wget -qO "$2" "$1"
+}
 
 tmpdir=""
 staged=""
@@ -316,6 +366,235 @@ apply_auto_resume() {
     info "auto-resume on service start set to '$auto_resume' (agents.resumeInterruptedOnStart)"
   else
     warn "could not set agents.resumeInterruptedOnStart=$auto_resume — set it later with: intentd settings agents.resumeInterruptedOnStart $auto_resume"
+  fi
+}
+
+# Normalize a daemon-mode answer from the flag, the env var, or the prompt:
+# lowercased, with the prompt's numbers and the daemon's own setting name
+# (`regular`) folded onto full/node/orchestrator. Anything else passes through for
+# validate_daemon_mode or the prompt to reject.
+normalize_daemon_mode() {
+  daemon_mode_lower=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$daemon_mode_lower" in
+    1 | full | regular) printf 'full' ;;
+    2 | node) printf 'node' ;;
+    3 | orchestrator) printf 'orchestrator' ;;
+    *) printf '%s' "$daemon_mode_lower" ;;
+  esac
+}
+
+# Fail fast on a bogus daemon mode from the flag or env var.
+validate_daemon_mode() {
+  case "$1" in
+    full | node | orchestrator) ;;
+    *) fail "invalid daemon mode '$1' (expected full, node or orchestrator)" ;;
+  esac
+}
+
+# Ask how this computer will be used (sets daemon_mode). Same /dev/tty and
+# bounded-retry pattern as the auto-resume prompt: Enter (or EOF) takes the
+# recommended full install. Only a typed answer sets daemon_mode_explicit,
+# so Enter on a re-install never switches an existing node back.
+prompt_daemon_mode() {
+  printf '%s\n' "How will you use this computer?" \
+    "1) Run Intent here (recommended if you're just getting started): workspaces, agents and the app connect to it." \
+    "2) Node only: lets another Intent run agents on this computer; nothing else runs here." \
+    "3) Orchestrator: holds your workspaces and sends agents to your other machines; no agents run here." >/dev/tty
+  daemon_mode_tries=0
+  while [ -z "$daemon_mode" ] && [ "$daemon_mode_tries" -lt 3 ]; do
+    daemon_mode_tries=$((daemon_mode_tries + 1))
+    printf 'Choose 1, 2 or 3 [1]: ' >/dev/tty
+    reply=""
+    read -r reply </dev/tty || reply=""
+    case "$(normalize_daemon_mode "$reply")" in
+      '') daemon_mode="full" ;;
+      full) daemon_mode="full" daemon_mode_explicit="yes" ;;
+      node | orchestrator) daemon_mode="$(normalize_daemon_mode "$reply")" daemon_mode_explicit="yes" ;;
+      *) warn "unrecognized answer '$reply' — answer 1, 2 or 3" ;;
+    esac
+  done
+  if [ -z "$daemon_mode" ]; then
+    warn "still no recognized answer — keeping the default (1, run Intent here)"
+    daemon_mode="full"
+  fi
+}
+
+# Wait for the daemon that replaces pid <old> to answer (after `intentd
+# restart`, which on Unix returns once it has signalled). A new pid in the
+# data dir's pidfile proves the replacement started, so `intentd status`
+# cannot be answered by the daemon being replaced. Returns 1 on timeout.
+await_restarted_daemon() {
+  restart_waited=0
+  while [ "$restart_waited" -lt "${INTENTD_RESTART_TIMEOUT:-120}" ]; do
+    restart_pid=$(data_dir_owner_pid "$(resolve_data_dir)")
+    if [ -n "$restart_pid" ] && [ "$restart_pid" != "$1" ] \
+      && "$install_dir/intentd" status >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    restart_waited=$((restart_waited + 1))
+  done
+  return 1
+}
+
+# Is $1 a yes answer from a flag-less env var (1/true/yes/on, any case)?
+env_yes() {
+  case "$1" in
+    1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss] | [Oo][Nn]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Run `intentd pair` with the given arguments and show its link. Normally its
+# output passes straight through (QR code, URL, Token). With the link marker
+# the output is captured instead and only the link leaves this script, on
+# one INTENT_LINK=<uri> line: the QR code and the Token line carry the owner
+# credential, and the program reading the marker must not have to scrub
+# them. Returns non-zero when pairing failed or printed no link.
+run_pair() {
+  if [ "$link_marker" != "yes" ]; then
+    "$install_dir/intentd" pair "$@"
+    return
+  fi
+  pair_out=$("$install_dir/intentd" pair "$@") || return 1
+  pair_link=$(printf '%s\n' "$pair_out" |
+    sed -n 's/^URL:[[:space:]]*\(intent:\/\/[^[:space:]]*\).*$/\1/p' | head -n 1)
+  pair_out=""
+  [ -n "$pair_link" ] || return 1
+  printf 'INTENT_LINK=%s\n' "$pair_link"
+  pair_link=""
+}
+
+# The pair option for a full or orchestrator install: once the daemon
+# answers, pair through the Tailcat tunnel unattended. A failure is a
+# warning; the daemon is installed and running either way.
+apply_pair() {
+  [ "$pair" = "yes" ] && [ "$daemon_mode" != "node" ] || return 0
+  info "pairing — the link below adds this computer to the Intent desktop app"
+  if run_pair --yes --tunnel; then
+    paired="yes"
+  else
+    warn "pairing did not finish — run it again with: intentd pair --tunnel"
+  fi
+}
+
+# The commands that finish node setup by hand, for any path that cannot.
+node_setup_hint() {
+  printf '%s' "
+To finish setting up this computer as a node, once the daemon is running:
+  intentd settings daemon.mode node
+  intentd settings server.tunnel.enabled true
+  intentd restart
+  intentd pair --node --tunnel"
+}
+
+# The saved daemon.mode of the running daemon (regular, node or
+# orchestrator), or nothing when it cannot be read.
+current_daemon_mode() {
+  "$install_dir/intentd" settings daemon.mode 2>/dev/null | head -n 1 \
+    | sed -n 's/^[^=]*=[[:space:]]*"\{0,1\}\([a-z]*\).*$/\1/p'
+}
+
+# A re-install never switches to or from orchestrator mode: warn that the
+# current mode <current> stays, for the answer <wanted>.
+warn_mode_kept() {
+  case "$1" in
+    regular) kept_as="a full install" ;;
+    node) kept_as="a node" ;;
+    orchestrator) kept_as="an orchestrator" ;;
+    *) kept_as="${1:-another mode}" ;;
+  esac
+  kept_hint=""
+  [ "$2" != "orchestrator" ] \
+    || kept_hint=" To use orchestrator mode, install on a fresh machine and open your repos there."
+  warn "This computer is already set up as $kept_as; the mode can't be changed by re-installing.$kept_hint"
+}
+
+# Orchestrator: daemon.mode orchestrator and a restart, on a fresh install
+# only. Over an existing install it warns and keeps the current mode, so a
+# re-install never stops the agents a full install or node runs here.
+apply_orchestrator_mode() {
+  current_mode=$(current_daemon_mode)
+  [ "$current_mode" != "orchestrator" ] || return 0
+  if [ "$existing_install" = "yes" ]; then
+    warn_mode_kept "$current_mode" orchestrator
+    return 0
+  fi
+  restart_from=$(data_dir_owner_pid "$(resolve_data_dir)")
+  if "$install_dir/intentd" settings daemon.mode orchestrator >/dev/null 2>&1 \
+    && "$install_dir/intentd" restart >/dev/null 2>&1 \
+    && await_restarted_daemon "$restart_from"; then
+    info "orchestrator mode on — add the machines that will run its agents in Settings → Machines"
+  else
+    warn "the daemon did not come back in orchestrator mode — check it with: intentd status
+To finish by hand: intentd settings daemon.mode orchestrator && intentd restart"
+  fi
+}
+
+# Apply the daemon-mode answer once the daemon is up (runs after
+# verify_daemon). Node: daemon.mode node and the tunnel on, a restart (the
+# mode applies at the next start), then the normal pairing flow — the
+# interface picker with the tunnel pre-checked on a terminal, a tunnel-only
+# link without one — which prints the QR code and the intent:// link. An
+# explicit full answer switches a node back to regular; an orchestrator stays
+# one (warn_mode_kept). The unasked default
+# writes nothing. Failures are warnings that name the commands to finish by
+# hand: the binary and the service are installed either way.
+apply_daemon_mode() {
+  case "$daemon_mode" in
+    node)
+      if [ "$(current_daemon_mode)" = "orchestrator" ]; then
+        warn_mode_kept orchestrator node
+        return 0
+      fi
+      ;;
+    orchestrator)
+      apply_orchestrator_mode
+      return 0
+      ;;
+    full)
+      [ "$daemon_mode_explicit" = "yes" ] || return 0
+      case "$(current_daemon_mode)" in
+        node) ;;
+        orchestrator)
+          warn_mode_kept orchestrator full
+          return 0
+          ;;
+        *) return 0 ;;
+      esac
+      restart_from=$(data_dir_owner_pid "$(resolve_data_dir)")
+      if "$install_dir/intentd" settings daemon.mode regular >/dev/null 2>&1 \
+        && "$install_dir/intentd" restart >/dev/null 2>&1 \
+        && await_restarted_daemon "$restart_from"; then
+        info "this computer runs Intent again (daemon.mode = regular)"
+      else
+        warn "could not switch this computer back from node mode — run: intentd settings daemon.mode regular && intentd restart"
+      fi
+      return 0
+      ;;
+    *) return 0 ;;
+  esac
+  restart_from=$(data_dir_owner_pid "$(resolve_data_dir)")
+  if ! "$install_dir/intentd" settings daemon.mode node >/dev/null 2>&1; then
+    warn "could not set daemon.mode=node$(node_setup_hint)"
+    return 0
+  fi
+  "$install_dir/intentd" settings server.tunnel.enabled true >/dev/null 2>&1 \
+    || warn "could not turn the Tailcat tunnel on — pairing will offer it"
+  info "restarting the daemon in node mode..."
+  if ! "$install_dir/intentd" restart >/dev/null 2>&1 \
+    || ! await_restarted_daemon "$restart_from"; then
+    warn "the daemon did not come back in node mode — check it with: intentd status$(node_setup_hint)"
+    return 0
+  fi
+  info "node mode on — pair this computer with the Intent that will run agents here"
+  # The marker means a program, not a person, reads this run: no picker.
+  if [ "$link_marker" != "yes" ] && (exec </dev/tty) 2>/dev/null; then
+    "$install_dir/intentd" pair --node --tunnel </dev/tty \
+      || warn "pairing did not finish — run it again with: intentd pair --node --tunnel"
+  else
+    run_pair --node --tunnel --yes \
+      || warn "pairing did not finish — run it again with: intentd pair --node --tunnel"
   fi
 }
 
@@ -676,12 +955,20 @@ EOF
   info "systemd user unit installed and started: $unit_dir/$unit_name.service"
 
   # User units only run while the user has a session; lingering starts them
-  # at boot — essential on headless boxes.
+  # at boot and keeps them up after the last session (an SSH login) ends —
+  # essential on headless boxes. Some systems let a user turn it on for
+  # themselves; try that before asking for sudo.
   if command -v loginctl >/dev/null 2>&1; then
     user=$(id -un)
     if [ "$(loginctl show-user "$user" --property=Linger 2>/dev/null)" != "Linger=yes" ]; then
-      info "note: user services run only while you are logged in. To start intentd at boot (headless/server), enable lingering:
+      # --no-ask-password: never stop at a polkit password prompt.
+      loginctl --no-ask-password enable-linger "$user" >/dev/null 2>&1 || true
+      if [ "$(loginctl show-user "$user" --property=Linger 2>/dev/null)" = "Linger=yes" ]; then
+        info "lingering on — intentd keeps running after you log out and starts at boot"
+      else
+        info "note: user services run only while you are logged in. To keep intentd running after you log out and start it at boot (headless/server), enable lingering:
   sudo loginctl enable-linger $user"
+      fi
     fi
   fi
 
@@ -689,9 +976,18 @@ EOF
   # wait already told the user how to apply the setting themselves.
   if verify_daemon; then
     apply_auto_resume
+    apply_daemon_mode
+    apply_pair
+  elif [ "$daemon_mode" = "node" ]; then
+    warn "node setup did not run because the daemon is not up yet.$(node_setup_hint)"
+  elif [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" != "yes" ]; then
+    warn "orchestrator setup did not run because the daemon is not up yet — once it is: intentd settings daemon.mode orchestrator && intentd restart"
+  elif [ "$pair" = "yes" ]; then
+    warn "pairing did not run because the daemon is not up yet — once it is: intentd pair --tunnel"
   fi
   info "manage the service with: systemctl --user {status|stop|restart|disable} $unit_name"
-  info "connecting from another machine (desktop/mobile app)? Run: intentd pair"
+  [ "$daemon_mode" = "node" ] || [ "$paired" = "yes" ] \
+    || info "connecting from another machine (desktop/mobile app)? Run: intentd pair"
 }
 
 setup_service_macos() {
@@ -773,18 +1069,33 @@ EOF
   # wait already told the user how to apply the setting themselves.
   if verify_daemon; then
     apply_auto_resume
+    apply_daemon_mode
+    apply_pair
+  elif [ "$daemon_mode" = "node" ]; then
+    warn "node setup did not run because the daemon is not up yet.$(node_setup_hint)"
+  elif [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" != "yes" ]; then
+    warn "orchestrator setup did not run because the daemon is not up yet — once it is: intentd settings daemon.mode orchestrator && intentd restart"
+  elif [ "$pair" = "yes" ]; then
+    warn "pairing did not run because the daemon is not up yet — once it is: intentd pair --tunnel"
   fi
   info "manage the service with: launchctl {print|bootout} gui/$uid/$label"
-  info "connecting from another machine (desktop/mobile app)? Run: intentd pair"
+  [ "$daemon_mode" = "node" ] || [ "$paired" = "yes" ] \
+    || info "connecting from another machine (desktop/mobile app)? Run: intentd pair"
 }
 
 main() {
   service_arg=""
   auto_resume_arg=""
   channel_arg=""
+  daemon_mode_arg=""
+  pair=""
+  link_marker=""
+  paired=""
   for arg in "$@"; do
     case "$arg" in
       --service) service_arg="yes" ;;
+      --pair) pair="yes" ;;
+      --link-marker) link_marker="yes" ;;
       --no-service) service_arg="no" ;;
       --auto-resume=*)
         auto_resume_arg=$(normalize_auto_resume "${arg#--auto-resume=}")
@@ -794,7 +1105,11 @@ main() {
         channel_arg=$(normalize_channel "${arg#--channel=}")
         validate_channel "$channel_arg"
         ;;
-      *) fail "unknown option '$arg' (supported: --service, --no-service, --auto-resume=auto|on|off, --channel=stable|beta|alpha)" ;;
+      --daemon-mode=*)
+        daemon_mode_arg=$(normalize_daemon_mode "${arg#--daemon-mode=}")
+        validate_daemon_mode "$daemon_mode_arg"
+        ;;
+      *) fail "unknown option '$arg' (supported: --service, --no-service, --auto-resume=auto|on|off, --channel=stable|beta|alpha, --daemon-mode=full|node|orchestrator, --pair, --link-marker)" ;;
     esac
   done
   # Validated before any download so garbage fails fast, interactive or not.
@@ -803,6 +1118,21 @@ main() {
     auto_resume_env=$(normalize_auto_resume "$INTENTD_AUTO_RESUME")
     validate_auto_resume "$auto_resume_env"
   fi
+  if [ -z "$pair" ] && env_yes "${INTENTD_PAIR:-}"; then
+    pair="yes"
+  fi
+  if [ -z "$link_marker" ] && env_yes "${INTENTD_LINK_MARKER:-}"; then
+    link_marker="yes"
+  fi
+  # Daemon mode: flag beats the env var beats the prompt (asked later, after
+  # the download). Unset and unasked means full, written nowhere.
+  daemon_mode="$daemon_mode_arg"
+  if [ -z "$daemon_mode" ] && [ -n "${INTENTD_DAEMON_MODE:-}" ]; then
+    daemon_mode=$(normalize_daemon_mode "$INTENTD_DAEMON_MODE")
+    validate_daemon_mode "$daemon_mode"
+  fi
+  daemon_mode_explicit="no"
+  [ -z "$daemon_mode" ] || daemon_mode_explicit="yes"
   # Channel choice: flag beats the env var, same precedence as auto-resume.
   # Empty means "not asked for" — no pin is written and the sitter's own
   # stable default applies, so a re-install never clobbers a hand-set pin.
@@ -857,7 +1187,7 @@ main() {
   if command -v curl >/dev/null 2>&1; then
     download() { curl --proto '=https' --tlsv1.2 --retry 3 -fsSL -o "$2" "$1"; }
   elif command -v wget >/dev/null 2>&1; then
-    download() { wget -qO "$2" "$1"; }
+    download() { wget_download "$1" "$2"; }
   else
     fail "neither curl nor wget is available; install one and re-run"
   fi
@@ -942,10 +1272,27 @@ main() {
     pin_channel
   fi
 
+  # Before anything can start a daemon that creates it: a database already in
+  # the data dir means an earlier install, which never becomes an orchestrator.
+  existing_install="no"
+  [ ! -e "$(resolve_data_dir)/intentd.db" ] || existing_install="yes"
+
+  # How this computer is used: asked first, on a terminal only; no terminal
+  # and no flag or env var means the recommended full install.
+  if [ -z "$daemon_mode" ]; then
+    if (exec </dev/tty) 2>/dev/null; then
+      prompt_daemon_mode
+    else
+      daemon_mode="full"
+    fi
+  fi
+
   # Service setup decision: flags beat the env var beats the prompt. The
   # prompt talks to /dev/tty because `curl | sh` occupies stdin; when no
   # terminal is available (CI, provisioning) it must never hang, so the
-  # default there is to skip with a hint.
+  # default there is to skip with a hint — except for a node or an
+  # fresh orchestrator, which are only useful while their daemon runs, so an
+  # unattended install of either sets the service up unless told not to.
   service_mode="$service_arg"
   if [ -z "$service_mode" ]; then
     # Case-insensitive to match install.ps1 (FALSE/No must also mean skip).
@@ -964,6 +1311,10 @@ main() {
         [nN]*) service_mode="no" ;;
         *) service_mode="yes" ;;
       esac
+    elif [ "$daemon_mode" = "node" ]; then
+      service_mode="yes"
+    elif [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" != "yes" ]; then
+      service_mode="yes"
     else
       service_mode="skip"
     fi
@@ -1021,8 +1372,34 @@ main() {
     return 0
   fi
 
+  if [ "$pair" = "yes" ] && [ "$daemon_mode" != "node" ]; then
+    warn "pairing needs the service, so it did not run — once the daemon is running: intentd pair --tunnel"
+  fi
   if [ "$service_mode" = "skip" ]; then
     info "skipping service setup (no interactive terminal detected). To set it up, re-run with INTENTD_INSTALL_SERVICE=1"
+  fi
+  if [ "$daemon_mode" = "node" ]; then
+    printf '%s\n' "
+Next steps for a node:
+  intentd serve --node    # start the daemon in node mode in the foreground
+  intentd pair --node --tunnel   # in another terminal: the QR code and intent://node link for the other Intent
+
+To keep node mode across restarts, set it once the daemon runs:
+  intentd settings daemon.mode node
+Or re-run this installer with INTENTD_INSTALL_SERVICE=1 INTENTD_DAEMON_MODE=node."
+    return 0
+  fi
+  if [ "$daemon_mode" = "orchestrator" ] && [ "$existing_install" = "yes" ]; then
+    warn "This computer already has Intent installed; the mode can't be changed by re-installing. To use orchestrator mode, install on a fresh machine and open your repos there."
+  elif [ "$daemon_mode" = "orchestrator" ]; then
+    printf '%s\n' "
+Next steps for an orchestrator:
+  intentd serve --orchestrator   # start the daemon in orchestrator mode in the foreground
+  intentd pair    # once the daemon is running (another terminal): pairing info for the desktop app
+
+To keep orchestrator mode across restarts, set it once the daemon runs:
+  intentd settings daemon.mode orchestrator"
+    return 0
   fi
   printf '%s\n' "
 Next steps:

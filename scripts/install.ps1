@@ -32,11 +32,33 @@
 # that is an upgrade, and the task is re-registered and restarted onto the new
 # binary. Any other owner refuses the setup and nothing is registered.
 #
+# Before the task question it asks how the computer will be used: run Intent
+# here (the default), as a node that only runs agents for another Intent, or as
+# an orchestrator that holds the workspaces and runs every agent on other
+# machines. A
+# node install sets daemon.mode=node and turns the Tailcat tunnel on, restarts
+# the daemon, then runs `intentd pair --node --tunnel` (the interface picker on a
+# console, a tunnel-only link without one) and ends with the QR code and the
+# intent:// link. A non-interactive node install sets the task up unless told
+# not to. An orchestrator install sets daemon.mode=orchestrator, restarts the
+# daemon and pairs like a full install, on a fresh install only: a re-install
+# never switches to or from orchestrator mode (it warns and keeps the mode). A non-interactive
+# orchestrator install sets the task up unless told not to.
+# $env:INTENTD_DAEMON_MODE = 'full'|'node'|'orchestrator' (or -DaemonMode
+# <value>, on direct runs) forces an answer.
+#
+# A full or orchestrator install can end by pairing, so the link a desktop app needs is on
+# screen: once the task's daemon answers, it runs `intentd pair --yes --tunnel`
+# and shows its QR code and intent://pair link. $env:INTENTD_PAIR = '1' (or
+# -Pair, on direct runs) turns it on.
+#
 # $env:INTENTD_SERVICE_NAME overrides the task name (testing).
 param(
     [switch]$Service,
     [switch]$NoService,
-    [string]$AutoResume = ''
+    [string]$AutoResume = '',
+    [string]$DaemonMode = '',
+    [switch]$Pair
 )
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1: silence the progress bar (it slows Invoke-WebRequest
@@ -71,6 +93,41 @@ if ($env:INTENTD_AUTO_RESUME) {
     }
 }
 
+# >>> BEGIN daemon-mode-choice (extracted verbatim and executed by
+# crates/intentd-sitter/tests/install_ps1_daemon_mode.rs; its only inputs are
+# $DaemonMode and the environment)
+#
+# Daemon mode: -DaemonMode beats INTENTD_DAEMON_MODE beats the prompt (asked
+# after the download), kept in $installMode — PowerShell variable names ignore
+# case, so a $daemonMode would overwrite the -DaemonMode parameter.
+# Validated up front like -AutoResume. The prompt's
+# numbers and the daemon's own setting name (regular) fold onto
+# full/node/orchestrator.
+function ConvertTo-DaemonMode {
+    param([string]$Value)
+    $v = "$Value".Trim().ToLowerInvariant()
+    if (@('1', 'full', 'regular') -contains $v) { return 'full' }
+    if (@('2', 'node') -contains $v) { return 'node' }
+    if (@('3', 'orchestrator') -contains $v) { return 'orchestrator' }
+    return $v
+}
+$installMode = ''
+if ($DaemonMode) {
+    $installMode = ConvertTo-DaemonMode $DaemonMode
+    if (@('full', 'node', 'orchestrator') -notcontains $installMode) {
+        throw "install.ps1: invalid -DaemonMode value '$DaemonMode' (expected full, node or orchestrator)"
+    }
+} elseif ($env:INTENTD_DAEMON_MODE) {
+    $installMode = ConvertTo-DaemonMode $env:INTENTD_DAEMON_MODE
+    if (@('full', 'node', 'orchestrator') -notcontains $installMode) {
+        throw "install.ps1: invalid INTENTD_DAEMON_MODE value '$env:INTENTD_DAEMON_MODE' (expected full, node or orchestrator)"
+    }
+}
+$installModeExplicit = [bool]$installMode
+# <<< END daemon-mode-choice
+$interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+$pair = $Pair.IsPresent -or (@('1', 'true', 'yes', 'on') -contains "$env:INTENTD_PAIR".Trim().ToLowerInvariant())
+
 # >>> BEGIN resolve-data-dir (extracted verbatim and executed by
 # crates/intentd-sitter/tests/install_ps1_owner.rs — keep these markers).
 #
@@ -88,6 +145,17 @@ if ($env:INTENTD_DATA_DIR) {
         $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:INTENTD_DATA_DIR)
 }
 # <<< END resolve-data-dir
+
+# >>> BEGIN existing-install (extracted verbatim and executed by
+# crates/intentd-sitter/tests/install_ps1_daemon_mode.rs; its only input is
+# the environment)
+#
+# Before anything can start a daemon that creates it: a database already in
+# the data dir means an earlier install, which never becomes an orchestrator.
+# The default data dir is the one data-dir-owner-check uses.
+$existingDataDir = if ($env:INTENTD_DATA_DIR) { $env:INTENTD_DATA_DIR } else { Join-Path $env:APPDATA 'intentd\data' }
+$existingInstall = Test-Path -LiteralPath (Join-Path $existingDataDir 'intentd.db')
+# <<< END existing-install
 
 $installDir = if ($env:INTENTD_INSTALL_DIR) {
     $env:INTENTD_INSTALL_DIR
@@ -160,8 +228,35 @@ if (@($env:Path -split ';') -notcontains $installDir) {
 
 Write-Host "install.ps1: installed intentd to $installDir\intentd.exe"
 
+# How this computer is used: asked first, on an interactive console only;
+# Enter takes the recommended full install, as does a non-interactive run
+# with no parameter or env var.
+if (-not $installMode) {
+    if ($interactive) {
+        Write-Host 'How will you use this computer?'
+        Write-Host "1) Run Intent here (recommended if you're just getting started): workspaces, agents and the app connect to it."
+        Write-Host '2) Node only: lets another Intent run agents on this computer; nothing else runs here.'
+        Write-Host '3) Orchestrator: holds your workspaces and sends agents to your other machines; no agents run here.'
+        for ($try = 0; $try -lt 3 -and -not $installMode; $try++) {
+            $answer = ConvertTo-DaemonMode (Read-Host 'Choose 1, 2 or 3 [1]')
+            # Only a typed answer is explicit: Enter on a re-install never
+            # switches an existing node back.
+            if ($answer -eq '') { $installMode = 'full' }
+            elseif (@('full', 'node', 'orchestrator') -contains $answer) { $installMode = $answer; $installModeExplicit = $true }
+            else { Write-Warning "install.ps1: unrecognized answer '$answer' - answer 1, 2 or 3" }
+        }
+        if (-not $installMode) {
+            Write-Warning 'install.ps1: still no recognized answer - keeping the default (1, run Intent here)'
+            $installMode = 'full'
+        }
+    } else {
+        $installMode = 'full'
+    }
+}
+
 # Service setup decision: switches beat the env var beat the prompt. Never
-# hang in non-interactive runs — skip with a hint instead.
+# hang in non-interactive runs — skip with a hint instead, except for a node
+# or a fresh orchestrator, which are only useful while their daemon runs.
 $serviceMode = ''
 if ($Service) { $serviceMode = 'yes' }
 elseif ($NoService) { $serviceMode = 'no' }
@@ -169,9 +264,11 @@ elseif ($env:INTENTD_INSTALL_SERVICE) {
     $serviceMode = if (@('0', 'false', 'no') -contains $env:INTENTD_INSTALL_SERVICE.ToLowerInvariant()) { 'no' } else { 'yes' }
 }
 if (-not $serviceMode) {
-    if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+    if ($interactive) {
         $reply = Read-Host 'Set up intentd to start at logon and start it now? [Y/n]'
         $serviceMode = if ($reply -match '^[nN]') { 'no' } else { 'yes' }
+    } elseif ($installMode -eq 'node' -or ($installMode -eq 'orchestrator' -and -not $existingInstall)) {
+        $serviceMode = 'yes'
     } else {
         $serviceMode = 'skip'
     }
@@ -587,14 +684,146 @@ if ($serviceMode -eq 'yes') {
             Write-Warning "install.ps1: could not set agents.resumeInterruptedOnStart=$autoResume - set it later with: intentd settings agents.resumeInterruptedOnStart $autoResume"
         }
     }
+    # >>> BEGIN daemon-mode-apply (extracted verbatim and executed by
+    # crates/intentd-sitter/tests/install_ps1_daemon_mode.rs against a fake
+    # $dest; keep this block free
+    # of anything beyond $dest, $verdict, $installMode, $installModeExplicit,
+    # $interactive, $pair and $existingInstall)
+    # Node: daemon.mode node and the tunnel on, a restart (the mode applies at
+    # the next start; on Windows `intentd restart` waits for the replacement),
+    # then the normal pairing flow, which prints the QR code and the link.
+    # Orchestrator: daemon.mode orchestrator and a restart, on a fresh install
+    # only. A re-install never switches to or from orchestrator mode: it warns
+    # and keeps the current mode. An explicit full answer switches a node
+    # back; the unasked default writes nothing. Failures are warnings naming the commands to
+    # finish by hand.
+    # Read the whole output: Select-Object -First would stop the native
+    # command early and leave $LASTEXITCODE meaningless.
+    function Get-SavedDaemonMode {
+        $text = (& $dest settings daemon.mode 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and $text -match '=\s*"?([a-z]+)') { return $Matches[1] }
+        return ''
+    }
+    function Write-ModeKept([string]$Current, [string]$Wanted) {
+        $keptAs = switch ($Current) {
+            'regular' { 'a full install' }
+            'node' { 'a node' }
+            'orchestrator' { 'an orchestrator' }
+            default { if ($Current) { $Current } else { 'another mode' } }
+        }
+        $hint = if ($Wanted -eq 'orchestrator') { ' To use orchestrator mode, install on a fresh machine and open your repos there.' } else { '' }
+        Write-Warning "install.ps1: This computer is already set up as $keptAs; the mode can't be changed by re-installing.$hint"
+    }
+    $nodeSetupHint = "`nTo finish setting up this computer as a node, once the daemon is running:`n  intentd settings daemon.mode node`n  intentd settings server.tunnel.enabled true`n  intentd restart`n  intentd pair --node --tunnel"
+    if ($installMode -eq 'node' -and $verdict -ne 'up') {
+        Write-Warning "install.ps1: node setup did not run because the daemon is not up yet.$nodeSetupHint"
+    } elseif ($installMode -eq 'node' -and (Get-SavedDaemonMode) -eq 'orchestrator') {
+        Write-ModeKept 'orchestrator' 'node'
+    } elseif ($installMode -eq 'node') {
+        & $dest settings daemon.mode node *> $null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "install.ps1: could not set daemon.mode=node$nodeSetupHint"
+        } else {
+            & $dest settings server.tunnel.enabled true *> $null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning 'install.ps1: could not turn the Tailcat tunnel on - pairing will offer it'
+            }
+            Write-Host 'install.ps1: restarting the daemon in node mode...'
+            & $dest restart *> $null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "install.ps1: the daemon did not come back in node mode - check it with: intentd status$nodeSetupHint"
+            } else {
+                Write-Host 'install.ps1: node mode on - pair this computer with the Intent that will run agents here'
+                if ($interactive) { & $dest pair --node --tunnel } else { & $dest pair --node --tunnel --yes }
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning 'install.ps1: pairing did not finish - run it again with: intentd pair --node --tunnel'
+                }
+            }
+        }
+    } elseif ($installMode -eq 'orchestrator' -and $verdict -ne 'up') {
+        if (-not $existingInstall) {
+            Write-Warning 'install.ps1: orchestrator setup did not run because the daemon is not up yet - once it is: intentd settings daemon.mode orchestrator; intentd restart'
+        }
+    } elseif ($installMode -eq 'orchestrator') {
+        $savedMode = Get-SavedDaemonMode
+        if ($savedMode -ne 'orchestrator' -and $existingInstall) {
+            Write-ModeKept $savedMode 'orchestrator'
+        } elseif ($savedMode -ne 'orchestrator') {
+            & $dest settings daemon.mode orchestrator *> $null
+            $switched = $LASTEXITCODE -eq 0
+            if ($switched) {
+                & $dest restart *> $null
+                $switched = $LASTEXITCODE -eq 0
+            }
+            if ($switched) {
+                Write-Host 'install.ps1: orchestrator mode on - add the machines that will run its agents in Settings > Machines'
+            } else {
+                Write-Warning "install.ps1: the daemon did not come back in orchestrator mode - check it with: intentd status`nTo finish by hand: intentd settings daemon.mode orchestrator; intentd restart"
+            }
+        }
+    } elseif ($installModeExplicit -and $verdict -eq 'up') {
+        $savedMode = Get-SavedDaemonMode
+        if ($savedMode -eq 'orchestrator') {
+            Write-ModeKept 'orchestrator' 'full'
+        } elseif ($savedMode -eq 'node') {
+            & $dest settings daemon.mode regular *> $null
+            $switched = $LASTEXITCODE -eq 0
+            if ($switched) {
+                & $dest restart *> $null
+                $switched = $LASTEXITCODE -eq 0
+            }
+            if ($switched) {
+                Write-Host 'install.ps1: this computer runs Intent again (daemon.mode = regular)'
+            } else {
+                Write-Warning 'install.ps1: could not switch this computer back from node mode - run: intentd settings daemon.mode regular; intentd restart'
+            }
+        }
+    }
+    # The pair option (full and orchestrator installs): pair through the
+    # tunnel, unattended.
+    if ($pair -and $installMode -ne 'node' -and $verdict -eq 'up') {
+        Write-Host 'install.ps1: pairing - the link below adds this computer to the Intent desktop app'
+        & $dest pair --yes --tunnel
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'install.ps1: pairing did not finish - run it again with: intentd pair --tunnel'
+        }
+    }
+    # <<< END daemon-mode-apply
     Write-Host "install.ps1: manage the service with: Get-ScheduledTask/Start-ScheduledTask/Stop-ScheduledTask/Unregister-ScheduledTask -TaskName $taskName"
-    Write-Host 'install.ps1: connecting from another machine (desktop/mobile app)? Run: intentd pair'
+    if ($installMode -ne 'node' -and -not $pair) {
+        Write-Host 'install.ps1: connecting from another machine (desktop/mobile app)? Run: intentd pair'
+    }
 } else {
+    if ($pair -and $installMode -ne 'node') {
+        Write-Warning 'install.ps1: pairing needs the service, so it did not run - once the daemon is running: intentd pair --tunnel'
+    }
     if ($serviceMode -eq 'skip') {
         Write-Host 'install.ps1: skipping service setup (non-interactive session). To set it up, re-run with $env:INTENTD_INSTALL_SERVICE = ''1'''
     }
     Write-Host ''
-    Write-Host 'Next steps:'
-    Write-Host '  intentd serve   # start the daemon (downloads the real daemon on first run)'
-    Write-Host '  intentd pair    # once the daemon is running (another terminal): pairing info for remote clients (desktop/mobile app)'
+    if ($installMode -eq 'orchestrator' -and $existingInstall) {
+        Write-Warning "install.ps1: This computer already has Intent installed; the mode can't be changed by re-installing. To use orchestrator mode, install on a fresh machine and open your repos there."
+        Write-Host 'Next steps:'
+        Write-Host '  intentd serve   # start the daemon (downloads the real daemon on first run)'
+        Write-Host '  intentd pair    # once the daemon is running (another terminal): pairing info for remote clients (desktop/mobile app)'
+    } elseif ($installMode -eq 'orchestrator') {
+        Write-Host 'Next steps for an orchestrator:'
+        Write-Host '  intentd serve --orchestrator   # start the daemon in orchestrator mode in the foreground'
+        Write-Host '  intentd pair    # once the daemon is running (another terminal): pairing info for the desktop app'
+        Write-Host ''
+        Write-Host 'To keep orchestrator mode across restarts, set it once the daemon runs:'
+        Write-Host '  intentd settings daemon.mode orchestrator'
+    } elseif ($installMode -eq 'node') {
+        Write-Host 'Next steps for a node:'
+        Write-Host '  intentd serve --node    # start the daemon in node mode in the foreground'
+        Write-Host '  intentd pair --node --tunnel   # in another terminal: the QR code and intent://node link for the other Intent'
+        Write-Host ''
+        Write-Host 'To keep node mode across restarts, set it once the daemon runs:'
+        Write-Host '  intentd settings daemon.mode node'
+        Write-Host 'Or re-run this installer with $env:INTENTD_INSTALL_SERVICE = ''1'' and $env:INTENTD_DAEMON_MODE = ''node''.'
+    } else {
+        Write-Host 'Next steps:'
+        Write-Host '  intentd serve   # start the daemon (downloads the real daemon on first run)'
+        Write-Host '  intentd pair    # once the daemon is running (another terminal): pairing info for remote clients (desktop/mobile app)'
+    }
 }

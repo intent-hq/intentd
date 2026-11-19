@@ -15,7 +15,9 @@ use intent_core::{Error, Result};
 use intent_store::Store;
 use serde_json::{json, Map, Value};
 
+use crate::prompt_sections::{AssembledPrompt, LayerTag};
 use crate::rtk;
+use intent_core::prompt_breakdown::ControlHintKind;
 
 /// Settings-store key the per-rule-type user overrides persist under (§9.12).
 const END_USER_RULES_KEY: &str = "endUserRules";
@@ -152,49 +154,178 @@ fn list_workspace_rule_files(workspace_path: &Path) -> Vec<WorkspaceRuleFile> {
     out
 }
 
-/// Resolve the single live workspace rule source for prompt injection — the
-/// first match in `rules-loader.ts` precedence (custom `--rules` path then
-/// `CLAUDE.md` / `AGENTS.md` / `.intent/guidelines.md` / `.augment/guidelines.md`),
-/// else every `.md` under `.intent/rules/` and `.augment/rules/` joined.
-/// Returns `(content, source)` or `None`.
-fn load_workspace_rules(
-    workspace_path: &Path,
-    custom_rules_path: Option<&Path>,
-) -> Option<(String, String)> {
-    if let Some(custom) = custom_rules_path {
-        if let Ok(content) = std::fs::read_to_string(custom) {
-            return Some((content, custom.to_string_lossy().into_owned()));
+/// The repo rules a harness gives an agent: the text injected as user
+/// rules, and what happens to each workspace rule file (for the prompt
+/// breakdown).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RepoRules {
+    /// The injected text and its source; `None` injects none.
+    pub injected: Option<(String, String)>,
+    /// Every workspace rule file found, in precedence order.
+    pub files: Vec<RepoRuleFile>,
+}
+
+/// One workspace rule file and how the agent gets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RepoRuleFile {
+    /// Path relative to the workspace, e.g. `AGENTS.md`.
+    pub source: String,
+    /// File size in bytes.
+    pub bytes: usize,
+    /// File length in UTF-16 code units, the breakdown's `chars`.
+    pub chars: u64,
+    pub loading: RuleLoading,
+}
+
+/// How an agent gets a workspace rule file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleLoading {
+    /// Intent injects it into the system prompt.
+    Injected,
+    /// The provider loads it by itself (its display name), so Intent does
+    /// not inject it.
+    LoadedNatively(&'static str),
+    /// A lower-precedence file: neither Intent nor the provider loads it.
+    NotLoaded,
+}
+
+impl RuleLoading {
+    /// The breakdown wording, e.g. "loaded natively by Claude Code".
+    #[must_use]
+    pub(crate) fn describe(self) -> String {
+        match self {
+            Self::Injected => "injected".to_owned(),
+            Self::LoadedNatively(provider) => format!("loaded natively by {provider}"),
+            Self::NotLoaded => "not loaded".to_owned(),
         }
     }
-    let files = list_workspace_rule_files(workspace_path);
-    // First single-file match (CLAUDE.md/AGENTS.md/.intent or .augment guidelines) wins.
-    for f in &files {
-        if !f.source.starts_with(".intent/rules/") && !f.source.starts_with(".augment/rules/") {
-            return Some((f.content.clone(), f.path.clone()));
-        }
+}
+
+/// Which rule files the `rules-loader.ts` precedence picks: the first
+/// single file (`CLAUDE.md` / `AGENTS.md` / `.intent` or `.augment`
+/// guidelines), else every `.md` under `.intent/rules/` and
+/// `.augment/rules/`.
+enum RuleSelection {
+    Single(usize),
+    Joined(Vec<usize>),
+    None,
+}
+
+fn is_rules_dir_file(f: &WorkspaceRuleFile) -> bool {
+    f.source.starts_with(".intent/rules/") || f.source.starts_with(".augment/rules/")
+}
+
+fn select_rule_files(files: &[WorkspaceRuleFile]) -> RuleSelection {
+    if let Some(i) = files.iter().position(|f| !is_rules_dir_file(f)) {
+        return RuleSelection::Single(i);
     }
-    // Otherwise concatenate every `.intent/rules/*.md` and `.augment/rules/*.md` body.
-    let parts: Vec<String> = files
-        .iter()
-        .filter(|f| {
-            f.source.starts_with(".intent/rules/") || f.source.starts_with(".augment/rules/")
-        })
-        .map(|f| strip_frontmatter(&f.content).to_string())
+    let joined: Vec<usize> = (0..files.len())
+        .filter(|&i| is_rules_dir_file(&files[i]))
         .collect();
-    if parts.is_empty() {
-        None
+    if joined.is_empty() {
+        RuleSelection::None
     } else {
-        // Report the dir that actually contributed content; prefer .intent/rules
-        // when both tiers contributed.
-        let dir = if files.iter().any(|f| f.source.starts_with(".intent/rules/")) {
-            workspace_path.join(".intent").join("rules")
-        } else {
-            workspace_path.join(".augment").join("rules")
-        };
-        Some((
-            parts.join("\n\n---\n\n"),
-            dir.to_string_lossy().into_owned(),
-        ))
+        RuleSelection::Joined(joined)
+    }
+}
+
+/// The injected `(content, source)` for `selection`.
+fn render_rule_selection(
+    workspace_path: &Path,
+    files: &[WorkspaceRuleFile],
+    selection: &RuleSelection,
+) -> Option<(String, String)> {
+    match selection {
+        RuleSelection::Single(i) => Some((files[*i].content.clone(), files[*i].path.clone())),
+        RuleSelection::Joined(indices) => {
+            let parts: Vec<String> = indices
+                .iter()
+                .map(|&i| strip_frontmatter(&files[i].content).to_string())
+                .collect();
+            // Report the dir that actually contributed content; prefer .intent/rules
+            // when both tiers contributed.
+            let dir = if files.iter().any(|f| f.source.starts_with(".intent/rules/")) {
+                workspace_path.join(".intent").join("rules")
+            } else {
+                workspace_path.join(".augment").join("rules")
+            };
+            Some((
+                parts.join("\n\n---\n\n"),
+                dir.to_string_lossy().into_owned(),
+            ))
+        }
+        RuleSelection::None => None,
+    }
+}
+
+fn is_selected(selection: &RuleSelection, i: usize) -> bool {
+    match selection {
+        RuleSelection::Single(s) => *s == i,
+        RuleSelection::Joined(indices) => indices.contains(&i),
+        RuleSelection::None => false,
+    }
+}
+
+/// The repo-rule policy of harness 1.0 through 3.9: the first live rule
+/// source, injected whatever the provider loads itself.
+pub(crate) fn workspace_rules_v1(inputs: &crate::harness::RepoRulesInputs<'_>) -> RepoRules {
+    let files = list_workspace_rule_files(inputs.workspace_path);
+    let selection = select_rule_files(&files);
+    RepoRules {
+        injected: render_rule_selection(inputs.workspace_path, &files, &selection),
+        files: files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| RepoRuleFile {
+                source: f.source.clone(),
+                bytes: f.content.len(),
+                chars: intent_core::prompt_breakdown::utf16_len(&f.content),
+                loading: if is_selected(&selection, i) {
+                    RuleLoading::Injected
+                } else {
+                    RuleLoading::NotLoaded
+                },
+            })
+            .collect(),
+    }
+}
+
+/// The repo-rule policy of harness 3.10: [`workspace_rules_v1`]'s pick,
+/// except that a picked file the executing provider loads by itself
+/// ([`crate::native_rules::native_loader`]) is not injected. Skipping it
+/// does not promote the next file: that one was not injected before either.
+pub(crate) fn workspace_rules_native_aware(
+    inputs: &crate::harness::RepoRulesInputs<'_>,
+) -> RepoRules {
+    let path = inputs.workspace_path;
+    let files = list_workspace_rule_files(path);
+    let selection = select_rule_files(&files);
+    let native: Vec<Option<&'static str>> = files
+        .iter()
+        .map(|f| crate::native_rules::native_loader(&f.source, path, inputs.executor))
+        .collect();
+    let injected = match selection {
+        RuleSelection::Single(i) if native[i].is_some() => None,
+        _ => render_rule_selection(path, &files, &selection),
+    };
+    RepoRules {
+        files: files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| RepoRuleFile {
+                source: f.source.clone(),
+                bytes: f.content.len(),
+                chars: intent_core::prompt_breakdown::utf16_len(&f.content),
+                loading: match native[i] {
+                    Some(provider) => RuleLoading::LoadedNatively(provider),
+                    None if injected.is_some() && is_selected(&selection, i) => {
+                        RuleLoading::Injected
+                    }
+                    None => RuleLoading::NotLoaded,
+                },
+            })
+            .collect(),
+        injected,
     }
 }
 
@@ -237,7 +368,8 @@ fn enabled_override(overrides: &Map<String, Value>, rule_type: &str) -> Option<S
 ///
 /// PARITY NOTE: [`crate::agent_manager`]'s `DEFAULT_AGENT_TYPE = "interactive"`
 /// is an unknown instruction id, so tier 3 composes `common + workspace +
-/// workspace` via the reference's `fallbackToWorkspace` path. The FE file-watch
+/// workspace` via the reference's `fallbackToWorkspace` path (harness < 3.3;
+/// 3.3+ composes `common + workspace`, intent-hq/intent#5835). The FE file-watch
 /// cache-invalidation around the workspace file is intentionally not ported — the
 /// daemon re-resolves per spawn, so the file is always read fresh.
 ///
@@ -245,7 +377,7 @@ fn enabled_override(overrides: &Map<String, Value>, rule_type: &str) -> Option<S
 /// bodies only; tier 1/2 user-supplied content is never filtered.
 ///
 /// Latest-bound convenience form kept for unit tests; prompt assembly
-/// resolves the session's pinned set via [`get_specialization_rules_for`].
+/// resolves the session's pinned set via [`get_specialization_rules_sourced`].
 #[cfg(test)]
 pub(crate) async fn get_specialization_rules(
     store: &Store,
@@ -253,31 +385,65 @@ pub(crate) async fn get_specialization_rules(
     agent_type: &str,
     agent_features: &intent_core::settings_file::AgentFeaturesSettings,
 ) -> String {
-    get_specialization_rules_for(
+    get_specialization_rules_sourced(
         crate::harness::latest_entry().doctrine.instructions,
         store,
         workspace_path,
         agent_type,
         agent_features,
+        false,
     )
     .await
+    .0
+}
+
+/// Which tier of [`get_specialization_rules_sourced`] supplied the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecializationSource {
+    /// The user's settings override.
+    SettingsOverride,
+    /// `<ws>/.intent/agent-rules/{agent_type}.md`.
+    WorkspaceFile,
+    /// Intent's bundled instructions.
+    Bundled,
+}
+
+impl SpecializationSource {
+    fn layer_tag(self) -> LayerTag {
+        match self {
+            Self::SettingsOverride => {
+                LayerTag::user("agent-rules-override", "Agent instructions override")
+            }
+            Self::WorkspaceFile => LayerTag::user("agent-rules-file", "Agent instructions file")
+                .hint(
+                    ControlHintKind::EditRepoRules,
+                    "Includes .intent/agent-rules",
+                ),
+            Self::Bundled => LayerTag::intent("doctrine", "Intent instructions"),
+        }
+    }
 }
 
 /// [`get_specialization_rules`] with an explicit tier-3 instruction set —
 /// the SESSION's pinned doctrine when called from [`assemble_system_prompt`]
 /// (H2): tier 1/2 user-supplied content is unversioned, only the bundled
-/// built-in comes from `set`.
-pub(crate) async fn get_specialization_rules_for(
+/// built-in comes from `set`. `plain_folder` (from
+/// [`crate::instructions::plain_folder_gated`]) swaps the bundled git and
+/// forge guidance for the plain-folder note.
+///
+/// Returns the text with the tier that supplied it.
+pub(crate) async fn get_specialization_rules_sourced(
     set: &'static crate::instructions::InstructionSet,
     store: &Store,
     workspace_path: Option<&Path>,
     agent_type: &str,
     agent_features: &intent_core::settings_file::AgentFeaturesSettings,
-) -> String {
+    plain_folder: bool,
+) -> (String, SpecializationSource) {
     // 1. User-settings override (highest precedence — settings win over file/bundled).
     let overrides = read_overrides(store).await;
     if let Some(c) = enabled_override(&overrides, agent_type) {
-        return c;
+        return (c, SpecializationSource::SettingsOverride);
     }
     // 2. Workspace file `<ws>/.intent/agent-rules/{agent_type}.md` (non-empty wins).
     if let Some(path) = workspace_path {
@@ -287,13 +453,21 @@ pub(crate) async fn get_specialization_rules_for(
             .join(format!("{agent_type}.md"));
         if let Ok(content) = std::fs::read_to_string(&file) {
             if !content.trim().is_empty() {
-                return content;
+                return (content, SpecializationSource::WorkspaceFile);
             }
         }
     }
     // 3. Bundled built-in (composed with common/workspace per the reference),
     // from the caller's pinned instruction set.
-    crate::instructions::get_instruction_with_common_for(set, agent_type, agent_features)
+    (
+        crate::instructions::get_instruction_with_common_in(
+            set,
+            agent_type,
+            agent_features,
+            plain_folder,
+        ),
+        SpecializationSource::Bundled,
+    )
 }
 
 /// Specialist inputs for the spawn-prompt injection (PP-1, reference
@@ -310,66 +484,6 @@ pub(crate) struct SpecialistPromptInjection {
     pub behavior_prompt: Option<String>,
     pub specialist_name: Option<String>,
     pub role_reminder: Option<String>,
-}
-
-/// Build the mode-dependent isolation hint for Task 6 (`CoW` agent sandboxes).
-/// Returns `Some(hint)` when the agent's isolation mode and specialist warrant
-/// a context block, `None` otherwise. The hint selection keys off the agent's
-/// actual effective isolation (`session.sandbox_path` presence) and workspace mode,
-/// not just the workspace cowIsolation setting, so it reflects what the agent is
-/// actually running under.
-///
-/// Hint matrix (per spec line 104-110):
-/// - Sandboxed implementor (`session.sandbox_path` present + specialist="implementor"):
-///   isolation context block with sandbox path, branch, base commit, caches-warm
-///   notice, branch-switching warning, and conflict-bounce resolution instructions.
-/// - Coordinator in CoW-enabled workspace (specialist="spec-writer" + workspace
-///   direct-mode + `cow_supported=true`): parallel delegation safety guidance.
-/// - All other modes: no hint (worktree-mode unchanged, shared-mode direct unchanged).
-pub(crate) fn build_isolation_hint(
-    workspace: Option<&intent_core::Workspace>,
-    agent_session: Option<&intent_core::AgentSession>,
-    specialist: Option<&SpecialistPromptInjection>,
-) -> Option<String> {
-    // Determine if this agent is a sandboxed implementor
-    let is_sandboxed = agent_session
-        .and_then(|s| s.sandbox_path.as_ref())
-        .is_some();
-
-    let specialist_name = specialist
-        .and_then(|s| s.specialist_name.as_deref())
-        .unwrap_or("");
-
-    // The session's pinned harness owns the hint wording (H2); session-less
-    // calls resolve to the latest.
-    let harness = session_harness_entry(agent_session).harness;
-
-    // Case 1: Sandboxed implementor — inject isolation context
-    if is_sandboxed && specialist_name.eq_ignore_ascii_case("implementor") {
-        let session = agent_session?;
-        let sandbox_path = session.sandbox_path.as_deref().unwrap_or("<sandbox-path>");
-        let sandbox_branch = session.sandbox_branch.as_deref().unwrap_or("sb/<id>");
-        return Some(harness.sandboxed_implementor_hint(sandbox_path, sandbox_branch));
-    }
-
-    // Case 2: Coordinator in CoW-enabled direct-mode workspace
-    // "spec-writer" is the coordinator specialist (per SPECIALISTS constant in FE)
-    if specialist_name.eq_ignore_ascii_case("coordinator")
-        || specialist_name.eq_ignore_ascii_case("spec-writer")
-    {
-        if let Some(ws) = workspace {
-            // Direct mode: skip_worktree=true OR worktree_path=None
-            let is_direct_mode = ws.skip_worktree || ws.worktree_path.is_none();
-            let cow_supported = ws.cow_supported.unwrap_or(false);
-
-            if is_direct_mode && cow_supported {
-                return Some(harness.coordinator_cow_hint());
-            }
-        }
-    }
-
-    // Case 3: Worktree mode or shared-mode direct — no hint (behavior unchanged)
-    None
 }
 
 /// Format the RTK instruction line for the given usable subcommands. Wording
@@ -410,6 +524,25 @@ async fn build_rtk_instruction(
     Some(rtk_instruction_line(harness, &status.subcommands))
 }
 
+/// The section tag of [`with_provider_prompt_note`]'s note.
+pub(crate) fn provider_note_tag() -> LayerTag {
+    LayerTag::intent("provider-note", "Provider note")
+}
+
+/// Append the provider's prompt-only note
+/// ([`intent_providers::ProviderConfig::system_prompt_note`]; Cursor's
+/// native-subagent restriction) to an assembled prompt. Other providers'
+/// prompts are returned unchanged.
+pub(crate) fn with_provider_prompt_note(
+    prompt: String,
+    provider: &intent_providers::ProviderConfig,
+) -> String {
+    match provider.system_prompt_note {
+        Some(note) => format!("{}\n\n{note}", prompt.trim_end()),
+        None => prompt,
+    }
+}
+
 /// Assemble the effective system prompt (the **internal** injection pipeline,
 /// §18.1) in documented precedence: base-system-prompt override →
 /// specialization rules (the 3-tier resolver: agent-type override → workspace
@@ -432,7 +565,7 @@ async fn build_rtk_instruction(
 /// snapshot resolved by the caller via `session_agent_features`, falling back
 /// to live settings only for legacy NULL-snapshot rows) gates
 /// feature-specific prompt sections: the bundled specialization bodies via
-/// [`get_specialization_rules_for`], and the `## Asking the User Questions`
+/// [`get_specialization_rules_sourced`], and the `## Asking the User Questions`
 /// footer block (`structuredQuestions`). With all defaults on the assembled
 /// prompt is byte-identical to the ungated one.
 ///
@@ -449,6 +582,9 @@ async fn build_rtk_instruction(
 /// the prompt under [`intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING`] (the
 /// section the compact header points at). `None` — every non-flagged
 /// provider — leaves the prompt byte-identical to before.
+///
+/// Test form: the spawn path calls [`assemble_system_prompt_sections`].
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn assemble_system_prompt(
     store: &Store,
@@ -463,6 +599,161 @@ pub(crate) async fn assemble_system_prompt(
     agent_session: Option<&intent_core::AgentSession>,
     workspace_api_docs: Option<&str>,
 ) -> Option<String> {
+    assemble_system_prompt_layers(
+        store,
+        workspace_path,
+        agent_type,
+        specialist,
+        is_sub_agent,
+        auto_commit_enabled,
+        rtk_enabled,
+        agent_features,
+        workspace,
+        agent_session,
+        workspace_api_docs,
+        Some(&crate::skill_catalog::SkillEnvironment::new(
+            agent_type, None,
+        )),
+        None,
+    )
+    .await
+    .map(|assembled| assembled.prompt)
+}
+
+/// [`assemble_system_prompt_sections`] without the sections: the prompt
+/// text alone, for tests that do not check the breakdown.
+#[cfg(test)]
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn assemble_agent_system_prompt(
+    store: &Store,
+    workspace_path: Option<&Path>,
+    agent_type: &str,
+    specialist: Option<&SpecialistPromptInjection>,
+    is_sub_agent: bool,
+    auto_commit_enabled: bool,
+    rtk_enabled: bool,
+    agent_features: &intent_core::settings_file::AgentFeaturesSettings,
+    workspace: Option<&intent_core::Workspace>,
+    agent_session: Option<&intent_core::AgentSession>,
+    workspace_api_docs: Option<&str>,
+    skills_environment: &crate::skill_catalog::SkillEnvironment,
+    rule_executor: Option<&crate::native_rules::RuleExecutor>,
+) -> Option<String> {
+    assemble_system_prompt_sections(
+        store,
+        workspace_path,
+        agent_type,
+        specialist,
+        is_sub_agent,
+        auto_commit_enabled,
+        rtk_enabled,
+        agent_features,
+        workspace,
+        agent_session,
+        workspace_api_docs,
+        skills_environment,
+        rule_executor,
+    )
+    .await
+    .map(|assembled| assembled.prompt)
+}
+
+/// [`assemble_system_prompt`] for a local agent spawn, with the prompt's
+/// measured sections for the `promptBreakdown` the spawn path records.
+/// `rule_executor` says what runs the agent, so the session's harness can
+/// skip rule files the provider loads by itself ([`crate::native_rules`]);
+/// the skills block is built for `skills_environment`.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn assemble_system_prompt_sections(
+    store: &Store,
+    workspace_path: Option<&Path>,
+    agent_type: &str,
+    specialist: Option<&SpecialistPromptInjection>,
+    is_sub_agent: bool,
+    auto_commit_enabled: bool,
+    rtk_enabled: bool,
+    agent_features: &intent_core::settings_file::AgentFeaturesSettings,
+    workspace: Option<&intent_core::Workspace>,
+    agent_session: Option<&intent_core::AgentSession>,
+    workspace_api_docs: Option<&str>,
+    skills_environment: &crate::skill_catalog::SkillEnvironment,
+    rule_executor: Option<&crate::native_rules::RuleExecutor>,
+) -> Option<AssembledPrompt> {
+    assemble_system_prompt_layers(
+        store,
+        workspace_path,
+        agent_type,
+        specialist,
+        is_sub_agent,
+        auto_commit_enabled,
+        rtk_enabled,
+        agent_features,
+        workspace,
+        agent_session,
+        workspace_api_docs,
+        Some(skills_environment),
+        rule_executor,
+    )
+    .await
+}
+
+/// [`assemble_system_prompt`] for an agent that runs on another machine:
+/// the same layers without the skills catalog, whose paths are on this
+/// host and cannot be read there. The machine reports no CLI version, so
+/// every rule file stays injected ([`crate::native_rules::RuleExecutor::remote`]).
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn assemble_remote_system_prompt(
+    store: &Store,
+    workspace_path: Option<&Path>,
+    agent_type: &str,
+    specialist: Option<&SpecialistPromptInjection>,
+    is_sub_agent: bool,
+    auto_commit_enabled: bool,
+    rtk_enabled: bool,
+    agent_features: &intent_core::settings_file::AgentFeaturesSettings,
+    workspace: Option<&intent_core::Workspace>,
+    agent_session: Option<&intent_core::AgentSession>,
+    workspace_api_docs: Option<&str>,
+) -> Option<AssembledPrompt> {
+    let remote = agent_session
+        .and_then(|s| s.provider.as_deref())
+        .map(|p| crate::native_rules::RuleExecutor::remote(intent_providers::base_provider_id(p)));
+    assemble_system_prompt_layers(
+        store,
+        workspace_path,
+        agent_type,
+        specialist,
+        is_sub_agent,
+        auto_commit_enabled,
+        rtk_enabled,
+        agent_features,
+        workspace,
+        agent_session,
+        workspace_api_docs,
+        None,
+        remote.as_ref(),
+    )
+    .await
+}
+
+/// `skills` is the environment the skills block is built for; `None` adds
+/// no skills block.
+#[expect(clippy::too_many_arguments)]
+async fn assemble_system_prompt_layers(
+    store: &Store,
+    workspace_path: Option<&Path>,
+    agent_type: &str,
+    specialist: Option<&SpecialistPromptInjection>,
+    is_sub_agent: bool,
+    auto_commit_enabled: bool,
+    rtk_enabled: bool,
+    agent_features: &intent_core::settings_file::AgentFeaturesSettings,
+    workspace: Option<&intent_core::Workspace>,
+    agent_session: Option<&intent_core::AgentSession>,
+    workspace_api_docs: Option<&str>,
+    skills: Option<&crate::skill_catalog::SkillEnvironment>,
+    rule_executor: Option<&crate::native_rules::RuleExecutor>,
+) -> Option<AssembledPrompt> {
     // The session's pinned harness + doctrine (H2): a stamped session keeps
     // assembling the exact version it was created with; session-less calls
     // (previews, background one-shots) resolve to the latest.
@@ -473,32 +764,55 @@ pub(crate) async fn assemble_system_prompt(
         .or_else(|| workspace.map(|workspace| &workspace.id))
         .filter(|id| id.is_chief())
         .and(entry.doctrine.instructions.assistant);
+    // Plain-folder workspaces (§5.1) get no git, forge or PR guidance: the
+    // bundled common sections and the commit policy are replaced by the
+    // plain-folder note (latest harness only).
+    let plain_folder =
+        crate::instructions::plain_folder_gated(entry.doctrine.instructions, workspace);
     let overrides = read_overrides(store).await;
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<(LayerTag, String)> = Vec::new();
+    let mut hidden_skills = Vec::new();
+    let mut provider_sections = Vec::new();
     if let Some(c) = enabled_override(&overrides, "base-system-prompt") {
-        parts.push(c);
+        parts.push((LayerTag::user("base-override", "Base prompt override"), c));
     }
     if let Some(instructions) = assistant {
-        parts.push(instructions.to_string());
+        parts.push((
+            LayerTag::intent("assistant-instructions", "Assistant instructions"),
+            instructions.to_string(),
+        ));
     } else {
-        let specialization = get_specialization_rules_for(
+        let (specialization, source) = get_specialization_rules_sourced(
             entry.doctrine.instructions,
             store,
             workspace_path,
             agent_type,
             agent_features,
+            plain_folder,
         )
         .await;
         if !specialization.trim().is_empty() {
-            parts.push(specialization);
+            parts.push((source.layer_tag(), specialization));
         }
         if let Some(c) = enabled_override(&overrides, "workspace") {
-            parts.push(c);
+            parts.push((
+                LayerTag::user("workspace-override", "Workspace prompt override"),
+                c,
+            ));
         }
         if let Some(path) = workspace_path {
-            if let Some((content, source)) = load_workspace_rules(path, None) {
+            let rules = crate::harness::RepoRulesInputs {
+                workspace_path: path,
+                executor: rule_executor,
+            };
+            let repo_rules = (entry.context.repo_rules)(&rules);
+            provider_sections = native_repo_rule_sections(&repo_rules.files);
+            if let Some((content, source)) = repo_rules.injected {
                 if !content.trim().is_empty() {
-                    parts.push(harness.user_rules_wrapper(&content, &source));
+                    parts.push((
+                        repo_rules_tag(&source, path),
+                        harness.user_rules_wrapper(&content, &source),
+                    ));
                 }
             }
         }
@@ -510,7 +824,13 @@ pub(crate) async fn assemble_system_prompt(
                 if let Some(instructions) = repo_config.instructions {
                     if !instructions.trim().is_empty() {
                         let source = format!("{}/.intent/config.json", repo_path.display());
-                        parts.push(harness.user_rules_wrapper(&instructions, &source));
+                        parts.push((
+                            LayerTag::user("repo-config", "Repo config instructions").hint(
+                                ControlHintKind::EditRepoRules,
+                                "Includes .intent/config.json",
+                            ),
+                            harness.user_rules_wrapper(&instructions, &source),
+                        ));
                     }
                 }
             }
@@ -520,7 +840,7 @@ pub(crate) async fn assemble_system_prompt(
         // harness). Placed after workspace-rules, before skills / isolation hint /
         // specialist role.
         if let Some(rtk_instruction) = build_rtk_instruction(harness, rtk_enabled).await {
-            parts.push(rtk_instruction);
+            parts.push((LayerTag::intent("rtk", "RTK command hint"), rtk_instruction));
         }
     }
     // Skills catalog layer (reference layer 4.7: after specialization rules, user
@@ -528,16 +848,23 @@ pub(crate) async fn assemble_system_prompt(
     // workspace path is available, discover and inject the skills catalog. Empty
     // catalog ⇒ no layer appended. Discovery failures degrade gracefully (log
     // warn, omit layer) — never fail prompt assembly.
-    if let Some(ws) = workspace {
+    if let (Some(ws), Some(environment)) = (workspace, skills) {
         if let Some(repo_path) = crate::git_ops::worktree_path(ws) {
-            match crate::skills::format_skills_catalog_for_prompt(&repo_path.to_string_lossy())
-                .await
-            {
+            let skills =
+                crate::skills::discover_skills_for_prompt(&repo_path.to_string_lossy()).await;
+            match (entry.context.skills_block)(&crate::harness::SkillsBlockInputs {
+                skills: &skills,
+                environment,
+            }) {
                 catalog if !catalog.trim().is_empty() => {
-                    parts.push(catalog);
+                    parts.push((LayerTag::user("skills", "Skills"), catalog));
                 }
                 _ => {}
             }
+            hidden_skills = (entry.context.hidden_skills)(&crate::harness::SkillsBlockInputs {
+                skills: &skills,
+                environment,
+            });
         }
     }
     // Workspace API reference layer (truncating providers only): the
@@ -545,20 +872,23 @@ pub(crate) async fn assemble_system_prompt(
     // description points at. Placed with the other reference material —
     // after skills, before isolation hint / specialist role.
     if let Some(docs) = workspace_api_docs.map(str::trim).filter(|d| !d.is_empty()) {
-        parts.push(format!(
-            "{}\n\nThe `workspace_api` (ws.*) API reference: every method's signature with \
-             a one-line summary. The MCP tool description you see is a compact index of the \
-             same surface; call ws.help(\"<namespace>\") for one namespace's full docs.\n\n{docs}",
-            intent_acp::WORKSPACE_API_SYSTEM_PROMPT_HEADING
+        parts.push((
+            LayerTag::intent("ws-reference", "Workspace API reference"),
+            entry.context.workspace_api.prompt_section(docs),
         ));
     }
-    // Mode-dependent isolation hints (Task 6): inject context about CoW
-    // sandboxing for implementors and parallel delegation safety for coordinators
-    // when appropriate, before the specialist role section so the specialist
-    // behavior prompt can reference them.
-    if assistant.is_none() {
-        if let Some(hint) = build_isolation_hint(workspace, agent_session, specialist) {
-            parts.push(hint);
+    // A backend sub-agent of a remote agent: where its parent's work is.
+    if let Some(session) = agent_session {
+        if let Some(work) =
+            intent_core::remote_launch::BackendParentWork::from_metadata(session.metadata.as_ref())
+        {
+            parts.push((
+                LayerTag::intent("parent-work", "Parent's work"),
+                format!(
+                    "## Parent's work\n\n{}",
+                    work.notice(session.workspace_id.as_str())
+                ),
+            ));
         }
     }
     // Specialist role section (reference layer 4.8: after specialization
@@ -568,14 +898,20 @@ pub(crate) async fn assemble_system_prompt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        parts.push(harness.specialist_role_section(bp));
+        parts.push((
+            LayerTag::user("specialist-prompt", "Specialist prompt"),
+            harness.specialist_role_section(bp),
+        ));
     }
     // Repository agents retain the commit policy; the Assistant uses app proposals.
     // The prompt no longer branches on the effective auto-commit state — the
     // OFF-state gate in `git_ops` and the auto-commit-on-idle subscriber
     // enforce the actual behavior.
-    if assistant.is_none() {
-        parts.push(harness.commit_policy_clause());
+    if assistant.is_none() && !plain_folder {
+        parts.push((
+            LayerTag::intent("commit-policy", "Commit policy"),
+            harness.commit_policy_clause(),
+        ));
     }
     // Mandatory-actions footer (reference layer 9 / `getMandatoryActionsFooter`,
     // pinned to the VERY END of the prompt to leverage recency bias). Three
@@ -594,7 +930,10 @@ pub(crate) async fn assemble_system_prompt(
             .and_then(|s| s.role_reminder.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        parts.push(harness.role_reminder_footer(name, reminder));
+        parts.push((
+            LayerTag::intent("role-reminder", "Role reminder"),
+            harness.role_reminder_footer(name, reminder),
+        ));
     }
     // Asking the User Questions + Suggested Next Steps — top-level
     // interactive agents only. Sub-agents don't own a user-facing chat turn
@@ -603,7 +942,13 @@ pub(crate) async fn assemble_system_prompt(
     // `agentFeatures.structuredQuestions` (spec audit row 8).
     if !is_sub_agent {
         if agent_features.structured_questions {
-            parts.push(harness.ask_questions_block());
+            parts.push((
+                LayerTag::intent("ask-questions", "Asking the user questions").hint(
+                    ControlHintKind::AgentFeatures,
+                    "Turn off Structured questions in Agent features",
+                ),
+                harness.ask_questions_block(),
+            ));
         }
         // Per-session effective state for the SP-1 footer wording: a session
         // that opted out via `skipAutoCommit` (delegation/creation while the
@@ -613,14 +958,79 @@ pub(crate) async fn assemble_system_prompt(
         let effective_auto_commit =
             auto_commit_enabled && !agent_session.is_some_and(|s| s.skip_auto_commit);
         if assistant.is_none() {
-            parts.push(harness.suggested_next_steps_block(effective_auto_commit));
+            let next_steps = match entry
+                .doctrine
+                .instructions
+                .plain_folder
+                .filter(|_| plain_folder)
+            {
+                // Plain folders have no commits, branches or pull requests:
+                // their footer examples and wording say so (no auto-commit
+                // clause either).
+                Some(doctrine) => doctrine.suggested_next_steps.to_string(),
+                None => harness.suggested_next_steps_block(effective_auto_commit),
+            };
+            parts.push((next_steps_tag(), next_steps));
         }
     }
     if parts.is_empty() {
-        None
-    } else {
-        Some(harness.join_prompt_layers(&parts))
+        return None;
     }
+    let texts: Vec<String> = parts.iter().map(|(_, text)| text.clone()).collect();
+    let joined = harness.join_prompt_layers(&texts);
+    let mut assembled = AssembledPrompt::from_layers(&parts, joined, hidden_skills);
+    assembled.provider_sections = provider_sections;
+    Some(assembled)
+}
+
+fn next_steps_tag() -> LayerTag {
+    LayerTag::intent("suggested-next-steps", "Suggested next steps")
+}
+
+/// The section tag of the repo-rules layer, with a hint naming the rule
+/// file (or rules folder) it came from, relative to the workspace.
+/// The `provider` sections for rule files the provider loads by itself
+/// (harness 3.10 skips injecting them): one per provider, sized by its
+/// files, e.g. "Repo rules: loaded natively by Claude Code".
+pub(crate) fn native_repo_rule_sections(
+    files: &[RepoRuleFile],
+) -> Vec<intent_core::prompt_breakdown::PromptSection> {
+    let mut by_provider: Vec<(RuleLoading, Vec<&str>, u64)> = Vec::new();
+    for f in files {
+        if !matches!(f.loading, RuleLoading::LoadedNatively(_)) {
+            continue;
+        }
+        match by_provider.iter_mut().find(|(l, _, _)| *l == f.loading) {
+            Some((_, sources, chars)) => {
+                sources.push(&f.source);
+                *chars += f.chars;
+            }
+            None => by_provider.push((f.loading, vec![&f.source], f.chars)),
+        }
+    }
+    by_provider
+        .into_iter()
+        .map(|(loading, sources, chars)| {
+            let tag = LayerTag::user("repo-rules", &format!("Repo rules: {}", loading.describe()))
+                .hint(
+                    ControlHintKind::EditRepoRules,
+                    format!("Includes {}", sources.join(", ")),
+                );
+            crate::prompt_sections::provider_section(&tag, chars)
+        })
+        .collect()
+}
+
+fn repo_rules_tag(source: &str, workspace_path: &Path) -> LayerTag {
+    let path = Path::new(source);
+    let shown = path
+        .strip_prefix(workspace_path)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .or_else(|| path.file_name().map(Path::new))
+        .map_or_else(|| source.to_string(), |p| p.to_string_lossy().into_owned());
+    let text = format!("Includes {shown}");
+    LayerTag::user("repo-rules", "Repo rules").hint(ControlHintKind::EditRepoRules, text)
 }
 
 /// Stateless executor for the `rules.*` namespace over the settings [`Store`].
@@ -738,6 +1148,25 @@ impl<'a> RulesService<'a> {
 mod tests {
     use super::*;
     use intent_core::settings_file::AgentFeaturesSettings;
+
+    /// Cursor sessions get the prompt-only native-subagent restriction;
+    /// every other provider's prompt is unchanged.
+    #[test]
+    fn provider_prompt_note_reaches_cursor_only() {
+        let base = "## Base\n\nInstructions.\n".to_string();
+        for provider in intent_providers::ACP_PROVIDERS {
+            let out = with_provider_prompt_note(base.clone(), provider);
+            if provider.id == "cursor" {
+                assert!(out.starts_with("## Base\n\nInstructions."), "{out}");
+                assert!(
+                    out.ends_with(intent_providers::CURSOR_SUBAGENT_PROMPT_NOTE),
+                    "{out}"
+                );
+            } else {
+                assert_eq!(out, base, "{}", provider.id);
+            }
+        }
+    }
     use intent_core::Workspace;
     use intent_store::Store;
     use std::path::PathBuf;
@@ -772,49 +1201,11 @@ mod tests {
             id: intent_core::WorkspaceId("test-ws".to_string()),
             title: "Test Workspace".to_string(),
             branch: "main".to_string(),
-            base_ref: None,
-            base_commit_sha: None,
-            status: intent_core::WorkspaceStatus::Active,
-            status_message: None,
-            status_image_asset_id: None,
-            activity: intent_core::WorkspaceActivity::Idle,
-            attention: intent_core::WorkspaceAttention::None,
             created_at: ts.clone(),
             updated_at: ts,
-            last_activity: None,
-            last_content_activity: None,
-            tags: vec![],
             path: Some(repo_path.to_string_lossy().to_string()),
             repository_path: Some(repo_path.to_string_lossy().to_string()),
-            repository_owner: None,
-            repository_name: None,
-            worktree_path: None,
-            scope: None,
-            skip_worktree: false,
-            setup_script: None,
-            is_remote: false,
-            default_model: None,
-            pr_number: None,
-            pr_url: None,
-            pr_status: None,
-            active_pull_request: None,
-            pull_requests: None,
-            context_links: None,
-            archived: false,
-            archived_at: None,
-            task_stats: None,
-            agent_summary: None,
-            diff_summary: None,
-            token_usage: None,
-            cow_supported: None,
-            browser_client_id: None,
-            pull_requests_total: None,
-            display_status: None,
-            waiting: false,
-            checkout_mode: None,
-            disk_usage: None,
-            pending_delete_at: None,
-            membership: None,
+            ..Default::default()
         }
     }
 
@@ -858,27 +1249,20 @@ This is a test skill.
         assert!(prompt.is_some());
         let prompt_text = prompt.unwrap();
 
-        // Assert the skills catalog is present
+        // Assert the skills catalog is present (harness 3.10's budgeted
+        // form: the root once, then one `- name: description` line each).
         assert!(
-            prompt_text.contains("<available_skills>"),
+            prompt_text.contains("<available_skills root="),
             "Skills catalog block should be present"
         );
         assert!(
-            prompt_text.contains("<skill>"),
-            "Skills catalog should contain skill entries"
-        );
-        assert!(
-            prompt_text.contains("<name>test-skill</name>"),
-            "Skills catalog should contain the test skill name"
-        );
-        assert!(
-            prompt_text.contains("<description>A test skill for prompt assembly</description>"),
-            "Skills catalog should contain the test skill description"
+            prompt_text.contains("- test-skill: A test skill for prompt assembly"),
+            "Skills catalog should contain the test skill name and description"
         );
 
         // Assert layer ordering: skills should come after user rules but before
         // specialist role (if present)
-        let skills_pos = prompt_text.find("<available_skills>").unwrap();
+        let skills_pos = prompt_text.find("<available_skills").unwrap();
         let specialist_pos = prompt_text.find("<specialist_role>");
 
         // If specialist role is present, skills should come before it
@@ -1157,50 +1541,14 @@ This is a test skill.
 
         let ts = intent_core::now_iso();
         let session = intent_core::AgentSession {
-            harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-            harness_features: None,
             id: intent_core::AgentId::from("agent-skip"),
             workspace_id: intent_core::WorkspaceId::from("ws-skip"),
-            parent_agent_id: None,
-            backend_session_id: None,
-            acp_session_id: None,
             name: "Skip Agent".into(),
-            name_explicitly_set: false,
-            model: None,
-            reasoning_effort: None,
-            effort_levels: None,
-            provider: None,
-            system_prompt: None,
-            specialist: None,
             status: intent_core::AgentStatus::Active,
-            is_active: false,
-            messages: vec![],
-            stats: None,
-            task_note_id: None,
             skip_auto_commit: true,
-            completion_report: None,
-            completion_report_timestamp: None,
-            attention_request_kind: None,
-            attention_request_reason: None,
-            attention_request_timestamp: None,
-            delegation_depth: None,
-            initial_message: None,
-            context_references: None,
-            image_blocks: None,
-            file_blocks: None,
-            sandbox_id: None,
-            sandbox_path: None,
-            sandbox_branch: None,
-            stop_reason: None,
-            stop_reason_timestamp: None,
-            session_corrupted: false,
-            pending_delete_at: None,
-            retired_at: None,
-            notifications_muted: false,
-            is_background: false,
-            metadata: None,
             created_at: ts.clone(),
             updated_at: ts,
+            ..Default::default()
         };
 
         let prompt = assemble_system_prompt(
@@ -1357,7 +1705,7 @@ This is a test skill.
             "attention-request bindings should not be referenced when off"
         );
         assert!(
-            prompt.contains("## Waiting on External Conditions"),
+            prompt.contains("## Response Organization") && prompt.contains("## Show media"),
             "neighboring sections must survive attentionRequests gating"
         );
     }
@@ -1385,7 +1733,9 @@ This is a test skill.
         )
         .await
         .unwrap();
-        assert!(with_defaults.contains("## Waiting on External Conditions"));
+        // 3.10 moved Waiting on External Conditions into the ws.* routing
+        // table, so it is no longer a doctrine section.
+        assert!(!with_defaults.contains("## Waiting on External Conditions"));
         assert!(with_defaults.contains("## Rich Chat Rendering"));
         assert!(with_defaults.contains("## Asking the User Questions"));
         assert!(with_defaults.contains("## Raising Attention"));
@@ -1396,5 +1746,574 @@ This is a test skill.
             &AgentFeaturesSettings::default(),
         );
         assert!(with_defaults.contains(&expected_specialization));
+    }
+
+    /// Headings and API names a plain-folder prompt must never carry (Brief
+    /// Must 6): the git, forge and sibling-workspace guidance.
+    const PLAIN_FOLDER_ABSENT: &[&str] = &[
+        "## GitHub & Git Operations",
+        "## Commit Policy",
+        "## Follow-up Workspaces",
+        "## Link other workspaces",
+        "## Waiting on External Conditions",
+        "ws.git",
+        "ws.pr",
+        "ws.mr",
+        "proposeSibling",
+    ];
+
+    fn plain_folder_workspace(folder: &Path) -> Workspace {
+        Workspace {
+            branch: String::new(),
+            plain_folder: true,
+            ..make_test_workspace(folder)
+        }
+    }
+
+    async fn assembled(
+        store: &Store,
+        folder: &Path,
+        agent_type: &str,
+        is_sub_agent: bool,
+        workspace: &Workspace,
+    ) -> String {
+        assemble_system_prompt(
+            store,
+            Some(folder),
+            agent_type,
+            None,
+            is_sub_agent,
+            true,
+            false,
+            &AgentFeaturesSettings::default(),
+            Some(workspace),
+            None,
+            None,
+        )
+        .await
+        .expect("prompt")
+    }
+
+    #[tokio::test]
+    async fn plain_folder_prompt_has_no_git_guidance_and_carries_the_note() {
+        let temp_dir = TempDir::new().unwrap();
+        let tmp_db = TempDb::new();
+        let store = Store::open(&tmp_db.path).await.unwrap();
+        let workspace = plain_folder_workspace(temp_dir.path());
+        for agent_type in ["interactive", "workspace", "workspace-agent", "task-loop"] {
+            for is_sub_agent in [false, true] {
+                let prompt = assembled(
+                    &store,
+                    temp_dir.path(),
+                    agent_type,
+                    is_sub_agent,
+                    &workspace,
+                )
+                .await;
+                let probe = prompt.replace("ws.primitive", "");
+                for absent in PLAIN_FOLDER_ABSENT {
+                    assert!(
+                        !probe.contains(absent),
+                        "{agent_type} (sub-agent {is_sub_agent}) still carries {absent:?}"
+                    );
+                }
+                for present in [
+                    "## Plain folder workspace",
+                    "no undo",
+                    "Confirm with the user before you delete files or rewrite many files",
+                    "Do not run `git init`",
+                    "## Delegating Tasks",
+                    "## Raising Attention",
+                ] {
+                    assert!(
+                        prompt.contains(present),
+                        "{agent_type} (sub-agent {is_sub_agent}) lacks {present:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn git_workspace_prompt_keeps_git_guidance_and_has_no_plain_folder_note() {
+        let temp_dir = TempDir::new().unwrap();
+        let tmp_db = TempDb::new();
+        let store = Store::open(&tmp_db.path).await.unwrap();
+        let workspace = make_test_workspace(temp_dir.path());
+        let prompt = assembled(&store, temp_dir.path(), "interactive", false, &workspace).await;
+        for present in [
+            "## GitHub & Git Operations",
+            "## Commit Policy",
+            "## Follow-up Workspaces",
+            "## Link other workspaces",
+        ] {
+            assert!(prompt.contains(present), "git workspace lacks {present:?}");
+        }
+        assert!(!prompt.contains("## Plain folder workspace"));
+        // The flag, not the folder contents or an empty branch, selects the
+        // mode: an otherwise identical row without `plainFolder` is a git
+        // workspace.
+        let unflagged = Workspace {
+            branch: String::new(),
+            ..make_test_workspace(temp_dir.path())
+        };
+        assert_eq!(
+            assembled(&store, temp_dir.path(), "interactive", false, &unflagged).await,
+            prompt
+        );
+    }
+
+    /// Words Intent-authored prompt text must never use in a plain-folder
+    /// workspace (Brief Must 6), matched case-insensitively as whole words.
+    const PLAIN_FOLDER_BANNED_WORDS: &[&str] = &[
+        "git",
+        "commit",
+        "commits",
+        "committing",
+        "branch",
+        "branches",
+        "pull request",
+        "pull requests",
+        "pr",
+        "prs",
+        "merge request",
+        "mr",
+        "merge",
+        "merging",
+        "push",
+    ];
+
+    /// Every banned whole word in `text`, with the line it appears on.
+    fn plain_folder_word_leaks(text: &str) -> Vec<String> {
+        let pattern = format!(
+            r"(?i)\b({})\b",
+            PLAIN_FOLDER_BANNED_WORDS
+                .iter()
+                .map(|w| regex::escape(w))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        let re = regex::Regex::new(&pattern).unwrap();
+        text.lines()
+            .filter_map(|line| {
+                re.find(line)
+                    .map(|m| format!("{:?} in: {}", m.as_str(), line.trim()))
+            })
+            .collect()
+    }
+
+    struct NoApi;
+    impl intent_core::WorkspaceApi for NoApi {}
+
+    /// The full assembled prompt for a plain-folder workspace — every
+    /// Intent-authored layer (bundled doctrine, commit policy slot, the
+    /// condensed `workspace_api` reference, role reminder, questions and
+    /// suggested-next-steps footers) on the latest harness — never mentions
+    /// git, commits, branches, pull/merge requests, merging or pushing, for
+    /// every default role, the coordinator role, top-level and sub-agents and
+    /// both auto-commit states. User-supplied specialist prompts (Brief
+    /// Must 7) and provider-owned text are not part of the assembly here.
+    #[tokio::test]
+    async fn plain_folder_prompt_never_mentions_git_or_forge_words() {
+        let temp_dir = TempDir::new().unwrap();
+        let tmp_db = TempDb::new();
+        let store = Store::open(&tmp_db.path).await.unwrap();
+        let workspace = plain_folder_workspace(temp_dir.path());
+        let coordinator = SpecialistPromptInjection {
+            behavior_prompt: None,
+            specialist_name: Some("Coordinator".to_string()),
+            role_reminder: None,
+        };
+        let service = crate::specialists::SpecialistsService::new(
+            Some(temp_dir.path().join("user")),
+            Some(temp_dir.path().join("bundled")),
+        )
+        .with_embedded(crate::specialists::EMBEDDED_BUNDLED_V3_8);
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/specialists/v3.8");
+        let bundled: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+            .map(|path| {
+                let id = path.file_stem().unwrap().to_str().unwrap();
+                let (body, name, reminder) = service
+                    .resolve_prompt_injection_in(id, None, true)
+                    .expect("every v3.8 file must be in the bundled catalog");
+                SpecialistPromptInjection {
+                    behavior_prompt: body,
+                    specialist_name: Some(name),
+                    role_reminder: reminder,
+                }
+            })
+            .collect();
+        assert!(!bundled.is_empty());
+        let mut leaks = Vec::new();
+        for agent_type in [
+            "interactive",
+            "workspace",
+            "workspace-agent",
+            "task-loop",
+            "task-focused",
+            "task-debug",
+            "task-breakdown",
+            "debug",
+            "chat",
+        ] {
+            for specialist in [None, Some(&coordinator)]
+                .into_iter()
+                .chain(bundled.iter().map(Some))
+            {
+                for is_sub_agent in [false, true] {
+                    for auto_commit in [false, true] {
+                        let docs = intent_acp::WorkspaceMcpServer::new(
+                            std::sync::Arc::new(NoApi),
+                            workspace.id.clone(),
+                        )
+                        .with_sub_agent(is_sub_agent)
+                        .with_plain_folder(true)
+                        .condensed_workspace_api_description();
+                        let prompt = assemble_system_prompt(
+                            &store,
+                            Some(temp_dir.path()),
+                            agent_type,
+                            specialist,
+                            is_sub_agent,
+                            auto_commit,
+                            false,
+                            &AgentFeaturesSettings::default(),
+                            Some(&workspace),
+                            None,
+                            Some(&docs),
+                        )
+                        .await
+                        .expect("prompt");
+                        // The plain-folder note must name `git init` (Brief
+                        // Must 6); it is the one sanctioned mention.
+                        let note = crate::harness::latest_entry()
+                            .doctrine
+                            .instructions
+                            .plain_folder
+                            .expect("latest set gates plain folders")
+                            .note;
+                        assert_eq!(prompt.matches(note).count(), 1, "{agent_type}");
+                        if !is_sub_agent {
+                            assert!(prompt.contains("## Suggested Next Steps"), "{agent_type}");
+                        }
+                        let prompt = prompt.replace(note, "");
+                        for leak in plain_folder_word_leaks(&prompt) {
+                            let entry = format!("{agent_type}: {leak}");
+                            if !leaks.contains(&entry) {
+                                leaks.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            leaks.is_empty(),
+            "{} leaks:\n{}",
+            leaks.len(),
+            leaks.join("\n")
+        );
+    }
+
+    /// Native repo-rule dedupe (harness 3.10): what the assembled prompt of
+    /// a session on `version`, run by `executor`, carries from the
+    /// workspace rule files.
+    mod native_repo_rules {
+        use super::*;
+        use crate::native_rules::test_versions::{BELOW, NEW};
+        use crate::native_rules::RuleExecutor;
+
+        const AGENTS: &str = "AGENTS-RULE-TEXT: run make gate before a PR.";
+        const CLAUDE: &str = "CLAUDE-RULE-TEXT: prefer small commits.";
+
+        fn session_on(version: &str, provider: &str) -> intent_core::AgentSession {
+            intent_core::AgentSession {
+                harness_version: version.to_owned(),
+                id: intent_core::AgentId::from("agent-skip"),
+                workspace_id: intent_core::WorkspaceId::from("ws-skip"),
+                name: "Skip Agent".into(),
+                provider: Some(provider.to_owned()),
+                status: intent_core::AgentStatus::Active,
+                created_at: intent_core::now_iso(),
+                updated_at: intent_core::now_iso(),
+                ..Default::default()
+            }
+        }
+
+        fn claude(version: Option<&str>) -> RuleExecutor {
+            RuleExecutor {
+                provider_id: "claude-code".into(),
+                cli_version: version.map(str::to_owned),
+                codex_doc_cap: None,
+            }
+        }
+
+        fn codex() -> RuleExecutor {
+            RuleExecutor {
+                provider_id: "codex".into(),
+                cli_version: None,
+                codex_doc_cap: Some(crate::native_rules::CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES),
+            }
+        }
+
+        fn repo(files: &[(&str, &str)]) -> TempDir {
+            let dir = TempDir::new().unwrap();
+            std::fs::create_dir(dir.path().join(".git")).unwrap();
+            for (name, body) in files {
+                std::fs::write(dir.path().join(name), body).unwrap();
+            }
+            dir
+        }
+
+        async fn prompt(
+            dir: &Path,
+            version: &str,
+            executor: Option<&RuleExecutor>,
+            remote: bool,
+        ) -> String {
+            let tmp_db = TempDb::new();
+            let store = Store::open(&tmp_db.path).await.unwrap();
+            let provider = executor.map_or("claude-code", |e| e.provider_id.as_str());
+            let session = session_on(version, provider);
+            let features = intent_core::settings_file::AgentFeaturesSettings::default();
+            let assembled = if remote {
+                assemble_remote_system_prompt(
+                    &store,
+                    Some(dir),
+                    "workspace",
+                    None,
+                    false,
+                    false,
+                    false,
+                    &features,
+                    None,
+                    Some(&session),
+                    None,
+                )
+                .await
+                .map(|assembled| assembled.prompt)
+            } else {
+                assemble_agent_system_prompt(
+                    &store,
+                    Some(dir),
+                    "workspace",
+                    None,
+                    false,
+                    false,
+                    false,
+                    &features,
+                    None,
+                    Some(&session),
+                    None,
+                    &crate::skill_catalog::SkillEnvironment::default(),
+                    executor,
+                )
+                .await
+            };
+            assembled.unwrap()
+        }
+
+        #[tokio::test]
+        async fn known_good_claude_cli_gets_a_small_agents_md_once() {
+            let dir = repo(&[("AGENTS.md", AGENTS)]);
+            let cli = claude(Some(NEW));
+            let new = prompt(dir.path(), "3.10", Some(&cli), false).await;
+            assert!(!new.contains(AGENTS), "Claude Code loads it natively");
+            let old = prompt(dir.path(), "3.8", Some(&cli), false).await;
+            assert_eq!(
+                old.matches(AGENTS).count(),
+                1,
+                "older harnesses keep injecting"
+            );
+        }
+
+        #[tokio::test]
+        async fn unknown_or_old_claude_cli_keeps_the_injection() {
+            let dir = repo(&[("AGENTS.md", AGENTS)]);
+            for cli in [claude(None), claude(Some(BELOW))] {
+                let p = prompt(dir.path(), "3.10", Some(&cli), false).await;
+                assert_eq!(p.matches(AGENTS).count(), 1, "{cli:?}");
+            }
+            let p = prompt(dir.path(), "3.10", None, false).await;
+            assert_eq!(p.matches(AGENTS).count(), 1, "no executor");
+        }
+
+        #[tokio::test]
+        async fn remote_agents_keep_the_injection() {
+            let dir = repo(&[("AGENTS.md", AGENTS)]);
+            for provider in ["claude-code", "codex"] {
+                let exec = RuleExecutor::remote(provider);
+                let p = prompt(dir.path(), "3.10", Some(&exec), true).await;
+                assert_eq!(p.matches(AGENTS).count(), 1, "{provider}");
+            }
+        }
+
+        #[tokio::test]
+        async fn codex_injects_an_agents_md_over_its_cap() {
+            let cap = crate::native_rules::CODEX_DEFAULT_PROJECT_DOC_MAX_BYTES;
+            let big = format!("{AGENTS}\n{}", "x".repeat(cap));
+            let small = repo(&[("AGENTS.md", AGENTS)]);
+            let large = repo(&[("AGENTS.md", &big)]);
+            assert!(!prompt(small.path(), "3.10", Some(&codex()), false)
+                .await
+                .contains(AGENTS));
+            let p = prompt(large.path(), "3.10", Some(&codex()), false).await;
+            assert_eq!(p.matches(AGENTS).count(), 1);
+        }
+
+        #[tokio::test]
+        async fn skipping_a_file_does_not_promote_the_next() {
+            let dir = repo(&[("CLAUDE.md", CLAUDE), ("AGENTS.md", AGENTS)]);
+            let cli = claude(Some(NEW));
+            let p = prompt(dir.path(), "3.10", Some(&cli), false).await;
+            assert!(!p.contains(CLAUDE) && !p.contains(AGENTS), "{p}");
+            // Codex never loads CLAUDE.md: it stays injected, and AGENTS.md
+            // (loaded by Codex) is not added.
+            let p = prompt(dir.path(), "3.10", Some(&codex()), false).await;
+            assert_eq!(p.matches(CLAUDE).count(), 1);
+            assert!(!p.contains(AGENTS));
+        }
+
+        #[test]
+        fn the_breakdown_names_each_file_and_who_loads_it() {
+            let dir = repo(&[("CLAUDE.md", CLAUDE), ("AGENTS.md", AGENTS)]);
+            let cx = codex();
+            let rules = workspace_rules_native_aware(&crate::harness::RepoRulesInputs {
+                workspace_path: dir.path(),
+                executor: Some(&cx),
+            });
+            let rows: Vec<_> = rules
+                .files
+                .iter()
+                .map(|f| (f.source.as_str(), f.bytes, f.loading.describe()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("CLAUDE.md", CLAUDE.len(), "injected".to_owned()),
+                    (
+                        "AGENTS.md",
+                        AGENTS.len(),
+                        "loaded natively by Codex".to_owned()
+                    ),
+                ]
+            );
+            let cli = claude(Some(NEW));
+            let rules = workspace_rules_native_aware(&crate::harness::RepoRulesInputs {
+                workspace_path: dir.path(),
+                executor: Some(&cli),
+            });
+            assert_eq!(rules.injected, None);
+            assert_eq!(
+                rules.files.iter().map(|f| f.loading).collect::<Vec<_>>(),
+                [
+                    RuleLoading::LoadedNatively("Claude Code"),
+                    RuleLoading::NotLoaded
+                ]
+            );
+        }
+
+        async fn sections(
+            dir: &Path,
+            version: &str,
+            executor: &RuleExecutor,
+        ) -> crate::prompt_sections::AssembledPrompt {
+            let tmp_db = TempDb::new();
+            let store = Store::open(&tmp_db.path).await.unwrap();
+            let session = session_on(version, &executor.provider_id);
+            let features = intent_core::settings_file::AgentFeaturesSettings::default();
+            assemble_system_prompt_sections(
+                &store,
+                Some(dir),
+                "workspace",
+                None,
+                false,
+                false,
+                false,
+                &features,
+                None,
+                Some(&session),
+                None,
+                &crate::skill_catalog::SkillEnvironment::default(),
+                Some(executor),
+            )
+            .await
+            .unwrap()
+        }
+
+        /// The section map names a skipped rule file as a `provider`
+        /// section, outside the `systemPrompt` sum.
+        #[tokio::test]
+        async fn a_skipped_rule_file_is_a_provider_section() {
+            use intent_core::prompt_breakdown::{utf16_len, SectionLocation};
+            let dir = repo(&[("CLAUDE.md", CLAUDE), ("AGENTS.md", AGENTS)]);
+            let a = sections(dir.path(), "3.10", &claude(Some(NEW))).await;
+            let native: Vec<_> = a
+                .provider_sections
+                .iter()
+                .map(|s| {
+                    (
+                        s.id.as_str(),
+                        s.label.as_str(),
+                        s.location,
+                        s.chars,
+                        s.control_hint.as_ref().map(|h| h.text.as_str()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                native,
+                [(
+                    "repo-rules",
+                    "Repo rules: loaded natively by Claude Code",
+                    SectionLocation::Provider,
+                    utf16_len(CLAUDE),
+                    Some("Includes CLAUDE.md"),
+                )]
+            );
+            assert!(!a.sections.iter().any(|s| s.id == "repo-rules"));
+            let b = a.breakdown("3.10", "t".into(), Vec::new());
+            assert_eq!(b.system_prompt_chars, utf16_len(&a.prompt));
+            let in_prompt: u64 = b
+                .sections
+                .iter()
+                .filter(|s| s.location == SectionLocation::SystemPrompt)
+                .map(|s| s.chars)
+                .sum();
+            assert_eq!(in_prompt, b.system_prompt_chars);
+            assert_eq!(b.total_chars, b.system_prompt_chars);
+
+            // Codex loads AGENTS.md itself; CLAUDE.md stays injected.
+            let a = sections(dir.path(), "3.10", &codex()).await;
+            assert_eq!(a.provider_sections.len(), 1);
+            assert_eq!(
+                a.provider_sections[0].label,
+                "Repo rules: loaded natively by Codex"
+            );
+            assert_eq!(a.provider_sections[0].chars, utf16_len(AGENTS));
+            assert!(a.sections.iter().any(|s| s.id == "repo-rules"));
+
+            // Older harnesses inject as before: nothing is loaded natively.
+            let a = sections(dir.path(), "3.8", &claude(Some(NEW))).await;
+            assert!(a.provider_sections.is_empty());
+        }
+
+        #[test]
+        fn without_an_executor_3_10_picks_what_3_9_picks() {
+            let dir = repo(&[("AGENTS.md", AGENTS)]);
+            std::fs::create_dir_all(dir.path().join(".intent/rules")).unwrap();
+            std::fs::write(dir.path().join(".intent/rules/a.md"), "a").unwrap();
+            let inputs = crate::harness::RepoRulesInputs {
+                workspace_path: dir.path(),
+                executor: None,
+            };
+            assert_eq!(
+                workspace_rules_native_aware(&inputs),
+                workspace_rules_v1(&inputs)
+            );
+        }
     }
 }

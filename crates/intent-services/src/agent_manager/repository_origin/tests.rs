@@ -52,7 +52,7 @@ impl Fixture {
         let row: AgentSession = serde_json::from_value(value).unwrap();
         store.insert_agent_session(&row).await.unwrap();
         let bus = EventBus::new(store.clone());
-        let services = Services::new(store).with_event_bus(bus.clone());
+        let services = Services::new_isolated(store).with_event_bus(bus.clone());
         let sink: Arc<dyn EventSink> = Arc::new(BusEventSink::new(bus));
         Self {
             dir,
@@ -102,17 +102,18 @@ pub(super) fn handle(
                     _rules_config: None,
                     _pi_extension: None,
                     npx_launch_dir: None,
+                    agent_tmp_dir: None,
                     preparation_guard: None,
                     cleanup_lease: None,
                     cleanup_services: None,
                 },
             ),
-            antigravity_profile: None,
             session_mcp_servers: vec![],
             spawned_model: None,
             session_open_filled_model: None,
             spawned_provider: "claude-agent-acp".into(),
             spawned_selection: crate::agent_manager::test_selection_for_command("claude-agent-acp"),
+            spawned_policy: intent_acp::PermissionPolicy::AllowAll,
             _activation: None,
             thought_level: None,
             config_options: None,
@@ -342,7 +343,7 @@ impl Fixture {
         self.manager
             .services
             .store
-            .get_agent_session(&self.row.id)
+            .get_agent_session_with_transcript(&self.row.id)
             .await
             .unwrap()
     }
@@ -449,7 +450,7 @@ async fn actual_start_session_retains_original_owner_through_metadata_and_idle()
         .manager
         .services
         .store
-        .get_agent_session(&f.row.id)
+        .get_agent_session_with_transcript(&f.row.id)
         .await
         .unwrap();
     assert_eq!(stored.system_prompt.as_deref(), Some("assembled prompt"));
@@ -603,7 +604,7 @@ async fn pending_initialization_cancellation_keeps_the_original_callback_unavail
         .manager
         .services
         .store
-        .get_agent_session(&f.row.id)
+        .get_agent_session_with_transcript(&f.row.id)
         .await
         .unwrap()
         .acp_session_id
@@ -1222,87 +1223,6 @@ async fn actual_retired_create_keeps_its_successful_result_without_an_owner() {
 }
 
 #[tokio::test]
-async fn actual_antigravity_confirms_setup_before_its_single_commit() {
-    for scenario in ["replace", "first", "rejected", "lost-cas"] {
-        let mut f = Fixture::with_provider("antigravity").await;
-        let original = (scenario != "first").then_some("old-session");
-        f.seed_session(original, "antigravity", Some("model-a"))
-            .await;
-        f.count_writes().await;
-        let (origin, reader, writer) = f.mount().await;
-        let PausedSession {
-            peer,
-            arrived: entered,
-            release,
-        } = paused_session(reader, writer, false, "session/set_config_option");
-        let control = async {
-            let request = arrived(entered).await;
-            assert_eq!(request["params"]["sessionId"], "candidate");
-            assert_eq!(request["params"]["value"], "model-a");
-            assert_eq!(f.writes().await, 0);
-            assert_eq!(f.stored().await.acp_session_id.as_deref(), original);
-            assert!(callback(&origin).is_none());
-            if scenario == "lost-cas" {
-                f.manager
-                    .services
-                    .store
-                    .replace_acp_session_id(&f.row.workspace_id, &f.row.id, "old-session", "winner")
-                    .await
-                    .unwrap();
-            }
-            if scenario == "rejected" {
-                release
-                    .send(Err(json!({"code":-32602,"message":"model was rejected"})))
-                    .unwrap();
-            } else {
-                release
-                    .send(Ok(session_reply(&request, false, "candidate")))
-                    .unwrap();
-            }
-        };
-        let (response, ()) = tokio::join!(f.start("antigravity"), control);
-        match scenario {
-            "rejected" => {
-                assert!(response.is_err());
-                assert_eq!(f.writes().await, 0);
-                assert_eq!(f.stored().await.acp_session_id.as_deref(), original);
-            }
-            "lost-cas" => {
-                assert!(matches!(response, Err(intent_core::Error::Conflict { .. })));
-                assert_eq!(f.writes().await, 1);
-                assert_eq!(f.stored().await.acp_session_id.as_deref(), Some("winner"));
-            }
-            _ => {
-                assert_eq!(response.unwrap(), "candidate");
-                assert_eq!(f.writes().await, 1);
-                assert_eq!(
-                    f.stored().await.acp_session_id.as_deref(),
-                    Some("candidate")
-                );
-            }
-        }
-        let calls = peer.calls.lock().unwrap().clone();
-        let methods: Vec<_> = calls.iter().filter_map(|r| r["method"].as_str()).collect();
-        assert_eq!(methods.iter().filter(|m| **m == "session/new").count(), 1);
-        let new = methods.iter().position(|m| *m == "session/new").unwrap();
-        let mode = methods
-            .iter()
-            .position(|m| *m == "session/set_mode")
-            .unwrap();
-        let model = methods
-            .iter()
-            .position(|m| *m == "session/set_config_option")
-            .unwrap();
-        assert!(new < mode && mode < model);
-        if scenario == "replace" {
-            assert!(current(&callback(&origin).unwrap().capture(), f.caller()).await);
-        } else {
-            assert!(callback(&origin).is_none());
-        }
-    }
-}
-
-#[tokio::test]
 async fn actual_owner_scope_keeps_source_cleanup_separate_from_preparation_and_cancellation() {
     use crate::repository_admission::request_context::current_source_lifetime;
     use intent_acp::mcp_server::request_context::McpRequestContext;
@@ -1748,7 +1668,11 @@ async fn manager_native_shutdown_case(positive: bool, cancel: bool, lost: bool) 
     }
     // A bounded held-peer window observes the actual shutdown future, not just
     // the allocation's independently driven retirement task.
-    let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut shutdown).await;
+    let early = tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_millis(100)),
+        &mut shutdown,
+    )
+    .await;
     let returned_early = early.is_ok();
     release.send(()).unwrap();
     let result = match early {
@@ -1832,6 +1756,7 @@ for line in sys.stdin:
             _rules_config: None,
             _pi_extension: None,
             npx_launch_dir: None,
+            agent_tmp_dir: None,
             preparation_guard: None,
             cleanup_lease: None,
             cleanup_services: None,
@@ -2012,9 +1937,12 @@ async fn manager_shutdown_retains_pending_native_startup_until_original_response
     let manager = f.manager.clone();
     let mut shutdown = tokio::spawn(async move { manager.shutdown_with_native_outcome().await });
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), &mut shutdown)
-            .await
-            .is_err(),
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_millis(100)),
+            &mut shutdown
+        )
+        .await
+        .is_err(),
         "shutdown lost pending producer"
     );
     assert!(connection.is_alive());
@@ -2044,7 +1972,7 @@ async fn manager_shutdown_retains_pending_native_startup_until_original_response
         .manager
         .services
         .store
-        .get_agent_session(&f.row.id)
+        .get_agent_session_with_transcript(&f.row.id)
         .await
         .unwrap()
         .acp_session_id

@@ -48,6 +48,22 @@ impl Store {
     ///
     /// Returns `Error::Internal` if the database operation fails.
     pub async fn upsert_diff(&self, d: &NewDiff) -> Result<()> {
+        dispatch!(self, backend => backend.upsert_diff(d).await)
+    }
+
+    /// List a workspace's stored diffs, oldest first. Internal read used by the
+    /// pipeline + tests (UI-facing diffs surface via file-tracking reads, M4.8).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_diffs(&self, workspace_id: &WorkspaceId) -> Result<Vec<DiffRow>> {
+        dispatch!(self, backend => backend.list_diffs(workspace_id).await)
+    }
+}
+
+impl crate::SqliteStore {
+    pub async fn upsert_diff(&self, d: &NewDiff) -> Result<()> {
         let id = Uuid::now_v7().to_string();
         let now = now_iso();
         let sql = format!(
@@ -56,7 +72,7 @@ impl Store {
              old_content = excluded.old_content, new_content = excluded.new_content, \
              hunks_json = excluded.hunks_json, updated_at = excluded.updated_at"
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&id)
             .bind(&d.workspace_id.0)
             .bind(&d.file_path)
@@ -72,16 +88,10 @@ impl Store {
         Ok(())
     }
 
-    /// List a workspace's stored diffs, oldest first. Internal read used by the
-    /// pipeline + tests (UI-facing diffs surface via file-tracking reads, M4.8).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Internal` if the database operation fails.
     pub async fn list_diffs(&self, workspace_id: &WorkspaceId) -> Result<Vec<DiffRow>> {
         let sql =
             format!("SELECT {DIFF_COLUMNS} FROM diffs WHERE workspace_id = ? ORDER BY created_at");
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&workspace_id.0)
             .fetch_all(self.read_pool())
             .await

@@ -33,7 +33,8 @@ impl Harness {
             .insert_agent_session(&session(&ws, &agent.0))
             .await
             .unwrap();
-        let services = Services::new(store).with_workspaces_root(root.path().to_path_buf());
+        let services =
+            Services::new_isolated(store).with_workspaces_root(root.path().to_path_buf());
         let registry = Arc::new(RepositoryLifecycleRegistry::default());
         registry.install(&services.store).await.unwrap();
         let owner = FixtureOriginOwner::new(&registry, Caller::Daemon).unwrap();
@@ -71,50 +72,13 @@ impl Harness {
 fn session(ws: &WorkspaceId, id: &str) -> AgentSession {
     let ts = now_iso();
     AgentSession {
-        harness_version: intent_core::CURRENT_HARNESS_VERSION.to_string(),
-        harness_features: None,
         id: AgentId::from(id),
         workspace_id: ws.clone(),
-        parent_agent_id: None,
-        backend_session_id: None,
-        acp_session_id: None,
         name: id.to_string(),
-        name_explicitly_set: false,
-        model: None,
-        reasoning_effort: None,
-        effort_levels: None,
-        provider: None,
-        system_prompt: None,
-        specialist: None,
         status: AgentStatus::Idle,
-        is_active: false,
-        messages: vec![],
-        stats: None,
-        task_note_id: None,
-        skip_auto_commit: false,
-        completion_report: None,
-        completion_report_timestamp: None,
-        attention_request_kind: None,
-        attention_request_reason: None,
-        attention_request_timestamp: None,
-        delegation_depth: None,
-        initial_message: None,
-        context_references: None,
-        image_blocks: None,
-        file_blocks: None,
-        is_background: false,
-        metadata: None,
-        sandbox_id: None,
-        sandbox_path: None,
-        sandbox_branch: None,
-        stop_reason: None,
-        stop_reason_timestamp: None,
-        session_corrupted: false,
-        pending_delete_at: None,
-        retired_at: None,
-        notifications_muted: false,
         created_at: ts.clone(),
         updated_at: ts,
+        ..Default::default()
     }
 }
 
@@ -461,7 +425,11 @@ async fn agent_zero_delay_claim_survives_cancel_and_store_failure() {
         .unwrap());
     resume.notify_one();
     reached(&finished).await;
-    h.services.store.get_agent_session(&h.agent).await.unwrap();
+    h.services
+        .store
+        .get_agent_session_with_transcript(&h.agent)
+        .await
+        .unwrap();
     assert!(h.request(true).is_err());
 }
 
@@ -479,7 +447,12 @@ async fn cascade_transfers_agent_claim_until_background_completion() {
         .arm("background", &h.ws.0);
     h.services.delete_workspace(h.ws.clone()).await.unwrap();
     reached(&pause).await;
-    assert!(h.services.store.get_agent_session(&h.agent).await.is_err());
+    assert!(h
+        .services
+        .store
+        .get_agent_session_with_transcript(&h.agent)
+        .await
+        .is_err());
     assert!(h.request(true).is_err());
     assert!(!h
         .services
@@ -613,7 +586,8 @@ async fn no_observer_schedule_blocks_first_install_and_cancellation_confirms_onl
     let store = Store::open(&db.path).await.unwrap();
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.unwrap();
-    let services = Services::new(store.clone()).with_workspaces_root(root.path().to_path_buf());
+    let services =
+        Services::new_isolated(store.clone()).with_workspaces_root(root.path().to_path_buf());
     services
         .schedule_workspace_delete(ws.clone(), 60_000)
         .await
@@ -747,7 +721,12 @@ async fn original_agent_metadata_error_keeps_legacy_ack_without_confirming_claim
         .execute(h.services.store.write_pool())
         .await
         .unwrap();
-    assert!(h.services.store.get_agent_session(&h.agent).await.is_err());
+    assert!(h
+        .services
+        .store
+        .get_agent_session_with_transcript(&h.agent)
+        .await
+        .is_err());
     let finished = h.services.pending_delete_test_gate.completion(&h.agent.0);
     h.services
         .agent_schedule_delete_op(h.agent.clone(), Some(h.ws.clone()), 0)
@@ -774,6 +753,44 @@ async fn original_agent_metadata_error_keeps_legacy_ack_without_confirming_claim
     );
 }
 
+/// A failed session read leaves the agent possibly live (its row stays):
+/// `agent.delete` must not release what it owns, such as its watches.
+#[intent_test_macros::daemon_test]
+async fn session_read_error_does_not_release_agent_resources() {
+    let h = Harness::new().await;
+    h.services
+        .register_completion_watch(
+            &h.ws,
+            &h.ws,
+            h.agent.clone(),
+            "Watcher".into(),
+            intent_core::AgentId::from("target-agent"),
+            None,
+        )
+        .expect("register watch");
+    sqlx::query("ALTER TABLE agent_message RENAME TO missing_original_transcript")
+        .execute(h.services.store.write_pool())
+        .await
+        .unwrap();
+
+    h.services
+        .agent_delete_op(h.agent.clone(), None)
+        .await
+        .unwrap();
+
+    assert!(h
+        .services
+        .store
+        .get_agent_session_summary(&h.agent)
+        .await
+        .is_ok());
+    assert_eq!(
+        h.services.list_watches_for_parent(&h.agent).len(),
+        1,
+        "the possibly live agent keeps its watch"
+    );
+}
+
 #[intent_test_macros::daemon_test]
 async fn unobserved_claimed_cancellation_survives_last_services_store_drop_and_reopen() {
     let db = TempDb::new();
@@ -781,7 +798,7 @@ async fn unobserved_claimed_cancellation_survives_last_services_store_drop_and_r
     let store = Store::open(&db.path).await.unwrap();
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.unwrap();
-    let services = Services::new(store).with_workspaces_root(root.path().to_path_buf());
+    let services = Services::new_isolated(store).with_workspaces_root(root.path().to_path_buf());
     let (pause, resume) = services.pending_delete_test_gate.arm("background", &ws.0);
     services.delete_workspace(ws.clone()).await.unwrap();
     reached(&pause).await;
@@ -793,5 +810,66 @@ async fn unobserved_claimed_cancellation_survives_last_services_store_drop_and_r
     assert!(
         registry.install(&reopened).await.is_err(),
         "unconfirmed pre-observer owner survives all handles"
+    );
+}
+
+/// A `ws.secret.request` that lands while an agent delete is between its
+/// first steps and the row DELETE must not survive the deleted agent: the
+/// post-DELETE sweep removes it, and a later provide is refused (§5.56).
+#[intent_test_macros::daemon_test]
+async fn secret_request_racing_agent_delete_does_not_survive() {
+    let h = Harness::new().await;
+    let (pause, resume) = h
+        .services
+        .pending_delete_test_gate
+        .arm("agent-secret-window", &h.agent.0);
+    let finished = h.services.pending_delete_test_gate.completion(&h.agent.0);
+    h.services
+        .agent_schedule_delete_op(h.agent.clone(), Some(h.ws.clone()), 0)
+        .await
+        .unwrap();
+    reached(&pause).await;
+    let ticket = h
+        .services
+        .secret_request_op(h.ws.clone(), h.agent.clone(), "KEY".into(), "race".into())
+        .await
+        .expect("the row still exists while deletion is paused");
+    let request_id = ticket["requestId"].as_str().unwrap().to_string();
+    resume.notify_one();
+    reached(&finished).await;
+    assert!(h
+        .services
+        .store
+        .get_agent_session_with_transcript(&h.agent)
+        .await
+        .is_err());
+    assert!(h
+        .services
+        .secret_vault
+        .pending_owner(&h.ws, &request_id)
+        .is_none());
+    assert!(h
+        .services
+        .secret_vault
+        .resolve(&h.ws, &h.agent, &["KEY"])
+        .is_err());
+    let provided = h
+        .services
+        .secret_answer_op(
+            h.ws.clone(),
+            request_id,
+            crate::secret_requests::Outcome::Provided,
+            Some(zeroize::Zeroizing::new("v".to_string())),
+        )
+        .await;
+    assert!(
+        matches!(
+            provided,
+            Err(intent_core::Error::SecretRequest {
+                code: "secret-request-unknown",
+                ..
+            })
+        ),
+        "{provided:?}"
     );
 }

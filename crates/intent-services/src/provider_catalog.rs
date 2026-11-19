@@ -44,17 +44,6 @@ fn provider_visible(p: &intent_providers::ProviderConfig, env_has: &dyn Fn(&str)
 fn provider_row(p: &intent_providers::ProviderConfig, env_has: &dyn Fn(&str) -> bool) -> Value {
     let mut row = serde_json::Map::new();
     row.insert("id".into(), json!(p.id));
-    if let Some(token) = p.access_token() {
-        row.insert(
-            "accessToken".into(),
-            json!({
-                "kind": token.kind.wire_name(),
-                "settingPath": token.setting_path,
-                "label": token.label,
-                "guidance": token.guidance,
-            }),
-        );
-    }
     row.insert(
         "supportsFastMode".into(),
         json!(p.fast_mode_config_id().is_some()),
@@ -100,48 +89,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_access_token_capabilities_match_sensitive_settings() {
-        let v = catalog(&|_| false);
-        for provider in intent_providers::ACP_PROVIDERS {
-            let advertised = &row(&v, provider.id)["accessToken"];
-            match provider.id {
-                "claude-code" | "codex" => {
-                    let token = provider.access_token().unwrap();
-                    assert_eq!(
-                        advertised["kind"],
-                        if provider.id == "codex" {
-                            "codexAccessToken"
-                        } else {
-                            "claudeSetupToken"
-                        }
-                    );
-                    assert_eq!(
-                        advertised["settingPath"],
-                        format!("providers.{}.accessToken", provider.id)
-                    );
-                    assert!(!advertised["label"].as_str().unwrap().is_empty());
-                    assert_eq!(advertised["guidance"], token.guidance);
-                    let definition = crate::settings::definitions()
-                        .into_iter()
-                        .find(|d| d.path == token.setting_path)
-                        .unwrap();
-                    assert!(definition.sensitive);
-                    assert!(!definition.read_only);
-                }
-                _ => assert!(row(&v, provider.id).get("accessToken").is_none()),
-            }
-        }
-        let codex = row(&v, "codex")["accessToken"]["guidance"]
-            .as_str()
-            .unwrap();
-        assert!(codex.contains("Business") && codex.contains("Enterprise"));
-        assert!(row(&v, "claude-code")["accessToken"]["guidance"]
-            .as_str()
-            .unwrap()
-            .contains("claude setup-token"));
-    }
-
-    #[test]
     fn serves_all_providers_in_registry_order_without_default_id() {
         let v = catalog(&|_| false);
         let ids: Vec<&str> = v["providers"]
@@ -177,6 +124,28 @@ mod tests {
             v.get("profiles").is_none(),
             "the static builder adds no profiles"
         );
+    }
+
+    /// The FE (cloudlands-fe feat/cursor-provider) keys off this
+    /// row: id `cursor`, display name `Cursor`, test prompt supported, and
+    /// visible without any env var or feature code.
+    #[test]
+    fn cursor_row_matches_the_frontend_contract() {
+        let v = catalog(&|_| false);
+        let cursor = row(&v, "cursor");
+        assert_eq!(cursor["displayName"], "Cursor");
+        assert_eq!(cursor["shortName"], "Cursor");
+        assert_eq!(cursor["command"], "cursor-agent");
+        assert_eq!(cursor["canBeDisabled"], true);
+        assert_eq!(cursor["supportsTestPrompt"], true);
+        assert_eq!(cursor["supportsProfiles"], false);
+        assert_eq!(cursor["visible"], true);
+        assert_eq!(cursor["loginCommandHint"], "cursor-agent login");
+        assert_eq!(
+            cursor["loginDocsUrl"],
+            "https://cursor.com/docs/cli/reference/authentication"
+        );
+        assert!(cursor.get("requiresEnvVar").is_none());
     }
 
     #[test]
@@ -315,7 +284,7 @@ mod tests {
     fn supports_test_prompt_present_on_every_row_and_respects_opt_outs() {
         let v = catalog(&|_| false);
         for p in v["providers"].as_array().unwrap() {
-            let expected = p["id"] != "unsloth" && p["id"] != "antigravity";
+            let expected = p["id"] != "unsloth";
             assert_eq!(
                 p["supportsTestPrompt"], expected,
                 "supportsTestPrompt mismatch for {}",

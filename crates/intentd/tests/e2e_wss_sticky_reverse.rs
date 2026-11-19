@@ -44,7 +44,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -93,11 +93,13 @@ async fn boot_with(opts: WsOptions) -> Fixture {
     let workspaces_root = dir.join("workspaces");
     std::fs::create_dir_all(&workspaces_root).expect("mkdir hermetic root");
     let registry = Arc::new(PrimaryReverseRegistry::new());
-    let services = Services::new(store)
-        .with_assets_root(dir.join("assets"))
-        .with_workspaces_root(workspaces_root)
-        .with_event_bus(bus.clone())
-        .with_reverse_dispatch(registry.clone());
+    let services = intent_app::compose(
+        Services::new_isolated(store)
+            .with_assets_root(dir.join("assets"))
+            .with_workspaces_root(workspaces_root)
+            .with_event_bus(bus.clone())
+            .with_reverse_dispatch(registry.clone()),
+    );
     let api: Arc<dyn WorkspaceApi> = Arc::new(services);
     let opts = WsOptions {
         base_port: 0,
@@ -533,7 +535,6 @@ async fn agent_screenshot_timeout_returns_before_outer_deadline() {
         hello("timeout-client", true),
     )
     .await;
-    let started = Instant::now();
     let call = intent_core::spawn_daemon({
         let api = fx.api.clone();
         async move {
@@ -553,7 +554,8 @@ async fn agent_screenshot_timeout_returns_before_outer_deadline() {
     assert_eq!(reverse["method"], "browser.exec");
     assert_eq!(reverse["params"]["actions"][0]["action"], "screenshot");
     // Leave the reverse request unanswered and prove the same sticky-primary
-    // path used by ws.browser.exec reports the error inside the outer budget.
+    // path used by ws.browser.exec applies the 20s screenshot deadline, not
+    // the 30s default that would outlast the agent tool's outer budget.
     let err = timeout(
         intentd_test_support::test_timeout(Duration::from_secs(25)),
         call,
@@ -562,14 +564,16 @@ async fn agent_screenshot_timeout_returns_before_outer_deadline() {
     .expect("inner screenshot timeout must settle first")
     .expect("join")
     .expect_err("unanswered screenshot must fail");
-    let elapsed = started.elapsed();
+    let message = err.to_string();
     assert!(
-        err.to_string()
-            .contains("reverse request timed out: browser.exec"),
+        message.contains("reverse request timed out: browser.exec"),
         "unexpected error: {err}"
     );
-    assert!(elapsed >= Duration::from_secs(19), "elapsed={elapsed:?}");
-    assert!(elapsed < Duration::from_secs(30), "elapsed={elapsed:?}");
+    // The daemon-side timeout names the deadline it applied (§5.14).
+    assert!(
+        message.contains(" did not accept or answer the request within 20s"),
+        "screenshot must use the 20s reverse deadline: {err}"
+    );
 
     fx.ws.stop().await;
 }
@@ -1481,6 +1485,78 @@ async fn successful_claim_rehomes_the_tab_to_the_driving_client_and_pin_changes_
         "{listed}"
     );
     assert_eq!(listed["result"]["tabs"][0]["ownerAgentId"], "agent-1");
+
+    fx.ws.stop().await;
+}
+
+/// Regression (intent-hq/intent#7855): two desktops are connected, and the
+/// user creates a workspace on the one that connected second, looks at it,
+/// then looks away. An agent `browser.exec` for that unpinned workspace with
+/// no claimed tabs goes to the client that last focused it, not to the
+/// first-connected one, which never showed it. A client whose focus never
+/// touched the workspace keeps the first-connected fallback.
+#[intent_test_macros::daemon_test]
+async fn agent_browser_exec_prefers_the_client_that_last_focused_the_workspace() {
+    let fx = boot().await;
+    let mut laptop = connect(fx.port).await;
+    let _ = wss_rpc(&mut laptop, 1, "client.hello", hello("laptop", true)).await;
+    let mut studio = connect(fx.port).await;
+    let _ = wss_rpc(&mut studio, 1, "client.hello", hello("studio", true)).await;
+    assert_eq!(fx.registry.len(), 2);
+
+    let ws_id = create_workspace(&mut studio, 2, "Created on the studio").await;
+    let other_ws = create_workspace(&mut studio, 3, "Never focused").await;
+    for (id, focus) in [(4, json!([{ "workspaceId": ws_id }])), (5, json!([]))] {
+        let reply = wss_rpc(
+            &mut studio,
+            id,
+            "presence.update",
+            json!({ "focus": focus }),
+        )
+        .await;
+        assert_eq!(reply["result"]["ok"], true, "presence.update: {reply}");
+    }
+
+    let screenshot = |workspace: String| {
+        let api = fx.api.clone();
+        intent_core::spawn_daemon(async move {
+            api.browser_exec(
+                WorkspaceId::from(workspace.as_str()),
+                vec![json!({ "action": "screenshot" })],
+                None,
+                None,
+            )
+            .await
+        })
+    };
+    let fe_result = json!({
+        "success": true,
+        "results": [{ "action": "screenshot", "success": true, "result": { "base64": "..." } }]
+    });
+
+    let call = screenshot(ws_id.clone());
+    let forwarded = answer_reverse(&mut studio, Duration::from_secs(2), fe_result.clone()).await;
+    assert_eq!(forwarded["params"]["workspaceId"], ws_id.as_str());
+    assert!(
+        try_read_text(&mut laptop, Duration::from_millis(200))
+            .await
+            .is_none(),
+        "the first-connected client never focused the workspace and must not get its browser ops",
+    );
+    call.await.expect("join").expect("ok");
+
+    let clients = fx
+        .api
+        .browser_clients(WorkspaceId::from(ws_id.as_str()), None)
+        .await
+        .expect("browser clients");
+    assert_eq!(clients["workspace"]["clientId"], "studio", "{clients}");
+    assert_eq!(clients["workspace"]["source"], "focus", "{clients}");
+
+    let call = screenshot(other_ws.clone());
+    let forwarded = answer_reverse(&mut laptop, Duration::from_secs(2), fe_result).await;
+    assert_eq!(forwarded["params"]["workspaceId"], other_ws.as_str());
+    call.await.expect("join").expect("ok");
 
     fx.ws.stop().await;
 }

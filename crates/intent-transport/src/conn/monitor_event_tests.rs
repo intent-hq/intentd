@@ -34,7 +34,7 @@ impl Document {
         caller: Caller,
     ) -> Self {
         let api: Arc<dyn WorkspaceApi> = services;
-        let connection = with_credential_context(false, Some(caller.clone()), None, async {
+        let connection = with_credential_context(false, Some(caller.clone()), None, None, async {
             ReadConnectionGuard::bind(api.as_ref(), RepositoryWireEntry::AdmittedLocal)
         })
         .await;
@@ -68,6 +68,7 @@ impl Document {
                     false,
                     Some(self.caller.clone()),
                     None,
+                    self.guard.desktop_connection(),
                     self.connection.run(async {
                         process_frame(
                             &raw,
@@ -159,7 +160,7 @@ async fn check_retirement(action: &str, wss: bool) {
     workspace.id = intent_core::WorkspaceId::new();
     store.insert_workspace(&workspace).await.unwrap();
     let agent = AgentId::new();
-    let session = serde_json::from_value(json!({"id":agent,"workspaceId":workspace.id,"name":"monitor owner","status":"idle","createdAt":now_iso(),"updatedAt":now_iso()})).unwrap();
+    let session: intent_core::AgentSession = serde_json::from_value(json!({"id":agent,"workspaceId":workspace.id,"name":"monitor owner","status":"idle","createdAt":now_iso(),"updatedAt":now_iso()})).unwrap();
     store.insert_agent_session(&session).await.unwrap();
     let row = PrMonitor {
         monitor_id: PrMonitorId::new(),
@@ -181,7 +182,7 @@ async fn check_retirement(action: &str, wss: bool) {
     };
     assert!(store.insert_pr_monitor(&row).await.unwrap());
     let bus = EventBus::new(store.clone());
-    let services = Arc::new(Services::new(store.clone()).with_event_bus(bus.clone()));
+    let services = Arc::new(Services::new_isolated(store.clone()).with_event_bus(bus.clone()));
     services.initialize_repository_wire().await.unwrap();
     let caller = Caller::Wire {
         principal_id: store.get_primary_principal().await.unwrap().id,
@@ -361,7 +362,7 @@ async fn check_chat_retirement(action: &str, wss: bool, progressive: bool) {
     workspace.id = intent_core::WorkspaceId::new();
     store.insert_workspace(&workspace).await.unwrap();
     let agent = AgentId::new();
-    let session = serde_json::from_value(json!({"id":agent,"workspaceId":workspace.id,"name":"history owner","status":"idle","createdAt":now_iso(),"updatedAt":now_iso()})).unwrap();
+    let session: intent_core::AgentSession = serde_json::from_value(json!({"id":agent,"workspaceId":workspace.id,"name":"history owner","status":"idle","createdAt":now_iso(),"updatedAt":now_iso()})).unwrap();
     store.insert_agent_session(&session).await.unwrap();
     let message = store
         .append_agent_message(
@@ -373,7 +374,7 @@ async fn check_chat_retirement(action: &str, wss: bool, progressive: bool) {
         .await
         .unwrap();
     let bus = EventBus::new(store.clone());
-    let services = Arc::new(Services::new(store.clone()).with_event_bus(bus.clone()));
+    let services = Arc::new(Services::new_isolated(store.clone()).with_event_bus(bus.clone()));
     services.initialize_repository_wire().await.unwrap();
     let caller = Caller::Wire {
         principal_id: store.get_primary_principal().await.unwrap().id,

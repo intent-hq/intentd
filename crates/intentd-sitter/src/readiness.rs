@@ -19,11 +19,16 @@ use std::time::{Duration, Instant};
 /// which answers within seconds when healthy.
 ///
 /// The budget covers the whole restart, so it must stay above the
-/// supervisor's [`crate::supervisor::SupervisorConfig::kill_timeout`] (30s
+/// supervisor's [`crate::supervisor::DEFAULT_KILL_TIMEOUT`] (90s
 /// — how long a graceful stop waits before force-killing the old daemon)
 /// plus new-daemon startup: a SIGTERM-slow old daemon eats that much of it
-/// first. Revisit this constant if `kill_timeout` grows.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// first.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(150);
+
+// The restart budget leaves at least a minute for startup after the slowest
+// graceful stop.
+const _: () =
+    assert!(DEFAULT_TIMEOUT.as_secs() >= crate::supervisor::DEFAULT_KILL_TIMEOUT.as_secs() + 60);
 
 /// Test-only env override (integer milliseconds) for [`DEFAULT_TIMEOUT`],
 /// matching the `INTENTD_SITTER_*_MS` convention of
@@ -434,6 +439,7 @@ mod tests {
         budget.observe(&ProbeStatus::Starting {
             attempt_id: "a".into(),
         });
+        // fixed-deadline: allow — not a wait: a synthetic deadline input that must stay under the 1s StartupBudget so the renewal assertion means something
         budget.deadline = Instant::now() + Duration::from_millis(100);
         let before_restart = budget.deadline;
         budget.observe(&ProbeStatus::Starting {
@@ -601,12 +607,9 @@ mod tests {
             dir.path(),
             r#"echo '{ "version": "0.9.10" }'; exec sleep 600"#,
         );
-        let started = Instant::now();
+        // A probe that waited for the child would read the valid status once
+        // the sleep ends and answer Some; None comes only from the deadline.
         let probed = probe_daemon_version_with_timeout(&hung, Duration::from_millis(200));
-        assert_eq!(probed, None);
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "probe must not wait for the hung child"
-        );
+        assert_eq!(probed, None, "probe must not wait for the hung child");
     }
 }

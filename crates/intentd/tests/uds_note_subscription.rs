@@ -7,7 +7,7 @@
 
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,6 +41,7 @@ impl TempDb {
 /// stall can exceed several seconds (monorepo#601: the old fixed 2s windows
 /// tripped exactly there), so the deadline only bounds how long a genuinely
 /// broken run takes to fail — it never delays a passing run.
+// fixed-deadline: allow — stays under nextest's unscaled 180 s slow-timeout kill: a 60 s base scaled ×3 would reach it (.config/nextest.toml), so a stall still panics naming its step
 const DEADLINE: Duration = Duration::from_secs(60);
 
 async fn connect_retry(socket: &PathBuf) -> UnixStream {
@@ -122,7 +123,7 @@ fn boot(
     let socket = sock_dir.path().join("uds.sock");
     let ws_root = common::hermetic_workspaces_root();
     let services: Arc<dyn intent_core::WorkspaceApi> = Arc::new(
-        Services::new(bus.store().clone())
+        Services::new_isolated(bus.store().clone())
             .with_workspaces_root(ws_root.path().to_path_buf())
             .with_event_bus(bus.clone()),
     );

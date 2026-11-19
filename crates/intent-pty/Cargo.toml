@@ -1,6 +1,6 @@
 [package]
 name = "intent-pty"
-version = "0.11.28"
+version = "0.11.252"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -8,12 +8,16 @@ license.workspace = true
 description = "Unified PTY host for terminals and scripts: scrollback, multi-client attach (§12)"
 
 [dependencies]
-intent-core = { path = "../intent-core", version = "0.11.28" }
+anyhow.workspace = true
+intent-core = { workspace = true }
 nix.workspace = true
 portable-pty.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 intentd-test-support = { path = "../intentd-test-support" }

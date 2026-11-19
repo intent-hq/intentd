@@ -746,10 +746,32 @@ use std::time::{Duration, Instant};
 // 14.0 removes archived script lists and terminal monitor history; active pages and lazy details.
 // 14.1 adds owner-only startup readiness and indexing observations.
 // 15.0 removes system.importLegacy, the legacy import CLI commands and first-boot import.
-// 15.1 adds scoped repository pages and owner-bound GitLab child Git policy methods.
+// 15.1 adds scoped repository pages and owner-bound GitLab child Git policy methods,
+// human workspace discussion history, sends, live messages, and capability-gated
+// persisted guest roles with owner-only role assignment.
+// 15.2 adds the Retired workspace state: workspace.retire, includeRetired list opt-in
+// (workspace.list/subscribe/findByPullRequest, crossWorkspace.listSiblings) and the
+// workspace-retired / retire-unsupported errors.
+// 15.3 adds plain-folder workspaces: Workspace.plainFolder and the workspace.create
+// plainFolder option (plain-folder-path-rejected); workspace.update refuses plainFolder.
+// 15.4 adds bounded object reads (boundedReads: 1): maxBytes caps file.read,
+// git.showFile and note.readAsset replies under the read budget (callers without it
+// still get the whole object), and git.showFileChunk / note.readAssetChunk read whole
+// objects in windows.
+// 16.0 retires per-agent CoW sandboxes (agentIsolation: 2): agent.delegate refuses
+// isolation "cow" with isolation-removed, sandbox.cow.merge / sandbox.cow.discard are
+// removed (-32601), sandbox:cow:* events and the session sandboxId / sandboxPath /
+// sandboxBranch fields are no longer emitted. Workspace checkoutMode "cow" stays.
+// 17.0 removes workspace.duplicate (-32601), Workspace.cowSupported and
+// system.capabilities.cowSupported, and retires the workspace.cowIsolation setting:
+// local-repository creates always provision a linked worktree, and CoW is used only
+// to hydrate from the repo cache.
+// 18.0 removes guided Antigravity setup: providers.setup.status/start/login/cancel
+// (-32601), the providers.setup.openLogin reverse RPC and the antigravitySetup
+// capability. Antigravity now runs the user's `agy acp`.
 // The 13.9/13.10 note paging, annotation and cancellable deletion surface was
 // later removed without a version bump: no client ever adopted it.
-pub const PROTOCOL_VERSION: &str = "15.1";
+pub const PROTOCOL_VERSION: &str = "18.0";
 
 /// Maximum size in bytes of a single inbound JSON-RPC message accepted by
 /// either transport (one newline-delimited UDS frame, one WebSocket text
@@ -789,11 +811,13 @@ const BULK_TRANSFER_METHODS: &[&str] = &[
     "file.write",
     "note.saveAsset",
     "voice.transcribe",
-    // Outbound: chunked/base64 downloads and whole-content reads.
+    // Outbound: chunked/base64 downloads. Whole-object reads (`file.read`,
+    // `git.showFile`, `note.readAsset`) are capped under the read budget and
+    // warn like any other read.
     "workspace.export.read",
-    "file.read",
     "file.readChunk",
-    "note.readAsset",
+    "git.showFileChunk",
+    "note.readAssetChunk",
     "drafts.get",
 ];
 
@@ -983,14 +1007,22 @@ mod tests {
             "note.saveAsset",
             "voice.transcribe",
             "workspace.export.read",
-            "file.read",
             "file.readChunk",
-            "note.readAsset",
+            "git.showFileChunk",
+            "note.readAssetChunk",
             "drafts.get",
         ] {
             assert!(is_bulk_transfer_method(method), "{method} must be exempt");
         }
-        for method in ["git.diffs", "agent.getConversation", "workspace.list", ""] {
+        for method in [
+            "git.diffs",
+            "agent.getConversation",
+            "workspace.list",
+            "file.read",
+            "git.showFile",
+            "note.readAsset",
+            "",
+        ] {
             assert!(!is_bulk_transfer_method(method), "{method:?} must warn");
         }
     }

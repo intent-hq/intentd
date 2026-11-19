@@ -201,15 +201,45 @@ mod collaborator_fan_out {
     /// collaborator with. Shared so a test can revoke membership mid-stream.
     struct MembershipApi {
         members: Arc<Mutex<HashSet<String>>>,
+        /// The subscriber's durable host role; `None` answers as unavailable.
+        role: Option<intent_core::HostRole>,
     }
 
     impl WorkspaceApi for MembershipApi {
+        fn principal_host_role(
+            &self,
+            principal_id: PrincipalId,
+        ) -> BoxFuture<'_, intent_core::Result<intent_core::HostRole>> {
+            let _ = principal_id;
+            let role = self.role;
+            Box::pin(async move {
+                role.ok_or_else(|| Error::Forbidden("host authority unavailable".into()))
+            })
+        }
+
         fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, intent_core::Result<Workspace>> {
             let allowed = self.members.lock().unwrap().contains(id.as_str());
+            // `manage-*` and `view-*` workspaces report the caller's
+            // management authority; others report no membership.
+            let membership = ["manage-", "view-"]
+                .iter()
+                .position(|prefix| id.as_str().starts_with(prefix))
+                .map(|kind| intent_core::WorkspaceMembership {
+                    can_manage: kind == 0,
+                    owner_principal_id: None,
+                    my_role: Some(if kind == 0 {
+                        intent_core::WorkspaceRole::Manager
+                    } else {
+                        intent_core::WorkspaceRole::Collaborator
+                    }),
+                    member_count: 2,
+                    open_invite_count: 0,
+                });
             Box::pin(async move {
                 if allowed {
                     Ok(Workspace {
                         id,
+                        membership,
                         ..intent_core::chief_workspace()
                     })
                 } else {
@@ -245,8 +275,11 @@ mod collaborator_fan_out {
     /// bulk lane until it stays quiet for a short window.
     async fn delivered(rx: &mut OutboundReceiver) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        while let Ok(Some(frame)) =
-            tokio::time::timeout(Duration::from_millis(300), rx.bulk.recv()).await
+        while let Ok(Some(frame)) = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(300)),
+            rx.bulk.recv(),
+        )
+        .await
         {
             let v: Value = serde_json::from_str(&frame).unwrap();
             assert_eq!(v["method"], "events.event");
@@ -275,6 +308,16 @@ mod collaborator_fan_out {
     /// Subscribe through the real fast path under `caller`, with `members`
     /// as the caller's member workspaces.
     async fn subscribe(caller: Caller, members: &[&str], params: Value) -> Harness {
+        subscribe_as(caller, None, members, params).await
+    }
+
+    /// [`subscribe`] with the durable host role the services report.
+    async fn subscribe_as(
+        caller: Caller,
+        role: Option<intent_core::HostRole>,
+        members: &[&str],
+        params: Value,
+    ) -> Harness {
         let dir = tempfile::Builder::new()
             .prefix("intent-transport-collab-fanout-")
             .tempdir()
@@ -289,6 +332,7 @@ mod collaborator_fan_out {
         ));
         let api: Arc<dyn WorkspaceApi> = Arc::new(MembershipApi {
             members: Arc::clone(&members),
+            role,
         });
         let (out_tx, mut rx) = outbound_channel();
         let mut subs = ConnSubs::default();
@@ -514,6 +558,54 @@ mod collaborator_fan_out {
         drop(h.subs);
     }
 
+    /// `cloudMachine:changed`: provider changes (global) reach every member;
+    /// a machine's change carries its workspace and reaches only members who
+    /// can manage it (not those who can only view it), as `cloudMachines.list`
+    /// shows them; guests get neither.
+    #[tokio::test]
+    async fn cloud_machine_changes_reach_members_by_workspace_and_never_guests() {
+        use intent_core::events::CLOUD_MACHINE_CHANGED;
+        async fn run(role: intent_core::HostRole) -> Vec<(String, String)> {
+            let caller = Caller::Wire {
+                principal_id: PrincipalId::new(),
+                host_role: role,
+            };
+            let mut h = subscribe_as(
+                caller,
+                Some(role),
+                &["manage-1", "view-1"],
+                json!({ "eventTypes": ["cloudMachine:changed"] }),
+            )
+            .await;
+            for (workspace, data) in [
+                ("", json!({ "provider": { "id": "e2b" } })),
+                ("manage-1", json!({ "machine": { "id": "m-1" } })),
+                ("view-1", json!({ "machine": { "id": "m-3" } })),
+                ("view-1", json!({ "machineId": "m-3", "removed": true })),
+                ("ws-2", json!({ "machine": { "id": "m-2" } })),
+                ("ws-2", json!({ "machineId": "m-2", "removed": true })),
+            ] {
+                h.bus
+                    .publish(&event_with(CLOUD_MACHINE_CHANGED, workspace, data))
+                    .await
+                    .unwrap();
+            }
+            let seen = delivered(&mut h.rx).await;
+            drop(h.subs);
+            seen
+        }
+        let cloud = CLOUD_MACHINE_CHANGED.to_string();
+        assert_eq!(
+            run(intent_core::HostRole::Member).await,
+            vec![
+                (cloud.clone(), String::new()),
+                (cloud, "manage-1".to_owned())
+            ],
+            "a member sees the provider and the machines of workspaces it manages"
+        );
+        assert_eq!(run(intent_core::HostRole::Guest).await, Vec::new());
+    }
+
     #[tokio::test]
     async fn non_administrator_receives_only_allowlisted_types() {
         let guest = Caller::Wire {
@@ -577,8 +669,11 @@ mod collaborator_fan_out {
             .await
             .unwrap();
         let mut out = Vec::new();
-        while let Ok(Some(frame)) =
-            tokio::time::timeout(Duration::from_millis(300), h.rx.bulk.recv()).await
+        while let Ok(Some(frame)) = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(300)),
+            h.rx.bulk.recv(),
+        )
+        .await
         {
             let v: Value = serde_json::from_str(&frame).unwrap();
             assert_eq!(v["params"]["event"]["type"], AGENT_QUEUE_UPDATED);
@@ -658,8 +753,11 @@ mod collaborator_fan_out {
             h.bus.publish(&ev).await.unwrap();
         }
         let mut out = Vec::new();
-        while let Ok(Some(frame)) =
-            tokio::time::timeout(Duration::from_millis(300), h.rx.bulk.recv()).await
+        while let Ok(Some(frame)) = tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_millis(300)),
+            h.rx.bulk.recv(),
+        )
+        .await
         {
             let v: Value = serde_json::from_str(&frame).unwrap();
             assert_eq!(v["params"]["event"]["type"], AGENT_QUEUE_PROCESSING);
@@ -1075,7 +1173,7 @@ mod emit_path_taxonomy {
     /// left off `ALL_EVENT_TYPES` (owner-only by default-deny; see the core
     /// golden's `collaborator_predicate_is_default_deny`). Adding a new
     /// entry here is the wrong fix for a new emit — add it to the taxonomy.
-    const PRE_TAXONOMY_EMITS: &[&str] = &["sandbox:cow:created", "sandbox:cow:merged"];
+    const PRE_TAXONOMY_EMITS: &[&str] = &[];
 
     /// Production literals that have the `ns:name` shape but are not event
     /// types (each listed with the file that carries it). Frozen: a new
@@ -1088,7 +1186,7 @@ mod emit_path_taxonomy {
         // delivers to the parent agent; never published on the bus.
         "agent:reportToParent",
         // model_catalog.rs — models-cache version key.
-        "antigravity-executable-v1:missing",
+        "antigravity-agy-v1:missing",
     ];
 
     /// `ns:name`, `ns:name:sub`, … — segments of `[A-Za-z0-9._-]`, each
@@ -1817,16 +1915,153 @@ async fn permission_delivery_rechecks_guest_management_without_visibility_cache(
     .await;
 }
 
-/// Frozen monorepo contract: 531eb9ee2f231f383fcd192f7c33b022bb795ead.
-/// Keep this byte-for-byte corpus shared with the frontend consumer.
+#[tokio::test]
+async fn guest_roles_script_delivery_rechecks_downgrade_without_visibility_cache() {
+    use intent_core::{BoxFuture, HostRole, Workspace, WorkspaceMembership, WorkspaceRole};
+    use std::sync::atomic::AtomicBool;
+
+    struct PermissionApi {
+        manages: AtomicBool,
+        manager: AtomicBool,
+        role: std::sync::Mutex<Option<HostRole>>,
+    }
+    impl WorkspaceApi for PermissionApi {
+        fn principal_host_role(
+            &self,
+            _: PrincipalId,
+        ) -> BoxFuture<'_, intent_core::Result<HostRole>> {
+            let role = *self.role.lock().unwrap();
+            Box::pin(
+                async move { role.ok_or_else(|| intent_core::Error::NotFound("revoked".into())) },
+            )
+        }
+        fn script_get(
+            &self,
+            _: WorkspaceId,
+            id: String,
+        ) -> BoxFuture<'_, intent_core::Result<Value>> {
+            Box::pin(async move {
+                Ok(json!({"purpose": if id == "saved" { "saved" } else { "oneOff" }}))
+            })
+        }
+        fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, intent_core::Result<Workspace>> {
+            let manages = self.manages.load(Ordering::SeqCst);
+            let scoped_operator = self.manager.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if id.as_str() != "owned" {
+                    return Err(intent_core::Error::NotFound("hidden".into()));
+                }
+                Ok(Workspace {
+                    id,
+                    membership: Some(WorkspaceMembership {
+                        can_manage: manages,
+                        owner_principal_id: None,
+                        my_role: Some(if manages {
+                            WorkspaceRole::Owner
+                        } else if scoped_operator {
+                            WorkspaceRole::Manager
+                        } else {
+                            WorkspaceRole::Collaborator
+                        }),
+                        member_count: 1,
+                        open_invite_count: 0,
+                    }),
+                    ..intent_core::chief_workspace()
+                })
+            })
+        }
+    }
+    let api = Arc::new(PermissionApi {
+        manages: AtomicBool::new(false),
+        manager: AtomicBool::new(true),
+        role: std::sync::Mutex::new(Some(HostRole::Guest)),
+    });
+    let dyn_api: Arc<dyn WorkspaceApi> = api.clone();
+    let caller = Caller::Wire {
+        principal_id: PrincipalId::new(),
+        host_role: HostRole::Guest,
+    };
+    crate::context::with_request_context(true, Some(caller), async {
+        let mut gate = MembershipGate::for_current_caller(&dyn_api).unwrap();
+        let mut ev = Event {
+            id: "permission-event".into(),
+            workspace_id: WorkspaceId::from("owned"),
+            timestamp: intent_core::now_iso(),
+            event_type: intent_core::events::AGENT_PERMISSION_REQUEST.into(),
+            actor: EventActor::default(),
+            session_id: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: None,
+            data: json!({"requestId":"secret", "workspaceId":"owned", "canManage":true}),
+        };
+        assert!(
+            !gate.allows(&ev).await,
+            "Managers do not inherit permission approval"
+        );
+        for ty in [
+            intent_core::events::SCRIPT_CHANGED,
+            intent_core::events::SCRIPT_OUTPUT,
+            intent_core::events::SCRIPT_STATE,
+        ] {
+            ev.event_type = ty.into();
+            ev.data = json!({"scriptId":"one-off","script":{"purpose":"oneOff"}});
+            assert!(!gate.allows(&ev).await, "one-off script events are private");
+            ev.data = json!({"scriptId":"saved","script":{"purpose":"saved"}});
+            assert!(gate.allows(&ev).await);
+            api.manager.store(false, Ordering::SeqCst);
+            assert!(
+                !gate.allows(&ev).await,
+                "downgrade without an event invalidation must revoke output"
+            );
+            api.manager.store(true, Ordering::SeqCst);
+            assert!(gate.allows(&ev).await);
+            ev.workspace_id = WorkspaceId::from("unrelated");
+            assert!(!gate.allows(&ev).await);
+            ev.workspace_id = WorkspaceId::from("owned");
+        }
+        ev.event_type = intent_core::events::SCRIPT_CHANGED.into();
+        ev.data = json!({"scriptId":"removed", "action":"removed", "purpose":"oneOff"});
+        assert!(!gate.allows(&ev).await);
+        ev.data["purpose"] = json!("saved");
+        assert!(
+            gate.allows(&ev).await,
+            "saved removal invalidates cached rows"
+        );
+        api.manager.store(false, Ordering::SeqCst);
+        assert!(!gate.allows(&ev).await);
+        api.manager.store(true, Ordering::SeqCst);
+        ev.data = json!({"scriptId":"formerly-saved", "action":"guest-access-revoked"});
+        assert!(
+            gate.allows(&ev).await,
+            "only the invalidation is delivered after reclassification"
+        );
+        api.manager.store(false, Ordering::SeqCst);
+        assert!(!gate.allows(&ev).await);
+        api.manager.store(true, Ordering::SeqCst);
+        for ty in [
+            intent_core::events::TERMINAL_DATA,
+            intent_core::events::HOST_EXEC_STDOUT,
+            intent_core::events::AGENT_PERMISSION_REQUEST,
+        ] {
+            ev.event_type = ty.into();
+            assert!(!gate.allows(&ev).await);
+        }
+        ev.event_type = intent_core::events::SCRIPT_OUTPUT.into();
+        *api.role.lock().unwrap() = None;
+        assert!(!gate.allows(&ev).await, "revoked principal fails closed");
+    })
+    .await;
+}
+
+/// The monorepo's `docs/protocol/fixtures/event-stream-recovery/contract.json`,
+/// copied through its shared fixture-copy tool
+/// (`scripts/event-stream-recovery-contract.mjs`): the lock
+/// `fixtures/event-stream-recovery.lock.json` names the monorepo commit and CI
+/// verifies the copy against it. Re-export the copy instead of editing it.
 #[test]
-fn recovery_fixture_provenance() {
-    use sha2::{Digest, Sha256};
+fn recovery_fixture_request_validation() {
     let bytes = include_bytes!("fixtures/event-stream-recovery.json");
-    assert_eq!(
-        hex::encode(Sha256::digest(bytes)),
-        "972219db1abdff8b90e62800ab50b2806c8701c382569fdc556f7fbe022435a9"
-    );
     let corpus: Value = serde_json::from_slice(bytes).unwrap();
     for case in corpus["requestValidation"].as_array().unwrap() {
         // Presence of an id is connection admission, checked by the transport

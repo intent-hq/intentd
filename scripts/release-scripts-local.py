@@ -9,7 +9,7 @@ are not run. Suites that need CI-only tooling are skipped with
 
 - a `taiki-e/install-action` step makes its tool@version a requirement for every
   later step, as in CI (release-plz);
-- a step that runs the cargo-dist installer needs `dist` at the
+- a step that runs the cargo-dist installer (or install-cargo-dist.sh) needs `dist` at the
   dist-workspace.toml cargo-dist-version;
 - HOST_RULES below name the suites that depend on the host itself. A rule whose
   suite is no longer in the job is a setup error, so the table cannot go stale;
@@ -43,13 +43,13 @@ ASSIGNMENT = re.compile(r'^([A-Za-z_]\w*)=("[^"]*"|\'[^\']*\'|\S*)\s+')
 VARIABLE = re.compile(r'\$\{?([A-Za-z_]\w*)')
 TEST_COMMAND = re.compile(r'^(?:python3(?:\s+-[A-Za-z]+)*\s+)?(?:\.{1,2}/)*scripts/test-[\w.-]+(?:\s+[^;&|<>`$()]*)?$')
 # Non-test lines a test step may carry: CI-only setup the runner leaves out.
-SETUP_LINE = re.compile(r'^(?:[A-Za-z_]\w*=|python3 -m pip install\s|curl\s|rustup\s|'
+SETUP_LINE = re.compile(r'^(?:[A-Za-z_]\w*=|python3 -m pip install\s|curl\s|rustup\s|bash scripts/install-|'
                         r'python3 scripts/setup-|echo\s.*>>\s*"?\$GITHUB_(?:ENV|PATH)"?$)')
 VERSION = re.compile(r'(\d+(?:\.\d+)+)')
 
 
 # Leave the caller's worktree as found: a suite importing a sibling module
-# would otherwise write scripts/__pycache__, which nothing git-ignores there.
+# would otherwise write scripts/__pycache__ (git-ignored, but left on disk).
 SUITE_ENV = {'PYTHONDONTWRITEBYTECODE': '1'}
 
 
@@ -105,9 +105,27 @@ def sccache_rule(root):
     return f'sccache >= {pinned}', check
 
 
+def actionlint_rule(root):
+    """CI installs the pinned actionlint and shellcheck before this suite and
+    sets REQUIRE_ACTIONLINT=1, which makes it fail rather than skip without them."""
+    text = (root / 'scripts/lint-workflows.sh').read_text()
+    match = re.search(r'^ACTIONLINT_VERSION="([^"]+)"', text, re.M)
+    if not match:
+        raise SetupError('scripts/lint-workflows.sh has no ACTIONLINT_VERSION="..." line')
+    tools = [exact_tool('actionlint', match.group(1)), exact_tool('shellcheck', '')]
+
+    def check():
+        for name, tool in tools:
+            if found := tool():
+                return f'{name.split()[0]} {found}'
+        return None
+    return ' and '.join(name for name, _ in tools), check
+
+
 # Suites that depend on the host itself rather than on a tool CI installs.
 HOST_RULES = {
     'test-release-cache-smoke.py': sccache_rule,
+    'test-lint-workflows.sh': actionlint_rule,
 }
 
 
@@ -193,7 +211,7 @@ def plan(root, workflow, job):
         shell = step.get('shell', job_shell)
         if shell not in (None, 'bash'):
             needs.append(ci_context(f'step runs under shell {shell!r}'))
-        if 'cargo-dist-installer' in run:
+        if 'cargo-dist-installer' in run or 'install-cargo-dist.sh' in run:
             needs.append(exact_tool('dist', dist_pin(root)))
         cwd = root / str(step.get('working-directory', '.'))
         local = set()
