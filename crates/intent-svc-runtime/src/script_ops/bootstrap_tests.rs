@@ -15,7 +15,7 @@ async fn purged_scripts_are_not_reseeded_by_an_inflight_first_list() {
             .execute(h.services.store().write_pool())
             .await
             .unwrap();
-        let park = SupervisePark::new("bootstrap persist");
+        let park = script_park("bootstrap persist");
         let mut mgr = h.services.script_manager();
         mgr.parks.bootstrap_persist = Some(park.clone());
         let listing = {
@@ -217,7 +217,7 @@ async fn concurrent_list_never_sees_a_partial_bootstrap() {
         .execute(h.services.store().write_pool())
         .await
         .unwrap();
-    let park = SupervisePark::new("bootstrap registered");
+    let park = script_park("bootstrap registered");
     let mut mgr = h.services.script_manager();
     mgr.parks.bootstrap_registered = Some(park.clone());
     let bootstrapping = {

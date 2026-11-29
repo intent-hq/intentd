@@ -113,7 +113,7 @@ async fn script_snapshot_replacement_fences_captured_terminal_publication() {
             let h = harness().await;
             let id = one_off(&h, "true").await;
             let mut mgr = h.services.script_manager();
-            let park = SupervisePark::new("terminal persist");
+            let park = script_park("terminal persist");
             mgr.parks.terminal_persist = Some(park.clone());
             let generation = mgr
                 .scripts
@@ -181,7 +181,7 @@ async fn script_snapshot_detached_completion_cannot_clear_successor_marker() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
     let mut mgr = h.services.script_manager();
-    let park = SupervisePark::new("terminal persist");
+    let park = script_park("terminal persist");
     mgr.parks.terminal_persist = Some(park.clone());
     let run = {
         let mgr = mgr.clone();

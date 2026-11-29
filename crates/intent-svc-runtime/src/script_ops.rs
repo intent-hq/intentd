@@ -4104,6 +4104,19 @@ mod tests {
     /// Headroom between a `LIVENESS` expiry and nextest's kill so the failing
     /// wait's diagnostic and process teardown complete before the SIGKILL.
     const TEARDOWN_MARGIN: Duration = Duration::from_secs(30);
+    /// Reach and hold budget of [`script_park`], before the `test_timeout`
+    /// stretch: the 3x `make` stretch gives `LIVENESS` (150 s), the wait the
+    /// hand-rolled parks used, for a window a script process must reach first.
+    const SCRIPT_PARK_BASE: Duration = Duration::from_secs(50);
+
+    /// A script-manager park with `LIVENESS`-scale budgets.
+    fn script_park(name: &str) -> Arc<SupervisePark> {
+        Arc::new(
+            SupervisePark::unshared(name)
+                .with_reach_timeout(SCRIPT_PARK_BASE)
+                .with_hold_timeout(SCRIPT_PARK_BASE),
+        )
+    }
     /// Service command lifetime long enough that a service under test cannot
     /// exit (and auto-restart, killing its PTY) mid-assertion under load
     /// (monorepo#515). Outlives `LIVENESS` so a negative check bounded by it
@@ -5590,7 +5603,7 @@ mod tests {
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         h.services.shutdown_pty_sessions().await;
 
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         h.services =
             crate::test_runtime::with_runtime(Services::new_isolated(h.services.store().clone()))
                 .with_event_bus(h.bus.clone())
@@ -5676,7 +5689,7 @@ mod tests {
                 .set_script_was_running(h.ws.as_str(), &id, restoring)
                 .await
                 .unwrap();
-            let park = SupervisePark::new("script mark running");
+            let park = script_park("script mark running");
             h.services = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()))
                 .with_event_bus(h.bus.clone())
                 .with_script_mark_running_park(park.clone());
@@ -5927,7 +5940,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn was_running_marker_is_durable_before_status_reports_running() {
         let h = harness().await;
-        let park = SupervisePark::new("script mark running");
+        let park = script_park("script mark running");
         let services = h
             .services
             .clone()
@@ -6844,7 +6857,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_launch_window_reports_starting() {
         let h = harness().await;
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -7026,7 +7039,7 @@ mod tests {
         assert_eq!(st["exitCode"], EXIT_CODE_UNOBSERVABLE, "{st}");
         assert!(st["error"].is_string(), "{st}");
 
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let live = create_simple(&h, "live", SERVICE_CMD, ScriptMode::Service).await;
         services
@@ -7059,7 +7072,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_stop_during_launch_window_settles_idle() {
         let h = harness().await;
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -7099,7 +7112,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_run_during_launch_window_hits_running_guard() {
         let h = harness().await;
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "cmd", SERVICE_CMD, ScriptMode::Command).await;
@@ -7131,7 +7144,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_cancellation_cannot_strand_starting() {
         let h = harness().await;
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -7227,7 +7240,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_clears_stale_terminal_fields_with_starting() {
         let h = harness().await;
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "cmd", "exit 3", ScriptMode::Command).await;
@@ -7373,7 +7386,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_restart_gap_reports_restarting() {
         let h = harness().await;
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -7419,7 +7432,7 @@ mod tests {
     async fn auto_restart_backoff_window_reports_restarting() {
         let mut h = harness().await;
         h.services = h.services.clone().with_script_too_fast_ms(0);
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let flag = std::env::temp_dir().join(format!(
@@ -7962,7 +7975,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn shutdown_pty_sessions_in_mark_running_window_keeps_no_marker() {
         let mut h = harness().await;
-        let park = SupervisePark::new("script mark running");
+        let park = script_park("script mark running");
         h.services = h
             .services
             .clone()
@@ -8108,7 +8121,7 @@ mod tests {
     async fn stop_all_during_respawn_window_refuses_registration_and_reaps() {
         let mut h = harness().await;
         h.services = h.services.clone().with_script_too_fast_ms(0);
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let flag = std::env::temp_dir().join(format!(
@@ -8683,7 +8696,7 @@ mod tests {
     /// Start a service through park-enabled services and hold `supervise()`
     /// inside the window after `pty.spawn`, before `mark_running`.
     async fn start_parked_service(h: &Harness) -> ParkedScript {
-        let park = SupervisePark::new("script supervise");
+        let park = script_park("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let pidfile = std::env::temp_dir().join(format!(
             "intentd-scriptops-pid-{}.txt",

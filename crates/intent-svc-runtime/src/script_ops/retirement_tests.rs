@@ -60,7 +60,7 @@ async fn retirement_start_output_events_and_rerun_preserve_previous_result() {
         .as_str()
         .unwrap()
         .contains("retained"));
-    let park = SupervisePark::new("supervise");
+    let park = script_park("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     let old_generation = mgr
@@ -172,7 +172,7 @@ async fn retirement_startup_failure_stop_and_timeout_have_explicit_outcomes() {
 async fn retirement_stop_pending_start_and_restart_gap_do_not_deadlock() {
     let h = harness().await;
     let id = one_off(&h, "cat").await;
-    let park = SupervisePark::new("supervise");
+    let park = script_park("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();
@@ -466,7 +466,7 @@ async fn retirement_dropped_run_waiter_finishes_and_shutdown_recovers_pending_st
         intent_core::ScriptRunOutcome::Cancelled
     );
     let pending = one_off(&h, "cat").await;
-    let park = SupervisePark::new("supervise");
+    let park = script_park("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     mgr.start(&h.ws, &pending).await.unwrap();
@@ -571,7 +571,7 @@ async fn retirement_unobservable_exit_and_stale_finalizer_are_fenced() {
 async fn retirement_cancelled_waiter_cannot_split_committed_result_and_registry() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
-    let park = SupervisePark::new("settlement committed");
+    let park = script_park("settlement committed");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_committed = Some(park.clone());
     let run = {
@@ -612,7 +612,7 @@ async fn retirement_cancelled_waiter_cannot_split_committed_result_and_registry(
 async fn retirement_shutdown_in_restart_teardown_recovers_only_predecessor() {
     let h = harness().await;
     let id = one_off(&h, "cat").await;
-    let park = SupervisePark::new("supervise");
+    let park = script_park("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();
@@ -694,7 +694,7 @@ async fn retirement_shutdown_in_restart_teardown_recovers_only_predecessor() {
 async fn retirement_shutdown_drains_known_result_before_returning() {
     let h = harness().await;
     let id = one_off(&h, "printf final").await;
-    let park = SupervisePark::new("settlement ready");
+    let park = script_park("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     let run = {
@@ -758,7 +758,7 @@ async fn retirement_shutdown_drains_known_result_before_returning() {
 async fn retirement_recovery_fences_a_pending_finalizer() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
-    let park = SupervisePark::new("settlement ready");
+    let park = script_park("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     let run = {
@@ -821,7 +821,7 @@ async fn retirement_shutdown_preserves_terminal_result_before_marker_persistence
         )
         .await;
         let mut sub = subscribe(&h);
-        let park = SupervisePark::new("terminal persist");
+        let park = script_park("terminal persist");
         let mut mgr = h.services.script_manager();
         mgr.parks.terminal_persist = Some(park.clone());
         let run = if use_run {
@@ -924,7 +924,7 @@ async fn retirement_shutdown_preserves_terminal_result_before_marker_persistence
 async fn retirement_cannot_admit_successor_before_predecessor_publication() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
-    let park = SupervisePark::new("terminal persist");
+    let park = script_park("terminal persist");
     let mut mgr = h.services.script_manager();
     mgr.parks.terminal_persist = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();
@@ -974,7 +974,7 @@ async fn cancelled_observed_failure_retires(bad_cwd: bool) {
         },
     )
     .await;
-    let park = SupervisePark::new("terminal persist");
+    let park = script_park("terminal persist");
     let mut mgr = h.services.script_manager();
     mgr.parks.terminal_persist = Some(park.clone());
     if !bad_cwd {
@@ -1065,7 +1065,7 @@ async fn retirement_cancelled_run_waiter_after_spawn_failure_still_retires() {
 async fn retirement_shutdown_joins_finalizer_past_supervisor_grace() {
     let h = harness().await;
     let id = one_off(&h, "printf final").await;
-    let park = SupervisePark::new("settlement ready");
+    let park = script_park("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     let run = {
@@ -1121,7 +1121,7 @@ async fn retirement_out_of_band_kill_exits_before_settlement_archives() {
     let h = harness().await;
     let id = one_off(&h, "sleep 30").await;
     let mut sub = subscribe(&h);
-    let park = SupervisePark::new("settlement ready");
+    let park = script_park("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();

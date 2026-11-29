@@ -351,7 +351,7 @@ fn workspace_logs(services: &Services, ws: &str) -> Vec<PathBuf> {
 #[intent_test_macros::daemon_test]
 async fn workspace_delete_refuses_launches_after_scripts_stop_and_recreates_no_log() {
     let (data, mut h) = output_harness().await;
-    let park = SupervisePark::new("script workspace closed");
+    let park = script_park("script workspace closed");
     h.services = h
         .services
         .clone()
@@ -442,7 +442,7 @@ fn no_live_pty(services: &Services, ws: &WorkspaceId) -> bool {
 #[intent_test_macros::daemon_test]
 async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_caller() {
     let (data, mut h) = output_harness().await;
-    let closed = SupervisePark::new("script workspace closed");
+    let closed = script_park("script workspace closed");
     h.services = h
         .services
         .clone()
@@ -454,14 +454,14 @@ async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_cal
 
     // A service launch admitted before deletion, parked in its detached
     // supervisor before the PTY spawns.
-    let svc_park = SupervisePark::new("before spawn");
+    let svc_park = script_park("before spawn");
     let mut svc_mgr = h.services.script_manager();
     svc_mgr.parks.before_spawn = Some(svc_park.clone());
     svc_mgr.start(&h.ws, &svc).await.expect("start admitted");
     svc_park.wait_reached().await;
 
     // A command run admitted before deletion whose caller is then cancelled.
-    let run_park = SupervisePark::new("before spawn");
+    let run_park = script_park("before spawn");
     let mut run_mgr = h.services.script_manager();
     run_mgr.parks.before_spawn = Some(run_park.clone());
     let caller = {
@@ -514,7 +514,7 @@ async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_cal
 #[intent_test_macros::daemon_test]
 async fn cancelled_workspace_delete_reopens_scripts_and_retry_deletes_output() {
     let (data, mut h) = output_harness().await;
-    let closed = SupervisePark::new("script workspace closed");
+    let closed = script_park("script workspace closed");
     h.services = h
         .services
         .clone()
@@ -598,7 +598,7 @@ async fn orphan_sweep_keeps_every_folder_when_the_store_cannot_be_read() {
 #[intent_test_macros::daemon_test]
 async fn expiry_sweep_keeps_the_current_run_through_a_service_auto_restart() {
     let (_data, mut h) = output_harness().await;
-    let park = SupervisePark::new("script before spawn");
+    let park = script_park("script before spawn");
     h.services = h
         .services
         .clone()

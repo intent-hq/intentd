@@ -22,7 +22,8 @@
 //!   not the pause point, and do not count.
 //! - **Shape** (anywhere, production code too): its named fields include one
 //!   of [`ENTERED_FIELDS`] and one of [`RELEASE_FIELDS`] (`entered` +
-//!   `release`), whatever it is called. Test seams built into the library
+//!   `release`), whatever it is called. Outside test code both fields must
+//!   also hold a signal type ([`SIGNAL_TYPES`]: `Notify`, a channel end, …). Test seams built into the library
 //!   (`SupervisePark`, `CompletionClassifyPark`) used to be ungated, so a
 //!   test-code-only scan never saw their unbounded waits.
 //!
@@ -72,6 +73,23 @@ const ENTERED_FIELDS: &[&str] = &[
 /// Field names for the "let it continue" half.
 const RELEASE_FIELDS: &[&str] = &[
     "release", "released", "resume", "proceed", "unblock", "unpark", "go",
+];
+/// Type words that make a field a signal. Outside test code a pause-point
+/// shape counts only when its fields hold one, so plain data such as
+/// `started: Instant` + `released: bool` is not reported.
+const SIGNAL_TYPES: &[&str] = &[
+    "Notify",
+    "Semaphore",
+    "Barrier",
+    "Condvar",
+    "Sender",
+    "Receiver",
+    "UnboundedSender",
+    "UnboundedReceiver",
+    "oneshot",
+    "mpsc",
+    "watch",
+    "broadcast",
 ];
 /// Channel-end and signal suffixes stripped from a field name before it is
 /// matched (`entered_tx`, `release_rx`, `started_signal`).
@@ -157,17 +175,19 @@ fn struct_end(tokens: &[Token], at: usize) -> usize {
     tokens.len() - 1
 }
 
-/// Named fields of the `{ … }` body opening at token `open`.
-fn field_names(tokens: &[Token], open: usize) -> Vec<String> {
+/// Named fields of the `{ … }` body opening at token `open`, each with
+/// whether its type names one of [`SIGNAL_TYPES`].
+fn fields(tokens: &[Token], open: usize) -> Vec<(String, bool)> {
     let depth = tokens[open].depth + 1;
-    let mut out = Vec::new();
+    let closes = |t: &Token| t.is("}") && t.depth + 1 == depth;
+    let mut out: Vec<(String, bool)> = Vec::new();
     let mut i = open + 1;
-    while i < tokens.len() && !(tokens[i].is("}") && tokens[i].depth + 1 == depth) {
-        if tokens[i].depth == depth
-            && tokens[i].is_ident()
-            && tokens.get(i + 1).is_some_and(|t| t.is(":"))
-        {
-            out.push(tokens[i].text.clone());
+    while i < tokens.len() && !closes(&tokens[i]) {
+        let t = &tokens[i];
+        if t.depth == depth && t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is(":")) {
+            out.push((t.text.clone(), false));
+        } else if let Some(last) = out.last_mut() {
+            last.1 |= SIGNAL_TYPES.contains(&t.text.as_str());
         }
         i += 1;
     }
@@ -198,8 +218,12 @@ fn why(tokens: &[Token], at: usize, in_test: bool) -> Option<String> {
         .position(|t| t.is("{") || t.is(";") || t.is("("))
         .map(|p| at + 2 + p)
         .filter(|p| tokens[*p].is("{"))?;
-    let fields = field_names(tokens, open);
-    let has = |set: &[&str]| fields.iter().any(|f| set.contains(&field_stem(f)));
+    let fields = fields(tokens, open);
+    let has = |set: &[&str]| {
+        fields
+            .iter()
+            .any(|(f, signal)| set.contains(&field_stem(f)) && (in_test || *signal))
+    };
     (has(ENTERED_FIELDS) && has(RELEASE_FIELDS)).then(|| name.clone())
 }
 
@@ -463,6 +487,9 @@ pub(crate) struct PendingMarkerMutationPark {
     pub(crate) entered: tokio::sync::Notify,
     pub(crate) release: tokio::sync::Notify,
 }
+pub struct Rendezvous { started_tx: Option<oneshot::Sender<()>>, go: Arc<Semaphore> }
+pub struct Timing { started: Instant, released: bool }
+pub struct Half { entered: Notify, release: bool }
 ";
     let hits = scan_source(src, false);
     let found: Vec<_> = hits
@@ -473,7 +500,8 @@ pub(crate) struct PendingMarkerMutationPark {
         found,
         vec![
             (3, "SupervisePark", true),
-            (7, "PendingMarkerMutationPark", true)
+            (7, "PendingMarkerMutationPark", true),
+            (12, "Rendezvous", true)
         ]
     );
 }

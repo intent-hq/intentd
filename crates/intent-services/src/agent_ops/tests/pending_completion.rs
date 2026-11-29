@@ -80,25 +80,21 @@ async fn deliver_pending_notification(svc: &Services, row: &intent_core::ScriptM
         .await;
 }
 
-// Catch invalid admission at the first classification park. The park is
-// opened, so an admitted pass runs on and the arrival count reports it.
+// Catch invalid admission at the first classification park, before it can
+// recurse. Dropping the pinned future cancels that pass at the assertion.
 async fn assert_deferred_before_delivery(
     svc: &Services,
     child: &AgentId,
     park: &crate::CompletionClassifyPark,
 ) {
-    park.open();
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        svc.redeliver_completion_after_queue_mutation(child),
-    )
+    timeout(intentd_test_support::test_timeout(Duration::from_secs(2)), async {
+        tokio::select! {
+            () = svc.redeliver_completion_after_queue_mutation(child) => {},
+            () = park.wait_reached() => panic!("pending notification admitted synthetic completion"),
+        }
+    })
     .await
     .expect("bounded completion admission");
-    assert_eq!(
-        park.arrivals(),
-        0,
-        "pending notification admitted synthetic completion"
-    );
     assert!(svc.has_interim_skipped_idle(child));
 }
 

@@ -752,7 +752,7 @@ async fn monitor_cancel_before_spawn_reserves_outcome_against_deadline() {
     let id = create_simple(&h, "controlled", "read value", ScriptMode::Command).await;
     let now = chrono::Utc::now().timestamp_millis() + 60000;
     let clock = Arc::new(std::sync::atomic::AtomicI64::new(now));
-    let park = SupervisePark::new("before spawn");
+    let park = script_park("before spawn");
     let mut mgr = h.services.script_manager();
     mgr.parks.before_spawn = Some(park.clone());
     mgr.parks.monitor_clock = Some(clock.clone());
@@ -832,7 +832,7 @@ async fn monitor_restart_cancel_before_spawn_does_not_reuse_predecessor_timing()
     assert!(old["startedAt"].is_string());
     let now = chrono::Utc::now().timestamp_millis() + 60000;
     let clock = Arc::new(std::sync::atomic::AtomicI64::new(now));
-    let park = SupervisePark::new("before spawn");
+    let park = script_park("before spawn");
     let mut mgr = h.services.script_manager();
     mgr.parks.before_spawn = Some(park.clone());
     mgr.parks.monitor_clock = Some(clock.clone());
@@ -907,7 +907,7 @@ async fn monitor_restart_spawn_failure_does_not_reuse_predecessor_timing() {
         .await
         .unwrap();
     await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
-    let park = SupervisePark::new("before spawn");
+    let park = script_park("before spawn");
     let mut mgr = h.services.script_manager();
     mgr.parks.before_spawn = Some(park.clone());
     let successor = mgr.restart(&h.ws, &id).await.unwrap();

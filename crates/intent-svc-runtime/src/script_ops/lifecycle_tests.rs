@@ -163,7 +163,7 @@ async fn archive_validates_whole_selection_and_purpose_before_mutation() {
 #[intent_test_macros::daemon_test]
 async fn archive_rejects_pending_launch_and_start_restores_first() {
     let h = harness().await;
-    let park = SupervisePark::new("script supervise");
+    let park = script_park("script supervise");
     let services = h.services.clone().with_script_supervise_park(park.clone());
     let id = create_simple(&h, "pending", "cat", ScriptMode::Command).await;
     services
@@ -235,8 +235,8 @@ async fn archive_write_failure_cannot_hide_or_start_a_process() {
 async fn archive_commit_and_cancelled_waiter_serialize_with_start() {
     let h = harness().await;
     let id = create_simple(&h, "race", "cat", ScriptMode::Command).await;
-    let park = SupervisePark::new("archive persist");
-    let launch = SupervisePark::new("archive persist");
+    let park = script_park("archive persist");
+    let launch = script_park("archive persist");
     let mut mgr = h.services.script_manager();
     mgr.parks.archive_persist = Some(park.clone());
     mgr.parks.supervise = Some(launch.clone());
@@ -348,7 +348,7 @@ async fn archive_batch_failure_commits_only_successful_predecessors() {
 async fn archive_cannot_enter_restart_teardown_gap() {
     let h = harness().await;
     let id = create_simple(&h, "restart", "cat", ScriptMode::Command).await;
-    let park = SupervisePark::new("script supervise");
+    let park = script_park("script supervise");
     let services = h.services.clone().with_script_supervise_park(park.clone());
     services
         .script_start(h.ws.clone(), id.clone())
@@ -419,7 +419,7 @@ async fn archive_cannot_hide_run_reservation_and_run_restores_history() {
         .script_archive(h.ws.clone(), vec![id.clone()])
         .await
         .unwrap();
-    let park = SupervisePark::new("script mark running");
+    let park = script_park("script mark running");
     let services = h
         .services
         .clone()
@@ -469,7 +469,7 @@ async fn archive_run_cancelled_after_restore_commit_keeps_registry_consistent() 
         .script_archive(h.ws.clone(), vec![id.clone()])
         .await
         .unwrap();
-    let park = SupervisePark::new("archive committed");
+    let park = script_park("archive committed");
     let mut mgr = h.services.script_manager();
     mgr.parks.archive_committed = Some(park.clone());
     let mut sub = subscribe(&h);

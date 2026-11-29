@@ -141,7 +141,7 @@ async fn service_pty_is_released_after_its_supervisor_settles() {
 async fn service_output_can_precede_its_recorded_pty() {
     let data = WorktreeDir::new();
     let mut h = harness().await;
-    let park = SupervisePark::new("script mark running");
+    let park = script_park("script mark running");
     h.services = h
         .services
         .clone()
