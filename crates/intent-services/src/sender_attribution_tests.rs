@@ -1,0 +1,521 @@
+//! One matrix over every caller kind and the entry points that start an
+//! agent's first turn (intentd#3890): each first user row carries the full
+//! sender — a person's principal stamp plus, for a host member or guest,
+//! the sender preamble; an agent's `fromAgentId` / `fromAgentName` tag and
+//! no person stamp. A new entry point that attaches only half fails here.
+
+use intent_core::{
+    now_iso, with_caller, AgentDelegateInput, AgentId, Caller, HostRole, MessageOrigin, Principal,
+    PrincipalId, WorkspaceApi, WorkspaceCreate, WorkspaceCreateInitialAgent, WorkspaceId,
+    WorkspaceRole,
+};
+use intent_store::Store;
+use serde_json::Value;
+
+use crate::test_support::fixtures::{
+    test_registry_with_default_provider, workspace, TempDb, WorkspacesRoot,
+};
+use crate::{Error, Services};
+
+#[derive(Clone, Copy, Debug)]
+enum Who {
+    Owner,
+    Member,
+    Guest,
+    Agent,
+}
+
+const EVERY_CALLER: [Who; 4] = [Who::Owner, Who::Member, Who::Guest, Who::Agent];
+
+#[derive(Clone, Copy, Debug)]
+enum EntryPoint {
+    WorkspaceCreate,
+    Delegate,
+    AgentCreate,
+}
+
+struct Fixture {
+    _tmp: TempDb,
+    _root: WorkspacesRoot,
+    svc: Services,
+    ws: WorkspaceId,
+    owner: PrincipalId,
+    member: PrincipalId,
+    guest: PrincipalId,
+    sender: AgentId,
+}
+
+const SENDER_NAME: &str = "Coordinator";
+
+async fn fixture() -> Fixture {
+    let tmp = TempDb::new();
+    let root = WorkspacesRoot::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+    let owner = store.get_primary_principal().await.unwrap().id;
+    let person = |login: &str| Principal {
+        id: PrincipalId::new(),
+        identity: None,
+        github_user_id: None,
+        login: Some(login.into()),
+        display_name: None,
+        avatar_url: None,
+        is_primary: false,
+        created_at: now_iso(),
+        updated_at: now_iso(),
+    };
+    let member = person("member");
+    let guest = person("guest");
+    store.upsert_principal(&member).await.unwrap();
+    store.upsert_principal(&guest).await.unwrap();
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?, ?)")
+        .bind(&member.id.0)
+        .bind(now_iso())
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    let ws = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws)).await.unwrap();
+    store
+        .add_workspace_member(&ws, &guest.id, WorkspaceRole::Manager)
+        .await
+        .unwrap();
+    let svc = Services::new_isolated(store)
+        .with_settings_registry(test_registry_with_default_provider(&tmp))
+        .with_workspaces_root(root.path().to_path_buf());
+    let created = svc
+        .agent_create_op(
+            ws.clone(),
+            Some(SENDER_NAME.into()),
+            None,
+            None,
+            None,
+            None,
+            false,
+            intent_core::AgentCreateExtra {
+                provider: Some("auggie".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sender = AgentId::from(created["agent"]["id"].as_str().unwrap());
+    Fixture {
+        _tmp: tmp,
+        _root: root,
+        svc,
+        ws,
+        owner,
+        member: member.id,
+        guest: guest.id,
+        sender,
+    }
+}
+
+impl Fixture {
+    fn caller(&self, who: Who) -> Caller {
+        let wire = |principal_id: &PrincipalId, host_role| Caller::Wire {
+            principal_id: principal_id.clone(),
+            host_role,
+        };
+        match who {
+            Who::Owner => wire(&self.owner, HostRole::Owner),
+            Who::Member => wire(&self.member, HostRole::Member),
+            Who::Guest => wire(&self.guest, HostRole::Guest),
+            Who::Agent => Caller::Agent {
+                agent_id: self.sender.clone(),
+            },
+        }
+    }
+
+    /// The agent the entry point started, or `None` when `who` may not
+    /// call it at all (a guest cannot create workspaces).
+    async fn start(&self, entry: EntryPoint, who: Who, text: &str) -> Option<(AgentId, String)> {
+        let svc = &self.svc;
+        let agent_parent = matches!(who, Who::Agent).then(|| self.sender.clone());
+        let run = async {
+            match entry {
+                EntryPoint::WorkspaceCreate => {
+                    let created = svc
+                        .create_workspace(
+                            WorkspaceCreate {
+                                skip_isolation: Some(true),
+                                initial_agent: Some(WorkspaceCreateInitialAgent {
+                                    prompt: Some(text.into()),
+                                    provider: Some("auggie".into()),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                        .await?;
+                    let agent = created.initial_agent.expect("initial agent")["id"]
+                        .as_str()
+                        .map(AgentId::from)
+                        .expect("initial agent id");
+                    Ok(agent)
+                }
+                EntryPoint::Delegate => {
+                    let out = svc
+                        .agent_delegate(
+                            self.ws.clone(),
+                            AgentDelegateInput {
+                                agent_instructions: Some(text.into()),
+                                ..Default::default()
+                            },
+                            agent_parent,
+                        )
+                        .await?;
+                    Ok(AgentId::from(out["agentId"].as_str().expect("agentId")))
+                }
+                // `agent.create` starts no turn itself: the app sends the
+                // kickoff as a user message, an agent's binding as an
+                // automatic one. The agent's kickoff carries no metadata
+                // here, so the services step alone must name the sender.
+                EntryPoint::AgentCreate => {
+                    let created = svc
+                        .agent_create(
+                            self.ws.clone(),
+                            Some("Child".into()),
+                            None,
+                            None,
+                            agent_parent,
+                            None,
+                            intent_core::AgentCreateExtra {
+                                provider: Some("auggie".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    let child = AgentId::from(created["agent"]["id"].as_str().expect("id"));
+                    let origin = if matches!(who, Who::Agent) {
+                        MessageOrigin::Automatic
+                    } else {
+                        MessageOrigin::User
+                    };
+                    svc.agent_send_message(
+                        self.ws.clone(),
+                        child.clone(),
+                        text.into(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        origin,
+                    )
+                    .await?;
+                    Ok(child)
+                }
+            }
+        };
+        let started: crate::Result<AgentId> = with_caller(self.caller(who), run).await;
+        let agent = match (entry, who, started) {
+            (EntryPoint::WorkspaceCreate, Who::Guest, Err(Error::Forbidden(_))) => return None,
+            (_, _, Ok(agent)) => agent,
+            (_, _, Err(e)) => panic!("{entry:?} by {who:?}: {e:?}"),
+        };
+        let session = svc
+            .store
+            .get_agent_session_with_transcript(&agent)
+            .await
+            .unwrap();
+        let workspace_id = session.workspace_id.clone();
+        let row = session
+            .messages
+            .into_iter()
+            .find(|m| m.role == "user")
+            .unwrap_or_else(|| panic!("{entry:?} by {who:?}: no first user row"));
+        let metadata = row.metadata.clone().unwrap_or(Value::Null);
+        let text = crate::search_ops::message_text(&row.content);
+        // The preamble the same caller gets in the same workspace.
+        let preamble = with_caller(self.caller(who), async {
+            svc.collaborator_sender_preamble(&workspace_id).await
+        })
+        .await
+        .unwrap();
+        self.assert_sender(entry, who, &metadata, &text, preamble.as_deref());
+        Some((agent, text))
+    }
+
+    async fn task_note(&self, title: &str) -> intent_core::NoteId {
+        let note = self
+            .svc
+            .create_note(
+                self.ws.clone(),
+                intent_core::NoteCreate {
+                    title: title.into(),
+                    content: Some(format!("{title} body")),
+                    tags: None,
+                    parent_id: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .note;
+        self.svc
+            .mark_as_task(
+                self.ws.clone(),
+                note.id.clone(),
+                "not_started".into(),
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        note.id
+    }
+
+    fn assert_sender(
+        &self,
+        entry: EntryPoint,
+        who: Who,
+        metadata: &Value,
+        text: &str,
+        preamble: Option<&str>,
+    ) {
+        let at = format!("{entry:?} by {who:?}: {metadata} / {text:?}");
+        let person = match who {
+            Who::Owner => Some(&self.owner),
+            Who::Member => Some(&self.member),
+            Who::Guest => Some(&self.guest),
+            Who::Agent => None,
+        };
+        match person {
+            Some(principal) => {
+                assert_eq!(metadata["fromPrincipalId"], principal.0, "{at}");
+                assert!(metadata.get("fromAgentId").is_none(), "{at}");
+                let preamble = match who {
+                    Who::Owner => {
+                        assert_eq!(preamble, None, "{at}");
+                        return;
+                    }
+                    _ => preamble.unwrap_or_else(|| panic!("{at}: no sender preamble")),
+                };
+                assert!(text.starts_with(&format!("{preamble}\n\n")), "{at}");
+            }
+            None => {
+                assert_eq!(metadata["fromAgentId"], self.sender.0, "{at}");
+                assert_eq!(metadata["fromAgentName"], SENDER_NAME, "{at}");
+                assert!(metadata.get("fromPrincipalId").is_none(), "{at}");
+                assert_eq!(preamble, None, "{at}");
+            }
+        }
+    }
+}
+
+#[intent_test_macros::daemon_test]
+async fn every_turn_entry_point_attributes_its_full_sender() {
+    let f = fixture().await;
+    for entry in [
+        EntryPoint::WorkspaceCreate,
+        EntryPoint::Delegate,
+        EntryPoint::AgentCreate,
+    ] {
+        for who in EVERY_CALLER {
+            let text = format!("{entry:?} kickoff by {who:?}");
+            let started = f.start(entry, who, &text).await;
+            match (entry, who, started) {
+                (EntryPoint::WorkspaceCreate, Who::Guest, None) => {}
+                (_, Who::Owner, Some((_, served))) => {
+                    assert_eq!(served, text, "the owner's text stays byte-identical");
+                }
+                (_, _, Some((_, served))) => {
+                    assert!(served.ends_with(&text), "{entry:?} by {who:?}: {served:?}");
+                }
+                (_, _, None) => panic!("{entry:?} by {who:?} was refused"),
+            }
+        }
+    }
+}
+
+/// A delegation whose text is the task note (no caller text) is still from
+/// whoever delegated: a person's stamp (the note body gets no preamble, as
+/// it is not their words) or an agent's tag.
+#[intent_test_macros::daemon_test]
+async fn delegate_note_fallback_is_attributed_to_the_delegating_sender() {
+    let f = fixture().await;
+    for who in EVERY_CALLER {
+        let note = f.task_note(&format!("fallback {who:?}")).await;
+        let parent = matches!(who, Who::Agent).then(|| f.sender.clone());
+        let out = with_caller(f.caller(who), async {
+            f.svc
+                .agent_delegate(
+                    f.ws.clone(),
+                    AgentDelegateInput {
+                        task_note_id: Some(note.clone()),
+                        ..Default::default()
+                    },
+                    parent,
+                )
+                .await
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{who:?}: {e:?}"));
+        let child = AgentId::from(out["agentId"].as_str().unwrap());
+        let row = f
+            .svc
+            .store
+            .get_agent_session_with_transcript(&child)
+            .await
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|m| m.role == "user")
+            .unwrap();
+        let metadata = row.metadata.unwrap_or(Value::Null);
+        let text = crate::search_ops::message_text(&row.content);
+        assert!(
+            text.contains(&format!("fallback {who:?} body")),
+            "{who:?}: {text:?}"
+        );
+        let preamble = with_caller(f.caller(who), f.svc.collaborator_sender_preamble(&f.ws))
+            .await
+            .unwrap();
+        if let Some(preamble) = preamble {
+            assert!(!text.contains(&preamble), "{who:?}: {text:?}");
+        }
+        let person = match who {
+            Who::Owner => Some(&f.owner),
+            Who::Member => Some(&f.member),
+            Who::Guest => Some(&f.guest),
+            Who::Agent => None,
+        };
+        match person {
+            Some(principal) => {
+                assert_eq!(
+                    metadata["fromPrincipalId"], principal.0,
+                    "{who:?}: {metadata}"
+                );
+                assert!(metadata.get("fromAgentId").is_none(), "{who:?}: {metadata}");
+            }
+            None => {
+                assert!(metadata.get("fromPrincipalId").is_none(), "{metadata}");
+                assert_eq!(metadata["fromAgentId"], f.sender.0, "{metadata}");
+                assert_eq!(metadata["fromAgentName"], SENDER_NAME, "{metadata}");
+            }
+        }
+    }
+}
+
+/// An agent's own metadata keeps its fields, but the sender fields are
+/// stamped from the bound caller over any supplied values (they key the
+/// single-pending guard and queue ownership); a non-object value is replaced
+/// by the tag, and a caller with no session row is named `null`.
+#[intent_test_macros::daemon_test]
+async fn agent_sends_stamp_the_caller_over_supplied_sender_fields() {
+    let f = fixture().await;
+    let target = {
+        let created = f
+            .svc
+            .agent_create_op(
+                f.ws.clone(),
+                Some("Target".into()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("auggie".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        AgentId::from(created["agent"]["id"].as_str().unwrap())
+    };
+    let note = f.task_note("send to task").await;
+    f.svc
+        .assign_agent(f.ws.clone(), note.clone(), target.0.clone(), Some(true))
+        .await
+        .unwrap();
+    let spoofed = serde_json::json!({
+        "type": "custom",
+        "fromAgentId": "agent-victim",
+        "fromAgentName": "Victim",
+        "fromPrincipalId": "someone",
+    });
+    let ghost = AgentId::from("agent-ghost");
+    let cases = [
+        (&f.sender, Some(spoofed), "custom", Some(SENDER_NAME)),
+        (
+            &f.sender,
+            Some(serde_json::json!("text")),
+            "agent_message",
+            Some(SENDER_NAME),
+        ),
+        (&f.sender, None, "agent_message", Some(SENDER_NAME)),
+        (&ghost, None, "agent_message", None),
+    ];
+    for (i, (sender, metadata, kind, name)) in cases.into_iter().enumerate() {
+        for via_task in [false, true] {
+            let text = format!("case {i} via_task {via_task}");
+            let caller = Caller::Agent {
+                agent_id: sender.clone(),
+            };
+            let sent = if via_task {
+                with_caller(
+                    caller,
+                    f.svc.agent_send_to_task(
+                        f.ws.clone(),
+                        note.clone(),
+                        text.clone(),
+                        None,
+                        metadata.clone(),
+                    ),
+                )
+                .await
+            } else {
+                with_caller(
+                    caller,
+                    f.svc.agent_send_message(
+                        f.ws.clone(),
+                        target.clone(),
+                        text.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        metadata.clone(),
+                        MessageOrigin::Automatic,
+                    ),
+                )
+                .await
+            };
+            let at = format!("{text}: {metadata:?}");
+            sent.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let stored = f
+                .svc
+                .store
+                .get_agent_session_with_transcript(&target)
+                .await
+                .unwrap()
+                .messages
+                .into_iter()
+                .rev()
+                .find(|m| crate::search_ops::message_text(&m.content).ends_with(&text))
+                .and_then(|m| m.metadata)
+                .unwrap_or_else(|| panic!("{at}: not delivered"));
+            assert_eq!(stored["type"], kind, "{at}: {stored}");
+            assert_eq!(stored["fromAgentId"], sender.0, "{at}: {stored}");
+            assert_eq!(
+                stored["fromAgentName"],
+                name.map_or(Value::Null, Value::from),
+                "{at}: {stored}"
+            );
+            assert!(stored.get("fromPrincipalId").is_none(), "{at}: {stored}");
+        }
+    }
+}

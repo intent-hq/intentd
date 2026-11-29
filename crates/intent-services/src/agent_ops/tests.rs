@@ -17063,7 +17063,8 @@ async fn collaborator_sender_preamble_on_delegate_free_text() {
     );
 
     // Task-note fallback (no free text): the note's content is not the
-    // caller's text and stays byte-identical.
+    // caller's text and stays byte-identical, but the person who delegated
+    // is still the sender.
     let fallback_note = seed_task(&svc, &ws, "delegate fallback").await;
     let out = with_caller(wire(&guest), async {
         svc.agent_delegate(
@@ -17089,31 +17090,28 @@ async fn collaborator_sender_preamble_on_delegate_free_text() {
         "the task-note fallback gains no preamble"
     );
     assert_eq!(
-        stamp, None,
-        "the task-note fallback is note content and carries no principal stamp"
+        stamp.as_deref(),
+        Some(guest.0.as_str()),
+        "the task-note fallback is stamped with the delegating collaborator"
     );
     assert_eq!(
         author.as_deref(),
-        Some(owner.0.as_str()),
-        "an unstamped fallback row keeps resolving to the workspace owner"
+        Some(guest.0.as_str()),
+        "the fallback row is served as the collaborator's, not the owner's"
     );
 
     // Byte-identical controls on free text: owner role, administrator,
-    // absent (UDS / legacy-token) caller, agent caller. The stamp follows
-    // the `agent.sendMessage` rule (bound wire principal stamped, agents and
-    // absent callers not); every control is served as the owner.
+    // absent (UDS / legacy-token) caller. The stamp follows the
+    // `agent.sendMessage` rule (bound wire principal stamped, absent callers
+    // not); every control is served as the owner.
     let admin = Caller::Wire {
         principal_id: owner.clone(),
         host_role: intent_core::HostRole::Owner,
-    };
-    let peer = Caller::Agent {
-        agent_id: AgentId::from("agent-peer"),
     };
     for (label, caller, expected_stamp) in [
         ("owner role", Some(wire(&owner)), Some(owner.0.clone())),
         ("administrator", Some(admin), Some(owner.0.clone())),
         ("absent caller", None, None),
-        ("agent caller", Some(peer), None),
     ] {
         let text = format!("control {label}");
         let delegate = svc.agent_delegate(
@@ -17144,6 +17142,35 @@ async fn collaborator_sender_preamble_on_delegate_free_text() {
             "{label}: the delegate row is served as the owner"
         );
     }
+
+    // An agent caller is not a person: no stamp and no preamble, but the
+    // row is its agent message even without a parent.
+    let peer = AgentId::from("agent-peer");
+    let out = with_caller(
+        Caller::Agent {
+            agent_id: peer.clone(),
+        },
+        svc.agent_delegate(
+            ws.clone(),
+            AgentDelegateInput {
+                agent_instructions: Some("control agent caller".into()),
+                ..Default::default()
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("agent caller delegate");
+    let (served_text, stamp, _) = first_user_row(&svc, &out).await;
+    assert_eq!(stamp, None, "an agent caller carries no principal stamp");
+    assert_eq!(
+        served_text,
+        format!(
+            "{}\n\ncontrol agent caller",
+            crate::harness::latest().a2a_sender_note(None, &peer.0)
+        ),
+        "an agent caller's text gains the agent header, not a person's preamble"
+    );
 }
 
 /// Multiplayer — `agent.appendMessage` with `role: user` is human-authored

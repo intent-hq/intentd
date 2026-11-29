@@ -51,6 +51,8 @@ use intent_core::{AgentReverseDispatch, ReverseLiveClient};
 use intent_store::{EventQuery, IdempotencyReservation, NewEvent, Store};
 use stack_frame::boxed_await;
 
+use crate::principal_ops::{TurnSender, TurnTarget, TurnText};
+
 pub use intent_core::{Error, Result, WorkspaceApi};
 
 /// Private process-owner entry point. Call before starting threads or a runtime.
@@ -303,6 +305,8 @@ pub mod repo_config;
 pub mod retention;
 mod rtk;
 mod runtime_config;
+#[cfg(test)]
+mod sender_attribution_tests;
 mod work_leases;
 pub mod worktree_presence;
 pub use feature_ports::CommandScriptActivity;
@@ -24845,16 +24849,25 @@ impl WorkspaceApi for Services {
                             })
                             .await;
                         let remote_view = plan.remote.clone();
-                        // A host member's initial prompt gets the same sender
-                        // preamble as their later sends (the owner's stays
-                        // byte-identical). Resolved before the agent row is
-                        // persisted so a lookup failure cannot strand it.
-                        let sender_preamble = match boxed_await(|| {
-                            services.collaborator_sender_preamble(&ws.id)
+                        // The initial prompt is the creator's first message
+                        // and names its full sender like every later one (the
+                        // owner's text stays byte-identical). Resolved before
+                        // the agent row is persisted so a lookup failure
+                        // cannot strand it.
+                        let has_prompt = prompt.is_some();
+                        let mut prompt_text = prompt.unwrap_or_default();
+                        let sender = TurnSender::current();
+                        let message_metadata = match boxed_await(|| {
+                            services.attribute_turn_sender(
+                                &sender,
+                                TurnTarget::Workspace(&ws.id),
+                                TurnText::Caller(&mut prompt_text),
+                                None,
+                            )
                         })
                         .await
                         {
-                            Ok(preamble) => preamble,
+                            Ok(metadata) => metadata,
                             Err(e) => {
                                 record_setup_skipped(&services.workspace_setup_states, &ws.id);
                                 return Err(e);
@@ -24926,36 +24939,10 @@ impl WorkspaceApi for Services {
                         // delegate path — the agent holds
                         // `AgentSession.initial_message` for resume.
                         let has_content = !launch_failed
-                            && (prompt.is_some()
+                            && (has_prompt
                                 || created_image_blocks.is_some()
                                 || created_file_blocks.is_some());
                         if has_content {
-                            let mut prompt_text = prompt.unwrap_or_default();
-                            // Principal stamp (multiplayer w2): the initial
-                            // prompt is the creating human's first message,
-                            // stamped with the bound wire caller exactly like
-                            // `agent.sendMessage` (an agent / daemon caller
-                            // stamps nothing). Stamping an absent payload
-                            // cannot fail, so this never strands the row
-                            // persisted above; the setup record is settled
-                            // defensively all the same.
-                            if let Some(preamble) = sender_preamble.as_deref() {
-                                crate::principal_ops::prepend_collaborator_preamble(
-                                    &mut prompt_text,
-                                    preamble,
-                                );
-                            }
-                            let message_metadata =
-                                match crate::principal_ops::stamp_principal_attribution(None) {
-                                    Ok(metadata) => metadata,
-                                    Err(e) => {
-                                        record_setup_skipped(
-                                            &services.workspace_setup_states,
-                                            &ws.id,
-                                        );
-                                        return Err(e);
-                                    }
-                                };
                             let options = crate::agent_manager::TurnOptions {
                                 image_blocks: created_image_blocks.clone(),
                                 file_blocks: created_file_blocks.clone(),
@@ -32007,15 +31994,17 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
-            // Principal stamp (multiplayer w2): a `user` row appended by a
-            // wire caller is human-authored; any other role only has a
-            // client-supplied stamp stripped. A `user` row is model-facing
-            // on the next turn, so a collaborator's also carries the sender
-            // preamble (content-level counterpart of the stamp).
+            // A `user` row is model-facing on the next turn, so it carries
+            // its full sender; any other role only has a client-supplied
+            // stamp stripped.
             let metadata = if role == "user" {
-                self.annotate_collaborator_sender_value_for_agent(&agent_id, &mut content)
-                    .await?;
-                crate::principal_ops::stamp_principal_attribution(metadata)?
+                self.attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Agent(&agent_id),
+                    TurnText::CallerValue(&mut content),
+                    metadata,
+                )
+                .await?
             } else {
                 crate::principal_ops::strip_principal_attribution(metadata)
             };
@@ -32280,11 +32269,13 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.instruction_admission(async move {
             self.require_member(&workspace_id).await?;
-            let message_metadata =
-                crate::principal_ops::stamp_principal_attribution(message_metadata)?;
-            // Collaborator sender preamble (multiplayer): content-level
-            // counterpart of the stamp, collaborator members only.
-            self.annotate_collaborator_sender(&workspace_id, &mut message)
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut message),
+                    message_metadata,
+                )
                 .await?;
             self.agent_send_to_task_op(
                 workspace_id,
@@ -32315,6 +32306,19 @@ impl WorkspaceApi for Services {
         self.execution_call(self.instruction_admission(async move {
             self.require_agent_member_in(&agent_id, &workspace_id)
                 .await?;
+            // The full sender, applied once here so the runtime path
+            // (direct persist, busy enqueue, quarantine park, auto-queue)
+            // and the store-only fallback persist the same metadata and
+            // the same content the model sees. Only a user-origin send is
+            // a person speaking; the owner's content stays byte-identical.
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::for_origin(origin.is_user()),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut content),
+                    message_metadata,
+                )
+                .await?;
             // intent-hq/intent#5669: an agent may not message itself. Checked
             // here as well as in `agent_send_message_op` because the
             // runtime-manager path below never reaches the op's guard.
@@ -32327,16 +32331,6 @@ impl WorkspaceApi for Services {
             // reaches the op's own orchestrator check.
             self.refuse_local_agent_in_orchestrator_mode(&agent_id, "agent.sendMessage")
                 .await?;
-            // Principal stamp (multiplayer w2), applied once here so the
-            // runtime path (direct persist, busy enqueue, quarantine park,
-            // auto-queue) and the store-only fallback persist the same
-            // metadata. Only a user-origin send is human-authored; an
-            // automatic/agent-origin send has a client stamp stripped.
-            let message_metadata = if origin.is_user() {
-                crate::principal_ops::stamp_principal_attribution(message_metadata)?
-            } else {
-                crate::principal_ops::strip_principal_attribution(message_metadata)
-            };
             crate::agent_ops::validate_submission_id(message_id.as_deref())?;
             if let Some(id) = message_id.as_deref() {
                 if let Some(result) =
@@ -32344,15 +32338,6 @@ impl WorkspaceApi for Services {
                 {
                     return Ok(result);
                 }
-            }
-            // Collaborator sender preamble (multiplayer): the content-level
-            // counterpart of the stamp, applied once here so the runtime
-            // path and the store-only fallback persist what the model sees.
-            // Same gate as the stamp — only a user-origin send is a person
-            // speaking; the owner's content stays byte-identical.
-            if origin.is_user() {
-                self.annotate_collaborator_sender(&workspace_id, &mut content)
-                    .await?;
             }
             // Attachment-reference validation (PROTOCOL §5.5) up front: the
             // runtime-manager path below never reaches
@@ -32613,9 +32598,14 @@ impl WorkspaceApi for Services {
             if let Some(model) = model.as_deref() {
                 reject_compound_model("model", model)?;
             }
-            // Collaborator sender preamble (multiplayer): the edited message
-            // is a fresh human-authored row by the editor.
-            self.annotate_collaborator_sender(&workspace_id, &mut content)
+            // The edited message is a fresh row by the editor.
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut content),
+                    None,
+                )
                 .await?;
             // Stored image block references (`messageBlockPages: 1`) resolve
             // from this agent's transcript before anything is stopped or
@@ -32655,12 +32645,10 @@ impl WorkspaceApi for Services {
                 )
                 .await?;
             }
-            // Principal stamp (multiplayer w2): the edited message is a
-            // fresh human-authored user row.
             let options = crate::agent_manager::TurnOptions {
                 image_blocks,
                 file_blocks,
-                message_metadata: crate::principal_ops::stamp_principal_attribution(None)?,
+                message_metadata,
                 ..Default::default()
             };
             if let Some(manager) = self.agent_manager() {
@@ -32738,14 +32726,15 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.instruction_admission(async move {
             self.require_agent_member(&agent_id).await?;
-            // Principal stamp (multiplayer w2): captured on the queue entry
-            // so the drain-time persist and every `agent:queue:*` payload
-            // carry it.
-            let message_metadata =
-                crate::principal_ops::stamp_principal_attribution(message_metadata)?;
-            // Collaborator sender preamble (multiplayer): captured on the
-            // entry's content, so the drain persists what the model sees.
-            self.annotate_collaborator_sender_for_agent(&agent_id, &mut content)
+            // Captured on the queue entry, so the drain persists what the
+            // model sees and every `agent:queue:*` payload names the sender.
+            let message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Agent(&agent_id),
+                    TurnText::Caller(&mut content),
+                    message_metadata,
+                )
                 .await?;
             self.agent_queue_submission_op(
                 agent_id,
@@ -33257,13 +33246,15 @@ impl WorkspaceApi for Services {
             if let Some(model) = input.create.as_ref().and_then(|c| c.model.as_deref()) {
                 reject_compound_model("create.model", model)?;
             }
-            // Principal stamp (multiplayer w2) on the delivered context
-            // message, whichever branch (wake / queue / create) carries it.
-            input.message_metadata =
-                crate::principal_ops::stamp_principal_attribution(input.message_metadata)?;
-            // Collaborator sender preamble (multiplayer) on the same
-            // context message, every branch alike.
-            self.annotate_collaborator_sender(&workspace_id, &mut context_message)
+            // The delivered context message names its sender, whichever
+            // branch (wake / queue / create) carries it.
+            input.message_metadata = self
+                .attribute_turn_sender(
+                    &TurnSender::current(),
+                    TurnTarget::Workspace(&workspace_id),
+                    TurnText::Caller(&mut context_message),
+                    input.message_metadata.take(),
+                )
                 .await?;
             self.agent_wake_or_create_op(workspace_id, task_note_id, context_message, input)
                 .await

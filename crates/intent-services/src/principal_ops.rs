@@ -238,8 +238,9 @@ pub(crate) fn principal_attribution_name(principal: &Principal) -> String {
 }
 
 /// Daemon-authoritative principal stamp on a user-origin message payload
-/// (multiplayer w2). Applied at every user-origin entry point BEFORE the
-/// payload is persisted or enqueued, so direct persists, queue entries and
+/// (multiplayer w2). Entry points that start a turn reach it only through
+/// [`Services::attribute_turn_sender`], BEFORE the payload is persisted or
+/// enqueued, so direct persists, queue entries and
 /// their drain/redrive all carry the same [`FROM_PRINCIPAL_ID_KEY`]: a wire
 /// caller's principal overwrites whatever the client supplied; an agent /
 /// daemon / absent caller strips the key instead. A human also cannot supply
@@ -249,11 +250,10 @@ pub(crate) fn principal_attribution_name(principal: &Principal) -> String {
 /// `userAppMessageId` already apply) — a human send must never be credited
 /// to the workspace fallback because its metadata had the wrong shape.
 /// Metadata only — this stamp never touches the content. The one content
-/// annotation a human message receives is the collaborator sender preamble
-/// ([`Services::annotate_collaborator_sender`]), applied beside the stamp
-/// at the same entry points and only when the bound wire caller is a
-/// `collaborator` member of the target workspace; the owner's (and every
-/// UDS / legacy-token) prompt stays byte-identical.
+/// annotation a human message receives is the sender preamble, applied
+/// with the stamp by the same helper and only for a host member or a
+/// collaborator guest; the owner's (and every UDS / legacy-token) prompt
+/// stays byte-identical.
 pub(crate) fn stamp_principal_attribution(
     message_metadata: Option<Value>,
 ) -> Result<Option<Value>> {
@@ -387,7 +387,148 @@ fn is_human_wire_caller() -> bool {
     matches!(current_caller(), Some(Caller::Wire { .. }))
 }
 
+/// Who a message that starts or steers an agent turn is from. Built only
+/// from the bound caller, so an entry point cannot name a sender the
+/// request does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnSender {
+    kind: TurnSenderKind,
+    /// A person typed it (or the front door is human-only). Picks the strict
+    /// metadata rule ([`stamp_principal_attribution`]) over the lenient
+    /// strip for automatic deliveries.
+    user_origin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TurnSenderKind {
+    /// The bound wire caller.
+    Person,
+    Agent(intent_core::AgentId),
+    /// The daemon, an executor, an app, an absent caller, or a person's
+    /// automatic delivery.
+    Nobody,
+}
+
+impl TurnSender {
+    /// The bound caller of a human front door.
+    pub(crate) fn current() -> Self {
+        Self::for_origin(true)
+    }
+
+    /// The bound caller of `agent.sendMessage`: a person's automatic
+    /// delivery is not their words, so it credits nobody.
+    pub(crate) fn for_origin(user_origin: bool) -> Self {
+        let kind = match current_caller() {
+            Some(Caller::Wire { .. }) if user_origin => TurnSenderKind::Person,
+            Some(Caller::Agent { agent_id }) => TurnSenderKind::Agent(agent_id),
+            _ => TurnSenderKind::Nobody,
+        };
+        Self { kind, user_origin }
+    }
+
+    /// An agent's delegation is from the delegating parent; without one,
+    /// the bound caller.
+    pub(crate) fn delegation(parent: Option<&intent_core::AgentId>) -> Self {
+        match parent {
+            Some(parent) => Self {
+                kind: TurnSenderKind::Agent(parent.clone()),
+                user_origin: true,
+            },
+            None => Self::current(),
+        }
+    }
+}
+
+/// Where a turn goes: its workspace, or an agent whose workspace is read
+/// only when a person's preamble needs it.
+#[derive(Clone, Copy)]
+pub(crate) enum TurnTarget<'a> {
+    Workspace(&'a WorkspaceId),
+    Agent(&'a intent_core::AgentId),
+}
+
+/// The text a turn starts with.
+pub(crate) enum TurnText<'a> {
+    /// The caller's own words.
+    Caller(&'a mut String),
+    /// The caller's own words as a transcript `content` value.
+    CallerValue(&'a mut Value),
+    /// Text the daemon derived (a task note's body). It is still from the
+    /// sender, but not a person's words, so it gets no preamble.
+    Derived,
+}
+
 impl Services {
+    /// The one sender step for every entry point that starts or steers an
+    /// agent turn, applied BEFORE the message is persisted or enqueued
+    /// (intentd#3890). It returns the message metadata and annotates the
+    /// text in place:
+    /// - a person: the principal stamp ([`stamp_principal_attribution`])
+    ///   plus, for a host member or a collaborator guest, the sender
+    ///   preamble ([`Self::collaborator_sender_preamble`]);
+    /// - an agent: `fromAgentId` / `fromAgentName`, daemon-stamped over any
+    ///   supplied values, and no person stamp;
+    /// - nobody: reserved keys stripped.
+    pub(crate) async fn attribute_turn_sender(
+        &self,
+        sender: &TurnSender,
+        target: TurnTarget<'_>,
+        text: TurnText<'_>,
+        metadata: Option<Value>,
+    ) -> Result<Option<Value>> {
+        let sanitize = |metadata| {
+            if sender.user_origin {
+                stamp_principal_attribution(metadata)
+            } else {
+                Ok(strip_principal_attribution(metadata))
+            }
+        };
+        match (&sender.kind, text) {
+            (TurnSenderKind::Person, TurnText::Derived) => stamp_principal_attribution(metadata),
+            (TurnSenderKind::Nobody, _) => sanitize(metadata),
+            (TurnSenderKind::Person, text) => {
+                let metadata = stamp_principal_attribution(metadata)?;
+                let preamble = match target {
+                    TurnTarget::Workspace(workspace_id) => {
+                        self.collaborator_sender_preamble(workspace_id).await?
+                    }
+                    TurnTarget::Agent(agent_id) => {
+                        self.collaborator_sender_preamble_for_agent(agent_id)
+                            .await?
+                    }
+                };
+                if let Some(preamble) = preamble {
+                    match text {
+                        TurnText::Caller(text) => prepend_collaborator_preamble(text, &preamble),
+                        TurnText::CallerValue(content) => {
+                            prepend_collaborator_preamble_value(content, &preamble);
+                        }
+                        TurnText::Derived => {}
+                    }
+                }
+                Ok(metadata)
+            }
+            (TurnSenderKind::Agent(agent_id), _) => {
+                let name = match self.store.get_agent_session_summary(agent_id).await {
+                    Ok(session) => Some(session.name.clone()),
+                    Err(Error::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                // A non-object value cannot carry the tag: the pure tag
+                // replaces it.
+                let metadata = metadata.filter(Value::is_object);
+                let mut obj = match sanitize(metadata)? {
+                    Some(Value::Object(obj)) => obj,
+                    _ => serde_json::Map::from_iter([("type".to_string(), json!("agent_message"))]),
+                };
+                obj.remove(FROM_PRINCIPAL_ID_KEY);
+                obj.insert("fromAgentId".to_string(), json!(agent_id.as_str()));
+                obj.insert("fromAgentName".to_string(), json!(name));
+                Ok(Some(Value::Object(obj)))
+            }
+        }
+    }
+
     /// The collaborator sender preamble for a human message into
     /// `workspace_id` (multiplayer): `Some(text)` only when the bound caller
     /// is a durable host member in an ordinary workspace or a guest whose
@@ -456,24 +597,6 @@ impl Services {
         )))
     }
 
-    /// Prepend the collaborator sender preamble to `content` when
-    /// [`Self::collaborator_sender_preamble`] yields one for `workspace_id`;
-    /// a no-op (content byte-identical) otherwise. Applied at every
-    /// human-authored entry point BEFORE the payload is persisted or
-    /// enqueued, beside [`stamp_principal_attribution`], so direct persists,
-    /// queue entries and their drain all carry the same content the model
-    /// sees.
-    pub(crate) async fn annotate_collaborator_sender(
-        &self,
-        workspace_id: &WorkspaceId,
-        content: &mut String,
-    ) -> Result<()> {
-        if let Some(preamble) = self.collaborator_sender_preamble(workspace_id).await? {
-            prepend_collaborator_preamble(content, &preamble);
-        }
-        Ok(())
-    }
-
     /// [`Self::collaborator_sender_preamble`] keyed by the target agent
     /// (`agent.queueMessage`, `agent.editQueuedMessage`): resolves the
     /// agent's workspace with one metadata-only read, bound human wire
@@ -487,38 +610,6 @@ impl Services {
         }
         let workspace_id = self.agent_workspace(agent_id).await?;
         self.collaborator_sender_preamble(&workspace_id).await
-    }
-
-    /// [`Self::annotate_collaborator_sender`] keyed by the target agent.
-    pub(crate) async fn annotate_collaborator_sender_for_agent(
-        &self,
-        agent_id: &intent_core::AgentId,
-        content: &mut String,
-    ) -> Result<()> {
-        if let Some(preamble) = self
-            .collaborator_sender_preamble_for_agent(agent_id)
-            .await?
-        {
-            prepend_collaborator_preamble(content, &preamble);
-        }
-        Ok(())
-    }
-
-    /// [`Self::annotate_collaborator_sender_for_agent`] over a transcript
-    /// row's `content` `Value` (`agent.appendMessage`, `user` rows), see
-    /// [`prepend_collaborator_preamble_value`] for the per-shape rule.
-    pub(crate) async fn annotate_collaborator_sender_value_for_agent(
-        &self,
-        agent_id: &intent_core::AgentId,
-        content: &mut Value,
-    ) -> Result<()> {
-        if let Some(preamble) = self
-            .collaborator_sender_preamble_for_agent(agent_id)
-            .await?
-        {
-            prepend_collaborator_preamble_value(content, &preamble);
-        }
-        Ok(())
     }
 }
 

@@ -564,14 +564,17 @@ async fn sharing_member_preamble_is_truthful_qualified_and_uses_durable_role() {
                     host_role: stale_role,
                 },
                 async {
-                    f.svc
-                        .annotate_collaborator_sender(&f.ws, &mut content)
-                        .await
-                        .unwrap();
-                    f.svc
-                        .annotate_collaborator_sender(&f.ws, &mut content)
-                        .await
-                        .unwrap();
+                    for _ in 0..2 {
+                        f.svc
+                            .attribute_turn_sender(
+                                &crate::principal_ops::TurnSender::current(),
+                                crate::principal_ops::TurnTarget::Workspace(&f.ws),
+                                crate::principal_ops::TurnText::Caller(&mut content),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                    }
                 },
             )
             .await;
