@@ -691,16 +691,33 @@ const NON_USER_ORIGIN_METHODS: &[&str] = &[
     "agent.workers.stop",
     "agent.workers.subscribe",
     "app.approve",
+    "app.audit.list",
     "app.complete",
+    "app.exec.run",
+    "app.fs.delete",
+    "app.fs.list",
+    "app.fs.mkdir",
+    "app.fs.read",
+    "app.fs.stat",
+    "app.fs.write",
     "app.get",
     "app.install",
     "app.list",
     "app.models.list",
+    "app.network.fetch",
     "app.notify",
+    "app.pendingPermissions",
     "app.readBundle",
+    "app.respondPermission",
     "app.revoke",
+    "app.secrets.dismiss",
+    "app.secrets.forget",
+    "app.secrets.list",
+    "app.secrets.provide",
+    "app.secrets.request",
     "app.session.attach",
     "app.session.close",
+    "app.session.grantPath",
     "app.session.open",
     "app.storage.delete",
     "app.storage.get",
@@ -1428,16 +1445,33 @@ const COLLABORATOR_REFUSED_METHODS: &[&str] = &[
     "agent.rpcMethods",
     "agent.wakeOrCreate",
     "app.approve",
+    "app.audit.list",
     "app.complete",
+    "app.exec.run",
+    "app.fs.delete",
+    "app.fs.list",
+    "app.fs.mkdir",
+    "app.fs.read",
+    "app.fs.stat",
+    "app.fs.write",
     "app.get",
     "app.install",
     "app.list",
     "app.models.list",
+    "app.network.fetch",
     "app.notify",
+    "app.pendingPermissions",
     "app.readBundle",
+    "app.respondPermission",
     "app.revoke",
+    "app.secrets.dismiss",
+    "app.secrets.forget",
+    "app.secrets.list",
+    "app.secrets.provide",
+    "app.secrets.request",
     "app.session.attach",
     "app.session.close",
+    "app.session.grantPath",
     "app.session.open",
     "app.storage.delete",
     "app.storage.get",
@@ -1909,16 +1943,33 @@ fn member_methods_and_administrator_remainder_are_classified() {
         "agent.retrySetup",
         "agent.rpcMethods",
         "app.approve",
+        "app.audit.list",
         "app.complete",
+        "app.exec.run",
+        "app.fs.delete",
+        "app.fs.list",
+        "app.fs.mkdir",
+        "app.fs.read",
+        "app.fs.stat",
+        "app.fs.write",
         "app.get",
         "app.install",
         "app.list",
         "app.models.list",
+        "app.network.fetch",
         "app.notify",
+        "app.pendingPermissions",
         "app.readBundle",
+        "app.respondPermission",
         "app.revoke",
+        "app.secrets.dismiss",
+        "app.secrets.forget",
+        "app.secrets.list",
+        "app.secrets.provide",
+        "app.secrets.request",
         "app.session.attach",
         "app.session.close",
+        "app.session.grantPath",
         "app.session.open",
         "app.storage.delete",
         "app.storage.get",
@@ -2236,6 +2287,7 @@ fn bulk_transfer_caps_match_handlers() {
         ("file.readChunk", Some("length"), chunk),
         ("git.showFileChunk", Some("length"), chunk),
         ("app.readBundle", None, 16 * 1024 * 1024),
+        ("app.fs.read", Some("length"), 16 * 1024 * 1024),
         ("note.readAssetChunk", Some("length"), chunk),
         ("workspace.export.read", None, chunk),
     ]
@@ -2353,15 +2405,38 @@ const APP_LEVEL2_GOLDEN: &[&str] = &[
     "app.storage.set",
     "principal.me",
 ];
+/// Level 3 (M3): level 2 plus 10 privileged methods, 18 in all.
+const APP_LEVEL3_GOLDEN: &[&str] = &[
+    "app.complete",
+    "app.exec.run",
+    "app.fs.delete",
+    "app.fs.list",
+    "app.fs.mkdir",
+    "app.fs.read",
+    "app.fs.stat",
+    "app.fs.write",
+    "app.models.list",
+    "app.network.fetch",
+    "app.notify",
+    "app.secrets.list",
+    "app.secrets.request",
+    "app.storage.delete",
+    "app.storage.get",
+    "app.storage.list",
+    "app.storage.set",
+    "principal.me",
+];
 
 #[test]
 fn app_allowlists_are_frozen() {
     use super::{APP_LEVEL1_METHODS, APP_LEVEL2_METHODS, APP_LEVEL3_METHODS};
     assert_eq!(APP_LEVEL1_METHODS, APP_LEVEL1_GOLDEN);
     assert_eq!(APP_LEVEL2_METHODS, APP_LEVEL2_GOLDEN);
-    // M1: level 3 is exactly level 2 (it cannot be approved yet).
-    assert_eq!(APP_LEVEL3_METHODS, APP_LEVEL2_GOLDEN);
-    for list in [APP_LEVEL1_METHODS, APP_LEVEL2_METHODS] {
+    assert_eq!(APP_LEVEL3_METHODS, APP_LEVEL3_GOLDEN);
+    assert_eq!(APP_LEVEL1_METHODS.len(), 5);
+    assert_eq!(APP_LEVEL2_METHODS.len(), 8);
+    assert_eq!(APP_LEVEL3_METHODS.len(), 18);
+    for list in [APP_LEVEL1_METHODS, APP_LEVEL2_METHODS, APP_LEVEL3_METHODS] {
         let mut sorted = list.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -2380,6 +2455,22 @@ fn app_allowlists_are_frozen() {
     assert!(APP_LEVEL1_METHODS
         .iter()
         .all(|m| APP_LEVEL2_METHODS.contains(m)));
+    assert!(APP_LEVEL2_METHODS
+        .iter()
+        .all(|m| APP_LEVEL3_METHODS.contains(m)));
+    // The user-only and administrator M3 methods are never app-callable.
+    for m in [
+        "app.audit.list",
+        "app.pendingPermissions",
+        "app.respondPermission",
+        "app.secrets.dismiss",
+        "app.secrets.forget",
+        "app.secrets.provide",
+        "app.session.grantPath",
+    ] {
+        assert!(ROUTER_METHODS.contains(&m), "{m}");
+        assert!(!APP_LEVEL3_METHODS.contains(&m), "{m}");
+    }
 }
 
 /// Security sweep: at every level, every client-callable method outside

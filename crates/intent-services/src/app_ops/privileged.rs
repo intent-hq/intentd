@@ -9,13 +9,14 @@
 //! appear in no result, log, event or audit row.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use intent_core::apps::{
-    app_invalid_params, app_refusal, AppError, AppPrincipal, APP_FEATURE_EXEC,
-    APP_FEATURE_FS_READ, APP_FEATURE_FS_WRITE, APP_FEATURE_NETWORK, APP_FEATURE_SECRETS,
+    app_invalid_params, app_refusal, AppError, AppPrincipal, APP_FEATURE_EXEC, APP_FEATURE_FS_READ,
+    APP_FEATURE_FS_WRITE, APP_FEATURE_NETWORK, APP_FEATURE_SECRETS,
 };
 use intent_core::{now_iso, Error, Result, WorkspaceId};
 use intent_store::NewEvent;
@@ -23,7 +24,9 @@ use serde_json::{json, Map, Value};
 
 use super::paths::{Access, Root};
 use super::scopes::{effective_binding, ExecutionPolicy, Scopes, USER_PICK};
-use super::{exec, fs, network, opt_str, req_str, require_feature, require_library_caller, require_user};
+use super::{
+    exec, fs, network, opt_str, req_str, require_feature, require_library_caller, require_user,
+};
 use crate::Services;
 
 const FETCH_MAX_IN_FLIGHT: usize = 4;
@@ -66,6 +69,8 @@ pub(crate) struct PendingPrompt {
 /// lock.
 pub(crate) struct SessionView {
     pub(crate) grant: Arc<Scopes>,
+    /// The daemon policy plus the session's `hostBlockedPaths`.
+    pub(crate) paths: Arc<super::paths::PathPolicy>,
     pub(crate) policy: Option<ExecutionPolicy>,
     pub(crate) roots: Vec<Root>,
     pub(crate) ended: tokio::sync::watch::Receiver<bool>,
@@ -114,7 +119,10 @@ fn session_invalid() -> Error {
 }
 
 fn not_approved() -> Error {
-    app_refusal("not-approved", "the app is not approved for its installed bundle")
+    app_refusal(
+        "not-approved",
+        "the app is not approved for its installed bundle",
+    )
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -153,14 +161,22 @@ fn call_summary(method: &str, params: &Map<String, Value>) -> String {
     match method {
         "app.network.fetch" => format!(
             "{} {}",
-            params.get("method").and_then(Value::as_str).unwrap_or("GET"),
+            params
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET"),
             network::audit_url(s("url"))
         ),
         "app.exec.run" => {
             let args: Vec<String> = params
                 .get("args")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default();
             command_line(s("command"), &args)
         }
@@ -185,48 +201,159 @@ impl Services {
     // Shared helpers
     // -----------------------------------------------------------------------
 
-    /// The provided secret values of `app_id` (a copy, memory only).
-    pub(crate) fn app_secret_values(
+    /// The values of `app_id` cached in memory (a copy). Enough for
+    /// redaction of audit summaries: an app never reads a value, so it
+    /// cannot put one into its params.
+    pub(crate) fn app_memory_secret_values(
         &self,
         app_id: &str,
     ) -> BTreeMap<String, zeroize::Zeroizing<String>> {
-        self.apps
-            .secrets()
-            .get(app_id)
-            .cloned()
-            .unwrap_or_default()
+        self.apps.secrets().get(app_id).cloned().unwrap_or_default()
     }
 
-    /// The names of `app_id` that have a provided value.
-    pub(crate) fn app_provided_names(&self, app_id: &str) -> BTreeSet<String> {
-        self.apps
+    /// The names of `app_id` whose value is in the credential store.
+    async fn app_persisted_names(&self, app_id: &str) -> Result<BTreeSet<String>> {
+        self.app_secret_sweep_once().await;
+        Ok(self
+            .store
+            .app_secret_index_list()
+            .await?
+            .into_iter()
+            .filter(|(a, _)| a == app_id)
+            .map(|(_, n)| n)
+            .collect())
+    }
+
+    /// `(provided, persisted)` names of `app_id`.
+    pub(crate) async fn app_secret_state(
+        &self,
+        app_id: &str,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let persisted = self.app_persisted_names(app_id).await?;
+        let mut provided: BTreeSet<String> = self
+            .apps
             .secrets()
             .get(app_id)
             .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        provided.extend(persisted.iter().cloned());
+        Ok((provided, persisted))
+    }
+
+    /// Every provided value of `app_id`: the memory cache, plus persisted
+    /// values read from the store (and cached). A persisted value that
+    /// cannot be read is no longer provided: its index row goes and
+    /// `app:secrets-changed` is published.
+    pub(crate) async fn app_secret_values(
+        &self,
+        app_id: &str,
+    ) -> Result<BTreeMap<String, zeroize::Zeroizing<String>>> {
+        let mut values = self.app_memory_secret_values(app_id);
+        let missing: Vec<String> = self
+            .app_persisted_names(app_id)
+            .await?
+            .into_iter()
+            .filter(|n| !values.contains_key(n))
+            .collect();
+        if missing.is_empty() {
+            return Ok(values);
+        }
+        let store = self.apps.secret_store();
+        let app = app_id.to_owned();
+        let names = missing.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            names
+                .into_iter()
+                .map(|n| {
+                    let v = store.get(&app, &n);
+                    (n, v)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("app secret read task failed: {e}")))?;
+        let mut lost = Vec::new();
+        for (name, result) in read {
+            if let Ok(Some(v)) = result {
+                self.apps
+                    .secrets()
+                    .entry(app_id.to_owned())
+                    .or_default()
+                    .insert(name.clone(), v.clone());
+                values.insert(name, v);
+            } else {
+                tracing::warn!(app_id, name = %name, "app secret could not be read from the credential store");
+                self.store
+                    .app_secret_index_delete(app_id, Some(&name))
+                    .await?;
+                lost.push(name);
+            }
+        }
+        if !lost.is_empty() {
+            self.publish_app_transient(
+                intent_core::events::APP_SECRETS_CHANGED,
+                json!({ "appId": app_id, "names": lost }),
+            );
+        }
+        Ok(values)
+    }
+
+    /// The pending secret requests of `app_id`'s open session: name →
+    /// requestId.
+    pub(crate) fn app_secret_requests(&self, app_id: &str) -> BTreeMap<String, String> {
+        let sessions = self.apps.sessions();
+        sessions
+            .apps_open
+            .get(app_id)
+            .and_then(|sid| sessions.ids.get(sid))
+            .map(|e| e.secret_requests.iter().cloned().collect())
             .unwrap_or_default()
     }
 
-    /// Drop provided values of `app_id` (all, or those not in `keep`) and
-    /// publish `app:secrets-changed` for the dropped names.
-    pub(crate) fn app_drop_secrets(&self, app_id: &str, keep: Option<&[String]>) -> usize {
-        let dropped: Vec<String> = {
+    /// Delete provided values of `app_id` (all, or those not in `keep`)
+    /// from memory, the credential store and the index, and publish
+    /// `app:secrets-changed` for the dropped names.
+    pub(crate) async fn app_drop_secrets(&self, app_id: &str, keep: Option<&[String]>) -> usize {
+        let keep_it = |n: &String| keep.is_some_and(|k| k.contains(n));
+        let persisted = self.app_persisted_names(app_id).await.unwrap_or_default();
+        let mut dropped: BTreeSet<String> =
+            persisted.iter().filter(|n| !keep_it(n)).cloned().collect();
+        {
             let mut map = self.apps.secrets();
-            let Some(values) = map.get_mut(app_id) else {
-                return 0;
-            };
-            let names: Vec<String> = values
-                .keys()
-                .filter(|n| keep.is_none_or(|k| !k.contains(n)))
-                .cloned()
-                .collect();
-            for n in &names {
-                values.remove(n);
+            if let Some(values) = map.get_mut(app_id) {
+                let names: Vec<String> = values.keys().filter(|n| !keep_it(n)).cloned().collect();
+                for n in names {
+                    values.remove(&n);
+                    dropped.insert(n);
+                }
+                if values.is_empty() {
+                    map.remove(app_id);
+                }
             }
-            if values.is_empty() {
-                map.remove(app_id);
+        }
+        let in_store: Vec<String> = dropped
+            .iter()
+            .filter(|n| persisted.contains(*n))
+            .cloned()
+            .collect();
+        if !in_store.is_empty() {
+            let store = self.apps.secret_store();
+            let app = app_id.to_owned();
+            let names = in_store.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for n in names {
+                    if let Err(e) = store.delete(&app, &n) {
+                        tracing::warn!(app_id = %app, name = %n, error = %e.0, "app secret delete failed");
+                    }
+                }
+            })
+            .await;
+            for n in &in_store {
+                if let Err(e) = self.store.app_secret_index_delete(app_id, Some(n)).await {
+                    tracing::warn!(app_id, error = %e, "app secret index delete failed");
+                }
             }
-            names
-        };
+        }
         if !dropped.is_empty() {
             self.publish_app_transient(
                 intent_core::events::APP_SECRETS_CHANGED,
@@ -234,6 +361,59 @@ impl Services {
             );
         }
         dropped.len()
+    }
+
+    /// Once per daemon: delete credential store items and index rows whose
+    /// app is uninstalled, not approved for its installed hash, or does not
+    /// grant the name (for example after a crash during an uninstall).
+    pub(crate) async fn app_secret_sweep_once(&self) {
+        self.apps
+            .secret_sweep
+            .get_or_init(|| async {
+                let keep = |rec: Option<&super::AppRecord>, name: &str| {
+                    rec.is_some_and(|r| {
+                        r.approved_for_installed_hash()
+                            && r.approval
+                                .granted_scopes
+                                .as_ref()
+                                .and_then(|g| g.secrets.as_ref())
+                                .is_some_and(|s| s.names.iter().any(|n| n == name))
+                    })
+                };
+                let store = self.apps.secret_store();
+                let listed = tokio::task::spawn_blocking({
+                    let store = Arc::clone(&store);
+                    move || store.list()
+                })
+                .await;
+                let items: Vec<(String, String)> = match listed {
+                    Ok(Ok(items)) => items,
+                    _ => Vec::new(),
+                };
+                let index = self.store.app_secret_index_list().await.unwrap_or_default();
+                let mut stale_items = Vec::new();
+                for (app, name) in items {
+                    let rec = self.load_app(&app).await.ok().flatten();
+                    if !keep(rec.as_ref(), &name) {
+                        stale_items.push((app, name));
+                    }
+                }
+                for (app, name) in index {
+                    let rec = self.load_app(&app).await.ok().flatten();
+                    if !keep(rec.as_ref(), &name) {
+                        let _ = self.store.app_secret_index_delete(&app, Some(&name)).await;
+                    }
+                }
+                if !stale_items.is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for (app, name) in stale_items {
+                            let _ = store.delete(&app, &name);
+                        }
+                    })
+                    .await;
+                }
+            })
+            .await;
     }
 
     /// Publish a daemon-global event that is not persisted (§5.60 "Events":
@@ -254,7 +434,10 @@ impl Services {
     }
 
     /// Append one audit row (§5.60 "Audit log"). Never fails the call.
-    #[expect(clippy::too_many_arguments, reason = "one argument per AppAuditEntry field")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per AppAuditEntry field"
+    )]
     pub(crate) async fn app_audit(
         &self,
         app_id: &str,
@@ -270,7 +453,7 @@ impl Services {
         let seq = self.apps.audit_seq.fetch_add(1, Ordering::Relaxed) & 0xffff_ffff;
         let id = format!("aud_{ms:012x}{seq:08x}");
         let at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let secrets = self.app_secret_values(app_id);
+        let secrets = self.app_memory_secret_values(app_id);
         let summary = clip(&exec::redact(summary, &secrets), AUDIT_SUMMARY_CHARS);
         let entry = json!({
             "id": id,
@@ -287,14 +470,27 @@ impl Services {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         if let Err(e) = self
             .store
-            .app_audit_append(app_id, &id, &at, &entry.to_string(), &keep_from, AUDIT_MAX_ROWS)
+            .app_audit_append(
+                app_id,
+                &id,
+                &at,
+                &entry.to_string(),
+                &keep_from,
+                AUDIT_MAX_ROWS,
+            )
             .await
         {
             tracing::warn!(app_id, error = %e, "app audit append failed");
         }
     }
 
-    fn acquire_slot(&self, kind: &'static str, app_id: &str, max: usize) -> Result<Slot> {
+    fn acquire_slot(
+        &self,
+        kind: &'static str,
+        app_id: &str,
+        max: usize,
+        retry_after_ms: u64,
+    ) -> Result<Slot> {
         let mut map = self
             .apps
             .slots
@@ -303,7 +499,7 @@ impl Services {
         let key = (kind, app_id.to_owned());
         let n = map.entry(key.clone()).or_insert(0);
         if *n >= max {
-            return Err(super::rate_limited(1000));
+            return Err(super::rate_limited(retry_after_ms));
         }
         *n += 1;
         Ok(Slot {
@@ -357,8 +553,14 @@ impl Services {
             }
         }
         roots.extend(entry.path_grants.iter().cloned());
+        let paths = if entry.host_blocked.is_empty() {
+            self.apps.policy()
+        } else {
+            Arc::new(self.apps.policy().with_blocked(&entry.host_blocked))
+        };
         Ok(SessionView {
             grant,
+            paths,
             policy: entry.exec_policy.clone(),
             roots,
             ended: entry.end.subscribe(),
@@ -418,8 +620,8 @@ impl Services {
                 require_feature(app, APP_FEATURE_FS_WRITE)?;
                 self.app_fs(app, method, params).await
             }
-            "app.secrets.list" => self.app_secrets_list(app),
-            "app.secrets.request" => self.app_secrets_request(app, params),
+            "app.secrets.list" => self.app_secrets_list(app).await,
+            "app.secrets.request" => self.app_secrets_request(app, params).await,
             _ => Err(Error::NotFound(format!("method {method}"))),
         }
     }
@@ -436,9 +638,9 @@ impl Services {
         require_feature(app, APP_FEATURE_NETWORK)?;
         let view = self.session_view(app)?;
         let req = network::parse_request(params)?;
-        let _slot = self.acquire_slot("fetch", &app.app_id, FETCH_MAX_IN_FLIGHT)?;
+        let _slot = self.acquire_slot("fetch", &app.app_id, FETCH_MAX_IN_FLIGHT, 1000)?;
         self.admit_fetch_start(&app.app_id)?;
-        let secrets = self.app_secret_values(&app.app_id);
+        let secrets = self.app_secret_values(&app.app_id).await?;
         let timeout = Duration::from_millis(req.timeout_ms);
         let app_id = app.app_id.clone();
         let grant = Arc::clone(&view.grant);
@@ -463,10 +665,12 @@ impl Services {
             .as_ref()
             .map_or("temp", |e| e.cwd_mode.as_str())
             .to_owned();
-        let policy = self.apps.policy();
+        let policy = Arc::clone(&view.paths);
         let cwd = match (cwd_mode.as_str(), &req.cwd) {
             ("temp", Some(_)) => {
-                return Err(network::scope_denied("cwd needs cwdMode approved-dirs or any"))
+                return Err(network::scope_denied(
+                    "cwd needs cwdMode approved-dirs or any",
+                ))
             }
             (_, None) => None,
             (mode, Some(raw)) => {
@@ -490,9 +694,9 @@ impl Services {
                 Some(resolved)
             }
         };
-        let secrets = self.app_secret_values(&app.app_id);
+        let secrets = self.app_secret_values(&app.app_id).await?;
         let secret_env = exec::secret_env_values(&view.grant, &entry, &req.secret_env, &secrets)?;
-        let _slot = self.acquire_slot("exec", &app.app_id, EXEC_MAX_IN_FLIGHT)?;
+        let _slot = self.acquire_slot("exec", &app.app_id, EXEC_MAX_IN_FLIGHT, 1000)?;
         let temp = match &cwd {
             Some(_) => None,
             None => Some(
@@ -513,23 +717,32 @@ impl Services {
             } else {
                 command_line(&req.command, &req.args)
             };
-            description.push_str(&format!(" (cwd {})", run_dir.display()));
+            let _ = write!(description, " (cwd {})", run_dir.display());
             if !req.secret_env.is_empty() {
                 let names: Vec<&str> = req.secret_env.iter().map(|(_, s)| s.as_str()).collect();
-                description.push_str(&format!(" secrets: {}", names.join(", ")));
+                let _ = write!(description, " secrets: {}", names.join(", "));
             }
-            let description = clip(&exec::redact(&description, &secrets), PROMPT_DESCRIPTION_CHARS);
-            self.app_prompt(app, view.ended.clone(), description).await?;
+            let description = clip(
+                &exec::redact(&description, &secrets),
+                PROMPT_DESCRIPTION_CHARS,
+            );
+            self.app_prompt(app, view.ended.clone(), description)
+                .await?;
         }
         let out = exec::run(&req, prepared, &secrets, wait_ended(view.ended)).await;
         drop(temp);
         out
     }
 
-    async fn app_fs(&self, app: &AppPrincipal, method: &str, params: &Map<String, Value>) -> Result<Value> {
+    async fn app_fs(
+        &self,
+        app: &AppPrincipal,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
         let view = self.session_view(app)?;
-        let _slot = self.acquire_slot("fs", &app.app_id, FS_MAX_IN_FLIGHT)?;
-        let policy = self.apps.policy();
+        let _slot = self.acquire_slot("fs", &app.app_id, FS_MAX_IN_FLIGHT, 100)?;
+        let policy = Arc::clone(&view.paths);
         let method = method.to_owned();
         let params = params.clone();
         tokio::task::spawn_blocking(move || {
@@ -612,7 +825,10 @@ impl Services {
     }
 
     /// `app.pendingPermissions` (administrator).
-    pub(crate) async fn app_pending_permissions(&self, params: &Map<String, Value>) -> Result<Value> {
+    pub(crate) async fn app_pending_permissions(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
         require_library_caller("app.pendingPermissions")?;
         let app_id = opt_str(params, "appId")?;
         if let Some(id) = app_id {
@@ -635,7 +851,10 @@ impl Services {
     }
 
     /// `app.respondPermission` (user-only).
-    pub(crate) async fn app_respond_permission(&self, params: &Map<String, Value>) -> Result<Value> {
+    pub(crate) async fn app_respond_permission(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
         require_user("app.respondPermission")?;
         let request_id = req_str(params, "requestId")?.to_owned();
         let outcome = params
@@ -649,7 +868,11 @@ impl Services {
                 Some("reject_once") => false,
                 _ => return Err(app_invalid_params("outcome.optionId is not an option")),
             },
-            _ => return Err(app_invalid_params("outcome.outcome must be selected or cancelled")),
+            _ => {
+                return Err(app_invalid_params(
+                    "outcome.outcome must be selected or cancelled",
+                ))
+            }
         };
         let Some(prompt) = self.apps.prompts().remove(&request_id) else {
             return Ok(json!({ "resolved": false }));
@@ -662,7 +885,7 @@ impl Services {
                 "prompt-answer",
                 if allowed { "ok" } else { "denied" },
                 None,
-                &prompt.request["description"].as_str().unwrap_or("").to_owned(),
+                prompt.request["description"].as_str().unwrap_or(""),
                 None,
             )
             .await;
@@ -674,10 +897,10 @@ impl Services {
     // Secrets
     // -----------------------------------------------------------------------
 
-    fn app_secrets_list(&self, app: &AppPrincipal) -> Result<Value> {
+    async fn app_secrets_list(&self, app: &AppPrincipal) -> Result<Value> {
         require_feature(app, APP_FEATURE_SECRETS)?;
         let view = self.session_view(app)?;
-        let provided = self.app_provided_names(&app.app_id);
+        let (provided, persisted) = self.app_secret_state(&app.app_id).await?;
         let names = view
             .grant
             .secrets
@@ -691,6 +914,7 @@ impl Services {
                 json!({
                     "name": n,
                     "provided": provided.contains(n),
+                    "persisted": persisted.contains(n),
                     "origins": b.origins,
                     "commands": b.commands,
                 })
@@ -699,7 +923,11 @@ impl Services {
         Ok(json!({ "secrets": secrets }))
     }
 
-    fn app_secrets_request(&self, app: &AppPrincipal, params: &Map<String, Value>) -> Result<Value> {
+    async fn app_secrets_request(
+        &self,
+        app: &AppPrincipal,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
         require_feature(app, APP_FEATURE_SECRETS)?;
         let name = req_str(params, "name")?.to_owned();
         let reason = opt_str(params, "reason")?.map(str::to_owned);
@@ -715,7 +943,7 @@ impl Services {
         if !granted {
             return Err(network::secret_not_bound(&name));
         }
-        if self.app_provided_names(&app.app_id).contains(&name) {
+        if self.app_secret_state(&app.app_id).await?.0.contains(&name) {
             return Ok(json!({ "provided": true, "requestId": null }));
         }
         let (request_id, created) = {
@@ -740,6 +968,11 @@ impl Services {
                 intent_core::events::APP_SECRET_REQUESTED,
                 json!({ "appId": app.app_id, "requestId": request_id, "name": name, "reason": reason }),
             );
+            // A new request changes the name's `requestId`.
+            self.publish_app_transient(
+                intent_core::events::APP_SECRETS_CHANGED,
+                json!({ "appId": app.app_id, "names": [name] }),
+            );
         }
         Ok(json!({ "provided": false, "requestId": request_id }))
     }
@@ -754,11 +987,16 @@ impl Services {
             _ => return Err(app_invalid_params("value must be a string")),
         };
         if value.is_empty() || value.len() > MAX_SECRET_BYTES || value.contains('\0') {
-            return Err(app_invalid_params("value must be 1–8192 UTF-8 bytes without NUL"));
+            return Err(app_invalid_params(
+                "value must be 1–8192 UTF-8 bytes without NUL",
+            ));
         }
         let _request_id = opt_str(params, "requestId")?;
-        let _library = self.apps.library.lock().await;
-        let record = self.load_app(&app_id).await?.ok_or_else(super::app_not_found)?;
+        let library = self.apps.library.lock().await;
+        let record = self
+            .load_app(&app_id)
+            .await?
+            .ok_or_else(super::app_not_found)?;
         if !record.approved_for_installed_hash() {
             return Err(not_approved());
         }
@@ -771,27 +1009,88 @@ impl Services {
         if !granted {
             return Err(network::secret_not_bound(&name));
         }
+        let (was_provided, was_persisted) = {
+            let (p, q) = self.app_secret_state(&app_id).await?;
+            (p.contains(&name), q.contains(&name))
+        };
+        // The credential store first; when it is unavailable the value
+        // stays in memory only (`persisted: false`).
+        let store = self.apps.secret_store();
+        let put = {
+            let (app, n, v) = (app_id.clone(), name.clone(), value.clone());
+            tokio::task::spawn_blocking(move || store.put(&app, &n, &v))
+                .await
+                .map_err(|e| Error::Internal(format!("app secret store task failed: {e}")))?
+        };
+        let persisted = match put {
+            Ok(()) => {
+                self.store.app_secret_index_put(&app_id, &name).await?;
+                true
+            }
+            Err(e) => {
+                tracing::info!(app_id = %app_id, name = %name, reason = %e.0, "app secret kept in memory only");
+                self.store
+                    .app_secret_index_delete(&app_id, Some(&name))
+                    .await?;
+                false
+            }
+        };
         self.apps
             .secrets()
             .entry(app_id.clone())
             .or_default()
             .insert(name.clone(), value);
-        {
+        let had_request = {
             let mut sessions = self.apps.sessions();
-            if let Some(sid) = sessions.apps_open.get(&app_id).cloned() {
-                if let Some(entry) = sessions.ids.get_mut(&sid) {
+            let sid = sessions.apps_open.get(&app_id).cloned();
+            sid.and_then(|sid| sessions.ids.get_mut(&sid))
+                .is_some_and(|entry| {
+                    let before = entry.secret_requests.len();
                     entry.secret_requests.retain(|(n, _)| *n != name);
-                }
-            }
+                    entry.secret_requests.len() != before
+                })
+        };
+        drop(library);
+        // Published when `provided`, `persisted` or `requestId` changed.
+        if !was_provided || had_request || was_persisted != persisted {
+            self.publish_app_transient(
+                intent_core::events::APP_SECRETS_CHANGED,
+                json!({ "appId": app_id, "names": [name] }),
+            );
         }
-        drop(_library);
-        self.publish_app_transient(
-            intent_core::events::APP_SECRETS_CHANGED,
-            json!({ "appId": app_id, "names": [name] }),
-        );
         self.app_audit(&app_id, None, "secret-provide", "ok", None, &name, None)
             .await;
-        Ok(json!({ "provided": true }))
+        Ok(json!({ "provided": true, "persisted": persisted }))
+    }
+
+    /// `app.secrets.dismiss` (administrator): the user closed the masked
+    /// input without a value.
+    pub(crate) async fn app_secrets_dismiss(&self, params: &Map<String, Value>) -> Result<Value> {
+        require_library_caller("app.secrets.dismiss")?;
+        let app_id = req_str(params, "appId")?.to_owned();
+        let request_id = req_str(params, "requestId")?.to_owned();
+        self.load_app(&app_id)
+            .await?
+            .ok_or_else(super::app_not_found)?;
+        let dismissed = {
+            let mut sessions = self.apps.sessions();
+            let sid = sessions.apps_open.get(&app_id).cloned();
+            sid.and_then(|sid| sessions.ids.get_mut(&sid))
+                .and_then(|entry| {
+                    let i = entry
+                        .secret_requests
+                        .iter()
+                        .position(|(_, id)| *id == request_id)?;
+                    Some(entry.secret_requests.remove(i).0)
+                })
+        };
+        if let Some(name) = &dismissed {
+            self.publish_app_transient(
+                intent_core::events::APP_SECRETS_CHANGED,
+                json!({ "appId": app_id, "names": [name] }),
+            );
+        }
+        Ok(json!({ "dismissed": dismissed.is_some() }))
     }
 
     /// `app.secrets.forget` (administrator).
@@ -799,14 +1098,21 @@ impl Services {
         require_library_caller("app.secrets.forget")?;
         let app_id = req_str(params, "appId")?.to_owned();
         let name = opt_str(params, "name")?.map(str::to_owned);
-        self.load_app(&app_id).await?.ok_or_else(super::app_not_found)?;
-        let keep: Option<Vec<String>> = name.as_ref().map(|n| {
-            self.app_provided_names(&app_id)
-                .into_iter()
-                .filter(|x| x != n)
-                .collect()
-        });
-        let forgotten = self.app_drop_secrets(&app_id, keep.as_deref());
+        self.load_app(&app_id)
+            .await?
+            .ok_or_else(super::app_not_found)?;
+        let keep: Option<Vec<String>> = match &name {
+            Some(n) => Some(
+                self.app_secret_state(&app_id)
+                    .await?
+                    .0
+                    .into_iter()
+                    .filter(|x| x != n)
+                    .collect(),
+            ),
+            None => None,
+        };
+        let forgotten = self.app_drop_secrets(&app_id, keep.as_deref()).await;
         self.app_audit(
             &app_id,
             None,
@@ -825,7 +1131,10 @@ impl Services {
     // -----------------------------------------------------------------------
 
     /// `app.session.grantPath` (user-only).
-    pub(crate) async fn app_session_grant_path(&self, params: &Map<String, Value>) -> Result<Value> {
+    pub(crate) async fn app_session_grant_path(
+        &self,
+        params: &Map<String, Value>,
+    ) -> Result<Value> {
         require_user("app.session.grantPath")?;
         let session_id = req_str(params, "sessionId")?.to_owned();
         let raw = req_str(params, "path")?.to_owned();
@@ -834,7 +1143,7 @@ impl Services {
             "write" => Access::Write,
             _ => return Err(app_invalid_params("access must be read or write")),
         };
-        let (app_id, allowed) = {
+        let (app_id, allowed, host_blocked) = {
             let sessions = self.apps.sessions();
             let entry = sessions.ids.get(&session_id).ok_or_else(session_invalid)?;
             let feature = match access {
@@ -848,10 +1157,11 @@ impl Services {
             (
                 entry.principal.app_id.clone(),
                 entry.principal.has_feature(feature) && pick,
+                entry.host_blocked.clone(),
             )
         };
         let result = if allowed {
-            let policy = self.apps.policy();
+            let policy = self.apps.policy().with_blocked(&host_blocked);
             let path = std::path::PathBuf::from(&raw);
             let canon = tokio::task::spawn_blocking(move || policy.canonical_root(&path, false))
                 .await
@@ -861,9 +1171,9 @@ impl Services {
                     let mut sessions = self.apps.sessions();
                     match sessions.ids.get_mut(&session_id) {
                         None => Err(session_invalid()),
-                        Some(entry) if entry.path_grants.len() >= MAX_PATH_GRANTS => Err(
-                            app_invalid_params("a session has at most 64 path grants"),
-                        ),
+                        Some(entry) if entry.path_grants.len() >= MAX_PATH_GRANTS => {
+                            Err(app_invalid_params("a session has at most 64 path grants"))
+                        }
                         Some(entry) => {
                             let root = Root {
                                 path: canon.clone(),
@@ -881,7 +1191,11 @@ impl Services {
         } else {
             Err(network::scope_denied(format!(
                 "{} picks are not granted ({USER_PICK})",
-                if access == Access::Read { "read" } else { "write" }
+                if access == Access::Read {
+                    "read"
+                } else {
+                    "write"
+                }
             )))
         };
         let (outcome, code) = match &result {
@@ -906,7 +1220,9 @@ impl Services {
     pub(crate) async fn app_audit_list(&self, params: &Map<String, Value>) -> Result<Value> {
         require_library_caller("app.audit.list")?;
         let app_id = req_str(params, "appId")?;
-        self.load_app(app_id).await?.ok_or_else(super::app_not_found)?;
+        self.load_app(app_id)
+            .await?
+            .ok_or_else(super::app_not_found)?;
         let cursor = opt_str(params, "cursor")?;
         if cursor.is_some_and(|c| !c.starts_with("aud_") || c.len() != 24) {
             return Err(app_invalid_params("cursor is invalid"));

@@ -123,10 +123,17 @@ impl PathPolicy {
                 }
             }
         }
-        Self::new(blocked, home_dir())
+        // The daemon's file secret store (`~/intent/.secrets.json`, its
+        // legacy name, or the `INTENTD_SECRETS_FILE` override above).
+        let home = home_dir();
+        if let Some(h) = &home {
+            blocked.push(h.join("intent/.secrets.json"));
+            blocked.push(h.join("intent/secrets.json"));
+        }
+        Self::new(&blocked, home)
     }
 
-    pub(crate) fn new(blocked: Vec<PathBuf>, home: Option<PathBuf>) -> Self {
+    pub(crate) fn new(blocked: &[PathBuf], home: Option<PathBuf>) -> Self {
         let blocked = blocked
             .iter()
             .filter(|p| p.is_absolute())
@@ -146,6 +153,19 @@ impl PathPolicy {
             sensitive,
             home,
         }
+    }
+
+    /// This policy plus `extra` blocked paths (a session's
+    /// `hostBlockedPaths`).
+    pub(crate) fn with_blocked(&self, extra: &[PathBuf]) -> Self {
+        let mut out = self.clone();
+        out.blocked.extend(
+            extra
+                .iter()
+                .filter(|p| p.is_absolute())
+                .flat_map(|p| both_forms(p)),
+        );
+        out
     }
 
     pub(crate) fn home(&self) -> Option<&Path> {
@@ -189,19 +209,19 @@ impl PathPolicy {
     }
 
     /// An approval root or a session grant (§5.60 "Approving scopes",
-    /// "Session path grants"): canonical, existing, and not a blocked path,
-    /// inside one, or containing one. `dir_only` (an approval root) also
-    /// refuses a non-directory.
+    /// "Session path grants"): canonical, existing, and not a blocked path
+    /// or inside one. `dir_only` (an approval root) also refuses a
+    /// non-directory.
     pub(crate) fn canonical_root(&self, raw: &Path, dir_only: bool) -> Result<PathBuf, Error> {
         check_raw(raw)?;
-        let canon =
-            std::fs::canonicalize(raw).map_err(|_| outside_root("outside-root", raw))?;
+        let canon = std::fs::canonicalize(raw).map_err(|_| outside_root("outside-root", raw))?;
         if dir_only && !canon.is_dir() {
             return Err(outside_root("outside-root", &canon));
         }
-        // The conservative union of the two contract sentences: a root
-        // that is, is inside, or contains a blocked path is refused.
-        if self.touches_blocked(&canon) {
+        // A root that is or is inside a blocked path is refused; a root
+        // that contains one stays valid and the blocked subtree is cut out
+        // at call time.
+        if self.is_blocked(&canon) {
             return Err(outside_root("blocked", &canon));
         }
         Ok(canon)
@@ -310,7 +330,7 @@ mod tests {
     use super::*;
 
     fn policy(dir: &Path) -> PathPolicy {
-        PathPolicy::new(vec![dir.join("data")], Some(dir.join("home")))
+        PathPolicy::new(&[dir.join("data")], Some(dir.join("home")))
     }
 
     #[test]
@@ -337,8 +357,9 @@ mod tests {
             access: Access::Read,
         }];
         assert!(check_access(&p, &ssh, &base.join("home/.ssh/id"), Access::Read).is_ok());
-        // Approval roots: containing or inside a blocked path is refused.
-        assert!(p.canonical_root(&base, true).is_err());
+        // Approval roots: inside a blocked path is refused; a root that
+        // contains one is valid (the blocked subtree is cut out).
+        assert!(p.canonical_root(&base, true).is_ok());
         assert!(p.canonical_root(&base.join("data/apps"), true).is_err());
         assert!(p.canonical_root(&base.join("home/docs"), true).is_ok());
         assert!(p.canonical_root(&base.join("home/missing"), true).is_err());
@@ -353,7 +374,7 @@ mod tests {
         std::fs::create_dir_all(base.join("outside")).unwrap();
         std::fs::write(base.join("outside/secret"), b"s").unwrap();
         std::os::unix::fs::symlink(base.join("outside"), base.join("root/link")).unwrap();
-        let p = PathPolicy::new(Vec::new(), None);
+        let p = PathPolicy::new(&[], None);
         let roots = vec![Root {
             path: base.join("root"),
             access: Access::Read,

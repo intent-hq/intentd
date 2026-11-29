@@ -1143,7 +1143,7 @@ CREATE TABLE IF NOT EXISTS intent_app_storage (
     PRIMARY KEY (tenant_id, app_id, key)
 );
 
--- sqlite: 0206_intent_app_audit.sql
+-- sqlite: 0206_intent_app_m3.sql
 CREATE TABLE IF NOT EXISTS intent_app_audit (
     tenant_id text NOT NULL,
     app_id text NOT NULL,
@@ -1152,6 +1152,14 @@ CREATE TABLE IF NOT EXISTS intent_app_audit (
     entry_json text NOT NULL,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, app_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS intent_app_secret_index (
+    tenant_id text NOT NULL,
+    app_id text NOT NULL,
+    name text NOT NULL,
+    row_seq bigint NOT NULL,
+    PRIMARY KEY (tenant_id, app_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (
@@ -3591,6 +3599,10 @@ CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON intent_app_storage
 CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON intent_app_audit
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
 CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON intent_app_audit
+    FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
+CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON intent_app_secret_index
+    FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();
+CREATE OR REPLACE TRIGGER row_seq_save AFTER INSERT ON intent_app_secret_index
     FOR EACH STATEMENT EXECUTE FUNCTION trg_row_seq_save();
 CREATE OR REPLACE TRIGGER row_seq_from_tenant_counter BEFORE INSERT ON mcp_oauth_tokens
     FOR EACH ROW EXECUTE FUNCTION trg_row_seq_from_tenant_counter();

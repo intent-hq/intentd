@@ -79,6 +79,12 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        sqlx::query("DELETE FROM intent_app_secret_index WHERE tenant_id = $1 AND app_id = $2")
+            .bind(self.tenant())
+            .bind(app_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let removed = sqlx::query("DELETE FROM intent_app WHERE tenant_id = $1 AND app_id = $2")
             .bind(self.tenant())
             .bind(app_id)
@@ -260,6 +266,52 @@ impl PgStore {
         .bind(app_id)
         .bind(before)
         .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows)
+    }
+
+    pub async fn app_secret_index_put(&self, app_id: &str, name: &str) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO intent_app_secret_index (tenant_id, app_id, name) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id, app_id, name) DO NOTHING",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn app_secret_index_delete(&self, app_id: &str, name: Option<&str>) -> Result<u64> {
+        let mut tx = self.begin_write().await?;
+        let removed = sqlx::query(
+            "DELETE FROM intent_app_secret_index WHERE tenant_id = $1 AND app_id = $2 \
+             AND ($3::text IS NULL OR name = $3)",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(removed)
+    }
+
+    pub async fn app_secret_index_list(&self) -> Result<Vec<(String, String)>> {
+        let mut tx = self.begin().await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT app_id, name FROM intent_app_secret_index WHERE tenant_id = $1 \
+             ORDER BY app_id COLLATE \"C\", name COLLATE \"C\"",
+        )
+        .bind(self.tenant())
         .fetch_all(&mut *tx)
         .await
         .map_err(db)?;

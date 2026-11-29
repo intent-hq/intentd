@@ -25,13 +25,14 @@ pub(crate) mod exec;
 pub(crate) mod fs;
 pub(crate) mod network;
 pub(crate) mod package;
-pub(crate) mod paths;
-pub(crate) mod privileged;
-pub(crate) mod scopes;
 #[cfg(test)]
 mod package_tests;
+pub(crate) mod paths;
+pub(crate) mod privileged;
 #[cfg(test)]
 mod privileged_tests;
+pub(crate) mod scopes;
+pub(crate) mod secret_store;
 #[cfg(test)]
 mod tests;
 
@@ -156,6 +157,8 @@ impl AppRecord {
         source_present: bool,
         policy: &PathPolicy,
         provided: &std::collections::BTreeSet<String>,
+        persisted: &std::collections::BTreeSet<String>,
+        requests: &BTreeMap<String, String>,
     ) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(obj) = v.as_object_mut() {
@@ -182,7 +185,12 @@ impl AppRecord {
                 "secrets".into(),
                 json!(names
                     .iter()
-                    .map(|n| json!({ "name": n, "provided": provided.contains(n) }))
+                    .map(|n| json!({
+                        "name": n,
+                        "provided": provided.contains(n),
+                        "persisted": persisted.contains(n),
+                        "requestId": requests.get(n),
+                    }))
                     .collect::<Vec<_>>()),
             );
             // M1 never verifies: no client may show either as trust.
@@ -223,6 +231,9 @@ struct SessionEntry {
     path_grants: Vec<Root>,
     /// Pending `app.secrets.request`s: `(name, requestId)`.
     secret_requests: Vec<(String, String)>,
+    /// `app.session.open { hostBlockedPaths }`: the host's own state,
+    /// blocked for this session only.
+    host_blocked: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -230,6 +241,9 @@ struct Sessions {
     ids: HashMap<String, SessionEntry>,
     tokens: HashMap<[u8; 32], String>,
     apps_open: HashMap<String, String>,
+    /// `(appId, names)` of pending secret requests that ended with their
+    /// session, for `app:secrets-changed` once the lock is released.
+    ended_requests: Vec<(String, Vec<String>)>,
 }
 
 impl Sessions {
@@ -238,6 +252,16 @@ impl Sessions {
             return false;
         };
         self.tokens.remove(&entry.token_hash);
+        if !entry.secret_requests.is_empty() {
+            self.ended_requests.push((
+                entry.principal.app_id.clone(),
+                entry
+                    .secret_requests
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect(),
+            ));
+        }
         if self
             .apps_open
             .get(&entry.principal.app_id)
@@ -286,6 +310,10 @@ pub(crate) struct AppsState {
     policy: std::sync::RwLock<Arc<PathPolicy>>,
     /// M3: provided secret values per app (memory only).
     secrets: Mutex<HashMap<String, BTreeMap<String, zeroize::Zeroizing<String>>>>,
+    /// M3: where secret values persist (the Login Keychain on macOS).
+    secret_store: std::sync::RwLock<Arc<dyn secret_store::AppSecretStore>>,
+    /// M3: the once-per-daemon credential store sweep.
+    secret_sweep: tokio::sync::OnceCell<()>,
     /// M3: open app permission prompts by request id.
     prompts: Mutex<BTreeMap<String, privileged::PendingPrompt>>,
     /// M3: in-flight caps per `(kind, appId)`.
@@ -307,6 +335,8 @@ impl AppsState {
         Self {
             policy: std::sync::RwLock::new(Arc::new(policy)),
             secrets: Mutex::new(HashMap::new()),
+            secret_store: std::sync::RwLock::new(secret_store::platform_store()),
+            secret_sweep: tokio::sync::OnceCell::new(),
             prompts: Mutex::new(BTreeMap::new()),
             slots: Mutex::new(HashMap::new()),
             fetch_starts: Mutex::new(HashMap::new()),
@@ -340,6 +370,23 @@ impl AppsState {
         )
     }
 
+    pub(crate) fn secret_store(&self) -> Arc<dyn secret_store::AppSecretStore> {
+        Arc::clone(
+            &self
+                .secret_store
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_secret_store(&self, store: Arc<dyn secret_store::AppSecretStore>) {
+        *self
+            .secret_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_prompt_timeout(&self, d: Duration) {
         *self
@@ -348,6 +395,10 @@ impl AppsState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d);
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "reads a test seam in test builds")
+    )]
     fn prompt_timeout(&self) -> Duration {
         #[cfg(test)]
         if let Some(d) = *self
@@ -503,6 +554,38 @@ fn read_validated_bundle(dir: &Path) -> Result<ValidatedBundle> {
     Ok((bundle, manifest, signature))
 }
 
+/// `app.session.open`'s `hostBlockedPaths` (M3): at most 8 absolute paths
+/// of at most 4096 bytes without NUL. intentd blocks them for the session
+/// whether or not the host shares its machine: blocking a path that does
+/// not exist here changes nothing, so this is the conservative reading.
+fn host_blocked_paths(params: &Map<String, Value>) -> Result<Vec<PathBuf>> {
+    let items = match params.get("hostBlockedPaths") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(app_invalid_params("hostBlockedPaths must be an array")),
+    };
+    if items.len() > 8 {
+        return Err(app_invalid_params(
+            "hostBlockedPaths has more than 8 entries",
+        ));
+    }
+    items
+        .iter()
+        .map(|v| match v.as_str() {
+            Some(p)
+                if scopes::is_absolute_syntax(p)
+                    && p.len() <= paths::MAX_PATH_BYTES
+                    && !p.contains('\0') =>
+            {
+                Ok(PathBuf::from(p))
+            }
+            _ => Err(app_invalid_params(
+                "hostBlockedPaths entries must be absolute paths of at most 4096 bytes without NUL",
+            )),
+        })
+        .collect()
+}
+
 fn app_not_found() -> Error {
     app_refusal("app-not-found", "app not found")
 }
@@ -620,6 +703,7 @@ impl Services {
             "app.session.grantPath" => self.app_session_grant_path(params).await,
             "app.secrets.provide" => self.app_secrets_provide(params).await,
             "app.secrets.forget" => self.app_secrets_forget(params).await,
+            "app.secrets.dismiss" => self.app_secrets_dismiss(params).await,
             "app.pendingPermissions" => self.app_pending_permissions(params).await,
             "app.respondPermission" => self.app_respond_permission(params).await,
             "app.audit.list" => self.app_audit_list(params).await,
@@ -657,11 +741,14 @@ impl Services {
 
     async fn app_wire(&self, record: &AppRecord) -> Value {
         let present = self.source_present(record).await;
+        let (provided, persisted) = self.app_secret_state(&record.id).await.unwrap_or_default();
         record.to_wire(
             self.apps.is_open(&record.id),
             present,
             &self.apps.policy(),
-            &self.app_provided_names(&record.id),
+            &provided,
+            &persisted,
+            &self.app_secret_requests(&record.id),
         )
     }
 
@@ -879,7 +966,14 @@ impl Services {
         if dry_run {
             // Validates and answers; stores, ends and publishes nothing.
             return Ok(json!({
-                "app": record.to_wire(false, true, &self.apps.policy(), &Default::default()),
+                "app": record.to_wire(
+                    false,
+                    true,
+                    &self.apps.policy(),
+                    &std::collections::BTreeSet::new(),
+                    &std::collections::BTreeSet::new(),
+                    &BTreeMap::new(),
+                ),
                 "replaced": replaced,
                 "approvalReset": approval_reset,
                 "dryRun": true,
@@ -909,6 +1003,7 @@ impl Services {
             self.apps
                 .sessions()
                 .end_app(&record.id, AppSessionEnd::Updated);
+            self.flush_app_notices();
         }
         if let Some(old_dir) = old_dir {
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(old_dir)).await;
@@ -928,7 +1023,7 @@ impl Services {
             // A new hash clears every grant of the old one: the session (and
             // with it the path grants, prompts and secret requests) ended
             // above; the provided secret values go too.
-            self.app_drop_secrets(&record.id, None);
+            self.app_drop_secrets(&record.id, None).await;
             self.app_audit(
                 &record.id,
                 None,
@@ -957,11 +1052,12 @@ impl Services {
         self.apps
             .sessions()
             .end_app(&app_id, AppSessionEnd::Uninstalled);
+        self.flush_app_notices();
         let removed = self.store.delete_app(&app_id).await?;
         if !removed {
             return Ok(json!({ "removed": false }));
         }
-        self.app_drop_secrets(&app_id, None);
+        self.app_drop_secrets(&app_id, None).await;
         if bundle::is_app_id(&app_id) {
             let dir = self.apps.app_dir(&app_id);
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
@@ -1054,6 +1150,33 @@ impl Services {
         let execution_policy =
             scopes::check_execution_policy(grant.as_ref(), params.get("executionPolicy"))?;
         let risk_acknowledged = opt_bool(params, "riskAcknowledged")?;
+        let dry_run = opt_bool(params, "dryRun")?;
+        let level = record.permissions.level;
+        if dry_run {
+            // The would-be App and the risk of the proposed grant; the
+            // acknowledgement check is skipped and nothing is stored, ended
+            // or published.
+            let risk = scopes::risk(
+                &features,
+                grant.as_ref().unwrap_or(&Scopes::default()),
+                &policy,
+            );
+            let mut preview = record.clone();
+            preview.approval = Approval {
+                status: "approved".into(),
+                level: Some(level),
+                features,
+                bundle_hash: Some(record.bundle_hash.clone()),
+                approved_at: Some(now_iso()),
+                granted_scopes: grant,
+                execution_policy,
+            };
+            return Ok(json!({
+                "app": self.app_wire(&preview).await,
+                "dryRun": true,
+                "risk": risk,
+            }));
+        }
         let flags = grant
             .as_ref()
             .map(|g| scopes::critical_flags(g, &policy))
@@ -1061,7 +1184,6 @@ impl Services {
         if !flags.is_empty() && !risk_acknowledged {
             return Err(privileged::risk_not_acknowledged(&flags));
         }
-        let level = record.permissions.level;
         if record.approved_for_installed_hash()
             && record.approval.level == Some(level)
             && record.approval.features == features
@@ -1095,9 +1217,10 @@ impl Services {
             self.apps
                 .sessions()
                 .end_app(&record.id, AppSessionEnd::Updated);
+            self.flush_app_notices();
         }
         // A new approval that removes a secret name drops its value.
-        self.app_drop_secrets(&record.id, Some(&kept_names));
+        self.app_drop_secrets(&record.id, Some(&kept_names)).await;
         tracing::info!(app_id = %record.id, bundle_hash = %record.bundle_hash, "app approved");
         self.app_audit(
             &record.id,
@@ -1124,13 +1247,14 @@ impl Services {
         self.apps
             .sessions()
             .end_app(&record.id, AppSessionEnd::Revoked);
+        self.flush_app_notices();
         if record.approval.status != "approved" {
             return Ok(json!({ "app": self.app_wire(&record).await, "revoked": false }));
         }
         record.approval.status = "revoked".into();
         record.updated_at = now_iso();
         self.save_app(&record).await?;
-        self.app_drop_secrets(&record.id, None);
+        self.app_drop_secrets(&record.id, None).await;
         tracing::info!(app_id = %record.id, "app approval revoked");
         self.app_audit(&record.id, None, "revoke", "ok", None, "", None)
             .await;
@@ -1164,6 +1288,7 @@ impl Services {
     async fn app_session_open(&self, params: &Map<String, Value>) -> Result<Value> {
         require_user("app.session.open")?;
         let app_id = req_str(params, "appId")?.to_owned();
+        let host_blocked = host_blocked_paths(params)?;
         let _library = self.apps.library.lock().await;
         let record = self.load_app(&app_id).await?.ok_or_else(app_not_found)?;
         if !record.approved_for_installed_hash() {
@@ -1224,9 +1349,11 @@ impl Services {
                     pick_write: picks(req_fs.and_then(|f| f.write.as_ref())),
                     path_grants: Vec::new(),
                     secret_requests: Vec::new(),
+                    host_blocked,
                 },
             );
         }
+        self.flush_app_notices();
         tracing::info!(app_id = %record.id, session_id = %session_id, "app session opened");
         let mut out = result;
         if let Some(obj) = out.as_object_mut() {
@@ -1239,6 +1366,7 @@ impl Services {
         require_library_caller("app.session.close")?;
         let session_id = req_str(params, "sessionId")?;
         let closed = self.apps.sessions().end(session_id, AppSessionEnd::Closed);
+        self.flush_app_notices();
         Ok(json!({ "closed": closed }))
     }
 
@@ -1266,9 +1394,24 @@ impl Services {
 
     /// End the sessions an administrator connection opened (it closed).
     pub(crate) fn app_sessions_end_op(&self, session_ids: &[String]) {
-        let mut sessions = self.apps.sessions();
-        for id in session_ids {
-            sessions.end(id, AppSessionEnd::Closed);
+        {
+            let mut sessions = self.apps.sessions();
+            for id in session_ids {
+                sessions.end(id, AppSessionEnd::Closed);
+            }
+        }
+        self.flush_app_notices();
+    }
+
+    /// Publish `app:secrets-changed` for secret requests that ended with
+    /// their session (§5.60 "Secrets": an ended request publishes it).
+    fn flush_app_notices(&self) {
+        let ended = std::mem::take(&mut self.apps.sessions().ended_requests);
+        for (app_id, names) in ended {
+            self.publish_app_transient(
+                intent_core::events::APP_SECRETS_CHANGED,
+                json!({ "appId": app_id, "names": names }),
+            );
         }
     }
 

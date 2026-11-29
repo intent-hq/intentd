@@ -62,3 +62,62 @@ parity_test!(app_records_and_storage_round_trip, |store, tenant| {
         assert!(store.list_app_records().await.unwrap().is_empty());
     }
 });
+
+parity_test!(
+    app_audit_rows_are_newest_first_pruned_and_per_tenant,
+    |store, tenant| {
+        store.put_app_record("a", "{}", "t0").await.unwrap();
+        for (i, at) in ["2026-01-01", "2026-02-01", "2026-03-01", "2026-03-02"]
+            .iter()
+            .enumerate()
+        {
+            let entry = format!("{tenant}-{i}");
+            store
+                .app_audit_append("a", &format!("aud_{i}"), at, &entry, "2026-01-15", 2)
+                .await
+                .unwrap();
+        }
+        // Row 0 is older than keep_from; row 1 is past the newest 2.
+        let rows = store.app_audit_list("a", None, 10).await.unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("aud_3".to_owned(), format!("{tenant}-3")),
+                ("aud_2".to_owned(), format!("{tenant}-2")),
+            ]
+        );
+        assert_eq!(
+            store.app_audit_list("a", Some("aud_3"), 10).await.unwrap(),
+            [("aud_2".to_owned(), format!("{tenant}-2"))]
+        );
+        if tenant != "decoy" {
+            assert!(store.delete_app("a").await.unwrap());
+            assert!(store
+                .app_audit_list("a", None, 10)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+);
+
+parity_test!(app_secret_index_is_per_tenant, |store, tenant| {
+    store.put_app_record("a", "{}", "t0").await.unwrap();
+    store.app_secret_index_put("a", "T").await.unwrap();
+    store.app_secret_index_put("a", "T").await.unwrap();
+    store.app_secret_index_put("a", tenant).await.unwrap();
+    let mut want = vec![
+        ("a".to_owned(), "T".to_owned()),
+        ("a".to_owned(), tenant.to_owned()),
+    ];
+    want.sort();
+    assert_eq!(store.app_secret_index_list().await.unwrap(), want);
+    assert_eq!(
+        store.app_secret_index_delete("a", Some("T")).await.unwrap(),
+        1
+    );
+    if tenant != "decoy" {
+        assert!(store.delete_app("a").await.unwrap());
+        assert!(store.app_secret_index_list().await.unwrap().is_empty());
+    }
+});

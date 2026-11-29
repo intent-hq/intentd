@@ -31,8 +31,14 @@ pub const APP_FEATURES: &[&str] = &[
 
 /// The level 3 features (§5.60 "Features"): only a level 3 manifest may
 /// request them. Every other feature in [`APP_FEATURES`] is level 2.
-pub const APP_LEVEL3_FEATURES: &[&str] =
-    &["clipboardRead", "exec", "fsRead", "fsWrite", "network", "secrets"];
+pub const APP_LEVEL3_FEATURES: &[&str] = &[
+    "clipboardRead",
+    "exec",
+    "fsRead",
+    "fsWrite",
+    "network",
+    "secrets",
+];
 
 /// Feature names reserved for M2: `invalid-manifest` until a docs change
 /// defines them.
@@ -215,6 +221,8 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted, APP_FEATURES);
         assert!(APP_LEVEL3_FEATURES.iter().all(|f| APP_FEATURES.contains(f)));
-        assert!(APP_RESERVED_FEATURES.iter().all(|f| !APP_FEATURES.contains(f)));
+        assert!(APP_RESERVED_FEATURES
+            .iter()
+            .all(|f| !APP_FEATURES.contains(f)));
     }
 }

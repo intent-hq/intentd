@@ -85,6 +85,12 @@ nix = { workspace = true, features = ["signal", "process", "fs", "dir"] }
 pprof = "0.15"
 libc = { workspace = true }
 
+[target."cfg(target_os = \"macos\")".dependencies]
+# App secrets in the Login Keychain (PROTOCOL §5.60 "Secret storage"); both
+# are already in the graph through rustls-native-certs.
+core-foundation = "0.10"
+security-framework-sys = "2.17"
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

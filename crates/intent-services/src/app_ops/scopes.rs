@@ -8,7 +8,7 @@
 //! flags the approval must acknowledge.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use intent_core::apps::{
     app_invalid_params, AppError, APP_FEATURE_EXEC, APP_FEATURE_FS_READ, APP_FEATURE_FS_WRITE,
@@ -196,9 +196,26 @@ fn bool_key(obj: &Map<String, Value>, key: &str, at: &str) -> Result<bool, Error
     }
 }
 
-/// `"*"` alone is checked by the caller; this is one origin entry.
+/// `"*"` alone is checked by the caller; this is one origin entry. The
+/// written form must also equal its WHATWG origin serialization (no
+/// trailing dot, upper case, non-canonical IPv4 or IPv6 forms).
 pub(crate) fn is_origin_pattern(s: &str) -> bool {
-    parse_origin(s, true).is_some()
+    if parse_origin(s, true).is_none() {
+        return false;
+    }
+    let probe = s.replacen("://*.", "://x.", 1);
+    reqwest::Url::parse(&probe).is_ok_and(|u| u.origin().ascii_serialization() == probe)
+}
+
+/// The platform-independent absolute path syntax (§5.60 "fs entry"):
+/// `/…`, or a drive form `X:\…` / `X:/…`.
+pub(crate) fn is_absolute_syntax(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with('/')
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
 }
 
 /// An origin `scheme://host[:port]` (§5.60 "Origin"). `wildcard` allows a
@@ -298,7 +315,9 @@ pub(crate) fn origin_matches(pattern: &str, url: &reqwest::Url) -> bool {
             .is_some_and(|head| head.len() > 1 && head.ends_with('.')),
         None => {
             if host.starts_with('[') {
-                host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().ok()
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::Ipv6Addr>()
+                    .ok()
                     == url_host
                         .trim_matches(['[', ']'])
                         .parse::<std::net::Ipv6Addr>()
@@ -315,7 +334,7 @@ pub(crate) fn is_command_entry(s: &str) -> bool {
     if s.contains('\0') {
         return false;
     }
-    if Path::new(s).is_absolute() || s.starts_with('/') {
+    if is_absolute_syntax(s) {
         return s.len() <= MAX_PATH_BYTES;
     }
     is_program_name(s)
@@ -334,7 +353,7 @@ pub(crate) fn is_program_name(s: &str) -> bool {
 fn is_fs_entry(s: &str) -> bool {
     s.len() <= MAX_PATH_BYTES
         && !s.contains('\0')
-        && (s.starts_with("~/") || Path::new(s).is_absolute() || s.starts_with('/'))
+        && (s.starts_with("~/") || is_absolute_syntax(s))
         && !s.split(['/', '\\']).any(|seg| seg == "..")
 }
 
@@ -361,7 +380,11 @@ pub(crate) fn parse_manifest_scopes(
     };
     let empty = Map::new();
     let obj = obj.unwrap_or(&empty);
-    keys(obj, &["network", "exec", "fs", "secrets", "openExternal"], AT)?;
+    keys(
+        obj,
+        &["network", "exec", "fs", "secrets", "openExternal"],
+        AT,
+    )?;
     if level < 3 {
         if let Some(k) = obj.keys().find(|k| *k != "openExternal") {
             return Err(invalid_manifest(
@@ -526,6 +549,11 @@ pub(crate) fn parse_manifest_scopes(
         let schemes = string_list(o, "schemes", &at, 1..=2, |s| s == "https" || s == "mailto")?
             .ok_or_else(|| invalid_manifest("schemes is required", &format!("{at}/schemes")))?;
         scopes.open_external = Some(OpenExternalScope { schemes });
+    } else if has("openExternal") {
+        // The default applied (`permissions.scopes` carries the defaults).
+        scopes.open_external = Some(OpenExternalScope {
+            schemes: vec!["https".into()],
+        });
     }
     Ok(scopes)
 }
@@ -565,13 +593,17 @@ pub(crate) fn critical_flags(scopes: &Scopes, policy: &PathPolicy) -> Vec<&'stat
                 .collect()
         };
         let (read, write) = (expanded(&f.read), expanded(&f.write));
-        let broad = write.iter().any(|p| {
-            p.parent().is_none() || policy.home().is_some_and(|h| h.starts_with(p))
-        });
+        let broad = write
+            .iter()
+            .any(|p| p.parent().is_none() || policy.home().is_some_and(|h| h.starts_with(p)));
         if broad {
             flags.push("fs-write-broad");
         }
-        if read.iter().chain(write.iter()).any(|p| policy.is_sensitive(p)) {
+        if read
+            .iter()
+            .chain(write.iter())
+            .any(|p| policy.is_sensitive(p))
+        {
             flags.push("fs-sensitive");
         }
     }
@@ -582,7 +614,7 @@ pub(crate) fn critical_flags(scopes: &Scopes, policy: &PathPolicy) -> Vec<&'stat
 /// `App.risk` from the requested permissions.
 pub(crate) fn risk(features: &[String], scopes: &Scopes, policy: &PathPolicy) -> Risk {
     let flags = critical_flags(scopes, policy);
-    let scoped = features
+    let level3_or_custom = features
         .iter()
         .any(|f| APP_LEVEL3_FEATURES.contains(&f.as_str()))
         || scopes
@@ -592,7 +624,7 @@ pub(crate) fn risk(features: &[String], scopes: &Scopes, policy: &PathPolicy) ->
     Risk {
         tier: if !flags.is_empty() {
             "critical"
-        } else if scoped {
+        } else if level3_or_custom {
             "scoped"
         } else {
             "standard"
@@ -619,7 +651,9 @@ fn granted_strings(v: &Value, key: &str) -> Result<Vec<String>, Error> {
             .as_str()
             .ok_or_else(|| grant_invalid(format!("grantedScopes.{key} entries must be strings")))?;
         if out.iter().any(|o| o == s) {
-            return Err(grant_invalid(format!("grantedScopes.{key} has a duplicate")));
+            return Err(grant_invalid(format!(
+                "grantedScopes.{key} has a duplicate"
+            )));
         }
         out.push(s.to_owned());
     }
@@ -637,7 +671,9 @@ fn subset(
     };
     let list = granted_strings(v, &format!("{path}.{key}"))?;
     if list.is_empty() {
-        return Err(grant_invalid(format!("grantedScopes.{path}.{key} must not be empty")));
+        return Err(grant_invalid(format!(
+            "grantedScopes.{path}.{key} must not be empty"
+        )));
     }
     if !list.iter().all(|x| requested.contains(x)) {
         return Err(grant_invalid(format!(
@@ -647,7 +683,12 @@ fn subset(
     Ok(Some(list))
 }
 
-fn flag(granted: &Map<String, Value>, key: &str, requested: bool, path: &str) -> Result<bool, Error> {
+fn flag(
+    granted: &Map<String, Value>,
+    key: &str,
+    requested: bool,
+    path: &str,
+) -> Result<bool, Error> {
     match granted.get(key) {
         None => Ok(false),
         Some(Value::Bool(b)) => {
@@ -659,13 +700,17 @@ fn flag(granted: &Map<String, Value>, key: &str, requested: bool, path: &str) ->
                 Ok(*b)
             }
         }
-        Some(_) => Err(grant_invalid(format!("grantedScopes.{path}.{key} must be a boolean"))),
+        Some(_) => Err(grant_invalid(format!(
+            "grantedScopes.{path}.{key} must be a boolean"
+        ))),
     }
 }
 
 fn granted_keys(m: &Map<String, Value>, allowed: &[&str], path: &str) -> Result<(), Error> {
     if let Some(k) = m.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(grant_invalid(format!("grantedScopes.{path}: unknown key {k:?}")));
+        return Err(grant_invalid(format!(
+            "grantedScopes.{path}: unknown key {k:?}"
+        )));
     }
     Ok(())
 }
@@ -744,7 +789,11 @@ pub(crate) fn check_grant(
         Some(Value::Object(m)) => m,
         Some(_) => return Err(grant_invalid("grantedScopes must be an object")),
     };
-    granted_keys(granted, &["network", "exec", "fs", "secrets", "openExternal"], "")?;
+    granted_keys(
+        granted,
+        &["network", "exec", "fs", "secrets", "openExternal"],
+        "",
+    )?;
     let needs = [
         ("network", has(APP_FEATURE_NETWORK)),
         ("exec", has(APP_FEATURE_EXEC)),
@@ -807,11 +856,9 @@ pub(crate) fn check_grant(
             Some(Value::String(m)) => {
                 match (rank(m), rank(&req.cwd_mode)) {
                     (Some(a), Some(b)) if a <= b => m.clone(),
-                    _ => {
-                        return Err(grant_invalid(
-                            "grantedScopes.exec.cwdMode must be the requested mode or a narrower one",
-                        ))
-                    }
+                    _ => return Err(grant_invalid(
+                        "grantedScopes.exec.cwdMode must be the requested mode or a narrower one",
+                    )),
                 }
             }
             Some(_) => return Err(grant_invalid("grantedScopes.exec.cwdMode must be a string")),
@@ -853,7 +900,10 @@ pub(crate) fn check_grant(
                 (None, true) => {
                     return Err(grant_invalid(format!("grantedScopes.fs.{key} is required")))
                 }
-                (Some(list), true) if list.is_empty() => {
+                (Some(list), true)
+                    if list.is_empty()
+                        && !requested_list.iter().flatten().any(|e| e == USER_PICK) =>
+                {
                     return Err(grant_invalid(format!(
                         "grantedScopes.fs.{key} must not be empty"
                     )))
@@ -871,13 +921,23 @@ pub(crate) fn check_grant(
             let mut picks = 0usize;
             let mut canon_list: Vec<String> = Vec::with_capacity(given.len());
             for entry in &given {
-                let p = Path::new(entry);
+                // A requested literal as written (`~/` expanded here), its
+                // expanded form, or a picked folder.
+                let written = requested_list.iter().any(|e| e != USER_PICK && e == entry);
+                let expanded = if written {
+                    policy.expand(entry).ok_or_else(|| {
+                        grant_invalid("the daemon user has no home directory for ~/")
+                    })?
+                } else {
+                    PathBuf::from(entry)
+                };
+                let p = expanded.as_path();
                 if !p.is_absolute() {
                     return Err(grant_invalid(format!(
-                        "grantedScopes.fs.{key} entries must be absolute paths"
+                        "grantedScopes.fs.{key} entries must be requested entries or absolute paths"
                     )));
                 }
-                if !literals.iter().any(|l| l == p) {
+                if !written && !literals.iter().any(|l| l == p) {
                     if !pick_allowed {
                         return Err(grant_invalid(format!(
                             "grantedScopes.fs.{key} has a path outside the request"
@@ -916,16 +976,17 @@ pub(crate) fn check_grant(
         if let Some(given) = g.get("bindings") {
             let given: BTreeMap<String, Binding> = serde_json::from_value(given.clone())
                 .map_err(|_| grant_invalid("grantedScopes.secrets.bindings is malformed"))?;
-            let norm = |m: &BTreeMap<String, Binding>| -> BTreeMap<String, (Vec<String>, Vec<String>)> {
-                m.iter()
-                    .map(|(k, b)| {
-                        let (mut o, mut c) = (b.origins.clone(), b.commands.clone());
-                        o.sort();
-                        c.sort();
-                        (k.clone(), (o, c))
-                    })
-                    .collect()
-            };
+            let norm =
+                |m: &BTreeMap<String, Binding>| -> BTreeMap<String, (Vec<String>, Vec<String>)> {
+                    m.iter()
+                        .map(|(k, b)| {
+                            let (mut o, mut c) = (b.origins.clone(), b.commands.clone());
+                            o.sort();
+                            c.sort();
+                            (k.clone(), (o, c))
+                        })
+                        .collect()
+                };
             if norm(&given) != norm(&bindings) {
                 return Err(grant_invalid(
                     "grantedScopes.secrets.bindings must equal the requested bindings restricted to the grant",

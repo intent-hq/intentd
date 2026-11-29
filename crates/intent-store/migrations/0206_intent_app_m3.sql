@@ -12,3 +12,13 @@ CREATE TABLE IF NOT EXISTS intent_app_audit (
     entry_json TEXT NOT NULL,
     PRIMARY KEY (app_id, id)
 );
+
+-- The non-secret index of app secret names whose value is in the OS
+-- credential store (PROTOCOL §5.60 "Secret storage"): `provided` is answered
+-- from it without a store read, and uninstall finds every item to delete.
+-- Never holds a value.
+CREATE TABLE IF NOT EXISTS intent_app_secret_index (
+    app_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (app_id, name)
+);

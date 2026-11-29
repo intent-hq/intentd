@@ -5658,7 +5658,10 @@ impl Services {
     /// §5.60). Composition-root only — call before the surface is shared.
     #[must_use]
     pub fn with_apps_dir(mut self, data_dir: &Path) -> Self {
-        self.apps = Arc::new(app_ops::AppsState::new(app_ops::apps_root(data_dir), Some(data_dir)));
+        self.apps = Arc::new(app_ops::AppsState::new(
+            app_ops::apps_root(data_dir),
+            Some(data_dir),
+        ));
         self
     }
 

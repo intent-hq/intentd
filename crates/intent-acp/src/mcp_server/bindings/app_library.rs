@@ -39,8 +39,8 @@ pub(crate) const PRELUDE: &str = r"
 /// `ws.help("appLibrary")`. Labs: the namespace is installed for every
 /// agent but documented only here, so the tool description and the system
 /// prompt do not promote it. The intent-apps skill names this tool.
-pub(crate) const HELP: &str = "  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs. Install an Intent app bundle from this workspace into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, approval, open }`.
-    The user approves each bundle hash in the app library. Agents cannot approve or open apps, so tell the user `nextStep`. Errors start with the contract code: `invalid-manifest` (with the JSON pointer `field`), `invalid-bundle`, `path-not-found`, `app-exists`, `level-unavailable`.
+pub(crate) const HELP: &str = "  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs. Install an Intent app bundle from this workspace into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
+    The user approves each bundle hash in the app library. Agents cannot approve or open apps, so tell the user `nextStep`. Errors start with the contract code: `invalid-manifest` (with the JSON pointer `field`), `invalid-bundle`, `path-not-found`, `app-exists`. A level 3 manifest lists `permissions.scopes` for each of `network`, `exec`, `fsRead` / `fsWrite` (`fs`) and `secrets`; the user can narrow each scope at approval, and `app.risk` shows what the approval dialog flags as critical.
   ws.appLibrary.list() → { apps }  // Labs. Installed apps as `install` summary rows, sorted by name.
   ws.appLibrary.get(appId) → { app }  // Labs. One installed app with every field (window, source, publisher, signature); an unknown id fails with `app-not-found`.";
 
@@ -56,6 +56,7 @@ const SUMMARY_KEYS: &[&str] = &[
     "fileCount",
     "sizeBytes",
     "permissions",
+    "risk",
     "approval",
     "open",
 ];

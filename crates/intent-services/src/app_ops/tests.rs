@@ -78,7 +78,12 @@ pub(super) fn agent() -> Caller {
 }
 
 impl Fx {
-    pub(super) async fn call_as(&self, caller: Caller, method: &str, p: Value) -> intent_core::Result<Value> {
+    pub(super) async fn call_as(
+        &self,
+        caller: Caller,
+        method: &str,
+        p: Value,
+    ) -> intent_core::Result<Value> {
         with_caller(caller, self.svc.app_call_op(method, &params(&p))).await
     }
 
@@ -96,7 +101,13 @@ impl Fx {
         .await
     }
 
-    pub(super) async fn approve(&self, id: &str, hash: &str, level: u8, features: &[&str]) -> Value {
+    pub(super) async fn approve(
+        &self,
+        id: &str,
+        hash: &str,
+        level: u8,
+        features: &[&str],
+    ) -> Value {
         self.call(
             "app.approve",
             json!({ "appId": id, "bundleHash": hash, "level": level, "features": features }),

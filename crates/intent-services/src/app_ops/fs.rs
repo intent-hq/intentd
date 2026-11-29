@@ -106,7 +106,9 @@ pub(crate) fn stat(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
 
 pub(crate) fn list(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value, Error> {
     let p = req_path(params)?;
-    let root = check_access(ctx.policy, ctx.roots, &p, Access::Read)?.path.clone();
+    let root = check_access(ctx.policy, ctx.roots, &p, Access::Read)?
+        .path
+        .clone();
     let limit = super::opt_u64(params, "limit")?.unwrap_or(200);
     if !(1..=1000).contains(&limit) {
         return Err(app_invalid_params("limit must be 1–1000"));
@@ -135,7 +137,10 @@ pub(crate) fn list(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
         if !ctx.policy.root_reaches(&root, &child) {
             continue;
         }
-        if after.as_ref().is_some_and(|a| name.as_bytes() <= a.as_bytes()) {
+        if after
+            .as_ref()
+            .is_some_and(|a| name.as_bytes() <= a.as_bytes())
+        {
             continue;
         }
         let Ok(m) = std::fs::symlink_metadata(&child) else {
@@ -155,7 +160,9 @@ pub(crate) fn list(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
     let limit = usize::try_from(limit).unwrap_or(1000);
     let next = if entries.len() > limit {
         entries.truncate(limit);
-        entries.last().map(|(n, _)| super::bundle::hex(n.as_bytes()))
+        entries
+            .last()
+            .map(|(n, _)| super::bundle::hex(n.as_bytes()))
     } else {
         None
     };
@@ -222,7 +229,10 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
         std::fs::create_dir_all(&parent).map_err(|e| io_error(&e))?;
         // The created parents must still resolve inside the root.
         let canon = std::fs::canonicalize(&parent).map_err(|e| io_error(&e))?;
-        ctx.check(&canon.join(p.file_name().unwrap_or_default()), Access::Write)?;
+        ctx.check(
+            &canon.join(p.file_name().unwrap_or_default()),
+            Access::Write,
+        )?;
     }
     if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
         return Err(app_invalid_params("path is a directory"));
@@ -258,7 +268,11 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
                 return Err(io_error(&e));
             }
         }
-        _ => return Err(app_invalid_params("mode must be overwrite, create or append")),
+        _ => {
+            return Err(app_invalid_params(
+                "mode must be overwrite, create or append",
+            ))
+        }
     }
     let size = std::fs::symlink_metadata(&p).map_or(0, |m| m.len());
     Ok(json!({ "sizeBytes": size }))
@@ -295,7 +309,9 @@ pub(crate) fn delete(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Val
     if super::paths::has_dot_segment(raw) {
         return Err(app_invalid_params("path segments must not be . or .."));
     }
-    let root = check_access(ctx.policy, ctx.roots, &p, Access::Write)?.path.clone();
+    let root = check_access(ctx.policy, ctx.roots, &p, Access::Write)?
+        .path
+        .clone();
     if ctx.roots.iter().any(|r| r.path == p) {
         return Err(outside_root("outside-root", &p));
     }
@@ -351,7 +367,7 @@ mod tests {
         }
         std::fs::write(base.join("root/a.txt"), b"hello").unwrap();
         std::fs::write(base.join("outside/secret"), b"s").unwrap();
-        let policy = PathPolicy::new(vec![base.join("data")], Some(base.join("home")));
+        let policy = PathPolicy::new(&[base.join("data")], Some(base.join("home")));
         let roots = vec![
             Root {
                 path: base.join("root"),
@@ -370,11 +386,16 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "call sites pass json! literals"
+    )]
     fn p(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "short fixture names")]
     fn read_write_list_and_delete_inside_a_root() {
         let f = fixture();
         let ctx = FsCtx {
@@ -387,23 +408,58 @@ mod tests {
         assert_eq!(r["eof"], true);
         let b = f.base.join("root/new/b.txt");
         assert!(write(&ctx, &p(json!({ "path": b, "contentBase64": "eA==" }))).is_err());
-        write(&ctx, &p(json!({ "path": b, "contentBase64": "eA==", "createParents": true }))).unwrap();
-        let e = write(&ctx, &p(json!({ "path": b, "contentBase64": "eA==", "mode": "create" }))).unwrap_err();
+        write(
+            &ctx,
+            &p(json!({ "path": b, "contentBase64": "eA==", "createParents": true })),
+        )
+        .unwrap();
+        let e = write(
+            &ctx,
+            &p(json!({ "path": b, "contentBase64": "eA==", "mode": "create" })),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("exists"), "{e}");
-        write(&ctx, &p(json!({ "path": b, "contentBase64": "eQ==", "mode": "append" }))).unwrap();
+        write(
+            &ctx,
+            &p(json!({ "path": b, "contentBase64": "eQ==", "mode": "append" })),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&b).unwrap(), b"xy");
         let l = list(&ctx, &p(json!({ "path": f.base.join("root"), "limit": 1 }))).unwrap();
         assert_eq!(l["entries"][0]["name"], "a.txt");
         let next = l["nextCursor"].as_str().unwrap();
-        let l2 = list(&ctx, &p(json!({ "path": f.base.join("root"), "cursor": next }))).unwrap();
-        let names: Vec<&str> = l2["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        let l2 = list(
+            &ctx,
+            &p(json!({ "path": f.base.join("root"), "cursor": next })),
+        )
+        .unwrap();
+        let names: Vec<&str> = l2["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["new", "sub"]);
         let e = delete(&ctx, &p(json!({ "path": f.base.join("root/new") }))).unwrap_err();
         assert!(e.to_string().contains("not empty"), "{e}");
-        assert_eq!(delete(&ctx, &p(json!({ "path": f.base.join("root/new"), "recursive": true }))).unwrap()["deleted"], true);
-        assert_eq!(delete(&ctx, &p(json!({ "path": f.base.join("root/new") }))).unwrap()["deleted"], false);
+        assert_eq!(
+            delete(
+                &ctx,
+                &p(json!({ "path": f.base.join("root/new"), "recursive": true }))
+            )
+            .unwrap()["deleted"],
+            true
+        );
+        assert_eq!(
+            delete(&ctx, &p(json!({ "path": f.base.join("root/new") }))).unwrap()["deleted"],
+            false
+        );
         // The root itself cannot be deleted.
-        assert!(delete(&ctx, &p(json!({ "path": f.base.join("root"), "recursive": true }))).is_err());
+        assert!(delete(
+            &ctx,
+            &p(json!({ "path": f.base.join("root"), "recursive": true }))
+        )
+        .is_err());
         assert!(stat(&ctx, &p(json!({ "path": f.base.join("outside/secret") }))).is_err());
     }
 
@@ -416,9 +472,13 @@ mod tests {
             roots: &f.roots,
         };
         std::os::unix::fs::symlink(f.base.join("outside"), f.base.join("root/esc")).unwrap();
-        std::os::unix::fs::symlink(f.base.join("outside/secret"), f.base.join("root/file-link")).unwrap();
+        std::os::unix::fs::symlink(f.base.join("outside/secret"), f.base.join("root/file-link"))
+            .unwrap();
         for (name, call) in [
-            ("stat", stat as fn(&FsCtx<'_>, &Map<String, Value>) -> Result<Value, Error>),
+            (
+                "stat",
+                stat as fn(&FsCtx<'_>, &Map<String, Value>) -> Result<Value, Error>,
+            ),
             ("read", read),
         ] {
             let e = call(&ctx, &p(json!({ "path": f.base.join("root/esc/secret") }))).unwrap_err();
@@ -426,15 +486,26 @@ mod tests {
             let e = call(&ctx, &p(json!({ "path": f.base.join("root/file-link") }))).unwrap_err();
             assert!(e.to_string().contains("outside-root"), "{name}: {e}");
         }
-        let e = write(&ctx, &p(json!({ "path": f.base.join("root/esc/new"), "contentBase64": "eA==" }))).unwrap_err();
+        let e = write(
+            &ctx,
+            &p(json!({ "path": f.base.join("root/esc/new"), "contentBase64": "eA==" })),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("outside-root"), "{e}");
         let e = list(&ctx, &p(json!({ "path": f.base.join("root/esc") }))).unwrap_err();
         assert!(e.to_string().contains("outside-root"), "{e}");
         // list reports the link without following it; delete removes the
         // link, never the target.
         let l = list(&ctx, &p(json!({ "path": f.base.join("root") }))).unwrap();
-        assert!(l["entries"].as_array().unwrap().iter().any(|e| e["name"] == "esc" && e["type"] == "symlink"));
-        assert_eq!(delete(&ctx, &p(json!({ "path": f.base.join("root/file-link") }))).unwrap()["deleted"], true);
+        assert!(l["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "esc" && e["type"] == "symlink"));
+        assert_eq!(
+            delete(&ctx, &p(json!({ "path": f.base.join("root/file-link") }))).unwrap()["deleted"],
+            true
+        );
         assert!(f.base.join("outside/secret").exists());
     }
 
@@ -450,7 +521,12 @@ mod tests {
             roots: &broad,
         };
         let l = list(&ctx, &p(json!({ "path": f.base }))).unwrap();
-        let names: Vec<&str> = l["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = l["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
         assert!(!names.contains(&"data"), "{names:?}");
         let l = list(&ctx, &p(json!({ "path": f.base.join("home") }))).unwrap();
         assert!(l["entries"].as_array().unwrap().is_empty());

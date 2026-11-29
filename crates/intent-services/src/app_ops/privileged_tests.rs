@@ -11,6 +11,10 @@ use serde_json::{json, Value};
 
 use super::tests::{agent, code, fx, owner, write_bundle, Fx};
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "call sites pass json! literals"
+)]
 fn level3(id: &str, features: &[&str], scopes: Value) -> Value {
     json!({
         "manifestVersion": 1,
@@ -27,7 +31,12 @@ async fn install_level3(f: &Fx, rel: &str, features: &[&str], scopes: Value) -> 
 }
 
 impl Fx {
-    async fn approve_with(&self, app: &Value, features: &[&str], extra: Value) -> intent_core::Result<Value> {
+    async fn approve_with(
+        &self,
+        app: &Value,
+        features: &[&str],
+        extra: Value,
+    ) -> intent_core::Result<Value> {
         let mut p = json!({
             "appId": app["id"],
             "bundleHash": app["bundleHash"],
@@ -42,22 +51,36 @@ impl Fx {
 }
 
 async fn app_call(app: &Caller, f: &Fx, method: &str, p: Value) -> intent_core::Result<Value> {
-    with_caller(app.clone(), f.svc.app_call_op(method, &super::tests::params(&p))).await
+    with_caller(
+        app.clone(),
+        f.svc.app_call_op(method, &super::tests::params(&p)),
+    )
+    .await
 }
 
 #[intent_test_macros::daemon_test]
 async fn reserved_and_misplaced_features_are_invalid_manifests() {
     let f = fx().await;
-    for (i, (level, features)) in [(3, vec!["mcp"]), (3, vec!["workspaceRead"]), (3, vec!["agentTasks"]), (2, vec!["network"]), (2, vec!["clipboardRead"])]
-        .into_iter()
-        .enumerate()
+    for (i, (level, features)) in [
+        (3, vec!["mcp"]),
+        (3, vec!["workspaceRead"]),
+        (3, vec!["agentTasks"]),
+        (2, vec!["network"]),
+        (2, vec!["clipboardRead"]),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let rel = format!("bad{i}");
         let mut m = level3(&format!("bad-app-{i}"), &features, json!({}));
         m["permissions"]["level"] = json!(level);
         write_bundle(&f.root, &rel, &m, &[]);
         let e = f
-            .call_as(owner(), "app.install", json!({ "workspaceId": f.ws.0, "path": rel }))
+            .call_as(
+                owner(),
+                "app.install",
+                json!({ "workspaceId": f.ws.0, "path": rel }),
+            )
             .await
             .unwrap_err();
         assert_eq!(code(&e), "invalid-manifest", "case {i}");
@@ -78,25 +101,41 @@ async fn level_three_installs_and_critical_scopes_need_a_risk_acknowledgement() 
     )
     .await;
     assert_eq!(app["permissions"]["level"], 3);
-    assert_eq!(app["permissions"]["scopes"]["network"]["methods"], json!(["GET", "HEAD"]));
-    assert_eq!(app["risk"], json!({ "tier": "critical", "flags": ["exec-any-command", "exec-shell"] }));
+    assert_eq!(
+        app["permissions"]["scopes"]["network"]["methods"],
+        json!(["GET", "HEAD"])
+    );
+    assert_eq!(
+        app["risk"],
+        json!({ "tier": "critical", "flags": ["exec-any-command", "exec-shell"] })
+    );
     assert_eq!(app["approval"]["grantedScopes"], Value::Null);
 
     let grant = json!({ "grantedScopes": {
         "network": { "origins": ["https://api.github.com"], "methods": ["GET"] },
         "exec": { "commands": ["*"], "allowShell": true }
     } });
-    let e = f.approve_with(&app, &["exec", "network"], grant.clone()).await.unwrap_err();
+    let e = f
+        .approve_with(&app, &["exec", "network"], grant.clone())
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), "risk-not-acknowledged");
     let Error::App(a) = &e else { unreachable!() };
     assert_eq!(a.data["flags"], json!(["exec-any-command", "exec-shell"]));
 
     let mut acked = grant.clone();
     acked["riskAcknowledged"] = json!(true);
-    let approved = f.approve_with(&app, &["exec", "network"], acked).await.unwrap()["app"].clone();
+    let approved = f
+        .approve_with(&app, &["exec", "network"], acked)
+        .await
+        .unwrap()["app"]
+        .clone();
     assert_eq!(approved["approval"]["status"], "approved");
     assert_eq!(approved["approval"]["level"], 3);
-    assert_eq!(approved["approval"]["executionPolicy"], json!({ "exec": "prompt-each-time" }));
+    assert_eq!(
+        approved["approval"]["executionPolicy"],
+        json!({ "exec": "prompt-each-time" })
+    );
 
     // Narrowed to no shell, the grant has no critical flag left: no
     // acknowledgement needed, and the default policy is auto... unless the
@@ -105,7 +144,14 @@ async fn level_three_installs_and_critical_scopes_need_a_risk_acknowledgement() 
         "network": { "origins": ["https://api.github.com"], "methods": ["GET"] },
         "exec": { "commands": ["*"] }
     } });
-    assert_eq!(code(&f.approve_with(&app, &["exec", "network"], narrow).await.unwrap_err()), "risk-not-acknowledged");
+    assert_eq!(
+        code(
+            &f.approve_with(&app, &["exec", "network"], narrow)
+                .await
+                .unwrap_err()
+        ),
+        "risk-not-acknowledged"
+    );
     // Declining exec drops its scope too; a leftover scope is invalid.
     let only_net = json!({ "grantedScopes": { "network": { "origins": ["https://api.github.com"], "methods": ["GET"] } } });
     let ok = f.approve_with(&app, &["network"], only_net).await.unwrap()["app"].clone();
@@ -113,7 +159,14 @@ async fn level_three_installs_and_critical_scopes_need_a_risk_acknowledgement() 
     let e = f.approve_with(&app, &["network"], grant).await.unwrap_err();
     assert_eq!(code(&e), "invalid-params");
     // A granted feature without its scope.
-    assert_eq!(code(&f.approve_with(&app, &["network"], json!({})).await.unwrap_err()), "invalid-params");
+    assert_eq!(
+        code(
+            &f.approve_with(&app, &["network"], json!({}))
+                .await
+                .unwrap_err()
+        ),
+        "invalid-params"
+    );
 }
 
 use intent_core::Error;
@@ -147,10 +200,23 @@ async fn a_new_bundle_hash_clears_grants_secrets_and_path_grants() {
     })
     .await;
     f.approve_with(&app, ALL, secrets_grant()).await.unwrap();
-    f.call("app.secrets.provide", json!({ "appId": "sec-app", "name": "TOKEN", "value": "hunter2" })).await;
+    f.call(
+        "app.secrets.provide",
+        json!({ "appId": "sec-app", "name": "TOKEN", "value": "hunter2" }),
+    )
+    .await;
     let got = f.call("app.get", json!({ "appId": "sec-app" })).await["app"].clone();
-    assert_eq!(got["secrets"], json!([{ "name": "TOKEN", "provided": true }, { "name": "OTHER", "provided": false }]));
-    assert!(!got.to_string().contains("hunter2"), "a value never appears in a result");
+    assert_eq!(
+        got["secrets"],
+        json!([
+            { "name": "TOKEN", "provided": true, "persisted": false, "requestId": null },
+            { "name": "OTHER", "provided": false, "persisted": false, "requestId": null }
+        ])
+    );
+    assert!(
+        !got.to_string().contains("hunter2"),
+        "a value never appears in a result"
+    );
     let (_caller, mut ended) = f.open_app("sec-app").await;
 
     // Edit a hashed file and replace.
@@ -161,10 +227,26 @@ async fn a_new_bundle_hash_clears_grants_secrets_and_path_grants() {
     assert_eq!(r["app"]["approval"]["grantedScopes"], Value::Null);
     assert_eq!(r["app"]["approval"]["executionPolicy"], Value::Null);
     assert_eq!(r["app"]["secrets"], json!([]));
-    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|e| *e)).await.unwrap().unwrap();
-    assert!(f.svc.app_provided_names("sec-app").is_empty());
-    let audit = f.call("app.audit.list", json!({ "appId": "sec-app" })).await;
-    let actions: Vec<&str> = audit["entries"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|e| *e))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f
+        .svc
+        .app_secret_state("sec-app")
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    let audit = f
+        .call("app.audit.list", json!({ "appId": "sec-app" }))
+        .await;
+    let actions: Vec<&str> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
     assert_eq!(actions, ["approval-reset", "secret-provide", "approve"]);
     assert!(!audit.to_string().contains("hunter2"));
 }
@@ -172,62 +254,156 @@ async fn a_new_bundle_hash_clears_grants_secrets_and_path_grants() {
 #[intent_test_macros::daemon_test]
 async fn agents_are_refused_the_user_only_m3_methods() {
     let f = fx().await;
-    let app = install_level3(&f, "agent-app", &["exec", "fsRead", "network", "secrets"], secrets_manifest()).await;
+    let app = install_level3(
+        &f,
+        "agent-app",
+        &["exec", "fsRead", "network", "secrets"],
+        secrets_manifest(),
+    )
+    .await;
     for (method, p) in [
-        ("app.session.grantPath", json!({ "sessionId": "as_x", "path": "/tmp", "access": "read" })),
-        ("app.secrets.provide", json!({ "appId": "agent-app", "name": "TOKEN", "value": "v" })),
-        ("app.respondPermission", json!({ "requestId": "aperm_1", "outcome": { "outcome": "cancelled" } })),
-        ("app.approve", json!({ "appId": "agent-app", "bundleHash": app["bundleHash"], "level": 3, "features": [] })),
+        (
+            "app.session.grantPath",
+            json!({ "sessionId": "as_x", "path": "/tmp", "access": "read" }),
+        ),
+        (
+            "app.secrets.provide",
+            json!({ "appId": "agent-app", "name": "TOKEN", "value": "v" }),
+        ),
+        (
+            "app.respondPermission",
+            json!({ "requestId": "aperm_1", "outcome": { "outcome": "cancelled" } }),
+        ),
+        (
+            "app.approve",
+            json!({ "appId": "agent-app", "bundleHash": app["bundleHash"], "level": 3, "features": [] }),
+        ),
     ] {
         let e = f.call_as(agent(), method, p).await.unwrap_err();
         assert_eq!(code(&e), "forbidden: user-only", "{method}");
     }
     // Agents may read the audit log and the pending prompts.
-    assert!(f.call_as(agent(), "app.audit.list", json!({ "appId": "agent-app" })).await.is_ok());
-    assert!(f.call_as(agent(), "app.pendingPermissions", json!({})).await.is_ok());
+    assert!(f
+        .call_as(agent(), "app.audit.list", json!({ "appId": "agent-app" }))
+        .await
+        .is_ok());
+    assert!(f
+        .call_as(agent(), "app.pendingPermissions", json!({}))
+        .await
+        .is_ok());
 }
 
 #[intent_test_macros::daemon_test]
 async fn privileged_methods_check_the_feature_then_the_scope() {
     let f = fx().await;
-    let app = install_level3(&f, "feat-app", &["exec", "fsRead", "network", "secrets"], secrets_manifest()).await;
+    let app = install_level3(
+        &f,
+        "feat-app",
+        &["exec", "fsRead", "network", "secrets"],
+        secrets_manifest(),
+    )
+    .await;
     let mut grant = secrets_grant();
-    grant["grantedScopes"].as_object_mut().unwrap().remove("network");
-    f.approve_with(&app, &["exec", "secrets"], grant).await.unwrap();
+    grant["grantedScopes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("network");
+    f.approve_with(&app, &["exec", "secrets"], grant)
+        .await
+        .unwrap();
     let (caller, _ended) = f.open_app("feat-app").await;
-    let e = app_call(&caller, &f, "app.network.fetch", json!({ "url": "https://api.github.com/" })).await.unwrap_err();
+    let e = app_call(
+        &caller,
+        &f,
+        "app.network.fetch",
+        json!({ "url": "https://api.github.com/" }),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(code(&e), "forbidden: feature network not approved");
-    let e = app_call(&caller, &f, "app.fs.read", json!({ "path": "/etc/hosts" })).await.unwrap_err();
+    let e = app_call(&caller, &f, "app.fs.read", json!({ "path": "/etc/hosts" }))
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), "forbidden: feature fsRead not approved");
-    let e = app_call(&caller, &f, "app.fs.write", json!({ "path": "/tmp/x", "contentBase64": "" })).await.unwrap_err();
+    let e = app_call(
+        &caller,
+        &f,
+        "app.fs.write",
+        json!({ "path": "/tmp/x", "contentBase64": "" }),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(code(&e), "forbidden: feature fsWrite not approved");
-    let e = app_call(&caller, &f, "app.exec.run", json!({ "command": "ls" })).await.unwrap_err();
+    let e = app_call(&caller, &f, "app.exec.run", json!({ "command": "ls" }))
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), "scope-denied");
-    let e = app_call(&caller, &f, "app.exec.run", json!({ "command": "sh", "cwd": "/tmp" })).await.unwrap_err();
+    let e = app_call(
+        &caller,
+        &f,
+        "app.exec.run",
+        json!({ "command": "sh", "cwd": "/tmp" }),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(code(&e), "scope-denied", "a cwd under cwdMode temp");
-    let e = app_call(&caller, &f, "app.secrets.request", json!({ "name": "NOPE" })).await.unwrap_err();
+    let e = app_call(
+        &caller,
+        &f,
+        "app.secrets.request",
+        json!({ "name": "NOPE" }),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(code(&e), "secret-not-bound");
-    let r = app_call(&caller, &f, "app.secrets.request", json!({ "name": "TOKEN", "reason": "to call GitHub" })).await.unwrap();
+    let r = app_call(
+        &caller,
+        &f,
+        "app.secrets.request",
+        json!({ "name": "TOKEN", "reason": "to call GitHub" }),
+    )
+    .await
+    .unwrap();
     assert_eq!(r["provided"], false);
-    let again = app_call(&caller, &f, "app.secrets.request", json!({ "name": "TOKEN" })).await.unwrap();
-    assert_eq!(again["requestId"], r["requestId"], "a pending request is reused per name");
+    let again = app_call(
+        &caller,
+        &f,
+        "app.secrets.request",
+        json!({ "name": "TOKEN" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        again["requestId"], r["requestId"],
+        "a pending request is reused per name"
+    );
     // A user path grant needs $USER_PICK and the feature granted.
     let sid = match &caller {
         Caller::App(a) => a.session_id.clone(),
         _ => unreachable!(),
     };
     let e = f
-        .call_as(owner(), "app.session.grantPath", json!({ "sessionId": sid, "path": f.root, "access": "read" }))
+        .call_as(
+            owner(),
+            "app.session.grantPath",
+            json!({ "sessionId": sid, "path": f.root, "access": "read" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(code(&e), "scope-denied");
     let e = f
-        .call_as(owner(), "app.session.grantPath", json!({ "sessionId": "as_gone", "path": f.root, "access": "read" }))
+        .call_as(
+            owner(),
+            "app.session.grantPath",
+            json!({ "sessionId": "as_gone", "path": f.root, "access": "read" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(code(&e), "session-invalid");
     // Every privileged call is audited, refused ones included.
-    let audit = f.call("app.audit.list", json!({ "appId": "feat-app", "limit": 3 })).await;
+    let audit = f
+        .call("app.audit.list", json!({ "appId": "feat-app", "limit": 3 }))
+        .await;
     assert_eq!(audit["entries"].as_array().unwrap().len(), 3);
     assert!(audit["nextCursor"].is_string());
     let first = &audit["entries"][0];
@@ -236,8 +412,18 @@ async fn privileged_methods_check_the_feature_then_the_scope() {
     assert_eq!(audit["entries"][1]["action"], "app.secrets.request");
     assert_eq!(audit["entries"][1]["outcome"], "ok");
     assert_eq!(audit["entries"][1]["summary"], "TOKEN");
-    let all = f.call("app.audit.list", json!({ "appId": "feat-app", "limit": 500 })).await;
-    let denied = all["entries"].as_array().unwrap().iter().filter(|e| e["outcome"] == "denied").count();
+    let all = f
+        .call(
+            "app.audit.list",
+            json!({ "appId": "feat-app", "limit": 500 }),
+        )
+        .await;
+    let denied = all["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["outcome"] == "denied")
+        .count();
     assert!(denied >= 6, "{all}");
 }
 
@@ -245,39 +431,77 @@ async fn privileged_methods_check_the_feature_then_the_scope() {
 #[intent_test_macros::daemon_test]
 async fn exec_redacts_secret_values_and_binds_secret_env() {
     let f = fx().await;
-    let app = install_level3(&f, "red-app", &["exec", "secrets"], json!({
-        "exec": { "commands": ["sh"] },
-        "secrets": { "names": ["TOKEN"] }
-    }))
+    let app = install_level3(
+        &f,
+        "red-app",
+        &["exec", "secrets"],
+        json!({
+            "exec": { "commands": ["sh"] },
+            "secrets": { "names": ["TOKEN"] }
+        }),
+    )
     .await;
-    f.approve_with(&app, &["exec", "secrets"], json!({ "grantedScopes": {
+    f.approve_with(
+        &app,
+        &["exec", "secrets"],
+        json!({ "grantedScopes": {
         "exec": { "commands": ["sh"] }, "secrets": { "names": ["TOKEN"] }
-    } }))
+    } }),
+    )
     .await
     .unwrap();
     let (caller, _ended) = f.open_app("red-app").await;
     let run = json!({ "command": "sh", "args": ["-c", "echo \"t=$TOKEN\"; echo $HOME >/dev/null"], "secretEnv": { "TOKEN": "TOKEN" } });
-    let e = app_call(&caller, &f, "app.exec.run", run.clone()).await.unwrap_err();
+    let e = app_call(&caller, &f, "app.exec.run", run.clone())
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), "secret-missing");
-    f.call("app.secrets.provide", json!({ "appId": "red-app", "name": "TOKEN", "value": "s3cr3t-value" })).await;
+    f.call(
+        "app.secrets.provide",
+        json!({ "appId": "red-app", "name": "TOKEN", "value": "s3cr3t-value" }),
+    )
+    .await;
     let out = app_call(&caller, &f, "app.exec.run", run).await.unwrap();
     assert_eq!(out["stdout"], "t=[REDACTED:TOKEN]\n");
     assert_eq!(out["exitCode"], 0);
     // The daemon environment is not inherited.
-    let out = app_call(&caller, &f, "app.exec.run", json!({ "command": "sh", "args": ["-c", "env"] })).await.unwrap();
+    let out = app_call(
+        &caller,
+        &f,
+        "app.exec.run",
+        json!({ "command": "sh", "args": ["-c", "env"] }),
+    )
+    .await
+    .unwrap();
     let env = out["stdout"].as_str().unwrap();
     assert!(env.contains("TERM=dumb"), "{env}");
-    assert!(!env.lines().any(|l| l.starts_with("CARGO") || l.starts_with("RUST")), "{env}");
-    let audit = f.call("app.audit.list", json!({ "appId": "red-app" })).await;
+    assert!(
+        !env.lines()
+            .any(|l| l.starts_with("CARGO") || l.starts_with("RUST")),
+        "{env}"
+    );
+    let audit = f
+        .call("app.audit.list", json!({ "appId": "red-app" }))
+        .await;
     assert!(!audit.to_string().contains("s3cr3t-value"));
 }
 
 async fn prompt_app(f: &Fx) -> Caller {
-    let app = install_level3(&f, "ask-app", &["exec"], json!({ "exec": { "commands": ["sh"] } })).await;
-    f.approve_with(&app, &["exec"], json!({
-        "grantedScopes": { "exec": { "commands": ["sh"] } },
-        "executionPolicy": { "exec": "prompt-each-time" }
-    }))
+    let app = install_level3(
+        f,
+        "ask-app",
+        &["exec"],
+        json!({ "exec": { "commands": ["sh"] } }),
+    )
+    .await;
+    f.approve_with(
+        &app,
+        &["exec"],
+        json!({
+            "grantedScopes": { "exec": { "commands": ["sh"] } },
+            "executionPolicy": { "exec": "prompt-each-time" }
+        }),
+    )
     .await
     .unwrap();
     f.open_app("ask-app").await.0
@@ -285,10 +509,15 @@ async fn prompt_app(f: &Fx) -> Caller {
 
 async fn wait_prompt(f: &Fx) -> String {
     for _ in 0..200 {
-        let pending = f.call("app.pendingPermissions", json!({ "appId": "ask-app" })).await;
+        let pending = f
+            .call("app.pendingPermissions", json!({ "appId": "ask-app" }))
+            .await;
         if let Some(id) = pending["requests"][0]["requestId"].as_str() {
             assert_eq!(pending["requests"][0]["title"], "Run command");
-            assert!(pending["requests"][0]["description"].as_str().unwrap().contains("echo hi"));
+            assert!(pending["requests"][0]["description"]
+                .as_str()
+                .unwrap()
+                .contains("echo hi"));
             return id.to_owned();
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -306,32 +535,62 @@ async fn prompt_each_time_allows_rejects_and_times_out() {
     // Allow.
     let call = tokio::spawn({
         let (caller, svc, run) = (caller.clone(), f.svc.clone(), run.clone());
-        async move { with_caller(caller, svc.app_call_op("app.exec.run", &super::tests::params(&run))).await }
+        async move {
+            with_caller(
+                caller,
+                svc.app_call_op("app.exec.run", &super::tests::params(&run)),
+            )
+            .await
+        }
     });
     let id = wait_prompt(&f).await;
     let r = f.call("app.respondPermission", json!({ "requestId": id, "outcome": { "outcome": "selected", "optionId": "allow_once" } })).await;
     assert_eq!(r["resolved"], true);
     let out = call.await.unwrap().unwrap();
     assert_eq!(out["stdout"], "hi\n");
-    let late = f.call("app.respondPermission", json!({ "requestId": id, "outcome": { "outcome": "cancelled" } })).await;
+    let late = f
+        .call(
+            "app.respondPermission",
+            json!({ "requestId": id, "outcome": { "outcome": "cancelled" } }),
+        )
+        .await;
     assert_eq!(late["resolved"], false, "a repeated answer");
 
     // Reject.
     let call = tokio::spawn({
         let (caller, svc, run) = (caller.clone(), f.svc.clone(), run.clone());
-        async move { with_caller(caller, svc.app_call_op("app.exec.run", &super::tests::params(&run))).await }
+        async move {
+            with_caller(
+                caller,
+                svc.app_call_op("app.exec.run", &super::tests::params(&run)),
+            )
+            .await
+        }
     });
     let id = wait_prompt(&f).await;
-    f.call("app.respondPermission", json!({ "requestId": id, "outcome": { "outcome": "selected", "optionId": "reject_once" } })).await;
+    f.call(
+        "app.respondPermission",
+        json!({ "requestId": id, "outcome": { "outcome": "selected", "optionId": "reject_once" } }),
+    )
+    .await;
     assert_eq!(code(&call.await.unwrap().unwrap_err()), "user-denied");
 
     // A malformed outcome.
-    let e = f.call_as(owner(), "app.respondPermission", json!({ "requestId": "x", "outcome": { "outcome": "maybe" } })).await.unwrap_err();
+    let e = f
+        .call_as(
+            owner(),
+            "app.respondPermission",
+            json!({ "requestId": "x", "outcome": { "outcome": "maybe" } }),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), "invalid-params");
 
     // Timeout.
     f.svc.apps.set_prompt_timeout(Duration::from_millis(200));
-    let e = app_call(&caller, &f, "app.exec.run", run).await.unwrap_err();
+    let e = app_call(&caller, &f, "app.exec.run", run)
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), "user-denied");
     let pending = f.call("app.pendingPermissions", json!({})).await;
     assert_eq!(pending["requests"], json!([]));
@@ -341,7 +600,13 @@ async fn prompt_each_time_allows_rejects_and_times_out() {
 #[intent_test_macros::daemon_test]
 async fn user_picked_paths_reach_fs_and_symlinks_out_are_refused() {
     let f = fx().await;
-    let app = install_level3(&f, "pick-app", &["fsRead"], json!({ "fs": { "read": ["$USER_PICK"] } })).await;
+    let app = install_level3(
+        &f,
+        "pick-app",
+        &["fsRead"],
+        json!({ "fs": { "read": ["$USER_PICK"] } }),
+    )
+    .await;
     let picked = f.root.join("picked");
     std::fs::create_dir_all(&picked).unwrap();
     std::fs::write(picked.join("a.txt"), "A").unwrap();
@@ -349,27 +614,342 @@ async fn user_picked_paths_reach_fs_and_symlinks_out_are_refused() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("s.txt"), "S").unwrap();
     std::os::unix::fs::symlink(&outside, picked.join("esc")).unwrap();
-    f.approve_with(&app, &["fsRead"], json!({ "grantedScopes": { "fs": { "read": [picked] } } }))
-        .await
-        .unwrap();
+    f.approve_with(
+        &app,
+        &["fsRead"],
+        json!({ "grantedScopes": { "fs": { "read": [picked] } } }),
+    )
+    .await
+    .unwrap();
     let (caller, _ended) = f.open_app("pick-app").await;
-    let r = app_call(&caller, &f, "app.fs.read", json!({ "path": picked.join("a.txt") })).await.unwrap();
+    let r = app_call(
+        &caller,
+        &f,
+        "app.fs.read",
+        json!({ "path": picked.join("a.txt") }),
+    )
+    .await
+    .unwrap();
     assert_eq!(r["contentBase64"], "QQ==");
-    let e = app_call(&caller, &f, "app.fs.read", json!({ "path": picked.join("esc/s.txt") })).await.unwrap_err();
+    let e = app_call(
+        &caller,
+        &f,
+        "app.fs.read",
+        json!({ "path": picked.join("esc/s.txt") }),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(code(&e), "path-outside-root");
     // A session grant reaches the outside file until the session ends.
     let sid = match &caller {
         Caller::App(a) => a.session_id.clone(),
         _ => unreachable!(),
     };
-    let g = f.call("app.session.grantPath", json!({ "sessionId": sid, "path": outside.join("s.txt"), "access": "read" })).await;
+    let g = f
+        .call(
+            "app.session.grantPath",
+            json!({ "sessionId": sid, "path": outside.join("s.txt"), "access": "read" }),
+        )
+        .await;
     assert!(g["path"].as_str().unwrap().ends_with("s.txt"));
-    let r = app_call(&caller, &f, "app.fs.read", json!({ "path": outside.join("s.txt") })).await.unwrap();
+    let r = app_call(
+        &caller,
+        &f,
+        "app.fs.read",
+        json!({ "path": outside.join("s.txt") }),
+    )
+    .await
+    .unwrap();
     assert_eq!(r["contentBase64"], "Uw==");
     // The daemon's own data dir is always blocked.
     let e = f
-        .call_as(owner(), "app.session.grantPath", json!({ "sessionId": sid, "path": f.dir.path().join("data"), "access": "read" }))
+        .call_as(
+            owner(),
+            "app.session.grantPath",
+            json!({ "sessionId": sid, "path": f.dir.path().join("data"), "access": "read" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(code(&e), "path-outside-root");
+}
+
+#[intent_test_macros::daemon_test]
+async fn approve_dry_run_previews_the_grant_and_stores_nothing() {
+    let f = fx().await;
+    let app = install_level3(
+        &f,
+        "dry-app",
+        &["exec"],
+        json!({ "exec": { "commands": ["*"] } }),
+    )
+    .await;
+    let grant = json!({ "grantedScopes": { "exec": { "commands": ["*"] } }, "dryRun": true });
+    let r = f.approve_with(&app, &["exec"], grant).await.unwrap();
+    assert_eq!(r["dryRun"], true);
+    assert_eq!(
+        r["risk"],
+        json!({ "tier": "critical", "flags": ["exec-any-command"] })
+    );
+    assert_eq!(r["app"]["approval"]["status"], "approved");
+    assert_eq!(
+        r["app"]["approval"]["executionPolicy"],
+        json!({ "exec": "prompt-each-time" })
+    );
+    let stored = f.call("app.get", json!({ "appId": "dry-app" })).await;
+    assert_eq!(stored["app"]["approval"]["status"], "pending");
+    // Declining every feature previews the standard tier.
+    let r = f
+        .approve_with(&app, &[], json!({ "dryRun": true }))
+        .await
+        .unwrap();
+    assert_eq!(r["risk"], json!({ "tier": "standard", "flags": [] }));
+    let e = f.call_as(agent(), "app.approve", json!({ "appId": "dry-app", "bundleHash": app["bundleHash"], "level": 3, "features": [], "dryRun": true })).await.unwrap_err();
+    assert_eq!(code(&e), "forbidden: user-only");
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_secret_request_shows_on_the_app_and_can_be_dismissed() {
+    let f = fx().await;
+    let app = install_level3(
+        &f,
+        "ask-sec",
+        &["secrets"],
+        json!({ "secrets": { "names": ["TOKEN"] } }),
+    )
+    .await;
+    f.approve_with(
+        &app,
+        &["secrets"],
+        json!({ "grantedScopes": { "secrets": { "names": ["TOKEN"] } } }),
+    )
+    .await
+    .unwrap();
+    let (caller, _ended) = f.open_app("ask-sec").await;
+    let r = app_call(
+        &caller,
+        &f,
+        "app.secrets.request",
+        json!({ "name": "TOKEN" }),
+    )
+    .await
+    .unwrap();
+    let id = r["requestId"].as_str().unwrap().to_owned();
+    let got = f.call("app.get", json!({ "appId": "ask-sec" })).await;
+    assert_eq!(
+        got["app"]["secrets"],
+        json!([{ "name": "TOKEN", "provided": false, "persisted": false, "requestId": id }])
+    );
+    let d = f
+        .call(
+            "app.secrets.dismiss",
+            json!({ "appId": "ask-sec", "requestId": id }),
+        )
+        .await;
+    assert_eq!(d["dismissed"], true);
+    let d = f
+        .call(
+            "app.secrets.dismiss",
+            json!({ "appId": "ask-sec", "requestId": id }),
+        )
+        .await;
+    assert_eq!(d["dismissed"], false);
+    let list = app_call(&caller, &f, "app.secrets.list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list["secrets"][0]["persisted"], false);
+    let p = f
+        .call(
+            "app.secrets.provide",
+            json!({ "appId": "ask-sec", "name": "TOKEN", "value": "v" }),
+        )
+        .await;
+    assert_eq!(p, json!({ "provided": true, "persisted": false }));
+    let r = app_call(
+        &caller,
+        &f,
+        "app.secrets.request",
+        json!({ "name": "TOKEN" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r, json!({ "provided": true, "requestId": null }));
+    let n = f
+        .call("app.secrets.forget", json!({ "appId": "ask-sec" }))
+        .await;
+    assert_eq!(n["forgotten"], 1);
+}
+
+#[intent_test_macros::daemon_test]
+async fn secrets_persist_in_the_credential_store_and_fall_back_to_memory() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use super::secret_store::{AppSecretStore as _, FakeStore};
+
+    let f = fx().await;
+    let fake = Arc::new(FakeStore::default());
+    // A stale item of an app that is not installed: the first sweep deletes it.
+    fake.put("gone-app", "T", "old").unwrap();
+    f.svc.apps.set_secret_store(fake.clone());
+    let app = install_level3(
+        &f,
+        "keep-app",
+        &["secrets"],
+        json!({ "secrets": { "names": ["TOKEN", "OTHER"] } }),
+    )
+    .await;
+    assert!(
+        fake.get("gone-app", "T").unwrap().is_none(),
+        "the sweep removes items of uninstalled apps"
+    );
+    f.approve_with(
+        &app,
+        &["secrets"],
+        json!({ "grantedScopes": { "secrets": { "names": ["TOKEN", "OTHER"] } } }),
+    )
+    .await
+    .unwrap();
+
+    let p = f
+        .call(
+            "app.secrets.provide",
+            json!({ "appId": "keep-app", "name": "TOKEN", "value": "kv" }),
+        )
+        .await;
+    assert_eq!(p, json!({ "provided": true, "persisted": true }));
+    assert_eq!(
+        fake.get("keep-app", "TOKEN")
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("kv")
+    );
+    // A locked store: the value stays in memory only.
+    fake.unavailable.store(true, Ordering::SeqCst);
+    let p = f
+        .call(
+            "app.secrets.provide",
+            json!({ "appId": "keep-app", "name": "OTHER", "value": "mv" }),
+        )
+        .await;
+    assert_eq!(p, json!({ "provided": true, "persisted": false }));
+    fake.unavailable.store(false, Ordering::SeqCst);
+    let got = f.call("app.get", json!({ "appId": "keep-app" })).await;
+    assert_eq!(
+        got["app"]["secrets"],
+        json!([
+            { "name": "TOKEN", "provided": true, "persisted": true, "requestId": null },
+            { "name": "OTHER", "provided": true, "persisted": false, "requestId": null }
+        ])
+    );
+
+    // A restart drops the memory copy: the persisted value is read back.
+    f.svc.apps.secrets().clear();
+    let values = f.svc.app_secret_values("keep-app").await.unwrap();
+    assert_eq!(values.get("TOKEN").map(|v| v.as_str()), Some("kv"));
+    assert!(
+        !values.contains_key("OTHER"),
+        "a memory-only value is lost on restart"
+    );
+
+    // An item deleted outside Intent is no longer provided.
+    f.svc.apps.secrets().clear();
+    fake.delete("keep-app", "TOKEN").unwrap();
+    assert!(f
+        .svc
+        .app_secret_values("keep-app")
+        .await
+        .unwrap()
+        .is_empty());
+    let got = f.call("app.get", json!({ "appId": "keep-app" })).await;
+    assert_eq!(got["app"]["secrets"][0]["provided"], false);
+
+    // Revoke deletes the stored values.
+    f.call(
+        "app.secrets.provide",
+        json!({ "appId": "keep-app", "name": "TOKEN", "value": "kv2" }),
+    )
+    .await;
+    f.call("app.revoke", json!({ "appId": "keep-app" })).await;
+    assert!(fake.get("keep-app", "TOKEN").unwrap().is_none());
+    assert!(f
+        .svc
+        .store
+        .app_secret_index_list()
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn host_blocked_paths_are_blocked_for_that_session() {
+    let f = fx().await;
+    let app = install_level3(
+        &f,
+        "host-app",
+        &["fsRead"],
+        json!({ "fs": { "read": ["$USER_PICK"] } }),
+    )
+    .await;
+    let root = f.root.join("root");
+    std::fs::create_dir_all(root.join("profile")).unwrap();
+    std::fs::write(root.join("profile/cookies"), "c").unwrap();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    f.approve_with(
+        &app,
+        &["fsRead"],
+        json!({ "grantedScopes": { "fs": { "read": [root] } } }),
+    )
+    .await
+    .unwrap();
+    let e = f
+        .call_as(
+            owner(),
+            "app.session.open",
+            json!({ "appId": "host-app", "hostBlockedPaths": ["relative"] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "invalid-params");
+    let session = f
+        .call(
+            "app.session.open",
+            json!({ "appId": "host-app", "hostBlockedPaths": [root.join("profile")] }),
+        )
+        .await;
+    let token = session["token"].as_str().unwrap().to_owned();
+    let attached = with_caller(owner(), async { f.svc.app_session_attach_op(&token) })
+        .await
+        .unwrap();
+    let caller = Caller::App(attached.principal);
+    assert!(app_call(
+        &caller,
+        &f,
+        "app.fs.read",
+        json!({ "path": root.join("a.txt") })
+    )
+    .await
+    .is_ok());
+    let e = app_call(
+        &caller,
+        &f,
+        "app.fs.read",
+        json!({ "path": root.join("profile/cookies") }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&e), "path-outside-root");
+    let Error::App(a) = &e else { unreachable!() };
+    assert_eq!(a.data["reason"], "blocked");
+    let l = app_call(&caller, &f, "app.fs.list", json!({ "path": root }))
+        .await
+        .unwrap();
+    let names: Vec<&str> = l["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a.txt"], "the blocked subtree is cut out");
 }

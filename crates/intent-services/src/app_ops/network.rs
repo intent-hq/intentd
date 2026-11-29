@@ -96,22 +96,15 @@ pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
             let seg = v6.segments();
             // IPv4-mapped ::ffff:a.b.c.d
             if seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff {
-                return is_blocked_v4(Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                ));
+                return is_blocked_v4(embedded_v4(v6));
             }
             // IPv4-compatible ::a.b.c.d (deprecated, still routable by some
             // stacks); `::` and `::1` are covered below.
-            if seg[..6] == [0, 0, 0, 0, 0, 0] && v6 != Ipv6Addr::UNSPECIFIED && v6 != Ipv6Addr::LOCALHOST {
-                return is_blocked_v4(Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                ));
+            if seg[..6] == [0, 0, 0, 0, 0, 0]
+                && v6 != Ipv6Addr::UNSPECIFIED
+                && v6 != Ipv6Addr::LOCALHOST
+            {
+                return is_blocked_v4(embedded_v4(v6));
             }
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -120,6 +113,12 @@ pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
         }
     }
+}
+
+/// The IPv4 address in the low 32 bits of `v6`.
+fn embedded_v4(v6: Ipv6Addr) -> Ipv4Addr {
+    let o = v6.octets();
+    Ipv4Addr::new(o[12], o[13], o[14], o[15])
 }
 
 fn is_blocked_v4(v4: Ipv4Addr) -> bool {
@@ -141,8 +140,20 @@ fn is_token(name: &str) -> bool {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                        | b'_' | b'`' | b'|' | b'~'
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
                 )
         })
 }
@@ -170,9 +181,12 @@ pub(crate) fn parse_url(raw: &str) -> Result<reqwest::Url, Error> {
     if raw.chars().count() > MAX_URL_CHARS {
         return Err(app_invalid_params("url must be at most 8192 chars"));
     }
-    let url = reqwest::Url::parse(raw).map_err(|_| app_invalid_params("url must be an absolute URL"))?;
+    let url =
+        reqwest::Url::parse(raw).map_err(|_| app_invalid_params("url must be an absolute URL"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
-        return Err(app_invalid_params("url must be an absolute http or https URL"));
+        return Err(app_invalid_params(
+            "url must be an absolute http or https URL",
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(app_invalid_params("url must not have userinfo"));
@@ -247,7 +261,9 @@ pub(crate) fn parse_request(params: &Map<String, Value>) -> Result<FetchRequest,
                 };
                 let lower = k.to_ascii_lowercase();
                 if !is_token(k) || !clean_value(v) || forbidden_header(&lower) {
-                    return Err(app_invalid_params(format!("secret header {k:?} is not allowed")));
+                    return Err(app_invalid_params(format!(
+                        "secret header {k:?} is not allowed"
+                    )));
                 }
                 if headers.iter().any(|(n, _)| *n == lower) {
                     return Err(app_invalid_params(format!(
@@ -320,7 +336,11 @@ fn secret_header_values(
     secrets: &BTreeMap<String, zeroize::Zeroizing<String>>,
     strict: bool,
 ) -> Result<Vec<(String, String)>, Error> {
-    let granted = grant.secrets.as_ref().map(|s| s.names.clone()).unwrap_or_default();
+    let granted = grant
+        .secrets
+        .as_ref()
+        .map(|s| s.names.clone())
+        .unwrap_or_default();
     let mut out = Vec::new();
     'headers: for (name, template) in templates {
         let mut value = template.clone();
@@ -452,7 +472,9 @@ impl Decoder {
             None | Some("" | "identity") => Ok(Self::Identity(sink)),
             Some("gzip" | "x-gzip") => Ok(Self::Gzip(flate2::write::MultiGzDecoder::new(sink))),
             Some("deflate") => Ok(Self::Deflate(flate2::write::ZlibDecoder::new(sink))),
-            Some(other) => Err(network_error(format!("unsupported content encoding {other}"))),
+            Some(other) => Err(network_error(format!(
+                "unsupported content encoding {other}"
+            ))),
         }
     }
     fn sink(&self) -> &Capped {
@@ -497,10 +519,7 @@ pub(crate) async fn run(
     grant: &Scopes,
     secrets: &BTreeMap<String, zeroize::Zeroizing<String>>,
 ) -> Result<Value, Error> {
-    let allow_private = grant
-        .network
-        .as_ref()
-        .is_some_and(|n| n.allow_private_net);
+    let allow_private = grant.network.as_ref().is_some_and(|n| n.allow_private_net);
     let mut url = req.url.clone();
     let mut method = req.method.clone();
     let mut body = req.body;
@@ -709,7 +728,10 @@ mod tests {
         assert!(p(json!({ "url": "https://u:p@a.com/" })).is_err());
         assert!(p(json!({ "url": "ftp://a.com/" })).is_err());
         assert!(p(json!({ "url": "https://a.com/", "headers": { "Host": "b" } })).is_err());
-        assert!(p(json!({ "url": "https://a.com/", "headers": { "Proxy-Authorization": "b" } })).is_err());
+        assert!(
+            p(json!({ "url": "https://a.com/", "headers": { "Proxy-Authorization": "b" } }))
+                .is_err()
+        );
         assert!(p(json!({ "url": "https://a.com/", "headers": { "X": "a\r\nb" } })).is_err());
         assert!(p(json!({ "url": "https://a.com/", "bodyText": "x" })).is_err());
         assert!(p(json!({ "url": "https://a.com/", "method": "POST", "bodyText": "x", "bodyBase64": "eA==" })).is_err());
@@ -726,16 +748,24 @@ mod tests {
         }))
         .unwrap();
         let mut secrets = BTreeMap::new();
-        secrets.insert("GH".to_owned(), zeroize::Zeroizing::new("s3cret".to_owned()));
+        secrets.insert(
+            "GH".to_owned(),
+            zeroize::Zeroizing::new("s3cret".to_owned()),
+        );
         let gh = parse_url("https://api.github.com/user").unwrap();
         let other = parse_url("https://b.com/").unwrap();
         let t = vec![("authorization".to_owned(), "Bearer {{GH}}".to_owned())];
         let v = secret_header_values(&t, &grant, &gh, &secrets, true).unwrap();
-        assert_eq!(v, [("authorization".to_owned(), "Bearer s3cret".to_owned())]);
+        assert_eq!(
+            v,
+            [("authorization".to_owned(), "Bearer s3cret".to_owned())]
+        );
         let e = secret_header_values(&t, &grant, &other, &secrets, true).unwrap_err();
         assert!(e.to_string().contains("not bound"), "{e}");
         // A redirect hop to an unbound origin drops the header.
-        assert!(secret_header_values(&t, &grant, &other, &secrets, false).unwrap().is_empty());
+        assert!(secret_header_values(&t, &grant, &other, &secrets, false)
+            .unwrap()
+            .is_empty());
         let missing = vec![("x-k".to_owned(), "{{OTHER}}".to_owned())];
         let e = secret_header_values(&missing, &grant, &other, &secrets, true).unwrap_err();
         assert!(e.to_string().contains("no provided value"), "{e}");
@@ -770,13 +800,27 @@ mod tests {
     async fn a_redirect_to_a_private_address_is_refused() {
         let addr = redirect_server("http://169.254.169.254/latest/meta-data").await;
         EXEMPT.with(|e| *e.borrow_mut() = Some(addr));
-        let req = parse_request(json!({ "url": format!("http://{addr}/") }).as_object().unwrap()).unwrap();
-        let e = run("t", req, &any_origin(), &BTreeMap::new()).await.unwrap_err();
+        let req = parse_request(
+            json!({ "url": format!("http://{addr}/") })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let e = run("t", req, &any_origin(), &BTreeMap::new())
+            .await
+            .unwrap_err();
         assert!(e.to_string().contains("blocked network"), "{e}");
         let addr = redirect_server("http://[::ffff:10.0.0.1]/").await;
         EXEMPT.with(|e| *e.borrow_mut() = Some(addr));
-        let req = parse_request(json!({ "url": format!("http://{addr}/") }).as_object().unwrap()).unwrap();
-        let e = run("t", req, &any_origin(), &BTreeMap::new()).await.unwrap_err();
+        let req = parse_request(
+            json!({ "url": format!("http://{addr}/") })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let e = run("t", req, &any_origin(), &BTreeMap::new())
+            .await
+            .unwrap_err();
         assert!(e.to_string().contains("blocked network"), "{e}");
     }
 
@@ -788,7 +832,12 @@ mod tests {
             "network": { "origins": [format!("http://{addr}")], "methods": ["GET"], "allowPrivateNet": false }
         }))
         .unwrap();
-        let req = parse_request(json!({ "url": format!("http://{addr}/") }).as_object().unwrap()).unwrap();
+        let req = parse_request(
+            json!({ "url": format!("http://{addr}/") })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
         let e = run("t", req, &grant, &BTreeMap::new()).await.unwrap_err();
         assert!(e.to_string().contains("outside the granted scope"), "{e}");
     }
@@ -810,8 +859,15 @@ mod tests {
             }
         });
         EXEMPT.with(|e| *e.borrow_mut() = Some(addr));
-        let req = parse_request(json!({ "url": format!("http://{addr}/") }).as_object().unwrap()).unwrap();
-        let e = run("t", req, &any_origin(), &BTreeMap::new()).await.unwrap_err();
+        let req = parse_request(
+            json!({ "url": format!("http://{addr}/") })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let e = run("t", req, &any_origin(), &BTreeMap::new())
+            .await
+            .unwrap_err();
         assert!(e.to_string().contains("too many redirects"), "{e}");
     }
 }

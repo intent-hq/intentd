@@ -39,8 +39,20 @@ const INHERITED: &[&str] = &[
 ];
 #[cfg(not(unix))]
 const INHERITED: &[&str] = &[
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR", "SystemRoot", "ComSpec",
-    "PATHEXT", "USERPROFILE", "TEMP", "TMP",
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
 ];
 
 /// Names never accepted in `env` / `secretEnv` and never set from the
@@ -58,13 +70,16 @@ pub(crate) fn is_forbidden_env(name: &str) -> bool {
 fn is_env_name(name: &str) -> bool {
     let mut b = name.bytes();
     name.len() <= 128
-        && b.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
         && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 /// The sanitized base environment (§5.60 "Environment"), before `env` and
 /// `secretEnv`.
-pub(crate) fn base_env(daemon: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
+pub(crate) fn base_env(
+    daemon: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in daemon {
         let inherit = INHERITED.contains(&k.as_str()) || k.starts_with("LC_");
@@ -127,7 +142,11 @@ pub(crate) fn parse_request(params: &Map<String, Value>) -> Result<ExecRequest, 
     let command = match params.get("command") {
         Some(Value::String(c)) if !c.is_empty() && !c.contains('\0') => c.clone(),
         None | Some(Value::Null) => return Err(app_invalid_params("command is required")),
-        Some(_) => return Err(app_invalid_params("command must be a non-empty string without NUL")),
+        Some(_) => {
+            return Err(app_invalid_params(
+                "command must be a non-empty string without NUL",
+            ))
+        }
     };
     let shell = super::opt_bool(params, "shell")?;
     let args = match params.get("args") {
@@ -140,7 +159,9 @@ pub(crate) fn parse_request(params: &Map<String, Value>) -> Result<ExecRequest, 
                 items
                     .iter()
                     .map(|a| match a.as_str() {
-                        Some(s) if s.len() <= MAX_ARG_BYTES && !s.contains('\0') => Ok(s.to_owned()),
+                        Some(s) if s.len() <= MAX_ARG_BYTES && !s.contains('\0') => {
+                            Ok(s.to_owned())
+                        }
                         _ => Err(app_invalid_params(
                             "args must be strings of at most 32 KiB without NUL",
                         )),
@@ -154,7 +175,9 @@ pub(crate) fn parse_request(params: &Map<String, Value>) -> Result<ExecRequest, 
         return Err(app_invalid_params("a shell call has no args"));
     }
     if !shell && !is_command_entry(&command) {
-        return Err(app_invalid_params("command must be a program name or an absolute path"));
+        return Err(app_invalid_params(
+            "command must be a program name or an absolute path",
+        ));
     }
     let cwd = super::opt_str(params, "cwd")?.map(str::to_owned);
     let env = string_map(params, "env")?;
@@ -166,7 +189,9 @@ pub(crate) fn parse_request(params: &Map<String, Value>) -> Result<ExecRequest, 
             return Err(app_invalid_params(format!("env name {k:?} is not allowed")));
         }
         if v.len() > MAX_ARG_BYTES || v.contains('\0') {
-            return Err(app_invalid_params("env values must be at most 32 KiB without NUL"));
+            return Err(app_invalid_params(
+                "env values must be at most 32 KiB without NUL",
+            ));
         }
     }
     let secret_env = string_map(params, "secretEnv")?;
@@ -175,7 +200,9 @@ pub(crate) fn parse_request(params: &Map<String, Value>) -> Result<ExecRequest, 
     }
     for (k, _) in &secret_env {
         if !is_env_name(k) || is_forbidden_env(k) {
-            return Err(app_invalid_params(format!("secretEnv name {k:?} is not allowed")));
+            return Err(app_invalid_params(format!(
+                "secretEnv name {k:?} is not allowed"
+            )));
         }
     }
     let stdin = super::opt_str(params, "stdin")?.map(str::to_owned);
@@ -218,7 +245,7 @@ pub(crate) fn check_scope(grant: &Scopes, req: &ExecRequest) -> Result<String, E
     if exec.commands == ["*"] {
         return Ok("*".to_owned());
     }
-    if exec.commands.iter().any(|c| *c == req.command) {
+    if exec.commands.contains(&req.command) {
         Ok(req.command.clone())
     } else {
         Err(super::network::scope_denied(format!(
@@ -236,7 +263,11 @@ pub(crate) fn secret_env_values(
     pairs: &[(String, String)],
     secrets: &BTreeMap<String, zeroize::Zeroizing<String>>,
 ) -> Result<Vec<(String, String)>, Error> {
-    let granted = grant.secrets.as_ref().map(|s| s.names.clone()).unwrap_or_default();
+    let granted = grant
+        .secrets
+        .as_ref()
+        .map(|s| s.names.clone())
+        .unwrap_or_default();
     let mut out = Vec::with_capacity(pairs.len());
     for (env_name, secret) in pairs {
         let bound = granted.contains(secret)
@@ -360,10 +391,11 @@ struct GroupGuard {
 }
 
 impl GroupGuard {
-    fn signal(&self, _kill: bool) {
+    #[cfg_attr(not(unix), expect(unused_variables, reason = "no process groups"))]
+    fn signal(&self, kill: bool) {
         #[cfg(unix)]
         if let Some(pid) = self.pid.and_then(|p| i32::try_from(p).ok()) {
-            let sig = if _kill {
+            let sig = if kill {
                 nix::sys::signal::Signal::SIGKILL
             } else {
                 nix::sys::signal::Signal::SIGTERM
@@ -382,7 +414,7 @@ impl Drop for GroupGuard {
 }
 
 #[cfg(unix)]
-fn signal_name(status: &std::process::ExitStatus) -> Option<String> {
+fn signal_name(status: std::process::ExitStatus) -> Option<String> {
     use std::os::unix::process::ExitStatusExt as _;
     status.signal().map(|n| {
         nix::sys::signal::Signal::try_from(n)
@@ -391,7 +423,7 @@ fn signal_name(status: &std::process::ExitStatus) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn signal_name(_status: &std::process::ExitStatus) -> Option<String> {
+fn signal_name(_status: std::process::ExitStatus) -> Option<String> {
     None
 }
 
@@ -464,9 +496,7 @@ pub(crate) async fn run(
     #[cfg(unix)]
     cmd.process_group(0);
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| command_not_found(&req.command))?;
+    let mut child = cmd.spawn().map_err(|_| command_not_found(&req.command))?;
     let mut guard = GroupGuard { pid: child.id() };
     let stdin_bytes = req.stdin.clone().unwrap_or_default();
     if let Some(mut stdin) = child.stdin.take() {
@@ -476,8 +506,14 @@ pub(crate) async fn run(
         });
     }
     let keep = req.max_output + REDACT_SLACK;
-    let out = child.stdout.take().map(|s| tokio::spawn(read_capped(s, keep)));
-    let err = child.stderr.take().map(|s| tokio::spawn(read_capped(s, keep)));
+    let out = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(read_capped(s, keep)));
+    let err = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(read_capped(s, keep)));
     let deadline = tokio::time::sleep(Duration::from_millis(req.timeout_ms));
     tokio::pin!(deadline);
     tokio::pin!(ended);
@@ -498,17 +534,15 @@ pub(crate) async fn run(
             return Err(process_killed());
         }
     };
-    let status = match status {
-        Some(s) => Some(s),
-        None => {
-            guard.signal(false);
-            match tokio::time::timeout(KILL_GRACE, child.wait()).await {
-                Ok(s) => s.ok(),
-                Err(_) => {
-                    guard.signal(true);
-                    child.wait().await.ok()
-                }
-            }
+    let status = if let Some(s) = status {
+        Some(s)
+    } else {
+        guard.signal(false);
+        if let Ok(s) = tokio::time::timeout(KILL_GRACE, child.wait()).await {
+            s.ok()
+        } else {
+            guard.signal(true);
+            child.wait().await.ok()
         }
     };
     // Reap the rest of the group too: a backgrounded grandchild must not
@@ -531,7 +565,7 @@ pub(crate) async fn run(
     };
     let (stdout, t1) = finish(out, out_more);
     let (stderr, t2) = finish(err, err_more);
-    let signal = status.as_ref().and_then(signal_name);
+    let signal = status.and_then(signal_name);
     Ok(json!({
         "exitCode": status.and_then(|s| s.code()),
         "signal": signal,
@@ -573,7 +607,16 @@ mod tests {
         let keys: Vec<&str> = env.keys().map(String::as_str).collect();
         assert_eq!(keys, ["HOME", "LC_ALL", "PATH", "TERM"]);
         assert_eq!(env["TERM"], "dumb");
-        for bad in ["LD_PRELOAD", "DYLD_X", "INTENTD_X", "INTENT_X", "NODE_OPTIONS", "ELECTRON_RUN_AS_NODE", "LD_AUDIT", "LD_LIBRARY_PATH"] {
+        for bad in [
+            "LD_PRELOAD",
+            "DYLD_X",
+            "INTENTD_X",
+            "INTENT_X",
+            "NODE_OPTIONS",
+            "ELECTRON_RUN_AS_NODE",
+            "LD_AUDIT",
+            "LD_LIBRARY_PATH",
+        ] {
             assert!(is_forbidden_env(bad), "{bad}");
             let p = json!({ "command": "true", "env": { bad: "1" } });
             assert!(parse_request(p.as_object().unwrap()).is_err(), "{bad}");
@@ -585,7 +628,10 @@ mod tests {
     #[test]
     fn secrets_are_redacted_longest_first() {
         let s = secrets(&[("A", "abc"), ("B", "abcdef")]);
-        assert_eq!(redact("x abcdef y abc", &s), "x [REDACTED:B] y [REDACTED:A]");
+        assert_eq!(
+            redact("x abcdef y abc", &s),
+            "x [REDACTED:B] y [REDACTED:A]"
+        );
     }
 
     #[test]
@@ -595,10 +641,22 @@ mod tests {
         }))
         .unwrap();
         let r = |v: Value| parse_request(v.as_object().unwrap()).unwrap();
-        assert_eq!(check_scope(&grant, &r(json!({ "command": "git" }))).unwrap(), "git");
+        assert_eq!(
+            check_scope(&grant, &r(json!({ "command": "git" }))).unwrap(),
+            "git"
+        );
         assert!(check_scope(&grant, &r(json!({ "command": "rm" }))).is_err());
-        assert!(check_scope(&grant, &r(json!({ "command": "git status", "shell": true }))).is_err());
-        assert!(parse_request(json!({ "command": "ls", "shell": true, "args": [] }).as_object().unwrap()).is_err());
+        assert!(check_scope(
+            &grant,
+            &r(json!({ "command": "git status", "shell": true }))
+        )
+        .is_err());
+        assert!(parse_request(
+            json!({ "command": "ls", "shell": true, "args": [] })
+                .as_object()
+                .unwrap()
+        )
+        .is_err());
         assert!(parse_request(json!({ "command": "a b" }).as_object().unwrap()).is_err());
     }
 
@@ -614,7 +672,9 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
-        let out = run(&req, prepared, &s, std::future::pending()).await.unwrap();
+        let out = run(&req, prepared, &s, std::future::pending())
+            .await
+            .unwrap();
         assert_eq!(out["stdout"], "pw=[REDACTED:TOKEN]\n");
         assert_eq!(out["stderr"], "err");
         assert_eq!(out["exitCode"], 0);
@@ -627,19 +687,25 @@ mod tests {
         )
         .unwrap();
         let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
-        let out = run(&req, prepared, &s, std::future::pending()).await.unwrap();
+        let out = run(&req, prepared, &s, std::future::pending())
+            .await
+            .unwrap();
         assert_eq!(out["stdout"].as_str().unwrap().len(), 10);
         assert_eq!(out["truncated"], true);
 
         let marker = dir.path().join("grandchild-alive");
         let script = format!("(sleep 3; touch {}) & sleep 30", marker.display());
         let req = parse_request(
-            json!({ "command": script, "shell": true, "timeoutMs": 1000 }).as_object().unwrap(),
+            json!({ "command": script, "shell": true, "timeoutMs": 1000 })
+                .as_object()
+                .unwrap(),
         )
         .unwrap();
         let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
         let started = Instant::now();
-        let out = run(&req, prepared, &s, std::future::pending()).await.unwrap();
+        let out = run(&req, prepared, &s, std::future::pending())
+            .await
+            .unwrap();
         assert_eq!(out["timedOut"], true);
         assert!(out["exitCode"].is_null());
         assert_eq!(out["signal"], "SIGTERM");
@@ -651,12 +717,22 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_end_kills_the_call() {
-        let req = parse_request(json!({ "command": "sleep 30", "shell": true }).as_object().unwrap()).unwrap();
+        let req = parse_request(
+            json!({ "command": "sleep 30", "shell": true })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
-        let e = run(&req, prepared, &BTreeMap::new(), tokio::time::sleep(Duration::from_millis(200)))
-            .await
-            .unwrap_err();
+        let e = run(
+            &req,
+            prepared,
+            &BTreeMap::new(),
+            tokio::time::sleep(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("killed"), "{e}");
     }
 

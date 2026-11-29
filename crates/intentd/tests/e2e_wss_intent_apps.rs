@@ -201,6 +201,10 @@ async fn app_library_session_allowlist_and_reapproval_over_wss() {
     )
     .await;
     assert_eq!(hello["server"]["capabilities"]["intentApps"], 1, "{hello}");
+    assert_eq!(
+        hello["server"]["capabilities"]["intentAppsPrivileged"], 1,
+        "{hello}"
+    );
     let me = ok(&mut admin, 2, "principal.me", json!({})).await;
     assert_eq!(me["kind"], "person", "{me}");
 
