@@ -111,9 +111,13 @@ def packaged_path_dependencies(doc, workspace):
                     yield f"[{prefix}{key}]", spec.get("package", name), spec
 
 
-def unpublishable(doc):
-    """`publish = false` (or `publish = []`): cargo package --workspace cannot resolve a dependency on it."""
-    return doc.get("package", {}).get("publish", True) in (False, [])
+def unpublishable(doc, workspace):
+    """`publish = false` (or `publish = []`), direct or via `publish.workspace = true`:
+    cargo package --workspace cannot resolve a dependency on it."""
+    publish = doc.get("package", {}).get("publish", True)
+    if isinstance(publish, dict) and publish.get("workspace") is True:
+        publish = workspace.get("workspace", {}).get("package", {}).get("publish", True)
+    return publish in (False, [])
 
 
 def bare(requirement):
@@ -185,7 +189,7 @@ def version_group_errors(tree, only=CHECKS):
                     errors.append(f"{path} has a path dependency {dep} in {table} without a version; release-plz's "
                                   f"`cargo package` rejects it, so add version = \"<{dep}'s version>\" "
                                   "(intent-hq/intentd#3867)")
-                if dep in crates and unpublishable(crates[dep][1]):
+                if dep in crates and unpublishable(crates[dep][1], workspace):
                     errors.append(f"{path} depends on {dep} in {table}, but {dep} sets `publish = false`, so "
                                   "release-plz's `cargo package --workspace` cannot resolve it; drop `publish = "
                                   "false` (release-plz.toml already publishes nothing) or make it a dev-dependency "
@@ -326,6 +330,20 @@ class VersionGroupTests(unittest.TestCase):
                 (manifest / "Cargo.toml").write_text('[package]\nname = "test-support"\nversion = "0.0.0"\n'
                                                      'publish = false\n')
                 self.assertEqual(len(version_group_errors(tree)), 1, "a dev-dependency may be unpublishable")
+
+    def test_packaged_dependency_on_workspace_inherited_unpublishable_crate_is_reported(self):
+        extra = '[dependencies.helper]\npath = "../helper"\nversion = "0.0.0"\n'
+        for publish, reported in (("false", True), ("[]", True), ("true", False)):
+            with self.subTest(publish=publish):
+                tree = self.fixture({"daemon": "1.0.0", "core": "1.0.0"}, extra=extra)
+                root = tree.root / "Cargo.toml"
+                root.write_text(root.read_text().replace('version = "1.0.0"\n',
+                                                         f'version = "1.0.0"\npublish = {publish}\n', 1))
+                (tree.root / "crates/helper").mkdir()
+                (tree.root / "crates/helper/Cargo.toml").write_text(
+                    '[package]\nname = "helper"\nversion = "0.0.0"\npublish.workspace = true\n')
+                errors = [e for e in version_group_errors(tree) if "helper" in e]
+                self.assertEqual(len(errors), int(reported), errors)
 
     def test_versioned_packaged_and_path_only_dev_dependencies_pass(self):
         for extra, shared_extra in (('[dependencies.helper]\npath = "../helper"\nversion = "0.0.0"\n', ""),
