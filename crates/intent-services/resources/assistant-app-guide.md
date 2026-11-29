@@ -244,13 +244,16 @@ Critical requests (any website, any command, a shell, the whole home folder, fol
 ~/.ssh) need an extra risk checkbox. Intent's own data folder, tokens and socket are never
 reachable. A command can ask before each run, and the user answers in Intent, not in the
 app. Secret values are typed in Intent and never shown to the app. On a Mac, intentd keeps
-them in the login Keychain, so they survive a restart; on other computers, or when the
-Keychain is not available, they stay in memory and are lost when intentd restarts (the
-app library shows which). Each app has an audit log in the app library.
+them in the login Keychain, and on Linux in the desktop keyring (the Secret Service, for
+example GNOME Keyring or KWallet), so they survive a restart. intentd never unlocks the
+keyring or shows a prompt: when the store is missing or locked (for example on a headless
+server), and on other computers, the values stay in memory and are lost when intentd
+restarts (the app library shows which). Each app has an audit log in the app library.
 Sources: packages/intentd/crates/intent-services/src/app_ops/privileged.rs,
 packages/intentd/crates/intent-services/src/app_ops/scopes.rs,
 packages/intentd/crates/intent-services/src/app_ops/paths.rs,
-packages/intentd/crates/intent-services/src/app_ops/secret_store.rs. -->
+packages/intentd/crates/intent-services/src/app_ops/secret_store.rs,
+packages/intentd/crates/intent-services/src/app_ops/secret_store/secret_service.rs. -->
 
 ## Finding things
 
