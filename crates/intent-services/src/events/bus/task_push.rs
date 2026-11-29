@@ -51,7 +51,14 @@ impl EventBus {
             }
         }
         if self.store.shares_task_baselines() {
-            return boxed_await(|| self.publish_shared_projection(source, event, is_task)).await;
+            let seen = baseline.is_some();
+            let (published, committed) =
+                boxed_await(|| self.publish_shared_projection(source, event, is_task, seen))
+                    .await?;
+            if committed.is_some() {
+                *baseline = committed;
+            }
+            return Ok(published);
         }
         let previous = baseline.as_ref();
         let current = if affects_tasks(source, is_task, previous) {
@@ -77,26 +84,38 @@ impl EventBus {
     /// share: the baseline is the store's row, and the projection's events
     /// commit with its replacement ([`intent_store::Store::commit_task_projection`]).
     /// A replacement that loses to another process's reads the new baseline
-    /// and diffs again; the note event itself is published once.
+    /// and diffs again; the note event itself is published once. Returns the
+    /// note event and the snapshot this call committed, if any.
+    ///
+    /// `seen`: this process saw the shared baseline (it seeded or read it
+    /// before a write). Until then it diffs against no baseline, so it
+    /// publishes every task, as when a pre-mutation capture failed: a seed
+    /// it could not store may have been stored by another process after
+    /// this process's write, and a diff against that would publish nothing
+    /// for the write.
     async fn publish_shared_projection(
         &self,
         source: &NewEvent,
         mut event: NewEvent,
         is_task: bool,
-    ) -> Result<Event> {
+        seen: bool,
+    ) -> Result<(Event, Option<TaskListResult>)> {
         let workspace = &source.workspace_id;
         let mut published = None;
+        let mut committed = None;
+        let mut settled = false;
         for _ in 0..SHARED_PROJECTION_ATTEMPTS {
             let shared = match boxed_await(|| self.store.task_projection_baseline(workspace)).await
             {
                 Ok(shared) => shared,
                 Err(error) => {
                     tracing::warn!(%error, "task event baseline unavailable");
+                    settled = true;
                     break;
                 }
             };
-            let previous = shared.as_ref().map(|s| &s.snapshot);
-            let current = if affects_tasks(source, is_task, previous) {
+            let stored = shared.as_ref().map(|s| &s.snapshot);
+            let current = if affects_tasks(source, is_task, stored) {
                 self.current_tasks(source).await
             } else {
                 None
@@ -107,16 +126,20 @@ impl EventBus {
                 }
                 published = Some(boxed_await(|| self.publish_raw(&event)).await?);
             }
-            let Some(current) = current else { break };
+            let Some(current) = current else {
+                settled = true;
+                break;
+            };
+            let previous = if seen { stored } else { None };
             let stamp = self.append_stamp().await?;
             let projections: Vec<_> = projection_events(source, previous, &current)
                 .into_iter()
                 .map(|projection| stamp.stamped(projection))
                 .collect();
-            // Nothing changed since the last projection: no row to replace.
-            if projections.is_empty() && shared.is_some() {
-                break;
-            }
+            // Swap even with no events: the version must move, or a projection
+            // another process read before this one could still swap the old
+            // version and land its older state after this read.
+            self.projection_commit_parked().await;
             match boxed_await(|| {
                 self.store.commit_task_projection(
                     workspace,
@@ -128,18 +151,40 @@ impl EventBus {
             })
             .await
             {
-                Ok(true) => break,
+                Ok(true) => {
+                    committed = Some(current);
+                    settled = true;
+                    break;
+                }
                 Ok(false) => {}
+                // The workspace is gone: nothing to project.
+                Err(Error::NotFound(_)) => {
+                    settled = true;
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "task event projection not stored");
+                    settled = true;
                     break;
                 }
             }
         }
-        match published {
-            Some(published) => Ok(published),
-            None => boxed_await(|| self.publish_raw(&event)).await,
+        if !settled {
+            // Every round lost to another process's projection. Each of those
+            // carries the state up to its own read, which may precede this
+            // write's commit; the next projection of the workspace diffs
+            // against the latest stored one and carries this write's change.
+            tracing::warn!(
+                workspace_id = %workspace,
+                attempts = SHARED_PROJECTION_ATTEMPTS,
+                "task event projection gave up after losing every baseline swap"
+            );
         }
+        let published = match published {
+            Some(published) => published,
+            None => boxed_await(|| self.publish_raw(&event)).await?,
+        };
+        Ok((published, committed))
     }
 
     async fn current_tasks(&self, source: &NewEvent) -> Option<TaskListResult> {
@@ -155,7 +200,7 @@ impl EventBus {
 
 /// How many times a projection re-reads the shared baseline after another
 /// process replaced it first. Each lost round means another projection of
-/// the workspace committed, which already carries the state up to its read.
+/// the workspace committed in between.
 const SHARED_PROJECTION_ATTEMPTS: usize = 8;
 
 /// Whether `source` can change the workspace's task projection.

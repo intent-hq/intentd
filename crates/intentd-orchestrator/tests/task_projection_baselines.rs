@@ -19,6 +19,7 @@ use intent_services::test_support::fixtures::{note, workspace};
 use intent_services::Services;
 use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId};
 use intent_store::{OrchestratorOnly, Store};
+use intentd_test_support::PausePoint;
 
 async fn pool() -> Option<PgPool> {
     let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
@@ -154,6 +155,131 @@ async fn the_last_projection_in_the_log_is_the_committed_task_state() {
         Some(serde_json::to_value(&current.stats).unwrap()),
         "the log's last task statistics are the committed ones"
     );
+    bus_a.shutdown().await.unwrap();
+    bus_b.shutdown().await.unwrap();
+}
+
+/// Two processes' stores of one fresh tenant, seeded with a workspace whose
+/// spec links one not-started task.
+async fn seeded(pool: &PgPool, prefix: &str) -> (Store, Store, WorkspaceId, NoteId) {
+    let tenant = format!(
+        "{prefix}-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let (store_a, store_b) = (
+        open(pool, &tenant, "process-a").await,
+        open(pool, &tenant, "process-b").await,
+    );
+    let ws = WorkspaceId::from("projection-race");
+    store_a.insert_workspace(&workspace(&ws)).await.unwrap();
+    store_a
+        .insert_note(&note(&ws, "spec", "[Task](intent://local/task/task)"))
+        .await
+        .unwrap();
+    let task = NoteId::from("task");
+    let mut row = note(&ws, task.as_str(), "body");
+    row.parent_id = Some(NoteId::from("spec"));
+    row.metadata.task = Some(TaskMetadata {
+        status: TaskStatus::NotStarted,
+        ..Default::default()
+    });
+    store_a.insert_note(&row).await.unwrap();
+    (store_a, store_b, ws, task)
+}
+
+/// Process A's write commits `a_status` and its projection parks right
+/// before the baseline swap; process B then writes `b_status` and projects.
+/// Returns A's bus, B's services and bus, and the park, after A finished.
+async fn race_parked_projection(
+    store_a: &Store,
+    store_b: Store,
+    ws: &WorkspaceId,
+    task: &NoteId,
+    a_status: &'static str,
+    b_status: &'static str,
+) -> (EventBus, Services, EventBus, std::sync::Arc<PausePoint>) {
+    let park = PausePoint::new("task projection baseline swap");
+    let bus_a = EventBus::new(store_a.clone()).with_projection_commit_park_for_test(park.clone());
+    let a = Services::new_isolated(store_a.clone()).with_event_bus(bus_a.clone());
+    let (b, bus_b) = process(store_b);
+    let mut write = tokio::spawn({
+        let (ws, task) = (ws.clone(), task.clone());
+        async move { set_status(&a, &ws, &task, a_status).await }
+    });
+    assert!(park.reached(&mut write).await.is_none());
+    set_status(&b, ws, task, b_status).await;
+    park.open();
+    write.await.expect("A's write");
+    (bus_a, b, bus_b, park)
+}
+
+/// The log's last projection of `task` and the statistics are the committed
+/// state (a task never projected must not be in the log at all).
+async fn assert_log_is_committed(
+    store: &Store,
+    services: &Services,
+    ws: &WorkspaceId,
+    task: &NoteId,
+) {
+    let current = with_caller(Caller::Daemon, services.task_list(ws.clone(), None))
+        .await
+        .expect("task.list");
+    let committed = current.tasks.iter().find(|t| t.id == *task).unwrap();
+    let (row, stats) = last_projection(store, ws, task).await;
+    if let Some(row) = row {
+        assert_eq!(
+            row,
+            serde_json::to_value(committed).unwrap(),
+            "the log's last task:updated row of the task is its committed state"
+        );
+    }
+    if let Some(stats) = stats {
+        assert_eq!(
+            stats,
+            serde_json::to_value(&current.stats).unwrap(),
+            "the log's last task statistics are the committed ones"
+        );
+    }
+}
+
+/// A projection whose baseline swap loses to another process's re-reads the
+/// new baseline and swaps again, instead of committing its older read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_projection_that_loses_the_baseline_swap_diffs_again() {
+    let Some(pool) = pool().await else { return };
+    let (store_a, store_b, ws, task) = seeded(&pool, "task-projection-lost").await;
+    let (bus_a, b, bus_b, park) =
+        race_parked_projection(&store_a, store_b, &ws, &task, "in_progress", "complete").await;
+    assert_eq!(
+        park.arrivals(),
+        2,
+        "A's swap lost to B's, so A re-read the baseline and swapped again"
+    );
+    let committed = with_caller(Caller::Daemon, b.task_list(ws.clone(), None))
+        .await
+        .unwrap();
+    assert_eq!(committed.tasks[0].status, TaskStatus::Complete);
+    assert_log_is_committed(&store_a, &b, &ws, &task).await;
+    bus_a.shutdown().await.unwrap();
+    bus_b.shutdown().await.unwrap();
+}
+
+/// A write that leaves the tasks as the stored baseline still moves its
+/// version: B puts the task back to not started while A's projection of
+/// "in progress" is pending, so A's swap must lose, or A's older state
+/// would land last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unchanged_projection_still_invalidates_an_older_pending_one() {
+    let Some(pool) = pool().await else { return };
+    let (store_a, store_b, ws, task) = seeded(&pool, "task-projection-aba").await;
+    let (bus_a, b, bus_b, park) =
+        race_parked_projection(&store_a, store_b, &ws, &task, "in_progress", "not_started").await;
+    assert_eq!(park.arrivals(), 2, "A's stale swap lost and was redone");
+    let committed = with_caller(Caller::Daemon, b.task_list(ws.clone(), None))
+        .await
+        .unwrap();
+    assert_eq!(committed.tasks[0].status, TaskStatus::NotStarted);
+    assert_log_is_committed(&store_a, &b, &ws, &task).await;
     bus_a.shutdown().await.unwrap();
     bus_b.shutdown().await.unwrap();
 }

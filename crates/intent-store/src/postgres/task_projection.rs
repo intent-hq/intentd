@@ -61,7 +61,7 @@ impl PgStore {
         let mut tx = self.begin_write().await?;
         let replaced = match expected_version {
             // The workspace must still exist: a projection of a deleted
-            // workspace stores nothing.
+            // workspace stores nothing (`NotFound` below).
             None => sqlx::query(
                 "INSERT INTO task_projection_baseline \
                      (tenant_id, workspace_id, version, snapshot_json) \
@@ -87,7 +87,18 @@ impl PgStore {
         .map_err(db)?
         .rows_affected();
         if replaced == 0 {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM workspace WHERE tenant_id = $1 AND id = $2)",
+            )
+            .bind(self.tenant())
+            .bind(workspace_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
             tx.rollback().await.map_err(db)?;
+            if !exists {
+                return Err(Error::NotFound(format!("workspace {workspace_id}")));
+            }
             return Ok(false);
         }
         if events.is_empty() {
@@ -117,5 +128,10 @@ impl PgStore {
         )
         .await
         .map(|_| ())
+        .or_else(|e| match e {
+            // A note of a workspace that is gone: its write fails on its own.
+            Error::NotFound(_) => Ok(()),
+            e => Err(e),
+        })
     }
 }

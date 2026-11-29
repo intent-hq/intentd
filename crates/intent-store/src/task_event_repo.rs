@@ -118,8 +118,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// `Error::InvalidInput` on `SQLite` (its baseline is in memory); otherwise
-    /// a write error. Nothing is written or handed off on an error.
+    /// `Error::NotFound` when the workspace is gone; `Error::InvalidInput` on
+    /// `SQLite` (its baseline is in memory); otherwise a write error. Nothing
+    /// is written or handed off on an error.
     #[cfg_attr(
         not(feature = "postgres"),
         expect(

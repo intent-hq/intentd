@@ -150,6 +150,10 @@ pub struct EventBus {
     /// Events of a machine's hidden home records, for the machine's relay
     /// to its backend only: never stored, never broadcast to subscribers.
     home_tap: broadcast::Sender<Arc<Event>>,
+    /// Test seam: parks a shared-store task projection right before its
+    /// baseline compare-and-swap (`task_push`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    projection_commit_park: Arc<std::sync::OnceLock<Arc<intentd_test_support::PausePoint>>>,
 }
 
 impl EventBus {
@@ -185,6 +189,29 @@ impl EventBus {
             attribution_names: Arc::default(),
             task_event_baselines,
             home_tap: broadcast::channel(HOME_TAP_CAPACITY).0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            projection_commit_park: Arc::default(),
+        }
+    }
+
+    /// Test seam: park every shared-store task projection of this bus right
+    /// before its baseline compare-and-swap, each attempt an arrival.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_projection_commit_park_for_test(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        let _ = self.projection_commit_park.set(park);
+        self
+    }
+
+    /// Wait at the projection commit park, when a test set one.
+    pub(super) async fn projection_commit_parked(&self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(park) = self.projection_commit_park.get() {
+            park.pause().await;
         }
     }
 

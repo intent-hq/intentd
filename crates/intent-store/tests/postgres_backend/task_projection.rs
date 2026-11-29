@@ -164,10 +164,30 @@ async fn the_baseline_goes_with_its_workspace() {
         .commit_task_projection(&ws, None, &snapshot(1), &[], none.clone())
         .await
         .unwrap());
+    let version = store
+        .task_projection_baseline(&ws)
+        .await
+        .unwrap()
+        .unwrap()
+        .version;
     store.delete_workspace(&ws).await.unwrap();
     assert_eq!(store.task_projection_baseline(&ws).await.unwrap(), None);
-    assert!(!store
-        .commit_task_projection(&ws, None, &snapshot(1), &[], none)
-        .await
-        .unwrap());
+    // Neither a first baseline nor a swap of the old one stores anything,
+    // and both say the workspace is gone rather than "retry".
+    for expected in [None, Some(version)] {
+        let result = store
+            .commit_task_projection(
+                &ws,
+                expected,
+                &snapshot(1),
+                &[projection(&ws)],
+                none.clone(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(intent_store::Error::NotFound(_))),
+            "{expected:?}: {result:?}"
+        );
+    }
+    assert_eq!(store.task_projection_baseline(&ws).await.unwrap(), None);
 }
