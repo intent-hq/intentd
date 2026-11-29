@@ -511,6 +511,7 @@ pub(crate) async fn run(
     let mut guard = GroupGuard { pid: child.id() };
     let stdin_bytes = req.stdin.clone().unwrap_or_default();
     if let Some(mut stdin) = child.stdin.take() {
+        // caller-binding: allow — child pipe I/O only; never reaches a capability gate
         tokio::spawn(async move {
             let _ = stdin.write_all(stdin_bytes.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -520,10 +521,12 @@ pub(crate) async fn run(
     let out = child
         .stdout
         .take()
+        // caller-binding: allow — child pipe I/O only; never reaches a capability gate
         .map(|s| tokio::spawn(read_capped(s, keep)));
     let err = child
         .stderr
         .take()
+        // caller-binding: allow — child pipe I/O only; never reaches a capability gate
         .map(|s| tokio::spawn(read_capped(s, keep)));
     let deadline = tokio::time::sleep(Duration::from_millis(req.timeout_ms));
     tokio::pin!(deadline);
