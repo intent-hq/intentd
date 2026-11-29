@@ -91,13 +91,13 @@ mod at {
         dir: &impl AsFd,
         name: &OsStr,
         flags: OFlag,
-        mode: u32,
+        mode: Mode,
     ) -> Io<std::fs::File> {
         let fd = openat(
             dir,
             name,
             flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(mode.try_into().unwrap_or(0o600)),
+            mode,
         )
         .map_err(io)?;
         Ok(std::fs::File::from(fd))
@@ -351,7 +351,7 @@ pub(crate) fn read(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
         &dir,
         name,
         nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK,
-        0,
+        nix::sys::stat::Mode::empty(),
     )
     .map_err(|e| io_error(&e))?;
     let meta = file.metadata().map_err(|e| io_error(&e))?;
@@ -419,7 +419,7 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
                 &dir,
                 name,
                 OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-                0o644,
+                nix::sys::stat::Mode::from_bits_truncate(0o644),
             )
             .map_err(|e| io_error(&e))?;
             f.write_all(&content).map_err(|e| io_error(&e))?;
@@ -429,7 +429,7 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
                 &dir,
                 name,
                 OFlag::O_WRONLY | OFlag::O_APPEND | OFlag::O_CREAT,
-                0o644,
+                nix::sys::stat::Mode::from_bits_truncate(0o644),
             )
             .map_err(|e| io_error(&e))?;
             f.write_all(&content).map_err(|e| io_error(&e))?;
@@ -444,7 +444,7 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
                     &dir,
                     &tmp,
                     OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-                    0o644,
+                    nix::sys::stat::Mode::from_bits_truncate(0o644),
                 )?;
                 f.write_all(&content)?;
                 f.sync_all()?;
