@@ -1039,16 +1039,19 @@ DeepSeek Harness (DSH) is DeepSeek's open-source coding agent. It is an opt-in p
 enable it in **Settings → Providers** (`/settings?tab=providers#providers`). DSH itself
 is a developer preview from DeepSeek, and new DSH versions can change how it behaves.
 It needs the `dsh` CLI on the daemon host (`npm i -g @deepseek-ai/dsh`, Node.js 24.9 or
-later) and a DeepSeek API key. Add the key as a profile: on the DeepSeek Harness row
-in **Providers**, choose **Add API key** and paste a key from the DeepSeek Platform (API
-keys), then pick that profile for agents. A key profile runs in a DSH folder of its own
-on the machine that runs the agent (`~/.intent/dsh-api-key/`), because a key saved in
-DSH's own folder would otherwise win; your own `~/.dsh` is not used or changed. DSH can
-also use `DEEPSEEK_API_KEY` from the daemon's environment or `~/.dsh/.env`, or a key
-saved in `dsh web` under **Settings → Models**. A DeepSeek account sign-in is not used,
-and onboarding does not offer DSH. A custom path in **Providers** must point to the
-`dsh` executable. Older versions of the app may not list DSH, or may offer only the
-**Advanced** profile editor: set `DEEPSEEK_API_KEY` there.
+later) and a DeepSeek API key from the DeepSeek Platform (API keys). On the DeepSeek
+Harness row in **Providers**, **Set API key** saves the key on DSH's Default
+configuration, so agents that pick DeepSeek Harness without a profile sign in with it;
+it runs your own `~/.dsh`, where a key saved with `dsh web` takes priority. **Add
+profile** saves a key as a separate profile that runs in a DSH folder of its own on the
+machine that runs the agent (`~/.intent/dsh-api-key/`), so only that key is used and
+your own `~/.dsh` is not used or changed. **Environment variables** edits the Default
+configuration's raw overrides. DSH can also use `DEEPSEEK_API_KEY` from the daemon's
+environment or `~/.dsh/.env`, or a key saved in `dsh web` under **Settings → Models**.
+A DeepSeek account sign-in is not used, and onboarding does not offer DSH. A custom path
+in **Providers** must point to the `dsh` executable. Older versions of the app may not
+list DSH, may call **Add profile** "Add API key", or may lack **Set API key**: set
+`DEEPSEEK_API_KEY` under **Environment variables** instead.
 
 Intent turns off DSH's session-log upload and telemetry for the agents it starts, and
 DSH's own subagent tools; model requests still go to the model service you chose.
