@@ -1592,6 +1592,24 @@ CREATE TABLE IF NOT EXISTS task_agent_link (
     PRIMARY KEY (tenant_id, workspace_id, note_id, task_key)
 );
 
+-- Postgres only (orchestrator mode): a workspace's last published task
+-- projection, shared by every process of the tenant. A note write's event
+-- publishes a `task:updated` / `workspace:task-stats-changed` diff against
+-- it; the diff's events are appended in the transaction that replaces the
+-- row, as a compare-and-swap on `version`. So each projection diffs
+-- against the one before it in seq order, whichever process published it,
+-- and a projection read before another process's newer one cannot land
+-- after it. SQLite (one process) keeps the baseline in memory. Goes with
+-- the workspace row (cascade).
+CREATE TABLE IF NOT EXISTS task_projection_baseline (
+    tenant_id text NOT NULL,
+    workspace_id text NOT NULL,
+    version bigint NOT NULL,
+    -- The projection as `task.list` returns it (`TaskListResult` JSON).
+    snapshot_json text NOT NULL,
+    PRIMARY KEY (tenant_id, workspace_id)
+);
+
 -- Tenant secrets (orchestrator mode). The desktop keeps its secrets in the
 -- file store (`intent_core::FileSecretStore`); an orchestrator stores each
 -- tenant's secrets here, so they follow the tenant to the process that
@@ -2166,6 +2184,7 @@ ALTER TABLE remote_agent DROP CONSTRAINT IF EXISTS remote_agent_agent_id_fkey, A
 ALTER TABLE review_context_enrollment DROP CONSTRAINT IF EXISTS review_context_enrollment_workspace_id_fkey, ADD CONSTRAINT review_context_enrollment_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE review_context_enrollment DROP CONSTRAINT IF EXISTS review_context_enrollment_agent_id_fkey, ADD CONSTRAINT review_context_enrollment_agent_id_fkey FOREIGN KEY (tenant_id, agent_id) REFERENCES agent_session (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE task_agent_link DROP CONSTRAINT IF EXISTS task_agent_link_workspace_id_fkey, ADD CONSTRAINT task_agent_link_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;
+ALTER TABLE task_projection_baseline DROP CONSTRAINT IF EXISTS task_projection_baseline_workspace_id_fkey, ADD CONSTRAINT task_projection_baseline_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE tracked_changes DROP CONSTRAINT IF EXISTS tracked_changes_workspace_id_fkey, ADD CONSTRAINT tracked_changes_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE workspace_context_item DROP CONSTRAINT IF EXISTS workspace_context_item_workspace_id_fkey, ADD CONSTRAINT workspace_context_item_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;
 ALTER TABLE workspace_discussion_conversation DROP CONSTRAINT IF EXISTS workspace_discussion_conversation_workspace_id_fkey, ADD CONSTRAINT workspace_discussion_conversation_workspace_id_fkey FOREIGN KEY (tenant_id, workspace_id) REFERENCES workspace (tenant_id, id) ON DELETE CASCADE;

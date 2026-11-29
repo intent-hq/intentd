@@ -815,7 +815,10 @@ impl PgStore {
     }
 
     /// Same contract as `SqliteStore::prepare_task_events`: capture the
-    /// workspace's first task baseline before a mutation.
+    /// workspace's first task baseline before a mutation. Projections diff
+    /// against the shared row (`task_projection`), so that is what is
+    /// seeded, once by whichever process writes first; this process's
+    /// in-memory baseline only records that the row exists.
     pub(super) async fn prepare_task_events(&self, workspace_id: &WorkspaceId) {
         if !self.task_events_enabled.load(Ordering::Acquire) {
             return;
@@ -824,9 +827,27 @@ impl PgStore {
         if baseline.is_some() {
             return;
         }
-        match Box::pin(self.list_workspace_tasks(workspace_id, None)).await {
-            Ok(snapshot) => *baseline = Some(snapshot),
-            Err(error) => tracing::warn!(%workspace_id, %error, "task event baseline unavailable"),
+        match Box::pin(self.task_projection_baseline(workspace_id)).await {
+            Ok(Some(shared)) => {
+                *baseline = Some(shared.snapshot);
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%workspace_id, %error, "task event baseline unavailable");
+                return;
+            }
+        }
+        let snapshot = match Box::pin(self.list_workspace_tasks(workspace_id, None)).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(%workspace_id, %error, "task event baseline unavailable");
+                return;
+            }
+        };
+        match Box::pin(self.seed_task_projection_baseline(workspace_id, &snapshot)).await {
+            Ok(()) => *baseline = Some(snapshot),
+            Err(error) => tracing::warn!(%workspace_id, %error, "task event baseline not stored"),
         }
     }
 

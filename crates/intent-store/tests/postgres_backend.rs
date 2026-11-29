@@ -102,6 +102,8 @@ mod scripts;
 mod self_fence;
 #[path = "postgres_backend/settings.rs"]
 mod settings;
+#[path = "postgres_backend/task_projection.rs"]
+mod task_projection;
 #[path = "postgres_backend/tenant_config.rs"]
 mod tenant_config;
 #[path = "postgres_backend/tenant_lease.rs"]
