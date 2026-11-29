@@ -6732,7 +6732,7 @@ impl Services {
     /// machine (one that sets an account folder is
     /// `profile-not-remote-compatible`), then a machine that runs the
     /// platform, offers the provider and `model` and has capacity.
-    async fn admit_remote_agent(
+    pub(crate) async fn admit_remote_agent(
         &self,
         workspace_id: &WorkspaceId,
         provider: &str,
@@ -7766,7 +7766,7 @@ impl Services {
     /// failover switch is: one system row with `provider_auto_selected`
     /// metadata and the standard `agent:message` event. Best-effort: the
     /// agent already runs on the picked profile.
-    async fn persist_auto_selected_notice(
+    pub(crate) async fn persist_auto_selected_notice(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,

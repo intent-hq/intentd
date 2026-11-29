@@ -91,6 +91,7 @@ pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard}
 mod node_invite_ops;
 mod plain_folder;
 mod remote_machine_ops;
+mod import_placement;
 pub use remote_machine_ops::homes_unsupported;
 mod remote_skills;
 mod retire;
@@ -2515,7 +2516,13 @@ impl Services {
         if self.may_spawn_provider_locally() {
             return Ok(());
         }
-        let session = self.store.get_agent_session_summary(agent_id).await?;
+        let mut session = self.store.get_agent_session_summary(agent_id).await?;
+        // A transferred agent that found no runner at import tries again.
+        if import_placement::placement_pending(session.metadata.as_ref()) {
+            self.place_imported_agent(&session.workspace_id, agent_id)
+                .await?;
+            session = self.store.get_agent_session_summary(agent_id).await?;
+        }
         if intent_core::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref())
             .is_none()
         {

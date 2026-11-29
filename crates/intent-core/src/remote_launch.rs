@@ -123,6 +123,13 @@ pub const FINAL_STOP_BOUND: std::time::Duration = std::time::Duration::from_secs
 /// lease an agent runs under is the remote-agent record's.
 pub const REMOTE_PLACEMENT_METADATA_KEY: &str = "remotePlacement";
 
+/// Session `metadata` key of an agent that a workspace import brought in and
+/// that still needs a runner from this daemon's ordered machine list
+/// (nodes.md "Workspace homes" → "Imported workspaces"). Its value is the
+/// string `"1"`. Written by the import only; removed once the agent is
+/// placed or chosen to run here.
+pub const IMPORT_PLACEMENT_PENDING_METADATA_KEY: &str = "importPlacementPending";
+
 /// `effectiveIsolation` of a remote agent: `pending` until the node has its
 /// isolated checkout ready, then `isolated`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
