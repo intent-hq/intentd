@@ -271,20 +271,28 @@ impl Services {
         &self,
         app_id: &str,
     ) -> Result<BTreeMap<String, zeroize::Zeroizing<String>>> {
+        // The sweep takes `secret_ops` itself: run it first. Then hold the
+        // lock over the name selection, the store read and the cache update,
+        // so a delete in between cannot be undone by a stale read.
+        self.app_secret_sweep_once().await;
+        let _ops = self.apps.secret_ops.lock().await;
         let mut values = self.app_memory_secret_values(app_id);
-        let missing: Vec<String> = self
-            .app_persisted_names(app_id)
+        let persisted: Vec<String> = self
+            .store
+            .app_secret_index_list()
             .await?
+            .into_iter()
+            .filter(|(a, _)| a == app_id)
+            .map(|(_, n)| n)
+            .collect();
+        let missing: Vec<String> = persisted
             .into_iter()
             .filter(|n| !values.contains_key(n))
             .collect();
         if missing.is_empty() {
             return Ok(values);
         }
-        {
-            let _ops = self.apps.secret_ops.lock().await;
-            self.retry_pending_deletes().await;
-        }
+        self.retry_pending_deletes().await;
         let store = self.apps.secret_store();
         let app = app_id.to_owned();
         let names = missing.clone();
@@ -367,17 +375,32 @@ impl Services {
     /// (§5.60 "Deletes that cannot finish"): mark first, then delete, and
     /// remove the row only after the store confirms. The caller holds
     /// `secret_ops`.
-    async fn mark_and_delete(&self, items: Vec<(String, String)>) {
+    ///
+    /// Fail-closed: when a marker cannot be written the store delete is
+    /// still tried, and if that does not finish either the call fails
+    /// (neither a durable marker nor a confirmed delete exists).
+    async fn mark_and_delete(&self, items: Vec<(String, String)>) -> Result<()> {
+        let mut unmarked: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut mark_error = None;
         for (app, name) in &items {
             if let Err(e) = self.store.app_secret_index_mark_pending(app, name).await {
                 tracing::warn!(app_id = %app, error = %e, "app secret delete marker failed");
+                unmarked.insert((app.clone(), name.clone()));
+                mark_error = Some(e);
             }
         }
         for ((app, name), ok) in self.store_delete(items).await {
             if ok {
-                let _ = self.store.app_secret_index_delete(&app, Some(&name)).await;
+                self.store
+                    .app_secret_index_delete(&app, Some(&name))
+                    .await?;
+            } else if unmarked.contains(&(app, name)) {
+                return Err(mark_error.take().unwrap_or_else(|| {
+                    Error::Internal("app secret delete could not be recorded".into())
+                }));
             }
         }
+        Ok(())
     }
 
     /// Retry every pending delete. The caller holds `secret_ops`.
@@ -399,7 +422,16 @@ impl Services {
     /// pending-delete marker. Publishes `app:secrets-changed` for the
     /// dropped names and returns how many were dropped (a name already
     /// marked counts as dropped).
-    pub(crate) async fn app_drop_secrets(&self, app_id: &str, keep: Option<&[String]>) -> usize {
+    ///
+    /// # Errors
+    ///
+    /// A delete that the store did not finish and that could not be
+    /// recorded as pending (the memory copy is gone either way).
+    pub(crate) async fn app_drop_secrets(
+        &self,
+        app_id: &str,
+        keep: Option<&[String]>,
+    ) -> Result<usize> {
         let keep_it = |n: &String| keep.is_some_and(|k| k.contains(n));
         // The sweep takes `secret_ops` itself: run it before holding it.
         self.app_secret_sweep_once().await;
@@ -439,14 +471,14 @@ impl Services {
             .filter(|n| dropped.contains(*n))
             .map(|n| (app_id.to_owned(), n.clone()))
             .collect();
-        self.mark_and_delete(in_store).await;
+        let deleted = self.mark_and_delete(in_store).await;
         if !dropped.is_empty() {
             self.publish_app_transient(
                 intent_core::events::APP_SECRETS_CHANGED,
                 json!({ "appId": app_id, "names": dropped }),
             );
         }
-        dropped.len()
+        deleted.map(|()| dropped.len())
     }
 
     /// Once per daemon: retry pending deletes, then delete credential store
@@ -483,7 +515,9 @@ impl Services {
                         stale.insert((app, name));
                     }
                 }
-                self.mark_and_delete(stale.into_iter().collect()).await;
+                if let Err(e) = self.mark_and_delete(stale.into_iter().collect()).await {
+                    tracing::warn!(error = %e, "app secret sweep could not finish a delete");
+                }
             })
             .await;
     }
@@ -1213,7 +1247,7 @@ impl Services {
             ),
             None => None,
         };
-        let forgotten = self.app_drop_secrets(&app_id, keep.as_deref()).await;
+        let forgotten = self.app_drop_secrets(&app_id, keep.as_deref()).await?;
         self.app_audit(
             &app_id,
             None,

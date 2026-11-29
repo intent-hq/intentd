@@ -1150,7 +1150,7 @@ async fn a_delete_the_store_cannot_finish_leaves_a_pending_marker() {
         1
     );
     fake.unavailable.store(false, Ordering::SeqCst);
-    f.svc.app_drop_secrets("other-app", None).await;
+    f.svc.app_drop_secrets("other-app", None).await.unwrap();
     assert!(f
         .svc
         .store

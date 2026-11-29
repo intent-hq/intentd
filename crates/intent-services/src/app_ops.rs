@@ -1168,7 +1168,7 @@ impl Services {
             // A new hash clears every grant of the old one: the session (and
             // with it the path grants, prompts and secret requests) ended
             // above; the provided secret values go too.
-            self.app_drop_secrets(&record.id, None).await;
+            self.app_drop_secrets(&record.id, None).await?;
             self.app_audit(
                 &record.id,
                 None,
@@ -1201,7 +1201,7 @@ impl Services {
         // Delete the credential store items first: their names come from
         // the index rows that `delete_app` removes.
         if self.load_app(&app_id).await?.is_some() {
-            self.app_drop_secrets(&app_id, None).await;
+            self.app_drop_secrets(&app_id, None).await?;
         }
         let removed = self.store.delete_app(&app_id).await?;
         if !removed {
@@ -1327,7 +1327,7 @@ impl Services {
             self.flush_app_notices();
         }
         // A new approval that removes a secret name drops its value.
-        self.app_drop_secrets(&record.id, Some(&kept_names)).await;
+        self.app_drop_secrets(&record.id, Some(&kept_names)).await?;
         tracing::info!(app_id = %record.id, bundle_hash = %record.bundle_hash, "app approved");
         self.app_audit(
             &record.id,
@@ -1361,7 +1361,7 @@ impl Services {
         record.approval.status = "revoked".into();
         record.updated_at = now_iso();
         self.save_app(&record).await?;
-        self.app_drop_secrets(&record.id, None).await;
+        self.app_drop_secrets(&record.id, None).await?;
         tracing::info!(app_id = %record.id, "app approval revoked");
         self.app_audit(&record.id, None, "revoke", "ok", None, "", None)
             .await;
