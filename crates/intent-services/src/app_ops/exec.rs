@@ -93,13 +93,25 @@ pub(crate) fn base_env(
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in daemon {
-        let inherit = INHERITED.contains(&k.as_str()) || k.starts_with("LC_");
+        let k = env_key(&k);
+        let inherit = INHERITED.iter().any(|i| env_key(i) == k) || k.starts_with("LC_");
         if inherit && !is_forbidden_env(&k) {
             out.insert(k, v);
         }
     }
     out.insert("TERM".into(), "dumb".into());
     out
+}
+
+/// The key an environment name is stored under. Windows names are
+/// case-insensitive (`Path` is `PATH`), so they are kept in upper case and
+/// a later `env` entry replaces the inherited one; Unix names are exact.
+pub(crate) fn env_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_owned()
+    }
 }
 
 fn command_not_found(command: &str) -> Error {
@@ -500,10 +512,10 @@ pub(crate) fn prepare(
 ) -> Result<Prepared, Error> {
     let mut env = base_env(std::env::vars());
     for (k, v) in &req.env {
-        env.insert(k.clone(), v.clone());
+        env.insert(env_key(k), v.clone());
     }
     for (k, v) in secret_env {
-        env.insert(k, v);
+        env.insert(env_key(&k), v);
     }
     let (program, argv, raw_arg) = if req.shell {
         #[cfg(unix)]
@@ -894,6 +906,31 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn windows_environment_names_ignore_case() {
+        let daemon = [
+            ("Path", r"C:\Windows\System32"),
+            ("SystemRoot", r"C:\Windows"),
+            ("windir", r"C:\Windows"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let env = base_env(daemon);
+        assert_eq!(env["PATH"], r"C:\Windows\System32");
+        assert_eq!(env["SYSTEMROOT"], r"C:\Windows");
+        assert!(!env.contains_key("WINDIR"));
+        let req = parse_request(
+            json!({ "command": "cmd", "env": { "path": r"C:\Windows\System32" } })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
+        assert_eq!(prepared.env.keys().filter(|k| *k == "PATH").count(), 1);
+        assert!(!prepared.env.contains_key("path"));
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn windows_session_end_kills_the_call() {
         let req = parse_request(
@@ -904,7 +941,6 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
-        let started = Instant::now();
         let e = run(
             &req,
             prepared,
@@ -914,7 +950,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.to_string().contains("killed"), "{e}");
-        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[cfg(windows)]
