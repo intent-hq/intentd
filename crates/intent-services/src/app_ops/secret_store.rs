@@ -3,8 +3,11 @@
 //! [`AppSecretStore`] is the platform-neutral port: one item per
 //! `(appId, name)`. The macOS backend is the Login Keychain (generic
 //! password, service [`SERVICE`], account `<appId>/<name>`, not
-//! synchronizable, never any authentication UI). Every other platform, and
-//! every test build, uses [`MemoryOnly`]: always unavailable, so the caller
+//! synchronizable, never any authentication UI). The Linux backend
+//! (`secret_service`) is the Secret Service on the session bus (default
+//! collection, attributes `{ service, appId, name }`, never unlocks or
+//! prompts). Every other platform, and every test build, uses
+//! [`MemoryOnly`]: always unavailable, so the caller
 //! keeps the value in memory only and answers `persisted: false` (the
 //! documented fallback). Tests use [`FakeStore`]; CI never touches a real
 //! store.
@@ -12,7 +15,7 @@
 use zeroize::Zeroizing;
 
 /// The credential store service of app secrets.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const SERVICE: &str = "dev.intentapp.intentd.app-secrets";
 
 /// The store is missing, locked or refused the call (display only).
@@ -47,10 +50,10 @@ pub(crate) fn split_account(account: &str) -> Option<(String, String)> {
 
 /// No persistent store: every call is unavailable.
 #[cfg_attr(
-    all(target_os = "macos", not(test)),
+    all(any(target_os = "macos", target_os = "linux"), not(test)),
     expect(
         dead_code,
-        reason = "macOS daemons use the Keychain; other platforms use this"
+        reason = "macOS and Linux daemons use their credential store; other platforms use this"
     )
 )]
 pub(crate) struct MemoryOnly;
@@ -70,14 +73,18 @@ impl AppSecretStore for MemoryOnly {
     }
 }
 
-/// The daemon's store: the Login Keychain on macOS (not in test builds),
-/// else [`MemoryOnly`].
+/// The daemon's store: the Login Keychain on macOS and the Secret Service
+/// on Linux (not in test builds), else [`MemoryOnly`].
 pub(crate) fn platform_store() -> std::sync::Arc<dyn AppSecretStore> {
     #[cfg(all(target_os = "macos", not(test)))]
     {
         std::sync::Arc::new(keychain::Keychain)
     }
-    #[cfg(not(all(target_os = "macos", not(test))))]
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        std::sync::Arc::new(secret_service::SecretService::session())
+    }
+    #[cfg(not(all(any(target_os = "macos", target_os = "linux"), not(test))))]
     {
         std::sync::Arc::new(MemoryOnly)
     }
@@ -134,6 +141,9 @@ impl AppSecretStore for FakeStore {
         Ok(self.items().keys().cloned().collect())
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod secret_service;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod keychain {

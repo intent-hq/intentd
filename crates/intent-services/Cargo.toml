@@ -91,6 +91,12 @@ libc = { workspace = true }
 core-foundation = "0.10"
 security-framework-sys = "2.17"
 
+[target."cfg(target_os = \"linux\")".dependencies]
+# App secrets in the Secret Service (PROTOCOL §5.60 "Secret storage"): pure
+# Rust D-Bus, so the musl release builds link no libdbus. zbus 6 needs Rust
+# 1.89, above the workspace rust-version.
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
