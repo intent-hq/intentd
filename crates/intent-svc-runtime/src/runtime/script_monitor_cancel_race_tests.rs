@@ -183,16 +183,6 @@ async fn messages(svc: &Services, agent: &AgentId) -> usize {
         .len()
 }
 
-async fn messages_text(svc: &Services, agent: &AgentId) -> String {
-    let session = svc
-        .store()
-        .get_agent_session_with_transcript(agent)
-        .await
-        .expect("session");
-    let blocks: Vec<_> = session.messages.iter().map(|m| &m.content).collect();
-    serde_json::to_string(&blocks).expect("serialize content blocks")
-}
-
 #[intent_test_macros::daemon_test]
 async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
     for grouped in [false, true] {
@@ -271,8 +261,11 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         let armed = (!grouped).then_some(park.as_ref());
         let observed = messages(&svc, &h.observer).await;
         h.settle(armed).await;
-        assert_eq!(messages(&svc, &parent).await, 1, "one advisory");
-        assert!(messages_text(&svc, &parent).await.contains("Monitor check"));
+        assert_eq!(
+            messages(&svc, &parent).await,
+            0,
+            "a script-monitor-only wait sends no advisory"
+        );
         assert_eq!(h.child_watch_count(&parent, &child).await, 1);
         h.wait_persisted_watches(&parent, 1).await;
         if armed.is_some() {
@@ -299,7 +292,7 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
             h.idle(&child, json!({"agentId": child})).await;
             h.settle(armed).await;
             assert_eq!(h.child_watch_count(&parent, &child).await, 1);
-            assert_eq!(messages(&svc, &parent).await, 1);
+            assert_eq!(messages(&svc, &parent).await, 0);
             // Release both parked deliveries: the cancellation's claim and
             // the sentinel's fence.
             park.release.notify_one();
@@ -325,7 +318,7 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         .expect("cancellation redelivery retires the watch");
         assert_eq!(h.child_watch_count(&parent, &child).await, 0);
         h.wait_persisted_watches(&parent, 0).await;
-        assert_eq!(messages(&svc, &parent).await, 2, "advisory + completion");
+        assert_eq!(messages(&svc, &parent).await, 1, "one completion");
         assert!(svc
             .active_script_monitors_for_agent(&child)
             .await
