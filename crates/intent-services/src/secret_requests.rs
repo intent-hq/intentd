@@ -1095,10 +1095,10 @@ impl Services {
                 resolutions.shift_remove(&oldest);
             }
             Some((
-                vec![(
+                crate::agent_ops::MetadataKeys::default().set_metadata_key(
                     intent_core::SECRET_REQUEST_RESOLUTIONS_KEY,
                     Value::Object(resolutions.clone()),
-                )],
+                ),
                 json!({ "secretRequestResolutions": resolutions }),
             ))
         };

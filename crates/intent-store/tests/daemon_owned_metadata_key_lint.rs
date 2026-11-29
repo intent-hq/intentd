@@ -32,31 +32,37 @@ use intentd_test_support::source_lint::{
 const WRITERS: &[(&str, usize)] = &[
     ("set_agent_session_metadata_key_json", 2),
     ("set_agent_session_metadata_key_json_if_identity", 4),
+    // The keys of a read-modify-write `Store::edit_agent_session_metadata`
+    // (`Services::edit_agent_metadata_announced`'s `MetadataKeys`).
+    ("set_metadata_key", 0),
 ];
 
 /// Keys a single-key writer sets that whole-document writes may still carry.
-const NOT_DAEMON_OWNED: &[(&str, &str)] = &[(
-    "importedSession.handoffPending",
-    "a nested flag of the `importedSession` object that session import \
-     writes with the creation metadata; the protected list holds top-level \
-     keys only, and a stale write can at most repeat the one-time handoff \
-     notice",
-)];
+const NOT_DAEMON_OWNED: &[(&str, &str)] = &[
+    (
+        "importedSession.handoffPending",
+        "a nested flag of the `importedSession` object that session import \
+         writes with the creation metadata; the protected list holds top-level \
+         keys only, and a stale write can at most repeat the one-time handoff \
+         notice",
+    ),
+    (
+        "pendingQuestionsMessageId",
+        "the question marker, which the string-valued writer \
+         (`set_pending_questions_marker_if_unanswered`, out of this lint's \
+         scope) also sets; written here only as its clear, as before",
+    ),
+    (
+        "dismissedQuestionsMessageId",
+        "the dismissal marker, formerly written by the string-valued writer \
+         this lint does not classify; moved into the announced edit unchanged",
+    ),
+];
 
 /// Calls whose key argument is a variable: `(file, variable, calls, keys)`.
 const FORWARDED: &[(&str, &str, usize, &[&str])] = &[
     // The `Store` methods dispatching to the backend.
     ("crates/intent-store/src/agent_repo.rs", "key", 2, &[]),
-    // `persist_proposal_maps` loops over the two proposal maps.
-    (
-        "crates/intent-services/src/agent_ops.rs",
-        "key",
-        1,
-        &[
-            intent_core::PROPOSAL_RESOLUTIONS_KEY,
-            intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
-        ],
-    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

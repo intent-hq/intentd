@@ -257,13 +257,29 @@ pub(crate) fn agent_mutation_event(
 
 /// The metadata write and `agent:updated` data of a rewritten
 /// pending-proposals list.
-fn pending_proposals_write(
-    proposals: &[intent_core::PendingProposal],
-) -> (Vec<(&'static str, Value)>, Value) {
+fn pending_proposals_write(proposals: &[intent_core::PendingProposal]) -> (MetadataKeys, Value) {
     (
-        vec![(intent_core::PENDING_PROPOSALS_KEY, json!(proposals))],
+        MetadataKeys::default()
+            .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(proposals)),
         json!({ "pendingProposals": proposals }),
     )
+}
+
+/// The top-level session metadata keys an announced edit writes
+/// ([`Services::edit_agent_metadata_announced`]), in write order. Each key
+/// goes through [`Self::set_metadata_key`], which
+/// `intent-store/tests/daemon_owned_metadata_key_lint.rs` scans like the
+/// store's single-key writers.
+#[derive(Debug, Default)]
+pub(crate) struct MetadataKeys(Vec<(&'static str, Value)>);
+
+impl MetadataKeys {
+    /// Also set `key` (a top-level key) to `value`.
+    #[must_use]
+    pub(crate) fn set_metadata_key(mut self, key: &'static str, value: Value) -> Self {
+        self.0.push((key, value));
+        self
+    }
 }
 
 pub(crate) fn is_terminal_status(status: AgentStatus) -> bool {
@@ -6052,7 +6068,7 @@ impl Services {
         edit: F,
     ) -> Result<bool>
     where
-        F: Fn(&AgentSession) -> Option<(Vec<(&'static str, Value)>, Value)> + Send + Sync,
+        F: Fn(&AgentSession) -> Option<(MetadataKeys, Value)> + Send + Sync,
     {
         let plan = self.agent_event_plan(workspace_id).await;
         let store_edit = |metadata: Option<&Value>| {
@@ -6071,6 +6087,7 @@ impl Services {
                 };
                 intent_store::MetadataEdit {
                     writes: writes
+                        .0
                         .into_iter()
                         .map(|(key, value)| (key.to_owned(), value))
                         .collect(),
@@ -12124,7 +12141,8 @@ impl Services {
             };
             clears.then(|| {
                 (
-                    vec![(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY, json!(""))],
+                    MetadataKeys::default()
+                        .set_metadata_key(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY, json!("")),
                     json!({ "pendingQuestionsMessageId": "" }),
                 )
             })
@@ -12205,19 +12223,21 @@ impl Services {
             if merged == existing && !reopened {
                 return None;
             }
-            let mut writes = vec![(intent_core::PENDING_PROPOSALS_KEY, json!(merged))];
+            let mut writes = MetadataKeys::default()
+                .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(merged));
             let mut data = json!({ "pendingProposals": merged });
             if reopened {
                 let mut created = session.proposal_created_workspaces();
                 created.retain(|id, _| resolutions.contains_key(id));
-                writes.push((
-                    intent_core::PROPOSAL_RESOLUTIONS_KEY,
-                    Value::Object(resolutions.clone()),
-                ));
-                writes.push((
-                    intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
-                    Value::Object(created.clone()),
-                ));
+                writes = writes
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_RESOLUTIONS_KEY,
+                        Value::Object(resolutions.clone()),
+                    )
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+                        Value::Object(created.clone()),
+                    );
                 data["proposalResolutions"] = Value::Object(resolutions);
                 data["proposalCreatedWorkspaces"] = Value::Object(created);
             }
@@ -12502,10 +12522,10 @@ impl Services {
                         json!(session.pending_questions_message_id().unwrap_or_default());
                 }
                 Some((
-                    vec![(
+                    MetadataKeys::default().set_metadata_key(
                         intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
                         json!(message_id),
-                    )],
+                    ),
                     data,
                 ))
             };
@@ -12940,17 +12960,16 @@ impl Services {
                 "proposalCreatedWorkspaces": created_workspaces,
             });
             Some((
-                vec![
-                    (
+                MetadataKeys::default()
+                    .set_metadata_key(
                         intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
                         Value::Object(created_workspaces),
-                    ),
-                    (
+                    )
+                    .set_metadata_key(
                         intent_core::PROPOSAL_RESOLUTIONS_KEY,
                         Value::Object(resolutions),
-                    ),
-                    (intent_core::PENDING_PROPOSALS_KEY, json!(remaining)),
-                ],
+                    )
+                    .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(remaining)),
                 data,
             ))
         };
