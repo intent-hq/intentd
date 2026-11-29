@@ -4145,14 +4145,20 @@ mod tests {
 
     /// The test names of a nextest override filter that selects only an exact
     /// list of tests: `test(=a) | test(=b)`, optionally scoped as
-    /// `binary_id(=crate) & (…)`. `None` for any other shape, which might
-    /// select tests nobody named.
+    /// `binary_id(=crate) & (…)` or, for one test, `binary_id(=crate) &
+    /// test(=a)`. `None` for any other shape, which might select tests nobody
+    /// named.
     fn exact_override_test_names(filter: &str) -> Option<Vec<&str>> {
         let mut rest = filter.trim();
         if let Some(scoped) = rest.strip_prefix("binary_id(=") {
             let (_, tail) = scoped.split_once(')')?;
             let inner = tail.trim_start().strip_prefix('&')?.trim();
-            rest = inner.strip_prefix('(')?.strip_suffix(')')?.trim();
+            rest = match inner.strip_prefix('(') {
+                Some(group) => group.strip_suffix(')')?.trim(),
+                // `&` binds tighter than `|`, so later terms escape the scope.
+                None if inner.contains('|') => return None,
+                None => inner,
+            };
         }
         rest.split('|')
             .map(|term| {
@@ -4198,6 +4204,7 @@ mod tests {
             "binary_id(=intent-store::postgres_backend)",
             "binary_id(=intent-store::postgres_backend) | binary_id(=intent-app)",
             "binary_id(=intent-services) & (test(=a::b) | test(=c))",
+            "binary_id(=intent-services) & test(=a::b)",
             "binary_id(=intent-svc-runtime-extra)",
         ] {
             assert!(!may_govern_script_ops(outside), "{outside}");
@@ -4209,6 +4216,9 @@ mod tests {
             "binary_id(/intent-store/)",
             "binary_id(=intent-store) & test(/x/)",
             "binary_id(=intent-store) | test(=script_ops::x)",
+            "binary_id(=intent-svc-runtime) & test(=script_ops::x)",
+            "binary_id(=intent-svc-runtime) & (test(=script_ops::x))",
+            "binary_id(=intent-services) & test(=a) | test(=script_ops::x)",
             "binary_id(=)",
             "test(=script_ops::liveness)",
             "package(intent-store)",
@@ -4224,9 +4234,24 @@ mod tests {
             Some(vec!["a::b", "c"])
         );
         assert_eq!(exact_override_test_names("test(=a)"), Some(vec!["a"]));
+        for single in [
+            "binary_id(=intentd-test-support::hanging_fixture) & (test(=hanging_fixture))",
+            "binary_id(=intentd-test-support::hanging_fixture) & test(=hanging_fixture)",
+        ] {
+            assert_eq!(
+                exact_override_test_names(single),
+                Some(vec!["hanging_fixture"]),
+                "{single}"
+            );
+        }
         for broad in [
             "binary_id(=intent-services)",
             "binary_id(=intent-services) | test(=a)",
+            "binary_id(=intent-services) & test(=a) | test(=b)",
+            "binary_id(=intent-services) & test(=a) & test(=b)",
+            "binary_id(=intent-services) & test(/a/)",
+            "binary_id(=intent-services) & not test(=a)",
+            "binary_id(=intent-services) & test(=a))",
             "test(/script_ops::/)",
             "test(=a) | test(/b/)",
             "not test(=a)",
