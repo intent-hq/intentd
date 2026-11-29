@@ -580,6 +580,7 @@ impl BrowserTabOpsExt for Services {
                 .await?;
         }
         let outcome = self.store().upsert_browser_tab(&host, tab).await?;
+        self.park_write_step("browser_tab_upsert").await;
         match &outcome {
             BrowserTabUpsertOutcome::Opened(tab) => {
                 if tab.owner_agent_id.is_some() {

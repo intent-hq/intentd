@@ -11876,6 +11876,7 @@ impl Services {
             .await
         {
             Ok(true) => {
+                self.park_write_step("pending_questions_marker").await;
                 self.publish_agent_mutation_event(
                     workspace_id,
                     agent_id,
@@ -12056,6 +12057,7 @@ impl Services {
             created.retain(|id, _| resolutions.contains_key(id));
             (resolutions, created)
         });
+        self.park_write_step("pending_proposals").await;
         self.persist_pending_proposals_with(workspace_id, agent_id, &merged, cleared)
             .await
     }
@@ -13951,6 +13953,7 @@ impl Services {
         self.store
             .set_attention_request(&workspace_id, &caller, &kind, &reason, &saved_at)
             .await?;
+        self.park_write_step("attention_raise").await;
         // The attention payload rides both the surfacing events and the
         // (always-immediate) parent/watcher wakes below. `parentAgentId` is
         // present only for delegated callers — OMITTED entirely (never
@@ -22137,6 +22140,7 @@ impl Services {
     /// principal read per publish, see
     /// [`crate::principal_ops::MessageAuthorResolver::attach_queue`]).
     async fn publish_queue_event(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) {
+        self.park_write_step("queue_publish").await;
         let _gate = self.agent_queue_publish_gate.lock().await;
         let mut queue = self.queue_snapshot(agent_id);
         crate::principal_ops::MessageAuthorResolver::new(self, workspace_id)

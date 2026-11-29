@@ -1098,6 +1098,11 @@ pub struct Services {
     /// process's setter inside that window. `None` in production wiring.
     #[cfg(any(test, feature = "test-hooks"))]
     browser_pin_park: Option<Arc<CompletionClassifyPark>>,
+    /// Test seam: parks one named write-then-publish step
+    /// ([`Services::park_write_step`]) so a two-process test can run the
+    /// other process's write inside its window. `None` in production wiring.
+    #[cfg(any(test, feature = "test-hooks"))]
+    write_step_park: Option<(&'static str, Arc<intentd_test_support::PausePoint>)>,
     /// Test park seam (intent-hq/intent#4367) for the completion-delivery
     /// claim→send window: parks the ungrouped terminal delivery right after
     /// it claims the watch and before the durable send, so a concurrent
@@ -2048,6 +2053,8 @@ impl Services {
             hook_eval_park: None,
             #[cfg(any(test, feature = "test-hooks"))]
             browser_pin_park: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            write_step_park: None,
             completion_claim_park: None,
             completion_flip_take_park: None,
             attention_write_park: None,
@@ -3449,6 +3456,37 @@ impl Services {
     pub(crate) fn with_browser_pin_park(mut self, park: Arc<CompletionClassifyPark>) -> Self {
         self.browser_pin_park = Some(park);
         self
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_write_step_park(
+        mut self,
+        step: &'static str,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.write_step_park = Some((step, park));
+        self
+    }
+
+    /// Test seam: holds the caller at the write-then-publish step `step`
+    /// when a test parked it ([`Services::with_write_step_park`]); a no-op
+    /// otherwise and in production builds. Steps: `"browser_tab_upsert"`,
+    /// `"browser_pin_migrate"`, `"pending_questions_marker"`,
+    /// `"pending_proposals"`, `"attention_raise"`, `"queue_publish"`.
+    #[doc(hidden)]
+    #[cfg_attr(
+        not(any(test, feature = "test-hooks")),
+        expect(clippy::unused_async, reason = "awaits only under test-hooks")
+    )]
+    pub async fn park_write_step(&self, step: &'static str) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some((parked, park)) = &self.write_step_park {
+            if *parked == step {
+                park.pause().await;
+            }
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = step;
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -26077,6 +26115,7 @@ impl WorkspaceApi for Services {
             // Migrate to the pin in effect now: another process's setter may
             // have replaced this one since it committed.
             let committed = store.workspace_browser_client(&id).await?;
+            self.park_write_step("browser_pin_migrate").await;
             // Driving-client switch (REV-2 Model 10): every claimed tab of the
             // workspace follows the new pin; one `browser:tab-updated` per
             // moved tab. Clearing the pin moves nothing — the driving client
