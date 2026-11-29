@@ -958,3 +958,305 @@ async fn host_blocked_paths_are_blocked_for_that_session() {
         .collect();
     assert_eq!(names, ["a.txt"], "the blocked subtree is cut out");
 }
+
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn a_sensitive_or_broad_session_grant_needs_a_risk_acknowledgement() {
+    let f = fx().await;
+    let home = f.root.join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(home.join("docs")).unwrap();
+    let home = std::fs::canonicalize(&home).unwrap();
+    f.svc.apps.set_policy(super::paths::PathPolicy::new(
+        &[f.dir.path().join("data")],
+        Some(home.clone()),
+    ));
+    let app = install_level3(
+        &f,
+        "pick-risk",
+        &["fsRead", "fsWrite"],
+        json!({ "fs": { "read": ["$USER_PICK"], "write": ["$USER_PICK"] } }),
+    )
+    .await;
+    f.approve_with(
+        &app,
+        &["fsRead", "fsWrite"],
+        json!({ "grantedScopes": { "fs": { "read": [], "write": [] } } }),
+    )
+    .await
+    .unwrap();
+    let (caller, _ended) = f.open_app("pick-risk").await;
+    let sid = match &caller {
+        Caller::App(a) => a.session_id.clone(),
+        _ => unreachable!(),
+    };
+    let grant = |path: &std::path::Path, access: &str, ack: bool| json!({ "sessionId": sid, "path": path, "access": access, "riskAcknowledged": ack });
+    for (path, access, flags) in [
+        (home.join(".ssh"), "read", json!(["fs-sensitive"])),
+        (home.clone(), "write", json!(["fs-write-broad"])),
+    ] {
+        let e = f
+            .call_as(
+                owner(),
+                "app.session.grantPath",
+                grant(&path, access, false),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), "risk-not-acknowledged", "{path:?}");
+        let Error::App(a) = &e else { unreachable!() };
+        assert_eq!(a.data["flags"], flags);
+        // Nothing was granted.
+        let r = app_call(&caller, &f, "app.fs.list", json!({ "path": path })).await;
+        assert!(
+            r.is_err(),
+            "{path:?} must not be reachable before the acknowledgement"
+        );
+        f.call("app.session.grantPath", grant(&path, access, true))
+            .await;
+    }
+    assert!(app_call(
+        &caller,
+        &f,
+        "app.fs.list",
+        json!({ "path": home.join(".ssh") })
+    )
+    .await
+    .is_ok());
+    // A plain folder needs no acknowledgement; a read grant of home is not broad.
+    f.call(
+        "app.session.grantPath",
+        grant(&home.join("docs"), "write", false),
+    )
+    .await;
+    f.call("app.session.grantPath", grant(&home, "read", false))
+        .await;
+}
+
+#[intent_test_macros::daemon_test]
+async fn a_delete_the_store_cannot_finish_leaves_a_pending_marker() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use super::secret_store::{AppSecretStore as _, FakeStore};
+
+    let f = fx().await;
+    let fake = Arc::new(FakeStore::default());
+    f.svc.apps.set_secret_store(fake.clone());
+    let app = install_level3(
+        &f,
+        "mark-app",
+        &["secrets"],
+        json!({ "secrets": { "names": ["TOKEN"] } }),
+    )
+    .await;
+    f.approve_with(
+        &app,
+        &["secrets"],
+        json!({ "grantedScopes": { "secrets": { "names": ["TOKEN"] } } }),
+    )
+    .await
+    .unwrap();
+    let p = f
+        .call(
+            "app.secrets.provide",
+            json!({ "appId": "mark-app", "name": "TOKEN", "value": "old" }),
+        )
+        .await;
+    assert_eq!(p["persisted"], true);
+
+    // The store locks; forget drops the memory copy and leaves a marker.
+    fake.unavailable.store(true, Ordering::SeqCst);
+    let n = f
+        .call("app.secrets.forget", json!({ "appId": "mark-app" }))
+        .await;
+    assert_eq!(n["forgotten"], 1);
+    assert_eq!(
+        f.svc.store.app_secret_index_pending().await.unwrap(),
+        [("mark-app".to_owned(), "TOKEN".to_owned())]
+    );
+    let (provided, persisted) = f.svc.app_secret_state("mark-app").await.unwrap();
+    assert!(
+        provided.is_empty() && persisted.is_empty(),
+        "a marked name is not provided"
+    );
+    // No read or injection returns the marked item.
+    assert!(f
+        .svc
+        .app_secret_values("mark-app")
+        .await
+        .unwrap()
+        .is_empty());
+    // A marked name still counts as forgotten.
+    let n = f
+        .call(
+            "app.secrets.forget",
+            json!({ "appId": "mark-app", "name": "TOKEN" }),
+        )
+        .await;
+    assert_eq!(n["forgotten"], 1);
+
+    // A provide while the store is locked: memory only, the marker stays.
+    let p = f
+        .call(
+            "app.secrets.provide",
+            json!({ "appId": "mark-app", "name": "TOKEN", "value": "mem" }),
+        )
+        .await;
+    assert_eq!(p, json!({ "provided": true, "persisted": false }));
+    assert_eq!(
+        f.svc.store.app_secret_index_pending().await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        fake.items
+            .lock()
+            .unwrap()
+            .get(&("mark-app".to_owned(), "TOKEN".to_owned()))
+            .map(String::as_str),
+        Some("old")
+    );
+
+    // Unlocked: the next store call retries the delete, then writes the new item.
+    fake.unavailable.store(false, Ordering::SeqCst);
+    let p = f
+        .call(
+            "app.secrets.provide",
+            json!({ "appId": "mark-app", "name": "TOKEN", "value": "new" }),
+        )
+        .await;
+    assert_eq!(p["persisted"], true);
+    assert!(f
+        .svc
+        .store
+        .app_secret_index_pending()
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fake.get("mark-app", "TOKEN")
+            .unwrap()
+            .as_deref()
+            .map(String::as_str),
+        Some("new")
+    );
+
+    // Uninstall with a locked store keeps the marker; the retry finishes it.
+    fake.unavailable.store(true, Ordering::SeqCst);
+    f.call("app.uninstall", json!({ "appId": "mark-app" }))
+        .await;
+    assert_eq!(
+        f.svc.store.app_secret_index_pending().await.unwrap().len(),
+        1
+    );
+    fake.unavailable.store(false, Ordering::SeqCst);
+    f.svc.app_drop_secrets("other-app", None).await;
+    assert!(f
+        .svc
+        .store
+        .app_secret_index_pending()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(fake.get("mark-app", "TOKEN").unwrap().is_none());
+}
+
+#[intent_test_macros::daemon_test]
+async fn install_preview_grant_checks_the_grant_before_install() {
+    let f = fx().await;
+    write_bundle(
+        &f.root,
+        "prev-app",
+        &level3(
+            "prev-app",
+            &["exec"],
+            json!({ "exec": { "commands": ["*"] } }),
+        ),
+        &[],
+    );
+    let p = |extra: Value| {
+        let mut v = json!({ "workspaceId": f.ws.0, "path": "prev-app", "dryRun": true });
+        if let (Some(t), Value::Object(e)) = (v.as_object_mut(), extra) {
+            t.extend(e);
+        }
+        v
+    };
+    let r = f
+        .call(
+            "app.install",
+            p(json!({ "previewGrant": { "level": 3, "features": ["exec"], "grantedScopes": { "exec": { "commands": ["*"] } } } })),
+        )
+        .await;
+    assert_eq!(r["dryRun"], true);
+    assert_eq!(
+        r["risk"],
+        json!({ "tier": "critical", "flags": ["exec-any-command"] })
+    );
+    assert_eq!(r["app"]["approval"]["status"], "approved");
+    assert_eq!(
+        r["app"]["approval"]["executionPolicy"],
+        json!({ "exec": "prompt-each-time" })
+    );
+    assert_eq!(
+        r["app"]["approval"]["grantedScopes"]["exec"]["commands"],
+        json!(["*"])
+    );
+    // Stored nothing.
+    let e = f
+        .call_as(owner(), "app.get", json!({ "appId": "prev-app" }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "app-not-found");
+    // The app.approve rules apply.
+    let e = f
+        .call_as(
+            owner(),
+            "app.install",
+            p(json!({ "previewGrant": { "level": 2, "features": [] } })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "invalid-params");
+    let e = f
+        .call_as(
+            owner(),
+            "app.install",
+            p(json!({ "previewGrant": { "level": 3, "features": ["exec"] } })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(&e),
+        "invalid-params",
+        "a granted feature needs its scope"
+    );
+    let e = f
+        .call_as(
+            owner(),
+            "app.install",
+            p(json!({ "previewGrant": { "level": 3, "features": [], "bundleHash": "x" } })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "invalid-params");
+    // Only with dryRun, and user-only.
+    let e = f
+        .call_as(owner(), "app.install", json!({ "workspaceId": f.ws.0, "path": "prev-app", "previewGrant": { "level": 3, "features": [] } }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "invalid-params");
+    let e = f
+        .call_as(
+            agent(),
+            "app.install",
+            p(json!({ "previewGrant": { "level": 3, "features": [] } })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "forbidden: user-only");
+    // An agent's plain dry run still works.
+    assert!(f
+        .call_as(agent(), "app.install", p(json!({})))
+        .await
+        .is_ok());
+}

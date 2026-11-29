@@ -313,6 +313,9 @@ pub(crate) struct AppsState {
     secrets: Mutex<HashMap<String, BTreeMap<String, zeroize::Zeroizing<String>>>>,
     /// M3: where secret values persist (the Login Keychain on macOS).
     secret_store: std::sync::RwLock<Arc<dyn secret_store::AppSecretStore>>,
+    /// M3: serializes credential store writes and deletes (provide,
+    /// drops, pending-delete retries, the sweep).
+    secret_ops: tokio::sync::Mutex<()>,
     /// M3: the once-per-daemon credential store sweep.
     secret_sweep: tokio::sync::OnceCell<()>,
     /// M3: open app permission prompts by request id.
@@ -338,6 +341,7 @@ impl AppsState {
             secrets: Mutex::new(HashMap::new()),
             secret_store: std::sync::RwLock::new(secret_store::platform_store()),
             secret_sweep: tokio::sync::OnceCell::new(),
+            secret_ops: tokio::sync::Mutex::new(()),
             prompts: Mutex::new(BTreeMap::new()),
             slots: Mutex::new(HashMap::new()),
             fetch_starts: Mutex::new(HashMap::new()),
@@ -386,6 +390,14 @@ impl AppsState {
             .secret_store
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_policy(&self, policy: PathPolicy) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(policy);
     }
 
     #[cfg(all(test, unix))]
@@ -585,6 +597,65 @@ fn host_blocked_paths(params: &Map<String, Value>) -> Result<Vec<PathBuf>> {
             )),
         })
         .collect()
+}
+
+/// The `app.approve` grant rules (§5.60 "Approving scopes") for `params`
+/// (`level`, `features`, `grantedScopes?`, `executionPolicy?`) against the
+/// record's request: the sorted granted features, the canonical grant and
+/// the effective execution policy. Shared by `app.approve` and
+/// `app.install { dryRun, previewGrant }`.
+fn proposed_grant(
+    record: &AppRecord,
+    params: &Map<String, Value>,
+    policy: &PathPolicy,
+) -> Result<(Vec<String>, Option<Scopes>, Option<ExecutionPolicy>)> {
+    let level = match params.get("level") {
+        Some(v) if v.is_u64() => v.as_u64().unwrap_or(0),
+        None | Some(Value::Null) => return Err(app_invalid_params("level is required")),
+        Some(_) => return Err(app_invalid_params("level must be an integer")),
+    };
+    let mut features: Vec<String> = match params.get("features") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| app_invalid_params("features must be strings"))
+            })
+            .collect::<Result<_>>()?,
+        None | Some(Value::Null) => return Err(app_invalid_params("features is required")),
+        Some(_) => return Err(app_invalid_params("features must be an array")),
+    };
+    features.sort();
+    let before = features.len();
+    features.dedup();
+    if features.len() != before {
+        return Err(app_invalid_params("features must be unique"));
+    }
+
+    if level == 3 && !intent_core::apps::APPS_PRIVILEGED {
+        return Err(level_unavailable());
+    }
+    if level != u64::from(record.permissions.level) {
+        return Err(app_invalid_params("level must equal permissions.level"));
+    }
+    if !features
+        .iter()
+        .all(|f| record.permissions.features.contains(f))
+    {
+        return Err(app_invalid_params(
+            "features must be a subset of permissions.features",
+        ));
+    }
+    let grant = scopes::check_grant(
+        &record.permissions.scopes,
+        &features,
+        params.get("grantedScopes"),
+        policy,
+    )?;
+    let execution_policy =
+        scopes::check_execution_policy(grant.as_ref(), params.get("executionPolicy"))?;
+    Ok((features, grant, execution_policy))
 }
 
 fn level_unavailable() -> Error {
@@ -845,6 +916,29 @@ impl Services {
         require_library_caller("app.install")?;
         let replace = opt_bool(params, "replace")?;
         let dry_run = opt_bool(params, "dryRun")?;
+        // M3 "Preview before install": a proposed grant checked against the
+        // staged source; user-only, `dryRun` only.
+        let preview = match params.get("previewGrant") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => {
+                require_user("app.install")?;
+                if !dry_run {
+                    return Err(app_invalid_params("previewGrant needs dryRun: true"));
+                }
+                if let Some(k) = m.keys().find(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "level" | "features" | "grantedScopes" | "executionPolicy"
+                    )
+                }) {
+                    return Err(app_invalid_params(format!(
+                        "previewGrant: unknown key {k:?}"
+                    )));
+                }
+                Some(m.clone())
+            }
+            Some(_) => return Err(app_invalid_params("previewGrant must be an object")),
+        };
         let present = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
         if present("uploadId") {
             if present("workspaceId") || present("path") {
@@ -853,7 +947,9 @@ impl Services {
                 ));
             }
             let upload_id = req_str(params, "uploadId")?.to_owned();
-            return self.app_install_package(&upload_id, replace, dry_run).await;
+            return self
+                .app_install_package(&upload_id, replace, dry_run, preview.as_ref())
+                .await;
         }
         if present("path") && !present("workspaceId") {
             return Err(app_invalid_params("path needs workspaceId"));
@@ -866,7 +962,7 @@ impl Services {
             .await
             .map_err(|e| Error::Internal(format!("bundle read task failed: {e}")))??;
         let source = Source { workspace_id, path };
-        self.install_bundle(read, Some(source), replace, dry_run)
+        self.install_bundle(read, Some(source), replace, dry_run, preview.as_ref())
             .await
     }
 
@@ -880,6 +976,7 @@ impl Services {
         upload_id: &str,
         replace: bool,
         dry_run: bool,
+        preview: Option<&Map<String, Value>>,
     ) -> Result<Value> {
         require_user("app.install")?;
         let claim = self
@@ -908,7 +1005,10 @@ impl Services {
         .map_err(|e| Error::Internal(format!("app package task failed: {e}")))?;
         let (_claim, read) = unpacked;
         let result = match read {
-            Ok(read) => self.install_bundle(read, None, replace, dry_run).await,
+            Ok(read) => {
+                self.install_bundle(read, None, replace, dry_run, preview)
+                    .await
+            }
             Err(e) => Err(e),
         };
         if result.is_ok() && !dry_run {
@@ -925,6 +1025,7 @@ impl Services {
         source: Option<Source>,
         replace: bool,
         dry_run: bool,
+        preview: Option<&Map<String, Value>>,
     ) -> Result<Value> {
         let (bundle, manifest, signature) = read;
         if manifest.level == 3 && !intent_core::apps::APPS_PRIVILEGED {
@@ -976,6 +1077,39 @@ impl Services {
         let replaced = existing.is_some();
         if dry_run {
             // Validates and answers; stores, ends and publishes nothing.
+            if let Some(pg) = preview {
+                let policy = self.apps.policy();
+                let (features, grant, execution_policy) = proposed_grant(&record, pg, &policy)?;
+                let risk = scopes::risk(
+                    &features,
+                    grant.as_ref().unwrap_or(&Scopes::default()),
+                    &policy,
+                );
+                let mut shown = record.clone();
+                shown.approval = Approval {
+                    status: "approved".into(),
+                    level: Some(record.permissions.level),
+                    features,
+                    bundle_hash: Some(record.bundle_hash.clone()),
+                    approved_at: Some(now_iso()),
+                    granted_scopes: grant,
+                    execution_policy,
+                };
+                return Ok(json!({
+                    "app": shown.to_wire(
+                        false,
+                        true,
+                        &policy,
+                        &std::collections::BTreeSet::new(),
+                        &std::collections::BTreeSet::new(),
+                        &BTreeMap::new(),
+                    ),
+                    "replaced": replaced,
+                    "approvalReset": approval_reset,
+                    "dryRun": true,
+                    "risk": risk,
+                }));
+            }
             return Ok(json!({
                 "app": record.to_wire(
                     false,
@@ -1115,58 +1249,13 @@ impl Services {
         require_user("app.approve")?;
         let app_id = req_str(params, "appId")?.to_owned();
         let bundle_hash = req_str(params, "bundleHash")?.to_owned();
-        let level = match params.get("level") {
-            Some(v) if v.is_u64() => v.as_u64().unwrap_or(0),
-            None | Some(Value::Null) => return Err(app_invalid_params("level is required")),
-            Some(_) => return Err(app_invalid_params("level must be an integer")),
-        };
-        let mut features: Vec<String> = match params.get("features") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| app_invalid_params("features must be strings"))
-                })
-                .collect::<Result<_>>()?,
-            None | Some(Value::Null) => return Err(app_invalid_params("features is required")),
-            Some(_) => return Err(app_invalid_params("features must be an array")),
-        };
-        features.sort();
-        let before = features.len();
-        features.dedup();
-        if features.len() != before {
-            return Err(app_invalid_params("features must be unique"));
-        }
-
         let _library = self.apps.library.lock().await;
         let mut record = self.load_app(&app_id).await?.ok_or_else(app_not_found)?;
         if bundle_hash != record.bundle_hash {
             return Err(hash_mismatch(&record.bundle_hash));
         }
-        if level == 3 && !intent_core::apps::APPS_PRIVILEGED {
-            return Err(level_unavailable());
-        }
-        if level != u64::from(record.permissions.level) {
-            return Err(app_invalid_params("level must equal permissions.level"));
-        }
-        if !features
-            .iter()
-            .all(|f| record.permissions.features.contains(f))
-        {
-            return Err(app_invalid_params(
-                "features must be a subset of permissions.features",
-            ));
-        }
         let policy = self.apps.policy();
-        let grant = scopes::check_grant(
-            &record.permissions.scopes,
-            &features,
-            params.get("grantedScopes"),
-            &policy,
-        )?;
-        let execution_policy =
-            scopes::check_execution_policy(grant.as_ref(), params.get("executionPolicy"))?;
+        let (features, grant, execution_policy) = proposed_grant(&record, params, &policy)?;
         let risk_acknowledged = opt_bool(params, "riskAcknowledged")?;
         let dry_run = opt_bool(params, "dryRun")?;
         let level = record.permissions.level;

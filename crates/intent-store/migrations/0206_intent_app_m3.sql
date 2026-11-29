@@ -16,9 +16,13 @@ CREATE TABLE IF NOT EXISTS intent_app_audit (
 -- The non-secret index of app secret names whose value is in the OS
 -- credential store (PROTOCOL §5.60 "Secret storage"): `provided` is answered
 -- from it without a store read, and uninstall finds every item to delete.
--- Never holds a value.
+-- `pending_delete` = 1 marks an item whose delete has not been confirmed by
+-- the store yet ("Deletes that cannot finish"): it is never read or injected,
+-- the delete is retried, and the row goes only after the store confirms
+-- (uninstall keeps such rows). Never holds a value.
 CREATE TABLE IF NOT EXISTS intent_app_secret_index (
     app_id TEXT NOT NULL,
     name TEXT NOT NULL,
+    pending_delete INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (app_id, name)
 );

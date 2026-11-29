@@ -189,6 +189,26 @@ fn call_summary(method: &str, params: &Map<String, Value>) -> String {
     }
 }
 
+/// The critical flags of a session path grant: `fs-sensitive` when the
+/// resolved path is or is inside a sensitive path, `fs-write-broad` for a
+/// write grant of the home directory, an ancestor of it, or `/`. Sorted.
+pub(crate) fn grant_flags(
+    policy: &super::paths::PathPolicy,
+    canon: &std::path::Path,
+    access: Access,
+) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if policy.is_sensitive(canon) {
+        flags.push("fs-sensitive");
+    }
+    let broad = canon.parent().is_none() || policy.home().is_some_and(|h| h.starts_with(canon));
+    if access == Access::Write && broad {
+        flags.push("fs-write-broad");
+    }
+    flags.sort_unstable();
+    flags
+}
+
 /// `-32602 risk-not-acknowledged { flags }`.
 pub(crate) fn risk_not_acknowledged(flags: &[&str]) -> Error {
     AppError::params(
@@ -261,6 +281,10 @@ impl Services {
         if missing.is_empty() {
             return Ok(values);
         }
+        {
+            let _ops = self.apps.secret_ops.lock().await;
+            self.retry_pending_deletes().await;
+        }
         let store = self.apps.secret_store();
         let app = app_id.to_owned();
         let names = missing.clone();
@@ -313,14 +337,90 @@ impl Services {
             .unwrap_or_default()
     }
 
-    /// Delete provided values of `app_id` (all, or those not in `keep`)
-    /// from memory, the credential store and the index, and publish
-    /// `app:secrets-changed` for the dropped names.
+    /// Delete `items` from the credential store (blocking thread); each
+    /// item with whether the store confirmed the delete.
+    async fn store_delete(&self, items: Vec<(String, String)>) -> Vec<((String, String), bool)> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let store = self.apps.secret_store();
+        tokio::task::spawn_blocking(move || {
+            items
+                .into_iter()
+                .map(|(app, name)| {
+                    let ok = match store.delete(&app, &name) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!(app_id = %app, name = %name, error = %e.0, "app secret delete did not finish");
+                            false
+                        }
+                    };
+                    ((app, name), ok)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Delete store items through the durable pending-delete marker
+    /// (§5.60 "Deletes that cannot finish"): mark first, then delete, and
+    /// remove the row only after the store confirms. The caller holds
+    /// `secret_ops`.
+    async fn mark_and_delete(&self, items: Vec<(String, String)>) {
+        for (app, name) in &items {
+            if let Err(e) = self.store.app_secret_index_mark_pending(app, name).await {
+                tracing::warn!(app_id = %app, error = %e, "app secret delete marker failed");
+            }
+        }
+        for ((app, name), ok) in self.store_delete(items).await {
+            if ok {
+                let _ = self.store.app_secret_index_delete(&app, Some(&name)).await;
+            }
+        }
+    }
+
+    /// Retry every pending delete. The caller holds `secret_ops`.
+    async fn retry_pending_deletes(&self) {
+        let pending = self
+            .store
+            .app_secret_index_pending()
+            .await
+            .unwrap_or_default();
+        for ((app, name), ok) in self.store_delete(pending).await {
+            if ok {
+                let _ = self.store.app_secret_index_delete(&app, Some(&name)).await;
+            }
+        }
+    }
+
+    /// Delete provided values of `app_id` (all, or those not in `keep`):
+    /// the memory copy at once, the credential store item through a
+    /// pending-delete marker. Publishes `app:secrets-changed` for the
+    /// dropped names and returns how many were dropped (a name already
+    /// marked counts as dropped).
     pub(crate) async fn app_drop_secrets(&self, app_id: &str, keep: Option<&[String]>) -> usize {
         let keep_it = |n: &String| keep.is_some_and(|k| k.contains(n));
+        // The sweep takes `secret_ops` itself: run it before holding it.
+        self.app_secret_sweep_once().await;
+        let _ops = self.apps.secret_ops.lock().await;
+        self.retry_pending_deletes().await;
         let persisted = self.app_persisted_names(app_id).await.unwrap_or_default();
-        let mut dropped: BTreeSet<String> =
-            persisted.iter().filter(|n| !keep_it(n)).cloned().collect();
+        let pending: BTreeSet<String> = self
+            .store
+            .app_secret_index_pending()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(a, _)| a == app_id)
+            .map(|(_, n)| n)
+            .collect();
+        let mut dropped: BTreeSet<String> = persisted
+            .iter()
+            .chain(pending.iter())
+            .filter(|n| !keep_it(n))
+            .cloned()
+            .collect();
         {
             let mut map = self.apps.secrets();
             if let Some(values) = map.get_mut(app_id) {
@@ -334,29 +434,12 @@ impl Services {
                 }
             }
         }
-        let in_store: Vec<String> = dropped
+        let in_store: Vec<(String, String)> = persisted
             .iter()
-            .filter(|n| persisted.contains(*n))
-            .cloned()
+            .filter(|n| dropped.contains(*n))
+            .map(|n| (app_id.to_owned(), n.clone()))
             .collect();
-        if !in_store.is_empty() {
-            let store = self.apps.secret_store();
-            let app = app_id.to_owned();
-            let names = in_store.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                for n in names {
-                    if let Err(e) = store.delete(&app, &n) {
-                        tracing::warn!(app_id = %app, name = %n, error = %e.0, "app secret delete failed");
-                    }
-                }
-            })
-            .await;
-            for n in &in_store {
-                if let Err(e) = self.store.app_secret_index_delete(app_id, Some(n)).await {
-                    tracing::warn!(app_id, error = %e, "app secret index delete failed");
-                }
-            }
-        }
+        self.mark_and_delete(in_store).await;
         if !dropped.is_empty() {
             self.publish_app_transient(
                 intent_core::events::APP_SECRETS_CHANGED,
@@ -366,9 +449,10 @@ impl Services {
         dropped.len()
     }
 
-    /// Once per daemon: delete credential store items and index rows whose
-    /// app is uninstalled, not approved for its installed hash, or does not
-    /// grant the name (for example after a crash during an uninstall).
+    /// Once per daemon: retry pending deletes, then delete credential store
+    /// items and index rows whose app is uninstalled, not approved for its
+    /// installed hash, or does not grant the name (for example after a crash
+    /// during an uninstall).
     pub(crate) async fn app_secret_sweep_once(&self) {
         self.apps
             .secret_sweep
@@ -383,38 +467,23 @@ impl Services {
                                 .is_some_and(|s| s.names.iter().any(|n| n == name))
                     })
                 };
+                let _ops = self.apps.secret_ops.lock().await;
+                self.retry_pending_deletes().await;
                 let store = self.apps.secret_store();
-                let listed = tokio::task::spawn_blocking({
-                    let store = Arc::clone(&store);
-                    move || store.list()
-                })
-                .await;
+                let listed = tokio::task::spawn_blocking(move || store.list()).await;
                 let items: Vec<(String, String)> = match listed {
                     Ok(Ok(items)) => items,
                     _ => Vec::new(),
                 };
                 let index = self.store.app_secret_index_list().await.unwrap_or_default();
-                let mut stale_items = Vec::new();
-                for (app, name) in items {
+                let mut stale: BTreeSet<(String, String)> = BTreeSet::new();
+                for (app, name) in items.into_iter().chain(index) {
                     let rec = self.load_app(&app).await.ok().flatten();
                     if !keep(rec.as_ref(), &name) {
-                        stale_items.push((app, name));
+                        stale.insert((app, name));
                     }
                 }
-                for (app, name) in index {
-                    let rec = self.load_app(&app).await.ok().flatten();
-                    if !keep(rec.as_ref(), &name) {
-                        let _ = self.store.app_secret_index_delete(&app, Some(&name)).await;
-                    }
-                }
-                if !stale_items.is_empty() {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for (app, name) in stale_items {
-                            let _ = store.delete(&app, &name);
-                        }
-                    })
-                    .await;
-                }
+                self.mark_and_delete(stale.into_iter().collect()).await;
             })
             .await;
     }
@@ -1037,7 +1106,11 @@ impl Services {
             (p.contains(&name), q.contains(&name))
         };
         // The credential store first; when it is unavailable the value
-        // stays in memory only (`persisted: false`).
+        // stays in memory only (`persisted: false`). A pending delete of the
+        // old item is retried first; the new item replaces it, so its marker
+        // clears only once a new item is written.
+        let ops = self.apps.secret_ops.lock().await;
+        self.retry_pending_deletes().await;
         let store = self.apps.secret_store();
         let put = {
             let (app, n, v) = (app_id.clone(), name.clone(), value.clone());
@@ -1052,12 +1125,17 @@ impl Services {
             }
             Err(e) => {
                 tracing::info!(app_id = %app_id, name = %name, reason = %e.0, "app secret kept in memory only");
-                self.store
-                    .app_secret_index_delete(&app_id, Some(&name))
-                    .await?;
+                // An older stored value must not outlive this one: delete it
+                // through the marker (a marked item is never read again).
+                if was_persisted {
+                    self.store
+                        .app_secret_index_mark_pending(&app_id, &name)
+                        .await?;
+                }
                 false
             }
         };
+        drop(ops);
         self.apps
             .secrets()
             .entry(app_id.clone())
@@ -1166,6 +1244,7 @@ impl Services {
             "write" => Access::Write,
             _ => return Err(app_invalid_params("access must be read or write")),
         };
+        let risk_acknowledged = super::opt_bool(params, "riskAcknowledged")?;
         let (app_id, allowed, host_blocked) = {
             let sessions = self.apps.sessions();
             let entry = sessions.ids.get(&session_id).ok_or_else(session_invalid)?;
@@ -1184,11 +1263,22 @@ impl Services {
             )
         };
         let result = if allowed {
-            let policy = self.apps.policy().with_blocked(&host_blocked);
+            let policy = Arc::new(self.apps.policy().with_blocked(&host_blocked));
             let path = std::path::PathBuf::from(&raw);
-            let canon = tokio::task::spawn_blocking(move || policy.canonical_root(&path, false))
+            let check = Arc::clone(&policy);
+            let canon = tokio::task::spawn_blocking(move || check.canonical_root(&path, false))
                 .await
                 .map_err(|e| Error::Internal(format!("grant path task failed: {e}")))?;
+            // The critical flags of an approval root apply to a session grant
+            // too (§5.60 "Session path grants").
+            let canon = canon.and_then(|canon| {
+                let flags = grant_flags(&policy, &canon, access);
+                if flags.is_empty() || risk_acknowledged {
+                    Ok(canon)
+                } else {
+                    Err(risk_not_acknowledged(&flags))
+                }
+            });
             match canon {
                 Ok(canon) => {
                     let mut sessions = self.apps.sessions();

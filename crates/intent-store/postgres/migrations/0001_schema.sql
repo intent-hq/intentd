@@ -1158,6 +1158,7 @@ CREATE TABLE IF NOT EXISTS intent_app_secret_index (
     tenant_id text NOT NULL,
     app_id text NOT NULL,
     name text NOT NULL,
+    pending_delete boolean NOT NULL DEFAULT false,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, app_id, name)
 );

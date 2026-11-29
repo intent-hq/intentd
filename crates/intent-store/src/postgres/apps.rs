@@ -79,12 +79,15 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        sqlx::query("DELETE FROM intent_app_secret_index WHERE tenant_id = $1 AND app_id = $2")
-            .bind(self.tenant())
-            .bind(app_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        sqlx::query(
+            "DELETE FROM intent_app_secret_index WHERE tenant_id = $1 AND app_id = $2 \
+             AND NOT pending_delete",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         let removed = sqlx::query("DELETE FROM intent_app WHERE tenant_id = $1 AND app_id = $2")
             .bind(self.tenant())
             .bind(app_id)
@@ -274,14 +277,24 @@ impl PgStore {
     }
 
     pub async fn app_secret_index_put(&self, app_id: &str, name: &str) -> Result<()> {
+        self.secret_index_set(app_id, name, false).await
+    }
+
+    pub async fn app_secret_index_mark_pending(&self, app_id: &str, name: &str) -> Result<()> {
+        self.secret_index_set(app_id, name, true).await
+    }
+
+    async fn secret_index_set(&self, app_id: &str, name: &str, pending: bool) -> Result<()> {
         let mut tx = self.begin_write().await?;
         sqlx::query(
-            "INSERT INTO intent_app_secret_index (tenant_id, app_id, name) VALUES ($1, $2, $3) \
-             ON CONFLICT (tenant_id, app_id, name) DO NOTHING",
+            "INSERT INTO intent_app_secret_index (tenant_id, app_id, name, pending_delete) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (tenant_id, app_id, name) DO UPDATE SET pending_delete = excluded.pending_delete",
         )
         .bind(self.tenant())
         .bind(app_id)
         .bind(name)
+        .bind(pending)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
@@ -306,12 +319,22 @@ impl PgStore {
     }
 
     pub async fn app_secret_index_list(&self) -> Result<Vec<(String, String)>> {
+        self.secret_index_rows(false).await
+    }
+
+    pub async fn app_secret_index_pending(&self) -> Result<Vec<(String, String)>> {
+        self.secret_index_rows(true).await
+    }
+
+    async fn secret_index_rows(&self, pending: bool) -> Result<Vec<(String, String)>> {
         let mut tx = self.begin().await?;
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT app_id, name FROM intent_app_secret_index WHERE tenant_id = $1 \
+             AND pending_delete = $2 \
              ORDER BY app_id COLLATE \"C\", name COLLATE \"C\"",
         )
         .bind(self.tenant())
+        .bind(pending)
         .fetch_all(&mut *tx)
         .await
         .map_err(db)?;

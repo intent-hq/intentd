@@ -121,3 +121,28 @@ parity_test!(app_secret_index_is_per_tenant, |store, tenant| {
         assert!(store.app_secret_index_list().await.unwrap().is_empty());
     }
 });
+
+parity_test!(
+    app_secret_pending_delete_markers_are_per_tenant,
+    |store, tenant| {
+        store.put_app_record("a", "{}", "t0").await.unwrap();
+        store.app_secret_index_put("a", "T").await.unwrap();
+        store.app_secret_index_mark_pending("a", "T").await.unwrap();
+        store.app_secret_index_mark_pending("a", "U").await.unwrap();
+        assert!(store.app_secret_index_list().await.unwrap().is_empty());
+        assert_eq!(store.app_secret_index_pending().await.unwrap().len(), 2);
+        if tenant != "decoy" {
+            assert!(store.delete_app("a").await.unwrap());
+            assert_eq!(
+                store.app_secret_index_pending().await.unwrap().len(),
+                2,
+                "uninstall keeps markers"
+            );
+            store.app_secret_index_put("a", "T").await.unwrap();
+            assert_eq!(
+                store.app_secret_index_list().await.unwrap(),
+                [("a".to_owned(), "T".to_owned())]
+            );
+        }
+    }
+);
