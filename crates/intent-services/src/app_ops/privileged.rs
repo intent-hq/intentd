@@ -22,10 +22,12 @@ use intent_core::{now_iso, Error, Result, WorkspaceId};
 use intent_store::NewEvent;
 use serde_json::{json, Map, Value};
 
+#[cfg(unix)]
+use super::fs;
 use super::paths::{Access, Root};
 use super::scopes::{effective_binding, ExecutionPolicy, Scopes, USER_PICK};
 use super::{
-    exec, fs, network, opt_str, req_str, require_feature, require_library_caller, require_user,
+    exec, network, opt_str, req_str, require_feature, require_library_caller, require_user,
 };
 use crate::Services;
 

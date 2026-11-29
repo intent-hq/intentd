@@ -178,6 +178,7 @@ impl PathPolicy {
     }
 
     /// `p` is a blocked path, inside one, or an ancestor of one.
+    #[cfg(unix)]
     pub(crate) fn touches_blocked(&self, p: &Path) -> bool {
         self.blocked
             .iter()
@@ -191,6 +192,7 @@ impl PathPolicy {
 
     /// Whether `p` contains a sensitive path that `root` does not reach
     /// (a recursive delete of `p` would remove it).
+    #[cfg(unix)]
     pub(crate) fn cuts_sensitive(&self, root: &Path, p: &Path) -> bool {
         self.sensitive
             .iter()
