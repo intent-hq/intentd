@@ -16616,20 +16616,16 @@ async fn collaborator_sender_preamble_on_every_human_authored_entry_point() {
     );
 
     // Byte-identical controls on the same entry point: the owner-role wire
-    // caller, the administrator, an absent (UDS / legacy-token) caller, an
-    // agent caller, and a collaborator's non-user-origin send.
+    // caller, the administrator, an absent (UDS / legacy-token) caller, and
+    // a collaborator's non-user-origin send.
     let admin = Caller::Wire {
         principal_id: owner.clone(),
         host_role: intent_core::HostRole::Owner,
-    };
-    let peer = Caller::Agent {
-        agent_id: AgentId::from("agent-peer"),
     };
     for (label, caller, origin) in [
         ("owner role", Some(wire(&owner)), MessageOrigin::User),
         ("administrator", Some(admin.clone()), MessageOrigin::User),
         ("absent caller", None, MessageOrigin::User),
-        ("agent caller", Some(peer), MessageOrigin::Automatic),
         (
             "collaborator automatic origin",
             Some(wire(&guest)),
@@ -16663,6 +16659,38 @@ async fn collaborator_sender_preamble_on_every_human_authored_entry_point() {
             "{label}: content must stay byte-identical"
         );
     }
+    // An agent caller gets the agent header, never a person's preamble.
+    let peer = AgentId::from("agent-peer");
+    let out = with_caller(
+        Caller::Agent {
+            agent_id: peer.clone(),
+        },
+        svc.agent_send_message(
+            ws.clone(),
+            agent.clone(),
+            "control agent caller".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            MessageOrigin::Automatic,
+        ),
+    )
+    .await
+    .expect("agent caller sendMessage");
+    let id = out["messageId"].as_str().expect("messageId").to_string();
+    assert_eq!(
+        row_text(&svc, &agent, &id).await,
+        format!(
+            "{}\n\ncontrol agent caller",
+            crate::harness::latest().a2a_sender_note(None, &peer.0)
+        ),
+        "agent caller: the agent header heads the content"
+    );
 
     // agent.sendToTask (store-only delivery persists the row).
     let to_task = with_caller(wire(&guest), async {
