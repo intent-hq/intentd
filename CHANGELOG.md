@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.322] - 2026-11-29
+
+### 🚀 Features
+
+- *(store)* Claimed agent queue rows and claimed pops across processes ([#3880](https://github.com/intent-hq/intentd/pull/3880))
+- *(store)* Append events in the writer transaction and hand them off after commit ([#3863](https://github.com/intent-hq/intentd/pull/3863))
+
+### 🐛 Bug Fixes
+
+- *(release)* Let release-plz package intent-services again ([#3884](https://github.com/intent-hq/intentd/pull/3884))
+- *(scripts)* New-harness-version leaves no stale latest-version test ([#3894](https://github.com/intent-hq/intentd/pull/3894))
+- Attribute initial and delegated first messages to their real sender ([#3890](https://github.com/intent-hq/intentd/pull/3890))
+- *(acp)* Keep npx's npm settings out of agent shells ([#3877](https://github.com/intent-hq/intentd/pull/3877))
+- *(test)* Clear clippy errors in repository fixture tests ([#3846](https://github.com/intent-hq/intentd/pull/3846))
+
+### 🔧 Refactor
+
+- *(pty)* Wait for exit and final output in one host method ([#3892](https://github.com/intent-hq/intentd/pull/3892))
+
+### ⚡ Performance
+
+- *(store)* Move agent system prompts out of the agent_session row ([#3889](https://github.com/intent-hq/intentd/pull/3889))
+
+### 🧪 Testing
+
+- *(intent-services)* Move hand-rolled test pause points to PausePoint ([#3855](https://github.com/intent-hq/intentd/pull/3855))
+- Record test temp folders so make test-stress can report timeouts ([#3891](https://github.com/intent-hq/intentd/pull/3891))
+- Lint hand-typed npx launch flags ([#3893](https://github.com/intent-hq/intentd/pull/3893))
+
+
 ## [0.11.321] - 2026-11-28
 
 ### 🐛 Bug Fixes
