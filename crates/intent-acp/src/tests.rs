@@ -13559,272 +13559,108 @@ mod wsapi4_bindings_tests {
         assert!(text(&resp).contains("message is required"));
     }
 
-    /// Agent-to-agent sends carry the `agent_message` sender-attribution
-    /// metadata (`fromAgentId` + `fromAgentName` resolved via `agent_get`).
+    /// The bindings pass explicit `messageMetadata` through untouched and
+    /// add no sender of their own: the service names the bound caller
+    /// (`attribute_turn_sender`, covered by intent-services
+    /// `sender_attribution_tests`), so a binding cannot attach half of it.
     #[tokio::test]
-    async fn agent_send_with_caller_tags_sender_metadata() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
+    async fn agent_sends_pass_explicit_metadata_through_untagged() {
+        for (caller, script, explicit) in [
+            (true, "return await ws.agent.send('a-1', 'hi');", None),
+            (
+                true,
+                "return await ws.agent.send('a-1', 'hi', null, { type: 'custom', fromAgentId: 'agent-victim' });",
+                Some(json!({ "type": "custom", "fromAgentId": "agent-victim" })),
+            ),
+            (false, "return await ws.agent.send('a-1', 'hi');", None),
+            (true, "return await ws.agent.create('child', 'go');", None),
+            (
+                true,
+                "return await ws.agent.create('child', 'go', { messageMetadata: { type: 'custom' } });",
+                Some(json!({ "type": "custom" })),
+            ),
+        ] {
+            let (srv, api) = if caller {
+                server_with_caller("caller-1")
+            } else {
+                server()
+            };
+            let resp = call(&srv, script).await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{script}");
+            let calls = api.agent_send_calls.lock().unwrap();
+            assert_eq!(calls[0].3, explicit, "{script}");
+        }
+        for (caller, script, explicit) in [
+            (
+                true,
+                "return await ws.agent.sendToTask('tn-1', 'hi');",
+                None,
+            ),
+            (
+                true,
+                "return await ws.agent.sendToTask('tn-1', 'hi', null, { type: 'custom' });",
+                Some(json!({ "type": "custom" })),
+            ),
+            (
+                false,
+                "return await ws.agent.sendToTask('tn-1', 'hi');",
+                None,
+            ),
+        ] {
+            let (srv, api) = if caller {
+                server_with_caller("caller-1")
+            } else {
+                server()
+            };
+            let resp = call(&srv, script).await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{script}");
+            let calls = api.agent_send_to_task_calls.lock().unwrap();
+            assert_eq!(calls[0].3, explicit, "{script}");
+        }
+        for (caller, script, explicit) in [
+            (
+                true,
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx');",
+                None,
+            ),
+            (
+                true,
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx', null, { type: 'custom' });",
+                Some(json!({ "type": "custom" })),
+            ),
+            (
+                false,
+                "return await ws.agent.wakeOrCreate('tn-1', 'ctx');",
+                None,
+            ),
+        ] {
+            let (srv, api) = if caller {
+                server_with_caller("caller-1")
+            } else {
+                server()
+            };
+            let resp = call(&srv, script).await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{script}");
+            let calls = api.agent_wake_or_create_calls.lock().unwrap();
+            assert_eq!(calls[0].3, explicit, "{script}");
+        }
     }
 
-    /// The attribution schema stays stable when the caller name lookup fails:
-    /// `fromAgentName` is present but `null`, never omitted.
+    /// `wakeOrCreate` reads the caller once, for the depth guard; `runsOn`
+    /// reads the woken agent separately.
     #[tokio::test]
-    async fn agent_send_name_lookup_failure_keeps_null_from_agent_name() {
-        let (srv, api) = server_with_caller("caller-1");
-        *api.agent_get_error.lock().unwrap() = Some("agent not found".to_string());
-        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": null,
-            }))
-        );
-    }
-
-    /// Caller-less (FE/RPC front door) sends stay untagged — human sends must
-    /// not grow an `agent_message` block.
-    #[tokio::test]
-    async fn agent_send_without_caller_has_no_sender_metadata() {
-        let (srv, api) = server();
-        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(calls[0].3, None);
-    }
-
-    /// `sendToTask` threads the same sender-attribution metadata through the
-    /// new `agent_send_to_task` metadata parameter.
-    #[tokio::test]
-    async fn agent_send_to_task_with_caller_tags_sender_metadata() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_to_task_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "tn-1");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    #[tokio::test]
-    async fn agent_send_to_task_without_caller_has_no_sender_metadata() {
-        let (srv, api) = server();
-        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_to_task_calls.lock().unwrap();
-        assert_eq!(calls[0].3, None);
-    }
-
-    /// `create()`'s initial-message delivery to the child is also an
-    /// agent-originated send and carries the same attribution block.
-    #[tokio::test]
-    async fn agent_create_initial_message_tags_sender_metadata() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(&srv, "return await ws.agent.create('child', 'go');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "child-1");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Explicit `messageMetadata` on `send` keeps its own fields, but the
-    /// attribution fields are daemon-stamped — the guard/ownership key
-    /// (`fromAgentId`) can be neither omitted nor spoofed by the caller.
-    #[tokio::test]
-    async fn agent_send_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.send('a-1', 'hi', null, { type: 'custom', reason: 'x' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "reason": "x",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// A spoofed `fromAgentId` in explicit metadata is overwritten with the
-    /// real caller identity — attribution is daemon-stamped, never trusted.
-    #[tokio::test]
-    async fn agent_send_spoofed_from_agent_id_is_overwritten() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.send('a-1', 'hi', null, { fromAgentId: 'agent-victim', fromAgentName: 'Victim' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Explicit `messageMetadata` on `sendToTask` keeps its own fields with
-    /// the attribution fields daemon-stamped.
-    #[tokio::test]
-    async fn agent_send_to_task_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.sendToTask('tn-1', 'hi', null, { type: 'custom' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_to_task_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Explicit `messageMetadata` in `create()` opts keeps its own fields on
-    /// the kickoff delivery, with the attribution fields daemon-stamped.
-    #[tokio::test]
-    async fn agent_create_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.create('child', 'go', { messageMetadata: { type: 'custom' } });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_send_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "child-1");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// `wakeOrCreate`'s delivered context message is an agent-originated send
-    /// and must carry the same `agent_message` attribution block as `send` /
-    /// `sendToTask` (monorepo#1015). The caller name is reused from the
-    /// depth-guard lookup — no second `agent_get` round-trip.
-    #[tokio::test]
-    async fn agent_wake_or_create_with_caller_tags_sender_metadata() {
+    async fn agent_wake_or_create_reads_the_caller_once() {
         let (srv, api) = server_with_caller("caller-1");
         let resp = call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'ctx');").await;
         assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(calls[0].0, "tn-1");
-        assert_eq!(calls[0].1, "ctx");
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-        // One caller lookup (depth guard + attribution); `runsOn` reads the
-        // woken agent separately.
         assert_eq!(
             *api.agent_get_calls.lock().unwrap(),
             vec!["caller-1".to_string(), "agent-woken".to_string()]
         );
     }
 
-    /// Explicit `messageMetadata` on `wakeOrCreate` (new optional 4th arg)
-    /// keeps its own fields with the attribution fields daemon-stamped.
-    #[tokio::test]
-    async fn agent_wake_or_create_explicit_metadata_merged_with_stamped_attribution() {
-        let (srv, api) = server_with_caller("caller-1");
-        let resp = call(
-            &srv,
-            "return await ws.agent.wakeOrCreate('tn-1', 'ctx', null, { type: 'custom' });",
-        )
-        .await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "custom",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
-    }
-
-    /// Caller-less (FE/RPC front door) wakes stay untagged.
-    #[tokio::test]
-    async fn agent_wake_or_create_without_caller_has_no_sender_metadata() {
-        let (srv, api) = server();
-        let resp = call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'ctx');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(calls[0].3, None);
-    }
-
-    /// The attribution schema stays stable when the depth-guard name lookup
-    /// fails: `fromAgentName` is present but `null`, never omitted.
-    #[tokio::test]
-    async fn agent_wake_or_create_name_lookup_failure_keeps_null_from_agent_name() {
-        let (srv, api) = server_with_caller("caller-1");
-        *api.agent_get_error.lock().unwrap() = Some("agent not found".to_string());
-        let resp = call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'ctx');").await;
-        assert_eq!(resp["result"]["isError"], json!(false));
-        let calls = api.agent_wake_or_create_calls.lock().unwrap();
-        assert_eq!(
-            calls[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": null,
-            }))
-        );
-    }
-
     /// The three-arg `wakeOrCreate` form stays green: `model` still threads
-    /// through with the auto-tag applied.
+    /// through.
     #[tokio::test]
     async fn agent_wake_or_create_three_arg_form_threads_model() {
         let (srv, api) = server_with_caller("caller-1");
@@ -13836,7 +13672,6 @@ mod wsapi4_bindings_tests {
         assert_eq!(resp["result"]["isError"], json!(false));
         let calls = api.agent_wake_or_create_calls.lock().unwrap();
         assert_eq!(calls[0].2.as_deref(), Some("opus"));
-        assert_eq!(calls[0].3.as_ref().unwrap()["type"], json!("agent_message"));
     }
 
     /// `placement` reaches every create seam unchanged; `null` and invalid
@@ -14463,20 +14298,13 @@ mod wsapi4_bindings_tests {
             "caller message follows the preamble"
         );
 
-        // Delivered kickoff == persisted `initialMessage` (parity), with the
-        // daemon-stamped sender attribution.
+        // Delivered kickoff == persisted `initialMessage` (parity); the
+        // service names the sender.
         let sends = api.agent_send_calls.lock().unwrap();
         assert_eq!(sends.len(), 1);
         assert_eq!(sends[0].0, "child-1");
         assert_eq!(sends[0].1, kickoff);
-        assert_eq!(
-            sends[0].3,
-            Some(json!({
-                "type": "agent_message",
-                "fromAgentId": "caller-1",
-                "fromAgentName": "agent-caller-1",
-            }))
-        );
+        assert_eq!(sends[0].3, None);
 
         // Independence: no completion watch of any kind for the sponsor.
         assert_eq!(*api.agent_watch_completion_calls.lock().unwrap(), 0);
