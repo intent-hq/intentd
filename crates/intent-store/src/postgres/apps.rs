@@ -73,6 +73,12 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        sqlx::query("DELETE FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2")
+            .bind(self.tenant())
+            .bind(app_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         let removed = sqlx::query("DELETE FROM intent_app WHERE tenant_id = $1 AND app_id = $2")
             .bind(self.tenant())
             .bind(app_id)
@@ -198,5 +204,66 @@ impl PgStore {
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(keys)
+    }
+
+    pub async fn app_audit_append(
+        &self,
+        app_id: &str,
+        id: &str,
+        at: &str,
+        entry_json: &str,
+        keep_from: &str,
+        max_rows: u32,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO intent_app_audit (tenant_id, app_id, id, at, entry_json) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, app_id, id) DO NOTHING",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(id)
+        .bind(at)
+        .bind(entry_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "DELETE FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2 \
+             AND (at COLLATE \"C\" < $3 OR id COLLATE \"C\" < COALESCE((\
+               SELECT id FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2 \
+               ORDER BY id COLLATE \"C\" DESC OFFSET $4 LIMIT 1), ''))",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(keep_from)
+        .bind(i64::from(max_rows.saturating_sub(1)))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn app_audit_list(
+        &self,
+        app_id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let mut tx = self.begin().await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, entry_json FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2 \
+             AND ($3::text IS NULL OR id COLLATE \"C\" < $3) \
+             ORDER BY id COLLATE \"C\" DESC LIMIT $4",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(before)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows)
     }
 }

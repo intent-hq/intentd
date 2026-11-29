@@ -12,17 +12,30 @@
 //!   other caller gets `forbidden` / `app principal required`.
 //!
 //! Approval is bound to the bundle hash. A replace install with a new hash
-//! resets approval to `pending` and ends the app's session; a session opens
-//! only for an app approved for its installed hash.
+//! resets approval to `pending` (granted scopes, execution policy, path
+//! grants and provided secret values included) and ends the app's session;
+//! a session opens only for an app approved for its installed hash.
+//!
+//! Level 3 (M3, [`privileged`]): the manifest requests scopes, the user
+//! grants a subset at approval, and every privileged call is checked
+//! against that grant and audited.
 
 pub(crate) mod bundle;
+pub(crate) mod exec;
+pub(crate) mod fs;
+pub(crate) mod network;
 pub(crate) mod package;
+pub(crate) mod paths;
+pub(crate) mod privileged;
+pub(crate) mod scopes;
 #[cfg(test)]
 mod package_tests;
 #[cfg(test)]
+mod privileged_tests;
+#[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +52,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use self::bundle::{Manifest, Publisher, Signature, WindowSpec};
+use self::paths::{PathPolicy, Root};
+use self::scopes::{ExecutionPolicy, Scopes};
 use crate::Services;
 
 /// Per-app storage quota: key bytes plus serialized value bytes.
@@ -62,6 +77,9 @@ const ONE_SHOT_PROVIDERS: &[&str] = &["auggie", "claude-code", "codex", "pi"];
 pub(crate) struct Permissions {
     pub(crate) level: u8,
     pub(crate) features: Vec<String>,
+    /// Requested scopes (M3); `{}` for records stored before M3.
+    #[serde(default)]
+    pub(crate) scopes: Scopes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +90,13 @@ pub(crate) struct Approval {
     pub(crate) features: Vec<String>,
     pub(crate) bundle_hash: Option<String>,
     pub(crate) approved_at: Option<String>,
+    /// M3: the granted scopes (canonical paths), `null` when nothing scoped
+    /// is granted. Absent in records stored before M3.
+    #[serde(default)]
+    pub(crate) granted_scopes: Option<Scopes>,
+    /// M3: `{ exec }`, `null` unless exec is granted.
+    #[serde(default)]
+    pub(crate) execution_policy: Option<ExecutionPolicy>,
 }
 
 impl Approval {
@@ -82,6 +107,8 @@ impl Approval {
             features: Vec::new(),
             bundle_hash: None,
             approved_at: None,
+            granted_scopes: None,
+            execution_policy: None,
         }
     }
 }
@@ -123,13 +150,41 @@ pub(crate) struct AppRecord {
 }
 
 impl AppRecord {
-    fn to_wire(&self, open: bool, source_present: bool) -> Value {
+    fn to_wire(
+        &self,
+        open: bool,
+        source_present: bool,
+        policy: &PathPolicy,
+        provided: &std::collections::BTreeSet<String>,
+    ) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(obj) = v.as_object_mut() {
             if !source_present {
                 obj.insert("source".into(), Value::Null);
             }
             obj.insert("open".into(), json!(open));
+            obj.insert(
+                "risk".into(),
+                json!(scopes::risk(
+                    &self.permissions.features,
+                    &self.permissions.scopes,
+                    policy
+                )),
+            );
+            let names = self
+                .approval
+                .granted_scopes
+                .as_ref()
+                .and_then(|g| g.secrets.as_ref())
+                .map(|s| s.names.clone())
+                .unwrap_or_default();
+            obj.insert(
+                "secrets".into(),
+                json!(names
+                    .iter()
+                    .map(|n| json!({ "name": n, "provided": provided.contains(n) }))
+                    .collect::<Vec<_>>()),
+            );
             // M1 never verifies: no client may show either as trust.
             if let Some(Value::Object(p)) = obj.get_mut("publisher") {
                 p.insert("verified".into(), json!(false));
@@ -158,6 +213,16 @@ struct SessionEntry {
     /// The `AppSession` result without `token`.
     result: Value,
     end: tokio::sync::watch::Sender<bool>,
+    /// M3: the approved grant and execution policy of this session.
+    grant: Option<Arc<Scopes>>,
+    exec_policy: Option<ExecutionPolicy>,
+    /// Whether the manifest's `fs.read` / `fs.write` has `$USER_PICK`.
+    pick_read: bool,
+    pick_write: bool,
+    /// Session-only path grants (`app.session.grantPath`).
+    path_grants: Vec<Root>,
+    /// Pending `app.secrets.request`s: `(name, requestId)`.
+    secret_requests: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -217,11 +282,38 @@ pub(crate) struct AppsState {
     sessions: Mutex<Sessions>,
     notify: Mutex<HashMap<String, VecDeque<Instant>>>,
     in_flight: Mutex<HashMap<String, usize>>,
+    /// M3: blocked and sensitive paths.
+    policy: std::sync::RwLock<Arc<PathPolicy>>,
+    /// M3: provided secret values per app (memory only).
+    secrets: Mutex<HashMap<String, BTreeMap<String, zeroize::Zeroizing<String>>>>,
+    /// M3: open app permission prompts by request id.
+    prompts: Mutex<BTreeMap<String, privileged::PendingPrompt>>,
+    /// M3: in-flight caps per `(kind, appId)`.
+    slots: Mutex<HashMap<(&'static str, String), usize>>,
+    /// M3: `app.network.fetch` starts per app in the rolling minute.
+    fetch_starts: Mutex<HashMap<String, VecDeque<Instant>>>,
+    audit_seq: std::sync::atomic::AtomicU64,
+    prompt_seq: std::sync::atomic::AtomicU64,
+    /// Test seam: a shorter prompt timeout.
+    #[cfg(test)]
+    prompt_timeout: Mutex<Option<Duration>>,
 }
 
 impl AppsState {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    /// `data_dir` is blocked for every app (§5.60 "Blocked paths"); without
+    /// one (tests) the library root itself is.
+    pub(crate) fn new(root: PathBuf, data_dir: Option<&Path>) -> Self {
+        let policy = PathPolicy::for_daemon(Some(data_dir.unwrap_or(&root)));
         Self {
+            policy: std::sync::RwLock::new(Arc::new(policy)),
+            secrets: Mutex::new(HashMap::new()),
+            prompts: Mutex::new(BTreeMap::new()),
+            slots: Mutex::new(HashMap::new()),
+            fetch_starts: Mutex::new(HashMap::new()),
+            audit_seq: std::sync::atomic::AtomicU64::new(0),
+            prompt_seq: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            prompt_timeout: Mutex::new(None),
             root,
             library: tokio::sync::Mutex::new(()),
             storage_gate: tokio::sync::RwLock::new(()),
@@ -235,6 +327,50 @@ impl AppsState {
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, Sessions> {
         self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn policy(&self) -> Arc<PathPolicy> {
+        Arc::clone(
+            &self
+                .policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prompt_timeout(&self, d: Duration) {
+        *self
+            .prompt_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d);
+    }
+
+    fn prompt_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self
+            .prompt_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return d;
+        }
+        privileged::PROMPT_TIMEOUT
+    }
+
+    fn secrets(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, BTreeMap<String, zeroize::Zeroizing<String>>>>
+    {
+        self.secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn prompts(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, privileged::PendingPrompt>> {
+        self.prompts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -380,13 +516,6 @@ fn hash_mismatch(installed: &str) -> Error {
     .into_error()
 }
 
-fn level_unavailable() -> Error {
-    app_refusal(
-        "level-unavailable",
-        "full access (level 3) is not available yet",
-    )
-}
-
 fn path_not_found(detail: impl Into<String>) -> Error {
     let detail = detail.into();
     AppError::params(
@@ -485,6 +614,15 @@ impl Services {
             "app.notify" => self.app_notify(params),
             "app.models.list" => self.app_models_list(),
             "app.complete" => self.app_complete(params).await,
+            m if privileged::PRIVILEGED_APP_METHODS.contains(&m) => {
+                self.app_privileged_call(m, params).await
+            }
+            "app.session.grantPath" => self.app_session_grant_path(params).await,
+            "app.secrets.provide" => self.app_secrets_provide(params).await,
+            "app.secrets.forget" => self.app_secrets_forget(params).await,
+            "app.pendingPermissions" => self.app_pending_permissions(params).await,
+            "app.respondPermission" => self.app_respond_permission(params).await,
+            "app.audit.list" => self.app_audit_list(params).await,
             _ => Err(Error::NotFound(format!("method {method}"))),
         }
     }
@@ -519,7 +657,12 @@ impl Services {
 
     async fn app_wire(&self, record: &AppRecord) -> Value {
         let present = self.source_present(record).await;
-        record.to_wire(self.apps.is_open(&record.id), present)
+        record.to_wire(
+            self.apps.is_open(&record.id),
+            present,
+            &self.apps.policy(),
+            &self.app_provided_names(&record.id),
+        )
     }
 
     async fn publish_app_event(&self, event_type: &str, data: Value) {
@@ -689,9 +832,6 @@ impl Services {
         dry_run: bool,
     ) -> Result<Value> {
         let (bundle, manifest, signature) = read;
-        if manifest.level == 3 {
-            return Err(level_unavailable());
-        }
 
         let _library = self.apps.library.lock().await;
         let existing = self.load_app(&manifest.id).await?;
@@ -722,6 +862,7 @@ impl Services {
             permissions: Permissions {
                 level: manifest.level,
                 features: manifest.features.clone(),
+                scopes: manifest.scopes.clone(),
             },
             window: manifest.window.clone(),
             approval,
@@ -738,7 +879,7 @@ impl Services {
         if dry_run {
             // Validates and answers; stores, ends and publishes nothing.
             return Ok(json!({
-                "app": record.to_wire(false, true),
+                "app": record.to_wire(false, true, &self.apps.policy(), &Default::default()),
                 "replaced": replaced,
                 "approvalReset": approval_reset,
                 "dryRun": true,
@@ -784,6 +925,20 @@ impl Services {
         )
         .await;
         if approval_reset {
+            // A new hash clears every grant of the old one: the session (and
+            // with it the path grants, prompts and secret requests) ended
+            // above; the provided secret values go too.
+            self.app_drop_secrets(&record.id, None);
+            self.app_audit(
+                &record.id,
+                None,
+                "approval-reset",
+                "ok",
+                None,
+                &format!("new bundle {}", record.bundle_hash),
+                None,
+            )
+            .await;
             self.publish_approval_changed(&record).await;
         }
         Ok(json!({
@@ -806,6 +961,7 @@ impl Services {
         if !removed {
             return Ok(json!({ "removed": false }));
         }
+        self.app_drop_secrets(&app_id, None);
         if bundle::is_app_id(&app_id) {
             let dir = self.apps.app_dir(&app_id);
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
@@ -877,9 +1033,6 @@ impl Services {
         if bundle_hash != record.bundle_hash {
             return Err(hash_mismatch(&record.bundle_hash));
         }
-        if level == 3 {
-            return Err(level_unavailable());
-        }
         if level != u64::from(record.permissions.level) {
             return Err(app_invalid_params("level must equal permissions.level"));
         }
@@ -891,31 +1044,74 @@ impl Services {
                 "features must be a subset of permissions.features",
             ));
         }
+        let policy = self.apps.policy();
+        let grant = scopes::check_grant(
+            &record.permissions.scopes,
+            &features,
+            params.get("grantedScopes"),
+            &policy,
+        )?;
+        let execution_policy =
+            scopes::check_execution_policy(grant.as_ref(), params.get("executionPolicy"))?;
+        let risk_acknowledged = opt_bool(params, "riskAcknowledged")?;
+        let flags = grant
+            .as_ref()
+            .map(|g| scopes::critical_flags(g, &policy))
+            .unwrap_or_default();
+        if !flags.is_empty() && !risk_acknowledged {
+            return Err(privileged::risk_not_acknowledged(&flags));
+        }
         let level = record.permissions.level;
         if record.approved_for_installed_hash()
             && record.approval.level == Some(level)
             && record.approval.features == features
+            && record.approval.granted_scopes == grant
+            && record.approval.execution_policy == execution_policy
         {
             return Ok(json!({ "app": self.app_wire(&record).await }));
         }
-        let features_changed =
-            record.approval.status == "approved" && record.approval.features != features;
+        let grant_changed = record.approval.status == "approved"
+            && (record.approval.features != features
+                || record.approval.granted_scopes != grant
+                || record.approval.execution_policy != execution_policy);
         let now = now_iso();
+        let kept_names: Vec<String> = grant
+            .as_ref()
+            .and_then(|g| g.secrets.as_ref())
+            .map(|s| s.names.clone())
+            .unwrap_or_default();
         record.approval = Approval {
             status: "approved".into(),
             level: Some(level),
             features,
             bundle_hash: Some(record.bundle_hash.clone()),
             approved_at: Some(now.clone()),
+            granted_scopes: grant,
+            execution_policy,
         };
         record.updated_at = now;
         self.save_app(&record).await?;
-        if features_changed {
+        if grant_changed {
             self.apps
                 .sessions()
                 .end_app(&record.id, AppSessionEnd::Updated);
         }
+        // A new approval that removes a secret name drops its value.
+        self.app_drop_secrets(&record.id, Some(&kept_names));
         tracing::info!(app_id = %record.id, bundle_hash = %record.bundle_hash, "app approved");
+        self.app_audit(
+            &record.id,
+            None,
+            "approve",
+            "ok",
+            None,
+            &format!(
+                "level {level}, features [{}]",
+                record.approval.features.join(", ")
+            ),
+            None,
+        )
+        .await;
         self.publish_approval_changed(&record).await;
         Ok(json!({ "app": self.app_wire(&record).await }))
     }
@@ -934,7 +1130,10 @@ impl Services {
         record.approval.status = "revoked".into();
         record.updated_at = now_iso();
         self.save_app(&record).await?;
+        self.app_drop_secrets(&record.id, None);
         tracing::info!(app_id = %record.id, "app approval revoked");
+        self.app_audit(&record.id, None, "revoke", "ok", None, "", None)
+            .await;
         self.publish_approval_changed(&record).await;
         Ok(json!({ "app": self.app_wire(&record).await, "revoked": true }))
     }
@@ -993,9 +1192,15 @@ impl Services {
             "bundleHash": record.bundle_hash,
             "level": level,
             "features": record.approval.features,
+            "grantedScopes": record.approval.granted_scopes,
+            "executionPolicy": record.approval.execution_policy,
             "entry": record.entry,
             "window": record.window,
         });
+        let picks = |list: Option<&Vec<String>>| {
+            list.is_some_and(|l| l.iter().any(|e| e == scopes::USER_PICK))
+        };
+        let req_fs = record.permissions.scopes.fs.as_ref();
         let (end, _) = tokio::sync::watch::channel(false);
         {
             let mut sessions = self.apps.sessions();
@@ -1013,6 +1218,12 @@ impl Services {
                     token_hash: hash,
                     result: result.clone(),
                     end,
+                    grant: record.approval.granted_scopes.clone().map(Arc::new),
+                    exec_policy: record.approval.execution_policy.clone(),
+                    pick_read: picks(req_fs.and_then(|f| f.read.as_ref())),
+                    pick_write: picks(req_fs.and_then(|f| f.write.as_ref())),
+                    path_grants: Vec::new(),
+                    secret_requests: Vec::new(),
                 },
             );
         }

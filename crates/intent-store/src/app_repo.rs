@@ -114,6 +114,41 @@ impl Store {
     ) -> Result<Vec<String>> {
         dispatch!(self, backend => backend.app_storage_list(app_id, prefix, after, limit).await)
     }
+
+    /// Append one audit row (§5.60 "Audit log") and, in the same
+    /// transaction, drop the app's rows older than `keep_from` (an ISO
+    /// timestamp) and every row past the newest `max_rows`. `id` is
+    /// time-ordered, so id order is age order.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_audit_append(
+        &self,
+        app_id: &str,
+        id: &str,
+        at: &str,
+        entry_json: &str,
+        keep_from: &str,
+        max_rows: u32,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.app_audit_append(app_id, id, at, entry_json, keep_from, max_rows).await)
+    }
+
+    /// Up to `limit` audit rows `(id, entry_json)` of `app_id`, newest
+    /// first, older than `before` (exclusive) when given.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_audit_list(
+        &self,
+        app_id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        dispatch!(self, backend => backend.app_audit_list(app_id, before, limit).await)
+    }
 }
 
 fn db(context: &'static str) -> impl Fn(sqlx::Error) -> Error {
@@ -199,6 +234,11 @@ impl crate::SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(db("delete app storage failed"))?;
+        sqlx::query("DELETE FROM intent_app_audit WHERE app_id = ?")
+            .bind(app_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db("delete app audit failed"))?;
         let removed = sqlx::query("DELETE FROM intent_app WHERE app_id = ?")
             .bind(app_id)
             .execute(&mut *tx)
@@ -313,6 +353,70 @@ impl crate::SqliteStore {
     }
 }
 
+impl crate::SqliteStore {
+    pub async fn app_audit_append(
+        &self,
+        app_id: &str,
+        id: &str,
+        at: &str,
+        entry_json: &str,
+        keep_from: &str,
+        max_rows: u32,
+    ) -> Result<()> {
+        let mut tx = self
+            .write_pool()
+            .begin()
+            .await
+            .map_err(db("app audit append failed"))?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO intent_app_audit (app_id, id, at, entry_json) VALUES (?,?,?,?)",
+        )
+        .bind(app_id)
+        .bind(id)
+        .bind(at)
+        .bind(entry_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(db("app audit append failed"))?;
+        sqlx::query(
+            "DELETE FROM intent_app_audit WHERE app_id = ? AND (at < ? OR id < COALESCE((\
+               SELECT id FROM intent_app_audit WHERE app_id = ? \
+               ORDER BY id DESC LIMIT 1 OFFSET ?), ''))",
+        )
+        .bind(app_id)
+        .bind(keep_from)
+        .bind(app_id)
+        .bind(i64::from(max_rows.saturating_sub(1)))
+        .execute(&mut *tx)
+        .await
+        .map_err(db("app audit prune failed"))?;
+        tx.commit().await.map_err(db("app audit append failed"))
+    }
+
+    pub async fn app_audit_list(
+        &self,
+        app_id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, entry_json FROM intent_app_audit WHERE app_id = ? \
+             AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+        )
+        .bind(app_id)
+        .bind(before)
+        .bind(before)
+        .bind(i64::from(limit))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(db("app audit list failed"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>("id"), r.get::<String, _>("entry_json")))
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +524,33 @@ mod tests {
             store.app_storage_list("app", "a_", None, 10).await.unwrap(),
             ["a_"]
         );
+    }
+
+    #[tokio::test]
+    async fn audit_rows_are_newest_first_paged_pruned_and_deleted_with_the_app() {
+        let (_dir, store) = store().await;
+        store.put_app_record("a", "{}", "t0").await.unwrap();
+        for (i, at) in ["2026-01-01", "2026-02-01", "2026-03-01", "2026-03-02"]
+            .iter()
+            .enumerate()
+        {
+            store
+                .app_audit_append("a", &format!("aud_{i}"), at, &format!("{i}"), "2026-01-15", 2)
+                .await
+                .unwrap();
+        }
+        store
+            .app_audit_append("b", "aud_9", "2026-03-02", "9", "2000", 10)
+            .await
+            .unwrap();
+        // Row 0 is older than keep_from, row 1 is past the newest 2.
+        let all = store.app_audit_list("a", None, 10).await.unwrap();
+        let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["aud_3", "aud_2"]);
+        let page = store.app_audit_list("a", Some("aud_3"), 10).await.unwrap();
+        assert_eq!(page, [("aud_2".to_owned(), "2".to_owned())]);
+        assert!(store.delete_app("a").await.unwrap());
+        assert!(store.app_audit_list("a", None, 10).await.unwrap().is_empty());
+        assert_eq!(store.app_audit_list("b", None, 10).await.unwrap().len(), 1);
     }
 }

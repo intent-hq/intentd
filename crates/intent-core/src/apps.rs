@@ -12,8 +12,42 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-/// Feature names a manifest may request (§5.60 "Features").
-pub const APP_FEATURES: &[&str] = &["alwaysOnTop", "globalShortcuts", "models", "notifications"];
+/// Feature names a manifest may request (§5.60 "Features"), sorted.
+pub const APP_FEATURES: &[&str] = &[
+    "alwaysOnTop",
+    "clipboardRead",
+    "clipboardWrite",
+    "exec",
+    "fsRead",
+    "fsWrite",
+    "globalShortcuts",
+    "models",
+    "network",
+    "notifications",
+    "openExternal",
+    "secrets",
+    "tray",
+];
+
+/// The level 3 features (§5.60 "Features"): only a level 3 manifest may
+/// request them. Every other feature in [`APP_FEATURES`] is level 2.
+pub const APP_LEVEL3_FEATURES: &[&str] =
+    &["clipboardRead", "exec", "fsRead", "fsWrite", "network", "secrets"];
+
+/// Feature names reserved for M2: `invalid-manifest` until a docs change
+/// defines them.
+pub const APP_RESERVED_FEATURES: &[&str] = &["agentTasks", "mcp", "workspaceRead"];
+
+/// Feature that grants `app.network.fetch`.
+pub const APP_FEATURE_NETWORK: &str = "network";
+/// Feature that grants `app.exec.run`.
+pub const APP_FEATURE_EXEC: &str = "exec";
+/// Feature that grants `app.fs.stat`, `app.fs.list` and `app.fs.read`.
+pub const APP_FEATURE_FS_READ: &str = "fsRead";
+/// Feature that grants `app.fs.write`, `app.fs.mkdir` and `app.fs.delete`.
+pub const APP_FEATURE_FS_WRITE: &str = "fsWrite";
+/// Feature that grants `app.secrets.*`.
+pub const APP_FEATURE_SECRETS: &str = "secrets";
 
 /// Feature that grants `app.notify`.
 pub const APP_FEATURE_NOTIFICATIONS: &str = "notifications";
@@ -43,7 +77,7 @@ pub struct AppPrincipal {
     pub app_id: String,
     pub name: String,
     pub bundle_hash: String,
-    /// Approved level (1 or 2 in M1).
+    /// Approved level (1, 2 or 3).
     pub level: u8,
     /// Approved features, sorted.
     pub features: Vec<String>,
@@ -145,7 +179,9 @@ pub fn app_refusal(code: &str, message: impl Into<String>) -> crate::Error {
 /// The service-level forbidden refusals (§5.60): `-32003 { code:
 /// "forbidden", detail }` through [`crate::Error::Forbidden`].
 pub mod forbidden {
-    /// User-only method (`app.approve`, `app.session.open`) from an agent.
+    /// User-only method (`app.approve`, `app.session.open`,
+    /// `app.session.grantPath`, `app.secrets.provide`,
+    /// `app.respondPermission`) from an agent.
     pub const USER_ONLY: &str = "user-only";
     /// App-principal method from any other caller.
     pub const APP_PRINCIPAL_REQUIRED: &str = "app principal required";
@@ -178,5 +214,7 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted, APP_FEATURES);
+        assert!(APP_LEVEL3_FEATURES.iter().all(|f| APP_FEATURES.contains(f)));
+        assert!(APP_RESERVED_FEATURES.iter().all(|f| !APP_FEATURES.contains(f)));
     }
 }

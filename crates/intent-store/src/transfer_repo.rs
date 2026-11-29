@@ -187,6 +187,10 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
         "daemon-global per-app storage (PROTOCOL §5.60), not workspace-scoped",
     ),
     (
+        "intent_app_audit",
+        "daemon-global app audit log (PROTOCOL §5.60), not workspace-scoped",
+    ),
+    (
         "known_repo",
         "daemon-global repository registry; the target daemon discovers repos itself",
     ),
