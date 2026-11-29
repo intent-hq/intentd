@@ -6,15 +6,19 @@
 //! `{ service: SERVICE, appId, name }`, label `Intent app <appId>: <name>`.
 //! The backend never shows UI:
 //! - it never starts a Secret Service through D-Bus activation (that can
-//!   open a password manager window); when no process owns the name, the
-//!   store is unavailable;
+//!   open a password manager window): it resolves the unique name of the
+//!   running provider once per call and sends every call there, and the bus
+//!   never activates a unique name. No provider, or one that exits during
+//!   the call, is unavailable;
 //! - it never unlocks a collection and never creates one; a missing or
 //!   locked default collection is unavailable;
 //! - it never runs a prompt; a call that answers with a prompt is a refusal.
 //!
 //! Each call opens its own session-bus connection on a private
 //! current-thread runtime and has one deadline ([`CALL_TIMEOUT`]) for the
-//! connect and every D-Bus call. After a timeout, calls fail at once for
+//! connect and every D-Bus call; the session `Close` after it is best effort
+//! with its own short limit ([`CLOSE_TIMEOUT`]) and never changes the result
+//! of the call. After a timeout, calls fail at once for
 //! [`BACKOFF`], so a wedged store cannot stall every secret read. A daemon
 //! without a session bus fails at the connect, at once.
 //!
@@ -41,6 +45,8 @@ const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 /// The deadline of one store call: connect, session and every D-Bus call.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+/// The limit of the best-effort session `Close` after the call.
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// After a timed-out call, later calls are unavailable at once for this long.
 pub(crate) const BACKOFF: Duration = Duration::from_secs(30);
 
@@ -95,16 +101,25 @@ impl SecretService {
             .map_err(|e| fail(format!("no runtime: {e}")))?;
         let address = self.address.clone();
         let outcome = rt.block_on(async move {
-            tokio::time::timeout(CALL_TIMEOUT, async move {
-                let store = Store::open(address.as_deref()).await?;
-                let conn = store.conn.clone();
-                let session = store.session.clone();
-                let result = body(store).await;
-                // Best effort: the service also closes it with the connection.
-                let _: Result<(), _> = call(&conn, &session, SESSION_IFACE, "Close", &()).await;
-                result
-            })
-            .await
+            let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
+            let store =
+                match tokio::time::timeout_at(deadline, Store::open(address.as_deref())).await {
+                    Ok(Ok(store)) => store,
+                    Ok(Err(e)) => return Ok(Err(e)),
+                    Err(elapsed) => return Err(elapsed),
+                };
+            let bus = store.bus.clone();
+            let session = store.session.clone();
+            let result = tokio::time::timeout_at(deadline, body(store)).await?;
+            // Best effort, outside the deadline: the service also closes the
+            // session with the connection, and the result of a completed
+            // operation (a saved item) stands either way.
+            let _ = tokio::time::timeout(
+                CLOSE_TIMEOUT,
+                bus.call::<_, ()>(&session, SESSION_IFACE, "Close", &()),
+            )
+            .await;
+            Ok(result)
         });
         let Ok(result) = outcome else {
             *self
@@ -118,9 +133,17 @@ impl SecretService {
     }
 }
 
+/// A connection and the unique bus name of the running provider.
+#[derive(Clone)]
+struct Bus {
+    conn: zbus::Connection,
+    /// Never the well-known name: the bus never activates a unique name.
+    provider: String,
+}
+
 /// An open session and the unlocked default collection.
 struct Store {
-    conn: zbus::Connection,
+    bus: Bus,
     session: OwnedObjectPath,
     collection: OwnedObjectPath,
 }
@@ -133,37 +156,43 @@ fn dbus_err(e: zbus::Error) -> Unavailable {
     Unavailable(e.to_string())
 }
 
-/// Call `iface.method(body)` on the Secret Service object at `path`.
-async fn call<B, R>(
-    conn: &zbus::Connection,
-    path: &str,
-    iface: &str,
-    method: &str,
-    body: &B,
-) -> Result<R, Unavailable>
-where
-    B: serde::Serialize + DynamicType,
-    R: Type + serde::de::DeserializeOwned,
-{
-    let reply = conn
-        .call_method(Some(BUS_NAME), path, Some(iface), method, body)
-        .await
-        .map_err(dbus_err)?;
-    reply.body().deserialize::<R>().map_err(dbus_err)
-}
+impl Bus {
+    /// Call `iface.method(body)` on the provider's object at `path`.
+    async fn call<B, R>(
+        &self,
+        path: &str,
+        iface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<R, Unavailable>
+    where
+        B: serde::Serialize + DynamicType,
+        R: Type + serde::de::DeserializeOwned,
+    {
+        let reply = self
+            .conn
+            .call_method(
+                Some(self.provider.as_str()),
+                path,
+                Some(iface),
+                method,
+                body,
+            )
+            .await
+            .map_err(dbus_err)?;
+        reply.body().deserialize::<R>().map_err(dbus_err)
+    }
 
-async fn property<R>(
-    conn: &zbus::Connection,
-    path: &str,
-    iface: &str,
-    name: &str,
-) -> Result<R, Unavailable>
-where
-    R: TryFrom<OwnedValue>,
-    R::Error: std::fmt::Display,
-{
-    let v: OwnedValue = call(conn, path, PROPERTIES_IFACE, "Get", &(iface, name)).await?;
-    R::try_from(v).map_err(|e| Unavailable(format!("property {name}: {e}")))
+    async fn property<R>(&self, path: &str, iface: &str, name: &str) -> Result<R, Unavailable>
+    where
+        R: TryFrom<OwnedValue>,
+        R::Error: std::fmt::Display,
+    {
+        let v: OwnedValue = self
+            .call(path, PROPERTIES_IFACE, "Get", &(iface, name))
+            .await?;
+        R::try_from(v).map_err(|e| Unavailable(format!("property {name}: {e}")))
+    }
 }
 
 fn is_root(path: &ObjectPath<'_>) -> bool {
@@ -186,48 +215,50 @@ impl Store {
             .build()
             .await
             .map_err(dbus_err)?;
-        // Never start a Secret Service by activation (it can show UI).
-        let running: bool = conn
+        // Never start a Secret Service by activation (it can show UI): ask
+        // the bus for the owner of the name (the bus itself never activates
+        // on this) and talk only to that unique name.
+        let provider: String = match conn
             .call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",
                 Some("org.freedesktop.DBus"),
-                "NameHasOwner",
+                "GetNameOwner",
                 &(BUS_NAME,),
             )
             .await
-            .map_err(dbus_err)?
-            .body()
-            .deserialize()
-            .map_err(dbus_err)?;
-        if !running {
-            return Err(Unavailable("no Secret Service is running".into()));
-        }
-        let (_, session): (OwnedValue, OwnedObjectPath) = call(
-            &conn,
-            SERVICE_PATH,
-            SERVICE_IFACE,
-            "OpenSession",
-            &("plain", Value::from("")),
-        )
-        .await?;
-        let collection: OwnedObjectPath = call(
-            &conn,
-            SERVICE_PATH,
-            SERVICE_IFACE,
-            "ReadAlias",
-            &("default",),
-        )
-        .await?;
+        {
+            Ok(reply) => reply.body().deserialize().map_err(dbus_err)?,
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+            {
+                return Err(Unavailable("no Secret Service is running".into()));
+            }
+            Err(e) => return Err(dbus_err(e)),
+        };
+        let bus = Bus { conn, provider };
+        let (_, session): (OwnedValue, OwnedObjectPath) = bus
+            .call(
+                SERVICE_PATH,
+                SERVICE_IFACE,
+                "OpenSession",
+                &("plain", Value::from("")),
+            )
+            .await?;
+        let collection: OwnedObjectPath = bus
+            .call(SERVICE_PATH, SERVICE_IFACE, "ReadAlias", &("default",))
+            .await?;
         if is_root(&collection) {
             return Err(Unavailable("no default collection".into()));
         }
-        let locked: bool = property(&conn, &collection, COLLECTION_IFACE, "Locked").await?;
+        let locked: bool = bus
+            .property(&collection, COLLECTION_IFACE, "Locked")
+            .await?;
         if locked {
             return Err(Unavailable("the default collection is locked".into()));
         }
         Ok(Self {
-            conn,
+            bus,
             session,
             collection,
         })
@@ -237,14 +268,10 @@ impl Store {
         &self,
         attrs: &HashMap<&str, &str>,
     ) -> Result<Vec<OwnedObjectPath>, Unavailable> {
-        let mut items: Vec<OwnedObjectPath> = call(
-            &self.conn,
-            &self.collection,
-            COLLECTION_IFACE,
-            "SearchItems",
-            &(attrs,),
-        )
-        .await?;
+        let mut items: Vec<OwnedObjectPath> = self
+            .bus
+            .call(&self.collection, COLLECTION_IFACE, "SearchItems", &(attrs,))
+            .await?;
         items.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         Ok(items)
     }
@@ -267,14 +294,15 @@ impl AppSecretStore for SecretService {
                 value.as_bytes(),
                 "text/plain; charset=utf8",
             );
-            let (_, prompt): (OwnedObjectPath, OwnedObjectPath) = call(
-                &s.conn,
-                &s.collection,
-                COLLECTION_IFACE,
-                "CreateItem",
-                &(props, secret, true),
-            )
-            .await?;
+            let (_, prompt): (OwnedObjectPath, OwnedObjectPath) = s
+                .bus
+                .call(
+                    &s.collection,
+                    COLLECTION_IFACE,
+                    "CreateItem",
+                    &(props, secret, true),
+                )
+                .await?;
             if is_root(&prompt) {
                 Ok(())
             } else {
@@ -293,14 +321,10 @@ impl AppSecretStore for SecretService {
             else {
                 return Ok(None);
             };
-            let (_, _, value, _): Secret = call(
-                &s.conn,
-                &item,
-                ITEM_IFACE,
-                "GetSecret",
-                &(s.session.as_ref(),),
-            )
-            .await?;
+            let (_, _, value, _): Secret = s
+                .bus
+                .call(&item, ITEM_IFACE, "GetSecret", &(s.session.as_ref(),))
+                .await?;
             let value = Zeroizing::new(value);
             std::str::from_utf8(&value)
                 .map(|v| Some(Zeroizing::new(v.to_owned())))
@@ -311,8 +335,7 @@ impl AppSecretStore for SecretService {
     fn delete(&self, app_id: &str, name: &str) -> Result<(), Unavailable> {
         self.run("delete", |s| async move {
             for item in s.search(&attributes(app_id, name)).await? {
-                let prompt: OwnedObjectPath =
-                    call(&s.conn, &item, ITEM_IFACE, "Delete", &()).await?;
+                let prompt: OwnedObjectPath = s.bus.call(&item, ITEM_IFACE, "Delete", &()).await?;
                 if !is_root(&prompt) {
                     return Err(Unavailable("the store asked for a prompt".into()));
                 }
@@ -326,7 +349,7 @@ impl AppSecretStore for SecretService {
             let mut found = Vec::new();
             for item in s.search(&HashMap::from([("service", SERVICE)])).await? {
                 let attrs: HashMap<String, String> =
-                    property(&s.conn, &item, ITEM_IFACE, "Attributes").await?;
+                    s.bus.property(&item, ITEM_IFACE, "Attributes").await?;
                 if attrs.get("service").map(String::as_str) != Some(SERVICE) {
                     continue;
                 }
