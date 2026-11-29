@@ -2509,13 +2509,20 @@ impl Services {
     /// # Errors
     ///
     /// [`Error::OrchestratorMode`] for a local agent on an orchestrator; the
-    /// session read's error.
+    /// session read's error (an unknown agent only on an orchestrator); the
+    /// placement's error.
     pub async fn refuse_local_agent_in_orchestrator_mode(
         &self,
         agent_id: &AgentId,
         what: &str,
     ) -> Result<()> {
-        let mut session = self.store.get_agent_session_summary(agent_id).await?;
+        let mut session = match self.store.get_agent_session_summary(agent_id).await {
+            Ok(session) => session,
+            // An unknown agent passes on a daemon that runs agents itself, so
+            // the caller reports it in its own terms.
+            Err(Error::NotFound(_)) if self.may_spawn_provider_locally() => return Ok(()),
+            Err(error) => return Err(error),
+        };
         // A transferred agent that found no runner at import tries again,
         // on every daemon: a regular one runs it here only after the walk.
         if import_placement::placement_pending(session.metadata.as_ref()) {
