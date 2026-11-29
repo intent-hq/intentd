@@ -89,12 +89,16 @@ class CiCargoNetwork(unittest.TestCase):
         packages = [i for i, s in enumerate(steps) if PACKAGE_RUN in (s.get('run') or '')]
         self.assertEqual(len(packages), 1, 'check runs one cargo package --workspace dry run')
         step = steps[packages[0]]
-        fetch = next(i for i, s in enumerate(steps) if s.get('run') == FETCH_RUN)
+        fetch = next((i for i, s in enumerate(steps) if s.get('run') == FETCH_RUN), None)
+        self.assertIsNotNone(fetch, 'check fetches the locked crates with retries')
         self.assertLess(fetch, packages[0], 'the package step resolves against the fetched crates')
         self.assertNotIn('if', step, 'every check run packages the workspace')
         self.assertNotIn('continue-on-error', step, 'a packaging rejection fails the job')
-        self.assertIn('exit 1', step['run'], 'a packaging rejection fails the job')
         self.assertNotIn('CARGO_NET_OFFLINE', step.get('env') or {}, 'cargo package re-resolves online')
+        run = step['run']
+        self.assertIn('--target-dir "$RUNNER_TEMP/cargo-package"', run, '.crate files stay out of the build cache')
+        self.assertTrue(run.rstrip().endswith('exit 1'), 'a failure that is not retried fails the job')
+        self.assertIn('curl failed', run, 'crates.io network errors are retried')
 
     def test_fetch_script_documents_this_caller(self):
         text = (ROOT / 'scripts/fetch-locked-crates.py').read_text()
