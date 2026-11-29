@@ -66,6 +66,7 @@ pub(crate) trait BrowserTabRoutingExt {
         &self,
         workspace_id: &WorkspaceId,
         executed_on: &ClientId,
+        pin: Option<&ClientId>,
     ) -> Result<ClientId>;
     async fn browser_tabs_migrate_claimed(
         &self,
@@ -275,6 +276,9 @@ impl BrowserTabRoutingExt for Services {
         executed_on: &ClientId,
         agent_id: Option<&AgentId>,
     ) -> Result<()> {
+        /// Host choices before giving up while other processes keep moving
+        /// the workspace's pin under this claim.
+        const CLAIM_PIN_ATTEMPTS: usize = 3;
         let _gate = self.feature_browser_tab_gate().lock().await;
         let Some(current) = self.store().get_browser_tab(tab_id).await? else {
             return Ok(());
@@ -284,9 +288,6 @@ impl BrowserTabRoutingExt for Services {
                 "native browser tabs cannot be claimed for automation".into(),
             ));
         }
-        /// Host choices before giving up while other processes keep moving
-        /// the workspace's pin under this claim.
-        const CLAIM_PIN_ATTEMPTS: usize = 3;
         let plan = self.tx_event_plan().await;
         let mut attempt = 0;
         let (new_host, moved) = loop {
@@ -298,7 +299,7 @@ impl BrowserTabRoutingExt for Services {
                 .workspace_browser_client(&current.workspace_id)
                 .await?;
             let new_host = self
-                .claim_commit_host(&current.workspace_id, executed_on)
+                .claim_commit_host(&current.workspace_id, executed_on, pin.as_ref())
                 .await?;
             if self.browser_client_navigation_only(&new_host).await? {
                 return Err(Error::InvalidParams(
@@ -307,7 +308,7 @@ impl BrowserTabRoutingExt for Services {
             }
             let build = |moved: &Option<(BrowserTab, Value)>| {
                 Ok(match &plan {
-                    Some(plan) => plan.appendable(claim_events(&new_host, moved)),
+                    Some(plan) => plan.appendable(claim_events(&new_host, moved.as_ref())),
                     None => Vec::new(),
                 })
             };
@@ -333,7 +334,7 @@ impl BrowserTabRoutingExt for Services {
         after_tab_write(
             self,
             plan.as_ref(),
-            claim_events(&new_host, &moved),
+            claim_events(&new_host, moved.as_ref()),
             Assignment::Always,
         )
         .await;
@@ -345,13 +346,19 @@ impl BrowserTabRoutingExt for Services {
     /// client as of now — a pin or claimed-tab host even while offline (the
     /// pin setter re-homes to an offline pin the same way), the resolved
     /// default otherwise — falling back to the client that executed the
-    /// claim only when nothing else is known.
+    /// claim only when nothing else is known. `pin` is the workspace's pin
+    /// as the claim observed it: the host is chosen from that observation,
+    /// never from a second read, so the claim's write can check it.
     async fn claim_commit_host(
         &self,
         workspace_id: &WorkspaceId,
         executed_on: &ClientId,
+        pin: Option<&ClientId>,
     ) -> Result<ClientId> {
-        let target = self.browser_client_target(workspace_id).await?;
+        let target = match pin {
+            Some(pin) => ReverseTarget::Pinned(pin.clone()),
+            None => self.browser_client_target(workspace_id).await?,
+        };
         let resolved = self
             .feature_reverse_dispatch()
             .and_then(|d| {
@@ -840,7 +847,7 @@ async fn after_tab_write(
 }
 
 /// The `browser:tab-updated` of a claim that moved a tab to `host`.
-fn claim_events(host: &ClientId, moved: &Option<(BrowserTab, Value)>) -> Vec<NewEvent> {
+fn claim_events(host: &ClientId, moved: Option<&(BrowserTab, Value)>) -> Vec<NewEvent> {
     moved
         .iter()
         .map(|(tab, changes)| tab_event(BROWSER_TAB_UPDATED, host, tab, Some(changes)))

@@ -295,6 +295,10 @@ impl PgStore {
         Ok(closed)
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "`None` skips the pin check; `Some(None)` expects no pin"
+    )]
     pub async fn reassign_browser_tab_host(
         &self,
         tab_id: &str,
@@ -319,7 +323,7 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await
             .map_err(failed("read browser client pin"))?;
-            refuse_moved_pin(pin.flatten(), expected)?;
+            refuse_moved_pin(pin.flatten().as_deref(), expected)?;
         }
         let Some((updated, changes)) = reassigned(tab, new_host, owner_agent_id.cloned())? else {
             return Ok(None);

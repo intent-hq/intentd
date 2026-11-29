@@ -627,6 +627,10 @@ impl crate::SqliteStore {
         .await
     }
 
+    #[expect(
+        clippy::option_option,
+        reason = "`None` skips the pin check; `Some(None)` expects no pin"
+    )]
     pub async fn reassign_browser_tab_host(
         &self,
         tab_id: &str,
@@ -659,7 +663,7 @@ impl crate::SqliteStore {
                         .map_err(|e| {
                             Error::Internal(format!("read browser client pin failed: {e}"))
                         })?;
-                        refuse_moved_pin(pin.flatten(), expected)?;
+                        refuse_moved_pin(pin.flatten().as_deref(), expected)?;
                     }
                     let Some((updated, changes)) = reassigned(tab, new_host, owner_agent_id)?
                     else {
@@ -906,8 +910,8 @@ pub(crate) fn reassigned(
 
 /// `Error::Conflict` when the stored pin is not the one a claim chose its
 /// host by.
-pub(crate) fn refuse_moved_pin(stored: Option<String>, expected: Option<&ClientId>) -> Result<()> {
-    if stored.as_deref() == expected.map(ClientId::as_str) {
+pub(crate) fn refuse_moved_pin(stored: Option<&str>, expected: Option<&ClientId>) -> Result<()> {
+    if stored == expected.map(ClientId::as_str) {
         return Ok(());
     }
     Err(Error::Conflict {
