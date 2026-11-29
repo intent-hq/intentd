@@ -10176,11 +10176,7 @@ impl Services {
                 }
             } else if watch_ids.is_some() {
                 self.mark_interim_skipped_idle_preserving_provenance(child_id);
-            } else if advisory_allowed
-                && busy_interim
-                && (hook_waiting || pr_monitor_waiting)
-                && !agent_waiting
-            {
+            } else if advisory_allowed && busy_interim && pr_monitor_waiting && !agent_waiting {
                 self.mark_interim_skipped_idle_advisory_pending(child_id);
             } else {
                 self.mark_interim_skipped_idle(child_id);
@@ -10207,8 +10203,8 @@ impl Services {
             // delivered watch: a parent that unwatched after hearing the
             // advisory has no watch for a per-watch clear to run through,
             // and the leaked marker would suppress the NEXT period's
-            // advisory for the pair (the turn-start clear in `AgentManager`
-            // is the other period boundary). Best-effort: a failed clear
+            // advisory for the pair (an interim idle with no active PR
+            // monitor is the other period boundary). Best-effort: a failed clear
             // only suppresses one future advisory, never a real wake. The
             // durable clear is skipped when the caller batch-cleared the
             // markers up front (the workspace-delete sweep —
@@ -10225,6 +10221,25 @@ impl Services {
                         error = %e,
                         child = %child_id.0,
                         "failed to clear advisory-wake period markers at settlement"
+                    );
+                }
+            }
+        } else if watch_ids.is_none() && event.event_type == AGENT_IDLE && !pr_monitor_waiting {
+            // The advisory period is one PR wait, not one child turn: child
+            // turns inside a PR wait (monitor wakes, parent messages) keep
+            // the marker, so the parent hears about the wait once. An
+            // interim idle with no active PR monitor ends that wait.
+            self.clear_advisory_wake_periods_in_memory_for_child(child_id);
+            if clear_advisory_markers {
+                if let Err(e) = self
+                    .store
+                    .clear_advisory_wake_deliveries_for_child(child_id)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %e,
+                        child = %child_id.0,
+                        "failed to clear advisory-wake period markers after PR wait"
                     );
                 }
             }
@@ -10484,11 +10499,7 @@ impl Services {
                     // once-per-period `advisory_wake_delivery` marker, so at
                     // most one advisory per (parent, child) waiting period
                     // across both shapes.
-                    if advisory_allowed
-                        && (hook_waiting || pr_monitor_waiting)
-                        && !queue_interim
-                        && !agent_waiting
-                    {
+                    if advisory_allowed && pr_monitor_waiting && !queue_interim && !agent_waiting {
                         self.deliver_monitoring_idle_advisory(
                             child_id,
                             &watch,
@@ -10668,9 +10679,10 @@ impl Services {
             // subsequent monitoring idles in the SAME continuous waiting
             // period silently deferring exactly as before — cleared when a
             // genuine completion/failure/deletion wake delivers below OR
-            // when the child starts a real turn (the `AgentManager`
-            // turn-start clear), each of which ends the waiting period so
-            // the next one may advise the SAME still-armed watch again.
+            // at an interim idle with no active PR monitor, each of which
+            // ends the PR wait so the next one may advise the SAME
+            // still-armed watch again. Hook- and script-monitor-only waits
+            // are bounded and wake the child themselves: they never advise.
             // Only a LIVE `agent:idle` may fire it
             // (`advisory_allowed`): registration-time reconciliation and the
             // synthetic mutation-path redelivery keep today's silent skip —
@@ -10678,11 +10690,7 @@ impl Services {
             // which passes `advisory_allowed` to stand in for a LIVE idle
             // suppressed solely by the busy-slot race.
             if interim_idle {
-                if advisory_allowed
-                    && (hook_waiting || pr_monitor_waiting)
-                    && !queue_interim
-                    && !agent_waiting
-                {
+                if advisory_allowed && pr_monitor_waiting && !queue_interim && !agent_waiting {
                     self.deliver_monitoring_idle_advisory(
                         child_id,
                         &watch,
@@ -11132,9 +11140,8 @@ impl Services {
     /// means the parent already heard the advisory for this continuous
     /// waiting period, so the deferred idle skips silently (the watch
     /// stays armed for the genuine completion). The marker clears when the
-    /// period ends — genuine settlement OR a real turn start (the
-    /// `AgentManager` delivery-turn clear; harness-wake continuations keep
-    /// the period) — so a LATER monitoring-idle period
+    /// period ends — genuine settlement OR an interim idle with no active
+    /// PR monitor; child turns inside one PR wait keep it — so a LATER PR wait
     /// advises the SAME still-armed watch again. The advisory never
     /// consumes the watch (intent-hq/intent#4254): grouped and ungrouped
     /// watches alike stay armed (`watchStillArmed: true`) until genuine

@@ -4201,9 +4201,7 @@ async fn suppressed_reclaim_persists_no_notice() {
         .await
         .expect("archive row");
 
-    let super::TryBeginOutcome::Started(claim) = mgr
-        .try_begin_outcome(&id, &ws, false, super::TurnOrigin::Delivery)
-        .await
+    let super::TryBeginOutcome::Started(claim) = mgr.try_begin_outcome(&id, &ws, false).await
     else {
         panic!("suppressed re-claim starts");
     };

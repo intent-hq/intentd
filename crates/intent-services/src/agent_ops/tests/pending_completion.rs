@@ -381,7 +381,7 @@ async fn pending_advisory_provenance_clears_when_notification_settles() {
     let svc = FakeRuntime::install(svc);
     let child = create_agent(&svc, &ws, "Child").await;
     let parent = watch_child(&svc, &ws, &child).await;
-    seed_active_hook(&svc, &ws, &child, "still monitoring").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     let row = pending_monitor(&svc, &ws, &child).await;
     svc.mark_interim_skipped_idle_advisory_pending(&child);
     assert!(svc.has_advisory_pending_interim_skip(&child));

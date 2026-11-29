@@ -326,7 +326,8 @@ async fn seed_workspace_only(data_dir: &Path) -> String {
 /// Boot the daemon with the mock ACP provider + one FE subscriber connection
 /// (`agent:*` + the named extra types) and one RPC connection.
 struct Setup {
-    daemon: Daemon,
+    // Held for its drop: it stops the daemon and removes the data dir.
+    _daemon: Daemon,
     ws_id: String,
     sub: TlsWs,
     rpc: TlsWs,
@@ -338,34 +339,14 @@ async fn boot_daemon(
     sub_event_types: Value,
     budget: Budget,
 ) -> Setup {
-    boot_daemon_with_wake_trigger(script, behavior, sub_event_types, budget, false).await
-}
-
-/// [`boot_daemon`], optionally pointing every mock child at the
-/// `wake-trigger.txt` harness-wake trigger in the data dir
-/// (`MOCK_AGENT_WAKE_TRIGGER_FILE`; see [`write_wake_trigger`]).
-async fn boot_daemon_with_wake_trigger(
-    script: &str,
-    behavior: &str,
-    sub_event_types: Value,
-    budget: Budget,
-    wake_trigger: bool,
-) -> Setup {
     let data_dir_guard = temp_data_dir();
     let data_dir = data_dir_guard.path().to_path_buf();
     let ws_id = seed_workspace_only(&data_dir).await;
-    let trigger = data_dir
-        .join("wake-trigger.txt")
-        .to_string_lossy()
-        .into_owned();
-    let mut env: Vec<(&str, &str)> = vec![
+    let env: Vec<(&str, &str)> = vec![
         ("INTENTD_AUTH_TOKEN", TOKEN),
         ("MOCK_AGENT_SCRIPT_PATH", script),
         ("MOCK_AGENT_BEHAVIOR", behavior),
     ];
-    if wake_trigger {
-        env.push(("MOCK_AGENT_WAKE_TRIGGER_FILE", &trigger));
-    }
     let child = spawn_serve(&data_dir, &env);
     let daemon = Daemon {
         child,
@@ -405,7 +386,7 @@ async fn boot_daemon_with_wake_trigger(
     );
     let rpc = connect_ws(port, cfg).await;
     Setup {
-        daemon,
+        _daemon: daemon,
         ws_id,
         sub,
         rpc,
@@ -1361,29 +1342,6 @@ async fn wake_row_count(
         .map(blocks_text)
         .filter(|t| t.contains("[WORKSPACE EVENTS]") && t.contains(needle))
         .count()
-}
-
-/// Poll until the parent's transcript holds exactly `expected` wake rows
-/// containing `needle` (delivery is async after the triggering event).
-async fn await_wake_row_count(
-    rpc: &mut TlsWs,
-    req_id: &mut i64,
-    ws_id: &str,
-    agent_id: &str,
-    needle: &str,
-    expected: usize,
-    deadline: tokio::time::Instant,
-) {
-    let mut last = 0;
-    while tokio::time::Instant::now() < deadline {
-        last = wake_row_count(rpc, *req_id, ws_id, agent_id, needle).await;
-        *req_id += 1;
-        if last == expected {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("expected {expected} wake rows containing {needle:?}, last saw {last}");
 }
 
 /// DEFER-1 (monorepo#1468): live-path agent-waiting deferral through the real
@@ -2640,39 +2598,15 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
     );
 }
 
-/// Monitoring-idle advisory persistence (intent-hq/intent#4254): a child
-/// that goes idle while only externally monitoring (an active background
-/// hook here — the cheapest external wait to arrange hermetically; PR
-/// monitors share the same classification) advises its ungrouped watcher
-/// WITHOUT consuming the watch:
-///  - the parent receives exactly ONE advisory wake naming the hook, with
-///    `watchStillArmed: true` + `childExternallyWaiting: true` +
-///    `waitingOnHooks` metadata; the text says the watch stays armed (no
-///    re-arm needed) and names `ws.agent.unwatch` as the opt-out — the
-///    watch stays listed;
-///  - a redundant `ws.agent.watch` re-arm is idempotent adoption: the
-///    registration-time reconcile defers silently under the standing
-///    once-per-period marker (no second advisory in the SAME waiting
-///    period, still exactly one watch);
-///  - a poke drives the child through a REAL turn — the turn start ends the
-///    waiting period (clears the marker) — and its next monitoring idle
-///    opens a NEW period: the SAME still-armed watch hears a SECOND
-///    advisory instead of parking silently;
-///  - the hook's terminal dispatch settles the child, and that same watch
-///    delivers the genuine completion wake exactly once
-///    (`watchStillArmed: false`, no advisory flag) and only then retires.
-///
-/// Exercises the monorepo#1297 busy-slot advisory race end-to-end: the
-/// child's `agent:idle` is published while its worker still holds the busy
-/// slot (`run_message_worker` runs `end_turn` after `run_prompt_turn`
-/// returns), so the delivery pass's `agent_is_busy` probe classifies the
-/// idle `queue_interim` and the advisory gate skips — recording
-/// advisory-pending provenance on the interim-skip marker. The worker-exit
-/// heal (`redeliver_completion_after_queue_mutation`) consults that
-/// provenance and runs the advisory-ALLOWED delivery variant, so the owed
-/// advisory still arrives exactly once per waiting episode.
+/// Hook-only waits send no monitoring-idle advisory: a child that goes idle
+/// while only a background hook keeps it waiting defers its ungrouped
+/// watcher SILENTLY, through a redundant re-arm and through a real child
+/// turn (the poke), and the same still-armed watch delivers the genuine
+/// completion exactly once when the hook's terminal dispatch settles the
+/// child. Hooks are bounded and wake the child themselves; only PR-monitor
+/// waits advise (covered by the `agent_ops` unit tests).
 #[tokio::test]
-async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_over_wss() {
+async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
     const SPAWN_GO: &str = "WATCH8_SPAWN_GO";
     const CHILD_GO: &str = "WATCH8_CHILD_GO";
     const REARM_GO: &str = "WATCH8_REARM_GO";
@@ -2779,61 +2713,15 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         "child idle is stamped hook-waiting: {child_idle}"
     );
 
-    // The advisory wake delivers: it names the hook, carries the
-    // still-armed + externally-waiting metadata, names the unwatch opt-out,
-    // and leaves the auto watch armed.
-    await_conversation_contains(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        ADVISORY_NEEDLE,
-        budget.step(90),
-    )
-    .await;
-    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
-    req_id += 1;
-    let advisory = rows
-        .iter()
-        .find(|r| r.contains(ADVISORY_NEEDLE))
-        .unwrap_or_else(|| panic!("advisory wake row present: {rows:?}"));
-    assert!(
-        advisory.contains("pr-review-watch"),
-        "advisory names the active hook: {advisory}"
-    );
-    assert!(
-        advisory.contains("stays armed") && advisory.contains("no re-arm needed"),
-        "advisory says the watch stays armed: {advisory}"
-    );
-    assert!(
-        advisory.contains(&format!("ws.agent.unwatch(\\\"{child}\\\")")),
-        "advisory names the unwatch opt-out for the child: {advisory}"
-    );
-    assert!(
-        !advisory.contains("consumed your one-shot watch"),
-        "advisory must not claim the watch was consumed: {advisory}"
-    );
-    assert!(
-        advisory.contains("\"watchStillArmed\":true"),
-        "advisory metadata tags watchStillArmed=true: {advisory}"
-    );
-    assert!(
-        advisory.contains("\"childExternallyWaiting\":true"),
-        "advisory metadata tags childExternallyWaiting=true: {advisory}"
-    );
-    assert!(
-        advisory.contains("waitingOnHooks"),
-        "advisory metadata lists the active hooks: {advisory}"
-    );
-    // The advisory did NOT consume the watch: it is still listed.
+    // No advisory: the watch stays armed and the parent hears nothing.
     let n = watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await;
     req_id += 1;
-    assert_eq!(n, 1, "the advisory leaves the ungrouped watch armed");
+    assert_eq!(
+        n, 1,
+        "the hook-waiting idle leaves the ungrouped watch armed"
+    );
 
-    // A redundant re-arm is idempotent adoption. The registration-time
-    // reconcile on the still idle-and-monitoring child defers silently
-    // under the standing period marker: still one watch, no second advisory
-    // in the SAME waiting period.
+    // A redundant re-arm is idempotent adoption and stays silent.
     let sent = wss_rpc(
         &mut setup.rpc,
         30,
@@ -2862,17 +2750,8 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
     )
     .await;
 
-    let advisories = wake_row_count(&mut setup.rpc, req_id, &ws_id, &parent, ADVISORY_NEEDLE).await;
-    req_id += 1;
-    assert_eq!(
-        advisories, 1,
-        "no second advisory in the same waiting period"
-    );
-
-    // Poke the child through a REAL turn: the turn start ends the waiting
-    // period, so its next monitoring idle opens a NEW period — the SAME
-    // still-armed watch hears a SECOND advisory; still no completion wake
-    // while the hook stays active.
+    // A real child turn inside the hook wait: its next idle is still
+    // hook-waiting and still silent.
     let sent = wss_rpc(
         &mut setup.rpc,
         40,
@@ -2886,16 +2765,6 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         poke_idle["data"]["waitingOnHooks"].is_array(),
         "child's second idle is still hook-waiting: {poke_idle}"
     );
-    await_wake_row_count(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        ADVISORY_NEEDLE,
-        2,
-        budget.step(90),
-    )
-    .await;
     let text = await_conversation_settled(
         &mut setup.rpc,
         &mut req_id,
@@ -2906,14 +2775,13 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
     .await
     .to_string();
     assert!(
-        !text.contains("completed."),
-        "no completion wake while the child still monitors: {text}"
+        !text.contains(ADVISORY_NEEDLE),
+        "a hook-only wait never sends an advisory: {text}"
     );
-    // The second advisory left the SAME watch armed — no re-arm needed for
-    // the genuine completion below.
-    let n = watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await;
-    req_id += 1;
-    assert_eq!(n, 1, "the second advisory leaves the same watch armed");
+    assert!(
+        !text.contains("completed."),
+        "no completion wake while the child still waits on its hook: {text}"
+    );
 
     // Fire the hook (its terminal one-shot dispatch): the child's wake turn
     // ends in its GENUINE completion — the still-armed watch delivers it
@@ -2971,9 +2839,6 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
     )
     .await;
 
-    // Final per-row audit: one still-armed advisory per waiting period, one
-    // genuine completion (disarming, without the advisory flag) — nothing
-    // else.
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
     let terminal = rows
         .iter()
@@ -2983,10 +2848,6 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
         terminal.contains("\"watchStillArmed\":false"),
         "terminal wake metadata tags watchStillArmed=false: {terminal}"
     );
-    assert!(
-        !terminal.contains("childExternallyWaiting"),
-        "terminal wake is not the advisory: {terminal}"
-    );
     assert_eq!(
         rows.iter().filter(|r| r.contains("completed.")).count(),
         1,
@@ -2994,269 +2855,7 @@ async fn monitoring_idle_advisories_leave_watch_armed_until_genuine_completion_o
     );
     assert_eq!(
         rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)).count(),
-        2,
-        "exactly one advisory wake per waiting period — two periods: {rows:?}"
-    );
-    for advisory in rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)) {
-        assert!(
-            advisory.contains("\"watchStillArmed\":true"),
-            "every advisory leaves the watch armed: {advisory}"
-        );
-    }
-}
-
-/// Atomically publish one burst for the child matching its first prompt.
-#[track_caller]
-fn write_wake_trigger(data_dir: &Path, seq: u32, needle: &str, text: &str) {
-    let file = data_dir.join("wake-trigger.txt");
-    let tmp = file.with_extension("txt.tmp");
-    std::fs::write(&tmp, format!("@wake {seq} {needle}\n{text}\n")).expect("write wake trigger");
-    std::fs::rename(&tmp, &file).expect("publish wake trigger");
-}
-
-/// Await the child's next `agent:idle` whose reason is
-/// `harness_wake_complete` (the end of one out-of-turn burst).
-async fn await_harness_wake_idle(
-    sub: &mut TlsWs,
-    agent_id: &str,
-    deadline: tokio::time::Instant,
-) -> Value {
-    loop {
-        let idle = await_idle_event(sub, agent_id, deadline).await;
-        if idle["data"]["reason"] == "harness_wake_complete" {
-            return idle;
-        }
-    }
-}
-
-/// Three harness continuations share a waiting period. A real message opens
-/// another period, and hook dispatch still delivers one genuine completion.
-#[tokio::test]
-async fn harness_wake_turns_keep_monitoring_idle_advisory_period_over_wss() {
-    const SPAWN_GO: &str = "WATCH9_SPAWN_GO";
-    const CHILD_GO: &str = "WATCH9_CHILD_GO";
-    const POKE_GO: &str = "WATCH9_POKE_GO";
-    const ADVISORY_NEEDLE: &str = "idle but still waiting on external monitoring";
-    let Some(script) = gate("WSS harness-wake advisory period E2E") else {
-        return;
-    };
-    let budget = Budget::start();
-
-    let spawn_js = format!(
-        "const r = await ws.agent.create('WakeChild', '{CHILD_GO} do your work', \
-         {{ model: 'default', provider: 'mock' }}); return 'spawned=' + r.ok;"
-    );
-    let child_hook_js = format!(
-        "const r = await ws.hook.schedule({{ name: 'pr-review-watch', code: {}, delayMs: 3600000 }}); \
-         return 'hooked=' + r.hook.state;",
-        json!(
-            "if (hookState === null) { return { dispatch: false, state: { armed: true } }; } \
-             return { dispatch: true, message: 'review landed' };"
-        )
-    );
-    let behavior = json!({
-        "rules": [
-            { "ifPromptContains": "[Background hook", "response": "hook wake handled" },
-            { "ifPromptContains": "[WORKSPACE EVENTS]", "response": "wake acknowledged" },
-            { "ifPromptContains": POKE_GO, "response": "child poked" },
-            {
-                "ifPromptContains": SPAWN_GO,
-                "toolCall": {
-                    "name": "workspace_api",
-                    "arguments": { "code": spawn_js, "summary": "spawn the monitoring child" }
-                },
-                "emitToolBlocks": true,
-                "response": "child spawned",
-            },
-            {
-                "ifPromptContains": CHILD_GO,
-                "toolCall": {
-                    "name": "workspace_api",
-                    "arguments": { "code": child_hook_js, "summary": "child schedules hook" }
-                },
-                "emitToolBlocks": true,
-                "response": "child parked behind its hook",
-            },
-        ],
-    })
-    .to_string();
-    let mut setup =
-        boot_daemon_with_wake_trigger(&script, &behavior, json!(["agent:*"]), budget, true).await;
-    let ws_id = setup.ws_id.clone();
-    let data_dir = setup.daemon.data_dir.path().to_path_buf();
-
-    let parent = create_agent(&mut setup.rpc, 10, &ws_id, "WakeParent").await;
-    let sent = wss_rpc(
-        &mut setup.rpc,
-        11,
-        "agent.sendMessage",
-        json!({ "workspaceId": ws_id, "agentId": parent, "content": SPAWN_GO }),
-    )
-    .await;
-    assert_eq!(sent["success"], true, "spawn send ok: {sent}");
-    let mut req_id = 20i64;
-    let child = await_agent_id_by_name(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        "WakeChild",
-        budget.step(60),
-    )
-    .await;
-
-    // Period 1 opens: the child idles hook-waiting and the parent hears ONE
-    // advisory.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
-    assert!(
-        child_idle["data"]["waitingOnHooks"].is_array(),
-        "child idle is stamped hook-waiting: {child_idle}"
-    );
-    await_wake_row_count(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        ADVISORY_NEEDLE,
-        1,
-        budget.step(90),
-    )
-    .await;
-    await_conversation_settled(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        budget.step(60),
-    )
-    .await;
-
-    // The child keeps working out of turn: three harness-wake bursts, each
-    // run to its terminal `harness_wake_complete` idle (still hook-waiting —
-    // the same monitoring idle that advised before the fix).
-    for seq in 1..=3 {
-        write_wake_trigger(
-            &data_dir,
-            seq,
-            CHILD_GO,
-            &format!("out-of-turn progress {seq}"),
-        );
-        let idle = await_harness_wake_idle(&mut setup.sub, &child, budget.step(30)).await;
-        assert!(
-            idle["data"]["waitingOnHooks"].is_array(),
-            "harness-wake idle {seq} is still hook-waiting: {idle}"
-        );
-    }
-    let page = conversation_page(&mut setup.rpc, req_id, &ws_id, &child).await;
-    req_id += 1;
-    assert!(
-        page.to_string().contains("out-of-turn progress 3"),
-        "the bursts streamed as harness-wake turns: {page}"
-    );
-    // Advisory delivery is async after the idle (sub-second in the
-    // incident); give a per-burst advisory time to land before counting.
-    // timing-guard: negative assertion must allow asynchronous duplicate advisory delivery after idle.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    await_conversation_settled(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        budget.step(60),
-    )
-    .await;
-    let advisories = wake_row_count(&mut setup.rpc, req_id, &ws_id, &parent, ADVISORY_NEEDLE).await;
-    req_id += 1;
-    assert_eq!(
-        advisories, 1,
-        "harness-wake bursts must not open a new advisory period"
-    );
-
-    // A REAL turn still ends the period: the poke's monitoring idle opens
-    // period 2 and the SAME still-armed watch advises once more.
-    let sent = wss_rpc(
-        &mut setup.rpc,
-        40,
-        "agent.sendMessage",
-        json!({ "workspaceId": ws_id, "agentId": child, "content": POKE_GO }),
-    )
-    .await;
-    assert_eq!(sent["success"], true, "poke send ok: {sent}");
-    await_wake_row_count(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        ADVISORY_NEEDLE,
-        2,
-        budget.step(90),
-    )
-    .await;
-
-    // The hook's terminal dispatch settles the child: one genuine completion.
-    let listed = wss_rpc(
-        &mut setup.rpc,
-        50,
-        "hook.list",
-        json!({ "workspaceId": ws_id }),
-    )
-    .await;
-    let hook_id = listed["hooks"]
-        .as_array()
-        .expect("hooks array")
-        .iter()
-        .find(|h| h["name"] == "pr-review-watch" && h["state"] == "scheduled")
-        .unwrap_or_else(|| panic!("scheduled pr-review-watch hook in hook.list: {listed}"))
-        ["hookId"]
-        .as_str()
-        .expect("hookId")
-        .to_string();
-    let ran = wss_rpc(
-        &mut setup.rpc,
-        51,
-        "hook.runNow",
-        json!({ "workspaceId": ws_id, "hookId": hook_id }),
-    )
-    .await;
-    assert_eq!(ran["ok"], true, "hook.runNow ok: {ran}");
-    await_conversation_contains(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        "completed.",
-        budget.step(90),
-    )
-    .await;
-    await_watch_count(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        &child,
         0,
-        budget.step(60),
-    )
-    .await;
-    await_conversation_settled(
-        &mut setup.rpc,
-        &mut req_id,
-        &ws_id,
-        &parent,
-        budget.step(60),
-    )
-    .await;
-
-    // Final audit: two periods → two advisories (none per burst), one
-    // genuine completion.
-    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
-    assert_eq!(
-        rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)).count(),
-        2,
-        "harness-wake bursts must not re-advise within a waiting period: {rows:?}"
-    );
-    assert_eq!(
-        rows.iter().filter(|r| r.contains("completed.")).count(),
-        1,
-        "exactly one genuine completion wake: {rows:?}"
+        "no advisory wake for a hook-only wait: {rows:?}"
     );
 }

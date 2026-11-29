@@ -1492,7 +1492,7 @@ async fn monitoring_idle_advisory_to_retired_watcher_drops_watch_without_retry()
     let (_t, svc, _manager, _bus, ws) = setup_with_manager().await;
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     svc.register_completion_watch(
         &ws,
@@ -25500,20 +25500,17 @@ async fn seed_active_pr_monitor(
     monitor
 }
 
-/// Monitoring-idle advisory (hook flavor, intent-hq/intent#4254): a watched
-/// child going idle while owning an active hook delivers ONE advisory wake
-/// that names the hook and LEAVES THE WATCH ARMED; the same watch stays
-/// SILENT through the next monitoring idle (once-per-episode marker); the
-/// child's later idle with no active hooks fires the still-armed watch
-/// exactly once as a normal completion, clearing the marker so a future
-/// episode can advise again.
+/// Hook-only waits are bounded and wake the child themselves, so a watched
+/// child going idle while owning only an active hook defers SILENTLY: no
+/// advisory, no period marker, the watch stays armed. The child's later idle
+/// with no active hooks fires the still-armed watch exactly once.
 #[tokio::test]
-async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
+async fn hook_waiting_idle_defers_silently_then_armed_watch_completes() {
     let (_t, svc, ws) = setup().await;
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let hook = seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let hook = seed_active_hook(&svc, &ws, &child, "deploy-check").await;
 
     svc.register_completion_watch(
         &ws,
@@ -25525,8 +25522,6 @@ async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
     )
     .expect("register watch");
 
-    // (a) Idle while the hook is active: ONE advisory wake, watch stays
-    // armed.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25536,62 +25531,22 @@ async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        1,
-        "one advisory wake for the monitoring idle"
-    );
-    let text = parent_messages_text(&svc, &parent).await;
-    assert!(
-        text.contains("still waiting on external monitoring"),
-        "advisory wording: {text}"
-    );
-    assert!(text.contains("pr-watch"), "names the hook: {text}");
-    assert!(
-        text.contains("stays armed"),
-        "states the watch stays armed: {text}"
-    );
-    assert!(
-        text.contains("ws.agent.unwatch"),
-        "names the unwatch opt-out: {text}"
-    );
-    assert!(
-        !text.contains("ws.agent.watch("),
-        "no re-arm instruction: {text}"
+        0,
+        "a hook-only wait sends no advisory"
     );
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
         1,
-        "the advisory leaves the watch armed"
+        "the deferred idle leaves the watch armed"
     );
     assert!(
-        svc.store()
+        !svc.store()
             .has_advisory_wake_delivery(&parent, &child)
             .await
             .expect("marker read"),
-        "once-per-episode marker persisted"
+        "no period marker without an advisory"
     );
 
-    // (b) The next monitoring idle defers SILENTLY (marker stands).
-    svc.handle_completion_event(&completion_event(
-        &ws,
-        AGENT_IDLE,
-        &child,
-        json!({ "agentId": child.0 }),
-    ))
-    .await;
-    assert_eq!(
-        parent_message_count(&svc, &parent).await,
-        1,
-        "no second advisory this episode"
-    );
-    assert_eq!(
-        svc.find_watches_for_child(&child).len(),
-        1,
-        "watch stays armed through the deferred idle"
-    );
-
-    // (c) The hook dispatches (terminal) and the wake turn ends: the next
-    // idle is the child's real completion — the still-armed watch fires
-    // once and the episode marker clears.
     svc.store()
         .update_hook_state(&hook.hook_id, intent_core::HookState::Dispatched)
         .await
@@ -25603,38 +25558,28 @@ async fn hook_waiting_idle_delivers_advisory_then_armed_watch_completes() {
         json!({ "agentId": child.0, "lastResponseSummary": "handled the dispatch" }),
     ))
     .await;
-    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
     let text = parent_messages_text(&svc, &parent).await;
     assert!(text.contains("completed"), "{text}");
     assert!(
         svc.find_watches_for_child(&child).is_empty(),
         "watch retires at the real completion"
     );
-    assert!(
-        !svc.store()
-            .has_advisory_wake_delivery(&parent, &child)
-            .await
-            .expect("marker read"),
-        "genuine completion clears the episode marker"
-    );
 }
 
-/// A real turn start ends the monitoring-idle waiting period: the advisory
-/// marker clears at the turn-start choke point (`try_begin_outcome`
-/// `Started`), so a child that leaves monitoring-idle for a real turn and
-/// then stalls monitoring-idle AGAIN delivers a fresh advisory to the SAME
-/// still-armed watch — the settlement-only clear parked the watcher in
-/// silence through every later waiting period. Because the armed watch
-/// keeps its id across periods, the second advisory also proves the
-/// per-period event-id discriminator in the stable message id (a bare
-/// `advisory-wake:{watch.id}` would be dedup-suppressed). Same-period dedup
-/// is unchanged: a second idle before any turn stays silent.
+/// The advisory period is one PR wait, not one child turn: a child that
+/// runs turns during the wait (monitor wakes, parent messages) keeps the
+/// marker, so its watcher hears ONE advisory. An interim idle with no
+/// active PR monitor ends the wait; the next PR wait advises the SAME
+/// still-armed watch again, which also proves the per-period event-id
+/// discriminator in the stable message id (a bare `advisory-wake:{watch.id}`
+/// would be dedup-suppressed).
 #[tokio::test]
-async fn turn_start_opens_new_waiting_period_for_armed_watch() {
+async fn pr_wait_keeps_advisory_period_across_child_turns() {
     let (_t, svc, manager, _bus, ws) = setup_with_manager_fake_runtime().await;
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     svc.register_completion_watch(
         &ws,
@@ -25646,8 +25591,6 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
     )
     .expect("register watch");
 
-    // Period 1: monitoring idle → ONE advisory, watch stays armed, marker
-    // set.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25658,8 +25601,52 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
     assert_eq!(parent_message_count(&svc, &parent).await, 1);
     assert_eq!(svc.find_watches_for_child(&child).len(), 1);
 
-    // A second idle in the SAME period defers silently (regression guard:
-    // the turn-start clear must not weaken same-period dedup).
+    // Tear down the parent's wake-turn worker (its background spawn attempt
+    // errors without a provider but holds the busy slot meanwhile) so a
+    // later advisory persists to the transcript instead of parking in the
+    // queue.
+    manager.stop(&parent).await;
+
+    // The child runs turns inside the same PR wait: the marker stands and
+    // its later monitoring idles stay silent.
+    for _ in 0..3 {
+        let admission = manager
+            .try_begin_turn(&child, &ws)
+            .await
+            .expect("claim slot");
+        manager.release_slot(admission).await;
+        assert!(
+            svc.store()
+                .has_advisory_wake_delivery(&parent, &child)
+                .await
+                .expect("marker read"),
+            "a child turn inside the PR wait keeps the marker"
+        );
+        svc.handle_completion_event(&completion_event(
+            &ws,
+            AGENT_IDLE,
+            &child,
+            json!({ "agentId": child.0 }),
+        ))
+        .await;
+    }
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "one advisory for the whole PR wait"
+    );
+
+    // The PR wait ends while a hook keeps the child interim: no wake, but
+    // the marker clears.
+    svc.store()
+        .update_pr_monitor_state(
+            &first.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
+        .await
+        .expect("complete monitor");
+    seed_active_hook(&svc, &ws, &child, "deploy-check").await;
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25667,37 +25654,18 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
         json!({ "agentId": child.0 }),
     ))
     .await;
-    assert_eq!(
-        parent_message_count(&svc, &parent).await,
-        1,
-        "no second advisory in the same waiting period"
-    );
-    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
-
-    // Tear down the parent's wake-turn worker (its background spawn attempt
-    // errors without a provider but holds the busy slot meanwhile — see
-    // `deliv1_wake_or_create_drives_turn_via_runtime`) so the period-2
-    // advisory persists to the transcript instead of parking in the queue.
-    manager.stop(&parent).await;
-
-    // The child starts a REAL turn (e.g. a user message or hook-dispatch
-    // wake): the period is over and the marker clears at the claim.
-    let admission = manager
-        .try_begin_turn(&child, &ws)
-        .await
-        .expect("claim slot");
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
     assert!(
         !svc.store()
             .has_advisory_wake_delivery(&parent, &child)
             .await
             .expect("marker read"),
-        "turn start clears the once-per-period advisory marker"
+        "an idle with no active PR monitor ends the PR wait"
     );
-    manager.release_slot(admission).await;
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
 
-    // Period 2: the child stalls monitoring-idle again — the SAME armed
-    // watch hears a FRESH advisory instead of waiting in silence (the
-    // per-period stable id keeps it out of the durable-wake dedup).
+    // A new PR wait advises the same armed watch again.
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25708,40 +25676,23 @@ async fn turn_start_opens_new_waiting_period_for_armed_watch() {
     assert_eq!(
         parent_message_count(&svc, &parent).await,
         2,
-        "new waiting period delivers a fresh advisory"
+        "a new PR wait delivers a fresh advisory"
     );
     let text = parent_messages_text(&svc, &parent).await;
-    assert!(
-        text.contains("still waiting on external monitoring"),
-        "advisory wording: {text}"
-    );
-    assert_eq!(
-        svc.find_watches_for_child(&child).len(),
-        1,
-        "the watch survives both advisories"
-    );
-    assert!(
-        svc.store()
-            .has_advisory_wake_delivery(&parent, &child)
-            .await
-            .expect("marker read"),
-        "period-2 marker persisted"
-    );
+    assert!(text.contains("#43"), "names the new PR: {text}");
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
 }
 
-/// Grouped counterpart of the turn-start period boundary: an `after_all`
-/// group watch stays armed across periods and KEEPS ITS ID, so the second
-/// period's advisory must not be lost to the stable-message-id dedup — the
-/// stable id carries the triggering event id as the per-period
-/// discriminator (shared with the ungrouped shape). A bare
-/// `advisory-wake:{watch.id}` would silently swallow every advisory after
-/// the first even though the marker cleared.
+/// Grouped counterpart: an `after_all` group watch keeps its id across PR
+/// waits, keeps the marker through child turns inside one wait, and hears a
+/// fresh advisory (not lost to the stable-message-id dedup) in the next PR
+/// wait.
 #[tokio::test]
-async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
+async fn pr_wait_keeps_advisory_period_for_grouped_watch() {
     let (_t, svc, manager, _bus, ws) = setup_with_manager_fake_runtime().await;
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let gid = svc.get_or_create_delegation_group(&ws, &parent);
     svc.enroll_child_in_group(&gid, &child);
@@ -25755,7 +25706,6 @@ async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
     )
     .expect("grouped watch");
 
-    // Period 1: ONE grouped advisory; the watch stays armed.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25764,39 +25714,43 @@ async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
     ))
     .await;
     assert_eq!(parent_message_count(&svc, &parent).await, 1);
-    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
-
-    // Same period: a duplicate idle stays silent.
-    svc.handle_completion_event(&completion_event(
-        &ws,
-        AGENT_IDLE,
-        &child,
-        json!({ "agentId": child.0 }),
-    ))
-    .await;
-    assert_eq!(parent_message_count(&svc, &parent).await, 1);
-
-    // Tear down the parent's wake-turn worker (spawn errors without a
-    // provider but holds the busy slot meanwhile) so the period-2 advisory
-    // persists to the transcript instead of parking in the queue.
     manager.stop(&parent).await;
 
-    // Real turn: marker clears, period 2 opens.
     let admission = manager
         .try_begin_turn(&child, &ws)
         .await
         .expect("claim slot");
-    assert!(
-        !svc.store()
-            .has_advisory_wake_delivery(&parent, &child)
-            .await
-            .expect("marker read"),
-        "turn start clears the grouped pair's marker too"
-    );
     manager.release_slot(admission).await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "a child turn inside the PR wait sends no second grouped advisory"
+    );
 
-    // Period 2: the SAME armed watch (same id) delivers a second advisory —
-    // the per-period stable id keeps it out of the durable-wake dedup.
+    svc.store()
+        .update_pr_monitor_state(
+            &first.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
+        .await
+        .expect("complete monitor");
+    seed_active_hook(&svc, &ws, &child, "deploy-check").await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -25807,7 +25761,7 @@ async fn turn_start_opens_new_waiting_period_for_grouped_watch() {
     assert_eq!(
         parent_message_count(&svc, &parent).await,
         2,
-        "grouped watch hears a fresh advisory in the new waiting period"
+        "grouped watch hears a fresh advisory in the next PR wait"
     );
     let session = svc
         .store()
@@ -26153,7 +26107,7 @@ async fn busy_suppressed_monitoring_idle_advisory_heals_on_worker_exit() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     svc.register_completion_watch(
         &ws,
@@ -26196,7 +26150,7 @@ async fn busy_suppressed_monitoring_idle_advisory_heals_on_worker_exit() {
         text.contains("still waiting on external monitoring"),
         "advisory wording: {text}"
     );
-    assert!(text.contains("pr-watch"), "names the hook: {text}");
+    assert!(text.contains("#42"), "names the monitored PR: {text}");
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
         1,
@@ -26233,7 +26187,7 @@ async fn failed_advisory_wake_retries_without_another_event() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     let watch_id = svc
         .register_completion_watch_durable(
             &ws,
@@ -26332,7 +26286,7 @@ async fn sustained_marker_write_failure_advises_once_per_period() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     svc.register_completion_watch_durable(
         &ws,
         &ws,
@@ -26456,7 +26410,7 @@ async fn ask_then_watch_adoption_receives_monitoring_idle_advisory() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let ask_id = svc
         .register_completion_watch_strict_durable(
@@ -26603,7 +26557,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let hook = seed_active_hook(&svc, &ws, &child, "first-watch").await;
+    let monitor = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let watch_id = svc
         .register_completion_watch(
@@ -26636,12 +26590,16 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
     assert!(svc.remove_watch(&watch_id), "unwatch after the advisory");
     assert!(svc.find_watches_for_child(&child).is_empty());
 
-    // The hook dispatches and the child genuinely completes with NO watch
+    // The monitor completes and the child genuinely completes with NO watch
     // armed: the settlement must still clear the episode marker.
     svc.store()
-        .update_hook_state(&hook.hook_id, intent_core::HookState::Dispatched)
+        .update_pr_monitor_state(
+            &monitor.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
         .await
-        .expect("dispatch hook");
+        .expect("complete monitor");
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -26659,7 +26617,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
 
     // Episode 2: a fresh waiting episode with a re-registered watch advises
     // again.
-    seed_active_hook(&svc, &ws, &child, "second-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
     svc.register_completion_watch(
         &ws,
         &ws,
@@ -26682,7 +26640,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
         "the next episode's advisory is not suppressed by a leaked marker"
     );
     let text = parent_messages_text(&svc, &parent).await;
-    assert!(text.contains("second-watch"), "names the new hook: {text}");
+    assert!(text.contains("#43"), "names the new PR: {text}");
 
     // Settlement flavors beyond idle-completion also end the episode: an
     // agent:failed wake clears the marker (and retires the still-armed
@@ -26708,7 +26666,7 @@ async fn advisory_marker_clears_at_settlement_without_armed_watch() {
     );
 
     // ... and so does an agent:deleted wake for a later episode.
-    seed_active_hook(&svc, &ws, &child, "third-watch").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 44).await;
     svc.register_completion_watch(
         &ws,
         &ws,
@@ -26783,7 +26741,7 @@ async fn agent_waiting_monitoring_idle_gets_no_advisory() {
 }
 
 /// Grouped (`after_all`) monitoring-idle advisory: a grouped child idling
-/// while only hook-waiting delivers ONE immediate advisory wake in the
+/// while only PR-monitor-waiting delivers ONE immediate advisory wake in the
 /// STAB-160 grouped shape — `watchStillArmed: true`, no re-arm instruction,
 /// the grouped watch stays armed, NO group settlement recorded — duplicate
 /// deferred idles stay silent (shared once-per-episode marker), and the
@@ -26794,7 +26752,7 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let hook = seed_active_hook(&svc, &ws, &child, "pr-watch").await;
+    let monitor = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
 
     let gid = svc.get_or_create_delegation_group(&ws, &parent);
     svc.enroll_child_in_group(&gid, &child);
@@ -26808,7 +26766,7 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
     )
     .expect("grouped watch");
 
-    // (a) Idle while the hook is active: ONE grouped advisory wake; the
+    // (a) Idle while the PR monitor is active: ONE grouped advisory wake; the
     // grouped watch stays armed and nothing is recorded in the group.
     svc.handle_completion_event(&completion_event(
         &ws,
@@ -26842,7 +26800,7 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
         text.contains("still waiting on external monitoring"),
         "advisory wording: {text}"
     );
-    assert!(text.contains("pr-watch"), "names the hook: {text}");
+    assert!(text.contains("#42"), "names the monitored PR: {text}");
     assert!(
         text.contains("grouped watch on it stays armed"),
         "grouped trailer: {text}"
@@ -26885,13 +26843,17 @@ async fn grouped_monitoring_idle_delivers_one_advisory_and_group_settles_later()
         "no second advisory this episode"
     );
 
-    // (c) Hook dispatches; the child's next idle is its genuine completion:
+    // (c) The monitor completes; the child's next idle is its genuine completion:
     // the group records it, seals at the parent's idle, and fires exactly
     // one aggregated wake; the episode marker clears.
     svc.store()
-        .update_hook_state(&hook.hook_id, intent_core::HookState::Dispatched)
+        .update_pr_monitor_state(
+            &monitor.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
         .await
-        .expect("dispatch hook");
+        .expect("complete monitor");
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -27010,8 +26972,8 @@ async fn after_all_group_waits_for_hook_waiting_child() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        1,
-        "sealed group waits for the hook-waiting child (only the grouped advisory delivered)"
+        0,
+        "sealed group waits silently for the hook-waiting child"
     );
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
@@ -27034,7 +26996,7 @@ async fn after_all_group_waits_for_hook_waiting_child() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        2,
+        1,
         "group settles with exactly one aggregated wake"
     );
     let text = parent_messages_text(&svc, &parent).await;
@@ -29834,8 +29796,8 @@ async fn hook_waiting_child_settlement_still_deferred_after_seal() {
             .sealed
     );
 
-    // Child idles while its hook is active: deferred — not recorded, only
-    // the grouped monitoring-idle advisory wake delivers.
+    // Child idles while its hook is active: deferred silently — not recorded,
+    // and a hook-only wait sends no advisory.
     svc.handle_completion_event(&completion_event(
         &ws,
         AGENT_IDLE,
@@ -29850,7 +29812,7 @@ async fn hook_waiting_child_settlement_still_deferred_after_seal() {
         group.completed_agent_ids.is_empty(),
         "hook-waiting idle is not recorded as settlement"
     );
-    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
     assert_eq!(
         svc.find_watches_for_child(&child).len(),
         1,
@@ -29872,7 +29834,7 @@ async fn hook_waiting_child_settlement_still_deferred_after_seal() {
     .await;
     assert_eq!(
         parent_message_count(&svc, &parent).await,
-        2,
+        1,
         "group settles with exactly one aggregated wake"
     );
     assert!(svc.delegation_group_for_parent(&parent).is_none());
@@ -50945,7 +50907,7 @@ async fn send_queued_message_now_store_only_processing_requires_successful_persi
 }
 
 #[intent_test_macros::daemon_test]
-async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel() {
+async fn script_monitor_waiting_defers_silently_and_after_all_retire_on_silent_cancel() {
     for grouped in [false, true] {
         let (_t, svc, ws) = setup().await;
         let svc = FakeRuntime::install(svc);
@@ -50986,10 +50948,11 @@ async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel()
             .await;
         svc.handle_completion_event(&completion_event(&ws, AGENT_IDLE, &child, data))
             .await;
-        assert_eq!(parent_message_count(&svc, &parent).await, 1);
-        assert!(parent_messages_text(&svc, &parent)
-            .await
-            .contains("Monitor check"));
+        assert_eq!(
+            parent_message_count(&svc, &parent).await,
+            0,
+            "a script-monitor-only wait sends no advisory"
+        );
         assert_eq!(svc.find_watches_for_child(&child).len(), 1);
         if grouped {
             svc.handle_completion_event(&completion_event(
@@ -51030,7 +50993,7 @@ async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel()
             ))
             .await;
             assert_eq!(svc.find_watches_for_child(&child).len(), 1);
-            assert_eq!(parent_message_count(&svc, &parent).await, 1);
+            assert_eq!(parent_message_count(&svc, &parent).await, 0);
             park.release.notify_one();
         }
         timeout(
@@ -51056,7 +51019,7 @@ async fn script_monitor_waiting_advisory_and_after_all_retire_on_silent_cancel()
         .expect("cancellation redelivery retires the in-memory watch");
         wait_for_persisted_watches(&svc, 0).await;
         assert!(svc.find_watches_for_child(&child).is_empty());
-        assert_eq!(parent_message_count(&svc, &parent).await, 2);
+        assert_eq!(parent_message_count(&svc, &parent).await, 1);
         assert!(svc
             .ports
             .runtime()
