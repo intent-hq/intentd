@@ -314,24 +314,30 @@ impl Store {
         new_host: &ClientId,
         owner_agent_id: Option<&AgentId>,
     ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
-        dispatch!(self, backend => backend.reassign_browser_tab_host(tab_id, new_host, owner_agent_id, None).await)
+        dispatch!(self, backend => backend.reassign_browser_tab_host(tab_id, new_host, owner_agent_id, None, None).await)
     }
 
-    /// [`Store::reassign_browser_tab_host`] with its events in the same
-    /// transaction ([`TxEvents`]).
+    /// [`Store::reassign_browser_tab_host`] for a claim, with its events in
+    /// the same transaction ([`TxEvents`]). `expected_pin` is the
+    /// workspace's browser-client pin the caller chose `new_host` by: when
+    /// the stored pin, read in this transaction, differs (another process's
+    /// setter moved it since), nothing is written and the call fails with
+    /// `Error::Conflict` carrying the stored pin, so the caller chooses its
+    /// host again.
     ///
     /// # Errors
     ///
-    /// As [`Store::reassign_browser_tab_host`], and the error of building
-    /// or appending the events.
+    /// As [`Store::reassign_browser_tab_host`]; `Error::Conflict` for a
+    /// moved pin; the error of building or appending the events.
     pub async fn reassign_browser_tab_host_with_events(
         &self,
         tab_id: &str,
         new_host: &ClientId,
         owner_agent_id: Option<&AgentId>,
+        expected_pin: Option<&ClientId>,
         events: TxEvents<'_, Option<(BrowserTab, serde_json::Value)>>,
     ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
-        dispatch!(self, backend => backend.reassign_browser_tab_host(tab_id, new_host, owner_agent_id, Some(&events)).await)
+        dispatch!(self, backend => backend.reassign_browser_tab_host(tab_id, new_host, owner_agent_id, Some(expected_pin), Some(&events)).await)
     }
 
     /// Driving-client switch (REV-2 Model 10, `workspace.setBrowserClient`):
@@ -626,6 +632,7 @@ impl crate::SqliteStore {
         tab_id: &str,
         new_host: &ClientId,
         owner_agent_id: Option<&AgentId>,
+        expected_pin: Option<Option<&ClientId>>,
         events: Option<&TxEvents<'_, Option<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
         let pool = self.write_pool().clone();
@@ -642,6 +649,18 @@ impl crate::SqliteStore {
                     else {
                         return Ok(None);
                     };
+                    if let Some(expected) = expected_pin {
+                        let pin: Option<Option<String>> = sqlx::query_scalar(
+                            "SELECT browser_client_id FROM workspace WHERE id = ?",
+                        )
+                        .bind(&tab.workspace_id.0)
+                        .fetch_optional(tx.conn())
+                        .await
+                        .map_err(|e| {
+                            Error::Internal(format!("read browser client pin failed: {e}"))
+                        })?;
+                        refuse_moved_pin(pin.flatten(), expected)?;
+                    }
                     let Some((updated, changes)) = reassigned(tab, new_host, owner_agent_id)?
                     else {
                         return Ok(None);
@@ -883,6 +902,17 @@ pub(crate) fn reassigned(
     }
     updated.updated_at = now_iso();
     Ok(Some((updated, serde_json::Value::Object(changes))))
+}
+
+/// `Error::Conflict` when the stored pin is not the one a claim chose its
+/// host by.
+pub(crate) fn refuse_moved_pin(stored: Option<String>, expected: Option<&ClientId>) -> Result<()> {
+    if stored.as_deref() == expected.map(ClientId::as_str) {
+        return Ok(());
+    }
+    Err(Error::Conflict {
+        current: serde_json::json!({ "browserClientId": stored }),
+    })
 }
 
 /// The ids whose `displayed` fact a claim's re-home clears: the tab's, when

@@ -387,6 +387,22 @@ impl Services {
             .await
     }
 
+    /// Test seam: `refresh_queue_from_store`.
+    pub async fn refresh_queue_from_store_for_test(&self, agent_id: &AgentId) {
+        self.refresh_queue_from_store(agent_id).await;
+    }
+
+    /// Test seam: `publish_queue_updated_after_drain_persist` (publish the
+    /// current snapshot without a write-through).
+    pub async fn publish_queue_snapshot_for_test(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) {
+        self.publish_queue_updated_after_drain_persist(agent_id, workspace_id)
+            .await;
+    }
+
     /// Test seam: `publish_queue_updated` (persist, then publish).
     pub async fn publish_queue_updated_for_test(&self, agent_id: &AgentId) {
         self.publish_queue_updated(agent_id).await;

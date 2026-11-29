@@ -257,10 +257,17 @@ impl SqliteEventTx {
             #[cfg(test)]
             pauses: TxPauses::default(),
         };
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(tx.conn())
-            .await
-            .map_err(|e| Error::Internal(format!("begin IMMEDIATE failed: {e}")))?;
+        if let Err(e) = sqlx::query("BEGIN IMMEDIATE").execute(tx.conn()).await {
+            let message = format!("begin IMMEDIATE failed: {e}");
+            if crate::is_busy_message(&message) {
+                // A busy BEGIN opened no transaction: hand the connection
+                // back to the pool, not to the drop guard, which would close
+                // the sole write connection on every busy retry. Any other
+                // failure leaves the guard to close it.
+                drop(tx.conn.take());
+            }
+            return Err(Error::Internal(message));
+        }
         Ok(tx)
     }
 

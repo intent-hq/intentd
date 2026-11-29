@@ -13,8 +13,8 @@ use sqlx::{PgConnection, Row};
 
 use super::{PgStore, WriteTx};
 use crate::browser_tab_repo::{
-    moved_hosts, moved_ids, new_tab, reassigned, reject_foreign_host, reject_tombstone,
-    reject_workspace_move, DisplayedOverlay, StoredTab, COLUMNS,
+    moved_hosts, moved_ids, new_tab, reassigned, refuse_moved_pin, reject_foreign_host,
+    reject_tombstone, reject_workspace_move, DisplayedOverlay, StoredTab, COLUMNS,
 };
 use crate::event_repo::TxEvents;
 
@@ -300,6 +300,7 @@ impl PgStore {
         tab_id: &str,
         new_host: &ClientId,
         owner_agent_id: Option<&AgentId>,
+        expected_pin: Option<Option<&ClientId>>,
         events: Option<&TxEvents<'_, Option<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
         let mut tx = self.begin_write().await?;
@@ -307,6 +308,19 @@ impl PgStore {
         else {
             return Ok(None);
         };
+        if let Some(expected) = expected_pin {
+            // Under the tenant writer lock: the pin as the last setter, in
+            // any process, committed it.
+            let pin: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT browser_client_id FROM workspace WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(self.tenant())
+            .bind(&tab.workspace_id.0)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed("read browser client pin"))?;
+            refuse_moved_pin(pin.flatten(), expected)?;
+        }
         let Some((updated, changes)) = reassigned(tab, new_host, owner_agent_id.cloned())? else {
             return Ok(None);
         };

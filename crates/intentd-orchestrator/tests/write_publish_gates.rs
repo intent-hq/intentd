@@ -516,3 +516,91 @@ async fn every_queue_snapshot_carries_its_queue_version() {
         "the newest version shows the stored queue"
     );
 }
+
+/// U1, refresh window: A's queue refresh has recorded the stored version B
+/// wrote and is held before adopting B's rows; A publishes its snapshot in
+/// that window. The snapshot must not carry the new version with the old
+/// rows: a client keeping the highest version would keep the stale queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_snapshot_never_labels_old_rows_with_a_newer_version() {
+    let Some(pool) = pool().await else { return };
+    let (store_a, store_b) = two_processes(&pool, "queue-adopt").await;
+    let ws = seed_workspace(&store_a).await;
+    let agent = seed_agent(&store_a, &ws, "agent-queue-adopt").await;
+    let park = PausePoint::new("queue_adopt");
+    let a = process(store_a.clone()).with_write_step_park_for_test("queue_adopt", park.clone());
+    let b = process(store_b.clone());
+    let _ = a.enqueue_message_for_test(
+        &agent,
+        "from-a".into(),
+        None,
+        None,
+        None,
+        false,
+        MessageOrigin::User,
+    );
+    a.persist_queue_snapshot_for_test(&agent).await;
+    let _ = b.enqueue_message_for_test(
+        &agent,
+        "from-b".into(),
+        None,
+        None,
+        None,
+        false,
+        MessageOrigin::User,
+    );
+    b.persist_queue_snapshot_for_test(&agent).await;
+
+    let mut refresh = tokio::spawn({
+        let (a, agent) = (a.clone(), agent.clone());
+        async move { a.refresh_queue_from_store_for_test(&agent).await }
+    });
+    assert!(
+        park.reached(&mut refresh).await.is_none(),
+        "A's refresh is held before adopting"
+    );
+    // A publishes inside the window: its memory still holds only its own row.
+    with_caller(
+        Caller::Daemon,
+        a.publish_queue_snapshot_for_test(&agent, &ws),
+    )
+    .await;
+    park.release();
+    refresh.await.unwrap();
+    with_caller(
+        Caller::Daemon,
+        a.publish_queue_snapshot_for_test(&agent, &ws),
+    )
+    .await;
+
+    // Each snapshot shows at least the rows of the version it names: the
+    // versions A and B wrote are 1 (A's row) and 2 (both rows).
+    let snapshots = events_of(&store_a, AGENT_QUEUE_UPDATED).await;
+    let published: Vec<(u64, Vec<String>)> = snapshots
+        .iter()
+        .filter_map(|e| {
+            let version = e["data"]["queueVersion"].as_u64()?;
+            let mut shown: Vec<String> = e["data"]["queue"]
+                .as_array()?
+                .iter()
+                .filter_map(|entry| entry["content"].as_str().map(str::to_owned))
+                .collect();
+            shown.sort();
+            Some((version, shown))
+        })
+        .collect();
+    let (stale, adopted) = (
+        &published[published.len() - 2],
+        &published[published.len() - 1],
+    );
+    assert_eq!(
+        stale.1,
+        ["from-a"],
+        "the window's snapshot holds A's row only: {published:?}"
+    );
+    assert!(
+        stale.0 < adopted.0,
+        "the window's snapshot names an older version than the adopted one: {published:?}"
+    );
+    assert_eq!(adopted.1, ["from-a", "from-b"], "{published:?}");
+}

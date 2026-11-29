@@ -12029,6 +12029,7 @@ impl Services {
                 );
                 return false;
             }
+            let raw_marker = current_value.cloned();
             let current_value = current_value.and_then(Value::as_str).map(str::to_string);
             let expected = if session.pending_questions_marker_written() {
                 current_value.as_deref().map(Some)
@@ -12078,12 +12079,14 @@ impl Services {
                     return true;
                 }
                 Ok(false) => {
-                    // Answered, or the marker moved since the read: only the
+                    // Answered, or the marker moved since the read (set,
+                    // cleared, or first written as a clear): only the
                     // latter is worth another look.
                     match self.store.get_agent_session_summary(agent_id).await {
                         Ok(now)
-                            if now.pending_questions_message_id()
-                                != current_value.as_deref().filter(|v| !v.is_empty()) => {}
+                            if now.metadata.as_ref().and_then(|metadata| {
+                                metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY)
+                            }) != raw_marker.as_ref() => {}
                         _ => return false,
                     }
                 }
@@ -14346,8 +14349,10 @@ impl Services {
     /// ([`intent_store::Store::surface_attention_request`]), and only while
     /// it is still the pending request: a clear or a newer raise in another
     /// process then commits wholly before or after it, so the log's last
-    /// attention event matches the row. Returns where the request stands; a
-    /// store failure publishes the event as before and reads as current.
+    /// attention event matches the row. Returns where the request stands. A
+    /// store failure publishes nothing (the stored fields still surface
+    /// through list/get reads) and reads as superseded, so the notice still
+    /// goes out but no event can re-arm a request another process cleared.
     async fn surface_attention_update(
         &self,
         workspace_id: &WorkspaceId,
@@ -14409,8 +14414,7 @@ impl Services {
             Ok(state) => state,
             Err(e) => {
                 tracing::warn!(agent = %caller.0, error = %e, "attention surfacing: request read failed");
-                crate::publish_event(self.event_bus.as_ref(), event()).await;
-                State::Current
+                State::Superseded
             }
         }
     }
@@ -19502,6 +19506,7 @@ impl Services {
         if let Some(merged) = sync.merged {
             self.adopt_stored_queue(agent_id, &rows, merged);
         }
+        self.note_queue_version_shown(agent_id);
         if let Some(entry) = self
             .agent_queues
             .lock()
@@ -21426,6 +21431,7 @@ impl Services {
         if let Some(merged) = sync.merged {
             self.adopt_stored_queue(agent_id, &rows, merged);
         }
+        self.note_queue_version_shown(agent_id);
         Ok(sync.lost)
     }
 
@@ -21462,6 +21468,7 @@ impl Services {
                 if let Some(merged) = sync.merged {
                     self.adopt_stored_queue(agent_id, &rows, merged);
                 }
+                self.note_queue_version_shown(agent_id);
                 !sync.lost.iter().any(|lost| lost == id)
             }
             Err(e) => {
@@ -21475,7 +21482,11 @@ impl Services {
     async fn refresh_queue_locked(&self, agent_id: &AgentId) {
         let rows = self.queue_rows(agent_id);
         match self.store.refresh_agent_queue(agent_id, &rows).await {
-            Ok(Some(merged)) => self.adopt_stored_queue(agent_id, &rows, merged),
+            Ok(Some(merged)) => {
+                self.park_write_step("queue_adopt").await;
+                self.adopt_stored_queue(agent_id, &rows, merged);
+                self.note_queue_version_shown(agent_id);
+            }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(agent = %agent_id, error = %e, "agent queue refresh failed");
@@ -21866,6 +21877,19 @@ impl Services {
     /// kept and still persisted by its own write-through. Entries that are
     /// never persisted (monitor turns) keep their place. Skipped once
     /// shutdown froze the drains: memory is only flushed from then on.
+    /// Note the stored version of `agent_id`'s queue as this process last
+    /// wrote or read it, once memory holds those rows (after the write or
+    /// the adoption, under the persist gate), for the `queueVersion` of
+    /// later snapshots. A no-op on `SQLite`.
+    fn note_queue_version_shown(&self, agent_id: &AgentId) {
+        if let Some(version) = self.store.agent_queue_version(agent_id) {
+            self.queue_versions_shown
+                .lock()
+                .expect("queue versions poisoned")
+                .insert(agent_id.clone(), version);
+        }
+    }
+
     fn adopt_stored_queue(
         &self,
         agent_id: &AgentId,
@@ -22202,6 +22226,7 @@ impl Services {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     guard.entry(agent_id.clone())
                 {
+                    self.note_queue_version_shown(&agent_id);
                     count += queue.len();
                     for m in &queue {
                         if m.hold_kind.is_some() {
@@ -22326,10 +22351,19 @@ impl Services {
     async fn publish_queue_event(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) {
         self.park_write_step("queue_publish").await;
         let _gate = self.agent_queue_publish_gate.lock().await;
-        // Read before the snapshot: the snapshot is at least as new as the
-        // version, never older, so a client that keeps the highest version
-        // drops only snapshots another process superseded.
-        let queue_version = self.store.agent_queue_version(agent_id);
+        // The version memory shows, read before the snapshot: the snapshot
+        // is at least as new as the version, never older, so a client that
+        // keeps the highest version drops only snapshots another process
+        // superseded. Not the store's: a refresh records the stored version
+        // before memory adopts its rows.
+        let queue_version = self.store.agent_queues_shared().then(|| {
+            self.queue_versions_shown
+                .lock()
+                .expect("queue versions poisoned")
+                .get(agent_id)
+                .copied()
+                .unwrap_or(0)
+        });
         let mut queue = self.queue_snapshot(agent_id);
         crate::principal_ops::MessageAuthorResolver::new(self, workspace_id)
             .attach_queue(&mut queue)
@@ -22585,6 +22619,8 @@ impl Services {
                         self.adopt_stored_queue(target_id, &rows, merged);
                         target_changed = true;
                     }
+                    self.note_queue_version_shown(poisoned_id);
+                    self.note_queue_version_shown(target_id);
                 }
                 Err(e) => {
                     // Roll back the in-memory drain and skip GC: the

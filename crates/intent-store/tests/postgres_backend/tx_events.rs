@@ -358,3 +358,65 @@ parity_test!(
         assert_eq!(logged(&store).await, ["test:surfaced", "test:cleared"]);
     }
 );
+
+parity_test!(
+    a_claim_refuses_a_pin_moved_since_it_chose_its_host,
+    |store| {
+        let agent = seed_agent(&store, None).await;
+        let first = client(&store, "desktop-first").await;
+        let old_pin = client(&store, "desktop-old").await;
+        let new_pin = client(&store, "desktop-new").await;
+        store
+            .upsert_browser_tab(&first, tab("t-claim", "https://c", None))
+            .await
+            .unwrap();
+        store
+            .set_workspace_browser_client(&ws(), Some(&new_pin))
+            .await
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let build = |moved: &Option<(intent_core::BrowserTab, Value)>| {
+            Ok(moved
+                .iter()
+                .map(|_| event("test:claimed", json!({})))
+                .collect())
+        };
+
+        // Chosen by the old pin: refused, nothing written or appended.
+        let refused = store
+            .reassign_browser_tab_host_with_events(
+                "t-claim",
+                &old_pin,
+                Some(&agent),
+                Some(&old_pin),
+                TxEvents::new(&build, recorder.clone()),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(Error::Conflict { .. })),
+            "{refused:?}"
+        );
+        let tab_now = store.get_browser_tab("t-claim").await.unwrap().unwrap();
+        assert_eq!(
+            tab_now.host_client_id, first,
+            "the refused claim wrote nothing"
+        );
+        assert!(logged(&store).await.is_empty());
+
+        // Chosen by the stored pin: the claim lands with its event.
+        store
+            .reassign_browser_tab_host_with_events(
+                "t-claim",
+                &new_pin,
+                Some(&agent),
+                Some(&new_pin),
+                TxEvents::new(&build, recorder.clone()),
+            )
+            .await
+            .unwrap()
+            .expect("moved");
+        let tab_now = store.get_browser_tab("t-claim").await.unwrap().unwrap();
+        assert_eq!(tab_now.host_client_id, new_pin);
+        assert_eq!(logged(&store).await, ["test:claimed"]);
+    }
+);

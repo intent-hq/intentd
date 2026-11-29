@@ -689,6 +689,12 @@ pub struct Services {
     /// store (Postgres), writes merge with their changes and reads and drains
     /// refresh from it first ([`agent_ops::Services::refresh_queue_from_store`]).
     agent_queues: Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>,
+    /// Per agent, the stored queue version [`Self::agent_queues`] shows (at
+    /// least), on a store other processes share: noted under the persist
+    /// gate after each queue write or adoption, never before memory holds
+    /// the rows, so a published `agent:queue:updated` never labels older
+    /// rows with a newer `queueVersion`. Empty on `SQLite`.
+    queue_versions_shown: Arc<Mutex<HashMap<AgentId, u64>>>,
     queue_submission_order: Arc<AtomicU64>,
     /// Entries a drain arm has popped from `agent_queues` but whose user rows
     /// are not yet persisted (PROTOCOL §6.5 drain ordering). Client-visible
@@ -1991,6 +1997,7 @@ impl Services {
             event_bus: None,
             agent_workers: Arc::new(agent_workers::AgentWorkers::default()),
             agent_queues: Arc::new(Mutex::new(HashMap::new())),
+            queue_versions_shown: Arc::default(),
             queue_submission_order: Arc::new(AtomicU64::new(0)),
             draining_queue_entries: Arc::new(Mutex::new(HashMap::new())),
             draining_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3492,7 +3499,9 @@ impl Services {
     /// when a test parked it ([`Services::with_write_step_park`]); a no-op
     /// otherwise and in production builds. Steps: `"browser_tab_upsert"`,
     /// `"browser_pin_migrate"`, `"pending_questions_marker"`,
-    /// `"pending_proposals"`, `"attention_raise"`, `"queue_publish"`.
+    /// `"pending_proposals"`, `"attention_raise"`, `"queue_publish"`,
+    /// `"queue_adopt"` (a queue refresh between the store's read and the
+    /// adoption of the stored rows).
     #[doc(hidden)]
     #[cfg_attr(
         not(any(test, feature = "test-hooks")),

@@ -284,41 +284,59 @@ impl BrowserTabRoutingExt for Services {
                 "native browser tabs cannot be claimed for automation".into(),
             ));
         }
-        let new_host = self
-            .claim_commit_host(&current.workspace_id, executed_on)
-            .await?;
-        if self.browser_client_navigation_only(&new_host).await? {
-            return Err(Error::InvalidParams(
-                "native browser clients cannot host automation tabs".into(),
-            ));
-        }
-        let events = |moved: &Option<(BrowserTab, Value)>| {
-            moved
-                .iter()
-                .map(|(tab, changes)| tab_event(BROWSER_TAB_UPDATED, &new_host, tab, Some(changes)))
-                .collect::<Vec<_>>()
-        };
+        /// Host choices before giving up while other processes keep moving
+        /// the workspace's pin under this claim.
+        const CLAIM_PIN_ATTEMPTS: usize = 3;
         let plan = self.tx_event_plan().await;
-        let moved = match &plan {
-            Some(plan) => {
-                let build =
-                    |moved: &Option<(BrowserTab, Value)>| Ok(plan.appendable(events(moved)));
-                self.store()
-                    .reassign_browser_tab_host_with_events(
-                        tab_id,
-                        &new_host,
-                        agent_id,
-                        TxEvents::new(&build, tab_hand_off(self, plan, Assignment::Always)),
-                    )
-                    .await?
+        let mut attempt = 0;
+        let (new_host, moved) = loop {
+            attempt += 1;
+            // The host is chosen by this pin; the write refuses if another
+            // process's setter moved it since, and the host is chosen again.
+            let pin = self
+                .store()
+                .workspace_browser_client(&current.workspace_id)
+                .await?;
+            let new_host = self
+                .claim_commit_host(&current.workspace_id, executed_on)
+                .await?;
+            if self.browser_client_navigation_only(&new_host).await? {
+                return Err(Error::InvalidParams(
+                    "native browser clients cannot host automation tabs".into(),
+                ));
             }
-            None => {
-                self.store()
-                    .reassign_browser_tab_host(tab_id, &new_host, agent_id)
-                    .await?
+            let build = |moved: &Option<(BrowserTab, Value)>| {
+                Ok(match &plan {
+                    Some(plan) => plan.appendable(claim_events(&new_host, moved)),
+                    None => Vec::new(),
+                })
+            };
+            let hand_off = match &plan {
+                Some(plan) => tab_hand_off(self, plan, Assignment::Always),
+                None => std::sync::Arc::new(intent_store::NoHandOff),
+            };
+            match self
+                .store()
+                .reassign_browser_tab_host_with_events(
+                    tab_id,
+                    &new_host,
+                    agent_id,
+                    pin.as_ref(),
+                    TxEvents::new(&build, hand_off),
+                )
+                .await
+            {
+                Err(Error::Conflict { .. }) if attempt < CLAIM_PIN_ATTEMPTS => {}
+                moved => break (new_host, moved?),
             }
         };
-        after_tab_write(self, plan.as_ref(), events(&moved), Assignment::Always).await;
+        after_tab_write(
+            self,
+            plan.as_ref(),
+            claim_events(&new_host, &moved),
+            Assignment::Always,
+        )
+        .await;
         self.feature_desktop().changed.notify_waiters();
         Ok(())
     }
@@ -819,6 +837,14 @@ async fn after_tab_write(
         }
     }
     svc.publish_after_write(plan, rest).await;
+}
+
+/// The `browser:tab-updated` of a claim that moved a tab to `host`.
+fn claim_events(host: &ClientId, moved: &Option<(BrowserTab, Value)>) -> Vec<NewEvent> {
+    moved
+        .iter()
+        .map(|(tab, changes)| tab_event(BROWSER_TAB_UPDATED, host, tab, Some(changes)))
+        .collect()
 }
 
 /// One `browser:tab-updated` per re-homed tab, attributed to `host`.
