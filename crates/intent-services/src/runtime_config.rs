@@ -35,14 +35,23 @@ pub(crate) const HOOK_STORE_RETRY_BASE: Duration = Duration::from_secs(1);
 pub type HookStoreFault = Arc<Mutex<Box<dyn FnMut(&str) -> Option<Error> + Send>>>;
 
 /// Test seam for a race window: lets a test hold a task inside a window
-/// (signal `entered`, await `release`). Used for `supervise()`'s
-/// pre-registration window (monorepo#1180).
-#[derive(Default)]
-pub struct SupervisePark {
-    /// Signaled by the parked task on entering the window.
-    pub entered: tokio::sync::Notify,
-    /// Held by the parked task inside the window until the test releases it.
-    pub release: tokio::sync::Notify,
+/// (the task awaits `pause()`; the test calls `reached` / `release`). Used
+/// for `supervise()`'s pre-registration window (monorepo#1180). Every wait
+/// is bounded, so a test fails instead of hanging.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type SupervisePark = intentd_test_support::PausePoint;
+
+/// Production stand-in for the test seam: uninhabited, so every park slot
+/// stays `None` and [`SupervisePark::pause`] never runs.
+#[cfg(not(any(test, feature = "test-hooks")))]
+pub enum SupervisePark {}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+impl SupervisePark {
+    /// Never called: no value of this type exists.
+    pub fn pause(&self) -> std::future::Ready<()> {
+        match *self {}
+    }
 }
 
 /// The set of `script.*` test park seams (all `None` in production wiring),

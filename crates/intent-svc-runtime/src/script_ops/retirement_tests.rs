@@ -60,7 +60,7 @@ async fn retirement_start_output_events_and_rerun_preserve_previous_result() {
         .as_str()
         .unwrap()
         .contains("retained"));
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     let old_generation = mgr
@@ -71,9 +71,7 @@ async fn retirement_start_output_events_and_rerun_preserve_previous_result() {
         .unwrap()
         .generation;
     mgr.start(&h.ws, &id).await.unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     {
         let lock = mgr.locks.definition_lock(&id);
         let _guard = lock.lock().await;
@@ -92,7 +90,7 @@ async fn retirement_start_output_events_and_rerun_preserve_previous_result() {
         mgr.archive(&h.ws, vec![id.clone()], true).await.unwrap()["skipped"][0]["reason"],
         "live"
     );
-    park.release.notify_one();
+    park.release();
     let next = retired(&h, &id).await;
     assert!(next.last_run.unwrap().started_at.is_some());
 }
@@ -174,13 +172,11 @@ async fn retirement_startup_failure_stop_and_timeout_have_explicit_outcomes() {
 async fn retirement_stop_pending_start_and_restart_gap_do_not_deadlock() {
     let h = harness().await;
     let id = one_off(&h, "cat").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let stopping = {
         let mgr = mgr.clone();
         let ws = h.ws.clone();
@@ -204,7 +200,7 @@ async fn retirement_stop_pending_start_and_restart_gap_do_not_deadlock() {
     })
     .await
     .unwrap();
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, stopping)
         .await
         .unwrap()
@@ -215,9 +211,7 @@ async fn retirement_stop_pending_start_and_restart_gap_do_not_deadlock() {
     assert!(cancelled.started_at.is_none() && cancelled.exit_code.is_none());
     assert_eq!(mgr.status(&h.ws, &id).unwrap()["status"], "idle");
     mgr.restart(&h.ws, &id).await.unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let row = h
         .services
         .store()
@@ -235,7 +229,7 @@ async fn retirement_stop_pending_start_and_restart_gap_do_not_deadlock() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.stop(&ws, &id).await })
     };
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, stopping)
         .await
         .unwrap()
@@ -472,13 +466,11 @@ async fn retirement_dropped_run_waiter_finishes_and_shutdown_recovers_pending_st
         intent_core::ScriptRunOutcome::Cancelled
     );
     let pending = one_off(&h, "cat").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     mgr.start(&h.ws, &pending).await.unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let shutdown = {
         let mgr = mgr.clone();
         intent_core::spawn_daemon(async move { mgr.stop_all().await })
@@ -500,7 +492,7 @@ async fn retirement_dropped_run_waiter_finishes_and_shutdown_recovers_pending_st
     })
     .await
     .unwrap();
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, shutdown)
         .await
         .unwrap()
@@ -579,7 +571,7 @@ async fn retirement_unobservable_exit_and_stale_finalizer_are_fenced() {
 async fn retirement_cancelled_waiter_cannot_split_committed_result_and_registry() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("settlement committed");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_committed = Some(park.clone());
     let run = {
@@ -588,9 +580,7 @@ async fn retirement_cancelled_waiter_cannot_split_committed_result_and_registry(
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.run(&ws, &id, None, Some(5)).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     run.abort();
     assert!(run.await.unwrap_err().is_cancelled());
     assert!(h
@@ -602,7 +592,7 @@ async fn retirement_cancelled_waiter_cannot_split_committed_result_and_registry(
         .unwrap()
         .archived_at
         .is_some());
-    park.release.notify_one();
+    park.release();
     let lock = mgr.locks.definition_lock(&id);
     let _guard = tokio::time::timeout(LIVENESS, lock.lock()).await.unwrap();
     let def = h
@@ -622,13 +612,11 @@ async fn retirement_cancelled_waiter_cannot_split_committed_result_and_registry(
 async fn retirement_shutdown_in_restart_teardown_recovers_only_predecessor() {
     let h = harness().await;
     let id = one_off(&h, "cat").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("supervise");
     let mut mgr = h.services.script_manager();
     mgr.parks.supervise = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let old = h.services.store().pending_script_runs().await.unwrap()[0]
         .2
         .clone();
@@ -661,7 +649,7 @@ async fn retirement_shutdown_in_restart_teardown_recovers_only_predecessor() {
         "successor admission must follow predecessor settlement"
     );
     mgr.stop_all().await;
-    park.release.notify_one();
+    park.release();
     assert!(
         tokio::time::timeout(LIVENESS, restart)
             .await
@@ -706,7 +694,7 @@ async fn retirement_shutdown_in_restart_teardown_recovers_only_predecessor() {
 async fn retirement_shutdown_drains_known_result_before_returning() {
     let h = harness().await;
     let id = one_off(&h, "printf final").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     let run = {
@@ -715,9 +703,7 @@ async fn retirement_shutdown_drains_known_result_before_returning() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.run(&ws, &id, None, Some(5)).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let shutdown = {
         let mgr = mgr.clone();
         intent_core::spawn_daemon(async move { mgr.stop_all().await })
@@ -743,7 +729,7 @@ async fn retirement_shutdown_drains_known_result_before_returning() {
         !shutdown.is_finished(),
         "shutdown drains pending known results"
     );
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, shutdown)
         .await
         .unwrap()
@@ -772,7 +758,7 @@ async fn retirement_shutdown_drains_known_result_before_returning() {
 async fn retirement_recovery_fences_a_pending_finalizer() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     let run = {
@@ -781,9 +767,7 @@ async fn retirement_recovery_fences_a_pending_finalizer() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.run(&ws, &id, None, Some(5)).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     // A new daemon has independent admission locks. Its CAS consumes the same
     // durable token; a delayed old finalizer cannot overwrite the recovery.
     let fresh = crate::test_runtime::with_runtime(Services::new_isolated(Store::open(&h.tmp.path).await.unwrap()));
@@ -798,12 +782,10 @@ async fn retirement_recovery_fences_a_pending_finalizer() {
         recovered.last_run.as_ref().unwrap().outcome,
         intent_core::ScriptRunOutcome::Interrupted
     );
-    park.release.notify_one();
+    park.release();
     // The waiter also queues an owned finalizer; release its test-only park.
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
-    park.release.notify_one();
+    park.wait_reached().await;
+    park.release();
     run.await.unwrap().unwrap();
     let after = fresh
         .store()
@@ -839,7 +821,7 @@ async fn retirement_shutdown_preserves_terminal_result_before_marker_persistence
         )
         .await;
         let mut sub = subscribe(&h);
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("terminal persist");
         let mut mgr = h.services.script_manager();
         mgr.parks.terminal_persist = Some(park.clone());
         let run = if use_run {
@@ -853,9 +835,7 @@ async fn retirement_shutdown_preserves_terminal_result_before_marker_persistence
             mgr.start(&h.ws, &id).await.unwrap();
             None
         };
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .unwrap();
+        park.wait_reached().await;
         let shutdown = {
             let mgr = mgr.clone();
             intent_core::spawn_daemon(async move { mgr.stop_all().await })
@@ -882,7 +862,7 @@ async fn retirement_shutdown_preserves_terminal_result_before_marker_persistence
             let m = entries.get(&(h.ws.clone(), id.clone())).unwrap();
             (m.pending_result.clone(), m.running_at_shutdown)
         };
-        park.release.notify_one();
+        park.release();
         tokio::time::timeout(LIVENESS, shutdown)
             .await
             .unwrap()
@@ -944,13 +924,11 @@ async fn retirement_shutdown_preserves_terminal_result_before_marker_persistence
 async fn retirement_cannot_admit_successor_before_predecessor_publication() {
     let h = harness().await;
     let id = one_off(&h, "true").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("terminal persist");
     let mut mgr = h.services.script_manager();
     mgr.parks.terminal_persist = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let lock = mgr.locks.definition_lock(&id);
     let guard = lock.lock().await;
     let token = h.services.store().pending_script_runs().await.unwrap()[0]
@@ -961,7 +939,7 @@ async fn retirement_cannot_admit_successor_before_predecessor_publication() {
         h.services.store().pending_script_runs().await.unwrap()[0].2,
         token
     );
-    park.release.notify_one();
+    park.release();
     drop(guard);
     let settled = retired(&h, &id).await;
     assert_eq!(
@@ -996,7 +974,7 @@ async fn cancelled_observed_failure_retires(bad_cwd: bool) {
         },
     )
     .await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("terminal persist");
     let mut mgr = h.services.script_manager();
     mgr.parks.terminal_persist = Some(park.clone());
     if !bad_cwd {
@@ -1009,9 +987,7 @@ async fn cancelled_observed_failure_retires(bad_cwd: bool) {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.run(&ws, &id, None, None).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let observed = mgr
         .scripts
         .lock()
@@ -1031,7 +1007,7 @@ async fn cancelled_observed_failure_retires(bad_cwd: bool) {
     );
     run.abort();
     assert!(run.await.unwrap_err().is_cancelled());
-    park.release.notify_one();
+    park.release();
     // No later stop, shutdown or rerun may be needed to flush this failure.
     let settled = retired(&h, &id).await;
     assert_eq!(settled.last_run, Some(observed));
@@ -1089,7 +1065,7 @@ async fn retirement_cancelled_run_waiter_after_spawn_failure_still_retires() {
 async fn retirement_shutdown_joins_finalizer_past_supervisor_grace() {
     let h = harness().await;
     let id = one_off(&h, "printf final").await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     let run = {
@@ -1098,9 +1074,7 @@ async fn retirement_shutdown_joins_finalizer_past_supervisor_grace() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.run(&ws, &id, None, None).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     // Exercise the existing grace path with final durable settlement held.
     tokio::time::timeout(LIVENESS, mgr.stop_all())
         .await
@@ -1112,7 +1086,7 @@ async fn retirement_shutdown_joins_finalizer_past_supervisor_grace() {
         () = &mut drain => true,
         () = std::future::ready(()) => false,
     };
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, run)
         .await
         .unwrap()
@@ -1147,7 +1121,7 @@ async fn retirement_out_of_band_kill_exits_before_settlement_archives() {
     let h = harness().await;
     let id = one_off(&h, "sleep 30").await;
     let mut sub = subscribe(&h);
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("settlement ready");
     let mut mgr = h.services.script_manager();
     mgr.parks.settlement_ready = Some(park.clone());
     mgr.start(&h.ws, &id).await.unwrap();
@@ -1162,9 +1136,7 @@ async fn retirement_out_of_band_kill_exits_before_settlement_archives() {
     )
     .expect("SIGKILL the one-off out of band");
 
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .expect("settlement reaches its park");
+    park.wait_reached().await;
     let status = h
         .services
         .script_status(h.ws.clone(), id.clone())
@@ -1200,7 +1172,7 @@ async fn retirement_out_of_band_kill_exits_before_settlement_archives() {
         "no archive change is published while settlement is parked: {changes:?}"
     );
 
-    park.release.notify_one();
+    park.release();
     // Ordered reads: an archive change ahead of `exited` would be consumed by
     // `await_state` and leave `await_script_change` to time out naming it.
     await_state(&mut sub, LIVENESS, |v| {

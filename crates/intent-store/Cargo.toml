@@ -23,8 +23,9 @@ ignored-paths = [
 # `write_pool`, `StorePool`, `connect_write`) for other crates' tests. Enable only from
 # `[dev-dependencies]`: Cargo then turns it on for builds that also compile
 # test targets (`cargo test`, `--all-targets`), never for release/packaging
-# builds of the daemon.
-test-support = []
+# builds of the daemon. `intentd-test-support` gives the Postgres read seam
+# (`postgres::read_probe`) the bounded `PausePoint`.
+test-support = ["dep:intentd-test-support"]
 # Multi-tenant Postgres backend (`intent_store::postgres`). Enable only from
 # `[dev-dependencies]` or CI; no shipped crate depends on it, and the
 # `store-postgres` CI job checks that the intentd release graph never
@@ -58,6 +59,8 @@ futures-util = "0.3"
 async-stream = "0.3"
 sha2 = "0.10"
 chacha20poly1305 = { version = "0.10", optional = true }
+# Only for test-support (see [features]); a dev-dependency below as well.
+intentd-test-support = { path = "../intentd-test-support", version = "0.0.0", optional = true }
 zeroize = { version = "1.9", optional = true }
 
 [target."cfg(unix)".dependencies]

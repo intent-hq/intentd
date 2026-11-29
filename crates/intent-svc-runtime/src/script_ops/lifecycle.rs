@@ -127,16 +127,14 @@ impl ScriptManager {
         let _publishing = publication.lock().await;
         if timestamp.is_some() {
             if let Some(park) = &self.parks.archive_persist {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
         }
         self.store
             .set_script_archived_at(ws, id, timestamp.as_deref())
             .await?;
         if let Some(park) = &self.parks.archive_committed {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         self.scripts
             .lock()

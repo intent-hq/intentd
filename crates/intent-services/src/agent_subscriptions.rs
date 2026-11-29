@@ -544,8 +544,7 @@ impl Services {
         // Test seam: park between the lookups above and the guarded insert,
         // so a test can let the pair's lease lapse there.
         if let Some(park) = self.delivery_guards.registration_park.get() {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         self.store
             .upsert_completion_watch_guarded(&completion_watch_to_persisted(&watch), registration)

@@ -141,7 +141,7 @@ async fn race(busy: bool) {
         .await
         .expect("seed the child");
 
-    let park = Arc::new(CompletionClassifyPark::default());
+    let park = CompletionClassifyPark::new("completion send");
     let a =
         Services::new_isolated(store_a.clone()).with_completion_send_park_for_test(park.clone());
     let b = Services::new_isolated(store_b.clone());
@@ -198,9 +198,7 @@ async fn race(busy: bool) {
         let event = event.clone();
         async move { a.handle_completion_event_for_test(&event).await }
     });
-    tokio::time::timeout(wait(), park.entered.notified())
-        .await
-        .expect("A reaches the send");
+    park.wait_reached().await;
 
     // A's claim lapses (its renewals stalled), and B takes it over.
     let lapsed = sqlx::query(
@@ -226,7 +224,7 @@ async fn race(busy: bool) {
 
     // A resumes with a lapsed claim: its guarded write fails and writes
     // nothing.
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(wait(), delivering)
         .await
         .expect("A's pass ends")
@@ -277,7 +275,7 @@ async fn a_wake_queued_under_a_lost_claim_is_never_drained() {
         .insert_agent_session(&session(&child, "child", AgentStatus::Active))
         .await
         .expect("seed the child");
-    let park = Arc::new(CompletionClassifyPark::default());
+    let park = CompletionClassifyPark::new("guarded enqueue");
     let a =
         Services::new_isolated(store_a.clone()).with_guarded_enqueue_park_for_test(park.clone());
     let b = Services::new_isolated(store_b.clone());
@@ -321,9 +319,7 @@ async fn a_wake_queued_under_a_lost_claim_is_never_drained() {
         let event = event.clone();
         async move { a.handle_completion_event_for_test(&event).await }
     });
-    tokio::time::timeout(wait(), park.entered.notified())
-        .await
-        .expect("A queued the wake and waits on its guarded write");
+    park.wait_reached().await;
     let wake_id = format!("completion-wake:{watch}");
     assert_eq!(
         a.queue_snapshot_for_test(&parent).len(),
@@ -359,7 +355,7 @@ async fn a_wake_queued_under_a_lost_claim_is_never_drained() {
     tokio::time::timeout(wait(), b.handle_completion_event_for_test(&event))
         .await
         .expect("B delivers");
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(wait(), delivering)
         .await
         .expect("A's pass ends")
@@ -400,7 +396,7 @@ async fn a_registration_that_lost_its_pair_lease_reuses_the_winners_watch() {
             .await
             .expect("seed an agent");
     }
-    let park = Arc::new(CompletionClassifyPark::default());
+    let park = CompletionClassifyPark::new("watch registration");
     let a =
         Services::new_isolated(store_a.clone()).with_watch_registration_park_for_test(park.clone());
     let b = Services::new_isolated(store_b.clone());
@@ -412,9 +408,7 @@ async fn a_registration_that_lost_its_pair_lease_reuses_the_winners_watch() {
                 .await
         }
     });
-    tokio::time::timeout(wait(), park.entered.notified())
-        .await
-        .expect("A found no watch and is about to insert one");
+    park.wait_reached().await;
 
     let lapsed = sqlx::query(
         "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
@@ -439,7 +433,7 @@ async fn a_registration_that_lost_its_pair_lease_reuses_the_winners_watch() {
     .expect("B registers")
     .expect("B's registration");
 
-    park.release.notify_one();
+    park.release();
     let reused = tokio::time::timeout(wait(), registering)
         .await
         .expect("A's registration ends")
@@ -497,7 +491,7 @@ async fn a_cancelled_guarded_enqueue_leaves_nothing_to_persist() {
             .await
             .expect("seed an agent");
     }
-    let park = Arc::new(CompletionClassifyPark::default());
+    let park = CompletionClassifyPark::new("guarded enqueue");
     let a = Services::new_isolated(store.clone()).with_guarded_enqueue_park_for_test(park.clone());
     let manager = Arc::new(AgentManager::new(
         a.clone(),
@@ -523,9 +517,7 @@ async fn a_cancelled_guarded_enqueue_leaves_nothing_to_persist() {
         let a = a.clone();
         async move { a.handle_completion_event_for_test(&event).await }
     });
-    tokio::time::timeout(wait(), park.entered.notified())
-        .await
-        .expect("the wake is parked in the queue, its guarded write pending");
+    park.wait_reached().await;
     assert_eq!(a.queue_snapshot_for_test(&parent).len(), 1);
 
     // Shutdown cancels the delivery task with the write still pending.
@@ -584,8 +576,8 @@ async fn poisoned_migration(pool: &PgPool, label: &str) -> PoisonedMigration {
             .expect("seed an agent");
     }
     let (enqueue, migration) = (
-        Arc::new(CompletionClassifyPark::default()),
-        Arc::new(CompletionClassifyPark::default()),
+        CompletionClassifyPark::new("guarded enqueue"),
+        CompletionClassifyPark::new("guarded enqueue"),
     );
     let a = Services::new_isolated(store.clone())
         .with_guarded_enqueue_park_for_test(enqueue.clone())
@@ -635,9 +627,7 @@ async fn poisoned_migration(pool: &PgPool, label: &str) -> PoisonedMigration {
         let a = a.clone();
         async move { a.handle_completion_event_for_test(&event).await }
     });
-    tokio::time::timeout(wait(), enqueue.entered.notified())
-        .await
-        .expect("the wake is queued, its guarded write pending");
+    enqueue.wait_reached().await;
     assert_eq!(a.queue_snapshot_for_test(&parent).len(), 1);
     let migrating = tokio::spawn({
         let (a, parent, replacement) = (a.clone(), parent.clone(), replacement.clone());
@@ -650,10 +640,8 @@ async fn poisoned_migration(pool: &PgPool, label: &str) -> PoisonedMigration {
             .await
         }
     });
-    tokio::time::timeout(wait(), migration.entered.notified())
-        .await
-        .expect("the migration starts");
-    migration.release.notify_one();
+    migration.wait_reached().await;
+    migration.release();
     PoisonedMigration {
         a,
         store,
@@ -705,7 +693,7 @@ async fn a_migration_never_moves_a_pending_guarded_wake() {
 async fn a_migration_moves_a_committed_guarded_wake_drainable() {
     let Some(pool) = pool().await else { return };
     let m = poisoned_migration(&pool, "migrate-commit").await;
-    m.enqueue.release.notify_one();
+    m.enqueue.release();
     tokio::time::timeout(wait(), m.delivering)
         .await
         .expect("the delivery ends")

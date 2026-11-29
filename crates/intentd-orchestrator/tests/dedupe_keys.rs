@@ -185,14 +185,10 @@ async fn a_keyed_placement_in_another_process_waits_and_replays() {
     // A reserves the key and stops there.
     let park = park_dedupe_step_for_test(steps::ATTACHMENT_RESERVED, &key);
     let mut first = tokio::spawn(place(&a));
-    tokio::time::timeout(test_timeout(Duration::from_secs(20)), async {
-        tokio::select! {
-            () = park.entered.notified() => {}
-            ended = &mut first => panic!("A ended before its reservation: {ended:?}"),
-        }
-    })
-    .await
-    .expect("A reserves the key");
+    assert!(
+        park.reached(&mut first).await.is_none(),
+        "A is held after reserving the key"
+    );
 
     // B's same-key placement finds the key reserved and waits.
     let store_key = attachment_reservation_key_for_test(&key);
@@ -207,7 +203,7 @@ async fn a_keyed_placement_in_another_process_waits_and_replays() {
     .expect("B waits for A's reservation");
     assert!(!first.is_finished(), "A stays parked");
 
-    park.release.notify_one();
+    park.release();
     let (first, second) = tokio::time::timeout(test_timeout(Duration::from_secs(20)), async {
         (first.await.unwrap(), second.await.unwrap())
     })

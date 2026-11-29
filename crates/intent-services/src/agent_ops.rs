@@ -10763,8 +10763,7 @@ impl Services {
     /// callers (`gate` is `None`) never park.
     pub(crate) async fn park_queue_mutation_gate(&self, gate: Option<&QueueEntryGate>) {
         if let (Some(park), Some(_)) = (&self.queue_mutation_gate_park, gate) {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -18819,8 +18818,7 @@ impl Services {
                     // concurrent `workspace.unarchive` between the gate's
                     // read above and the enqueue below.
                     if let Some(park) = &self.wake_archived_park {
-                        park.entered.notify_one();
-                        park.release.notified().await;
+                        park.pause().await;
                     }
                     let (queued, position) = self.enqueue_message(
                         agent_id,
@@ -19493,8 +19491,7 @@ impl Services {
         };
         let rows = self.queue_rows(agent_id);
         if let Some(park) = self.delivery_guards.enqueue_park.get() {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         // Boxed: this awaits inside every send_message branch.
         let sync = Box::pin(
@@ -21748,8 +21745,7 @@ impl Services {
         intent_core::spawn_daemon(async move {
             tokio::time::sleep(delay).await;
             if let Some(park) = services.delivery_guards.queue_claim_retry_park.get() {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             if let Some(manager) = services.agent_manager() {
                 match services.store.get_agent_session_summary(&agent_id).await {
@@ -22566,8 +22562,7 @@ impl Services {
         // entry is committed (and drainable) or gone (rejected or
         // cancelled). Test seam: park right before taking the gate.
         if let Some(park) = self.delivery_guards.migration_park.get() {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let gate = self.agent_queue_persist_gate.lock().await;
         // Keep the original entries for rollback should the durable move
@@ -23851,8 +23846,7 @@ impl Services {
         // prompt, so there is no context to repair.
         #[cfg(test)]
         if let Some(park) = &self.interrupted_resume_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let send_result = match self.agent_manager() {
             Some(manager) => {

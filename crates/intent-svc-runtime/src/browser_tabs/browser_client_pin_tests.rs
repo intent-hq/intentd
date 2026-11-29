@@ -560,7 +560,7 @@ async fn a_pin_delta_arrives_once_after_its_pin_commits() {
         ("desktop-b", Some("Desktop B"), true),
     ]);
     let (_t, _r, svc, bus, ws) = setup(reg).await;
-    let park = Arc::new(intent_services::CompletionClassifyPark::default());
+    let park = intent_services::CompletionClassifyPark::new("browser pin");
     let svc = svc.with_browser_pin_park_for_test(park.clone());
     let mut sub = bus.subscribe(SubscriptionFilter {
         workspace_id: Some(ws.0.clone()),
@@ -575,14 +575,10 @@ async fn a_pin_delta_arrives_once_after_its_pin_commits() {
                 .await
         }
     }));
-    tokio::time::timeout(wait(), async {
-        tokio::select! {
-            () = park.entered.notified() => {}
-            done = &mut setter => panic!("the setter ended before its pin was written: {done:?}"),
-        }
-    })
-    .await
-    .expect("the setter writes its pin");
+    assert!(
+        park.reached(&mut setter).await.is_none(),
+        "the setter is held after writing its pin"
+    );
     let batch = tokio::time::timeout(wait(), sub.recv())
         .await
         .expect("the delta arrives while the setter is held after its commit")
@@ -595,7 +591,7 @@ async fn a_pin_delta_arrives_once_after_its_pin_commits() {
         Some(ClientId::from_string("desktop-b")),
         "the delta's pin is committed when it arrives"
     );
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(wait(), setter)
         .await
         .expect("the setter finishes once released")

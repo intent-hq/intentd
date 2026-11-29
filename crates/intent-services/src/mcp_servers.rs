@@ -547,8 +547,7 @@ impl McpHub {
                 {
                     let park = self.inner.before_reap.lock().unwrap().take();
                     if let Some(park) = park {
-                        park.entered.notify_one();
-                        park.release.notified().await;
+                        park.pause().await;
                     }
                 }
                 reap(&mut rs).await;
@@ -2841,7 +2840,7 @@ for line in sys.stdin:
             };
             child.id().unwrap()
         };
-        let park = Arc::new(crate::CompletionClassifyPark::default());
+        let park = crate::CompletionClassifyPark::new("park");
         *hub.inner.before_reap.lock().unwrap() = Some(park.clone());
         let mut monitor = hub.spawn_health_monitor_with_interval(Duration::from_millis(1));
         let mut reader = tokio::io::BufReader::new(read);
@@ -2860,12 +2859,7 @@ for line in sys.stdin:
             .write_all(format!("{response}\n").as_bytes())
             .await
             .unwrap();
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            park.entered.notified(),
-        )
-        .await
-        .unwrap();
+        park.wait_reached().await;
         assert!(!hub
             .inner
             .servers
@@ -2880,7 +2874,7 @@ for line in sys.stdin:
         })
         .await;
         assert!(pending, "health monitor discarded a removed child");
-        park.release.notify_one();
+        park.release();
         tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
             monitor,

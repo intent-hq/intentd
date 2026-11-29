@@ -898,8 +898,7 @@ impl ScriptManager {
         let _guard = lock.lock().await;
         self.require_launch_open_locked(&workspace_id).await?;
         if let Some(park) = &self.parks.create_admitted {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         if scoped
             && self
@@ -1782,8 +1781,7 @@ impl ScriptManager {
                             // script here tripped the per-dispatch statement
                             // budget (intent-hq/monorepo#1778) — then register.
                             if let Some(park) = &self.parks.bootstrap_persist {
-                                park.entered.notify_one();
-                                park.release.notified().await;
+                                park.pause().await;
                             }
                             let scripts =
                                 if self.store.bootstrap_scripts(workspace_id, &scripts).await? {
@@ -1829,8 +1827,7 @@ impl ScriptManager {
                                     .as_ref()
                                     .filter(|_| index == 0)
                                 {
-                                    park.entered.notify_one();
-                                    park.release.notified().await;
+                                    park.pause().await;
                                 }
                             }
                             drop(held);
@@ -2011,8 +2008,7 @@ impl ScriptManager {
             .stop_live_scripts(workspace_id, "cancelled by workspace deletion", false)
             .await;
         if let Some(park) = &self.parks.workspace_closed {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         closing
     }
@@ -3123,8 +3119,7 @@ impl ScriptManager {
             // Test seam (monorepo#1180): park here so a test can drive a
             // concurrent teardown while the fresh PTY is not yet recorded.
             if let Some(park) = &self.parks.supervise {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             let started = Instant::now();
             // `refuse_if_stopped`: a stop/stop-all that flagged the script
@@ -3409,8 +3404,7 @@ impl ScriptManager {
         // Test seam (monorepo#4952): park here so a test can observe the
         // status while the marker write is still outstanding.
         if let Some(park) = &self.parks.mark_running_persist {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
@@ -3537,8 +3531,7 @@ impl ScriptManager {
             )
         };
         if let Some(park) = &self.parks.terminal_persist {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
@@ -3636,8 +3629,7 @@ impl ScriptManager {
             std::mem::take(&mut m.lost_at_daemon_stop) || m.def.mode == ScriptMode::Command
         };
         if let Some(park) = &self.parks.terminal_persist {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(script_id);
         let _publishing = publication.lock().await;
@@ -5598,7 +5590,7 @@ mod tests {
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         h.services.shutdown_pty_sessions().await;
 
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         h.services =
             crate::test_runtime::with_runtime(Services::new_isolated(h.services.store().clone()))
                 .with_event_bus(h.bus.clone())
@@ -5614,9 +5606,7 @@ mod tests {
             starting["status"], "starting",
             "restore accepted: {starting}"
         );
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("restore reached spawn");
+        park.wait_reached().await;
         assert_eq!(
             h.services
                 .hydrate_scripts()
@@ -5624,7 +5614,7 @@ mod tests {
                 .expect("rehydrate launching"),
             0
         );
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         let running = h
             .services
@@ -5686,7 +5676,7 @@ mod tests {
                 .set_script_was_running(h.ws.as_str(), &id, restoring)
                 .await
                 .unwrap();
-            let park = Arc::new(SupervisePark::default());
+            let park = SupervisePark::new("script mark running");
             h.services = crate::test_runtime::with_runtime(Services::new_isolated(store.clone()))
                 .with_event_bus(h.bus.clone())
                 .with_script_mark_running_park(park.clone());
@@ -5697,9 +5687,7 @@ mod tests {
                     .await
                     .expect("first start");
             }
-            tokio::time::timeout(LIVENESS, park.entered.notified())
-                .await
-                .expect("launch parked before marker write");
+            park.wait_reached().await;
             let state = h
                 .services
                 .script_status(h.ws.clone(), id.clone())
@@ -5753,7 +5741,7 @@ mod tests {
                     .unwrap()
                     .is_empty());
             }
-            park.release.notify_one();
+            park.release();
             tokio::time::timeout(LIVENESS, stop)
                 .await
                 .expect("stop settled");
@@ -5939,7 +5927,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn was_running_marker_is_durable_before_status_reports_running() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script mark running");
         let services = h
             .services
             .clone()
@@ -5951,9 +5939,7 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("mark_running entered the persist window");
+        park.wait_reached().await;
 
         let st = services
             .script_status(h.ws.clone(), id.clone())
@@ -5972,7 +5958,7 @@ mod tests {
             "marker not written yet"
         );
 
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
@@ -6858,7 +6844,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_launch_window_reports_starting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -6874,9 +6860,7 @@ mod tests {
         assert!(st["pid"].is_null(), "no pid before the spawn: {st}");
         let ev = await_state(&mut sub, LIVENESS, |v| v["data"]["status"] != "idle").await;
         assert_eq!(ev["data"]["status"], "starting", "first transition: {ev}");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
             .await
@@ -6887,7 +6871,7 @@ mod tests {
             .await
             .expect("second start");
         assert_eq!(v["ok"], true);
-        park.release.notify_one();
+        park.release();
         let ev = await_state(&mut sub, LIVENESS, |v| v["data"]["status"] != "starting").await;
         assert_eq!(
             ev["data"]["status"], "running",
@@ -7042,16 +7026,14 @@ mod tests {
         assert_eq!(st["exitCode"], EXIT_CODE_UNOBSERVABLE, "{st}");
         assert!(st["error"].is_string(), "{st}");
 
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let live = create_simple(&h, "live", SERVICE_CMD, ScriptMode::Service).await;
         services
             .script_start(h.ws.clone(), live.clone())
             .await
             .expect("start live");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), live.clone())
             .await
@@ -7059,7 +7041,7 @@ mod tests {
         assert_eq!(st["status"], "starting", "{st}");
         assert!(!settled(&st), "starting is live, never settled: {st}");
         assert!(st["exitCode"].is_null(), "{st}");
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| {
             v["data"]["scriptId"] == live.as_str() && v["data"]["status"] == "running"
         })
@@ -7077,7 +7059,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_stop_during_launch_window_settles_idle() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -7086,9 +7068,7 @@ mod tests {
             .await
             .expect("start");
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "starting").await;
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
+        park.wait_reached().await;
         // `stop` awaits the (parked) supervisor, so it runs alongside the
         // release.
         let svc = services.clone();
@@ -7096,7 +7076,7 @@ mod tests {
         let sid = id.clone();
         let stop_task = intent_core::spawn_daemon(async move { svc.script_stop(ws, sid).await });
         tokio::task::yield_now().await;
-        park.release.notify_one();
+        park.release();
         tokio::time::timeout(LIVENESS, stop_task)
             .await
             .expect("stop settled")
@@ -7119,7 +7099,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_run_during_launch_window_hits_running_guard() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "cmd", SERVICE_CMD, ScriptMode::Command).await;
@@ -7138,10 +7118,8 @@ mod tests {
                 .contains("already running"),
             "run inside the launch window: {v}"
         );
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         services.script_stop(h.ws.clone(), id).await.expect("stop");
     }
@@ -7153,7 +7131,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_cancellation_cannot_strand_starting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -7172,10 +7150,8 @@ mod tests {
             .await
             .expect("status");
         assert_eq!(st["status"], "starting", "reserved: {st}");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         services.script_stop(h.ws.clone(), id).await.expect("stop");
     }
@@ -7251,7 +7227,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_start_clears_stale_terminal_fields_with_starting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "cmd", "exit 3", ScriptMode::Command).await;
@@ -7299,10 +7275,8 @@ mod tests {
                 "stale `{field}` on the starting event: {ev}"
             );
         }
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "exited").await;
     }
@@ -7399,7 +7373,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn script_restart_gap_reports_restarting() {
         let h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let id = create_simple(&h, "svc", SERVICE_CMD, ScriptMode::Service).await;
@@ -7407,10 +7381,8 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("first spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
 
         let v = services
@@ -7423,16 +7395,14 @@ mod tests {
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "restarting").await;
         // With the respawn parked pre-`mark_running`, a snapshot inside the
         // gap reads `restarting`.
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("respawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
             .await
             .expect("status");
         assert_eq!(st["status"], "restarting");
         assert_eq!(st["restartCount"], 0, "restart() resets the counter");
-        park.release.notify_one();
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         services.script_stop(h.ws.clone(), id).await.expect("stop");
     }
@@ -7449,7 +7419,7 @@ mod tests {
     async fn auto_restart_backoff_window_reports_restarting() {
         let mut h = harness().await;
         h.services = h.services.clone().with_script_too_fast_ms(0);
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let flag = std::env::temp_dir().join(format!(
@@ -7466,10 +7436,8 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("first spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
 
         // The immediate exit commits an auto-restart: `exited` then
@@ -7480,16 +7448,14 @@ mod tests {
         assert_eq!(ev["data"]["restartCount"], 1);
         // With the respawn parked pre-`mark_running`, a snapshot inside the
         // backoff window reads `restarting`.
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("respawn parked");
+        park.wait_reached().await;
         let st = services
             .script_status(h.ws.clone(), id.clone())
             .await
             .expect("status");
         assert_eq!(st["status"], "restarting");
         assert_eq!(st["restartCount"], 1);
-        park.release.notify_one();
+        park.release();
         let ev = await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "running").await;
         assert_eq!(ev["data"]["restartCount"], 1);
         services.script_stop(h.ws.clone(), id).await.expect("stop");
@@ -7996,7 +7962,7 @@ mod tests {
     #[intent_test_macros::daemon_test]
     async fn shutdown_pty_sessions_in_mark_running_window_keeps_no_marker() {
         let mut h = harness().await;
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script mark running");
         h.services = h
             .services
             .clone()
@@ -8008,9 +7974,7 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("mark_running entered the persist window");
+        park.wait_reached().await;
         let straggler = await_straggler_pid(&pidfile.0).await;
         let _guard = KillOnDrop(straggler);
         let st = h
@@ -8044,7 +8008,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        park.release.notify_one();
+        park.release();
         let (scripts, _ptys) = sweep.await.expect("sweep task");
         assert_eq!(scripts, 1, "the starting service is stopped by the sweep");
         await_pid_dead(straggler, "TERM+HUP-trapping straggler").await;
@@ -8144,7 +8108,7 @@ mod tests {
     async fn stop_all_during_respawn_window_refuses_registration_and_reaps() {
         let mut h = harness().await;
         h.services = h.services.clone().with_script_too_fast_ms(0);
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let mut sub = subscribe(&h);
         let flag = std::env::temp_dir().join(format!(
@@ -8169,16 +8133,12 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("first spawn parked");
-        park.release.notify_one();
+        park.wait_reached().await;
+        park.release();
         await_state(&mut sub, LIVENESS, |v| v["data"]["status"] == "restarting").await;
         // The respawn parks pre-`mark_running`: the replacement PTY exists
         // (its shell has written the pidfile) but is not yet registered.
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("respawn parked");
+        park.wait_reached().await;
         let fresh = read_pid(&pidfile).await;
         let _guard = KillOnDrop(fresh);
         assert!(
@@ -8193,7 +8153,7 @@ mod tests {
         let sweep_services = h.services.clone();
         let sweep = tokio::spawn(async move { sweep_services.shutdown_pty_sessions().await });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        park.release.notify_one();
+        park.release();
         let (scripts, _ptys) = tokio::time::timeout(LIVENESS, sweep)
             .await
             .expect("shutdown sweep returned before deadline")
@@ -8723,7 +8683,7 @@ mod tests {
     /// Start a service through park-enabled services and hold `supervise()`
     /// inside the window after `pty.spawn`, before `mark_running`.
     async fn start_parked_service(h: &Harness) -> ParkedScript {
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new("script supervise");
         let services = h.services.clone().with_script_supervise_park(park.clone());
         let pidfile = std::env::temp_dir().join(format!(
             "intentd-scriptops-pid-{}.txt",
@@ -8735,9 +8695,7 @@ mod tests {
             .script_start(h.ws.clone(), id.clone())
             .await
             .expect("start");
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("supervise entered the pre-registration window");
+        park.wait_reached().await;
         let pid = read_pid(&pidfile).await;
         ParkedScript {
             services,
@@ -8832,7 +8790,7 @@ mod tests {
         let sid = p.id.clone();
         let rm = intent_core::spawn_daemon(async move { services.script_remove(ws, sid).await });
         await_entry_taken(&h, &p, &rm).await;
-        p.park.release.notify_one();
+        p.park.release();
         let res = tokio::time::timeout(LIVENESS, rm)
             .await
             .expect("remove returned before deadline")
@@ -8871,7 +8829,7 @@ mod tests {
                 .await
         });
         await_entry_taken(&h, &p, &up).await;
-        p.park.release.notify_one();
+        p.park.release();
         let v = tokio::time::timeout(LIVENESS, up)
             .await
             .expect("upsert returned before deadline")
@@ -8958,7 +8916,7 @@ mod tests {
         .await
         .expect("another script stays writable")
         .unwrap();
-        p.park.release.notify_one();
+        p.park.release();
         tokio::time::timeout(LIVENESS, first)
             .await
             .expect("first update finishes")
@@ -9103,7 +9061,7 @@ mod tests {
         })
         .await
         .expect("unrelated script mutations remain responsive");
-        p.park.release.notify_one();
+        p.park.release();
         tokio::time::timeout(LIVENESS, first)
             .await
             .expect("first mutation finishes")

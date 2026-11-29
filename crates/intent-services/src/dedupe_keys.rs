@@ -21,8 +21,8 @@ pub(crate) async fn park(step: &'static str, key: &str) {
     crate::lifecycle_fence::park(step, key).await;
 }
 
-/// Test seam: the next run of `step` ([`steps`]) for `key` signals
-/// `entered` and waits for `release`. One-shot; parks are per process, so a
+/// Test seam: the next run of `step` ([`steps`]) for `key` records
+/// its arrival and waits for a `release`. One-shot; parks are per process, so a
 /// test uses keys of its own.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]

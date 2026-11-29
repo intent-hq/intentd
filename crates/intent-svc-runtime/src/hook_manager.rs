@@ -1968,8 +1968,7 @@ impl HookServicesExt for Services {
         let evaluation = async {
             #[cfg(test)]
             if let Some(park) = self.feature_hook_eval_park() {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             run_hook_script(
                 api,
@@ -2512,8 +2511,7 @@ impl HookServicesExt for Services {
     async fn wake_hook_owner(&self, hook: &Hook, message: &str, reason: &str) {
         #[cfg(test)]
         if let Some(park) = self.feature_hook_wake_park() {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         // Only meaningful for `dispatched` wakes: a perpetual dispatch that
         // also lands at/after `expiresAt` is terminalized (Expired), not
@@ -4130,7 +4128,7 @@ mod tests {
         // fire at/after `expiresAt` expires instead of rescheduling.
         let skew = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let mut svc = svc.with_hook_clock_skew(skew.clone());
-        let park = Arc::new(intent_services::feature_api::CompletionClassifyPark::default());
+        let park = intent_services::feature_api::CompletionClassifyPark::new("hook eval");
         svc.set_hook_eval_park_for_test(park.clone());
         let mut gate = note(&ws, "perp-exp-gate", "wait");
         svc.store().insert_note(&gate).await.unwrap();
@@ -4168,9 +4166,7 @@ mod tests {
             .expect("runNow");
         // Running is persisted before the final expiry guard. Wait until
         // evaluation has passed that guard before moving the clock.
-        tokio::time::timeout(poll_deadline(), park.entered.notified())
-            .await
-            .expect("hook evaluation entered");
+        park.wait_reached().await;
         skew.store(120_000, std::sync::atomic::Ordering::SeqCst);
         gate.content = "go".to_string();
         svc.store()
@@ -4182,7 +4178,7 @@ mod tests {
             )
             .await
             .unwrap();
-        park.release.notify_one();
+        park.release();
         let expired = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Expired).await;
         assert_eq!(expired.run_count, 1);
         assert_eq!(expired.dispatch_count, 1, "the fire still counted");
@@ -4578,7 +4574,7 @@ mod tests {
             // Child TTL is ten seconds; the parent's default TTL is a day.
             svc = svc.with_hook_clock_skew(Arc::new(std::sync::atomic::AtomicI64::new(20_000)));
         }
-        let park = Arc::new(intent_services::feature_api::CompletionClassifyPark::default());
+        let park = intent_services::feature_api::CompletionClassifyPark::new("hook wake");
         svc.set_hook_wake_park_for_test(park.clone());
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
@@ -4621,9 +4617,7 @@ mod tests {
             .await
             .unwrap();
         svc.hook_run_now_op(&ws, &parent.hook_id).await.unwrap();
-        tokio::time::timeout(poll_deadline(), park.entered.notified())
-            .await
-            .unwrap();
+        park.wait_reached().await;
         let child = svc
             .store()
             .list_hooks_by_agent(&owner)
@@ -4645,13 +4639,11 @@ mod tests {
         let shutdown = tokio::spawn(async move {
             draining.shutdown_agent_deliveries().await;
         });
-        park.release.notify_one();
+        park.release();
         if expired_perpetual {
             // Expired perpetual validation sends a dispatch and an expiry notice.
-            tokio::time::timeout(poll_deadline(), park.entered.notified())
-                .await
-                .unwrap();
-            park.release.notify_one();
+            park.wait_reached().await;
+            park.release();
         }
         tokio::time::timeout(poll_deadline(), shutdown)
             .await
@@ -4696,7 +4688,7 @@ mod tests {
         use intent_services::feature_api::agent_manager::{AgentManager, BusEventSink};
         use std::sync::Arc;
         let (_tmp, _root, mut svc, ws, owner) = setup().await;
-        let park = Arc::new(intent_services::feature_api::CompletionClassifyPark::default());
+        let park = intent_services::feature_api::CompletionClassifyPark::new("hook wake");
         svc.set_hook_wake_park_for_test(park.clone());
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
@@ -4723,9 +4715,7 @@ mod tests {
             .await
             .unwrap();
         svc.hook_run_now_op(&ws, &hook.hook_id).await.unwrap();
-        tokio::time::timeout(poll_deadline(), park.entered.notified())
-            .await
-            .unwrap();
+        park.wait_reached().await;
         assert_eq!(
             svc.store().get_hook(&hook.hook_id).await.unwrap().state,
             HookState::Dispatched
@@ -4775,7 +4765,7 @@ mod tests {
         while !svc.feature_delivery_tasks().is_closed() {
             tokio::task::yield_now().await;
         }
-        park.release.notify_one();
+        park.release();
         tokio::time::timeout(poll_deadline(), shutdown)
             .await
             .unwrap()
@@ -4808,7 +4798,7 @@ mod tests {
         use intent_services::feature_api::agent_manager::{AgentManager, BusEventSink};
         use std::sync::Arc;
         let (_tmp, _root, mut svc, ws, owner) = setup().await;
-        let park = Arc::new(intent_services::feature_api::CompletionClassifyPark::default());
+        let park = intent_services::feature_api::CompletionClassifyPark::new("hook eval");
         svc.set_hook_eval_park_for_test(park.clone());
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
@@ -4828,9 +4818,7 @@ mod tests {
             .unwrap();
         let hook: Hook = serde_json::from_value(out["hook"].clone()).unwrap();
         svc.hook_run_now_op(&ws, &hook.hook_id).await.unwrap();
-        tokio::time::timeout(poll_deadline(), park.entered.notified())
-            .await
-            .unwrap();
+        park.wait_reached().await;
         assert!(mgr.try_begin_turn_for_test(&owner, &ws).await.is_some());
         svc.set_live_turn(
             &owner,
@@ -4861,7 +4849,7 @@ mod tests {
         .await
         .is_ok();
         // Always release the fixture before asserting the expected baseline failure.
-        park.release.notify_one();
+        park.release();
         if !timely {
             tokio::time::timeout(poll_deadline(), shutdown)
                 .await
@@ -7979,7 +7967,7 @@ mod tests {
         // continue always lands after the deadline "passed".
         let skew = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let mut svc = svc.with_hook_clock_skew(skew.clone());
-        let park = Arc::new(intent_services::feature_api::CompletionClassifyPark::default());
+        let park = intent_services::feature_api::CompletionClassifyPark::new("hook eval");
         svc.set_hook_eval_park_for_test(park.clone());
         let mut gate = note(&ws, "exp-gate", "wait");
         svc.store().insert_note(&gate).await.unwrap();
@@ -8015,9 +8003,7 @@ mod tests {
             .expect("runNow");
         // Running is persisted before the final expiry guard. Wait until
         // evaluation has passed that guard before moving the clock.
-        tokio::time::timeout(poll_deadline(), park.entered.notified())
-            .await
-            .expect("hook evaluation entered");
+        park.wait_reached().await;
         skew.store(120_000, std::sync::atomic::Ordering::SeqCst);
         gate.content = "go".to_string();
         svc.store()
@@ -8029,7 +8015,7 @@ mod tests {
             )
             .await
             .unwrap();
-        park.release.notify_one();
+        park.release();
         let expired = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Expired).await;
         assert_eq!(expired.run_count, 1, "the in-flight run completed");
         assert!(expired.last_run_at.is_some());
@@ -8053,7 +8039,7 @@ mod tests {
         // released run returns a dispatch — which wins over the passed TTL.
         let skew = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let mut svc = svc.with_hook_clock_skew(skew.clone());
-        let park = Arc::new(intent_services::feature_api::CompletionClassifyPark::default());
+        let park = intent_services::feature_api::CompletionClassifyPark::new("hook eval");
         svc.set_hook_eval_park_for_test(park.clone());
         let mut gate = note(&ws, "disp-gate", "wait");
         svc.store().insert_note(&gate).await.unwrap();
@@ -8091,9 +8077,7 @@ mod tests {
             .expect("runNow");
         // Running is persisted before the final expiry guard. Wait until
         // evaluation has passed that guard before moving the clock.
-        tokio::time::timeout(poll_deadline(), park.entered.notified())
-            .await
-            .expect("hook evaluation entered");
+        park.wait_reached().await;
         skew.store(120_000, std::sync::atomic::Ordering::SeqCst);
         gate.content = "go".to_string();
         svc.store()
@@ -8105,7 +8089,7 @@ mod tests {
             )
             .await
             .unwrap();
-        park.release.notify_one();
+        park.release();
         let hook = wait_for_hook(&svc, &hook.hook_id, |h| h.state == HookState::Dispatched).await;
         assert_eq!(hook.run_count, 1);
         wait_for_wake(&svc, &owner, "made it in time").await;

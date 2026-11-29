@@ -351,7 +351,7 @@ fn workspace_logs(services: &Services, ws: &str) -> Vec<PathBuf> {
 #[intent_test_macros::daemon_test]
 async fn workspace_delete_refuses_launches_after_scripts_stop_and_recreates_no_log() {
     let (data, mut h) = output_harness().await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("script workspace closed");
     h.services = h
         .services
         .clone()
@@ -372,9 +372,7 @@ async fn workspace_delete_refuses_launches_after_scripts_stop_and_recreates_no_l
         let ws = h.ws.clone();
         intent_core::spawn_daemon(async move { services.delete_workspace(ws).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .expect("deletion parks after its scripts stop");
+    park.wait_reached().await;
     let mgr = h.services.script_manager();
     assert!(mgr.locks.is_closing(&h.ws));
     assert!(
@@ -406,7 +404,7 @@ async fn workspace_delete_refuses_launches_after_scripts_stop_and_recreates_no_l
         "no new log opened"
     );
 
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, deleting)
         .await
         .expect("deletion finishes")
@@ -444,7 +442,7 @@ fn no_live_pty(services: &Services, ws: &WorkspaceId) -> bool {
 #[intent_test_macros::daemon_test]
 async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_caller() {
     let (data, mut h) = output_harness().await;
-    let closed = Arc::new(SupervisePark::default());
+    let closed = SupervisePark::new("script workspace closed");
     h.services = h
         .services
         .clone()
@@ -456,16 +454,14 @@ async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_cal
 
     // A service launch admitted before deletion, parked in its detached
     // supervisor before the PTY spawns.
-    let svc_park = Arc::new(SupervisePark::default());
+    let svc_park = SupervisePark::new("before spawn");
     let mut svc_mgr = h.services.script_manager();
     svc_mgr.parks.before_spawn = Some(svc_park.clone());
     svc_mgr.start(&h.ws, &svc).await.expect("start admitted");
-    tokio::time::timeout(LIVENESS, svc_park.entered.notified())
-        .await
-        .expect("service launch parks before spawn");
+    svc_park.wait_reached().await;
 
     // A command run admitted before deletion whose caller is then cancelled.
-    let run_park = Arc::new(SupervisePark::default());
+    let run_park = SupervisePark::new("before spawn");
     let mut run_mgr = h.services.script_manager();
     run_mgr.parks.before_spawn = Some(run_park.clone());
     let caller = {
@@ -477,9 +473,7 @@ async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_cal
                 .await
         })
     };
-    tokio::time::timeout(LIVENESS, run_park.entered.notified())
-        .await
-        .expect("run parks before spawn");
+    run_park.wait_reached().await;
     caller.abort();
     let _ = caller.await;
 
@@ -488,11 +482,9 @@ async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_cal
         let ws = h.ws.clone();
         intent_core::spawn_daemon(async move { services.delete_workspace(ws).await })
     };
-    svc_park.release.notify_one();
-    run_park.release.notify_one();
-    tokio::time::timeout(LIVENESS, closed.entered.notified())
-        .await
-        .expect("deletion parks after its scripts stop");
+    svc_park.release();
+    run_park.release();
+    closed.wait_reached().await;
     let mgr = h.services.script_manager();
     for id in [&svc, &cmd] {
         assert!(
@@ -502,7 +494,7 @@ async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_cal
     }
     assert!(no_live_pty(&h.services, &h.ws), "no PTY survives the stop");
 
-    closed.release.notify_one();
+    closed.release();
     tokio::time::timeout(LIVENESS, deleting)
         .await
         .expect("deletion finishes")
@@ -522,7 +514,7 @@ async fn workspace_delete_drains_launches_admitted_before_it_and_a_cancelled_cal
 #[intent_test_macros::daemon_test]
 async fn cancelled_workspace_delete_reopens_scripts_and_retry_deletes_output() {
     let (data, mut h) = output_harness().await;
-    let closed = Arc::new(SupervisePark::default());
+    let closed = SupervisePark::new("script workspace closed");
     h.services = h
         .services
         .clone()
@@ -541,9 +533,7 @@ async fn cancelled_workspace_delete_reopens_scripts_and_retry_deletes_output() {
         let ws = h.ws.clone();
         intent_core::spawn_daemon(async move { services.delete_workspace(ws).await })
     };
-    tokio::time::timeout(LIVENESS, closed.entered.notified())
-        .await
-        .expect("deletion parks during script teardown");
+    closed.wait_reached().await;
     deleting.abort();
     assert!(deleting.await.is_err_and(|e| e.is_cancelled()));
 
@@ -563,7 +553,7 @@ async fn cancelled_workspace_delete_reopens_scripts_and_retry_deletes_output() {
     assert!(no_live_pty(&h.services, &h.ws), "no orphan PTY");
 
     // Retry: the park lets the next deletion through.
-    closed.release.notify_one();
+    closed.release();
     tokio::time::timeout(LIVENESS, h.services.delete_workspace(h.ws.clone()))
         .await
         .expect("retry does not deadlock")
@@ -608,7 +598,7 @@ async fn orphan_sweep_keeps_every_folder_when_the_store_cannot_be_read() {
 #[intent_test_macros::daemon_test]
 async fn expiry_sweep_keeps_the_current_run_through_a_service_auto_restart() {
     let (_data, mut h) = output_harness().await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("script before spawn");
     h.services = h
         .services
         .clone()
@@ -626,17 +616,13 @@ async fn expiry_sweep_keeps_the_current_run_through_a_service_auto_restart() {
         .script_start(h.ws.clone(), svc.clone())
         .await
         .expect("start");
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .expect("first attempt spawns");
-    park.release.notify_one();
+    park.wait_reached().await;
+    park.release();
     let run = wait_for_log(&h.services, &h.ws, &svc).await;
 
     // The first attempt exits; the supervisor backs off and respawns under
     // the same run, parking before the new attempt spawns or writes.
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .expect("the service auto-restarts");
+    park.wait_reached().await;
     let mgr = h.services.script_manager();
     assert_eq!(
         current_run(&h.services, &h.ws, &svc),
@@ -667,7 +653,7 @@ async fn expiry_sweep_keeps_the_current_run_through_a_service_auto_restart() {
     );
 
     // The respawn appends to the kept log: both attempts' output remains.
-    park.release.notify_one();
+    park.release();
     let path = h
         .services
         .script_output_store()
@@ -684,7 +670,7 @@ async fn expiry_sweep_keeps_the_current_run_through_a_service_auto_restart() {
     })
     .await
     .expect("the second attempt appends to the same log");
-    park.release.notify_one();
+    park.release();
     h.services
         .script_stop(h.ws.clone(), svc.clone())
         .await

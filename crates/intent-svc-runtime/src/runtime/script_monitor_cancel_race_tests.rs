@@ -13,7 +13,6 @@
 //! proves every earlier idle was handled. The claim park is the one core
 //! test seam.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::events::AGENT_IDLE;
@@ -113,9 +112,7 @@ impl Harness {
         self.idle(&self.sentinel, json!({"agentId": self.sentinel}))
             .await;
         if let Some(park) = park {
-            timeout(wait(), park.entered.notified())
-                .await
-                .expect("the sentinel idle reached the claim park");
+            park.wait_reached().await;
             return;
         }
         self.wait_observer_past(before).await;
@@ -191,7 +188,7 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         let ws = WorkspaceId::new();
         store.insert_workspace(&workspace(&ws)).await.expect("ws");
         let bus = EventBus::new(store.clone());
-        let park = Arc::new(CompletionClassifyPark::default());
+        let park = CompletionClassifyPark::new("park");
         // A per-test secrets file: `Services::new` would use the default
         // `~/intent/.secrets.json`.
         let svc = crate::test_runtime::with_runtime(Services::new_repository_fixture(
@@ -270,7 +267,7 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
         h.wait_persisted_watches(&parent, 1).await;
         if armed.is_some() {
             // Only the sentinel is parked: let its wake land before the race.
-            park.release.notify_one();
+            park.release();
             h.wait_observer_past(observed).await;
         }
 
@@ -285,9 +282,7 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
             }
         });
         if !grouped {
-            timeout(wait(), park.entered.notified())
-                .await
-                .expect("cancellation redelivery claims the watch");
+            park.wait_reached().await;
             // The competing idle pass must yield to the claimed delivery.
             h.idle(&child, json!({"agentId": child})).await;
             h.settle(armed).await;
@@ -295,8 +290,8 @@ async fn script_monitor_cancel_redelivers_a_watched_childs_completion_once() {
             assert_eq!(messages(&svc, &parent).await, 0);
             // Release both parked deliveries: the cancellation's claim and
             // the sentinel's fence.
-            park.release.notify_one();
-            park.release.notify_one();
+            park.release();
+            park.release();
         }
         timeout(wait(), cancellation).await.unwrap().unwrap();
         // The cancel's cleanup committed the monitor, which spawned a

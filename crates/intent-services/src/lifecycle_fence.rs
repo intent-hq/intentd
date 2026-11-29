@@ -40,15 +40,14 @@ pub mod steps {
 pub(crate) async fn park(step: &'static str, key: &str) {
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(park) = parks::take(step, key) {
-        park.entered.notify_one();
-        park.release.notified().await;
+        park.pause().await;
     }
     #[cfg(not(any(test, feature = "test-hooks")))]
     let _ = (step, key);
 }
 
-/// Test seam: the next run of lifecycle `step` ([`steps`]) for `key` signals
-/// `entered` and waits for `release`. One-shot; parks are per process, so a
+/// Test seam: the next run of lifecycle `step` ([`steps`]) for `key` records
+/// its arrival and waits for a `release`. One-shot; parks are per process, so a
 /// test uses keys of its own.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
@@ -60,8 +59,8 @@ pub fn park_lifecycle_step_for_test(
     parks::add(step, key)
 }
 
-/// A parked lifecycle step: `entered` fires when the operation reaches
-/// it, `release` lets it go on.
+/// A parked lifecycle step: the test waits with `reached` until the
+/// operation gets there, and `release` lets it go on.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub type LifecyclePark = crate::runtime_config::SupervisePark;
@@ -81,7 +80,7 @@ mod parks {
     }
 
     pub(super) fn add(step: &'static str, key: &str) -> Arc<SupervisePark> {
-        let park = Arc::new(SupervisePark::default());
+        let park = SupervisePark::new(format!("{step} {key}"));
         parks()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

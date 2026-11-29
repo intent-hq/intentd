@@ -163,7 +163,7 @@ async fn archive_validates_whole_selection_and_purpose_before_mutation() {
 #[intent_test_macros::daemon_test]
 async fn archive_rejects_pending_launch_and_start_restores_first() {
     let h = harness().await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("script supervise");
     let services = h.services.clone().with_script_supervise_park(park.clone());
     let id = create_simple(&h, "pending", "cat", ScriptMode::Command).await;
     services
@@ -174,9 +174,7 @@ async fn archive_rejects_pending_launch_and_start_restores_first() {
         .script_start(h.ws.clone(), id.clone())
         .await
         .unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     assert_eq!(
         services
             .script_archive(h.ws.clone(), vec![id.clone()])
@@ -190,7 +188,7 @@ async fn archive_rejects_pending_launch_and_start_restores_first() {
         services.store().list_was_running_script_ids().await.unwrap(),
         vec![(h.ws.to_string(), id.clone())]
     );
-    park.release.notify_one();
+    park.release();
     services.script_stop(h.ws.clone(), id).await.unwrap();
 }
 
@@ -237,8 +235,8 @@ async fn archive_write_failure_cannot_hide_or_start_a_process() {
 async fn archive_commit_and_cancelled_waiter_serialize_with_start() {
     let h = harness().await;
     let id = create_simple(&h, "race", "cat", ScriptMode::Command).await;
-    let park = Arc::new(SupervisePark::default());
-    let launch = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("archive persist");
+    let launch = SupervisePark::new("archive persist");
     let mut mgr = h.services.script_manager();
     mgr.parks.archive_persist = Some(park.clone());
     mgr.parks.supervise = Some(launch.clone());
@@ -248,9 +246,7 @@ async fn archive_commit_and_cancelled_waiter_serialize_with_start() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.archive(&ws, vec![id], true).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     assert!(mgr.locks.definition_lock(&id).try_lock().is_err());
     archive.abort(); // the owned archive still finishes its durable transition
     let start = {
@@ -259,15 +255,13 @@ async fn archive_commit_and_cancelled_waiter_serialize_with_start() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.start(&ws, &id).await })
     };
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, start)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    tokio::time::timeout(LIVENESS, launch.entered.notified())
-        .await
-        .unwrap();
+    launch.wait_reached().await;
     assert!(h
         .services
         .store()
@@ -281,7 +275,7 @@ async fn archive_commit_and_cancelled_waiter_serialize_with_start() {
         mgr.archive(&h.ws, vec![id.clone()], true).await.unwrap()["skipped"][0]["reason"],
         "live"
     );
-    launch.release.notify_one();
+    launch.release();
     mgr.stop(&h.ws, &id).await.unwrap();
 }
 
@@ -354,15 +348,13 @@ async fn archive_batch_failure_commits_only_successful_predecessors() {
 async fn archive_cannot_enter_restart_teardown_gap() {
     let h = harness().await;
     let id = create_simple(&h, "restart", "cat", ScriptMode::Command).await;
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("script supervise");
     let services = h.services.clone().with_script_supervise_park(park.clone());
     services
         .script_start(h.ws.clone(), id.clone())
         .await
         .unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let restart = {
         let svc = services.clone();
         let ws = h.ws.clone();
@@ -397,15 +389,13 @@ async fn archive_cannot_enter_restart_teardown_gap() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { svc.script_archive(ws, vec![id]).await })
     };
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, restart)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     let result = tokio::time::timeout(LIVENESS, archive)
         .await
         .unwrap()
@@ -417,7 +407,7 @@ async fn archive_cannot_enter_restart_teardown_gap() {
             .get("archivedAt")
             .is_none()
     );
-    park.release.notify_one();
+    park.release();
     services.script_stop(h.ws.clone(), id).await.unwrap();
 }
 
@@ -429,7 +419,7 @@ async fn archive_cannot_hide_run_reservation_and_run_restores_history() {
         .script_archive(h.ws.clone(), vec![id.clone()])
         .await
         .unwrap();
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("script mark running");
     let services = h
         .services
         .clone()
@@ -440,9 +430,7 @@ async fn archive_cannot_hide_run_reservation_and_run_restores_history() {
         let id = id.clone();
         intent_core::spawn_daemon(async move { svc.script_run(ws, id, None, Some(5)).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     assert_eq!(
         services
             .script_archive(h.ws.clone(), vec![id.clone()])
@@ -455,7 +443,7 @@ async fn archive_cannot_hide_run_reservation_and_run_restores_history() {
             .get("archivedAt")
             .is_none()
     );
-    park.release.notify_one();
+    park.release();
     assert_eq!(
         tokio::time::timeout(LIVENESS, run)
             .await
@@ -481,7 +469,7 @@ async fn archive_run_cancelled_after_restore_commit_keeps_registry_consistent() 
         .script_archive(h.ws.clone(), vec![id.clone()])
         .await
         .unwrap();
-    let park = Arc::new(SupervisePark::default());
+    let park = SupervisePark::new("archive committed");
     let mut mgr = h.services.script_manager();
     mgr.parks.archive_committed = Some(park.clone());
     let mut sub = subscribe(&h);
@@ -491,12 +479,10 @@ async fn archive_run_cancelled_after_restore_commit_keeps_registry_consistent() 
         let id = id.clone();
         intent_core::spawn_daemon(async move { mgr.run(&ws, &id, None, Some(5)).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .unwrap();
+    park.wait_reached().await;
     run.abort();
     assert!(run.await.unwrap_err().is_cancelled());
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(LIVENESS, async {
         loop {
             if mgr

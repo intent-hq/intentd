@@ -614,7 +614,7 @@ async fn a_failed_claim_write_retries_the_drain() {
     let agent = AgentId("agent-retry".into());
     let store_a = open(&pool, &tenant, "process-a").await;
     seed_agent(&store_a, &agent).await;
-    let park = Arc::new(CompletionClassifyPark::default());
+    let park = CompletionClassifyPark::new("queue claim retry");
     let a = Services::new_isolated(store_a.clone())
         .with_queue_claim_retry_park_for_test(std::time::Duration::from_millis(1), park.clone());
     let manager = Arc::new(AgentManager::new(
@@ -631,11 +631,9 @@ async fn a_failed_claim_write_retries_the_drain() {
         None,
         "the claim write fails"
     );
-    tokio::time::timeout(wait(), park.entered.notified())
-        .await
-        .expect("a retry is scheduled");
+    park.wait_reached().await;
     heal(&pool, &fault).await;
-    park.release.notify_one();
+    park.release();
     tokio::time::timeout(wait(), a.queue_claim_retried_for_test())
         .await
         .expect("the retry drains");

@@ -22,7 +22,7 @@ use intent_core::{
     AgentId, AgentSession, Error, PrincipalId, Script, ScriptMode, ScriptPurpose, Workspace,
     WorkspaceId,
 };
-use intent_store::postgres::read_probe::{self, ReadPause};
+use intent_store::postgres::read_probe;
 use intent_store::postgres::{PostgresOptions, TenantId};
 use intent_store::Store;
 use intentd_test_support::test_timeout;
@@ -86,13 +86,17 @@ async fn read_across<T: Send + 'static>(
     write: impl std::future::Future<Output = ()>,
     read: impl std::future::Future<Output = T> + Send + 'static,
 ) -> T {
-    let ReadPause { entered, release } = read_probe::pause(tenant, reader);
-    let task = tokio::spawn(read);
-    tokio::time::timeout(test_timeout(Duration::from_secs(30)), entered.notified())
-        .await
-        .unwrap_or_else(|_| panic!("{reader} reached its probe"));
+    let pause = read_probe::pause(tenant, reader);
+    let mut task = tokio::spawn(read);
+    {
+        let mut running = std::pin::pin!(async { (&mut task).await.map(drop) });
+        assert!(
+            pause.reached(&mut running).await.is_none(),
+            "{reader} is held at its probe"
+        );
+    }
     write.await;
-    release.notify_one();
+    pause.release();
     tokio::time::timeout(test_timeout(Duration::from_secs(30)), task)
         .await
         .unwrap_or_else(|_| panic!("{reader} finished"))
