@@ -6039,7 +6039,7 @@ impl Services {
     /// `workspace_id` and `metadata` are set) and returns the top-level keys
     /// to write and the event's `data` (`agentId` is added), or `None` to
     /// write nothing. It runs inside the transaction: no waiting. Returns
-    /// the event's `data` when something was written.
+    /// whether something was written.
     ///
     /// # Errors
     ///
@@ -6050,7 +6050,7 @@ impl Services {
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
         edit: F,
-    ) -> Result<Option<Value>>
+    ) -> Result<bool>
     where
         F: Fn(&AgentSession) -> Option<(Vec<(&'static str, Value)>, Value)> + Send + Sync,
     {
@@ -6089,15 +6089,14 @@ impl Services {
             )
             .await?;
         let Some(edited) = edited else {
-            return Ok(None);
+            return Ok(false);
         };
-        let data = edited.events.first().map(|e| e.data.clone());
         if plan.is_none() {
             for event in edited.events {
                 crate::publish_event(self.event_bus.as_ref(), event).await;
             }
         }
-        Ok(Some(data.unwrap_or(Value::Null)))
+        Ok(true)
     }
 
     /// Publish the persisted-row event pair (PROTOCOL §6.5): the lean
@@ -12134,7 +12133,7 @@ impl Services {
             .edit_agent_metadata_announced(workspace_id, agent_id, clear)
             .await
         {
-            Ok(cleared) => cleared.is_some(),
+            Ok(cleared) => cleared,
             Err(e) => {
                 tracing::warn!(agent = %agent_id, error = %e, "failed to clear pending-questions marker");
                 false
@@ -12228,7 +12227,7 @@ impl Services {
             .edit_agent_metadata_announced(workspace_id, agent_id, record)
             .await
         {
-            Ok(written) => written.is_some(),
+            Ok(written) => written,
             Err(e) => {
                 tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
                 false
@@ -12955,10 +12954,9 @@ impl Services {
                 data,
             ))
         };
-        if self
+        if !self
             .edit_agent_metadata_announced(&workspace_id, &agent_id, resolve)
             .await?
-            .is_none()
         {
             return self
                 .resolved_proposal_outcome(&workspace_id, &agent_id, &proposal_id)
