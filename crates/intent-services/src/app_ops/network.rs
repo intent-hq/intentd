@@ -106,10 +106,25 @@ pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
             {
                 return is_blocked_v4(embedded_v4(v6));
             }
+            // NAT64: the well-known prefix 64:ff9b::/96 and the local-use
+            // 64:ff9b:1::/48 (RFC 8215) carry an IPv4 address in the low
+            // 32 bits.
+            if (seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0])
+                || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
+            {
+                return is_blocked_v4(embedded_v4(v6));
+            }
+            // 6to4 2002::/16: the IPv4 address is bits 16..48.
+            if seg[0] == 0x2002 {
+                let o = v6.octets();
+                return is_blocked_v4(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || (seg[0] & 0xfe00) == 0xfc00
                 || (seg[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local fec0::/10.
+                || (seg[0] & 0xffc0) == 0xfec0
                 || v6.is_multicast()
         }
     }
@@ -689,6 +704,12 @@ mod tests {
             "::ffff:10.0.0.1",
             "::127.0.0.1",
             "::10.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a00:1::",
+            "2002:7f00:1::",
+            "fec0::1",
         ] {
             assert!(is_blocked_ip(a.parse().unwrap()), "{a} must be blocked");
         }
@@ -698,6 +719,9 @@ mod tests {
             "100.128.0.1",
             "2606:4700::1111",
             "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "64:ff9b:1::808:808",
+            "2002:808:808::",
         ] {
             assert!(!is_blocked_ip(a.parse().unwrap()), "{a} must be allowed");
         }
