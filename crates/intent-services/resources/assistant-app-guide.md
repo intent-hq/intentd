@@ -240,19 +240,19 @@ needs a new approval. Approved apps open from the Apps button at the bottom of a
 sidebar: a launcher with a search field and the apps. An app that is starting shows a
 loader; a running app shows a running mark and a Stop button that closes its window, and a
 click brings it forward. Apps also open from the app library, and on Intent OS from the Apps
-button in the top bar, which opens the same launcher. Older versions may differ. Full-access (level 3) apps, which an intentd on Windows does not offer
-yet, can ask for network requests, commands,
+button in the top bar, which opens the same launcher. Older versions may differ. Full-access (level 3) apps can ask for network requests, commands,
 folders and secrets. Each comes from a list in the app's manifest, the user can narrow or
 decline each one in the approval dialog, and intentd enforces only what the user granted.
 Critical requests (any website, any command, a shell, the whole home folder, folders such as
 ~/.ssh) need an extra risk checkbox. Intent's own data folder, tokens and socket are never
 reachable. A command can ask before each run, and the user answers in Intent, not in the
 app. Secret values are typed in Intent and never shown to the app. On a Mac, intentd keeps
-them in the login Keychain, and on Linux in the desktop keyring (the Secret Service, for
-example GNOME Keyring or KWallet), so they survive a restart. intentd never unlocks the
-keyring or shows a prompt: when the store is missing or locked (for example on a headless
-server), and on other computers, the values stay in memory and are lost when intentd
-restarts (the app library shows which). Each app has an audit log in the app library.
+them in the login Keychain, on Windows in Credential Manager, and on Linux in the desktop
+keyring (the Secret Service, for example GNOME Keyring or KWallet), so they survive a
+restart. intentd never unlocks the keyring or shows a prompt: when the store is missing or
+locked (for example on a headless server), on other computers, and for a Windows value
+over 2560 bytes, the values stay in memory and are lost when intentd restarts (the app
+library shows which). Each app has an audit log in the app library.
 An app with the models permission can make one-shot model calls with the user's providers.
 With Claude Code (and its profiles) such a call can also use web search and web fetch, and
 no other tools; other providers answer without them. Older versions may differ.

@@ -6,11 +6,13 @@
 //! synchronizable, never any authentication UI). The Linux backend
 //! (`secret_service`) is the Secret Service on the session bus (default
 //! collection, attributes `{ service, appId, name }`, never unlocks or
-//! prompts). Every other platform, and every test build, uses
-//! [`MemoryOnly`]: always unavailable, so the caller
-//! keeps the value in memory only and answers `persisted: false` (the
-//! documented fallback). Tests use [`FakeStore`]; CI never touches a real
-//! store.
+//! prompts). The Windows backend (`credman`) is the Credential Manager
+//! (generic credential, target `intentd:app-secrets:<appId>/<name>`,
+//! DPAPI-protected for the daemon user, `CRED_PERSIST_LOCAL_MACHINE`).
+//! Every other platform, and every test build, uses [`MemoryOnly`]: always
+//! unavailable, so the caller keeps the value in memory only and answers
+//! `persisted: false` (the documented fallback). Tests use [`FakeStore`];
+//! CI never touches a real store.
 
 use zeroize::Zeroizing;
 
@@ -36,13 +38,13 @@ pub(crate) trait AppSecretStore: Send + Sync {
 }
 
 /// The account of an item: `<appId>/<name>` (an app id has no `/`).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn account(app_id: &str, name: &str) -> String {
     format!("{app_id}/{name}")
 }
 
 /// Split an account back into `(appId, name)`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 pub(crate) fn split_account(account: &str) -> Option<(String, String)> {
     let (app, name) = account.split_once('/')?;
     (!app.is_empty() && !name.is_empty()).then(|| (app.to_owned(), name.to_owned()))
@@ -50,10 +52,10 @@ pub(crate) fn split_account(account: &str) -> Option<(String, String)> {
 
 /// No persistent store: every call is unavailable.
 #[cfg_attr(
-    all(any(target_os = "macos", target_os = "linux"), not(test)),
+    all(any(target_os = "macos", target_os = "linux", windows), not(test)),
     expect(
         dead_code,
-        reason = "macOS and Linux daemons use their credential store; other platforms use this"
+        reason = "macOS, Linux and Windows daemons use their credential store; other platforms use this"
     )
 )]
 pub(crate) struct MemoryOnly;
@@ -73,8 +75,9 @@ impl AppSecretStore for MemoryOnly {
     }
 }
 
-/// The daemon's store: the Login Keychain on macOS and the Secret Service
-/// on Linux (not in test builds), else [`MemoryOnly`].
+/// The daemon's store: the Login Keychain on macOS, the Secret Service on
+/// Linux and the Credential Manager on Windows (not in test builds), else
+/// [`MemoryOnly`].
 pub(crate) fn platform_store() -> std::sync::Arc<dyn AppSecretStore> {
     #[cfg(all(target_os = "macos", not(test)))]
     {
@@ -84,7 +87,11 @@ pub(crate) fn platform_store() -> std::sync::Arc<dyn AppSecretStore> {
     {
         std::sync::Arc::new(secret_service::SecretService::session())
     }
-    #[cfg(not(all(any(target_os = "macos", target_os = "linux"), not(test))))]
+    #[cfg(all(windows, not(test)))]
+    {
+        std::sync::Arc::new(credman::CredentialManager)
+    }
+    #[cfg(not(all(any(target_os = "macos", target_os = "linux", windows), not(test))))]
     {
         std::sync::Arc::new(MemoryOnly)
     }
@@ -335,6 +342,200 @@ pub(crate) mod keychain {
         k.delete(&app, "T").unwrap();
         k.delete(&app, "T").unwrap();
         assert_eq!(k.get(&app, "T").unwrap(), None);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod credman {
+    //! The Windows Credential Manager backend: generic credentials whose
+    //! target is [`TARGET_PREFIX`]`<appId>/<name>`. The blob is the UTF-8
+    //! value; Windows protects it with DPAPI for the daemon user. The
+    //! credential API never shows UI. A value longer than
+    //! `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2560 bytes) is unavailable, so the
+    //! caller keeps it in memory (§5.60 "Secret storage", "Size").
+
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW,
+        CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+    use zeroize::{Zeroize as _, Zeroizing};
+
+    use super::{account, split_account, AppSecretStore, Unavailable};
+
+    /// The target prefix of every app secret credential.
+    pub(crate) const TARGET_PREFIX: &str = "intentd:app-secrets:";
+
+    pub(crate) struct CredentialManager;
+
+    /// A NUL-terminated UTF-16 string.
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn target(app_id: &str, name: &str) -> Vec<u16> {
+        wide(&format!("{TARGET_PREFIX}{}", account(app_id, name)))
+    }
+
+    fn unavailable(op: &str) -> Unavailable {
+        // SAFETY: reads the calling thread's last error.
+        let code = unsafe { GetLastError() };
+        Unavailable(format!("credential {op} failed (Win32 error {code})"))
+    }
+
+    fn not_found() -> bool {
+        // SAFETY: reads the calling thread's last error.
+        unsafe { GetLastError() == ERROR_NOT_FOUND }
+    }
+
+    /// A NUL-terminated UTF-16 string owned by the credential API.
+    ///
+    /// # Safety
+    /// `p` is null or points to a NUL-terminated UTF-16 string.
+    unsafe fn from_wide(p: *const u16) -> Option<String> {
+        if p.is_null() {
+            return None;
+        }
+        let mut len = 0;
+        // SAFETY: the caller guarantees a NUL terminator.
+        while unsafe { *p.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `len` units before the terminator are readable.
+        String::from_utf16(unsafe { std::slice::from_raw_parts(p, len) }).ok()
+    }
+
+    impl AppSecretStore for CredentialManager {
+        fn put(&self, app_id: &str, name: &str, value: &str) -> Result<(), Unavailable> {
+            if value.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+                return Err(Unavailable(format!(
+                    "the value is larger than a Windows credential holds \
+                     ({CRED_MAX_CREDENTIAL_BLOB_SIZE} bytes)"
+                )));
+            }
+            let mut target = target(app_id, name);
+            let mut user = wide(&account(app_id, name));
+            let mut blob = Zeroizing::new(value.as_bytes().to_vec());
+            let cred = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: target.as_mut_ptr(),
+                CredentialBlobSize: u32::try_from(blob.len()).expect("checked above"),
+                CredentialBlob: blob.as_mut_ptr(),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                UserName: user.as_mut_ptr(),
+                ..CREDENTIALW::default()
+            };
+            // SAFETY: every pointer in `cred` refers to a live local buffer.
+            if unsafe { CredWriteW(&raw const cred, 0) } == 0 {
+                return Err(unavailable("write"));
+            }
+            Ok(())
+        }
+
+        fn get(&self, app_id: &str, name: &str) -> Result<Option<Zeroizing<String>>, Unavailable> {
+            let target = target(app_id, name);
+            let mut cred: *mut CREDENTIALW = null_mut();
+            // SAFETY: a NUL-terminated target; `cred` receives an allocation
+            // of the credential API on success.
+            if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &raw mut cred) } == 0 {
+                if not_found() {
+                    return Ok(None);
+                }
+                return Err(unavailable("read"));
+            }
+            // SAFETY: a successful CredReadW returns one valid CREDENTIALW
+            // whose blob has CredentialBlobSize bytes; it is ours to free.
+            let bytes = unsafe {
+                let c = &*cred;
+                let blob = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+                    &mut [][..]
+                } else {
+                    std::slice::from_raw_parts_mut(c.CredentialBlob, c.CredentialBlobSize as usize)
+                };
+                let copy = Zeroizing::new(blob.to_vec());
+                blob.zeroize();
+                CredFree(cred.cast());
+                copy
+            };
+            String::from_utf8(bytes.to_vec())
+                .map(|s| Some(Zeroizing::new(s)))
+                .map_err(|_| Unavailable("credential is not UTF-8".into()))
+        }
+
+        fn delete(&self, app_id: &str, name: &str) -> Result<(), Unavailable> {
+            let target = target(app_id, name);
+            // SAFETY: a NUL-terminated target.
+            if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 && !not_found() {
+                return Err(unavailable("delete"));
+            }
+            Ok(())
+        }
+
+        fn list(&self) -> Result<Vec<(String, String)>, Unavailable> {
+            let filter = wide(&format!("{TARGET_PREFIX}*"));
+            let mut count = 0u32;
+            let mut creds: *mut *mut CREDENTIALW = null_mut();
+            // SAFETY: a NUL-terminated filter; `creds` receives an array of
+            // `count` credential pointers on success.
+            if unsafe { CredEnumerateW(filter.as_ptr(), 0, &raw mut count, &raw mut creds) } == 0 {
+                if not_found() {
+                    return Ok(Vec::new());
+                }
+                return Err(unavailable("list"));
+            }
+            let mut found = Vec::new();
+            for i in 0..count as usize {
+                // SAFETY: `creds` holds `count` valid credential pointers.
+                let target = unsafe { from_wide((**creds.add(i)).TargetName) };
+                if let Some(pair) = target
+                    .as_deref()
+                    .and_then(|t| t.strip_prefix(TARGET_PREFIX))
+                    .and_then(split_account)
+                {
+                    found.push(pair);
+                }
+            }
+            // SAFETY: the array came from CredEnumerateW and is freed once.
+            unsafe { CredFree(creds.cast_const().cast()) };
+            found.sort();
+            Ok(found)
+        }
+    }
+
+    #[test]
+    fn an_oversized_value_is_unavailable_before_any_store_call() {
+        let e = CredentialManager
+            .put("intentd-test-never-written", "T", &"x".repeat(2561))
+            .unwrap_err();
+        assert!(e.0.contains("2560"), "{e:?}");
+    }
+
+    /// Round-trips the real Credential Manager. Manual only: run on
+    /// Windows with
+    /// `cargo test -p intent-services --lib real_credential_manager -- --ignored`.
+    #[test]
+    #[ignore = "touches the real Windows Credential Manager; run by hand"]
+    fn real_credential_manager_round_trip() {
+        let c = CredentialManager;
+        let app = format!("intentd-test-{}", uuid::Uuid::new_v4().simple());
+        assert_eq!(c.get(&app, "T").unwrap(), None);
+        c.put(&app, "T", "v1").unwrap();
+        c.put(&app, "T", "v2").unwrap();
+        assert_eq!(
+            c.get(&app, "T").unwrap().as_deref().map(String::as_str),
+            Some("v2")
+        );
+        assert!(c.list().unwrap().contains(&(app.clone(), "T".to_owned())));
+        assert!(c.put(&app, "BIG", &"x".repeat(2561)).is_err());
+        c.put(&app, "MAX", &"x".repeat(2560)).unwrap();
+        assert_eq!(c.get(&app, "MAX").unwrap().unwrap().len(), 2560);
+        c.delete(&app, "MAX").unwrap();
+        c.delete(&app, "T").unwrap();
+        c.delete(&app, "T").unwrap();
+        assert_eq!(c.get(&app, "T").unwrap(), None);
+        assert!(!c.list().unwrap().iter().any(|(a, _)| *a == app));
     }
 }
 

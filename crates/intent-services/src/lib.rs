@@ -69,6 +69,8 @@ mod agent_locks;
 mod agent_rpc;
 mod agent_rpc_backends;
 pub(crate) mod app_ops;
+#[cfg(windows)]
+mod win_thread;
 pub use agent_rpc::RPC_CALL_PROPOSAL_KIND;
 mod agent_manager;
 mod agent_ops;

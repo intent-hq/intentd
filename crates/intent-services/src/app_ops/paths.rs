@@ -29,9 +29,63 @@ const SENSITIVE: &[&str] = &[
     ".pypirc",
 ];
 
+/// Windows sensitive paths under the home directory (§5.60 "Blocked
+/// paths"): the Credential Manager, DPAPI and Vault stores.
+#[cfg(windows)]
+const SENSITIVE_WINDOWS: &[&str] = &[
+    "AppData/Roaming/Microsoft/Credentials",
+    "AppData/Roaming/Microsoft/Protect",
+    "AppData/Roaming/Microsoft/Vault",
+    "AppData/Local/Microsoft/Credentials",
+    "AppData/Local/Microsoft/Vault",
+];
+
+/// `std::fs::canonicalize`, in the drive-letter form on Windows (`C:\…`,
+/// not `\\?\C:\…`) whenever that form names the same path (§5.60
+/// "Windows paths").
+pub(crate) fn canonicalize(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    #[cfg(windows)]
+    let c = dunce::simplified(&c).to_path_buf();
+    Ok(c)
+}
+
+/// The form of `p` that path comparisons use: on Windows without the
+/// `\\?\` prefix, with one separator and in lower case (NTFS names
+/// compare case-insensitively); unchanged elsewhere.
+#[cfg(windows)]
+fn key(p: &Path) -> PathBuf {
+    let s = dunce::simplified(p).to_string_lossy().replace('/', "\\");
+    PathBuf::from(s.to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn key(p: &Path) -> std::borrow::Cow<'_, Path> {
+    std::borrow::Cow::Borrowed(p)
+}
+
+/// `p` is `base` or inside it (component-wise; case-insensitive on
+/// Windows).
+pub(crate) fn within(p: &Path, base: &Path) -> bool {
+    key(p).starts_with(key(base))
+}
+
+/// `a` and `b` name the same path (case-insensitive on Windows).
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    key(a) == key(b)
+}
+
+/// A path as results and errors show it (the drive-letter form on
+/// Windows).
+pub(crate) fn shown(p: &Path) -> String {
+    #[cfg(windows)]
+    let p = dunce::simplified(p);
+    p.to_string_lossy().into_owned()
+}
+
 /// `path-outside-root` with `reason` `"outside-root"` or `"blocked"`.
 pub(crate) fn outside_root(reason: &str, path: &Path) -> Error {
-    let shown = path.to_string_lossy().into_owned();
+    let shown = shown(path);
     AppError::params(
         "path-outside-root",
         format!("path outside the granted roots ({reason}): {shown}"),
@@ -70,12 +124,12 @@ pub(crate) struct PathPolicy {
 /// cannot hide a blocked path.
 fn both_forms(p: &Path) -> Vec<PathBuf> {
     let mut out = vec![p.to_path_buf()];
-    if let Ok(c) = std::fs::canonicalize(p) {
+    if let Ok(c) = canonicalize(p) {
         if c != p {
             out.push(c);
         }
     } else if let Some((parent, name)) = p.parent().zip(p.file_name()) {
-        if let Ok(c) = std::fs::canonicalize(parent) {
+        if let Ok(c) = canonicalize(parent) {
             let joined = c.join(name);
             if joined != p {
                 out.push(joined);
@@ -147,6 +201,10 @@ impl PathPolicy {
             if cfg!(target_os = "macos") {
                 sensitive.extend(both_forms(&h.join("Library/Keychains")));
             }
+            #[cfg(windows)]
+            for rel in SENSITIVE_WINDOWS {
+                sensitive.extend(both_forms(&h.join(rel)));
+            }
         }
         Self {
             blocked,
@@ -174,40 +232,36 @@ impl PathPolicy {
 
     /// `p` is a blocked path or inside one.
     pub(crate) fn is_blocked(&self, p: &Path) -> bool {
-        self.blocked.iter().any(|b| p.starts_with(b))
+        self.blocked.iter().any(|b| within(p, b))
     }
 
     /// `p` is a blocked path, inside one, or an ancestor of one.
-    #[cfg(unix)]
     pub(crate) fn touches_blocked(&self, p: &Path) -> bool {
-        self.blocked
-            .iter()
-            .any(|b| p.starts_with(b) || b.starts_with(p))
+        self.blocked.iter().any(|b| within(p, b) || within(b, p))
     }
 
     /// `p` is a sensitive path or inside one.
     pub(crate) fn is_sensitive(&self, p: &Path) -> bool {
-        self.sensitive.iter().any(|s| p.starts_with(s))
+        self.sensitive.iter().any(|s| within(p, s))
     }
 
     /// Whether `p` contains a sensitive path that `root` does not reach
     /// (a recursive delete of `p` would remove it).
-    #[cfg(unix)]
     pub(crate) fn cuts_sensitive(&self, root: &Path, p: &Path) -> bool {
         self.sensitive
             .iter()
-            .any(|s| s.starts_with(p) && !root.starts_with(s))
+            .any(|s| within(s, p) && !within(root, s))
     }
 
     /// Whether `root` reaches `p` (which is inside it): no blocked subtree,
     /// and no sensitive subtree unless the root itself is at or inside it.
     pub(crate) fn root_reaches(&self, root: &Path, p: &Path) -> bool {
-        p.starts_with(root)
+        within(p, root)
             && !self.is_blocked(p)
             && self
                 .sensitive
                 .iter()
-                .all(|s| !p.starts_with(s) || root.starts_with(s))
+                .all(|s| !within(p, s) || within(root, s))
     }
 
     /// `~/x` → `<home>/x`; other entries unchanged.
@@ -224,7 +278,7 @@ impl PathPolicy {
     /// non-directory.
     pub(crate) fn canonical_root(&self, raw: &Path, dir_only: bool) -> Result<PathBuf, Error> {
         check_raw(raw)?;
-        let canon = std::fs::canonicalize(raw).map_err(|_| outside_root("outside-root", raw))?;
+        let canon = canonicalize(raw).map_err(|_| outside_root("outside-root", raw))?;
         if dir_only && !canon.is_dir() {
             return Err(outside_root("outside-root", &canon));
         }
@@ -242,7 +296,8 @@ fn home_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
 }
 
-/// An absolute path of at most 4096 bytes without NUL.
+/// An absolute path of at most 4096 bytes without NUL (and on Windows
+/// without a stream, trailing-dot or device-name segment).
 fn check_raw(p: &Path) -> Result<(), Error> {
     let s = p.to_string_lossy();
     if !p.is_absolute() || s.len() > MAX_PATH_BYTES || s.contains('\0') {
@@ -250,7 +305,41 @@ fn check_raw(p: &Path) -> Result<(), Error> {
             "path must be an absolute path of at most 4096 bytes without NUL",
         ));
     }
+    #[cfg(windows)]
+    for comp in p.components() {
+        if let Component::Normal(name) = comp {
+            if !is_plain_windows_name(&name.to_string_lossy()) {
+                return Err(intent_core::apps::app_invalid_params(
+                    "a path segment names a stream or a device, or ends with a dot or space",
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// A Windows name that Win32 does not reinterpret (§5.60 "Windows
+/// paths"): no `:` (an alternate data stream), no trailing dot or space
+/// (Win32 strips them), and not a reserved device name, with or without an
+/// extension.
+#[cfg(any(windows, test))]
+fn is_plain_windows_name(name: &str) -> bool {
+    if name.contains(':') || name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.as_bytes()[3].is_ascii_digit());
+    !device
 }
 
 /// Resolve a `path` / `cwd` param (§5.60 "Path resolution"): `realpath`
@@ -264,7 +353,7 @@ pub(crate) fn resolve(raw: &str) -> Result<PathBuf, Error> {
             "path segments must not be . or ..",
         ));
     }
-    if let Ok(c) = std::fs::canonicalize(p) {
+    if let Ok(c) = canonicalize(p) {
         return Ok(c);
     }
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
@@ -279,7 +368,7 @@ pub(crate) fn resolve(raw: &str) -> Result<PathBuf, Error> {
         if !cur.pop() {
             return Err(outside_root("outside-root", p));
         }
-        if let Ok(base) = std::fs::canonicalize(&cur) {
+        if let Ok(base) = canonicalize(&cur) {
             let mut out = base;
             for seg in rest.iter().rev() {
                 let mut parts = Path::new(seg).components();
@@ -317,7 +406,7 @@ pub(crate) fn check_access<'a>(
     }
     let mut best: Option<&Root> = None;
     for root in roots.iter().filter(|r| r.access == access) {
-        if p.starts_with(&root.path) {
+        if within(p, &root.path) {
             if !policy.root_reaches(&root.path, p) {
                 continue;
             }
@@ -326,7 +415,7 @@ pub(crate) fn check_access<'a>(
         }
     }
     best.ok_or_else(|| {
-        let reason = if roots.iter().any(|r| p.starts_with(&r.path)) && policy.is_sensitive(p) {
+        let reason = if roots.iter().any(|r| within(p, &r.path)) && policy.is_sensitive(p) {
             "blocked"
         } else {
             "outside-root"
@@ -346,7 +435,7 @@ mod tests {
     #[test]
     fn blocked_and_sensitive_paths_are_cut_out_of_broader_roots() {
         let dir = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let base = canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(base.join("data/apps")).unwrap();
         std::fs::create_dir_all(base.join("home/.ssh")).unwrap();
         std::fs::create_dir_all(base.join("home/docs")).unwrap();
@@ -397,6 +486,39 @@ mod tests {
         let missing = resolve(base.join("root/link/new.txt").to_str().unwrap()).unwrap();
         assert_eq!(missing, base.join("outside/new.txt"));
         assert!(check_access(&p, &roots, &missing, Access::Read).is_err());
+    }
+
+    #[test]
+    fn windows_names_that_win32_reinterprets_are_refused() {
+        for ok in ["a.txt", ".ssh", "console", "COM10", "file name", "LPT"] {
+            assert!(is_plain_windows_name(ok), "{ok}");
+        }
+        for bad in [
+            "a.txt:s", "con.d", "a::$DATA", "dot.", "space ", "CON", "nul.txt", "Com1", "lpt9.log",
+            "AUX .x",
+        ] {
+            assert!(!is_plain_windows_name(bad), "{bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_comparisons_ignore_case_and_the_verbatim_prefix() {
+        assert!(within(
+            Path::new(r"C:\Users\Me\.SSH\id"),
+            Path::new(r"\\?\c:\users\me\.ssh")
+        ));
+        assert!(same_path(Path::new(r"C:/Data"), Path::new(r"c:\data")));
+        assert!(!within(
+            Path::new(r"C:\Users\Mex"),
+            Path::new(r"C:\Users\Me")
+        ));
+        assert_eq!(shown(Path::new(r"\\?\C:\a")), r"C:\a");
+        let home = PathBuf::from(r"C:\Users\Me");
+        let p = PathPolicy::new(&[], Some(home.clone()));
+        assert!(p.is_sensitive(&home.join(r"APPDATA\Roaming\Microsoft\Credentials\x")));
+        assert!(p.is_sensitive(Path::new(r"c:\users\me\.ssh")));
+        assert!(!p.is_sensitive(&home.join("AppData/Roaming/Code")));
     }
 
     #[test]

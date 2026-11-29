@@ -3,11 +3,12 @@
 //! Every `path` resolves through [`super::paths::resolve`] (`realpath`),
 //! must be inside a root of the needed access, and is never a blocked or
 //! (unless the root is at or inside it) sensitive path. Every operation then
-//! runs on directory handles opened from `/` one component at a time with
-//! `O_NOFOLLOW` ([`at`]), so a symlink swapped into the path, at any depth,
-//! after the check is refused, never followed. Unix only: intentd does not
-//! announce the M3 capabilities on other platforms. All work here is
-//! blocking: the caller runs it on a blocking thread.
+//! runs on directory handles opened from the file system root one component
+//! at a time without following links ([`at`]: `openat(O_NOFOLLOW)` on Unix,
+//! `NtCreateFile` relative to the parent handle with
+//! `FILE_OPEN_REPARSE_POINT` on Windows), so a symlink swapped into the
+//! path, at any depth, after the check is refused, never followed. All work
+//! here is blocking: the caller runs it on a blocking thread.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Seek as _, Write as _};
@@ -18,9 +19,63 @@ use intent_core::apps::{app_invalid_params, app_refusal};
 use intent_core::Error;
 use serde_json::{json, Map, Value};
 
-use super::paths::{check_access, outside_root, resolve, Access, PathPolicy, Root};
+use super::paths::{
+    check_access, outside_root, resolve, same_path, shown, Access, PathPolicy, Root,
+};
+
+#[cfg(unix)]
+#[path = "fs/at_unix.rs"]
+mod at;
+#[cfg(windows)]
+#[path = "fs/at_windows.rs"]
+mod at;
 
 pub(crate) const MAX_FS_BYTES: usize = 16 * 1024 * 1024;
+
+type Io<T> = std::io::Result<T>;
+
+/// The type of an entry, never a link's target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Directory,
+    Symlink,
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "NTFS entries are files or directories")
+    )]
+    Other,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Symlink => "symlink",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// What `lstat` reports. Times are Unix seconds and nanoseconds.
+#[derive(Debug, Clone, Copy)]
+struct Stat {
+    kind: Kind,
+    size: u64,
+    modified: Option<(i64, i64)>,
+    created: Option<(i64, i64)>,
+}
+
+/// How [`at::open_in`] opens a file.
+#[derive(Debug, Clone, Copy)]
+enum Open {
+    Read,
+    /// Write; the name must not exist.
+    CreateNew,
+    /// Append-only write; created when missing.
+    Append,
+}
 
 fn not_found() -> Error {
     app_refusal("file-not-found", "no such file or directory")
@@ -31,7 +86,7 @@ fn io_error(e: &std::io::Error) -> Error {
         std::io::ErrorKind::NotFound => not_found(),
         std::io::ErrorKind::AlreadyExists => app_refusal("file-exists", "the path exists"),
         _ => {
-            if e.raw_os_error() == Some(libc::ELOOP) {
+            if at::is_link_error(e) {
                 return app_invalid_params("a path component is a symlink");
             }
             app_invalid_params(format!("file system error: {e}"))
@@ -39,194 +94,19 @@ fn io_error(e: &std::io::Error) -> Error {
     }
 }
 
-/// Anchored file system calls: every path is walked from `/` with
-/// `openat(O_NOFOLLOW)`, and the last step runs relative to its parent's
-/// handle.
-mod at {
-    use std::ffi::OsStr;
-    use std::os::fd::{AsFd, OwnedFd};
-    use std::path::{Component, Path};
-
-    use nix::dir::Dir;
-    use nix::fcntl::{openat, renameat, AtFlags, OFlag, AT_FDCWD};
-    use nix::sys::stat::{fstatat, mkdirat, FileStat, Mode, SFlag};
-    use nix::unistd::{unlinkat, UnlinkatFlags};
-
-    pub(super) type Io<T> = std::io::Result<T>;
-
-    fn io(e: nix::Error) -> std::io::Error {
-        std::io::Error::from(e)
-    }
-
-    const DIR_FLAGS: OFlag = OFlag::O_RDONLY
-        .union(OFlag::O_DIRECTORY)
-        .union(OFlag::O_NOFOLLOW)
-        .union(OFlag::O_CLOEXEC);
-
-    /// Open the directory `dir` (absolute) without following any symlink.
-    pub(super) fn open_dir(dir: &Path) -> Io<OwnedFd> {
-        let mut fd = openat(AT_FDCWD, "/", DIR_FLAGS, Mode::empty()).map_err(io)?;
-        for comp in dir.components() {
-            match comp {
-                Component::RootDir => {}
-                Component::Normal(name) => {
-                    fd = openat(&fd, name, DIR_FLAGS, Mode::empty()).map_err(io)?;
-                }
-                _ => return Err(std::io::Error::other("the path is not canonical")),
-            }
-        }
-        Ok(fd)
-    }
-
-    /// The anchored parent handle and the last name of `path`.
-    pub(super) fn parent(path: &Path) -> Io<(OwnedFd, &OsStr)> {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(std::io::Error::other("the path has no parent"));
-        };
-        Ok((open_dir(parent)?, name))
-    }
-
-    /// Open `name` in `dir` with `flags | O_NOFOLLOW | O_CLOEXEC`.
-    pub(super) fn open_in(
-        dir: &impl AsFd,
-        name: &OsStr,
-        flags: OFlag,
-        mode: Mode,
-    ) -> Io<std::fs::File> {
-        let fd = openat(
-            dir,
-            name,
-            flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            mode,
-        )
-        .map_err(io)?;
-        Ok(std::fs::File::from(fd))
-    }
-
-    /// `lstat` of `name` in `dir`.
-    pub(super) fn lstat_in(dir: &impl AsFd, name: &OsStr) -> Io<FileStat> {
-        fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(io)
-    }
-
-    pub(super) fn is_dir(st: &FileStat) -> bool {
-        SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR
-    }
-
-    pub(super) fn kind(st: &FileStat) -> &'static str {
-        let fmt = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
-        if fmt == SFlag::S_IFLNK {
-            "symlink"
-        } else if fmt == SFlag::S_IFDIR {
-            "directory"
-        } else if fmt == SFlag::S_IFREG {
-            "file"
-        } else {
-            "other"
-        }
-    }
-
-    pub(super) fn mkdir_in(dir: &impl AsFd, name: &OsStr) -> Io<()> {
-        mkdirat(dir, name, Mode::from_bits_truncate(0o755)).map_err(io)
-    }
-
-    /// Create every missing directory of `path` (absolute, canonical up to
-    /// its existing part), anchored at each step.
-    pub(super) fn mkdir_all(path: &Path) -> Io<()> {
-        let mut fd = openat(AT_FDCWD, "/", DIR_FLAGS, Mode::empty()).map_err(io)?;
-        for comp in path.components() {
-            match comp {
-                Component::RootDir => {}
-                Component::Normal(name) => {
-                    match mkdirat(&fd, name, Mode::from_bits_truncate(0o755)) {
-                        Ok(()) | Err(nix::Error::EEXIST) => {}
-                        Err(e) => return Err(io(e)),
-                    }
-                    fd = openat(&fd, name, DIR_FLAGS, Mode::empty()).map_err(io)?;
-                }
-                _ => return Err(std::io::Error::other("the path is not canonical")),
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn unlink_in(dir: &impl AsFd, name: &OsStr, is_dir: bool) -> Io<()> {
-        let flag = if is_dir {
-            UnlinkatFlags::RemoveDir
-        } else {
-            UnlinkatFlags::NoRemoveDir
-        };
-        unlinkat(dir, name, flag).map_err(io)
-    }
-
-    pub(super) fn rename_in(dir: &impl AsFd, from: &OsStr, to: &OsStr) -> Io<()> {
-        renameat(dir, from, dir, to).map_err(io)
-    }
-
-    /// The entries of the directory open at `fd` (not `.` / `..`), with
-    /// their `lstat`.
-    pub(super) fn entries(fd: &OwnedFd) -> Io<Vec<(std::ffi::OsString, FileStat)>> {
-        let dup = fd.try_clone()?;
-        let mut d = Dir::from_fd(dup).map_err(io)?;
-        let mut out = Vec::new();
-        for entry in d.iter() {
-            let entry = entry.map_err(io)?;
-            let name = entry.file_name().to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            let name = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name).to_os_string();
-            if let Ok(st) = lstat_in(fd, &name) {
-                out.push((name, st));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Remove the directory `name` in `dir` and everything under it, never
-    /// following a symlink (a link is removed, its target untouched).
-    pub(super) fn remove_tree_in(dir: &OwnedFd, name: &OsStr) -> Io<()> {
-        let sub = openat(dir, name, DIR_FLAGS, Mode::empty()).map_err(io)?;
-        for (child, st) in entries(&sub)? {
-            if is_dir(&st) {
-                remove_tree_in(&sub, &child)?;
-            } else {
-                unlink_in(&sub, &child, false)?;
-            }
-        }
-        unlink_in(dir, name, true)
-    }
-}
-
-/// An ISO 8601 UTC time from `stat` seconds and nanoseconds.
-fn iso_ts(secs: i64, nsec: i64) -> Value {
+/// An ISO 8601 UTC time from Unix seconds and nanoseconds.
+fn iso_ts(t: Option<(i64, i64)>) -> Value {
+    let Some((secs, nsec)) = t else {
+        return Value::Null;
+    };
     chrono::DateTime::<chrono::Utc>::from_timestamp(secs, u32::try_from(nsec).unwrap_or(0))
         .map_or(Value::Null, |t| {
             json!(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         })
 }
 
-// The 64-bit Unix targets intentd ships for have 64-bit `time_t`, `long`
-// and `off_t`.
-fn mtime(st: &nix::sys::stat::FileStat) -> Value {
-    iso_ts(st.st_mtime, st.st_mtime_nsec)
-}
-
-fn size(st: &nix::sys::stat::FileStat) -> u64 {
-    u64::try_from(st.st_size).unwrap_or(0)
-}
-
-#[cfg(target_os = "macos")]
-fn ctime(st: &nix::sys::stat::FileStat) -> Value {
-    iso_ts(st.st_birthtime, st.st_birthtime_nsec)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn ctime(_st: &nix::sys::stat::FileStat) -> Value {
-    Value::Null
-}
-
 fn path_str(p: &Path) -> String {
-    p.to_string_lossy().into_owned()
+    shown(p)
 }
 
 fn req_path(params: &Map<String, Value>) -> Result<PathBuf, Error> {
@@ -250,11 +130,12 @@ impl FsCtx<'_> {
 }
 
 /// `lstat` of a resolved path through its anchored parent.
-fn lstat(p: &Path) -> Result<nix::sys::stat::FileStat, Error> {
+fn lstat(p: &Path) -> Result<Stat, Error> {
     if p.parent().is_none() {
-        // `/` (a granted root) has no parent: stat its own handle.
-        let fd = at::open_dir(p).map_err(|e| io_error(&e))?;
-        return nix::sys::stat::fstat(&fd).map_err(|e| io_error(&std::io::Error::from(e)));
+        // The file system root (a granted root) has no parent: stat its
+        // own handle.
+        let dir = at::open_dir(p).map_err(|e| io_error(&e))?;
+        return at::stat_dir(&dir).map_err(|e| io_error(&e));
     }
     let (dir, name) = at::parent(p).map_err(|e| io_error(&e))?;
     at::lstat_in(&dir, name).map_err(|e| io_error(&e))
@@ -268,10 +149,10 @@ pub(crate) fn stat(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
     let st = lstat(&p)?;
     Ok(json!({
         "path": path_str(&p),
-        "type": at::kind(&st),
-        "sizeBytes": size(&st),
-        "modifiedAt": mtime(&st),
-        "createdAt": ctime(&st),
+        "type": st.kind.as_str(),
+        "sizeBytes": st.size,
+        "modifiedAt": iso_ts(st.modified),
+        "createdAt": iso_ts(st.created),
     }))
 }
 
@@ -292,7 +173,7 @@ pub(crate) fn list(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
     let after = super::opt_str(params, "cursor")?
         .map(super::decode_cursor)
         .transpose()?;
-    if !at::is_dir(&lstat(&p)?) {
+    if lstat(&p)?.kind != Kind::Directory {
         return Err(app_invalid_params("path is not a directory"));
     }
     let fd = at::open_dir(&p).map_err(|e| io_error(&e))?;
@@ -316,9 +197,9 @@ pub(crate) fn list(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
             name.clone(),
             json!({
                 "name": name,
-                "type": at::kind(&st),
-                "sizeBytes": size(&st),
-                "modifiedAt": mtime(&st),
+                "type": st.kind.as_str(),
+                "sizeBytes": st.size,
+                "modifiedAt": iso_ts(st.modified),
             }),
         ));
     }
@@ -347,13 +228,7 @@ pub(crate) fn read(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
         return Err(app_invalid_params("length must be 1–16777216"));
     }
     let (dir, name) = at::parent(&p).map_err(|e| io_error(&e))?;
-    let mut file = at::open_in(
-        &dir,
-        name,
-        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK,
-        nix::sys::stat::Mode::empty(),
-    )
-    .map_err(|e| io_error(&e))?;
+    let mut file = at::open_in(&dir, name, Open::Read).map_err(|e| io_error(&e))?;
     let meta = file.metadata().map_err(|e| io_error(&e))?;
     if !meta.is_file() {
         return Err(app_invalid_params("path is not a file"));
@@ -375,7 +250,6 @@ pub(crate) fn read(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
 }
 
 pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value, Error> {
-    use nix::fcntl::OFlag;
     let p = req_path(params)?;
     ctx.check(&p, Access::Write)?;
     let content = match params.get("contentBase64") {
@@ -410,28 +284,16 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
         Err(e) => return Err(io_error(&e)),
     };
     let name = p.file_name().unwrap_or_default();
-    if at::lstat_in(&dir, name).is_ok_and(|st| at::is_dir(&st)) {
+    if at::lstat_in(&dir, name).is_ok_and(|st| st.kind == Kind::Directory) {
         return Err(app_invalid_params("path is a directory"));
     }
     match mode {
         "create" => {
-            let mut f = at::open_in(
-                &dir,
-                name,
-                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-                nix::sys::stat::Mode::from_bits_truncate(0o644),
-            )
-            .map_err(|e| io_error(&e))?;
+            let mut f = at::open_in(&dir, name, Open::CreateNew).map_err(|e| io_error(&e))?;
             f.write_all(&content).map_err(|e| io_error(&e))?;
         }
         "append" => {
-            let mut f = at::open_in(
-                &dir,
-                name,
-                OFlag::O_WRONLY | OFlag::O_APPEND | OFlag::O_CREAT,
-                nix::sys::stat::Mode::from_bits_truncate(0o644),
-            )
-            .map_err(|e| io_error(&e))?;
+            let mut f = at::open_in(&dir, name, Open::Append).map_err(|e| io_error(&e))?;
             f.write_all(&content).map_err(|e| io_error(&e))?;
         }
         _ => {
@@ -440,14 +302,11 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
                 uuid::Uuid::new_v4().simple()
             ));
             let result = (|| -> std::io::Result<()> {
-                let mut f = at::open_in(
-                    &dir,
-                    &tmp,
-                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-                    nix::sys::stat::Mode::from_bits_truncate(0o644),
-                )?;
+                let mut f = at::open_in(&dir, &tmp, Open::CreateNew)?;
                 f.write_all(&content)?;
                 f.sync_all()?;
+                // Windows renames only a closed file without sharing loss.
+                drop(f);
                 at::rename_in(&dir, &tmp, name)
             })();
             if let Err(e) = result {
@@ -456,7 +315,7 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
             }
         }
     }
-    let size = at::lstat_in(&dir, name).map_or(0, |st| size(&st));
+    let size = at::lstat_in(&dir, name).map_or(0, |st| st.size);
     Ok(json!({ "sizeBytes": size }))
 }
 
@@ -465,7 +324,7 @@ pub(crate) fn mkdir(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
     ctx.check(&p, Access::Write)?;
     let recursive = super::opt_bool(params, "recursive")?;
     match lstat(&p) {
-        Ok(st) if at::is_dir(&st) => return Ok(json!({ "created": false })),
+        Ok(st) if st.kind == Kind::Directory => return Ok(json!({ "created": false })),
         Ok(_) => return Err(app_invalid_params("path exists and is not a directory")),
         Err(_) => {}
     }
@@ -494,7 +353,7 @@ pub(crate) fn delete(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Val
     let root = check_access(ctx.policy, ctx.roots, &p, Access::Write)?
         .path
         .clone();
-    if ctx.roots.iter().any(|r| r.path == p) {
+    if ctx.roots.iter().any(|r| same_path(&r.path, &p)) {
         return Err(outside_root("outside-root", &p));
     }
     let recursive = super::opt_bool(params, "recursive")?;
@@ -509,7 +368,7 @@ pub(crate) fn delete(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Val
     let Ok(st) = at::lstat_in(&dir, name) else {
         return Ok(json!({ "deleted": false }));
     };
-    if at::is_dir(&st) {
+    if st.kind == Kind::Directory {
         // A recursive delete must not take a blocked subtree, or a
         // sensitive one this root does not reach, with it.
         if ctx.policy.touches_blocked(&p) {
@@ -523,10 +382,7 @@ pub(crate) fn delete(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Val
         } else {
             match at::unlink_in(&dir, name, true) {
                 Ok(()) => {}
-                Err(e)
-                    if e.raw_os_error() == Some(libc::ENOTEMPTY)
-                        || e.raw_os_error() == Some(libc::EEXIST) =>
-                {
+                Err(e) if at::is_not_empty(&e) => {
                     return Err(app_invalid_params(
                         "the directory is not empty; pass recursive: true",
                     ))
@@ -727,6 +583,7 @@ mod tests {
         assert!(list(&ctx, &p(json!({ "path": f.base.join("home/.ssh") }))).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_anchored_walk_never_follows_a_symlinked_ancestor() {
         let f = fixture();
@@ -793,18 +650,161 @@ mod tests {
 
     #[test]
     fn the_filesystem_root_can_be_stat_and_listed() {
+        let f = fixture();
+        // `/`, or the drive root of the temp directory on Windows.
+        let fs_root = f.base.ancestors().last().unwrap().to_path_buf();
         let policy = PathPolicy::new(&[], None);
         let roots = vec![Root {
-            path: PathBuf::from("/"),
+            path: fs_root.clone(),
             access: Access::Read,
         }];
         let ctx = FsCtx {
             policy: &policy,
             roots: &roots,
         };
-        let st = stat(&ctx, &p(json!({ "path": "/" }))).unwrap();
+        let st = stat(&ctx, &p(json!({ "path": fs_root }))).unwrap();
         assert_eq!(st["type"], "directory");
-        let l = list(&ctx, &p(json!({ "path": "/", "limit": 1000 }))).unwrap();
+        let l = list(&ctx, &p(json!({ "path": fs_root, "limit": 1000 }))).unwrap();
         assert!(!l["entries"].as_array().unwrap().is_empty());
+    }
+
+    /// `mklink /J`: a junction needs no privilege, unlike a symlink.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J: {out:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_escape_is_refused_for_every_call() {
+        let f = fixture();
+        let ctx = FsCtx {
+            policy: &f.policy,
+            roots: &f.roots,
+        };
+        junction(&f.base.join("root/esc"), &f.base.join("outside"));
+        for (name, call) in [
+            (
+                "stat",
+                stat as fn(&FsCtx<'_>, &Map<String, Value>) -> Result<Value, Error>,
+            ),
+            ("read", read),
+        ] {
+            let e = call(&ctx, &p(json!({ "path": f.base.join("root/esc/secret") }))).unwrap_err();
+            assert!(e.to_string().contains("outside-root"), "{name}: {e}");
+        }
+        let e = write(
+            &ctx,
+            &p(json!({ "path": f.base.join("root/esc/new"), "contentBase64": "eA==" })),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("outside-root"), "{e}");
+        let e = list(&ctx, &p(json!({ "path": f.base.join("root/esc") }))).unwrap_err();
+        assert!(e.to_string().contains("outside-root"), "{e}");
+        let l = list(&ctx, &p(json!({ "path": f.base.join("root") }))).unwrap();
+        assert!(l["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "esc" && e["type"] == "symlink"));
+        // A junction swapped in after the check is refused by the walk.
+        let e = at::open_dir(&f.base.join("root/esc")).unwrap_err();
+        assert!(at::is_link_error(&e), "{e}");
+        let e = at::parent(&f.base.join("root/esc/secret")).unwrap_err();
+        assert!(at::is_link_error(&e), "{e}");
+        assert!(at::open_dir(&f.base.join("root/sub")).is_ok());
+        // A recursive delete of a directory holding the junction removes the
+        // link, never the target.
+        std::fs::create_dir_all(f.base.join("root/tree")).unwrap();
+        junction(&f.base.join("root/tree/j"), &f.base.join("outside"));
+        assert_eq!(
+            delete(
+                &ctx,
+                &p(json!({ "path": f.base.join("root/tree"), "recursive": true }))
+            )
+            .unwrap()["deleted"],
+            true
+        );
+        assert_eq!(
+            delete(&ctx, &p(json!({ "path": f.base.join("root/esc") }))).unwrap()["deleted"],
+            true
+        );
+        assert!(f.base.join("outside/secret").exists());
+    }
+
+    /// A file symlink needs Developer Mode or the symlink privilege; the
+    /// test is skipped (it passes) on a runner without either.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_symlink_is_never_followed() {
+        let f = fixture();
+        let ctx = FsCtx {
+            policy: &f.policy,
+            roots: &f.roots,
+        };
+        let link = f.base.join("root/file-link");
+        if let Err(e) = std::os::windows::fs::symlink_file(f.base.join("outside/secret"), &link) {
+            eprintln!("skipped: no symlink privilege: {e}");
+            return;
+        }
+        let e = read(&ctx, &p(json!({ "path": link }))).unwrap_err();
+        assert!(e.to_string().contains("outside-root"), "{e}");
+        let (dir, name) = at::parent(&link).unwrap();
+        let e = at::open_in(&dir, name, Open::Read).unwrap_err();
+        assert!(at::is_link_error(&e), "{e}");
+        let e = at::open_in(&dir, name, Open::Append).unwrap_err();
+        assert!(at::is_link_error(&e), "{e}");
+        assert_eq!(at::lstat_in(&dir, name).unwrap().kind, Kind::Symlink);
+        assert_eq!(
+            delete(&ctx, &p(json!({ "path": link }))).unwrap()["deleted"],
+            true
+        );
+        assert!(f.base.join("outside/secret").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_compare_without_case_and_refuse_streams() {
+        let f = fixture();
+        let ctx = FsCtx {
+            policy: &f.policy,
+            roots: &f.roots,
+        };
+        let upper = f.base.join("ROOT").join("A.TXT");
+        let r = read(&ctx, &p(json!({ "path": upper }))).unwrap();
+        assert_eq!(r["contentBase64"], "aGVsbG8=");
+        // A sensitive or root path in another letter case is still one.
+        let e = write(
+            &ctx,
+            &p(json!({ "path": f.base.join("HOME/.SSH/x"), "contentBase64": "eA==" })),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("outside-root"), "{e}");
+        assert!(delete(
+            &ctx,
+            &p(json!({ "path": f.base.join("ROOT"), "recursive": true }))
+        )
+        .is_err());
+        for bad in [
+            "a.txt:hidden",
+            "a.txt::$DATA",
+            "trail.",
+            "trail ",
+            "NUL",
+            "com1.txt",
+        ] {
+            let e = read(&ctx, &p(json!({ "path": f.base.join("root").join(bad) }))).unwrap_err();
+            assert!(e.to_string().contains("invalid"), "{bad}: {e}");
+        }
+        // Results use the drive-letter form, never `\\?\`.
+        let st = stat(&ctx, &p(json!({ "path": f.base.join("root/a.txt") }))).unwrap();
+        assert!(!st["path"].as_str().unwrap().starts_with(r"\\?\"), "{st}");
+        assert!(st["createdAt"].is_string(), "{st}");
     }
 }

@@ -98,9 +98,16 @@ security-framework-sys = "2.17"
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [target."cfg(windows)".dependencies]
+# Already in the graph (through other crates); the drive-letter form of a
+# canonical path for app.fs (§5.60 "Windows paths").
+dunce = "1.0.5"
 windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_SystemServices",
