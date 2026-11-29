@@ -34,13 +34,14 @@ use crate::agent_queue_merge::{
 };
 use crate::agent_queue_repo::{AgentQueueRow, AgentQueueSync};
 use crate::agent_repo::prepared_monitor_message::{draft_monitor_message, MonitorMessageDraft};
-use crate::agent_repo::UsageMessageOrigin;
 use crate::agent_repo::{
     effort_levels_from_db, effort_levels_to_db, encode_metadata, json_col_from_db, json_col_to_db,
     normalize_compound_model, AgentTurnEffort, AgentUsageCellRow, AgentUsageRow, ChildAgentCounts,
     InterruptedAgent, ReviewContextEnrollment, DAEMON_OWNED_METADATA_KEYS,
     MANUAL_CHOICE_METADATA_KEY, SESSION_COLUMNS,
 };
+use crate::agent_repo::{AttentionRequestState, MetadataEdit, UsageMessageOrigin};
+use crate::event_repo::TxEvents;
 use crate::{
     enum_from_db, enum_to_db, AgentSessionSummary, FullAgentSessionRow, PreparedMonitorMessage,
     QualifiedPrMonitor,
@@ -1865,11 +1866,26 @@ impl PgStore {
     /// `NotFound` otherwise.
     async fn guarded_write(
         &self,
+        tx: WriteTx,
+        sql: &str,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        binds: &[Option<&str>],
+    ) -> Result<bool> {
+        self.guarded_write_with_events(tx, sql, workspace_id, id, binds, None)
+            .await
+    }
+
+    /// [`Self::guarded_write`], appending the events `events` builds from
+    /// whether the row changed in the same transaction.
+    async fn guarded_write_with_events(
+        &self,
         mut tx: WriteTx,
         sql: &str,
         workspace_id: &WorkspaceId,
         id: &AgentId,
         binds: &[Option<&str>],
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(self.tenant())
@@ -1880,11 +1896,12 @@ impl PgStore {
         }
         let rows = query.execute(&mut *tx).await.map_err(db)?.rows_affected();
         let exists = rows > 0 || self.session_exists(&mut tx, workspace_id, id).await?;
-        tx.commit().await.map_err(db)?;
         if !exists {
             return Err(not_found(id));
         }
-        Ok(rows > 0)
+        let changed = rows > 0;
+        tx.commit_with_events(&changed, events, || {}).await?;
+        Ok(changed)
     }
 
     pub async fn set_agent_permission_policy(
@@ -2461,6 +2478,7 @@ impl PgStore {
         expected: Option<Option<&str>>,
         question: &AgentMessage,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let mut tx = self.begin_write().await?;
         let Some(stored) = self.stored_metadata(&mut tx, workspace_id, id).await? else {
@@ -2507,8 +2525,47 @@ impl PgStore {
             Some(updated_at),
         )
         .await?;
-        tx.commit().await.map_err(db)?;
+        tx.commit_with_events(&true, events, || {}).await?;
         Ok(true)
+    }
+
+    pub(crate) fn agent_queue_version(&self, agent_id: &AgentId) -> u64 {
+        u64::try_from(self.queue_versions.seen(agent_id)).unwrap_or(0)
+    }
+
+    pub async fn edit_agent_session_metadata(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+        edit: &(dyn Fn(Option<&Value>) -> Result<Option<MetadataEdit>> + Send + Sync),
+        events: Option<&TxEvents<'_, Option<MetadataEdit>>>,
+    ) -> Result<Option<MetadataEdit>> {
+        let mut tx = self.begin_write().await?;
+        // `FOR UPDATE` under the tenant writer lock: no other writer of the
+        // tenant, in any process, changes the row before this commits.
+        let Some(stored) = self.stored_metadata(&mut tx, workspace_id, id).await? else {
+            return Err(not_found(id));
+        };
+        let current = extractable_metadata(stored.as_deref())?;
+        let Some(edit) = edit(current.as_ref())? else {
+            return Ok(None);
+        };
+        let mut doc = metadata_object(stored.as_deref())?;
+        for (key, value) in &edit.writes {
+            set_key(&mut doc, key, value.clone());
+        }
+        self.write_metadata(
+            &mut tx,
+            workspace_id,
+            id,
+            Some(&encode(doc)?),
+            Some(updated_at),
+        )
+        .await?;
+        let edit = Some(edit);
+        tx.commit_with_events(&edit, events, || {}).await?;
+        Ok(edit)
     }
 
     #[expect(
@@ -2685,9 +2742,10 @@ impl PgStore {
         workspace_id: &WorkspaceId,
         id: &AgentId,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let tx = self.begin_write().await?;
-        self.guarded_write(
+        self.guarded_write_with_events(
             tx,
             "UPDATE agent_session SET attention_request_kind = NULL, \
              attention_request_reason = NULL, attention_request_timestamp = NULL, updated_at = $4 \
@@ -2696,6 +2754,7 @@ impl PgStore {
             workspace_id,
             id,
             &[Some(updated_at)],
+            events,
         )
         .await
     }
@@ -2707,6 +2766,7 @@ impl PgStore {
         reason: &str,
         timestamp: Option<&str>,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let mut tx = self.begin_write().await?;
         let rows = sqlx::query(
@@ -2726,8 +2786,37 @@ impl PgStore {
         .await
         .map_err(db)?
         .rows_affected();
-        tx.commit().await.map_err(db)?;
-        Ok(rows != 0)
+        let cleared = rows != 0;
+        tx.commit_with_events(&cleared, events, || {}).await?;
+        Ok(cleared)
+    }
+
+    pub async fn surface_attention_request(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        timestamp: &str,
+        events: &TxEvents<'_, AttentionRequestState>,
+    ) -> Result<AttentionRequestState> {
+        let mut tx = self.begin_write().await?;
+        // Under the tenant writer lock: a clear or a newer raise in any
+        // process either committed before this read or waits for this commit.
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT attention_request_kind, attention_request_timestamp FROM agent_session \
+             WHERE tenant_id = $1 AND id = $2 AND workspace_id = $3 FOR UPDATE",
+        )
+        .bind(self.tenant())
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some((kind, stored)) = row else {
+            return Err(not_found(id));
+        };
+        let state = AttentionRequestState::of(kind.as_deref(), stored.as_deref(), timestamp);
+        tx.commit_with_events(&state, Some(events), || {}).await?;
+        Ok(state)
     }
 
     pub async fn set_agent_effort_levels(

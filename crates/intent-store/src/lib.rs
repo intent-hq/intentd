@@ -226,9 +226,9 @@ pub use agent_queue_repo::{AgentQueueRow, AgentQueueSync, QUEUE_ORDER_TAG_BITS};
 pub(crate) use agent_repo::AgentUsageRow;
 pub use agent_repo::{
     normalize_compound_model, project_user_message_index_metadata, AgentTurnEffort,
-    AgentUsageCellRow, ChildAgentCounts, MessageFtsMatch, MonitorMessageProvenance,
-    PreparedMonitorMessage, PrunedToolField, PrunedToolPayload, ReplaceMessage,
-    ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
+    AgentUsageCellRow, AttentionRequestState, ChildAgentCounts, MessageFtsMatch, MetadataEdit,
+    MonitorMessageProvenance, PreparedMonitorMessage, PrunedToolField, PrunedToolPayload,
+    ReplaceMessage, ReviewContextEnrollment, ReviewContextEnrollmentIntent, ReviewContextOwnerKey,
     SessionMessageProjection, UsageMessageOrigin, UserMessageIndexItem, UserMessageIndexPage,
     UserMessageIndexPageRequest, CREATED_BY_PRINCIPAL_METADATA_KEY, DAEMON_OWNED_METADATA_KEYS,
     MANUAL_CHOICE_METADATA_KEY, PROJECTION_TEXT_BLOCK_CAP, PROVIDER_RETURN_METADATA_KEY,
@@ -242,7 +242,7 @@ pub use diagnostics::DiagnosticStore;
 pub use diffs_repo::NewDiff;
 pub use discussion_activity_repo::DiscussionActivityReceipt;
 pub use discussion_agent_repo::DiscussionDelivery;
-pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff};
+pub use event_repo::{CommittedEvents, EventQuery, EventSeq, NewEvent, NoHandOff, TxEvents};
 pub use event_subscription_repo::PersistedEventSubscription;
 pub use executor_repo::ExecutorRevocation;
 pub use hook_repo::ActiveHookMetadata;

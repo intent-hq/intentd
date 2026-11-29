@@ -320,6 +320,94 @@ impl Services {
         self.with_browser_pin_park(park)
     }
 
+    /// Test seam: `with_write_step_park` (see [`Services::park_write_step`]).
+    #[must_use]
+    pub fn with_write_step_park_for_test(
+        self,
+        step: &'static str,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_write_step_park(step, park)
+    }
+
+    /// Test seam: `record_pending_questions_marker`.
+    pub async fn record_pending_questions_marker_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> bool {
+        self.record_pending_questions_marker(workspace_id, agent_id, message_id)
+            .await
+    }
+
+    /// Test seam: `clear_pending_questions_marker`.
+    pub async fn clear_pending_questions_marker_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        expected: Option<&str>,
+    ) -> bool {
+        self.clear_pending_questions_marker(workspace_id, agent_id, expected)
+            .await
+    }
+
+    /// Test seam: `record_pending_proposals`.
+    pub async fn record_pending_proposals_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+        proposal_ids: &[String],
+    ) -> bool {
+        self.record_pending_proposals(workspace_id, agent_id, message_id, proposal_ids)
+            .await
+    }
+
+    /// Test seam: `agent_request_attention_op` for `caller`.
+    pub async fn agent_request_attention_op_for_test(
+        &self,
+        workspace_id: WorkspaceId,
+        kind: &str,
+        reason: &str,
+        caller: AgentId,
+    ) -> Result<Value> {
+        self.agent_request_attention_op(workspace_id, kind.into(), reason.into(), Some(caller))
+            .await
+    }
+
+    /// Test seam: `agent_resolve_blocker_op` for `caller`.
+    pub async fn agent_resolve_blocker_op_for_test(
+        &self,
+        workspace_id: WorkspaceId,
+        reason: &str,
+        caller: AgentId,
+    ) -> Result<Value> {
+        self.agent_resolve_blocker_op(workspace_id, reason.into(), Some(caller))
+            .await
+    }
+
+    /// Test seam: `refresh_queue_from_store`.
+    pub async fn refresh_queue_from_store_for_test(&self, agent_id: &AgentId) {
+        self.refresh_queue_from_store(agent_id).await;
+    }
+
+    /// Test seam: `publish_queue_updated_after_drain_persist` (publish the
+    /// current snapshot without a write-through).
+    pub async fn publish_queue_snapshot_for_test(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) {
+        self.publish_queue_updated_after_drain_persist(agent_id, workspace_id)
+            .await;
+    }
+
+    /// Test seam: `publish_queue_updated` (persist, then publish).
+    pub async fn publish_queue_updated_for_test(&self, agent_id: &AgentId) {
+        self.publish_queue_updated(agent_id).await;
+    }
+
     /// Test seam: `with_completion_send_park`.
     #[must_use]
     pub fn with_completion_send_park_for_test(self, park: Arc<CompletionClassifyPark>) -> Self {

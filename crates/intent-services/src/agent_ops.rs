@@ -207,6 +207,81 @@ pub(crate) fn copy_remote_launch_fields(created: &Value, result: &mut Value) {
     }
 }
 
+/// `agent:queue:updated` data: the queue snapshot and, on a store other
+/// processes share, the stored queue version it shows (at least), so a
+/// client can drop a snapshot older than one it already applied.
+fn queue_updated_data(agent_id: &AgentId, queue: &[Value], version: Option<u64>) -> Value {
+    let mut data = json!({
+        "agentId": agent_id.0,
+        "queue": queue,
+    });
+    if let Some(version) = version {
+        data["queueVersion"] = json!(version);
+    }
+    data
+}
+
+/// `agent:updated` announcing that `agent_id`'s attention request cleared.
+pub(crate) fn attention_cleared_event(
+    workspace_id: &WorkspaceId,
+    agent_id: &AgentId,
+) -> intent_store::NewEvent {
+    agent_mutation_event(
+        workspace_id,
+        agent_id,
+        intent_core::events::AGENT_UPDATED,
+        json!({ "agentId": agent_id.0, "attentionRequestCleared": true }),
+    )
+}
+
+/// An agent's change event, as [`Services::publish_agent_mutation_event`]
+/// publishes it (system actor, the agent as session).
+pub(crate) fn agent_mutation_event(
+    workspace_id: &WorkspaceId,
+    agent_id: &AgentId,
+    event_type: &str,
+    data: Value,
+) -> intent_store::NewEvent {
+    intent_store::NewEvent {
+        workspace_id: workspace_id.clone(),
+        timestamp: now_iso(),
+        event_type: event_type.to_string(),
+        actor: crate::system_actor(),
+        session_id: Some(agent_id.0.clone()),
+        correlation_id: None,
+        parent_event_id: None,
+        metadata: None,
+        data,
+    }
+}
+
+/// The metadata write and `agent:updated` data of a rewritten
+/// pending-proposals list.
+fn pending_proposals_write(proposals: &[intent_core::PendingProposal]) -> (MetadataKeys, Value) {
+    (
+        MetadataKeys::default()
+            .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(proposals)),
+        json!({ "pendingProposals": proposals }),
+    )
+}
+
+/// The top-level session metadata keys an announced edit writes
+/// ([`Services::edit_agent_metadata_announced`]), in write order. Each key
+/// goes through [`Self::set_metadata_key`], which
+/// `intent-store/tests/daemon_owned_metadata_key_lint.rs` scans like the
+/// store's single-key writers.
+#[derive(Debug, Default)]
+pub(crate) struct MetadataKeys(Vec<(&'static str, Value)>);
+
+impl MetadataKeys {
+    /// Also set `key` (a top-level key) to `value`.
+    #[must_use]
+    pub(crate) fn set_metadata_key(mut self, key: &'static str, value: Value) -> Self {
+        self.0.push((key, value));
+        self
+    }
+}
+
 pub(crate) fn is_terminal_status(status: AgentStatus) -> bool {
     matches!(
         status,
@@ -5946,19 +6021,99 @@ impl Services {
     ) {
         crate::publish_event(
             self.event_bus.as_ref(),
-            intent_store::NewEvent {
-                workspace_id: workspace_id.clone(),
-                timestamp: now_iso(),
-                event_type: event_type.to_string(),
-                actor: crate::system_actor(),
-                session_id: Some(agent_id.0.clone()),
-                correlation_id: None,
-                parent_event_id: None,
-                metadata: None,
-                data,
-            },
+            agent_mutation_event(workspace_id, agent_id, event_type, data),
         )
         .await;
+    }
+
+    /// The plan for appending `agent_id`'s mutation events in their write's
+    /// transaction ([`crate::tx_events`]), or `None` when they go through
+    /// [`Self::publish_agent_mutation_event`] after it: no bus, or a
+    /// workspace whose events the bus routes specially (a machine home
+    /// record's are never stored).
+    pub(crate) async fn agent_event_plan(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<crate::tx_events::TxEventPlan> {
+        let probe = agent_mutation_event(
+            workspace_id,
+            &AgentId(String::new()),
+            AGENT_UPDATED,
+            Value::Null,
+        );
+        if crate::events::EventBus::routes_specially(&probe) {
+            return None;
+        }
+        self.tx_event_plan().await
+    }
+
+    /// Read-modify-write of `agent_id`'s session metadata in one store
+    /// transaction ([`intent_store::Store::edit_agent_session_metadata`]),
+    /// announced by one `agent:updated` appended in that transaction, so two
+    /// processes neither lose each other's change nor publish their events
+    /// out of commit order. `edit` gets the session as stored (only `id`,
+    /// `workspace_id` and `metadata` are set) and returns the top-level keys
+    /// to write and the event's `data` (`agentId` is added), or `None` to
+    /// write nothing. It runs inside the transaction: no waiting. Returns
+    /// whether something was written.
+    ///
+    /// # Errors
+    ///
+    /// The store's: `NotFound` for an unknown session, `Internal` for a
+    /// database failure or malformed stored metadata.
+    pub(crate) async fn edit_agent_metadata_announced<F>(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        edit: F,
+    ) -> Result<bool>
+    where
+        F: Fn(&AgentSession) -> Option<(MetadataKeys, Value)> + Send + Sync,
+    {
+        let plan = self.agent_event_plan(workspace_id).await;
+        let store_edit = |metadata: Option<&Value>| {
+            let session = AgentSession {
+                id: agent_id.clone(),
+                workspace_id: workspace_id.clone(),
+                metadata: metadata.cloned(),
+                ..AgentSession::default()
+            };
+            Ok(edit(&session).map(|(writes, mut data)| {
+                data["agentId"] = json!(agent_id.0);
+                let event = agent_mutation_event(workspace_id, agent_id, AGENT_UPDATED, data);
+                let events = match &plan {
+                    Some(plan) => plan.appendable(vec![event]),
+                    None => vec![event],
+                };
+                intent_store::MetadataEdit {
+                    writes: writes
+                        .0
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value))
+                        .collect(),
+                    events,
+                }
+            }))
+        };
+        let edited = self
+            .store
+            .edit_agent_session_metadata(
+                workspace_id,
+                agent_id,
+                &now_iso(),
+                &store_edit,
+                plan.as_ref().map(crate::tx_events::TxEventPlan::hand_off),
+            )
+            .await?;
+        let Some(edited) = edited else {
+            return Ok(false);
+        };
+        if plan.is_none() {
+            for event in edited.events {
+                crate::publish_event(self.event_bus.as_ref(), event).await;
+            }
+        }
+        Ok(true)
     }
 
     /// Publish the persisted-row event pair (PROTOCOL §6.5): the lean
@@ -11807,6 +11962,9 @@ impl Services {
         agent_id: &AgentId,
         message_id: &str,
     ) -> bool {
+        /// Reads of the marker before giving up when other writers keep
+        /// moving it between this call's read and its compare-and-set.
+        const MARKER_CAS_ATTEMPTS: usize = 3;
         self.park_pending_marker_mutation("set", message_id).await;
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
@@ -11823,77 +11981,122 @@ impl Services {
                 return false;
             }
         };
-        let session = match self.store.get_agent_session_summary(agent_id).await {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to read pending-questions marker");
+        let plan = self.agent_event_plan(workspace_id).await;
+        let event = || {
+            agent_mutation_event(
+                workspace_id,
+                agent_id,
+                AGENT_UPDATED,
+                json!({
+                    "agentId": agent_id.0,
+                    "pendingQuestionsMessageId": message_id,
+                }),
+            )
+        };
+        for _ in 0..MARKER_CAS_ATTEMPTS {
+            let session = match self.store.get_agent_session_summary(agent_id).await {
+                Ok(session) => session,
+                Err(e) => {
+                    tracing::warn!(agent = %agent_id, error = %e, "failed to read pending-questions marker");
+                    return false;
+                }
+            };
+            if session.pending_questions_message_id() == Some(message_id) {
                 return false;
             }
-        };
-        if session.pending_questions_message_id() == Some(message_id) {
-            return false;
-        }
-        if let Some(current_id) = session.pending_questions_message_id() {
-            match self
-                .store
-                .get_agent_message_by_id(agent_id, current_id)
-                .await
-            {
-                Ok(Some(current)) if current.seq >= candidate.seq => return false,
-                Ok(_) => {}
+            if let Some(current_id) = session.pending_questions_message_id() {
+                match self
+                    .store
+                    .get_agent_message_by_id(agent_id, current_id)
+                    .await
+                {
+                    Ok(Some(current)) if current.seq >= candidate.seq => return false,
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(agent = %agent_id, error = %e, "failed to order pending-questions marker");
+                        return false;
+                    }
+                }
+            }
+            let current_value = session
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY));
+            if current_value.is_some_and(|value| !value.is_string()) {
+                tracing::warn!(
+                    agent = %agent_id,
+                    "pending-questions marker has a non-string value"
+                );
+                return false;
+            }
+            let raw_marker = current_value.cloned();
+            let current_value = current_value.and_then(Value::as_str).map(str::to_string);
+            let expected = if session.pending_questions_marker_written() {
+                current_value.as_deref().map(Some)
+            } else {
+                Some(None)
+            };
+            // The marker and its `agent:updated` commit together, so the
+            // event log's marker order is the writes' order in every process.
+            let written = match &plan {
+                Some(plan) => {
+                    let build = |written: &bool| {
+                        Ok(if *written {
+                            plan.appendable(vec![event()])
+                        } else {
+                            Vec::new()
+                        })
+                    };
+                    self.store
+                        .set_pending_questions_marker_if_unanswered_with_events(
+                            workspace_id,
+                            agent_id,
+                            expected,
+                            &candidate,
+                            &now_iso(),
+                            intent_store::TxEvents::new(&build, plan.hand_off()),
+                        )
+                        .await
+                }
+                None => {
+                    self.store
+                        .set_pending_questions_marker_if_unanswered(
+                            workspace_id,
+                            agent_id,
+                            expected,
+                            &candidate,
+                            &now_iso(),
+                        )
+                        .await
+                }
+            };
+            match written {
+                Ok(true) => {
+                    self.park_write_step("pending_questions_marker").await;
+                    if plan.is_none() {
+                        crate::publish_event(self.event_bus.as_ref(), event()).await;
+                    }
+                    return true;
+                }
+                Ok(false) => {
+                    // Answered, or the marker moved since the read (set,
+                    // cleared, or first written as a clear): only the
+                    // latter is worth another look.
+                    match self.store.get_agent_session_summary(agent_id).await {
+                        Ok(now)
+                            if now.metadata.as_ref().and_then(|metadata| {
+                                metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY)
+                            }) != raw_marker.as_ref() => {}
+                        _ => return false,
+                    }
+                }
                 Err(e) => {
-                    tracing::warn!(agent = %agent_id, error = %e, "failed to order pending-questions marker");
+                    tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending-questions marker");
                     return false;
                 }
             }
         }
-        let current_value = session
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY));
-        if current_value.is_some_and(|value| !value.is_string()) {
-            tracing::warn!(
-                agent = %agent_id,
-                "pending-questions marker has a non-string value"
-            );
-            return false;
-        }
-        let current_value = current_value.and_then(Value::as_str).map(str::to_string);
-        let expected = if session.pending_questions_marker_written() {
-            current_value.as_deref().map(Some)
-        } else {
-            Some(None)
-        };
-        match self
-            .store
-            .set_pending_questions_marker_if_unanswered(
-                workspace_id,
-                agent_id,
-                expected,
-                &candidate,
-                &now_iso(),
-            )
-            .await
-        {
-            Ok(true) => {
-                self.publish_agent_mutation_event(
-                    workspace_id,
-                    agent_id,
-                    AGENT_UPDATED,
-                    json!({
-                        "agentId": agent_id.0,
-                        "pendingQuestionsMessageId": message_id,
-                    }),
-                )
-                .await;
-                true
-            }
-            Ok(false) => false,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending-questions marker");
-                false
-            }
-        }
+        false
     }
 
     /// Clear the pending-questions marker (written as the empty string, which
@@ -11922,60 +12125,36 @@ impl Services {
         agent_id: &AgentId,
         expected: Option<&str>,
     ) -> bool {
-        let expected_owned = match expected {
-            Some(value) => Some(Some(value.to_string())),
-            None => match self.store.get_agent_session_summary(agent_id).await {
-                Ok(session) => {
-                    let current = session
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| {
-                            metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY)
-                        })
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    if current.as_deref() == Some("") {
-                        return false;
-                    }
-                    if session.pending_questions_marker_written() {
-                        current.map(Some)
-                    } else {
-                        Some(None)
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(agent = %agent_id, error = %e, "failed to read pending-questions marker");
-                    return false;
-                }
-            },
+        // Read and write in one store transaction, with the event: a set or
+        // clear in another process commits wholly before or after this one.
+        let clear = |session: &AgentSession| {
+            let current = session
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY));
+            let clears = match (expected, current) {
+                // Only that exact marker.
+                (Some(expected), current) => current.and_then(Value::as_str) == Some(expected),
+                // Already cleared, or a value that is not a marker.
+                (None, Some(Value::String(current))) => !current.is_empty(),
+                // A legacy marker-less session (absent or JSON null): write
+                // the clear so the session reads as marker-aware.
+                (None, None | Some(Value::Null)) => true,
+                (None, Some(_)) => false,
+            };
+            clears.then(|| {
+                (
+                    MetadataKeys::default()
+                        .set_metadata_key(intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY, json!("")),
+                    json!({ "pendingQuestionsMessageId": "" }),
+                )
+            })
         };
-        let expected_guard = expected_owned.as_ref().map(|value| value.as_deref());
         match self
-            .store
-            .set_agent_session_metadata_key(
-                workspace_id,
-                agent_id,
-                intent_core::PENDING_QUESTIONS_MESSAGE_ID_KEY,
-                "",
-                expected_guard,
-                Some(&now_iso()),
-            )
+            .edit_agent_metadata_announced(workspace_id, agent_id, clear)
             .await
         {
-            Ok(true) => {
-                self.publish_agent_mutation_event(
-                    workspace_id,
-                    agent_id,
-                    AGENT_UPDATED,
-                    json!({
-                        "agentId": agent_id.0,
-                        "pendingQuestionsMessageId": "",
-                    }),
-                )
-                .await;
-                true
-            }
-            Ok(false) => false,
+            Ok(cleared) => cleared,
             Err(e) => {
                 tracing::warn!(agent = %agent_id, error = %e, "failed to clear pending-questions marker");
                 false
@@ -12021,43 +12200,62 @@ impl Services {
         }
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
-
-        let session = match self.store.get_agent_session_summary(agent_id).await {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to read pending proposals");
-                return false;
+        self.park_write_step("pending_proposals").await;
+        // The list is read, merged and written in one store transaction, so
+        // a concurrent writer in another process is merged, not lost.
+        let record = |session: &AgentSession| {
+            let existing = session.pending_proposals_raw();
+            let previous_resolutions = session.proposal_resolutions();
+            let mut merged: Vec<intent_core::PendingProposal> = existing
+                .iter()
+                .filter(|entry| {
+                    !proposal_ids.contains(&entry.proposal_id)
+                        && !previous_resolutions.contains_key(&entry.proposal_id)
+                })
+                .cloned()
+                .collect();
+            for id in proposal_ids {
+                merged.push(intent_core::PendingProposal {
+                    proposal_id: id.clone(),
+                    message_id: message_id.to_string(),
+                });
             }
+            let mut resolutions = previous_resolutions.clone();
+            resolutions.retain(|id, _| !proposal_ids.contains(id));
+            let reopened = resolutions.len() != previous_resolutions.len();
+            if merged == existing && !reopened {
+                return None;
+            }
+            let mut writes = MetadataKeys::default()
+                .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(merged));
+            let mut data = json!({ "pendingProposals": merged });
+            if reopened {
+                let mut created = session.proposal_created_workspaces();
+                created.retain(|id, _| resolutions.contains_key(id));
+                writes = writes
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_RESOLUTIONS_KEY,
+                        Value::Object(resolutions.clone()),
+                    )
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+                        Value::Object(created.clone()),
+                    );
+                data["proposalResolutions"] = Value::Object(resolutions);
+                data["proposalCreatedWorkspaces"] = Value::Object(created);
+            }
+            Some((writes, data))
         };
-        let existing = session.pending_proposals_raw();
-        let previous_resolutions = session.proposal_resolutions();
-        let mut merged: Vec<intent_core::PendingProposal> = existing
-            .iter()
-            .filter(|entry| {
-                !proposal_ids.contains(&entry.proposal_id)
-                    && !previous_resolutions.contains_key(&entry.proposal_id)
-            })
-            .cloned()
-            .collect();
-        for id in proposal_ids {
-            merged.push(intent_core::PendingProposal {
-                proposal_id: id.clone(),
-                message_id: message_id.to_string(),
-            });
-        }
-        let mut resolutions = previous_resolutions.clone();
-        resolutions.retain(|id, _| !proposal_ids.contains(id));
-        let reopened = resolutions.len() != previous_resolutions.len();
-        if merged == existing && !reopened {
-            return false;
-        }
-        let cleared = reopened.then(|| {
-            let mut created = session.proposal_created_workspaces();
-            created.retain(|id, _| resolutions.contains_key(id));
-            (resolutions, created)
-        });
-        self.persist_pending_proposals_with(workspace_id, agent_id, &merged, cleared)
+        match self
+            .edit_agent_metadata_announced(workspace_id, agent_id, record)
             .await
+        {
+            Ok(written) => written,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
+                false
+            }
+        }
     }
 
     /// Rebuild the pending-proposals list after a transcript swap that
@@ -12079,21 +12277,6 @@ impl Services {
     ) {
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
-
-        let session = match self.store.get_agent_session_summary(agent_id).await {
-            Ok(session) => session,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to read pending proposals");
-                return;
-            }
-        };
-        let existing = session.pending_proposals_raw();
-        if existing.is_empty() {
-            return;
-        }
-        // Raw entries contradicted by a recorded resolution (legacy data)
-        // read as resolved and are dropped from the rebuilt list.
-        let resolutions = session.proposal_resolutions();
         // Newest carrying assistant row per proposal id in the post-swap
         // transcript (later rows overwrite earlier ones).
         let mut carriers: std::collections::HashMap<String, &str> =
@@ -12107,137 +12290,70 @@ impl Services {
                 }
             }
         }
-        let reconciled: Vec<intent_core::PendingProposal> = existing
-            .iter()
-            .filter(|entry| !resolutions.contains_key(&entry.proposal_id))
-            .filter_map(|entry| {
-                carriers
-                    .get(&entry.proposal_id)
-                    .map(|mid| intent_core::PendingProposal {
-                        proposal_id: entry.proposal_id.clone(),
-                        message_id: (*mid).to_string(),
-                    })
-            })
-            .collect();
-        if reconciled == existing {
-            return;
-        }
-        self.persist_pending_proposals(workspace_id, agent_id, &reconciled)
-            .await;
-    }
-
-    /// Shared persist+emit tail of the pending-proposals writers: atomic
-    /// single-key `json_set` (sibling metadata keys preserved) and, on
-    /// success, `agent:updated` carrying the new list so clients re-read the
-    /// `AgentLite` projection. Callers hold the per-agent mutation lock and
-    /// have already established the list changed. Returns `true` only when
-    /// the write committed; a failure is logged and swallowed.
-    async fn persist_pending_proposals(
-        &self,
-        workspace_id: &WorkspaceId,
-        agent_id: &AgentId,
-        proposals: &[intent_core::PendingProposal],
-    ) -> bool {
-        self.persist_pending_proposals_with(workspace_id, agent_id, proposals, None)
-            .await
-    }
-
-    /// [`Services::persist_pending_proposals`], optionally also rewriting the
-    /// `(proposalResolutions, proposalCreatedWorkspaces)` maps AFTER the
-    /// pending list (re-recording a resolved id drops its stale outcome). The
-    /// map writes are best-effort: a failure is logged, the pending write
-    /// still counts as committed, and the event carries only what persisted.
-    async fn persist_pending_proposals_with(
-        &self,
-        workspace_id: &WorkspaceId,
-        agent_id: &AgentId,
-        proposals: &[intent_core::PendingProposal],
-        cleared: Option<(
-            serde_json::Map<String, Value>,
-            serde_json::Map<String, Value>,
-        )>,
-    ) -> bool {
-        let value = match serde_json::to_string(proposals) {
-            Ok(value) => value,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to serialize pending proposals");
-                return false;
+        let reconcile = |session: &AgentSession| {
+            let existing = session.pending_proposals_raw();
+            if existing.is_empty() {
+                return None;
             }
+            // Raw entries contradicted by a recorded resolution (legacy
+            // data) read as resolved and are dropped from the rebuilt list.
+            let resolutions = session.proposal_resolutions();
+            let reconciled: Vec<intent_core::PendingProposal> = existing
+                .iter()
+                .filter(|entry| !resolutions.contains_key(&entry.proposal_id))
+                .filter_map(|entry| {
+                    carriers
+                        .get(&entry.proposal_id)
+                        .map(|mid| intent_core::PendingProposal {
+                            proposal_id: entry.proposal_id.clone(),
+                            message_id: (*mid).to_string(),
+                        })
+                })
+                .collect();
+            (reconciled != existing).then(|| pending_proposals_write(&reconciled))
         };
-        match self
-            .store
-            .set_agent_session_metadata_key_json(
-                workspace_id,
-                agent_id,
-                intent_core::PENDING_PROPOSALS_KEY,
-                &value,
-                &now_iso(),
-            )
+        if let Err(e) = self
+            .edit_agent_metadata_announced(workspace_id, agent_id, reconcile)
             .await
         {
-            Ok(()) => {
-                let mut payload = json!({
-                    "agentId": agent_id.0,
-                    "pendingProposals": proposals,
-                });
-                if let Some((resolutions, created)) = cleared {
-                    if self
-                        .persist_proposal_maps(workspace_id, agent_id, &resolutions, &created)
-                        .await
-                    {
-                        payload["proposalResolutions"] = Value::Object(resolutions);
-                        payload["proposalCreatedWorkspaces"] = Value::Object(created);
-                    }
-                }
-                self.publish_agent_mutation_event(workspace_id, agent_id, AGENT_UPDATED, payload)
-                    .await;
-                true
-            }
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
-                false
-            }
+            tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
         }
     }
 
-    /// Write the `proposalResolutions` and `proposalCreatedWorkspaces` maps
-    /// (two atomic single-key `json_set`s, resolutions first). Callers hold
-    /// the per-agent mutation lock. Returns `true` only when both committed;
-    /// a failure is logged and swallowed.
-    async fn persist_proposal_maps(
+    /// `agent.resolveProposal` for a proposal no longer pending: idempotent
+    /// success echoing the persisted outcome when it was resolved (no
+    /// rewrite, no duplicate notice), `NotFound` when the id was never
+    /// tracked. Self-heals legacy metadata that still lists a resolved id as
+    /// pending (it already reads as resolved) by dropping the stale raw
+    /// entries — best-effort, no notice, since the outcome was recorded
+    /// earlier.
+    async fn resolved_proposal_outcome(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
-        resolutions: &serde_json::Map<String, Value>,
-        created: &serde_json::Map<String, Value>,
-    ) -> bool {
-        for (key, map) in [
-            (intent_core::PROPOSAL_RESOLUTIONS_KEY, resolutions),
-            (intent_core::PROPOSAL_CREATED_WORKSPACES_KEY, created),
-        ] {
-            let value = match serde_json::to_string(map) {
-                Ok(value) => value,
-                Err(e) => {
-                    tracing::warn!(agent = %agent_id, key, error = %e, "failed to serialize proposal map");
-                    return false;
-                }
-            };
-            if let Err(e) = self
-                .store
-                .set_agent_session_metadata_key_json(
-                    workspace_id,
-                    agent_id,
-                    key,
-                    &value,
-                    &now_iso(),
-                )
-                .await
-            {
-                tracing::warn!(agent = %agent_id, key, error = %e, "failed to persist proposal map");
-                return false;
-            }
+        proposal_id: &str,
+    ) -> Result<Value> {
+        let session = self.store.get_agent_session_summary(agent_id).await?;
+        let resolutions = session.proposal_resolutions();
+        let Some(existing) = resolutions.get(proposal_id).and_then(Value::as_str) else {
+            return Err(Error::NotFound(format!("proposal {proposal_id}")));
+        };
+        let heal = |session: &AgentSession| {
+            let pending = session.pending_proposals();
+            (session.pending_proposals_raw().len() != pending.len())
+                .then(|| pending_proposals_write(&pending))
+        };
+        if let Err(e) = self
+            .edit_agent_metadata_announced(workspace_id, agent_id, heal)
+            .await
+        {
+            tracing::warn!(agent = %agent_id, error = %e, "failed to persist pending proposals");
         }
-        true
+        Ok(json!({
+            "success": true,
+            "proposalId": proposal_id,
+            "outcome": existing,
+        }))
     }
 
     /// Re-derive the pending-questions marker after a transcript swap that
@@ -12389,74 +12505,43 @@ impl Services {
         } else {
             DismissalNoticeClaim::claim(&self.store, &agent_id, &message_id).await?
         };
-        // Atomic single-key write (store-side `json_set`): sibling metadata
-        // keys — e.g. a concurrently-advanced `lastSeenMessageId`
-        // (`agent.markSeen`) — are preserved rather than clobbered by a
-        // whole-column replacement, non-object metadata is preserved under
-        // `priorNonObjectMetadata` (monorepo#751 review), and only
-        // `metadata`+`updated_at` are touched so the stored `system_prompt`
-        // (absent from the summary projection above) survives. Unconditional
-        // (no CAS guard): the last dismissal wins, matching the single-slot
-        // marker semantics.
-        if let Err(e) = self
-            .store
-            .set_agent_session_metadata_key(
-                &workspace_id,
-                &agent_id,
-                intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
-                &message_id,
-                None,
-                Some(&now_iso()),
-            )
-            .await
-        {
+        // The dismissal marker and its self-contained `agent:updated`
+        // (monorepo#3180) commit in one store transaction that reads the
+        // session: sibling metadata keys (a concurrently-advanced
+        // `lastSeenMessageId`) are kept, and the event carries the
+        // pending-questions marker as stored at that commit, so clients can
+        // re-derive the pending set from this one event in commit order.
+        // Same projection rule as `AgentLite`: present when the marker was
+        // ever written (the empty string is the authoritative clear),
+        // omitted for legacy marker-less sessions. Unconditional: the last
+        // dismissal wins, matching the single-slot marker semantics.
+        let dismissed = {
+            let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
+            let _guard = lock.lock().await;
+            let dismiss = |session: &AgentSession| {
+                let mut data = json!({ "dismissedQuestionsMessageId": message_id });
+                if session.pending_questions_marker_written() {
+                    data["pendingQuestionsMessageId"] =
+                        json!(session.pending_questions_message_id().unwrap_or_default());
+                }
+                Some((
+                    MetadataKeys::default().set_metadata_key(
+                        intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
+                        json!(message_id),
+                    ),
+                    data,
+                ))
+            };
+            self.edit_agent_metadata_announced(&workspace_id, &agent_id, dismiss)
+                .await
+        };
+        if let Err(e) = dismissed {
             // Release the notice claim so a retried dismissal (after this
             // store failure) still delivers the notice.
             if let Some(claim) = claim.take() {
                 claim.release().await;
             }
             return Err(e);
-        }
-        // Self-contained event (monorepo#3180): carry the session's
-        // pending-questions marker alongside the dismissal marker so clients
-        // can re-derive the pending set from this one event without an extra
-        // `agent.get` round-trip. Same projection rule as `AgentLite`:
-        // present when the marker was ever written (the empty string is the
-        // authoritative clear), omitted for legacy marker-less sessions. The
-        // marker is RE-READ and the event published under the per-agent
-        // mutation lock — marker set/clear paths hold that lock across their
-        // write + event, so the value emitted here is coherent with the event
-        // order a client observes; the top-of-op snapshot could be stale by
-        // emit time and would let a client re-derive an already-cleared set
-        // (PR #1496 review).
-        {
-            let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
-            let _guard = lock.lock().await;
-            let marker_session = match self.store.get_agent_session_summary(&agent_id).await {
-                Ok(fresh) => fresh,
-                Err(e) => {
-                    // Best-effort: the dismissal marker is already persisted,
-                    // so keep the event flowing with the top-of-op snapshot
-                    // rather than failing the dismissal.
-                    tracing::warn!(
-                        agent = %agent_id,
-                        error = %e,
-                        "failed to re-read pending-questions marker for dismiss event"
-                    );
-                    session
-                }
-            };
-            let mut event_data = json!({
-                "agentId": agent_id.0,
-                "dismissedQuestionsMessageId": message_id,
-            });
-            if marker_session.pending_questions_marker_written() {
-                event_data["pendingQuestionsMessageId"] = json!(marker_session
-                    .pending_questions_message_id()
-                    .unwrap_or_default());
-            }
-            self.publish_agent_mutation_event(&workspace_id, &agent_id, AGENT_UPDATED, event_data)
-                .await;
         }
         // Dismissing the questions resolves the pending marker, which can
         // retire the workspace's needs_attention displayStatus (§6.5 step 0):
@@ -12796,9 +12881,9 @@ impl Services {
                 "detail exceeds maximum length of {max_detail}"
             )));
         }
-        // Serialize with the pending-proposals writers (turn-end recording,
-        // transcript-swap reconciliation) so the remove-and-persist below
-        // cannot interleave with a concurrent list rewrite.
+        // Serialize with this process's pending-proposals writers; the
+        // remove-and-persist below reads and writes in one store
+        // transaction, so another process's list rewrite is never lost.
         let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
         let _guard = lock.lock().await;
 
@@ -12808,32 +12893,14 @@ impl Services {
         if session.workspace_id != workspace_id {
             return Err(Error::NotFound(format!("agent session {agent_id}")));
         }
-        let pending = session.pending_proposals();
-        let entry = pending
-            .iter()
+        let Some(entry) = session
+            .pending_proposals()
+            .into_iter()
             .find(|p| p.proposal_id == proposal_id)
-            .cloned();
-        let mut resolutions = session.proposal_resolutions();
-        let Some(entry) = entry else {
-            // Not pending: idempotent success when already resolved (echo the
-            // persisted outcome — no rewrite, no duplicate notice), NotFound
-            // when the id was never tracked.
-            if let Some(existing) = resolutions.get(&proposal_id).and_then(Value::as_str) {
-                // Self-heal legacy metadata that still lists a resolved id
-                // as pending (it already reads as resolved): drop the stale
-                // raw entries — best-effort, no notice, since the outcome was
-                // recorded earlier.
-                if session.pending_proposals_raw().len() != pending.len() {
-                    self.persist_pending_proposals(&workspace_id, &agent_id, &pending)
-                        .await;
-                }
-                return Ok(json!({
-                    "success": true,
-                    "proposalId": proposal_id,
-                    "outcome": existing,
-                }));
-            }
-            return Err(Error::NotFound(format!("proposal {proposal_id}")));
+        else {
+            return self
+                .resolved_proposal_outcome(&workspace_id, &agent_id, &proposal_id)
+                .await;
         };
         // Resolve the human-readable title from the carrying message's
         // proposal resource block BEFORE mutating anything (best-effort —
@@ -12843,104 +12910,80 @@ impl Services {
             .await
             .unwrap_or_else(|| proposal_id.clone());
 
-        let remaining: Vec<intent_core::PendingProposal> = pending
-            .iter()
-            .filter(|p| p.proposal_id != proposal_id)
-            .cloned()
-            .collect();
-        let remaining_json = serde_json::to_string(&remaining)
-            .map_err(|e| Error::Internal(format!("serialize pending proposals: {e}")))?;
-        resolutions.insert(proposal_id.clone(), json!(outcome));
-        // Retention cap: evict the OLDEST entries (the map is
-        // insertion-ordered — serde_json's `preserve_order` rides the
-        // workspace dependency tree) so the persisted blob and the AgentLite
-        // projection lifting it into hot list payloads stay bounded.
-        while resolutions.len() > MAX_PROPOSAL_RESOLUTIONS {
-            let Some(oldest) = resolutions.keys().next().cloned() else {
-                break;
-            };
-            resolutions.shift_remove(&oldest);
-        }
-        let resolutions_json = serde_json::to_string(&resolutions)
-            .map_err(|e| Error::Internal(format!("serialize proposal resolutions: {e}")))?;
-        // The created-workspace map follows the resolutions map: an applied
-        // create records (or replaces) its workspace, an applied resolution
-        // WITHOUT an id keeps any existing link — a client
-        // `agent.resolveProposal` retry after a partially failed
-        // origin-resolve wrote the link must not drop it — a dismissal drops
-        // the link, and entries whose resolution was evicted go with it.
-        let previous_created = session.proposal_created_workspaces();
-        let mut created_workspaces = previous_created.clone();
-        if outcome == PROPOSAL_OUTCOME_APPLIED {
-            if let Some(created) = created_workspace_id.as_ref() {
-                created_workspaces.insert(proposal_id.clone(), json!(created.as_str()));
+        // The pending list, the outcome and the created-workspace link are
+        // written together, with their event, from the session as stored in
+        // the transaction: no window where the entry reads as neither
+        // pending nor resolved, and no other writer's change is lost.
+        let resolve = |session: &AgentSession| {
+            let pending = session.pending_proposals();
+            if !pending.iter().any(|p| p.proposal_id == proposal_id) {
+                // Resolved or dropped by another writer since the read above.
+                return None;
             }
-        } else {
-            created_workspaces.shift_remove(&proposal_id);
-        }
-        created_workspaces.retain(|id, _| resolutions.contains_key(id));
-        let created_changed = created_workspaces != previous_created;
-        // Persist the resolution FIRST (it doubles as the durable idempotency
-        // marker), then shrink the pending list. A failure between the two
-        // writes leaves the entry listed pending WITH its outcome recorded:
-        // it already reads as resolved (`AgentSession::pending_proposals`),
-        // the RPC errors, and a retry takes the idempotent path, which drops
-        // the stale entry. No notice was sent (the notice follows both
-        // writes), so none can duplicate; that rare retry delivers none
-        // either — the persisted outcome stays the source of truth, as for a
-        // failed notice delivery. The reverse order could
-        // permanently lose the resolution: pending entry gone, no recorded
-        // outcome, every retry NotFound.
-        if created_changed {
-            let created_json = serde_json::to_string(&created_workspaces).map_err(|e| {
-                Error::Internal(format!("serialize proposal created workspaces: {e}"))
-            })?;
-            self.store
-                .set_agent_session_metadata_key_json(
-                    &workspace_id,
-                    &agent_id,
-                    intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
-                    &created_json,
-                    &now_iso(),
-                )
-                .await?;
-        }
-        self.store
-            .set_agent_session_metadata_key_json(
-                &workspace_id,
-                &agent_id,
-                intent_core::PROPOSAL_RESOLUTIONS_KEY,
-                &resolutions_json,
-                &now_iso(),
-            )
-            .await?;
-        self.store
-            .set_agent_session_metadata_key_json(
-                &workspace_id,
-                &agent_id,
-                intent_core::PENDING_PROPOSALS_KEY,
-                &remaining_json,
-                &now_iso(),
-            )
-            .await?;
-        // Always carry the CURRENT created-workspace map (empty when
-        // cleared), not only when this invocation wrote it: a retry after a
-        // partial failure reads the already-persisted map, so the first
-        // successful event would otherwise omit the link and hydrated
-        // clients that consume these fields directly (skipping `agent.get`)
-        // would show the card applied without its workspace link.
-        self.publish_agent_mutation_event(
-            &workspace_id,
-            &agent_id,
-            AGENT_UPDATED,
-            json!({
-                "agentId": agent_id.0,
+            let remaining: Vec<intent_core::PendingProposal> = pending
+                .into_iter()
+                .filter(|p| p.proposal_id != proposal_id)
+                .collect();
+            let mut resolutions = session.proposal_resolutions();
+            resolutions.insert(proposal_id.clone(), json!(outcome));
+            // Retention cap: evict the OLDEST entries (the map is
+            // insertion-ordered — serde_json's `preserve_order` rides the
+            // workspace dependency tree) so the persisted blob and the
+            // AgentLite projection lifting it into hot list payloads stay
+            // bounded.
+            while resolutions.len() > MAX_PROPOSAL_RESOLUTIONS {
+                let Some(oldest) = resolutions.keys().next().cloned() else {
+                    break;
+                };
+                resolutions.shift_remove(&oldest);
+            }
+            // The created-workspace map follows the resolutions map: an
+            // applied create records (or replaces) its workspace, an applied
+            // resolution WITHOUT an id keeps any existing link — a client
+            // `agent.resolveProposal` retry after a partially failed
+            // origin-resolve wrote the link must not drop it — a dismissal
+            // drops the link, and entries whose resolution was evicted go
+            // with it.
+            let mut created_workspaces = session.proposal_created_workspaces();
+            if outcome == PROPOSAL_OUTCOME_APPLIED {
+                if let Some(created) = created_workspace_id.as_ref() {
+                    created_workspaces.insert(proposal_id.clone(), json!(created.as_str()));
+                }
+            } else {
+                created_workspaces.shift_remove(&proposal_id);
+            }
+            created_workspaces.retain(|id, _| resolutions.contains_key(id));
+            // Always carry the CURRENT created-workspace map (empty when
+            // cleared): hydrated clients consume these fields directly
+            // (skipping `agent.get`), so an event without the link would
+            // show the card applied without its workspace link.
+            let data = json!({
                 "pendingProposals": remaining,
                 "proposalResolutions": resolutions,
-                "proposalCreatedWorkspaces": Value::Object(created_workspaces),
-            }),
-        )
-        .await;
+                "proposalCreatedWorkspaces": created_workspaces,
+            });
+            Some((
+                MetadataKeys::default()
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_CREATED_WORKSPACES_KEY,
+                        Value::Object(created_workspaces),
+                    )
+                    .set_metadata_key(
+                        intent_core::PROPOSAL_RESOLUTIONS_KEY,
+                        Value::Object(resolutions),
+                    )
+                    .set_metadata_key(intent_core::PENDING_PROPOSALS_KEY, json!(remaining)),
+                data,
+            ))
+        };
+        if !self
+            .edit_agent_metadata_announced(&workspace_id, &agent_id, resolve)
+            .await?
+        {
+            return self
+                .resolved_proposal_outcome(&workspace_id, &agent_id, &proposal_id)
+                .await;
+        }
         // Deliver the proposal-resolved system notice — fail-soft, the
         // persisted resolution is the source of truth.
         self.notify_proposal_resolved(
@@ -13728,17 +13771,43 @@ impl Services {
         let caller = caller.clone();
         let gate = self.attention_mutation_gates.for_agent(&caller);
         let _guard = gate.lock().await;
-        if !self
-            .store
-            .clear_blocker_request_if_matches(
-                &workspace_id,
-                &caller,
-                blocker_reason,
-                saved_at,
-                &now_iso(),
-            )
-            .await?
-        {
+        // The clear and its `agent:updated` commit together: a raise in
+        // another process lands wholly before or after them in the log.
+        let plan = self.agent_event_plan(&workspace_id).await;
+        let cleared_event = || attention_cleared_event(&workspace_id, &caller);
+        let cleared = match &plan {
+            Some(plan) => {
+                let build = |cleared: &bool| {
+                    Ok(if *cleared {
+                        plan.appendable(vec![cleared_event()])
+                    } else {
+                        Vec::new()
+                    })
+                };
+                self.store
+                    .clear_blocker_request_if_matches_with_events(
+                        &workspace_id,
+                        &caller,
+                        blocker_reason,
+                        saved_at,
+                        &now_iso(),
+                        intent_store::TxEvents::new(&build, plan.hand_off()),
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .clear_blocker_request_if_matches(
+                        &workspace_id,
+                        &caller,
+                        blocker_reason,
+                        saved_at,
+                        &now_iso(),
+                    )
+                    .await?
+            }
+        };
+        if !cleared {
             return Ok(false);
         }
         // Retire this blocker and older blocker raises only. Discussions
@@ -13754,13 +13823,9 @@ impl Services {
                 }
             }
         }
-        self.publish_agent_mutation_event(
-            &workspace_id,
-            &caller,
-            intent_core::events::AGENT_UPDATED,
-            json!({ "agentId": caller.0, "attentionRequestCleared": true }),
-        )
-        .await;
+        if plan.is_none() {
+            crate::publish_event(self.event_bus.as_ref(), cleared_event()).await;
+        }
         // Read the current task, then condition its write on both that
         // revision and the session link in one SQLite statement. A note
         // transition or a session-only relink wins before the write.
@@ -13951,6 +14016,7 @@ impl Services {
         self.store
             .set_attention_request(&workspace_id, &caller, &kind, &reason, &saved_at)
             .await?;
+        self.park_write_step("attention_raise").await;
         // The attention payload rides both the surfacing events and the
         // (always-immediate) parent/watcher wakes below. `parentAgentId` is
         // present only for delegated callers — OMITTED entirely (never
@@ -14178,17 +14244,16 @@ impl Services {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        self.publish_agent_mutation_event(
-            workspace_id,
-            caller,
-            intent_core::events::AGENT_UPDATED,
-            json!({
-                "agentId": caller.0,
-                "attentionRequestKind": kind,
-                "attentionRequestTimestamp": saved_at,
-            }),
-        )
-        .await;
+        if self
+            .surface_attention_update(workspace_id, caller, kind, saved_at)
+            .await
+            == intent_store::AttentionRequestState::Cleared
+        {
+            // Cleared since the raise (a user delivery or a resolve, in any
+            // process): a superseded notice must not re-arm client
+            // attention, as the turn-end flush already rules.
+            return;
+        }
         let notice_content = json!([{
             "type": "text",
             "text": reason,
@@ -14226,6 +14291,132 @@ impl Services {
         // Schedule debounced lastActivity event (§10.1).
         self.schedule_last_activity_event(workspace_id.clone());
         self.maybe_emit_display_status_changed(workspace_id).await;
+    }
+
+    /// Clear `agent_id`'s pending attention request, appending its
+    /// `agent:updated { attentionRequestCleared }` in the same store
+    /// transaction (a raise in another process lands wholly before or after
+    /// it in the log). Returns whether a request was pending.
+    ///
+    /// # Errors
+    ///
+    /// The store's (`NotFound` for an unknown session or workspace
+    /// mismatch).
+    pub(crate) async fn clear_attention_request_announced(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+    ) -> Result<bool> {
+        // Every turn start comes here: keep the plan and the write off the
+        // turn's stack (`crate::stack_frame`).
+        crate::stack_frame::boxed_await(|| async {
+            let plan = self.agent_event_plan(workspace_id).await;
+            let Some(plan) = plan else {
+                let cleared = self
+                    .store
+                    .clear_attention_request(workspace_id, agent_id, &now_iso())
+                    .await?;
+                if cleared {
+                    crate::publish_event(
+                        self.event_bus.as_ref(),
+                        attention_cleared_event(workspace_id, agent_id),
+                    )
+                    .await;
+                }
+                return Ok(cleared);
+            };
+            let build = |cleared: &bool| {
+                Ok(if *cleared {
+                    plan.appendable(vec![attention_cleared_event(workspace_id, agent_id)])
+                } else {
+                    Vec::new()
+                })
+            };
+            self.store
+                .clear_attention_request_with_events(
+                    workspace_id,
+                    agent_id,
+                    &now_iso(),
+                    intent_store::TxEvents::new(&build, plan.hand_off()),
+                )
+                .await
+        })
+        .await
+    }
+
+    /// The `agent:updated` that surfaces the attention request raised at
+    /// `saved_at`, appended in a store transaction that reads the request
+    /// ([`intent_store::Store::surface_attention_request`]), and only while
+    /// it is still the pending request: a clear or a newer raise in another
+    /// process then commits wholly before or after it, so the log's last
+    /// attention event matches the row. Returns where the request stands. A
+    /// store failure publishes nothing (the stored fields still surface
+    /// through list/get reads) and reads as superseded, so the notice still
+    /// goes out but no event can re-arm a request another process cleared.
+    async fn surface_attention_update(
+        &self,
+        workspace_id: &WorkspaceId,
+        caller: &AgentId,
+        kind: &str,
+        saved_at: &str,
+    ) -> intent_store::AttentionRequestState {
+        use intent_store::AttentionRequestState as State;
+        let event = || {
+            agent_mutation_event(
+                workspace_id,
+                caller,
+                intent_core::events::AGENT_UPDATED,
+                json!({
+                    "agentId": caller.0,
+                    "attentionRequestKind": kind,
+                    "attentionRequestTimestamp": saved_at,
+                }),
+            )
+        };
+        let surfaced = match self.agent_event_plan(workspace_id).await {
+            Some(plan) => {
+                let build = |state: &State| {
+                    Ok(if *state == State::Current {
+                        plan.appendable(vec![event()])
+                    } else {
+                        Vec::new()
+                    })
+                };
+                self.store
+                    .surface_attention_request(
+                        workspace_id,
+                        caller,
+                        saved_at,
+                        intent_store::TxEvents::new(&build, plan.hand_off()),
+                    )
+                    .await
+            }
+            None => match self.store.get_agent_session_summary(caller).await {
+                Ok(session) => {
+                    let state = match session.attention_request_kind {
+                        None => State::Cleared,
+                        Some(_)
+                            if session.attention_request_timestamp.as_deref() == Some(saved_at) =>
+                        {
+                            State::Current
+                        }
+                        Some(_) => State::Superseded,
+                    };
+                    if state == State::Current {
+                        crate::publish_event(self.event_bus.as_ref(), event()).await;
+                    }
+                    Ok(state)
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match surfaced {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::warn!(agent = %caller.0, error = %e, "attention surfacing: request read failed");
+                State::Superseded
+            }
+        }
     }
 
     /// Turn-end flush of the mid-turn attention raises: if `agent_id` holds
@@ -19315,6 +19506,7 @@ impl Services {
         if let Some(merged) = sync.merged {
             self.adopt_stored_queue(agent_id, &rows, merged);
         }
+        self.note_queue_version_shown(agent_id);
         if let Some(entry) = self
             .agent_queues
             .lock()
@@ -21239,6 +21431,7 @@ impl Services {
         if let Some(merged) = sync.merged {
             self.adopt_stored_queue(agent_id, &rows, merged);
         }
+        self.note_queue_version_shown(agent_id);
         Ok(sync.lost)
     }
 
@@ -21275,6 +21468,7 @@ impl Services {
                 if let Some(merged) = sync.merged {
                     self.adopt_stored_queue(agent_id, &rows, merged);
                 }
+                self.note_queue_version_shown(agent_id);
                 !sync.lost.iter().any(|lost| lost == id)
             }
             Err(e) => {
@@ -21288,7 +21482,11 @@ impl Services {
     async fn refresh_queue_locked(&self, agent_id: &AgentId) {
         let rows = self.queue_rows(agent_id);
         match self.store.refresh_agent_queue(agent_id, &rows).await {
-            Ok(Some(merged)) => self.adopt_stored_queue(agent_id, &rows, merged),
+            Ok(Some(merged)) => {
+                self.park_write_step("queue_adopt").await;
+                self.adopt_stored_queue(agent_id, &rows, merged);
+                self.note_queue_version_shown(agent_id);
+            }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(agent = %agent_id, error = %e, "agent queue refresh failed");
@@ -21679,6 +21877,19 @@ impl Services {
     /// kept and still persisted by its own write-through. Entries that are
     /// never persisted (monitor turns) keep their place. Skipped once
     /// shutdown froze the drains: memory is only flushed from then on.
+    /// Note the stored version of `agent_id`'s queue as this process last
+    /// wrote or read it, once memory holds those rows (after the write or
+    /// the adoption, under the persist gate), for the `queueVersion` of
+    /// later snapshots. A no-op on `SQLite`.
+    fn note_queue_version_shown(&self, agent_id: &AgentId) {
+        if let Some(version) = self.store.agent_queue_version(agent_id) {
+            self.queue_versions_shown
+                .lock()
+                .expect("queue versions poisoned")
+                .insert(agent_id.clone(), version);
+        }
+    }
+
     fn adopt_stored_queue(
         &self,
         agent_id: &AgentId,
@@ -22015,6 +22226,7 @@ impl Services {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     guard.entry(agent_id.clone())
                 {
+                    self.note_queue_version_shown(&agent_id);
                     count += queue.len();
                     for m in &queue {
                         if m.hold_kind.is_some() {
@@ -22137,7 +22349,21 @@ impl Services {
     /// principal read per publish, see
     /// [`crate::principal_ops::MessageAuthorResolver::attach_queue`]).
     async fn publish_queue_event(&self, agent_id: &AgentId, workspace_id: &WorkspaceId) {
+        self.park_write_step("queue_publish").await;
         let _gate = self.agent_queue_publish_gate.lock().await;
+        // The version memory shows, read before the snapshot: the snapshot
+        // is at least as new as the version, never older, so a client that
+        // keeps the highest version drops only snapshots another process
+        // superseded. Not the store's: a refresh records the stored version
+        // before memory adopts its rows.
+        let queue_version = self.store.agent_queues_shared().then(|| {
+            self.queue_versions_shown
+                .lock()
+                .expect("queue versions poisoned")
+                .get(agent_id)
+                .copied()
+                .unwrap_or(0)
+        });
         let mut queue = self.queue_snapshot(agent_id);
         crate::principal_ops::MessageAuthorResolver::new(self, workspace_id)
             .attach_queue(&mut queue)
@@ -22155,10 +22381,7 @@ impl Services {
             correlation_id: None,
             parent_event_id: None,
             metadata: None,
-            data: json!({
-                "agentId": agent_id.0,
-                "queue": queue,
-            }),
+            data: queue_updated_data(agent_id, &queue, queue_version),
         };
         crate::publish_event(self.event_bus.as_ref(), event).await;
     }
@@ -22396,6 +22619,8 @@ impl Services {
                         self.adopt_stored_queue(target_id, &rows, merged);
                         target_changed = true;
                     }
+                    self.note_queue_version_shown(poisoned_id);
+                    self.note_queue_version_shown(target_id);
                 }
                 Err(e) => {
                     // Roll back the in-memory drain and skip GC: the

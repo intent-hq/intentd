@@ -1217,6 +1217,37 @@ impl WriteTx {
         .map_err(|join| Error::Internal(format!("commit task failed: {join}")))?
     }
 
+    /// Commit a write whose events, if any, `events` builds from its
+    /// `outcome`: append them, commit, then run `local` (the store's
+    /// process-local update for the write) and hand the events off, in that
+    /// order and while the writer slot is still held. With no events (none
+    /// given, or none built) this is [`Self::commit`] followed by `local`.
+    /// An error building or appending drops the transaction (rollback):
+    /// nothing is handed off and `local` does not run.
+    pub(crate) async fn commit_with_events<T, L>(
+        mut self,
+        outcome: &T,
+        events: Option<&crate::event_repo::TxEvents<'_, T>>,
+        local: L,
+    ) -> Result<()>
+    where
+        T: ?Sized,
+        L: Fn() + Send + Sync + 'static,
+    {
+        if let Some(events) = events {
+            for event in events.build(outcome)? {
+                self.append_event(&event).await?;
+            }
+            if !self.appended.is_empty() {
+                self.commit_handing_off(events.after(local)).await?;
+                return Ok(());
+            }
+        }
+        self.commit().await.map_err(db)?;
+        local();
+        Ok(())
+    }
+
     /// Commit, keeping the writer slot: the caller finishes what must happen
     /// before the next writer of this process runs (a claim records itself),
     /// then drops the permit.

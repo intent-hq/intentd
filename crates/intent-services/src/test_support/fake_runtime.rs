@@ -616,7 +616,7 @@ impl RuntimePort for FakeRuntime {
         Box::pin(async move {
             let moved = svc
                 .store
-                .reassign_claimed_browser_tabs(workspace_id, new_host)
+                .reassign_claimed_browser_tabs_to_pin(workspace_id, new_host, None)
                 .await?;
             for (tab, _) in &moved {
                 svc.desktop.assignment_changed(&tab.workspace_id);

@@ -16,7 +16,39 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::event_repo::{SqliteEventTx, TxEvents};
 use crate::{enum_from_db, enum_to_db, AgentSessionSummary, FullAgentSessionRow, Store};
+
+/// Where an attention request raised at a given time stands
+/// ([`Store::surface_attention_request`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionRequestState {
+    /// No request is pending: it was cleared.
+    Cleared,
+    /// A newer request replaced it.
+    Superseded,
+    /// It is the pending request.
+    Current,
+}
+
+impl AttentionRequestState {
+    pub(crate) fn of(kind: Option<&str>, stored: Option<&str>, raised_at: &str) -> Self {
+        match kind {
+            None => Self::Cleared,
+            Some(_) if stored == Some(raised_at) => Self::Current,
+            Some(_) => Self::Superseded,
+        }
+    }
+}
+
+/// One read-modify-write of an agent session's metadata
+/// ([`Store::edit_agent_session_metadata`]): the top-level keys to set with
+/// their JSON values, in write order, and the events announcing it.
+#[derive(Debug, Clone, Default)]
+pub struct MetadataEdit {
+    pub writes: Vec<(String, serde_json::Value)>,
+    pub events: Vec<crate::NewEvent>,
+}
 
 mod review_context_enrollment;
 pub use review_context_enrollment::{
@@ -2676,7 +2708,65 @@ impl Store {
         question: &AgentMessage,
         updated_at: &str,
     ) -> Result<bool> {
-        dispatch!(self, backend => backend.set_pending_questions_marker_if_unanswered(workspace_id, id, expected, question, updated_at).await)
+        dispatch!(self, backend => backend.set_pending_questions_marker_if_unanswered(workspace_id, id, expected, question, updated_at, None).await)
+    }
+
+    /// [`Store::set_pending_questions_marker_if_unanswered`], appending the
+    /// events `events` builds from whether the marker was written in the
+    /// same transaction ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::set_pending_questions_marker_if_unanswered`], and the
+    /// error of building or appending the events (nothing is written then).
+    pub async fn set_pending_questions_marker_if_unanswered_with_events(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        expected: Option<Option<&str>>,
+        question: &AgentMessage,
+        updated_at: &str,
+        events: TxEvents<'_, bool>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_pending_questions_marker_if_unanswered(workspace_id, id, expected, question, updated_at, Some(&events)).await)
+    }
+
+    /// Read-modify-write of an agent session's metadata in one write
+    /// transaction (under the tenant writer lock on Postgres): `edit` gets
+    /// the stored metadata (`None` when the column is NULL) and returns the
+    /// top-level keys to set and the events announcing them, or `None` to
+    /// write nothing. The keys are set as
+    /// [`Store::set_agent_session_metadata_key_json`] sets one (sibling keys
+    /// kept; a non-object document is wrapped), and `updated_at` is stamped.
+    /// With `after_commit`, the events are appended in the same transaction
+    /// and handed to it once committed ([`TxEvents`]); without, they are
+    /// only returned, for the caller to publish.
+    ///
+    /// Two processes editing one session's metadata therefore never lose
+    /// each other's change (each `edit` sees the other's committed write),
+    /// and their events' seq order is their commit order. `edit` runs inside
+    /// the transaction: it must not wait or touch the store, and an error
+    /// from it rolls back. Returns the edit made, `None` when `edit`
+    /// declined.
+    ///
+    /// # Errors
+    ///
+    /// `Error::NotFound` if the agent session does not exist in the
+    /// workspace; `edit`'s error; `Error::Internal` if the stored metadata
+    /// is malformed JSON or the database operation fails.
+    pub async fn edit_agent_session_metadata(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+        edit: &(dyn Fn(Option<&serde_json::Value>) -> Result<Option<MetadataEdit>> + Send + Sync),
+        after_commit: Option<std::sync::Arc<dyn crate::CommittedEvents>>,
+    ) -> Result<Option<MetadataEdit>> {
+        let build = |edit: &Option<MetadataEdit>| {
+            Ok(edit.as_ref().map(|e| e.events.clone()).unwrap_or_default())
+        };
+        let events = after_commit.map(|after| TxEvents::new(&build, after));
+        dispatch!(self, backend => backend.edit_agent_session_metadata(workspace_id, id, updated_at, edit, events.as_ref()).await)
     }
 
     /// Persist the runtime `status` + `is_active` transition for `agent_session`
@@ -2823,7 +2913,25 @@ impl Store {
         id: &AgentId,
         updated_at: &str,
     ) -> Result<bool> {
-        dispatch!(self, backend => backend.clear_attention_request(workspace_id, id, updated_at).await)
+        dispatch!(self, backend => backend.clear_attention_request(workspace_id, id, updated_at, None).await)
+    }
+
+    /// [`Store::clear_attention_request`], appending the events `events`
+    /// builds from whether a request was cleared in the same transaction
+    /// ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::clear_attention_request`], and the error of building or
+    /// appending the events (nothing is cleared then).
+    pub async fn clear_attention_request_with_events(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+        events: TxEvents<'_, bool>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.clear_attention_request(workspace_id, id, updated_at, Some(&events)).await)
     }
 
     /// Clear only the blocker observed by the resolver. A replacement request
@@ -2839,7 +2947,48 @@ impl Store {
         timestamp: Option<&str>,
         updated_at: &str,
     ) -> Result<bool> {
-        dispatch!(self, backend => backend.clear_blocker_request_if_matches(workspace_id, id, reason, timestamp, updated_at).await)
+        dispatch!(self, backend => backend.clear_blocker_request_if_matches(workspace_id, id, reason, timestamp, updated_at, None).await)
+    }
+
+    /// [`Store::clear_blocker_request_if_matches`], appending the events
+    /// `events` builds from whether the blocker was cleared in the same
+    /// transaction ([`TxEvents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::clear_blocker_request_if_matches`], and the error of
+    /// building or appending the events (nothing is cleared then).
+    pub async fn clear_blocker_request_if_matches_with_events(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        reason: &str,
+        timestamp: Option<&str>,
+        updated_at: &str,
+        events: TxEvents<'_, bool>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.clear_blocker_request_if_matches(workspace_id, id, reason, timestamp, updated_at, Some(&events)).await)
+    }
+
+    /// Surface the attention request raised at `timestamp`: one write
+    /// transaction reads the session's pending request (under the tenant
+    /// writer lock on Postgres) and appends the events `events` builds from
+    /// its [`AttentionRequestState`], so a clear or a newer raise in any
+    /// process commits wholly before or after them. Returns that state.
+    ///
+    /// # Errors
+    ///
+    /// `Error::NotFound` if the agent session does not exist in the
+    /// workspace; the error of building or appending the events;
+    /// `Error::Internal` if the database operation fails.
+    pub async fn surface_attention_request(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        timestamp: &str,
+        events: TxEvents<'_, AttentionRequestState>,
+    ) -> Result<AttentionRequestState> {
+        dispatch!(self, backend => backend.surface_attention_request(workspace_id, id, timestamp, &events).await)
     }
 
     /// Replace the session's `effort_levels` wholesale (PROTOCOL §5.5,
@@ -5314,63 +5463,136 @@ impl crate::SqliteStore {
         expected: Option<Option<&str>>,
         question: &AgentMessage,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
         let guarded = expected.is_some();
         let expected_value = expected.flatten();
-        let rows = sqlx::query(
-            "UPDATE agent_session SET \
-             metadata = json_set(\
-                 CASE \
-                     WHEN metadata IS NULL THEN '{}' \
-                     WHEN json_type(metadata) = 'object' THEN metadata \
-                     ELSE json_object('priorNonObjectMetadata', json(metadata)) \
-                 END, \
-                 '$.' || ?, ?), \
-             updated_at = ? \
-             WHERE id = ? AND workspace_id = ? \
-               AND (? = 0 OR json_extract(metadata, '$.' || ?) IS ?) \
-               AND NOT EXISTS (\
-                   SELECT 1 FROM agent_message \
-                   WHERE agent_id = ? AND seq > ? AND role = 'user' \
-                     AND json_extract(metadata, '$.type') = 'question_answers' \
-                     AND json_extract(metadata, '$.answeredQuestionsMessageId') = ?\
-               )",
-        )
-        .bind(PENDING_QUESTIONS_MESSAGE_ID_KEY)
-        .bind(&question.id)
-        .bind(updated_at)
-        .bind(&id.0)
-        .bind(&workspace_id.0)
-        .bind(i64::from(guarded))
-        .bind(PENDING_QUESTIONS_MESSAGE_ID_KEY)
-        .bind(expected_value)
-        .bind(&id.0)
-        .bind(question.seq)
-        .bind(&question.id)
-        .execute(self.write_pool())
-        .await
-        .map_err(|e| {
-            Error::Internal(format!(
-                "set unanswered question session metadata key failed: {e}"
-            ))
-        })?
-        .rows_affected();
-        if rows == 0 {
-            let exists =
-                sqlx::query("SELECT 1 FROM agent_session WHERE id = ? AND workspace_id = ?")
+        let mut tx = SqliteEventTx::begin(self).await?;
+        let body = async {
+            let rows = sqlx::query(
+                "UPDATE agent_session SET \
+                 metadata = json_set(\
+                     CASE \
+                         WHEN metadata IS NULL THEN '{}' \
+                         WHEN json_type(metadata) = 'object' THEN metadata \
+                         ELSE json_object('priorNonObjectMetadata', json(metadata)) \
+                     END, \
+                     '$.' || ?, ?), \
+                 updated_at = ? \
+                 WHERE id = ? AND workspace_id = ? \
+                   AND (? = 0 OR json_extract(metadata, '$.' || ?) IS ?) \
+                   AND NOT EXISTS (\
+                       SELECT 1 FROM agent_message \
+                       WHERE agent_id = ? AND seq > ? AND role = 'user' \
+                         AND json_extract(metadata, '$.type') = 'question_answers' \
+                         AND json_extract(metadata, '$.answeredQuestionsMessageId') = ?\
+                   )",
+            )
+            .bind(PENDING_QUESTIONS_MESSAGE_ID_KEY)
+            .bind(&question.id)
+            .bind(updated_at)
+            .bind(&id.0)
+            .bind(&workspace_id.0)
+            .bind(i64::from(guarded))
+            .bind(PENDING_QUESTIONS_MESSAGE_ID_KEY)
+            .bind(expected_value)
+            .bind(&id.0)
+            .bind(question.seq)
+            .bind(&question.id)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| {
+                Error::Internal(format!(
+                    "set unanswered question session metadata key failed: {e}"
+                ))
+            })?
+            .rows_affected();
+            if rows == 0 {
+                let exists =
+                    sqlx::query("SELECT 1 FROM agent_session WHERE id = ? AND workspace_id = ?")
+                        .bind(&id.0)
+                        .bind(&workspace_id.0)
+                        .fetch_optional(tx.conn())
+                        .await
+                        .map_err(|e| {
+                            Error::Internal(format!("agent session existence check failed: {e}"))
+                        })?;
+                if exists.is_some() {
+                    return Ok(false);
+                }
+                return Err(Error::NotFound(format!("agent session {id}")));
+            }
+            Ok(true)
+        }
+        .await;
+        tx.commit_with_events(body, events, || {}).await
+    }
+
+    pub async fn edit_agent_session_metadata(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        updated_at: &str,
+        edit: &(dyn Fn(Option<&serde_json::Value>) -> Result<Option<MetadataEdit>> + Send + Sync),
+        events: Option<&TxEvents<'_, Option<MetadataEdit>>>,
+    ) -> Result<Option<MetadataEdit>> {
+        crate::with_write_txn_retry(|| async {
+            let mut tx = SqliteEventTx::begin(self).await?;
+            let body = async {
+                let stored: Option<Option<String>> = sqlx::query_scalar(
+                    "SELECT metadata FROM agent_session WHERE id = ? AND workspace_id = ?",
+                )
+                .bind(&id.0)
+                .bind(&workspace_id.0)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(|e| Error::Internal(format!("read agent session metadata failed: {e}")))?;
+                let Some(stored) = stored else {
+                    return Err(Error::NotFound(format!("agent session {id}")));
+                };
+                let current = stored
+                    .as_deref()
+                    .map(serde_json::from_str::<serde_json::Value>)
+                    .transpose()
+                    .map_err(|e| {
+                        Error::Internal(format!("agent session metadata is malformed JSON: {e}"))
+                    })?;
+                let Some(edit) = edit(current.as_ref())? else {
+                    return Ok(None);
+                };
+                for (key, value) in &edit.writes {
+                    let value = serde_json::to_string(value).map_err(|e| {
+                        Error::Internal(format!("encode agent session metadata failed: {e}"))
+                    })?;
+                    sqlx::query(
+                        "UPDATE agent_session SET \
+                         metadata = json_set(\
+                             CASE \
+                                 WHEN metadata IS NULL THEN '{}' \
+                                 WHEN json_type(metadata) = 'object' THEN metadata \
+                                 ELSE json_object('priorNonObjectMetadata', json(metadata)) \
+                             END, \
+                             '$.' || ?, json(?)), \
+                         updated_at = ? \
+                         WHERE id = ? AND workspace_id = ?",
+                    )
+                    .bind(key)
+                    .bind(value)
+                    .bind(updated_at)
                     .bind(&id.0)
                     .bind(&workspace_id.0)
-                    .fetch_optional(self.read_pool())
+                    .execute(tx.conn())
                     .await
                     .map_err(|e| {
-                        Error::Internal(format!("agent session existence check failed: {e}"))
+                        Error::Internal(format!("edit agent session metadata failed: {e}"))
                     })?;
-            if exists.is_some() {
-                return Ok(false);
+                }
+                Ok(Some(edit))
             }
-            return Err(Error::NotFound(format!("agent session {id}")));
-        }
-        Ok(true)
+            .await;
+            tx.commit_with_events(body, events, || {}).await
+        })
+        .await
     }
 
     #[expect(
@@ -5596,35 +5818,41 @@ impl crate::SqliteStore {
         workspace_id: &WorkspaceId,
         id: &AgentId,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
-        let rows = sqlx::query(
-            "UPDATE agent_session SET attention_request_kind=NULL, \
-             attention_request_reason=NULL, attention_request_timestamp=NULL, updated_at=? \
-             WHERE id=? AND workspace_id=? AND attention_request_kind IS NOT NULL",
-        )
-        .bind(updated_at)
-        .bind(&id.0)
-        .bind(&workspace_id.0)
-        .execute(self.write_pool())
-        .await
-        .map_err(|e| Error::Internal(format!("clear attention request failed: {e}")))?
-        .rows_affected();
-        if rows == 0 {
-            let exists = sqlx::query_scalar::<_, String>(
-                "SELECT id FROM agent_session WHERE id=? AND workspace_id=?",
+        let mut tx = SqliteEventTx::begin(self).await?;
+        let body = async {
+            let rows = sqlx::query(
+                "UPDATE agent_session SET attention_request_kind=NULL, \
+                 attention_request_reason=NULL, attention_request_timestamp=NULL, updated_at=? \
+                 WHERE id=? AND workspace_id=? AND attention_request_kind IS NOT NULL",
             )
+            .bind(updated_at)
             .bind(&id.0)
             .bind(&workspace_id.0)
-            .fetch_optional(self.read_pool())
+            .execute(tx.conn())
             .await
-            .map_err(|e| Error::Internal(format!("verify agent session failed: {e}")))?;
-            if exists.is_none() {
-                return Err(Error::NotFound(format!("agent session {id}")));
+            .map_err(|e| Error::Internal(format!("clear attention request failed: {e}")))?
+            .rows_affected();
+            if rows == 0 {
+                let exists = sqlx::query_scalar::<_, String>(
+                    "SELECT id FROM agent_session WHERE id=? AND workspace_id=?",
+                )
+                .bind(&id.0)
+                .bind(&workspace_id.0)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(|e| Error::Internal(format!("verify agent session failed: {e}")))?;
+                if exists.is_none() {
+                    return Err(Error::NotFound(format!("agent session {id}")));
+                }
+                // Session exists but no request was pending — the common case.
+                return Ok(false);
             }
-            // Session exists but no request was pending — the common case.
-            return Ok(false);
+            Ok(true)
         }
-        Ok(true)
+        .await;
+        tx.commit_with_events(body, events, || {}).await
     }
 
     pub async fn clear_blocker_request_if_matches(
@@ -5634,23 +5862,59 @@ impl crate::SqliteStore {
         reason: &str,
         timestamp: Option<&str>,
         updated_at: &str,
+        events: Option<&TxEvents<'_, bool>>,
     ) -> Result<bool> {
-        let rows = sqlx::query(
-            "UPDATE agent_session SET attention_request_kind=NULL, \
-             attention_request_reason=NULL, attention_request_timestamp=NULL, updated_at=? \
-             WHERE id=? AND workspace_id=? AND attention_request_kind='blocker' \
-             AND attention_request_reason=? AND attention_request_timestamp IS ?",
-        )
-        .bind(updated_at)
-        .bind(&id.0)
-        .bind(&workspace_id.0)
-        .bind(reason)
-        .bind(timestamp)
-        .execute(self.write_pool())
-        .await
-        .map_err(|e| Error::Internal(format!("resolve blocker failed: {e}")))?
-        .rows_affected();
-        Ok(rows != 0)
+        let mut tx = SqliteEventTx::begin(self).await?;
+        let body = async {
+            let rows = sqlx::query(
+                "UPDATE agent_session SET attention_request_kind=NULL, \
+                 attention_request_reason=NULL, attention_request_timestamp=NULL, updated_at=? \
+                 WHERE id=? AND workspace_id=? AND attention_request_kind='blocker' \
+                 AND attention_request_reason=? AND attention_request_timestamp IS ?",
+            )
+            .bind(updated_at)
+            .bind(&id.0)
+            .bind(&workspace_id.0)
+            .bind(reason)
+            .bind(timestamp)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| Error::Internal(format!("resolve blocker failed: {e}")))?
+            .rows_affected();
+            Ok(rows != 0)
+        }
+        .await;
+        tx.commit_with_events(body, events, || {}).await
+    }
+
+    pub async fn surface_attention_request(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        timestamp: &str,
+        events: &TxEvents<'_, AttentionRequestState>,
+    ) -> Result<AttentionRequestState> {
+        let mut tx = SqliteEventTx::begin(self).await?;
+        let body = async {
+            let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT attention_request_kind, attention_request_timestamp FROM agent_session \
+                 WHERE id=? AND workspace_id=?",
+            )
+            .bind(&id.0)
+            .bind(&workspace_id.0)
+            .fetch_optional(tx.conn())
+            .await
+            .map_err(|e| Error::Internal(format!("read attention request failed: {e}")))?;
+            let (kind, stored) =
+                row.ok_or_else(|| Error::NotFound(format!("agent session {id}")))?;
+            Ok(AttentionRequestState::of(
+                kind.as_deref(),
+                stored.as_deref(),
+                timestamp,
+            ))
+        }
+        .await;
+        tx.commit_with_events(body, Some(events), || {}).await
     }
 
     pub async fn set_agent_effort_levels(

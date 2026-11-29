@@ -42576,9 +42576,9 @@ async fn dismiss_questions_event_omits_pending_marker_when_never_written() {
 /// be the stale top-of-op snapshot. A marker clear that commits after the
 /// dismissal's snapshot but before its event would otherwise be followed by
 /// a dismiss event re-announcing the already-cleared marker, letting clients
-/// re-derive a hold that no longer exists. The dismiss op re-reads the marker
-/// under the per-agent mutation lock at emit time, so it publishes the
-/// post-clear value.
+/// re-derive a hold that no longer exists. The dismissal marker and its event
+/// commit in one transaction that reads the stored marker, so a clear that
+/// commits while the dismissal waits shows in its event.
 #[tokio::test]
 async fn dismiss_questions_event_reflects_concurrent_marker_clear() {
     let (_t, svc, ws, bus) = setup_with_bus().await;
@@ -42599,8 +42599,8 @@ async fn dismiss_questions_event_reflects_concurrent_marker_clear() {
         ..Default::default()
     });
 
-    // Hold the agent's mutation lock so the dismiss op parks right before
-    // its emit-time marker re-read.
+    // Hold the agent's mutation lock so the dismiss op waits before its
+    // transaction.
     let gate = svc.pending_question_mutation_locks.lock_for(&id);
     let guard = gate.lock().await;
 
@@ -42611,29 +42611,9 @@ async fn dismiss_questions_event_reflects_concurrent_marker_clear() {
         let message_id = asked.id.clone();
         tokio::spawn(async move { svc.agent_dismiss_questions_op(ws, id, message_id).await })
     };
-    // The dismissal marker persists BEFORE the lock acquisition: poll for it
-    // to know the op is parked at the gate.
-    let deadline =
-        std::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(2));
-    loop {
-        let session = svc
-            .store()
-            .get_agent_session_summary(&id)
-            .await
-            .expect("session");
-        if session.dismissed_questions_message_id() == Some(asked.id.as_str()) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "dismissal marker never persisted"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // Concurrent clear commits while the dismiss is parked (in production the
-    // clear path holds this same lock across its write + event; the direct
-    // store write stands in for a clear that already finished).
+    // A concurrent clear commits while the dismiss waits (the direct store
+    // write stands in for another process's clear, which this process's
+    // lock does not order).
     assert!(svc
         .store()
         .set_agent_session_metadata_key(

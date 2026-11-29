@@ -650,7 +650,9 @@ pub trait RuntimePort: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
 
     /// Re-home every claimed browser tab of `workspace_id` to `new_host`,
-    /// the workspace's new driving-client pin (REV-2 Model 10).
+    /// the workspace's new driving-client pin (REV-2 Model 10). Nothing moves
+    /// once `new_host` is no longer the stored pin: a later setter, in any
+    /// process, moves the tabs to its own.
     fn migrate_claimed_browser_tabs<'a>(
         &'a self,
         svc: &'a Services,
