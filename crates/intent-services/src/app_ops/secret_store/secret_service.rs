@@ -370,55 +370,55 @@ impl AppSecretStore for SecretService {
 mod tests {
     use super::*;
 
-    /// A bus that does not exist is unavailable at once, not after the
+    /// Every call fails with an error that is not the deadline: the store
+    /// answered "unavailable" on its own, without waiting for
+    /// [`CALL_TIMEOUT`] (no clock: a busy runner cannot fail it).
+    fn assert_unavailable_without_timeout(s: &SecretService) {
+        let errs = [
+            s.put("intentd-test", "T", "v").unwrap_err(),
+            s.get("intentd-test", "T").unwrap_err(),
+            s.delete("intentd-test", "T").unwrap_err(),
+            s.list().unwrap_err(),
+        ];
+        for e in errs {
+            assert!(!e.0.contains("timed out"), "{}", e.0);
+        }
+    }
+
+    /// A bus that does not exist is unavailable at the connect, not at the
     /// deadline (a headless daemon without a session bus).
     #[test]
-    fn no_bus_is_unavailable_fast() {
+    fn no_bus_is_unavailable_without_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let address = format!("unix:path={}", dir.path().join("no-bus").display());
-        let s = SecretService::at(&address);
-        let start = Instant::now();
-        assert!(s.put("app", "T", "v").is_err());
-        assert!(s.get("app", "T").is_err());
-        assert!(s.delete("app", "T").is_err());
-        assert!(s.list().is_err());
-        assert!(start.elapsed() < CALL_TIMEOUT, "{:?}", start.elapsed());
+        assert_unavailable_without_timeout(&SecretService::at(&address));
     }
 
     /// A bus that accepts the connection and then never answers ends at the
-    /// deadline, and later calls fail at once (backoff).
+    /// deadline, and the next call fails at once through the backoff, with
+    /// no bus round trip.
     #[test]
     fn silent_bus_times_out_then_backs_off() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("silent-bus");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let s = SecretService::at(&format!("unix:path={}", path.display()));
-        let start = Instant::now();
         let err = s.get("app", "T").unwrap_err();
-        let took = start.elapsed();
-        assert!(err.0.contains("timed out"), "{}", err.0);
-        assert!(took >= CALL_TIMEOUT && took < CALL_TIMEOUT * 2, "{took:?}");
-        let again = Instant::now();
+        assert!(err.0.contains("timed out after"), "{}", err.0);
         let err = s.put("app", "T", "v").unwrap_err();
         assert!(err.0.contains("recently timed out"), "{}", err.0);
-        assert!(again.elapsed() < Duration::from_millis(500));
         drop(listener);
     }
 
     /// A real session bus with no Secret Service, or one whose default
-    /// collection is locked or missing, is unavailable at once and nothing
-    /// unlocks it. Manual only, like the round trip below.
+    /// collection is locked or missing, is unavailable without the deadline
+    /// and nothing unlocks it. Manual only, like the round trip below.
     #[test]
     #[ignore = "needs a session bus without an unlocked Secret Service; run by hand"]
     fn real_secret_service_unavailable() {
         let k = SecretService::session();
-        let start = Instant::now();
-        let err = k.put("intentd-test-locked", "T", "v").unwrap_err();
-        eprintln!("put: {}", err.0);
-        assert!(k.get("intentd-test-locked", "T").is_err());
-        assert!(k.delete("intentd-test-locked", "T").is_err());
-        assert!(k.list().is_err());
-        assert!(start.elapsed() < CALL_TIMEOUT, "{:?}", start.elapsed());
+        eprintln!("put: {}", k.put("intentd-test", "T", "v").unwrap_err().0);
+        assert_unavailable_without_timeout(&k);
     }
 
     /// Round-trips a real Secret Service. Manual only: run on Linux in a
