@@ -142,16 +142,6 @@ async fn messages(svc: &Services, agent: &AgentId) -> usize {
         .len()
 }
 
-async fn messages_text(svc: &Services, agent: &AgentId) -> String {
-    let session = svc
-        .store()
-        .get_agent_session_with_transcript(agent)
-        .await
-        .expect("session");
-    let blocks: Vec<_> = session.messages.iter().map(|m| &m.content).collect();
-    serde_json::to_string(&blocks).expect("serialize content blocks")
-}
-
 impl Harness {
     /// A parent and its idle remote child, whose machine run of "Mac tests"
     /// is under an active monitor.
@@ -336,15 +326,15 @@ async fn an_idle_remote_agent_with_a_script_monitor_stays_watchable_and_unsettle
     h.settle().await;
 
     assert_eq!(h.parent_watches().await, 1, "the watch stays armed");
-    assert_eq!(messages(&h.svc, &h.parent).await, 1, "one advisory");
-    assert!(
-        messages_text(&h.svc, &h.parent).await.contains("Mac tests"),
-        "the advisory names the script the child waits on"
+    assert_eq!(
+        messages(&h.svc, &h.parent).await,
+        0,
+        "a script-monitor-only wait sends no advisory"
     );
-    // Re-watching after the advisory is accepted too.
+    // Re-watching the still-waiting agent is accepted too.
     h.watch(&h.parent, &h.remote)
         .await
-        .expect("still watchable after the advisory");
+        .expect("still watchable while it waits");
 }
 
 /// A machine-run monitor cancelled without a wake (the app's cancel) is the

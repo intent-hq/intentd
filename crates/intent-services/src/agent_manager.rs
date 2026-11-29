@@ -3211,12 +3211,6 @@ impl Drop for TeardownFence {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TurnOrigin {
-    Delivery,
-    HarnessWake,
-}
-
 /// Why a [`AgentManager::try_begin_outcome`] claim did or did not start:
 /// `Started` claimed the slot; `Busy` lost to a turn already in flight (a
 /// prompt worker owns the slot and its receiver); `ReapClaimed` lost to the
@@ -8556,7 +8550,6 @@ impl AgentManager {
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
         auto_unarchive: bool,
-        origin: TurnOrigin,
     ) -> TryBeginOutcome {
         let gate = self.turn_start_gates.for_agent(agent_id);
         let _starting = gate.lock().await;
@@ -8573,13 +8566,7 @@ impl AgentManager {
         }) {
             Ok(((), claim)) => {
                 if boxed_await(|| {
-                    self.begin_turn_side_effects(
-                        agent_id,
-                        workspace_id,
-                        auto_unarchive,
-                        fence,
-                        origin,
-                    )
+                    self.begin_turn_side_effects(agent_id, workspace_id, auto_unarchive, fence)
                 })
                 .await
                 {
@@ -8657,16 +8644,8 @@ impl AgentManager {
                     }
                 }
                 let popped = (popped, claim);
-                if boxed_await(|| {
-                    self.begin_turn_side_effects(
-                        agent_id,
-                        workspace_id,
-                        true,
-                        fence,
-                        TurnOrigin::Delivery,
-                    )
-                })
-                .await
+                if boxed_await(|| self.begin_turn_side_effects(agent_id, workspace_id, true, fence))
+                    .await
                 {
                     Some(popped)
                 } else {
@@ -8822,7 +8801,6 @@ impl AgentManager {
         workspace_id: &WorkspaceId,
         auto_unarchive: bool,
         archive_fence: Option<crate::ArchiveFenceGuard>,
-        origin: TurnOrigin,
     ) -> bool {
         #[cfg(test)]
         self.turn_schedule
@@ -8913,26 +8891,6 @@ impl AgentManager {
             self.services
                 .materialize_legacy_pending_questions_marker(agent_id)
                 .await;
-            // Delivery starts a new waiting period; the harness's own
-            // continuation keeps both markers until delivery or settlement.
-            // Best-effort: a failed clear can suppress a later advisory,
-            // but never a genuine completion wake.
-            if origin == TurnOrigin::Delivery {
-                self.services
-                    .clear_advisory_wake_periods_in_memory_for_child(agent_id);
-                if let Err(e) = self
-                    .services
-                    .store
-                    .clear_advisory_wake_deliveries_for_child(agent_id)
-                    .await
-                {
-                    tracing::warn!(
-                        error = %e,
-                        agent = %agent_id.0,
-                        "failed to clear advisory-wake markers at turn start"
-                    );
-                }
-            }
             self.services.agent_activity_begin(workspace_id).await;
             #[cfg(test)]
             let faulted = self
@@ -11769,10 +11727,7 @@ impl AgentManager {
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
     ) -> Option<TurnSlotClaim> {
-        match self
-            .try_begin_outcome(agent_id, workspace_id, true, TurnOrigin::Delivery)
-            .await
-        {
+        match self.try_begin_outcome(agent_id, workspace_id, true).await {
             TryBeginOutcome::Started(admission) => Some(admission),
             TryBeginOutcome::Busy
             | TryBeginOutcome::ReapClaimed
@@ -11943,10 +11898,7 @@ impl AgentManager {
         // to the prompt turn that won the slot: marking idle here would flag
         // the process eviction-eligible (and pop a spawn waiter)
         // mid-prompt-turn.
-        let admission = match self
-            .try_begin_outcome(agent_id, workspace_id, true, TurnOrigin::HarnessWake)
-            .await
-        {
+        let admission = match self.try_begin_outcome(agent_id, workspace_id, true).await {
             TryBeginOutcome::Started(claim) => claim,
             TryBeginOutcome::Busy => {
                 // Outcome deliberately ignored: the prompt turn that won the
@@ -18010,10 +17962,8 @@ async fn run_message_worker(
             .await;
             break 'outer;
         }
-        if let TryBeginOutcome::Started(next_claim) = boxed_await(|| {
-            mgr.try_begin_outcome(&agent_id, &workspace_id, false, TurnOrigin::Delivery)
-        })
-        .await
+        if let TryBeginOutcome::Started(next_claim) =
+            boxed_await(|| mgr.try_begin_outcome(&agent_id, &workspace_id, false)).await
         {
             // This running worker owns the re-claimed slot.
             admission = next_claim.hand_off();
