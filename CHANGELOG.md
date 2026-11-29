@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.323] - 2026-11-29
+
+### 🐛 Bug Fixes
+
+- Commit write-then-publish gate events with their rows ([#3897](https://github.com/intent-hq/intentd/pull/3897))
+
+### 🧪 Testing
+
+- *(svc-runtime)* Read unparenthesised single-test override filters ([#3900](https://github.com/intent-hq/intentd/pull/3900))
+
+
 ## [0.11.322] - 2026-11-29
 
 ### 🚀 Features
