@@ -97,14 +97,26 @@ async fn a_projection_replaces_only_the_baseline_it_read() {
 
     // Both read version `read.version`; A replaces it first.
     assert!(a
-        .commit_task_projection(&ws, Some(read.version), &snapshot(2), &[projection(&ws)], handed.clone())
+        .commit_task_projection(
+            &ws,
+            Some(read.version),
+            &snapshot(2),
+            &[projection(&ws)],
+            handed.clone()
+        )
         .await
         .unwrap());
     let before = b.max_event_seq().await.unwrap();
     assert!(
-        !b.commit_task_projection(&ws, Some(read.version), &snapshot(3), &[projection(&ws)], handed.clone())
-            .await
-            .unwrap(),
+        !b.commit_task_projection(
+            &ws,
+            Some(read.version),
+            &snapshot(3),
+            &[projection(&ws)],
+            handed.clone()
+        )
+        .await
+        .unwrap(),
         "a replacement of a baseline another process replaced loses"
     );
     assert_eq!(
@@ -117,11 +129,21 @@ async fn a_projection_replaces_only_the_baseline_it_read() {
     let read = b.task_projection_baseline(&ws).await.unwrap().unwrap();
     assert_eq!(read.snapshot, snapshot(2));
     assert!(b
-        .commit_task_projection(&ws, Some(read.version), &snapshot(3), &[projection(&ws)], handed.clone())
+        .commit_task_projection(
+            &ws,
+            Some(read.version),
+            &snapshot(3),
+            &[projection(&ws)],
+            handed.clone()
+        )
         .await
         .unwrap());
     assert_eq!(
-        b.task_projection_baseline(&ws).await.unwrap().unwrap().snapshot,
+        b.task_projection_baseline(&ws)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot,
         snapshot(3)
     );
     assert_eq!(*handed.0.lock().unwrap(), ["task:updated", "task:updated"]);

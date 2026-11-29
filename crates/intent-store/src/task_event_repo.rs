@@ -94,8 +94,7 @@ impl Store {
             crate::Backend::Sqlite(_) => Ok(None),
             #[cfg(feature = "postgres")]
             crate::Backend::Postgres(backend) => {
-                crate::postgres::boxed_call(|| backend.task_projection_baseline(workspace_id))
-                    .await
+                crate::postgres::boxed_call(|| backend.task_projection_baseline(workspace_id)).await
             }
         }
     }
@@ -121,7 +120,13 @@ impl Store {
     ) -> Result<bool> {
         match &self.backend {
             crate::Backend::Sqlite(_) => {
-                let _ = (workspace_id, expected_version, snapshot, events, after_commit);
+                let _ = (
+                    workspace_id,
+                    expected_version,
+                    snapshot,
+                    events,
+                    after_commit,
+                );
                 Err(intent_core::Error::InvalidInput(
                     "task projection baselines are process-local on SQLite".into(),
                 ))

@@ -51,7 +51,10 @@ async fn open(pool: &PgPool, tenant: &str, process: &str) -> Store {
 /// `Services` over `store` with its own bus, as one daemon runs.
 fn process(store: Store) -> (Services, EventBus) {
     let bus = EventBus::new(store.clone());
-    (Services::new_isolated(store).with_event_bus(bus.clone()), bus)
+    (
+        Services::new_isolated(store).with_event_bus(bus.clone()),
+        bus,
+    )
 }
 
 async fn set_status(services: &Services, ws: &WorkspaceId, task: &NoteId, status: &str) {
