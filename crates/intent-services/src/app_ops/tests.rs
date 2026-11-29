@@ -16,16 +16,16 @@ use serde_json::{json, Map, Value};
 use super::bundle::{self, bundle_hash};
 use crate::Services;
 
-struct Fx {
+pub(super) struct Fx {
     /// Keeps the scratch tree alive; read only by the unix symlink test.
     #[cfg_attr(not(unix), expect(dead_code, reason = "read only by a unix-only test"))]
-    dir: tempfile::TempDir,
-    svc: Services,
-    ws: WorkspaceId,
-    root: PathBuf,
+    pub(super) dir: tempfile::TempDir,
+    pub(super) svc: Services,
+    pub(super) ws: WorkspaceId,
+    pub(super) root: PathBuf,
 }
 
-async fn fx() -> Fx {
+pub(super) async fn fx() -> Fx {
     let dir = crate::test_support::test_tempdir("app-ops-");
     let store = Store::open(&dir.path().join("store.db")).await.unwrap();
     let ws = WorkspaceId("ws-apps".to_string());
@@ -38,7 +38,7 @@ async fn fx() -> Fx {
     Fx { dir, svc, ws, root }
 }
 
-fn manifest(id: &str, level: u8, features: &[&str]) -> Value {
+pub(super) fn manifest(id: &str, level: u8, features: &[&str]) -> Value {
     json!({
         "manifestVersion": 1,
         "id": id,
@@ -48,7 +48,7 @@ fn manifest(id: &str, level: u8, features: &[&str]) -> Value {
     })
 }
 
-fn write_bundle(root: &Path, rel: &str, manifest: &Value, files: &[(&str, &str)]) {
+pub(super) fn write_bundle(root: &Path, rel: &str, manifest: &Value, files: &[(&str, &str)]) {
     let dir = root.join(rel);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("intent-app.json"), manifest.to_string()).unwrap();
@@ -60,35 +60,40 @@ fn write_bundle(root: &Path, rel: &str, manifest: &Value, files: &[(&str, &str)]
     }
 }
 
-fn params(v: &Value) -> Map<String, Value> {
+pub(super) fn params(v: &Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
 
-fn owner() -> Caller {
+pub(super) fn owner() -> Caller {
     Caller::Wire {
         principal_id: PrincipalId::new(),
         host_role: HostRole::Owner,
     }
 }
 
-fn agent() -> Caller {
+pub(super) fn agent() -> Caller {
     Caller::Agent {
         agent_id: AgentId("agent-1".into()),
     }
 }
 
 impl Fx {
-    async fn call_as(&self, caller: Caller, method: &str, p: Value) -> intent_core::Result<Value> {
+    pub(super) async fn call_as(
+        &self,
+        caller: Caller,
+        method: &str,
+        p: Value,
+    ) -> intent_core::Result<Value> {
         with_caller(caller, self.svc.app_call_op(method, &params(&p))).await
     }
 
-    async fn call(&self, method: &str, p: Value) -> Value {
+    pub(super) async fn call(&self, method: &str, p: Value) -> Value {
         self.call_as(owner(), method, p)
             .await
             .unwrap_or_else(|e| panic!("{method}: {e:?}"))
     }
 
-    async fn install(&self, rel: &str, replace: bool) -> Value {
+    pub(super) async fn install(&self, rel: &str, replace: bool) -> Value {
         self.call(
             "app.install",
             json!({ "workspaceId": self.ws.0, "path": rel, "replace": replace }),
@@ -96,7 +101,13 @@ impl Fx {
         .await
     }
 
-    async fn approve(&self, id: &str, hash: &str, level: u8, features: &[&str]) -> Value {
+    pub(super) async fn approve(
+        &self,
+        id: &str,
+        hash: &str,
+        level: u8,
+        features: &[&str],
+    ) -> Value {
         self.call(
             "app.approve",
             json!({ "appId": id, "bundleHash": hash, "level": level, "features": features }),
@@ -106,7 +117,7 @@ impl Fx {
 
     /// Open a session and attach as the host would; returns the app
     /// principal caller and the end signal.
-    async fn open_app(&self, id: &str) -> (Caller, tokio::sync::watch::Receiver<bool>) {
+    pub(super) async fn open_app(&self, id: &str) -> (Caller, tokio::sync::watch::Receiver<bool>) {
         let session = self.call("app.session.open", json!({ "appId": id })).await;
         let token = session["token"].as_str().unwrap().to_owned();
         let attached = with_caller(owner(), async { self.svc.app_session_attach_op(&token) })
@@ -120,7 +131,7 @@ impl Fx {
     }
 }
 
-fn code(e: &Error) -> String {
+pub(super) fn code(e: &Error) -> String {
     match e {
         Error::App(app) => app.data_code().to_owned(),
         Error::Forbidden(detail) => format!("forbidden: {detail}"),
@@ -242,21 +253,6 @@ async fn manifest_rules_are_enforced_with_a_field_pointer() {
         assert_eq!(app.data_code(), "invalid-manifest", "case {i}");
         assert_eq!(app.data["field"], json!(field), "case {i}: {}", app.data);
     }
-}
-
-#[intent_test_macros::daemon_test]
-async fn level_three_is_unavailable_in_m1() {
-    let f = fx().await;
-    write_bundle(&f.root, "full", &manifest("full-app", 3, &[]), &[]);
-    let e = f
-        .call_as(
-            owner(),
-            "app.install",
-            json!({ "workspaceId": f.ws.0, "path": "full" }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(code(&e), "level-unavailable");
 }
 
 /// H2: a symlink anywhere in the bundle, and a path that escapes the

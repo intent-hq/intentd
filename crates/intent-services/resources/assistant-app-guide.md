@@ -232,6 +232,26 @@ Older versions may differ.
 
 <!-- Sources: packages/intentd/crates/intent-acp/src/mcp_server/bindings/rpc.rs; packages/intentd/crates/intent-services/src/agent_rpc.rs; packages/intentd/crates/intent-transport/src/{agent_rpc.rs,catalog.rs}; packages/cloudlands-fe/src/lib/components/chat/proposals; packages/cloudlands-fe/src/lib/components/chat/ChatWorkspaceCard.svelte; packages/cloudlands-fe/src/features/backend/main/assistant-workspace-cards.ts; packages/cloudlands-fe/src/main/machine-rail.ts. -->
 
+<!-- Labs (Intent apps): describe only when the user asks about Intent apps or the app
+library, and say it is a Labs feature. An agent can build a small web app in a workspace
+and install it with `ws.appLibrary.install` (agents cannot approve or open apps). The user
+approves each version (bundle hash) in the app library; any change to the app's files
+needs a new approval. Full-access (level 3) apps, which an intentd on Windows does not offer
+yet, can ask for network requests, commands,
+folders and secrets. Each comes from a list in the app's manifest, the user can narrow or
+decline each one in the approval dialog, and intentd enforces only what the user granted.
+Critical requests (any website, any command, a shell, the whole home folder, folders such as
+~/.ssh) need an extra risk checkbox. Intent's own data folder, tokens and socket are never
+reachable. A command can ask before each run, and the user answers in Intent, not in the
+app. Secret values are typed in Intent and never shown to the app. On a Mac, intentd keeps
+them in the login Keychain, so they survive a restart; on other computers, or when the
+Keychain is not available, they stay in memory and are lost when intentd restarts (the
+app library shows which). Each app has an audit log in the app library.
+Sources: packages/intentd/crates/intent-services/src/app_ops/privileged.rs,
+packages/intentd/crates/intent-services/src/app_ops/scopes.rs,
+packages/intentd/crates/intent-services/src/app_ops/paths.rs,
+packages/intentd/crates/intent-services/src/app_ops/secret_store.rs. -->
+
 ## Finding things
 
 Answer location questions with the destination and action first. Read settings only

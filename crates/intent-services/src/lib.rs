@@ -2101,7 +2101,7 @@ impl Services {
             settings_revision_gate: Arc::new(tokio::sync::RwLock::new(())),
             settings_secret_gates: Arc::new(settings::SecretSettingsGates::default()),
             provider_profiles: Arc::new(provider_profiles::ProviderProfileStore::in_memory()),
-            apps: Arc::new(app_ops::AppsState::new(app_ops::default_apps_root())),
+            apps: Arc::new(app_ops::AppsState::new(app_ops::default_apps_root(), None)),
             profile_activation: profile_activation.clone(),
             specialists_user_dir: None,
             specialists_bundled_dir: None,
@@ -5740,7 +5740,10 @@ impl Services {
     /// §5.60). Composition-root only — call before the surface is shared.
     #[must_use]
     pub fn with_apps_dir(mut self, data_dir: &Path) -> Self {
-        self.apps = Arc::new(app_ops::AppsState::new(app_ops::apps_root(data_dir)));
+        self.apps = Arc::new(app_ops::AppsState::new(
+            app_ops::apps_root(data_dir),
+            Some(data_dir),
+        ));
         self
     }
 

@@ -914,3 +914,33 @@ async fn an_install_is_refused_while_a_chunk_write_is_in_flight() {
     let installed = f.install_upload(&upload_id, false, false).await.unwrap();
     assert_eq!(installed["app"]["id"], json!("chunk-app"));
 }
+
+#[intent_test_macros::daemon_test]
+async fn a_package_dry_run_previews_a_grant_and_keeps_the_upload() {
+    let f = fx().await;
+    let m = json!({
+        "manifestVersion": 1, "id": "pkg-prev", "name": "Pkg", "version": "1.0.0",
+        "permissions": { "level": 3, "features": ["network"], "scopes": { "network": { "origins": ["*"] } } },
+    })
+    .to_string();
+    let bytes = zip(&[
+        RawEntry::file("intent-app.json", m.as_bytes()),
+        RawEntry::file("index.html", b"<h1>app</h1>"),
+    ]);
+    let upload = f.upload(&bytes).await;
+    let preview = json!({
+        "uploadId": upload, "dryRun": true,
+        "previewGrant": { "level": 3, "features": ["network"], "grantedScopes": { "network": { "origins": ["*"], "methods": ["GET"] } } }
+    });
+    let r = f.install_as(owner(), preview.clone()).await.unwrap();
+    assert_eq!(
+        r["risk"],
+        json!({ "tier": "critical", "flags": ["network-any-origin"] })
+    );
+    assert_eq!(r["app"]["approval"]["status"], "approved");
+    let e = f.install_as(agent(), preview).await.unwrap_err();
+    assert_eq!(code(&e), "forbidden: user-only");
+    // The upload is kept: a real install still works.
+    let done = f.install_upload(&upload, false, false).await.unwrap();
+    assert_eq!(done["app"]["approval"]["status"], "pending");
+}

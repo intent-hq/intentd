@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use intent_core::apps::{AppError, APP_FEATURES};
+use intent_core::apps::{AppError, APP_FEATURES, APP_LEVEL3_FEATURES, APP_RESERVED_FEATURES};
 use intent_core::Error;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -269,6 +269,9 @@ pub(crate) struct Manifest {
     pub(crate) level: u8,
     /// Requested features, sorted.
     pub(crate) features: Vec<String>,
+    /// Requested scopes (M3), defaults filled; empty below level 3 unless
+    /// `openExternal` has one.
+    pub(crate) scopes: super::scopes::Scopes,
     pub(crate) window: WindowSpec,
     /// Reserved (stored, never verified in M1).
     pub(crate) publisher: Option<Publisher>,
@@ -465,7 +468,7 @@ fn opt_bool(obj: &Map<String, Value>, key: &str, at: &str) -> Result<Option<bool
 }
 
 /// Parse and validate `intent-app.json` against the bundle (§5.60
-/// "Manifest file"). Level 3 parses here; the caller refuses it.
+/// "Manifest file"), the M3 scopes included.
 pub(crate) fn parse_manifest(bundle: &Bundle) -> Result<Manifest, Error> {
     let file = bundle
         .file(MANIFEST_FILE)
@@ -584,7 +587,7 @@ pub(crate) fn parse_manifest(bundle: &Bundle) -> Result<Manifest, Error> {
             "/permissions",
         ));
     };
-    check_keys(perms, &["level", "features"], "/permissions")?;
+    check_keys(perms, &["level", "features", "scopes"], "/permissions")?;
     let level = match perms.get("level").and_then(Value::as_u64) {
         Some(n @ 1..=3) if perms.get("level").is_some_and(Value::is_u64) => {
             u8::try_from(n).unwrap_or(3)
@@ -605,9 +608,29 @@ pub(crate) fn parse_manifest(bundle: &Bundle) -> Result<Manifest, Error> {
                 let Some(name) = item.as_str() else {
                     return Err(invalid_manifest("a feature must be a string", &field));
                 };
+                if !intent_core::apps::APPS_PRIVILEGED
+                    && intent_core::apps::APP_M3_FEATURES.contains(&name)
+                {
+                    return Err(invalid_manifest(
+                        format!("feature {name:?} is not available on this daemon"),
+                        &field,
+                    ));
+                }
+                if APP_RESERVED_FEATURES.contains(&name) {
+                    return Err(invalid_manifest(
+                        format!("feature {name:?} is reserved"),
+                        &field,
+                    ));
+                }
                 if !APP_FEATURES.contains(&name) {
                     return Err(invalid_manifest(
                         format!("unknown feature {name:?}"),
+                        &field,
+                    ));
+                }
+                if level < 3 && APP_LEVEL3_FEATURES.contains(&name) {
+                    return Err(invalid_manifest(
+                        format!("feature {name:?} needs level 3"),
                         &field,
                     ));
                 }
@@ -631,6 +654,13 @@ pub(crate) fn parse_manifest(bundle: &Bundle) -> Result<Manifest, Error> {
         }
     }
     features.sort();
+    if !intent_core::apps::APPS_PRIVILEGED && perms.contains_key("scopes") {
+        return Err(invalid_manifest(
+            "scopes are not available on this daemon",
+            "/permissions/scopes",
+        ));
+    }
+    let scopes = super::scopes::parse_manifest_scopes(perms, level, &features)?;
     let window = match top.get("window") {
         None => WindowSpec {
             width: 960,
@@ -747,6 +777,7 @@ pub(crate) fn parse_manifest(bundle: &Bundle) -> Result<Manifest, Error> {
         entry,
         level,
         features,
+        scopes,
         window,
         publisher,
         update_url,

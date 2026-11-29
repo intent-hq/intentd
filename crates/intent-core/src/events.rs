@@ -575,6 +575,15 @@ pub const APP_WORKSPACE_OPEN: &str = "app:workspace-open";
 pub const APP_INSTALLED: &str = "app:installed";
 pub const APP_REMOVED: &str = "app:removed";
 pub const APP_APPROVAL_CHANGED: &str = "app:approval-changed";
+// M3 (privileged capabilities): transient, never persisted as history
+// rows; administrator connections only. `app:secret-requested` → `{ appId,
+// requestId, name, reason }`, `app:secrets-changed` → `{ appId, names }`,
+// `app:permission-request` → `AppPermissionRequest`,
+// `app:permission-resolved` → `{ appId, requestId, outcome }`.
+pub const APP_SECRET_REQUESTED: &str = "app:secret-requested";
+pub const APP_SECRETS_CHANGED: &str = "app:secrets-changed";
+pub const APP_PERMISSION_REQUEST: &str = "app:permission-request";
+pub const APP_PERMISSION_RESOLVED: &str = "app:permission-resolved";
 
 // Skills events (new in intentd; PROTOCOL §5.33/§6.5). Emitted when the
 // discovered skill set changes for a workspace (file-watch on skill roots).
@@ -804,6 +813,10 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     APP_INSTALLED,
     APP_REMOVED,
     APP_APPROVAL_CHANGED,
+    APP_SECRET_REQUESTED,
+    APP_SECRETS_CHANGED,
+    APP_PERMISSION_REQUEST,
+    APP_PERMISSION_RESOLVED,
     SKILLS_CHANGED,
     SPECIALISTS_CHANGED,
     BROWSER_TAB_OPENED,

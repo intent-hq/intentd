@@ -124,6 +124,31 @@ pub struct Row {
 /// the method becomes reachable.
 pub const CANNOT_EXERCISE: &[(&str, &str, &str)] = &[
     (
+        "app.audit.list",
+        "-32602",
+        "Intent apps (§5.60 M3): the fixture installs no app, so the sweep names none (appId is required / app-not-found). A page is at most 500 rows with summaries of at most 1024 chars.",
+    ),
+    (
+        "app.fs.list",
+        "-32003",
+        "App-principal method (§5.60 M3): an administrator connection is refused (`app principal required`). At most 1000 entries of fixed fields.",
+    ),
+    (
+        "app.fs.stat",
+        "-32003",
+        "App-principal method (§5.60 M3): an administrator connection is refused (`app principal required`). One path's metadata.",
+    ),
+    (
+        "app.pendingPermissions",
+        "ok",
+        "Intent apps (§5.60 M3): no app session is open in the fixture, so no prompt is pending. At most 2 open prompts per app, each with a description of at most 2048 chars.",
+    ),
+    (
+        "app.secrets.list",
+        "-32003",
+        "App-principal method (§5.60 M3): an administrator connection is refused (`app principal required`). At most 16 granted names, never a value.",
+    ),
+    (
         "app.get",
         "-32602",
         "Intent apps (§5.60): the fixture installs no app, so the sweep's ids name none (app-not-found). One app record of fixed fields; bundle paths are capped at 512 bytes.",

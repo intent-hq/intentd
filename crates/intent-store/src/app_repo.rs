@@ -114,6 +114,95 @@ impl Store {
     ) -> Result<Vec<String>> {
         dispatch!(self, backend => backend.app_storage_list(app_id, prefix, after, limit).await)
     }
+
+    /// Append one audit row (§5.60 "Audit log") and, in the same
+    /// transaction, drop the app's rows older than `keep_from` (an ISO
+    /// timestamp) and every row past the newest `max_rows`. `id` is
+    /// time-ordered, so id order is age order.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_audit_append(
+        &self,
+        app_id: &str,
+        id: &str,
+        at: &str,
+        entry_json: &str,
+        keep_from: &str,
+        max_rows: u32,
+    ) -> Result<()> {
+        dispatch!(self, backend => backend.app_audit_append(app_id, id, at, entry_json, keep_from, max_rows).await)
+    }
+
+    /// Up to `limit` audit rows `(id, entry_json)` of `app_id`, newest
+    /// first, older than `before` (exclusive) when given.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_audit_list(
+        &self,
+        app_id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        dispatch!(self, backend => backend.app_audit_list(app_id, before, limit).await)
+    }
+
+    /// Record that `(app_id, name)` has a value in the OS credential store.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    /// Mark `(app_id, name)` as a pending delete (§5.60 "Deletes that
+    /// cannot finish"), creating the row when missing. Uninstall keeps it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_secret_index_mark_pending(&self, app_id: &str, name: &str) -> Result<()> {
+        dispatch!(self, backend => backend.app_secret_index_mark_pending(app_id, name).await)
+    }
+
+    /// Every `(app_id, name)` with a pending delete, ordered.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_secret_index_pending(&self) -> Result<Vec<(String, String)>> {
+        dispatch!(self, backend => backend.app_secret_index_pending().await)
+    }
+
+    /// Record (or keep) a stored value for `(app_id, name)`; clears a
+    /// pending delete.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_secret_index_put(&self, app_id: &str, name: &str) -> Result<()> {
+        dispatch!(self, backend => backend.app_secret_index_put(app_id, name).await)
+    }
+
+    /// Drop the index rows of `app_id` (one name, or all when `None`);
+    /// the number removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_secret_index_delete(&self, app_id: &str, name: Option<&str>) -> Result<u64> {
+        dispatch!(self, backend => backend.app_secret_index_delete(app_id, name).await)
+    }
+
+    /// Every `(app_id, name)` with a stored value (no pending delete),
+    /// ordered.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn app_secret_index_list(&self) -> Result<Vec<(String, String)>> {
+        dispatch!(self, backend => backend.app_secret_index_list().await)
+    }
 }
 
 fn db(context: &'static str) -> impl Fn(sqlx::Error) -> Error {
@@ -199,6 +288,16 @@ impl crate::SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(db("delete app storage failed"))?;
+        sqlx::query("DELETE FROM intent_app_audit WHERE app_id = ?")
+            .bind(app_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db("delete app audit failed"))?;
+        sqlx::query("DELETE FROM intent_app_secret_index WHERE app_id = ? AND pending_delete = 0")
+            .bind(app_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db("delete app secret index failed"))?;
         let removed = sqlx::query("DELETE FROM intent_app WHERE app_id = ?")
             .bind(app_id)
             .execute(&mut *tx)
@@ -313,6 +412,129 @@ impl crate::SqliteStore {
     }
 }
 
+impl crate::SqliteStore {
+    pub async fn app_audit_append(
+        &self,
+        app_id: &str,
+        id: &str,
+        at: &str,
+        entry_json: &str,
+        keep_from: &str,
+        max_rows: u32,
+    ) -> Result<()> {
+        let mut tx = self
+            .write_pool()
+            .begin()
+            .await
+            .map_err(db("app audit append failed"))?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO intent_app_audit (app_id, id, at, entry_json) VALUES (?,?,?,?)",
+        )
+        .bind(app_id)
+        .bind(id)
+        .bind(at)
+        .bind(entry_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(db("app audit append failed"))?;
+        sqlx::query(
+            "DELETE FROM intent_app_audit WHERE app_id = ? AND (at < ? OR id < COALESCE((\
+               SELECT id FROM intent_app_audit WHERE app_id = ? \
+               ORDER BY id DESC LIMIT 1 OFFSET ?), ''))",
+        )
+        .bind(app_id)
+        .bind(keep_from)
+        .bind(app_id)
+        .bind(i64::from(max_rows.saturating_sub(1)))
+        .execute(&mut *tx)
+        .await
+        .map_err(db("app audit prune failed"))?;
+        tx.commit().await.map_err(db("app audit append failed"))
+    }
+
+    pub async fn app_audit_list(
+        &self,
+        app_id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, entry_json FROM intent_app_audit WHERE app_id = ? \
+             AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+        )
+        .bind(app_id)
+        .bind(before)
+        .bind(before)
+        .bind(i64::from(limit))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(db("app audit list failed"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>("id"), r.get::<String, _>("entry_json")))
+            .collect())
+    }
+
+    pub async fn app_secret_index_put(&self, app_id: &str, name: &str) -> Result<()> {
+        self.secret_index_set(app_id, name, false).await
+    }
+
+    pub async fn app_secret_index_mark_pending(&self, app_id: &str, name: &str) -> Result<()> {
+        self.secret_index_set(app_id, name, true).await
+    }
+
+    async fn secret_index_set(&self, app_id: &str, name: &str, pending: bool) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO intent_app_secret_index (app_id, name, pending_delete) VALUES (?, ?, ?) \
+             ON CONFLICT(app_id, name) DO UPDATE SET pending_delete = excluded.pending_delete",
+        )
+        .bind(app_id)
+        .bind(name)
+        .bind(i64::from(pending))
+        .execute(self.write_pool())
+        .await
+        .map_err(db("app secret index write failed"))?;
+        Ok(())
+    }
+
+    pub async fn app_secret_index_delete(&self, app_id: &str, name: Option<&str>) -> Result<u64> {
+        let removed = sqlx::query(
+            "DELETE FROM intent_app_secret_index WHERE app_id = ? AND (? IS NULL OR name = ?)",
+        )
+        .bind(app_id)
+        .bind(name)
+        .bind(name)
+        .execute(self.write_pool())
+        .await
+        .map_err(db("app secret index delete failed"))?
+        .rows_affected();
+        Ok(removed)
+    }
+
+    pub async fn app_secret_index_list(&self) -> Result<Vec<(String, String)>> {
+        self.secret_index_rows(false).await
+    }
+
+    pub async fn app_secret_index_pending(&self) -> Result<Vec<(String, String)>> {
+        self.secret_index_rows(true).await
+    }
+
+    async fn secret_index_rows(&self, pending: bool) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT app_id, name FROM intent_app_secret_index WHERE pending_delete = ? \
+             ORDER BY app_id, name",
+        )
+        .bind(i64::from(pending))
+        .fetch_all(self.read_pool())
+        .await
+        .map_err(db("app secret index list failed"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<String, _>("app_id"), r.get::<String, _>("name")))
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +642,99 @@ mod tests {
             store.app_storage_list("app", "a_", None, 10).await.unwrap(),
             ["a_"]
         );
+    }
+
+    #[tokio::test]
+    async fn audit_rows_are_newest_first_paged_pruned_and_deleted_with_the_app() {
+        let (_dir, store) = store().await;
+        store.put_app_record("a", "{}", "t0").await.unwrap();
+        for (i, at) in ["2026-01-01", "2026-02-01", "2026-03-01", "2026-03-02"]
+            .iter()
+            .enumerate()
+        {
+            store
+                .app_audit_append(
+                    "a",
+                    &format!("aud_{i}"),
+                    at,
+                    &format!("{i}"),
+                    "2026-01-15",
+                    2,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .app_audit_append("b", "aud_9", "2026-03-02", "9", "2000", 10)
+            .await
+            .unwrap();
+        // Row 0 is older than keep_from, row 1 is past the newest 2.
+        let all = store.app_audit_list("a", None, 10).await.unwrap();
+        let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["aud_3", "aud_2"]);
+        let page = store.app_audit_list("a", Some("aud_3"), 10).await.unwrap();
+        assert_eq!(page, [("aud_2".to_owned(), "2".to_owned())]);
+        assert!(store.delete_app("a").await.unwrap());
+        assert!(store
+            .app_audit_list("a", None, 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.app_audit_list("b", None, 10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pending_delete_marker_survives_uninstall_until_cleared() {
+        let (_dir, store) = store().await;
+        store.put_app_record("a", "{}", "t0").await.unwrap();
+        store.app_secret_index_put("a", "T").await.unwrap();
+        store.app_secret_index_mark_pending("a", "T").await.unwrap();
+        store.app_secret_index_mark_pending("a", "U").await.unwrap();
+        assert!(store.app_secret_index_list().await.unwrap().is_empty());
+        assert_eq!(
+            store.app_secret_index_pending().await.unwrap(),
+            [("a".into(), "T".into()), ("a".into(), "U".into())]
+        );
+        assert!(store.delete_app("a").await.unwrap());
+        assert_eq!(store.app_secret_index_pending().await.unwrap().len(), 2);
+        // A new value clears the marker; a confirmed delete removes the row.
+        store.app_secret_index_put("a", "T").await.unwrap();
+        assert_eq!(
+            store.app_secret_index_list().await.unwrap(),
+            [("a".into(), "T".into())]
+        );
+        assert_eq!(
+            store.app_secret_index_delete("a", Some("U")).await.unwrap(),
+            1
+        );
+        assert!(store.app_secret_index_pending().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_secret_index_holds_names_only_and_goes_with_the_app() {
+        let (_dir, store) = store().await;
+        store.put_app_record("a", "{}", "t0").await.unwrap();
+        store.app_secret_index_put("a", "T").await.unwrap();
+        store.app_secret_index_put("a", "T").await.unwrap();
+        store.app_secret_index_put("a", "U").await.unwrap();
+        store.app_secret_index_put("b", "T").await.unwrap();
+        assert_eq!(
+            store.app_secret_index_list().await.unwrap(),
+            [
+                ("a".into(), "T".into()),
+                ("a".into(), "U".into()),
+                ("b".into(), "T".into())
+            ]
+        );
+        assert_eq!(
+            store.app_secret_index_delete("a", Some("U")).await.unwrap(),
+            1
+        );
+        assert!(store.delete_app("a").await.unwrap());
+        assert_eq!(
+            store.app_secret_index_list().await.unwrap(),
+            [("b".into(), "T".into())]
+        );
+        assert_eq!(store.app_secret_index_delete("b", None).await.unwrap(), 1);
     }
 }

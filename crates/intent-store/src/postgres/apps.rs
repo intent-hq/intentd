@@ -73,6 +73,21 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
+        sqlx::query("DELETE FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2")
+            .bind(self.tenant())
+            .bind(app_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        sqlx::query(
+            "DELETE FROM intent_app_secret_index WHERE tenant_id = $1 AND app_id = $2 \
+             AND NOT pending_delete",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         let removed = sqlx::query("DELETE FROM intent_app WHERE tenant_id = $1 AND app_id = $2")
             .bind(self.tenant())
             .bind(app_id)
@@ -198,5 +213,132 @@ impl PgStore {
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(keys)
+    }
+
+    pub async fn app_audit_append(
+        &self,
+        app_id: &str,
+        id: &str,
+        at: &str,
+        entry_json: &str,
+        keep_from: &str,
+        max_rows: u32,
+    ) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO intent_app_audit (tenant_id, app_id, id, at, entry_json) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_id, app_id, id) DO NOTHING",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(id)
+        .bind(at)
+        .bind(entry_json)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "DELETE FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2 \
+             AND (at COLLATE \"C\" < $3 OR id COLLATE \"C\" < COALESCE((\
+               SELECT id FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2 \
+               ORDER BY id COLLATE \"C\" DESC OFFSET $4 LIMIT 1), ''))",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(keep_from)
+        .bind(i64::from(max_rows.saturating_sub(1)))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn app_audit_list(
+        &self,
+        app_id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
+        let mut tx = self.begin().await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, entry_json FROM intent_app_audit WHERE tenant_id = $1 AND app_id = $2 \
+             AND ($3::text IS NULL OR id COLLATE \"C\" < $3) \
+             ORDER BY id COLLATE \"C\" DESC LIMIT $4",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(before)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows)
+    }
+
+    pub async fn app_secret_index_put(&self, app_id: &str, name: &str) -> Result<()> {
+        self.secret_index_set(app_id, name, false).await
+    }
+
+    pub async fn app_secret_index_mark_pending(&self, app_id: &str, name: &str) -> Result<()> {
+        self.secret_index_set(app_id, name, true).await
+    }
+
+    async fn secret_index_set(&self, app_id: &str, name: &str, pending: bool) -> Result<()> {
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO intent_app_secret_index (tenant_id, app_id, name, pending_delete) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (tenant_id, app_id, name) DO UPDATE SET pending_delete = excluded.pending_delete",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(name)
+        .bind(pending)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)
+    }
+
+    pub async fn app_secret_index_delete(&self, app_id: &str, name: Option<&str>) -> Result<u64> {
+        let mut tx = self.begin_write().await?;
+        let removed = sqlx::query(
+            "DELETE FROM intent_app_secret_index WHERE tenant_id = $1 AND app_id = $2 \
+             AND ($3::text IS NULL OR name = $3)",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(removed)
+    }
+
+    pub async fn app_secret_index_list(&self) -> Result<Vec<(String, String)>> {
+        self.secret_index_rows(false).await
+    }
+
+    pub async fn app_secret_index_pending(&self) -> Result<Vec<(String, String)>> {
+        self.secret_index_rows(true).await
+    }
+
+    async fn secret_index_rows(&self, pending: bool) -> Result<Vec<(String, String)>> {
+        let mut tx = self.begin().await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT app_id, name FROM intent_app_secret_index WHERE tenant_id = $1 \
+             AND pending_delete = $2 \
+             ORDER BY app_id COLLATE \"C\", name COLLATE \"C\"",
+        )
+        .bind(self.tenant())
+        .bind(pending)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows)
     }
 }
