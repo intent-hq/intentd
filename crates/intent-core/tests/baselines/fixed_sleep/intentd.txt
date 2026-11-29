@@ -25,7 +25,7 @@ crates/intentd/tests/e2e_wss_agent_set_model.rs 2
 crates/intentd/tests/e2e_wss_agent_spawn_retry.rs 2
 crates/intentd/tests/e2e_wss_agent_state_snapshot.rs 3
 crates/intentd/tests/e2e_wss_agent_turn_correlation.rs 1
-crates/intentd/tests/e2e_wss_agent_watch.rs 12
+crates/intentd/tests/e2e_wss_agent_watch.rs 11
 crates/intentd/tests/e2e_wss_archive_from_hook.rs 3
 crates/intentd/tests/e2e_wss_archive_interrupt.rs 2
 crates/intentd/tests/e2e_wss_archive_parks_wakes.rs 4
