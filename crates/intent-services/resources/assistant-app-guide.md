@@ -1938,6 +1938,14 @@ failures share one row; it does not count attempts or prove that they belong to
 the same request. A historical row alone does not mean the agent is still failing;
 check the current status and latest response.
 
+<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager.rs (with_low_memory_advice); packages/intentd/crates/intent-services/src/host_resources.rs. -->
+
+When an agent on the daemon host fails to start because it timed out or exited
+before answering, and that computer is low on memory, **Details** adds how much
+memory is free and suggests closing apps that use the most memory. Another app
+using most of the memory can make every agent slow to start, so check the
+system's memory monitor before treating the timeout as an Intent fault.
+
 <!-- Sources: packages/intentd/crates/intent-services/src/agent_ops.rs (agent_resolve_blocker_op, clear_daemon_stall_blocker_after_success); packages/cloudlands-fe/src/shared/utils/agent-attention.ts. -->
 
 A current blocker warning means an agent reported a problem that prevents work.

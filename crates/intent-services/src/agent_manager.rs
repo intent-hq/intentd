@@ -17631,6 +17631,7 @@ async fn run_message_worker(
                         continue 'outer;
                     }
                 };
+                let e = boxed_await(|| with_low_memory_advice(&mgr, &agent_id, e)).await;
                 match boxed_await(|| stderr_capture_hint(&mgr, &agent_id, &e)).await {
                     Some(hint) => tracing::warn!(
                         agent = %agent_id,
@@ -19751,6 +19752,25 @@ async fn discard_failure_for_vanished_session(
     mgr.services.clear_truncation_redrives(agent_id);
     mgr.services.take_truncation_redrive(agent_id);
     true
+}
+
+/// `error` with low-memory advice appended when it is a local startup stall
+/// (a timeout, or a child that died before answering) and this host is
+/// short on memory. Other errors pass through unchanged.
+async fn with_low_memory_advice(mgr: &AgentManager, agent_id: &AgentId, error: Error) -> Error {
+    let Error::Internal(msg) = &error else {
+        return error;
+    };
+    if !(msg.contains("timed out") || msg.contains("agent stdout closed")) {
+        return error;
+    }
+    if mgr.services.is_remote_agent(agent_id).await {
+        return error;
+    }
+    match crate::host_resources::low_memory_startup_advice() {
+        Some(advice) => Error::Internal(format!("{msg}\n\n{advice}")),
+        None => error,
+    }
 }
 
 /// Handle terminal spawn failure after all retries are exhausted. Persists

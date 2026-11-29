@@ -87,6 +87,50 @@ pub fn sample_host() -> Option<HostResources> {
         .sample()
 }
 
+/// Free memory below this share of the total (capped at
+/// [`LOW_MEMORY_CAP_BYTES`]) counts as low.
+const LOW_MEMORY_DIVISOR: u64 = 10;
+const LOW_MEMORY_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Advice to add to an agent startup failure when this host is low on
+/// memory: a starved host can stall an adapter past its startup timeout,
+/// and the bare timeout reads as an Intent fault (intent-hq/intent#9062).
+#[must_use]
+pub fn low_memory_startup_advice() -> Option<String> {
+    let host = sample_host()?;
+    let free = host
+        .memory_total_bytes
+        .saturating_sub(host.memory_used_bytes);
+    low_memory_advice(free, host.memory_total_bytes)
+}
+
+fn low_memory_advice(free: u64, total: u64) -> Option<String> {
+    let threshold = (total / LOW_MEMORY_DIVISOR).min(LOW_MEMORY_CAP_BYTES);
+    if total == 0 || free >= threshold {
+        return None;
+    }
+    let monitor = if cfg!(target_os = "macos") {
+        "Activity Monitor"
+    } else if cfg!(windows) {
+        "Task Manager"
+    } else {
+        "a system monitor such as `top`"
+    };
+    Some(format!(
+        "This computer is low on memory ({} GB of {} GB free), which can make agents too slow \
+         to start. Check {monitor} for apps using the most memory, close what you do not need, \
+         then try again.",
+        gigabytes(free),
+        gigabytes(total),
+    ))
+}
+
+/// Bytes as gigabytes with one decimal.
+#[expect(clippy::cast_precision_loss, reason = "display only")]
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
 /// The moving average after `reading` (a percentage).
 fn smooth(average: Option<f32>, reading: f32) -> f32 {
     let reading = if reading.is_finite() {
