@@ -27,7 +27,9 @@ Checks, per group:
              which rejects the first and cannot resolve the second (intentd#3867
              added an optional test-hooks dependency on intentd-test-support and
              broke every release-pr run). Path-only dev-dependencies are fine:
-             cargo package strips them.
+             cargo package strips them. This static check names the cause
+             early; ci.yml's `check` job also runs the real `cargo package
+             --workspace --no-verify --locked`, which catches every rejection.
 
 Run:  python3 -S scripts/test-version-group.py [-v]       # unit tests + this tree
       python3 -S scripts/test-version-group.py --rev REV  # check a commit

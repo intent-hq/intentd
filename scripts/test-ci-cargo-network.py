@@ -10,7 +10,9 @@ jobs download the locked crates with backoff before their first build.
 nightly-payload-sweep.yml's full-scale job gets the same settings and fetch:
 its first `cargo test` died on the same framing error (serde_with, run
 41963501305, intent-hq/intent#8585), so the fixture test never ran;
-nightly-npm-provider-smoke.yml's build follows it.
+nightly-npm-provider-smoke.yml's build follows it. The `check` job's
+`cargo package --workspace` dry run (release-plz's packaging, intentd#3867)
+also resolves online, after the fetch.
 Requires PyYAML.
 
 Run: python3 -B scripts/test-ci-cargo-network.py
@@ -26,6 +28,7 @@ RELEASE_PLZ = ROOT / '.github/workflows/release-plz.yml'
 NIGHTLY_SWEEP = ROOT / '.github/workflows/nightly-payload-sweep.yml'
 NPM_PROVIDER_SMOKE = ROOT / '.github/workflows/nightly-npm-provider-smoke.yml'
 FETCH_RUN = 'python3 -I -B scripts/fetch-locked-crates.py'
+PACKAGE_RUN = 'cargo package --workspace --no-verify --locked'
 NETWORK_ENV = {'CARGO_HTTP_MULTIPLEXING': 'false', 'CARGO_NET_RETRY': '10'}
 # PR-reachable jobs that build the workspace; each fetches before its first build.
 FETCH_JOBS = ('check', 'windows-cross-lint', 'macos-cross-lint', 'coverage-changed')
@@ -78,6 +81,24 @@ class CiCargoNetwork(unittest.TestCase):
                 self.assertEqual(steps[fetch].get('if'), steps[toolchain].get('if'),
                                  f'{name}: fetch runs exactly when the toolchain is installed')
                 self.assertNotIn('continue-on-error', steps[fetch], f'{name}: a failed fetch fails the job')
+
+    def test_check_packages_the_workspace_like_release_plz(self):
+        # intentd#3867 passed every PR check but `cargo package --workspace` rejected it, and
+        # release-plz could not release from v0.11.321 until intentd#3888 repaired the baseline.
+        steps = self.doc['jobs']['check']['steps']
+        packages = [i for i, s in enumerate(steps) if PACKAGE_RUN in (s.get('run') or '')]
+        self.assertEqual(len(packages), 1, 'check runs one cargo package --workspace dry run')
+        step = steps[packages[0]]
+        fetch = next((i for i, s in enumerate(steps) if s.get('run') == FETCH_RUN), None)
+        self.assertIsNotNone(fetch, 'check fetches the locked crates with retries')
+        self.assertLess(fetch, packages[0], 'the package step resolves against the fetched crates')
+        self.assertNotIn('if', step, 'every check run packages the workspace')
+        self.assertNotIn('continue-on-error', step, 'a packaging rejection fails the job')
+        self.assertNotIn('CARGO_NET_OFFLINE', step.get('env') or {}, 'cargo package re-resolves online')
+        run = step['run']
+        self.assertIn('--target-dir "$RUNNER_TEMP/cargo-package"', run, '.crate files stay out of the build cache')
+        self.assertTrue(run.rstrip().endswith('exit 1'), 'a failure that is not retried fails the job')
+        self.assertIn('curl failed', run, 'crates.io network errors are retried')
 
     def test_fetch_script_documents_this_caller(self):
         text = (ROOT / 'scripts/fetch-locked-crates.py').read_text()
