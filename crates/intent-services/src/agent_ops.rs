@@ -16076,20 +16076,26 @@ impl Services {
             "sourceMessageId": source_message_id,
             "sourceUrl": source_url,
         });
-        let outcome = WorkspaceApi::agent_send_message(
-            self,
-            target.workspace_id.clone(),
-            target_agent_id.clone(),
-            message,
-            None,
-            None,
-            None,
-            priority,
-            None,
-            None,
-            None,
-            Some(metadata),
-            intent_core::MessageOrigin::Automatic,
+        // The daemon composed this sender (the chief as "Assistant", with
+        // its source link) after checking the caller, so the send is not
+        // re-attributed to the chief's session name.
+        let outcome = intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            WorkspaceApi::agent_send_message(
+                self,
+                target.workspace_id.clone(),
+                target_agent_id.clone(),
+                message,
+                None,
+                None,
+                None,
+                priority,
+                None,
+                None,
+                None,
+                Some(metadata),
+                intent_core::MessageOrigin::Automatic,
+            ),
         )
         .await?;
 

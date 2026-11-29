@@ -468,7 +468,8 @@ impl Services {
     ///   preamble ([`Self::collaborator_sender_preamble`]);
     /// - an agent: `fromAgentId` / `fromAgentName`, daemon-stamped over any
     ///   supplied values, and no person stamp;
-    /// - nobody: reserved keys stripped.
+    /// - nobody: no person stamp (a supplied one is stripped); other
+    ///   metadata, agent fields included, passes through as before.
     pub(crate) async fn attribute_turn_sender(
         &self,
         sender: &TurnSender,
@@ -509,11 +510,13 @@ impl Services {
                 Ok(metadata)
             }
             (TurnSenderKind::Agent(agent_id), _) => {
-                let name = match self.store.get_agent_session_summary(agent_id).await {
-                    Ok(session) => Some(session.name.clone()),
-                    Err(Error::NotFound(_)) => None,
-                    Err(e) => return Err(e),
-                };
+                // A failed lookup names nobody rather than failing the send.
+                let name = self
+                    .store
+                    .get_agent_session_summary(agent_id)
+                    .await
+                    .ok()
+                    .map(|session| session.name.clone());
                 // A non-object value cannot carry the tag: the pure tag
                 // replaces it.
                 let metadata = metadata.filter(Value::is_object);

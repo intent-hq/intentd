@@ -5158,16 +5158,22 @@ async fn app_agents_send_persists_chief_attribution_and_source_link() {
         .expect("persist Chief source message");
     let source_id = source["messageId"].as_str().expect("source id");
 
-    let result = svc
-        .app_agents_send_op(
+    // Bound as the chief agent, as the MCP binding runs it: the sender stays
+    // "Assistant", not the chief session's name.
+    let result = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: chief.clone(),
+        },
+        svc.app_agents_send_op(
             chief_ws.clone(),
             chief.clone(),
             target.clone(),
             "Please send a status update".into(),
             Some("interrupt".into()),
-        )
-        .await
-        .expect("Chief send");
+        ),
+    )
+    .await
+    .expect("Chief send");
 
     let source_url = format!(
         "intent://local/{}/agent/{}/message/{source_id}",

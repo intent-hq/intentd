@@ -34,6 +34,24 @@ enum EntryPoint {
     AgentCreate,
 }
 
+/// Every entry point that starts or steers a turn: the three that start
+/// an agent, then the ones that steer a running one.
+#[derive(Clone, Copy, Debug)]
+enum Steer {
+    Start,
+    SendToTask,
+    WakeOrCreate,
+    Queue,
+    EditAndRegenerate,
+    Append,
+}
+
+impl From<EntryPoint> for Steer {
+    fn from(_: EntryPoint) -> Self {
+        Steer::Start
+    }
+}
+
 struct Fixture {
     _tmp: TempDb,
     _root: WorkspacesRoot,
@@ -241,6 +259,37 @@ impl Fixture {
         Some((agent, text))
     }
 
+    /// The metadata and text of the row or queue entry carrying `text`.
+    async fn find(&self, agent: &AgentId, text: &str) -> (Value, String) {
+        let row = self
+            .svc
+            .store
+            .get_agent_session_with_transcript(agent)
+            .await
+            .unwrap()
+            .messages
+            .into_iter()
+            .rev()
+            .find(|m| {
+                m.role == "user" && crate::search_ops::message_text(&m.content).ends_with(text)
+            });
+        if let Some(row) = row {
+            return (
+                row.metadata.unwrap_or(Value::Null),
+                crate::search_ops::message_text(&row.content),
+            );
+        }
+        let queues = self.svc.agent_queues.lock().unwrap();
+        let entry = queues
+            .get(agent)
+            .and_then(|q| q.iter().find(|e| e.content.ends_with(text)))
+            .unwrap_or_else(|| panic!("{text:?} was not delivered"));
+        (
+            entry.message_metadata.clone().unwrap_or(Value::Null),
+            entry.content.clone(),
+        )
+    }
+
     async fn task_note(&self, title: &str) -> intent_core::NoteId {
         let note = self
             .svc
@@ -276,13 +325,14 @@ impl Fixture {
 
     fn assert_sender(
         &self,
-        entry: EntryPoint,
+        entry: impl Into<Steer> + std::fmt::Debug + Copy,
         who: Who,
         metadata: &Value,
         text: &str,
         preamble: Option<&str>,
     ) {
         let at = format!("{entry:?} by {who:?}: {metadata} / {text:?}");
+        let entry: Steer = entry.into();
         let person = match who {
             Who::Owner => Some(&self.owner),
             Who::Member => Some(&self.member),
@@ -294,6 +344,11 @@ impl Fixture {
             assert_eq!(metadata["fromAgentName"], SENDER_NAME, "{at}");
             assert!(metadata.get("fromPrincipalId").is_none(), "{at}");
             assert_eq!(preamble, None, "{at}");
+            if !matches!(entry, Steer::Queue | Steer::Append) {
+                let header =
+                    crate::harness::latest().a2a_sender_note(Some(SENDER_NAME), &self.sender.0);
+                assert!(text.starts_with(&format!("{header}\n\n")), "{at}");
+            }
             return;
         };
         assert_eq!(metadata["fromPrincipalId"], principal.0, "{at}");
@@ -509,5 +564,158 @@ async fn agent_sends_stamp_the_caller_over_supplied_sender_fields() {
             );
             assert!(stored.get("fromPrincipalId").is_none(), "{at}: {stored}");
         }
+    }
+}
+
+/// The entry points that steer an existing agent attribute the same way:
+/// a person's stamp plus, for a member or guest, the preamble; an agent's
+/// tag. A person's automatic delivery credits nobody.
+#[intent_test_macros::daemon_test]
+async fn every_steering_entry_point_attributes_its_full_sender() {
+    let f = fixture().await;
+    let target = {
+        let created = f
+            .svc
+            .agent_create_op(
+                f.ws.clone(),
+                Some("Target".into()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("auggie".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        AgentId::from(created["agent"]["id"].as_str().unwrap())
+    };
+    let note = f.task_note("steer").await;
+    f.svc
+        .assign_agent(f.ws.clone(), note.clone(), target.0.clone(), Some(true))
+        .await
+        .unwrap();
+    for entry in [
+        Steer::SendToTask,
+        Steer::WakeOrCreate,
+        Steer::Queue,
+        Steer::EditAndRegenerate,
+        Steer::Append,
+    ] {
+        for who in EVERY_CALLER {
+            let text = format!("{entry:?} by {who:?}");
+            let seed = match entry {
+                Steer::EditAndRegenerate => Some(
+                    f.svc
+                        .agent_send_message_op(
+                            target.clone(),
+                            "seed".into(),
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap()["messageId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                ),
+                _ => None,
+            };
+            let svc = &f.svc;
+            let run = async {
+                match entry {
+                    Steer::SendToTask => {
+                        svc.agent_send_to_task(f.ws.clone(), note.clone(), text.clone(), None, None)
+                            .await
+                    }
+                    Steer::WakeOrCreate => {
+                        svc.agent_wake_or_create(
+                            f.ws.clone(),
+                            note.clone(),
+                            text.clone(),
+                            intent_core::AgentWakeOrCreateInput::default(),
+                        )
+                        .await
+                    }
+                    Steer::Queue => {
+                        svc.agent_queue_submission(
+                            target.clone(),
+                            None,
+                            text.clone(),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                    Steer::EditAndRegenerate => {
+                        svc.agent_edit_and_regenerate(
+                            f.ws.clone(),
+                            target.clone(),
+                            seed.clone().unwrap(),
+                            text.clone(),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                    Steer::Append | Steer::Start => {
+                        svc.agent_append_message(
+                            target.clone(),
+                            None,
+                            "user".into(),
+                            Value::String(text.clone()),
+                            None,
+                        )
+                        .await
+                    }
+                }
+            };
+            with_caller(f.caller(who), run)
+                .await
+                .unwrap_or_else(|e| panic!("{entry:?} by {who:?}: {e:?}"));
+            let (metadata, served) = f.find(&target, &text).await;
+            let preamble = with_caller(f.caller(who), f.svc.collaborator_sender_preamble(&f.ws))
+                .await
+                .unwrap();
+            f.assert_sender(entry, who, &metadata, &served, preamble.as_deref());
+        }
+    }
+
+    // A person's automatic delivery is not their words.
+    for who in [Who::Owner, Who::Member, Who::Guest] {
+        let text = format!("automatic by {who:?}");
+        with_caller(
+            f.caller(who),
+            f.svc.agent_send_message(
+                f.ws.clone(),
+                target.clone(),
+                text.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                MessageOrigin::Automatic,
+            ),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("automatic by {who:?}: {e:?}"));
+        let (metadata, served) = f.find(&target, &text).await;
+        assert_eq!(served, text, "{who:?}");
+        assert!(
+            metadata.get("fromPrincipalId").is_none(),
+            "{who:?}: {metadata}"
+        );
+        assert!(metadata.get("fromAgentId").is_none(), "{who:?}: {metadata}");
     }
 }
