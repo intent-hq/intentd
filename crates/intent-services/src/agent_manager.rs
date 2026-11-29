@@ -17631,6 +17631,10 @@ async fn run_message_worker(
                         continue 'outer;
                     }
                 };
+                let e = boxed_await(|| {
+                    friendly_startup_error(&mgr, &agent_id, attempted.as_deref(), e)
+                })
+                .await;
                 match boxed_await(|| stderr_capture_hint(&mgr, &agent_id, &e)).await {
                     Some(hint) => tracing::warn!(
                         agent = %agent_id,
@@ -19753,6 +19757,78 @@ async fn discard_failure_for_vanished_session(
     true
 }
 
+/// A startup stall (a timeout, or a child that died before answering) as
+/// plain advice: what happened on the first line, which the failure card
+/// shows, then the next step, then the original text for diagnosis. When
+/// the daemon host is low on memory, it says so and points at the memory
+/// monitor, since another app hogging memory is a common cause. Other
+/// errors pass through unchanged.
+async fn friendly_startup_error(
+    mgr: &AgentManager,
+    agent_id: &AgentId,
+    provider: Option<&str>,
+    error: Error,
+) -> Error {
+    let Error::Internal(msg) = &error else {
+        return error;
+    };
+    let what = if msg.contains("timed out") {
+        "took too long to start"
+    } else if msg.contains("agent stdout closed") {
+        "stopped while starting"
+    } else {
+        return error;
+    };
+    let name = provider
+        .and_then(intent_providers::find_provider_or_legacy_alias)
+        .map_or("The agent", |config| config.display_name);
+    let remote = mgr.services.is_remote_agent(agent_id).await;
+    let low_memory = if remote {
+        None
+    } else {
+        crate::host_resources::LowMemory::sample()
+    };
+    let (headline, advice) = match low_memory {
+        Some(memory) => (
+            format!(
+                "{name} {what}. This computer is low on memory ({}).",
+                memory.summary()
+            ),
+            format!(
+                "Check {} for apps using the most memory, close what you do not need, then \
+                 try again.",
+                crate::host_resources::memory_monitor_name()
+            ),
+        ),
+        None if remote => (
+            format!("{name} {what}."),
+            "Try again. If it keeps happening, check that the machine running this agent is \
+             online and not overloaded."
+                .to_string(),
+        ),
+        None => (
+            format!("{name} {what}."),
+            "Try again. If it keeps happening, restart Intent.".to_string(),
+        ),
+    };
+    Error::Internal(format!(
+        "{headline}\n\n{advice}{STARTUP_TECHNICAL_DETAILS}{msg}"
+    ))
+}
+
+/// Separates [`friendly_startup_error`]'s advice from the original error.
+/// Its presence also marks the text as written for users, so it is shown
+/// without the generic "internal error:" label.
+const STARTUP_TECHNICAL_DETAILS: &str = "\n\nTechnical details: ";
+
+/// The text a terminal spawn failure persists and publishes.
+fn terminal_spawn_failure_text(error: &Error) -> String {
+    match error {
+        Error::Internal(msg) if msg.contains(STARTUP_TECHNICAL_DETAILS) => msg.clone(),
+        _ => error.to_string(),
+    }
+}
+
 /// Handle terminal spawn failure after all retries are exhausted. Persists
 /// the agent status as `Error` with the error text into `stop_reason`
 /// (durable-before-observable, monorepo#2009), publishes terminal
@@ -19770,7 +19846,7 @@ async fn handle_terminal_spawn_failure(
     if mgr.is_shutting_down() {
         return;
     }
-    let error_text = error.to_string();
+    let error_text = terminal_spawn_failure_text(error);
     if discard_failure_for_vanished_session(mgr, agent_id, &error_text).await {
         return;
     }

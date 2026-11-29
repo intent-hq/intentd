@@ -87,6 +87,69 @@ pub fn sample_host() -> Option<HostResources> {
         .sample()
 }
 
+/// Free memory below this share of the total (capped at
+/// [`LOW_MEMORY_CAP_BYTES`]) counts as low.
+const LOW_MEMORY_DIVISOR: u64 = 10;
+const LOW_MEMORY_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// This host's memory when it is low: a starved host can stall an agent
+/// past its startup timeout, and the bare timeout reads as an Intent fault
+/// (intent-hq/intent#9062).
+#[derive(Debug, Clone, Copy)]
+pub struct LowMemory {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl LowMemory {
+    /// The host's memory now, when it is low.
+    #[must_use]
+    pub fn sample() -> Option<Self> {
+        let host = sample_host()?;
+        Self::from_counts(
+            host.memory_total_bytes
+                .saturating_sub(host.memory_used_bytes),
+            host.memory_total_bytes,
+        )
+    }
+
+    fn from_counts(free_bytes: u64, total_bytes: u64) -> Option<Self> {
+        let threshold = (total_bytes / LOW_MEMORY_DIVISOR).min(LOW_MEMORY_CAP_BYTES);
+        (total_bytes > 0 && free_bytes < threshold).then_some(Self {
+            free_bytes,
+            total_bytes,
+        })
+    }
+
+    /// "0.9 GB of 16.0 GB free".
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "{} GB of {} GB free",
+            gigabytes(self.free_bytes),
+            gigabytes(self.total_bytes)
+        )
+    }
+}
+
+/// The platform's memory monitor, for advice text.
+#[must_use]
+pub fn memory_monitor_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Activity Monitor"
+    } else if cfg!(windows) {
+        "Task Manager"
+    } else {
+        "a system monitor such as top"
+    }
+}
+
+/// Bytes as gigabytes with one decimal.
+#[expect(clippy::cast_precision_loss, reason = "display only")]
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
 /// The moving average after `reading` (a percentage).
 fn smooth(average: Option<f32>, reading: f32) -> f32 {
     let reading = if reading.is_finite() {

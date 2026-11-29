@@ -904,7 +904,7 @@ impl Services {
 
     /// Whether `agent_id` runs on a remote machine (its session carries a
     /// placement).
-    async fn is_remote_agent(&self, agent_id: &AgentId) -> bool {
+    pub(crate) async fn is_remote_agent(&self, agent_id: &AgentId) -> bool {
         self.store
             .get_agent_session_summary(agent_id)
             .await
