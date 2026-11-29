@@ -71,6 +71,10 @@ const SITES: &[(&str, Spawn)] = &[
         Spawn::Provider(&[COMPLETE, MACHINE, SCRATCH, MODELS]),
     ),
     (
+        "app_ops/exec.rs",
+        Spawn::Other("an approved app's own command (app.exec.run)"),
+    ),
+    (
         "agy_cli.rs",
         Spawn::Provider(&[DISCOVERY, REPORT, STATUSES]),
     ),

@@ -227,10 +227,13 @@ async fn a_new_bundle_hash_clears_grants_secrets_and_path_grants() {
     assert_eq!(r["app"]["approval"]["grantedScopes"], Value::Null);
     assert_eq!(r["app"]["approval"]["executionPolicy"], Value::Null);
     assert_eq!(r["app"]["secrets"], json!([]));
-    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|e| *e))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(5)),
+        ended.wait_for(|e| *e),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(f
         .svc
         .app_secret_state("sec-app")
@@ -486,6 +489,7 @@ async fn exec_redacts_secret_values_and_binds_secret_env() {
     assert!(!audit.to_string().contains("s3cr3t-value"));
 }
 
+#[cfg(unix)]
 async fn prompt_app(f: &Fx) -> Caller {
     let app = install_level3(
         f,
@@ -507,6 +511,7 @@ async fn prompt_app(f: &Fx) -> Caller {
     f.open_app("ask-app").await.0
 }
 
+#[cfg(unix)]
 async fn wait_prompt(f: &Fx) -> String {
     for _ in 0..200 {
         let pending = f

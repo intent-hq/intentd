@@ -387,7 +387,7 @@ impl AppsState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_prompt_timeout(&self, d: Duration) {
         *self
             .prompt_timeout

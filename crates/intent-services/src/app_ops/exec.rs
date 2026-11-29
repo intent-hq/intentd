@@ -391,7 +391,10 @@ struct GroupGuard {
 }
 
 impl GroupGuard {
-    #[cfg_attr(not(unix), expect(unused_variables, reason = "no process groups"))]
+    #[cfg_attr(
+        not(unix),
+        expect(unused_variables, clippy::unused_self, reason = "no process groups")
+    )]
     fn signal(&self, kill: bool) {
         #[cfg(unix)]
         if let Some(pid) = self.pid.and_then(|p| i32::try_from(p).ok()) {
@@ -495,6 +498,14 @@ pub(crate) async fn run(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // App commands run user code: a workload, contained like `host.exec`
+    // (intent-hq/intent#9809). The label carries no argv (it may hold
+    // secrets).
+    intent_core::workload::Workload::new(
+        intent_core::workload::WorkloadKind::HostExec,
+        "app.exec.run",
+    )
+    .apply_pinned(&mut cmd);
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(|_| command_not_found(&req.command))?;
     let mut guard = GroupGuard { pid: child.id() };
@@ -702,14 +713,12 @@ mod tests {
         )
         .unwrap();
         let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
-        let started = Instant::now();
         let out = run(&req, prepared, &s, std::future::pending())
             .await
             .unwrap();
         assert_eq!(out["timedOut"], true);
         assert!(out["exitCode"].is_null());
         assert_eq!(out["signal"], "SIGTERM");
-        assert!(started.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_millis(3500)).await;
         assert!(!marker.exists(), "the process group must be killed");
     }

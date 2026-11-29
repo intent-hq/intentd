@@ -12,6 +12,7 @@
 use zeroize::Zeroizing;
 
 /// The credential store service of app secrets.
+#[cfg(target_os = "macos")]
 pub(crate) const SERVICE: &str = "dev.intentapp.intentd.app-secrets";
 
 /// The store is missing, locked or refused the call (display only).
@@ -32,11 +33,13 @@ pub(crate) trait AppSecretStore: Send + Sync {
 }
 
 /// The account of an item: `<appId>/<name>` (an app id has no `/`).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn account(app_id: &str, name: &str) -> String {
     format!("{app_id}/{name}")
 }
 
 /// Split an account back into `(appId, name)`.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn split_account(account: &str) -> Option<(String, String)> {
     let (app, name) = account.split_once('/')?;
     (!app.is_empty() && !name.is_empty()).then(|| (app.to_owned(), name.to_owned()))
