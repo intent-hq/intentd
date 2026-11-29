@@ -75,11 +75,12 @@ mod tests {
     use serde_json::json;
 
     fn session(id: &str, metadata: Value, retired: bool) -> Value {
-        json!({
+        let mut row = json!({
             "id": id,
-            "metadata": metadata,
             "retired_at": if retired { json!("2026-11-01T00:00:00Z") } else { Value::Null },
-        })
+        });
+        row["metadata"] = metadata;
+        row
     }
 
     fn metadata(row: &Value) -> Value {
@@ -111,7 +112,10 @@ mod tests {
             metadata(&sessions[1]),
             json!({ "keep": 1, IMPORT_PLACEMENT_PENDING_METADATA_KEY: "1" })
         );
-        assert!(sessions[2]["metadata"].is_null(), "a retired agent is left alone");
+        assert!(
+            sessions[2]["metadata"].is_null(),
+            "a retired agent is left alone"
+        );
     }
 
     #[test]
@@ -123,7 +127,11 @@ mod tests {
             vec![
                 session("a-local", Value::String(local.clone()), false),
                 session("a-placed", Value::String(placed), false),
-                session("a-placed-retired", Value::String(json!({"remotePlacement": {}}).to_string()), true),
+                session(
+                    "a-placed-retired",
+                    Value::String(json!({"remotePlacement": {}}).to_string()),
+                    true,
+                ),
             ],
         )];
         let marked = mark_imported_placements(&mut rows, false);
@@ -134,7 +142,11 @@ mod tests {
             metadata(&sessions[1]),
             json!({ IMPORT_PLACEMENT_PENDING_METADATA_KEY: "1" })
         );
-        assert_eq!(metadata(&sessions[2]), json!({}), "the placement is dropped, unmarked");
+        assert_eq!(
+            metadata(&sessions[2]),
+            json!({}),
+            "the placement is dropped, unmarked"
+        );
     }
 
     #[test]

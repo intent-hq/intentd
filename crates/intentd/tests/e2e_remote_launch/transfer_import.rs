@@ -4,7 +4,8 @@
 //! a real orchestrator with one real machine imports it. The workspace gets
 //! the machine as its home, the agent gets the machine as its runner, and a
 //! message to the agent runs there instead of being refused with
-//! `orchestrator-mode`.
+//! `orchestrator-mode`. An agent that finds no machine at import is placed
+//! at its next message once one joins.
 
 use super::orchestrator::orchestrator_config;
 use super::*;
@@ -84,6 +85,40 @@ async fn transfer(
     .await;
 }
 
+/// Pair a real machine that offers `mock` with the orchestrator `target`,
+/// and wait until it reports its providers.
+async fn add_machine(target: &mut common::TlsWs, node_dir: &std::path::Path) -> Machine {
+    let backend = ok(target, 1, "remoteMachines.backendInfo", json!({})).await;
+    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    std::fs::create_dir_all(node_dir).unwrap();
+    let machine = start_machine(node_dir, &backend_id).await;
+    ok(
+        target,
+        2,
+        "remoteMachines.add",
+        add_params(&machine, "Machine A"),
+    )
+    .await;
+    let mut id = 1_000;
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        id += 1;
+        let listed = ok(target, id, "remoteMachines.list", json!({})).await;
+        let offers_mock = listed["machines"][0]["capabilities"]["providers"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == "mock"));
+        if offers_mock {
+            return machine;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the machine never reported its providers: {listed}"
+        );
+        // timing-guard: poll while the machine reports its providers (no event exposes it)
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transferred_workspace_gets_a_home_and_its_agents_a_runner() {
     if intent_providers::resolve_on_path("node").is_none()
@@ -120,45 +155,10 @@ async fn a_transferred_workspace_gets_a_home_and_its_agents_a_runner() {
     std::fs::create_dir_all(target_dir.join("workspaces")).unwrap();
     orchestrator_config(&target_dir);
     let (_target, target_port, target_cfg) = serve_backend(&target_dir, &[]).await;
-    let mut target = connect(target_port, target_cfg.clone()).await;
-    let mut target_events = connect(target_port, target_cfg).await;
-    ok(
-        &mut target_events,
-        1,
-        "events.subscribe",
-        json!({ "eventTypes": ["agent:stream:end"] }),
-    )
-    .await;
-    let backend = ok(&mut target, 1, "remoteMachines.backendInfo", json!({})).await;
-    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    let mut target = connect(target_port, target_cfg).await;
     let node_dir = scratch.path().join("node-0");
-    std::fs::create_dir_all(&node_dir).unwrap();
-    let machine = start_machine(&node_dir, &backend_id).await;
-    ok(
-        &mut target,
-        2,
-        "remoteMachines.add",
-        add_params(&machine, "Machine A"),
-    )
-    .await;
+    let machine = add_machine(&mut target, &node_dir).await;
     let mut id = 10;
-    let deadline = tokio::time::Instant::now() + wait();
-    loop {
-        id += 1;
-        let listed = ok(&mut target, id, "remoteMachines.list", json!({})).await;
-        let offers_mock = listed["machines"][0]["capabilities"]["providers"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["id"] == "mock"));
-        if offers_mock {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the machine never reported its providers: {listed}"
-        );
-        // timing-guard: poll while the machine reports its providers (no event exposes it)
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 
     transfer(&mut source, &mut source_events, &mut target, &ws_id).await;
 
@@ -195,15 +195,118 @@ async fn a_transferred_workspace_gets_a_home_and_its_agents_a_runner() {
     assert_eq!(home["nodeId"], machine.daemon_id.as_str(), "{home}");
     assert_eq!(agent["nodeId"], machine.daemon_id.as_str(), "{agent}");
 
-    // A message runs on the machine.
+    // A message runs on the machine. The launch on the machine can end a
+    // turn too, so wait for this message's own reply, not the next stream end.
     id += 1;
-    let reply = turn(
+    answered(&mut target, (&ws_id, &agent_id), "hello after the move", id).await;
+}
+
+/// Send `content` and wait for the agent's reply echoing it.
+async fn answered(
+    target: &mut common::TlsWs,
+    (ws_id, agent_id): (&str, &str),
+    content: &str,
+    id: i64,
+) {
+    ok(
+        target,
+        id,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": content }),
+    )
+    .await;
+    let reply = reply_containing(target, (ws_id, agent_id), content, id + 1).await;
+    assert!(reply.contains("echo: "), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transferred_agent_with_no_runner_is_placed_at_its_next_message() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping transfer-to-orchestrator e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-orch-xfer-late-");
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "--quiet"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "--quiet", "-m", "base"]);
+
+    let source_dir = scratch.path().join("source");
+    let (_source, source_port, source_cfg, ws_id) = start_backend(&source_dir, &repo).await;
+    let mut source = connect(source_port, source_cfg.clone()).await;
+    let mut source_events = connect(source_port, source_cfg).await;
+    let created = ok(
+        &mut source,
+        1,
+        "agent.create",
+        json!({ "workspaceId": ws_id, "name": "Moved", "model": "default", "provider": "mock" }),
+    )
+    .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+
+    // An orchestrator with no machine yet.
+    let target_dir = scratch.path().join("target");
+    std::fs::create_dir_all(target_dir.join("workspaces")).unwrap();
+    orchestrator_config(&target_dir);
+    let (_target, target_port, target_cfg) = serve_backend(&target_dir, &[]).await;
+    let mut target = connect(target_port, target_cfg).await;
+
+    transfer(&mut source, &mut source_events, &mut target, &ws_id).await;
+
+    // No runner: the agent says why and stays unplaced.
+    let mut id = 10;
+    let deadline = tokio::time::Instant::now() + wait();
+    let agent = loop {
+        id += 1;
+        let agent = ok(
+            &mut target,
+            id,
+            "agent.get",
+            json!({ "workspaceId": ws_id, "agentId": agent_id }),
+        )
+        .await;
+        if agent["agent"]["metadata"]["attentionRequestKind"] == "blocker" {
+            break agent["agent"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the agent never said it has no runner: {agent}"
+        );
+        // timing-guard: poll while the import tries to place the agent in the background
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(agent["nodeId"].is_null(), "{agent}");
+
+    // A machine joins; the next message places the agent and runs there.
+    let node_dir = scratch.path().join("node-0");
+    let machine = add_machine(&mut target, &node_dir).await;
+    id += 1;
+    answered(
         &mut target,
-        &mut target_events,
         (&ws_id, &agent_id),
-        "hello after the move",
+        "hello once a machine joined",
         id,
     )
     .await;
-    assert!(!reply.is_empty(), "the agent answered from the machine");
+    id += 1;
+    let agent = ok(
+        &mut target,
+        id,
+        "agent.get",
+        json!({ "workspaceId": ws_id, "agentId": agent_id }),
+    )
+    .await;
+    assert_eq!(
+        agent["agent"]["nodeId"],
+        machine.daemon_id.as_str(),
+        "{agent}"
+    );
+    assert!(
+        agent["agent"]["metadata"]["attentionRequestKind"].is_null(),
+        "{agent}"
+    );
 }

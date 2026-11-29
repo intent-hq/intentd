@@ -51509,3 +51509,40 @@ async fn agent_list_pages_walk_every_row_once() {
         .expect_err("bad token");
     assert!(matches!(err, Error::InvalidParams(_)), "{err:?}");
 }
+
+/// A regular daemon retries an import placement the background walk never
+/// finished: the next message walks the machine list and clears the mark,
+/// instead of returning early and leaving it stranded.
+#[tokio::test]
+async fn a_regular_daemon_retries_a_stranded_import_placement() {
+    use intent_core::remote_launch::IMPORT_PLACEMENT_PENDING_METADATA_KEY;
+    let (_t, svc, ws) = setup().await;
+    let id = create_agent(&svc, &ws, "Transferred").await;
+    svc.store()
+        .set_agent_session_metadata_key(
+            &ws,
+            &id,
+            IMPORT_PLACEMENT_PENDING_METADATA_KEY,
+            "1",
+            Some(None),
+            None,
+        )
+        .await
+        .expect("mark the agent");
+    assert!(svc.may_spawn_provider_locally());
+
+    svc.refuse_local_agent_in_orchestrator_mode(&id, "agent.sendMessage")
+        .await
+        .expect("a regular daemon admits the agent");
+
+    let session = svc
+        .store()
+        .get_agent_session_summary(&id)
+        .await
+        .expect("session");
+    assert!(
+        !crate::import_placement::placement_pending(session.metadata.as_ref()),
+        "the next message placed the agent: {:?}",
+        session.metadata
+    );
+}
