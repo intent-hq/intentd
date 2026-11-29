@@ -709,6 +709,20 @@ async fn agent_spawn_exhaustion_terminal_failure_over_wss() {
                     Some(agent_id.as_str()),
                     "agent:failed carries the agent id"
                 );
+                let error = frame["params"]["event"]["data"]["error"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(
+                    error
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.starts_with("Mock (E2E) took too long to start.")),
+                    "a startup timeout leads with plain advice, got: {error}"
+                );
+                assert!(
+                    error.contains("\n\nTechnical details: "),
+                    "the original error stays last for diagnosis, got: {error}"
+                );
                 saw_failed = true;
             }
             Some("agent:stream:end") => {
@@ -886,6 +900,13 @@ async fn agent_retry_rpc_recovery_path_over_wss() {
             || stop_reason.contains("handshake failed")
             || stop_reason.contains("agent stdout closed"),
         "stopReason persisted and describes the spawn exhaustion, got: {stop_reason}"
+    );
+    assert!(
+        stop_reason
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("Mock (E2E) stopped while starting.")),
+        "an agent that exits before answering leads with plain advice, got: {stop_reason}"
     );
 
     // Reset the attempt counter so the next spawn (from agent.retry) will succeed

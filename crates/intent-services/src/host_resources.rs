@@ -92,37 +92,56 @@ pub fn sample_host() -> Option<HostResources> {
 const LOW_MEMORY_DIVISOR: u64 = 10;
 const LOW_MEMORY_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Advice to add to an agent startup failure when this host is low on
-/// memory: a starved host can stall an adapter past its startup timeout,
-/// and the bare timeout reads as an Intent fault (intent-hq/intent#9062).
-#[must_use]
-pub fn low_memory_startup_advice() -> Option<String> {
-    let host = sample_host()?;
-    let free = host
-        .memory_total_bytes
-        .saturating_sub(host.memory_used_bytes);
-    low_memory_advice(free, host.memory_total_bytes)
+/// This host's memory when it is low: a starved host can stall an agent
+/// past its startup timeout, and the bare timeout reads as an Intent fault
+/// (intent-hq/intent#9062).
+#[derive(Debug, Clone, Copy)]
+pub struct LowMemory {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
 }
 
-fn low_memory_advice(free: u64, total: u64) -> Option<String> {
-    let threshold = (total / LOW_MEMORY_DIVISOR).min(LOW_MEMORY_CAP_BYTES);
-    if total == 0 || free >= threshold {
-        return None;
+impl LowMemory {
+    /// The host's memory now, when it is low.
+    #[must_use]
+    pub fn sample() -> Option<Self> {
+        let host = sample_host()?;
+        Self::from_counts(
+            host.memory_total_bytes
+                .saturating_sub(host.memory_used_bytes),
+            host.memory_total_bytes,
+        )
     }
-    let monitor = if cfg!(target_os = "macos") {
+
+    fn from_counts(free_bytes: u64, total_bytes: u64) -> Option<Self> {
+        let threshold = (total_bytes / LOW_MEMORY_DIVISOR).min(LOW_MEMORY_CAP_BYTES);
+        (total_bytes > 0 && free_bytes < threshold).then_some(Self {
+            free_bytes,
+            total_bytes,
+        })
+    }
+
+    /// "0.9 GB of 16.0 GB free".
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "{} GB of {} GB free",
+            gigabytes(self.free_bytes),
+            gigabytes(self.total_bytes)
+        )
+    }
+}
+
+/// The platform's memory monitor, for advice text.
+#[must_use]
+pub fn memory_monitor_name() -> &'static str {
+    if cfg!(target_os = "macos") {
         "Activity Monitor"
     } else if cfg!(windows) {
         "Task Manager"
     } else {
-        "a system monitor such as `top`"
-    };
-    Some(format!(
-        "This computer is low on memory ({} GB of {} GB free), which can make agents too slow \
-         to start. Check {monitor} for apps using the most memory, close what you do not need, \
-         then try again.",
-        gigabytes(free),
-        gigabytes(total),
-    ))
+        "a system monitor such as top"
+    }
 }
 
 /// Bytes as gigabytes with one decimal.

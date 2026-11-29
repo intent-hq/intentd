@@ -1938,13 +1938,14 @@ failures share one row; it does not count attempts or prove that they belong to
 the same request. A historical row alone does not mean the agent is still failing;
 check the current status and latest response.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager.rs (with_low_memory_advice); packages/intentd/crates/intent-services/src/host_resources.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager.rs (friendly_startup_error); packages/intentd/crates/intent-services/src/host_resources.rs. -->
 
-When an agent on the daemon host fails to start because it timed out or exited
-before answering, and that computer is low on memory, **Details** adds how much
-memory is free and suggests closing apps that use the most memory. Another app
-using most of the memory can make every agent slow to start, so check the
-system's memory monitor before treating the timeout as an Intent fault.
+When an agent fails to start after its retries, because it took too long or stopped
+before answering, the card names the provider and what happened, and **Details**
+gives the next step and then the technical error. For an agent on the daemon host,
+when that computer is low on memory, the card shows how much is free and **Details**
+suggests closing apps that use the most memory: another app using most of the memory
+can make every agent slow to start. Older versions show only the technical error.
 
 <!-- Sources: packages/intentd/crates/intent-services/src/agent_ops.rs (agent_resolve_blocker_op, clear_daemon_stall_blocker_after_success); packages/cloudlands-fe/src/shared/utils/agent-attention.ts. -->
 
