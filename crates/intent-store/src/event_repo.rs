@@ -137,6 +137,76 @@ impl CommittedEvents for NoHandOff {
     fn committed(&self, _events: &[(Event, EventSeq)]) {}
 }
 
+/// The events a store write appends in its own transaction, built from the
+/// write's outcome: the `*_with_events` twin of a write takes one, so the
+/// events commit with the row they announce or not at all (monorepo
+/// `docs/ARCHITECTURE.md`, gate family "Write, then publish in order").
+/// Then the event log's seq order is the rows' commit order across every
+/// process of the tenant.
+///
+/// [`Self::new`]'s `build` runs inside the transaction once the write has
+/// its outcome: it must not wait or touch the store, and an error rolls the
+/// write back. An empty list appends nothing. Once committed, the appended
+/// events go to `after_commit`, in seq order, after the store has updated
+/// its own process-local state for the write (so a subscriber that reads
+/// the row on the event sees it).
+pub struct TxEvents<'a, T: ?Sized> {
+    build: &'a (dyn Fn(&T) -> Result<Vec<NewEvent>> + Send + Sync),
+    after_commit: std::sync::Arc<dyn CommittedEvents>,
+}
+
+impl<'a, T: ?Sized> TxEvents<'a, T> {
+    /// `build` maps the write's outcome to the events to append;
+    /// `after_commit` takes them once committed.
+    #[must_use]
+    pub fn new(
+        build: &'a (dyn Fn(&T) -> Result<Vec<NewEvent>> + Send + Sync),
+        after_commit: std::sync::Arc<dyn CommittedEvents>,
+    ) -> Self {
+        Self {
+            build,
+            after_commit,
+        }
+    }
+
+    /// The events to append for `outcome`.
+    pub(crate) fn build(&self, outcome: &T) -> Result<Vec<NewEvent>> {
+        (self.build)(outcome)
+    }
+
+    /// The hand-off for committed events, run after `local` (the store's
+    /// process-local update for the write).
+    pub(crate) fn after<L>(&self, local: L) -> std::sync::Arc<dyn CommittedEvents>
+    where
+        L: Fn() + Send + Sync + 'static,
+    {
+        std::sync::Arc::new(LocalThen {
+            local,
+            next: std::sync::Arc::clone(&self.after_commit),
+        })
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for TxEvents<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxEvents").finish_non_exhaustive()
+    }
+}
+
+/// A hand-off that first updates the store's process-local state for the
+/// write (a cache the event's readers consult), then hands the events on.
+struct LocalThen<L> {
+    local: L,
+    next: std::sync::Arc<dyn CommittedEvents>,
+}
+
+impl<L: Fn() + Send + Sync> CommittedEvents for LocalThen<L> {
+    fn committed(&self, events: &[(Event, EventSeq)]) {
+        (self.local)();
+        self.next.committed(events);
+    }
+}
+
 /// A `SQLite` write transaction (`BEGIN IMMEDIATE` on the sole write
 /// connection) that can append events, the `SQLite` twin of the Postgres
 /// `WriteTx` append. Finish it with [`Self::finish`]: it commits or rolls
@@ -171,8 +241,13 @@ pub(crate) struct TxPauses {
 impl SqliteEventTx {
     /// Take the write connection and open the transaction.
     pub(crate) async fn begin(store: &crate::SqliteStore) -> Result<Self> {
-        let conn = store
-            .write_pool()
+        Self::begin_on(store.write_pool()).await
+    }
+
+    /// [`Self::begin`] on the store's write pool `pool`, for a write that
+    /// holds only the pool (inside a busy retry).
+    pub(crate) async fn begin_on(pool: &crate::StorePool) -> Result<Self> {
+        let conn = pool
             .acquire()
             .await
             .map_err(|e| Error::Internal(format!("acquire connection failed: {e}")))?;
@@ -252,6 +327,53 @@ impl SqliteEventTx {
             .await
             .map_err(|join| Error::Internal(format!("commit task failed: {join}")))??;
         Ok((value, appended))
+    }
+}
+
+impl SqliteEventTx {
+    /// Finish a write whose events, if any, `events` builds from its
+    /// outcome: on `Ok`, append them and commit; then run `local` (the
+    /// store's process-local update for the write) and hand the events off,
+    /// in that order and while the write connection is still held. With no
+    /// events (none given, or none built) `local` runs after the commit.
+    /// An `Err` body, or an error building or appending, rolls back: nothing
+    /// is handed off and `local` does not run.
+    pub(crate) async fn commit_with_events<T, L>(
+        mut self,
+        body: Result<T>,
+        events: Option<&TxEvents<'_, T>>,
+        local: L,
+    ) -> Result<T>
+    where
+        L: Fn() + Send + Sync + 'static,
+    {
+        let body = match (body, events) {
+            (Ok(outcome), Some(events)) => match self.append_built(&outcome, events).await {
+                Ok(()) => Ok(outcome),
+                Err(e) => Err(e),
+            },
+            (body, _) => body,
+        };
+        let local = std::sync::Arc::new(local);
+        let hand_off = match events {
+            Some(events) if !self.appended.is_empty() => {
+                let local = std::sync::Arc::clone(&local);
+                events.after(move || local())
+            }
+            _ => std::sync::Arc::new(NoHandOff),
+        };
+        let (outcome, appended) = self.finish(body, hand_off).await?;
+        if appended.is_empty() {
+            local();
+        }
+        Ok(outcome)
+    }
+
+    async fn append_built<T>(&mut self, outcome: &T, events: &TxEvents<'_, T>) -> Result<()> {
+        for event in events.build(outcome)? {
+            self.append_event(&event).await?;
+        }
+        Ok(())
     }
 }
 

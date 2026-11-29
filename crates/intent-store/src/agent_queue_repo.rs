@@ -383,6 +383,24 @@ impl Store {
         }
     }
 
+    /// The stored version of `agent_id`'s queue as this process last read or
+    /// wrote it, on a store other processes share (Postgres): it orders the
+    /// queue snapshots this and other processes publish
+    /// (`agent:queue:updated.data.queueVersion`). `0` before this process
+    /// has read the queue. `None` on `SQLite` (one process: the publish
+    /// order is the queue order).
+    #[must_use]
+    pub fn agent_queue_version(&self, agent_id: &AgentId) -> Option<u64> {
+        match &self.backend {
+            crate::Backend::Sqlite(_) => {
+                let _ = agent_id;
+                None
+            }
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(backend) => Some(backend.agent_queue_version(agent_id)),
+        }
+    }
+
     /// This process's queue order tag on a store other processes share
     /// (Postgres): a number below `1 << QUEUE_ORDER_TAG_BITS` no other
     /// live process of the tenant holds, for the low bits of the queue

@@ -13,21 +13,16 @@ use sqlx::{PgConnection, Row};
 
 use super::{PgStore, WriteTx};
 use crate::browser_tab_repo::{
-    new_tab, reject_foreign_host, reject_tombstone, reject_workspace_move, DisplayedOverlay,
-    StoredTab, COLUMNS,
+    moved_hosts, moved_ids, new_tab, reassigned, reject_foreign_host, reject_tombstone,
+    reject_workspace_move, DisplayedOverlay, StoredTab, COLUMNS,
 };
+use crate::event_repo::TxEvents;
 
 /// `SQLite` orders text by bytes.
 const ORDER: &str = "ORDER BY created_at COLLATE \"C\", tab_id COLLATE \"C\"";
 
 fn failed(what: &str) -> impl Fn(sqlx::Error) -> Error + '_ {
     move |e| Error::Internal(format!("{what} failed: {e}"))
-}
-
-async fn commit(tx: WriteTx, what: &str) -> Result<()> {
-    tx.commit()
-        .await
-        .map_err(|e| Error::Internal(format!("{what} commit failed: {e}")))
 }
 
 fn map_row(r: &PgRow, displayed: &DisplayedOverlay) -> Result<StoredTab> {
@@ -222,6 +217,7 @@ impl PgStore {
         &self,
         host: &ClientId,
         input: BrowserTabInput,
+        events: Option<&TxEvents<'_, BrowserTabUpsertOutcome>>,
     ) -> Result<BrowserTabUpsertOutcome> {
         let mut tx = self.begin_write().await?;
         let outcome = match self.fetch_stored_tab(&mut tx, &input.tab_id).await? {
@@ -249,10 +245,8 @@ impl PgStore {
                 }
             }
         };
-        commit(tx, "upsert browser tab").await?;
-        if !matches!(outcome, BrowserTabUpsertOutcome::Unchanged(_)) {
-            self.browser_tab_displayed.record(outcome.tab());
-        }
+        let local = self.browser_tab_displayed.after_upsert(Some(&outcome));
+        tx.commit_with_events(&outcome, events, local).await?;
         Ok(outcome)
     }
 
@@ -260,6 +254,7 @@ impl PgStore {
         &self,
         host: &ClientId,
         tab_id: &str,
+        events: Option<&TxEvents<'_, Option<BrowserTab>>>,
     ) -> Result<Option<BrowserTab>> {
         let mut tx = self.begin_write().await?;
         let Some(stored) = self.fetch_stored_tab(&mut tx, tab_id).await? else {
@@ -267,12 +262,19 @@ impl PgStore {
         };
         reject_foreign_host(&stored.tab, host)?;
         self.delete_tab_row(&mut tx, tab_id).await?;
-        commit(tx, "remove browser tab").await?;
-        self.browser_tab_displayed.forget(tab_id);
-        Ok((!stored.closed).then_some(stored.tab))
+        let removed = (!stored.closed).then_some(stored.tab);
+        let local = self
+            .browser_tab_displayed
+            .forgetting(vec![tab_id.to_owned()]);
+        tx.commit_with_events(&removed, events, local).await?;
+        Ok(removed)
     }
 
-    pub async fn close_browser_tab(&self, tab_id: &str) -> Result<Option<BrowserTab>> {
+    pub async fn close_browser_tab(
+        &self,
+        tab_id: &str,
+        events: Option<&TxEvents<'_, Option<BrowserTab>>>,
+    ) -> Result<Option<BrowserTab>> {
         let mut tx = self.begin_write().await?;
         let Some(StoredTab { tab, closed: false }) = self.fetch_stored_tab(&mut tx, tab_id).await?
         else {
@@ -285,9 +287,12 @@ impl PgStore {
             .execute(&mut *tx)
             .await
             .map_err(failed("close browser tab"))?;
-        commit(tx, "close browser tab").await?;
-        self.browser_tab_displayed.forget(tab_id);
-        Ok(Some(tab))
+        let closed = Some(tab);
+        let local = self
+            .browser_tab_displayed
+            .forgetting(vec![tab_id.to_owned()]);
+        tx.commit_with_events(&closed, events, local).await?;
+        Ok(closed)
     }
 
     pub async fn reassign_browser_tab_host(
@@ -295,61 +300,46 @@ impl PgStore {
         tab_id: &str,
         new_host: &ClientId,
         owner_agent_id: Option<&AgentId>,
+        events: Option<&TxEvents<'_, Option<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Option<(BrowserTab, serde_json::Value)>> {
-        let owner_agent_id = owner_agent_id.cloned();
         let mut tx = self.begin_write().await?;
         let Some(StoredTab { tab, closed: false }) = self.fetch_stored_tab(&mut tx, tab_id).await?
         else {
             return Ok(None);
         };
-        let mut changes = serde_json::Map::new();
-        let host_changes = tab.host_client_id != *new_host;
-        if tab.navigation_only && host_changes {
-            return Err(Error::InvalidParams(
-                "native browser tabs cannot move between clients".into(),
-            ));
-        }
-        if host_changes {
-            changes.insert(
-                "hostClientId".to_string(),
-                serde_json::Value::String(new_host.0.clone()),
-            );
-            if tab.displayed.is_some() {
-                changes.insert("displayed".to_string(), serde_json::Value::Null);
-            }
-        }
-        if owner_agent_id.is_some() && tab.owner_agent_id != owner_agent_id {
-            changes.insert(
-                "ownerAgentId".to_string(),
-                serde_json::json!(owner_agent_id),
-            );
-        }
-        if changes.is_empty() {
+        let Some((updated, changes)) = reassigned(tab, new_host, owner_agent_id.cloned())? else {
             return Ok(None);
-        }
-        let mut updated = tab;
-        updated.host_client_id = new_host.clone();
-        if host_changes {
-            updated.displayed = None;
-        }
-        if owner_agent_id.is_some() {
-            updated.owner_agent_id = owner_agent_id;
-        }
-        updated.updated_at = now_iso();
+        };
         self.rehome_tab(&mut tx, &updated).await?;
-        commit(tx, "reassign browser tab host").await?;
-        if host_changes {
-            self.browser_tab_displayed.forget(tab_id);
-        }
-        Ok(Some((updated, serde_json::Value::Object(changes))))
+        let moved = Some((updated, changes));
+        let local = self.browser_tab_displayed.forgetting(moved_hosts(&moved));
+        tx.commit_with_events(&moved, events, local).await?;
+        Ok(moved)
     }
 
     pub async fn reassign_claimed_browser_tabs(
         &self,
         id: &WorkspaceId,
         new_host: &ClientId,
+        require_pin: bool,
+        events: Option<&TxEvents<'_, Vec<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
         let mut tx = self.begin_write().await?;
+        if require_pin {
+            // Under the tenant writer lock: the pin as the last setter, in
+            // any process, committed it.
+            let pin: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT browser_client_id FROM workspace WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(self.tenant())
+            .bind(&id.0)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed("read browser client pin"))?;
+            if pin.flatten().as_deref() != Some(new_host.as_str()) {
+                return Ok(Vec::new());
+            }
+        }
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM browser_tab \
              WHERE tenant_id = $1 AND workspace_id = $2 AND closed_at IS NULL \
@@ -362,9 +352,8 @@ impl PgStore {
         .await
         .map_err(failed("list claimed browser tabs"))?;
         let moved = self.rehome_rows(&mut tx, &rows, new_host).await?;
-        commit(tx, "reassign claimed browser tabs").await?;
-        self.browser_tab_displayed
-            .forget_all(moved.iter().map(|(t, _)| t.tab_id.as_str()));
+        let local = self.browser_tab_displayed.forgetting(moved_ids(&moved));
+        tx.commit_with_events(&moved, events, local).await?;
         Ok(moved)
     }
 
@@ -373,6 +362,7 @@ impl PgStore {
         new_host: &ClientId,
         old_hosts: &[ClientId],
         still_movable: &(dyn Fn(&ClientId) -> bool + Send + Sync),
+        events: Option<&TxEvents<'_, Vec<(BrowserTab, serde_json::Value)>>>,
     ) -> Result<Vec<(BrowserTab, serde_json::Value)>> {
         if old_hosts.is_empty() {
             return Ok(Vec::new());
@@ -397,9 +387,8 @@ impl PgStore {
         .await
         .map_err(failed("list superseded browser tabs"))?;
         let moved = self.rehome_rows(&mut tx, &rows, new_host).await?;
-        commit(tx, "rehome superseded browser tabs").await?;
-        self.browser_tab_displayed
-            .forget_all(moved.iter().map(|(t, _)| t.tab_id.as_str()));
+        let local = self.browser_tab_displayed.forgetting(moved_ids(&moved));
+        tx.commit_with_events(&moved, events, local).await?;
         Ok(moved)
     }
 
@@ -407,6 +396,7 @@ impl PgStore {
         &self,
         host: &ClientId,
         snapshot: Vec<BrowserTabInput>,
+        events: Option<&TxEvents<'_, BrowserTabSyncResult>>,
     ) -> Result<BrowserTabSyncResult> {
         let mut tx = self.begin_write().await?;
         let mut result = BrowserTabSyncResult::default();
@@ -458,17 +448,10 @@ impl PgStore {
                 result.closed.push(stored.tab);
             }
         }
-        commit(tx, "sync browser tabs").await?;
-        for tab in result
-            .opened
-            .iter()
-            .chain(result.updated.iter().map(|(t, _)| t))
-        {
-            self.browser_tab_displayed.record(tab);
-        }
-        for tab_id in &purged {
-            self.browser_tab_displayed.forget(tab_id);
-        }
+        let done = (result, purged);
+        let local = self.browser_tab_displayed.after_sync(Some(&done));
+        let (result, _) = done;
+        tx.commit_with_events(&result, events, local).await?;
         Ok(result)
     }
 }
