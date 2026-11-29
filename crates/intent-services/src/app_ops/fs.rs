@@ -251,6 +251,11 @@ impl FsCtx<'_> {
 
 /// `lstat` of a resolved path through its anchored parent.
 fn lstat(p: &Path) -> Result<nix::sys::stat::FileStat, Error> {
+    if p.parent().is_none() {
+        // `/` (a granted root) has no parent: stat its own handle.
+        let fd = at::open_dir(p).map_err(|e| io_error(&e))?;
+        return nix::sys::stat::fstat(&fd).map_err(|e| io_error(&std::io::Error::from(e)));
+    }
     let (dir, name) = at::parent(p).map_err(|e| io_error(&e))?;
     at::lstat_in(&dir, name).map_err(|e| io_error(&e))
 }
@@ -784,5 +789,22 @@ mod tests {
             .unwrap()["deleted"],
             true
         );
+    }
+
+    #[test]
+    fn the_filesystem_root_can_be_stat_and_listed() {
+        let policy = PathPolicy::new(&[], None);
+        let roots = vec![Root {
+            path: PathBuf::from("/"),
+            access: Access::Read,
+        }];
+        let ctx = FsCtx {
+            policy: &policy,
+            roots: &roots,
+        };
+        let st = stat(&ctx, &p(json!({ "path": "/" }))).unwrap();
+        assert_eq!(st["type"], "directory");
+        let l = list(&ctx, &p(json!({ "path": "/", "limit": 1000 }))).unwrap();
+        assert!(!l["entries"].as_array().unwrap().is_empty());
     }
 }
