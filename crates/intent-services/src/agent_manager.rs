@@ -9310,11 +9310,9 @@ impl AgentManager {
     ) {
         let gate = self.services.attention_mutation_gates.for_agent(agent_id);
         let _guard = gate.lock().await;
-        let ts = now_iso();
         match self
             .services
-            .store
-            .clear_attention_request(workspace_id, agent_id, &ts)
+            .clear_attention_request_announced(workspace_id, agent_id)
             .await
         {
             Ok(true) => {
@@ -9322,14 +9320,6 @@ impl AgentManager {
                 // surfacing outright — the turn-end flush must not resurrect
                 // a request the user's own delivery just dismissed.
                 self.services.take_deferred_attention(agent_id);
-                self.services
-                    .publish_agent_mutation_event(
-                        workspace_id,
-                        agent_id,
-                        intent_core::events::AGENT_UPDATED,
-                        json!({ "agentId": agent_id.0, "attentionRequestCleared": true }),
-                    )
-                    .await;
                 // Retiring the request can retire the workspace's
                 // needs_attention displayStatus (§6.5 step 0):
                 // recompute-and-compare.

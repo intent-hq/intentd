@@ -301,7 +301,7 @@ impl EventBus {
     /// # Errors
     ///
     /// `Error::InvalidParams` for an event `publish` routes specially
-    /// ([`publish_routes_specially`]), which must keep going through it;
+    /// ([`EventBus::routes_specially`]), which must keep going through it;
     /// `Error::Internal` after [`Self::shutdown`], as `publish`.
     ///
     /// # Panics
@@ -313,15 +313,49 @@ impl EventBus {
                 ev.event_type
             )));
         }
-        // The same admission as `publish`: after `shutdown` no new durable
-        // publication is admitted.
+        Ok(self.append_stamp().await?.stamped(ev.clone()))
+    }
+
+    /// The attribution [`Self::publish`] would give this caller's events,
+    /// resolved once (it may read the store), for a write that builds its
+    /// events inside its transaction and stamps them there without waiting
+    /// ([`AppendStamp::appendable`]).
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` after [`Self::shutdown`], as `publish`: no new
+    /// durable publication is admitted.
+    ///
+    /// # Panics
+    /// Panics if the writer admission mutex is poisoned.
+    pub async fn append_stamp(&self) -> Result<AppendStamp> {
         if self.writer_tx.lock().unwrap().is_none() {
             return Err(Error::Internal("event writer task closed".to_string()));
         }
-        Ok(self
-            .attribute_to_caller(ev)
-            .await
-            .unwrap_or_else(|| ev.clone()))
+        let principal = match crate::principal_ops::attributed_caller_id() {
+            Some(principal_id) => {
+                let name = self
+                    .attribution_name(&principal_id)
+                    .await
+                    .unwrap_or_else(|| principal_id.0.clone());
+                Some(EventActor {
+                    actor_type: ActorType::User,
+                    id: Some(principal_id.0),
+                    name: Some(name),
+                    ..Default::default()
+                })
+            }
+            None => None,
+        };
+        Ok(AppendStamp { principal })
+    }
+
+    /// Whether [`Self::publish`] does more for `ev` than persist and
+    /// broadcast it, so it cannot be appended in a domain transaction: see
+    /// [`publish_routes_specially`].
+    #[must_use]
+    pub fn routes_specially(ev: &NewEvent) -> bool {
+        publish_routes_specially(ev)
     }
 
     async fn publish_raw(&self, ev: &NewEvent) -> Result<Event> {
@@ -537,6 +571,41 @@ impl EventBus {
             }
             Ok(())
         })
+    }
+}
+
+/// The caller attribution [`EventBus::publish`] stamps on events, resolved
+/// once before a write transaction ([`EventBus::append_stamp`]) and applied
+/// inside it without waiting.
+#[derive(Debug, Clone)]
+pub struct AppendStamp {
+    /// The bound wire principal's actor; `None` when the caller has none.
+    principal: Option<EventActor>,
+}
+
+impl AppendStamp {
+    /// `ev` with this caller's attribution, as `publish` would persist it:
+    /// an agent's event keeps its actor.
+    #[must_use]
+    pub fn stamped(&self, mut ev: NewEvent) -> NewEvent {
+        if let Some(actor) = &self.principal {
+            if ev.actor.actor_type != ActorType::Agent {
+                ev.actor = actor.clone();
+            }
+        }
+        ev
+    }
+
+    /// The events of `events` a transaction may append, stamped; the ones
+    /// `publish` routes specially ([`EventBus::routes_specially`]) are left
+    /// out, for the caller to publish after the commit.
+    #[must_use]
+    pub fn appendable(&self, events: Vec<NewEvent>) -> Vec<NewEvent> {
+        events
+            .into_iter()
+            .filter(|ev| !publish_routes_specially(ev))
+            .map(|ev| self.stamped(ev))
+            .collect()
     }
 }
 

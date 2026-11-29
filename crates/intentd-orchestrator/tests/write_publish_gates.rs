@@ -176,14 +176,18 @@ async fn the_last_tab_event_in_seq_order_is_the_committed_tab() {
     let ws = seed_workspace(&store_a).await;
     let host = seed_client(&store_a, "desktop-host").await;
     let park = PausePoint::new("browser_tab_upsert");
-    let a = process(store_a.clone()).with_write_step_park_for_test("browser_tab_upsert", park.clone());
+    let a =
+        process(store_a.clone()).with_write_step_park_for_test("browser_tab_upsert", park.clone());
     let b = process(store_b.clone());
 
     let (opened, updated) = interleave(
         &park,
         {
             let host = host.clone();
-            async move { a.browser_upsert_tab(host, tab_input("t1", "https://u1", None)).await }
+            async move {
+                a.browser_upsert_tab(host, tab_input("t1", "https://u1", None))
+                    .await
+            }
         },
         b.browser_upsert_tab(host.clone(), tab_input("t1", "https://u2", None)),
     )
@@ -204,7 +208,9 @@ async fn the_last_tab_event_in_seq_order_is_the_committed_tab() {
         .into_iter()
         .map(|(event, seq)| (seq, serde_json::to_value(event).unwrap()))
         .filter(|(_, e)| {
-            e["type"].as_str().is_some_and(|t| t.starts_with("browser:tab-"))
+            e["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("browser:tab-"))
                 && e["workspaceId"] == ws.as_str()
                 && e["data"]["tab"]["tabId"] == "t1"
         })
@@ -229,11 +235,15 @@ async fn claimed_tabs_follow_the_committed_pin_across_processes() {
     let x = seed_client(&store_a, "desktop-x").await;
     let y = seed_client(&store_a, "desktop-y").await;
     let park = PausePoint::new("browser_pin_migrate");
-    let a = process(store_a.clone()).with_write_step_park_for_test("browser_pin_migrate", park.clone());
+    let a =
+        process(store_a.clone()).with_write_step_park_for_test("browser_pin_migrate", park.clone());
     let b = process(store_b.clone());
     with_caller(
         Caller::Daemon,
-        b.browser_upsert_tab(first, tab_input("t-claimed", "https://claimed", Some(&agent))),
+        b.browser_upsert_tab(
+            first,
+            tab_input("t-claimed", "https://claimed", Some(&agent)),
+        ),
     )
     .await
     .expect("a claimed tab on the first host");
@@ -299,7 +309,10 @@ async fn the_last_marker_event_in_seq_order_is_the_committed_marker() {
         &park,
         {
             let (ws, agent, id) = (ws.clone(), agent.clone(), question.id.clone());
-            async move { a.record_pending_questions_marker_for_test(&ws, &agent, &id).await }
+            async move {
+                a.record_pending_questions_marker_for_test(&ws, &agent, &id)
+                    .await
+            }
         },
         b.clear_pending_questions_marker_for_test(&ws, &agent, None),
     )
@@ -308,10 +321,16 @@ async fn the_last_marker_event_in_seq_order_is_the_committed_marker() {
     assert!(cleared, "B cleared it");
 
     let session = store_b.get_agent_session_summary(&agent).await.unwrap();
-    assert_eq!(session.pending_questions_message_id(), None, "B's clear committed last");
+    assert_eq!(
+        session.pending_questions_message_id(),
+        None,
+        "B's clear committed last"
+    );
     let updates = agent_updates(&store_b, &agent, "pendingQuestionsMessageId").await;
     assert_eq!(
-        updates.last().map(|e| &e["data"]["pendingQuestionsMessageId"]),
+        updates
+            .last()
+            .map(|e| &e["data"]["pendingQuestionsMessageId"]),
         Some(&json!("")),
         "the last marker event is the clear: {updates:#?}"
     );
@@ -362,7 +381,11 @@ async fn proposals_recorded_by_two_processes_are_both_kept() {
         .map(|p| p["proposalId"].as_str().unwrap())
         .collect();
     listed.sort_unstable();
-    assert_eq!(listed, ["p-a", "p-b"], "the last list event lists both: {updates:#?}");
+    assert_eq!(
+        listed,
+        ["p-a", "p-b"],
+        "the last list event lists both: {updates:#?}"
+    );
 }
 
 /// A1: A raises a blocker and is held after its write, before surfacing it;
@@ -391,10 +414,17 @@ async fn the_last_attention_event_in_seq_order_is_the_committed_request() {
     )
     .await;
     raised.expect("A raised the blocker");
-    assert_eq!(resolved.expect("B resolved")["resolved"], true, "B cleared it");
+    assert_eq!(
+        resolved.expect("B resolved")["resolved"],
+        true,
+        "B cleared it"
+    );
 
     let session = store_b.get_agent_session_summary(&agent).await.unwrap();
-    assert_eq!(session.attention_request_kind, None, "B's clear committed last");
+    assert_eq!(
+        session.attention_request_kind, None,
+        "B's clear committed last"
+    );
     let updates: Vec<Value> = events_of(&store_b, AGENT_UPDATED)
         .await
         .into_iter()
@@ -405,7 +435,9 @@ async fn the_last_attention_event_in_seq_order_is_the_committed_request() {
         })
         .collect();
     assert_eq!(
-        updates.last().map(|e| &e["data"]["attentionRequestCleared"]),
+        updates
+            .last()
+            .map(|e| &e["data"]["attentionRequestCleared"]),
         Some(&json!(true)),
         "the last attention event is the clear: {updates:#?}"
     );
@@ -424,8 +456,24 @@ async fn every_queue_snapshot_carries_its_queue_version() {
     let park = PausePoint::new("queue_publish");
     let a = process(store_a.clone()).with_write_step_park_for_test("queue_publish", park.clone());
     let b = process(store_b.clone());
-    let _ = a.enqueue_message_for_test(&agent, "from-a".into(), None, None, None, false, MessageOrigin::User);
-    let _ = b.enqueue_message_for_test(&agent, "from-b".into(), None, None, None, false, MessageOrigin::User);
+    let _ = a.enqueue_message_for_test(
+        &agent,
+        "from-a".into(),
+        None,
+        None,
+        None,
+        false,
+        MessageOrigin::User,
+    );
+    let _ = b.enqueue_message_for_test(
+        &agent,
+        "from-b".into(),
+        None,
+        None,
+        None,
+        false,
+        MessageOrigin::User,
+    );
 
     let ((), ()) = interleave(
         &park,
@@ -438,7 +486,11 @@ async fn every_queue_snapshot_carries_its_queue_version() {
     .await;
 
     let snapshots = events_of(&store_b, AGENT_QUEUE_UPDATED).await;
-    assert_eq!(snapshots.len(), 2, "one snapshot per publish: {snapshots:#?}");
+    assert_eq!(
+        snapshots.len(),
+        2,
+        "one snapshot per publish: {snapshots:#?}"
+    );
     let versions: Vec<Option<u64>> = snapshots
         .iter()
         .map(|e| e["data"]["queueVersion"].as_u64())
@@ -458,5 +510,9 @@ async fn every_queue_snapshot_carries_its_queue_version() {
         .map(|entry| entry["content"].as_str().unwrap())
         .collect();
     shown.sort_unstable();
-    assert_eq!(shown, ["from-a", "from-b"], "the newest version shows the stored queue");
+    assert_eq!(
+        shown,
+        ["from-a", "from-b"],
+        "the newest version shows the stored queue"
+    );
 }

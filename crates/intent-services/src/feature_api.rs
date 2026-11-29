@@ -325,6 +325,14 @@ impl Services {
         &self.desktop
     }
 
+    /// A shared handle on the desktop runtime, for an after-commit hand-off
+    /// that bumps a workspace's desktop assignment ([`crate::tx_events`]).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn feature_desktop_handle(&self) -> Arc<crate::desktop::Runtime> {
+        Arc::clone(&self.desktop)
+    }
+
     /// The reverse dispatcher to connected clients, when one is attached.
     #[doc(hidden)]
     #[must_use]

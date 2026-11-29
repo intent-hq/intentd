@@ -152,6 +152,7 @@ mod installed_cli;
 mod pending_delete_sweep;
 pub mod self_fence;
 pub mod settings_store_follower;
+pub mod tx_events;
 mod workspace_mutations;
 
 mod github_ops;
@@ -742,21 +743,26 @@ pub struct Services {
     /// publisher that paused (on the persist gate, on a store await) can
     /// never emit a snapshot older than a mutation that completed before it
     /// published — no pre-enqueue snapshot omitting a newer draining entry,
-    /// no old overlay copy arriving after the settled shrink.
+    /// no old overlay copy arriving after the settled shrink. This orders
+    /// one process's publishes; across processes each snapshot carries the
+    /// stored queue version it shows (`queueVersion`, Postgres).
     agent_queue_publish_gate: Arc<tokio::sync::Mutex<()>>,
     /// Serializes this process's `workspace.setBrowserClient` calls, so each
-    /// reply and claimed-tab migration follows its own pin in commit order.
-    /// The pin's `workspace:updated` delta commits with the pin
-    /// (`Store::set_workspace_browser_client_with_event`), which orders the
-    /// deltas across processes too.
+    /// reply follows its own pin in commit order. The pin's
+    /// `workspace:updated` delta commits with the pin
+    /// (`Store::set_workspace_browser_client_with_event`), and the claimed
+    /// tabs move only while the setter's pin is still the stored one, read
+    /// in the move's transaction (`Store::reassign_claimed_browser_tabs_to_pin`),
+    /// which orders both across processes too.
     browser_client_pin_gate: Arc<tokio::sync::Mutex<()>>,
     desktop: Arc<desktop::Runtime>,
-    /// Serializes each browser tab registry mutation (`browser.upsertTab` /
-    /// `removeTab` / `syncTabs`) together with the publication of its
-    /// `browser:tab-*` events. The store transaction alone orders the rows;
-    /// without this gate a `removeTab` could commit and publish `tab-closed`
-    /// between a `syncTabs` commit and that sync's per-row `tab-opened`,
-    /// leaving subscribers with a ghost tab the database no longer has.
+    /// Serializes this process's browser tab registry mutations
+    /// (`browser.upsertTab` / `removeTab` / `syncTabs`, claims, migrations),
+    /// so the checks each makes before its write see the previous one's
+    /// outcome. Each mutation's `browser:tab-*` events commit in its store
+    /// transaction ([`intent_store::TxEvents`]), which keeps the event log
+    /// in row order across processes: no `tab-closed` lands between a
+    /// `syncTabs` commit and that sync's `tab-opened`.
     browser_tab_gate: Arc<tokio::sync::Mutex<()>>,
     /// Per-target ordering of retirement cleanup and restore.
     agent_retirement_gates: agent_ops::AgentRetirementGates,
@@ -766,7 +772,11 @@ pub struct Services {
     /// aborts the entry's timer; rehydration re-arms timers for surviving
     /// holds. Shared across clones so the abort reaches the live task.
     hold_release_timers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
-    /// Per-agent ordering for pending-question marker writes plus their events.
+    /// Per-agent ordering of this process's pending-question, proposal and
+    /// secret-resolution metadata writes. Each write reads and writes the
+    /// session metadata with its `agent:updated` in one store transaction
+    /// (`Services::edit_agent_metadata_announced`), which keeps the writes
+    /// and their events in order across processes.
     pending_question_mutation_locks: agent_ops::PendingQuestionMutationLocks,
     /// Test-only deterministic park before a selected marker mutation.
     pending_marker_mutation_park: Option<Arc<PendingMarkerMutationPark>>,
@@ -1311,6 +1321,11 @@ pub struct Services {
     /// through the ordinary list/get reads). Shared across clones so the
     /// raising op and the turn worker observe the same map.
     deferred_attention: Arc<Mutex<HashMap<AgentId, Vec<DeferredAttention>>>>,
+    /// Per-agent ordering of this process's attention raises, clears and
+    /// deferred surfacings, with [`Self::deferred_attention`]. Across
+    /// processes, each clear appends its `agent:updated` in its store
+    /// transaction and a surfacing appends its own only while its request
+    /// is still the stored one (`Store::surface_attention_request`).
     attention_mutation_gates: agent_ops::AttentionMutationGates,
     /// Per-note debouncers for `attribute_lines` recomputes (PROTOCOL §5.2.1,
     /// FE parity with `LineAttributionService.scheduleComputation`). Every
@@ -1483,6 +1498,11 @@ pub struct Services {
     /// the executor link; unset reads every credential as disconnected.
     executor_liveness: Arc<OnceLock<Arc<dyn intent_core::machines::ExecutorLiveness>>>,
     human_instruction_authority: Arc<tokio::sync::RwLock<()>>,
+    /// Per-agent ordering of this process's discussion stop / retry
+    /// controls and their in-memory queue edits. Their `discussion:activity`
+    /// events are transient and carry the row's activity `version`, bumped
+    /// in the control's own transaction: clients merge by version, so they
+    /// need no cross-process order.
     discussion_control_gates: Arc<agent_ops::AgentGates>,
     #[cfg(test)]
     invite_create_commit_pause: Arc<member_removal::MutationBarrier>,

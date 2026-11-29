@@ -1082,42 +1082,32 @@ impl Services {
     ) {
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
-        let mut resolutions = match self.store.get_agent_session_summary(agent_id).await {
-            Ok(session) => session.secret_request_resolutions(),
-            Err(error) => {
-                tracing::warn!(agent = %agent_id, error = %error, "secret resolution: session read failed");
-                return;
+        // Read, update and write the map with its event in one store
+        // transaction: another process's resolution is never lost.
+        let record = |session: &intent_core::AgentSession| {
+            let mut resolutions = session.secret_request_resolutions();
+            resolutions.shift_remove(request_id);
+            resolutions.insert(request_id.to_owned(), json!(outcome.as_str()));
+            while resolutions.len() > MAX_SECRET_REQUEST_RESOLUTIONS {
+                let Some(oldest) = resolutions.keys().next().cloned() else {
+                    break;
+                };
+                resolutions.shift_remove(&oldest);
             }
+            Some((
+                vec![(
+                    intent_core::SECRET_REQUEST_RESOLUTIONS_KEY,
+                    Value::Object(resolutions.clone()),
+                )],
+                json!({ "secretRequestResolutions": resolutions }),
+            ))
         };
-        resolutions.shift_remove(request_id);
-        resolutions.insert(request_id.to_owned(), json!(outcome.as_str()));
-        while resolutions.len() > MAX_SECRET_REQUEST_RESOLUTIONS {
-            let Some(oldest) = resolutions.keys().next().cloned() else {
-                break;
-            };
-            resolutions.shift_remove(&oldest);
-        }
-        let written = self
-            .store
-            .set_agent_session_metadata_key_json(
-                workspace_id,
-                agent_id,
-                intent_core::SECRET_REQUEST_RESOLUTIONS_KEY,
-                &Value::Object(resolutions.clone()).to_string(),
-                &intent_core::now_iso(),
-            )
-            .await;
-        if let Err(error) = written {
+        if let Err(error) = self
+            .edit_agent_metadata_announced(workspace_id, agent_id, record)
+            .await
+        {
             tracing::warn!(agent = %agent_id, error = %error, "secret resolution: write failed");
-            return;
         }
-        self.publish_agent_mutation_event(
-            workspace_id,
-            agent_id,
-            intent_core::events::AGENT_UPDATED,
-            json!({ "agentId": agent_id.0, "secretRequestResolutions": resolutions }),
-        )
-        .await;
     }
 
     /// `secret.provide` for a remote agent (§5.56 remote agents): the value
