@@ -34,6 +34,7 @@ use crate::Services;
 const FETCH_MAX_IN_FLIGHT: usize = 4;
 const FETCH_PER_MINUTE: usize = 60;
 const EXEC_MAX_IN_FLIGHT: usize = 2;
+#[cfg(unix)]
 const FS_MAX_IN_FLIGHT: usize = 8;
 const MAX_PATH_GRANTS: usize = 64;
 const MAX_SECRET_REQUESTS: usize = 4;
@@ -736,6 +737,26 @@ impl Services {
         out
     }
 
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::unused_async,
+        reason = "the unix version awaits its blocking task"
+    )]
+    async fn app_fs(
+        &self,
+        app: &AppPrincipal,
+        _method: &str,
+        _params: &Map<String, Value>,
+    ) -> Result<Value> {
+        // No M3 on this platform: `intentAppsPrivileged` is not announced and
+        // level 3 is never approved.
+        let _view = self.session_view(app)?;
+        Err(Error::Internal(
+            "app.fs is not available on this platform".into(),
+        ))
+    }
+
+    #[cfg(unix)]
     async fn app_fs(
         &self,
         app: &AppPrincipal,
@@ -744,22 +765,9 @@ impl Services {
     ) -> Result<Value> {
         let view = self.session_view(app)?;
         let _slot = self.acquire_slot("fs", &app.app_id, FS_MAX_IN_FLIGHT, 100)?;
-        #[cfg(not(unix))]
-        {
-            // No M3 on this platform (`intentAppsPrivileged` is not
-            // announced and level 3 is never approved).
-            let _ = (view, method, params);
-            return Err(Error::Internal(
-                "app.fs is not available on this platform".into(),
-            ));
-        }
-        #[cfg(unix)]
         let policy = Arc::clone(&view.paths);
-        #[cfg(unix)]
         let method = method.to_owned();
-        #[cfg(unix)]
         let params = params.clone();
-        #[cfg(unix)]
         tokio::task::spawn_blocking(move || {
             let ctx = fs::FsCtx {
                 policy: &policy,
