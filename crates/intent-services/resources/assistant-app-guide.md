@@ -236,7 +236,8 @@ Older versions may differ.
 library, and say it is a Labs feature. An agent can build a small web app in a workspace
 and install it with `ws.appLibrary.install` (agents cannot approve or open apps). The user
 approves each version (bundle hash) in the app library; any change to the app's files
-needs a new approval. Full-access (level 3) apps can ask for network requests, commands,
+needs a new approval. Full-access (level 3) apps, which an intentd on Windows does not offer
+yet, can ask for network requests, commands,
 folders and secrets. Each comes from a list in the app's manifest, the user can narrow or
 decline each one in the approval dialog, and intentd enforces only what the user granted.
 Critical requests (any website, any command, a shell, the whole home folder, folders such as

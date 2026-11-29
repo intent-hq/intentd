@@ -40,6 +40,25 @@ pub const APP_LEVEL3_FEATURES: &[&str] = &[
     "secrets",
 ];
 
+/// The M3 features (§5.60 "Features", from `clipboardWrite` down): they
+/// need `intentAppsPrivileged: 1`.
+pub const APP_M3_FEATURES: &[&str] = &[
+    "clipboardRead",
+    "clipboardWrite",
+    "exec",
+    "fsRead",
+    "fsWrite",
+    "network",
+    "openExternal",
+    "secrets",
+    "tray",
+];
+
+/// Whether this build implements the M3 privileged capabilities and
+/// announces `intentAppsPrivileged: 1`. Unix only for now: Windows needs
+/// job-object process termination and handle-anchored file access first.
+pub const APPS_PRIVILEGED: bool = cfg!(unix);
+
 /// Feature names reserved for M2: `invalid-manifest` until a docs change
 /// defines them.
 pub const APP_RESERVED_FEATURES: &[&str] = &["agentTasks", "mcp", "workspaceRead"];

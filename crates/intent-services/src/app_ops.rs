@@ -22,6 +22,7 @@
 
 pub(crate) mod bundle;
 pub(crate) mod exec;
+#[cfg(unix)]
 pub(crate) mod fs;
 pub(crate) mod network;
 pub(crate) mod package;
@@ -586,6 +587,13 @@ fn host_blocked_paths(params: &Map<String, Value>) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+fn level_unavailable() -> Error {
+    app_refusal(
+        "level-unavailable",
+        "full access (level 3) is not available on this daemon",
+    )
+}
+
 fn app_not_found() -> Error {
     app_refusal("app-not-found", "app not found")
 }
@@ -919,6 +927,9 @@ impl Services {
         dry_run: bool,
     ) -> Result<Value> {
         let (bundle, manifest, signature) = read;
+        if manifest.level == 3 && !intent_core::apps::APPS_PRIVILEGED {
+            return Err(level_unavailable());
+        }
 
         let _library = self.apps.library.lock().await;
         let existing = self.load_app(&manifest.id).await?;
@@ -1053,11 +1064,15 @@ impl Services {
             .sessions()
             .end_app(&app_id, AppSessionEnd::Uninstalled);
         self.flush_app_notices();
+        // Delete the credential store items first: their names come from
+        // the index rows that `delete_app` removes.
+        if self.load_app(&app_id).await?.is_some() {
+            self.app_drop_secrets(&app_id, None).await;
+        }
         let removed = self.store.delete_app(&app_id).await?;
         if !removed {
             return Ok(json!({ "removed": false }));
         }
-        self.app_drop_secrets(&app_id, None).await;
         if bundle::is_app_id(&app_id) {
             let dir = self.apps.app_dir(&app_id);
             let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
@@ -1128,6 +1143,9 @@ impl Services {
         let mut record = self.load_app(&app_id).await?.ok_or_else(app_not_found)?;
         if bundle_hash != record.bundle_hash {
             return Err(hash_mismatch(&record.bundle_hash));
+        }
+        if level == 3 && !intent_core::apps::APPS_PRIVILEGED {
+            return Err(level_unavailable());
         }
         if level != u64::from(record.permissions.level) {
             return Err(app_invalid_params("level must equal permissions.level"));

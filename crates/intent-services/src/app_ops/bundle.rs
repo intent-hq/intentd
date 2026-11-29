@@ -608,6 +608,14 @@ pub(crate) fn parse_manifest(bundle: &Bundle) -> Result<Manifest, Error> {
                 let Some(name) = item.as_str() else {
                     return Err(invalid_manifest("a feature must be a string", &field));
                 };
+                if !intent_core::apps::APPS_PRIVILEGED
+                    && intent_core::apps::APP_M3_FEATURES.contains(&name)
+                {
+                    return Err(invalid_manifest(
+                        format!("feature {name:?} is not available on this daemon"),
+                        &field,
+                    ));
+                }
                 if APP_RESERVED_FEATURES.contains(&name) {
                     return Err(invalid_manifest(
                         format!("feature {name:?} is reserved"),
@@ -646,6 +654,12 @@ pub(crate) fn parse_manifest(bundle: &Bundle) -> Result<Manifest, Error> {
         }
     }
     features.sort();
+    if !intent_core::apps::APPS_PRIVILEGED && perms.contains_key("scopes") {
+        return Err(invalid_manifest(
+            "scopes are not available on this daemon",
+            "/permissions/scopes",
+        ));
+    }
     let scopes = super::scopes::parse_manifest_scopes(perms, level, &features)?;
     let window = match top.get("window") {
         None => WindowSpec {

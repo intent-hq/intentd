@@ -742,9 +742,22 @@ impl Services {
     ) -> Result<Value> {
         let view = self.session_view(app)?;
         let _slot = self.acquire_slot("fs", &app.app_id, FS_MAX_IN_FLIGHT, 100)?;
+        #[cfg(not(unix))]
+        {
+            // No M3 on this platform (`intentAppsPrivileged` is not
+            // announced and level 3 is never approved).
+            let _ = (view, method, params);
+            return Err(Error::Internal(
+                "app.fs is not available on this platform".into(),
+            ));
+        }
+        #[cfg(unix)]
         let policy = Arc::clone(&view.paths);
+        #[cfg(unix)]
         let method = method.to_owned();
+        #[cfg(unix)]
         let params = params.clone();
+        #[cfg(unix)]
         tokio::task::spawn_blocking(move || {
             let ctx = fs::FsCtx {
                 policy: &policy,

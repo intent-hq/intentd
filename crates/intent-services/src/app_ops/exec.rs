@@ -541,6 +541,8 @@ pub(crate) async fn run(
                 guard.signal(true);
                 let _ = child.wait().await;
             }
+            // The direct child is gone; the rest of its group goes too.
+            guard.signal(true);
             guard.pid = None;
             return Err(process_killed());
         }

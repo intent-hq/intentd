@@ -106,13 +106,16 @@ pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
             {
                 return is_blocked_v4(embedded_v4(v6));
             }
-            // NAT64: the well-known prefix 64:ff9b::/96 and the local-use
-            // 64:ff9b:1::/48 (RFC 8215) carry an IPv4 address in the low
-            // 32 bits.
-            if (seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0])
-                || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
-            {
+            // NAT64 well-known prefix 64:ff9b::/96: the IPv4 address is
+            // the low 32 bits (RFC 6052).
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 return is_blocked_v4(embedded_v4(v6));
+            }
+            // The local-use 64:ff9b:1::/48 (RFC 8215) leaves the embedded
+            // layout to the operator, so the target is unknown: blocked
+            // unless `allowPrivateNet` is granted.
+            if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
+                return true;
             }
             // 6to4 2002::/16: the IPv4 address is bits 16..48.
             if seg[0] == 0x2002 {
@@ -707,6 +710,7 @@ mod tests {
             "64:ff9b::7f00:1",
             "64:ff9b::a00:1",
             "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1::808:808",
             "2002:a00:1::",
             "2002:7f00:1::",
             "fec0::1",
@@ -720,7 +724,6 @@ mod tests {
             "2606:4700::1111",
             "::ffff:8.8.8.8",
             "64:ff9b::808:808",
-            "64:ff9b:1::808:808",
             "2002:808:808::",
         ] {
             assert!(!is_blocked_ip(a.parse().unwrap()), "{a} must be allowed");

@@ -189,6 +189,14 @@ impl PathPolicy {
         self.sensitive.iter().any(|s| p.starts_with(s))
     }
 
+    /// Whether `p` contains a sensitive path that `root` does not reach
+    /// (a recursive delete of `p` would remove it).
+    pub(crate) fn cuts_sensitive(&self, root: &Path, p: &Path) -> bool {
+        self.sensitive
+            .iter()
+            .any(|s| s.starts_with(p) && !root.starts_with(s))
+    }
+
     /// Whether `root` reaches `p` (which is inside it): no blocked subtree,
     /// and no sensitive subtree unless the root itself is at or inside it.
     pub(crate) fn root_reaches(&self, root: &Path, p: &Path) -> bool {

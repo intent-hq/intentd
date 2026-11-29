@@ -127,7 +127,9 @@ pub(crate) fn server_json(
     capabilities["intentAppPackages"] = json!(1);
     // Intent apps privileged capabilities (§5.60 M3): level 3 install and
     // approval, permission scopes, the M3 features, methods and events.
-    capabilities["intentAppsPrivileged"] = json!(1);
+    if intent_core::apps::APPS_PRIVILEGED {
+        capabilities["intentAppsPrivileged"] = json!(1);
+    }
     // agent.importableSessions.list / agent.importSession (§5.5).
     capabilities["sessionImport"] = json!(1);
     // Conversation goal (§5.5): the `goal` session field, `agent.setGoal`,

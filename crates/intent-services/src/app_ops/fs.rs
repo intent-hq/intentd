@@ -2,11 +2,14 @@
 //!
 //! Every `path` resolves through [`super::paths::resolve`] (`realpath`),
 //! must be inside a root of the needed access, and is never a blocked or
-//! (unless the root is at or inside it) sensitive path. Opens use
-//! `O_NOFOLLOW` on the resolved path, so a symlink swapped in after the
-//! check is refused, not followed. All work here is blocking: the caller
-//! runs it on a blocking thread.
+//! (unless the root is at or inside it) sensitive path. Every operation then
+//! runs on directory handles opened from `/` one component at a time with
+//! `O_NOFOLLOW` ([`at`]), so a symlink swapped into the path, at any depth,
+//! after the check is refused, never followed. Unix only: intentd does not
+//! announce the M3 capabilities on other platforms. All work here is
+//! blocking: the caller runs it on a blocking thread.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -28,43 +31,198 @@ fn io_error(e: &std::io::Error) -> Error {
         std::io::ErrorKind::NotFound => not_found(),
         std::io::ErrorKind::AlreadyExists => app_refusal("file-exists", "the path exists"),
         _ => {
-            #[cfg(unix)]
             if e.raw_os_error() == Some(libc::ELOOP) {
-                return app_invalid_params("the path is a symlink");
+                return app_invalid_params("a path component is a symlink");
             }
             app_invalid_params(format!("file system error: {e}"))
         }
     }
 }
 
-fn iso(t: std::io::Result<std::time::SystemTime>) -> Value {
-    t.ok().map_or(Value::Null, |t| {
-        let dt: chrono::DateTime<chrono::Utc> = t.into();
-        json!(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-    })
-}
+/// Anchored file system calls: every path is walked from `/` with
+/// `openat(O_NOFOLLOW)`, and the last step runs relative to its parent's
+/// handle.
+mod at {
+    use std::ffi::OsStr;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::{Component, Path};
 
-fn kind(ft: std::fs::FileType) -> &'static str {
-    if ft.is_symlink() {
-        "symlink"
-    } else if ft.is_dir() {
-        "directory"
-    } else if ft.is_file() {
-        "file"
-    } else {
-        "other"
+    use nix::dir::Dir;
+    use nix::fcntl::{openat, renameat, AtFlags, OFlag, AT_FDCWD};
+    use nix::sys::stat::{fstatat, mkdirat, FileStat, Mode, SFlag};
+    use nix::unistd::{unlinkat, UnlinkatFlags};
+
+    pub(super) type Io<T> = std::io::Result<T>;
+
+    fn io(e: nix::Error) -> std::io::Error {
+        std::io::Error::from(e)
+    }
+
+    const DIR_FLAGS: OFlag = OFlag::O_RDONLY
+        .union(OFlag::O_DIRECTORY)
+        .union(OFlag::O_NOFOLLOW)
+        .union(OFlag::O_CLOEXEC);
+
+    /// Open the directory `dir` (absolute) without following any symlink.
+    pub(super) fn open_dir(dir: &Path) -> Io<OwnedFd> {
+        let mut fd = openat(AT_FDCWD, "/", DIR_FLAGS, Mode::empty()).map_err(io)?;
+        for comp in dir.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    fd = openat(&fd, name, DIR_FLAGS, Mode::empty()).map_err(io)?;
+                }
+                _ => return Err(std::io::Error::other("the path is not canonical")),
+            }
+        }
+        Ok(fd)
+    }
+
+    /// The anchored parent handle and the last name of `path`.
+    pub(super) fn parent(path: &Path) -> Io<(OwnedFd, &OsStr)> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(std::io::Error::other("the path has no parent"));
+        };
+        Ok((open_dir(parent)?, name))
+    }
+
+    /// Open `name` in `dir` with `flags | O_NOFOLLOW | O_CLOEXEC`.
+    pub(super) fn open_in(
+        dir: &impl AsFd,
+        name: &OsStr,
+        flags: OFlag,
+        mode: u32,
+    ) -> Io<std::fs::File> {
+        let fd = openat(
+            dir,
+            name,
+            flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(mode.try_into().unwrap_or(0o600)),
+        )
+        .map_err(io)?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// `lstat` of `name` in `dir`.
+    pub(super) fn lstat_in(dir: &impl AsFd, name: &OsStr) -> Io<FileStat> {
+        fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(io)
+    }
+
+    pub(super) fn is_dir(st: &FileStat) -> bool {
+        SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR
+    }
+
+    pub(super) fn kind(st: &FileStat) -> &'static str {
+        let fmt = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+        if fmt == SFlag::S_IFLNK {
+            "symlink"
+        } else if fmt == SFlag::S_IFDIR {
+            "directory"
+        } else if fmt == SFlag::S_IFREG {
+            "file"
+        } else {
+            "other"
+        }
+    }
+
+    pub(super) fn mkdir_in(dir: &impl AsFd, name: &OsStr) -> Io<()> {
+        mkdirat(dir, name, Mode::from_bits_truncate(0o755)).map_err(io)
+    }
+
+    /// Create every missing directory of `path` (absolute, canonical up to
+    /// its existing part), anchored at each step.
+    pub(super) fn mkdir_all(path: &Path) -> Io<()> {
+        let mut fd = openat(AT_FDCWD, "/", DIR_FLAGS, Mode::empty()).map_err(io)?;
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    match mkdirat(&fd, name, Mode::from_bits_truncate(0o755)) {
+                        Ok(()) | Err(nix::Error::EEXIST) => {}
+                        Err(e) => return Err(io(e)),
+                    }
+                    fd = openat(&fd, name, DIR_FLAGS, Mode::empty()).map_err(io)?;
+                }
+                _ => return Err(std::io::Error::other("the path is not canonical")),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn unlink_in(dir: &impl AsFd, name: &OsStr, is_dir: bool) -> Io<()> {
+        let flag = if is_dir {
+            UnlinkatFlags::RemoveDir
+        } else {
+            UnlinkatFlags::NoRemoveDir
+        };
+        unlinkat(dir, name, flag).map_err(io)
+    }
+
+    pub(super) fn rename_in(dir: &impl AsFd, from: &OsStr, to: &OsStr) -> Io<()> {
+        renameat(dir, from, dir, to).map_err(io)
+    }
+
+    /// The entries of the directory open at `fd` (not `.` / `..`), with
+    /// their `lstat`.
+    pub(super) fn entries(fd: &OwnedFd) -> Io<Vec<(std::ffi::OsString, FileStat)>> {
+        let dup = fd.try_clone()?;
+        let mut d = Dir::from_fd(dup).map_err(io)?;
+        let mut out = Vec::new();
+        for entry in d.iter() {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let name = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name).to_os_string();
+            if let Ok(st) = lstat_in(fd, &name) {
+                out.push((name, st));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove the directory `name` in `dir` and everything under it, never
+    /// following a symlink (a link is removed, its target untouched).
+    pub(super) fn remove_tree_in(dir: &OwnedFd, name: &OsStr) -> Io<()> {
+        let sub = openat(dir, name, DIR_FLAGS, Mode::empty()).map_err(io)?;
+        for (child, st) in entries(&sub)? {
+            if is_dir(&st) {
+                remove_tree_in(&sub, &child)?;
+            } else {
+                unlink_in(&sub, &child, false)?;
+            }
+        }
+        unlink_in(dir, name, true)
     }
 }
 
-#[cfg(unix)]
-fn open_no_follow(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    opts.custom_flags(libc::O_NOFOLLOW)
+/// An ISO 8601 UTC time from `stat` seconds and nanoseconds.
+fn iso_ts(secs: i64, nsec: i64) -> Value {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, u32::try_from(nsec).unwrap_or(0))
+        .map_or(Value::Null, |t| {
+            json!(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        })
 }
 
-#[cfg(not(unix))]
-fn open_no_follow(opts: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
-    opts
+// The 64-bit Unix targets intentd ships for have 64-bit `time_t`, `long`
+// and `off_t`.
+fn mtime(st: &nix::sys::stat::FileStat) -> Value {
+    iso_ts(st.st_mtime, st.st_mtime_nsec)
+}
+
+fn size(st: &nix::sys::stat::FileStat) -> u64 {
+    u64::try_from(st.st_size).unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+fn ctime(st: &nix::sys::stat::FileStat) -> Value {
+    iso_ts(st.st_birthtime, st.st_birthtime_nsec)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ctime(_st: &nix::sys::stat::FileStat) -> Value {
+    Value::Null
 }
 
 fn path_str(p: &Path) -> String {
@@ -91,16 +249,24 @@ impl FsCtx<'_> {
     }
 }
 
+/// `lstat` of a resolved path through its anchored parent.
+fn lstat(p: &Path) -> Result<nix::sys::stat::FileStat, Error> {
+    let (dir, name) = at::parent(p).map_err(|e| io_error(&e))?;
+    at::lstat_in(&dir, name).map_err(|e| io_error(&e))
+}
+
 pub(crate) fn stat(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value, Error> {
     let p = req_path(params)?;
     ctx.check(&p, Access::Read)?;
-    let meta = std::fs::metadata(&p).map_err(|e| io_error(&e))?;
+    // The path is canonical, so a symlink here was swapped in after the
+    // check: report it as one, never follow it.
+    let st = lstat(&p)?;
     Ok(json!({
         "path": path_str(&p),
-        "type": kind(meta.file_type()),
-        "sizeBytes": meta.len(),
-        "modifiedAt": iso(meta.modified()),
-        "createdAt": iso(meta.created()),
+        "type": at::kind(&st),
+        "sizeBytes": size(&st),
+        "modifiedAt": mtime(&st),
+        "createdAt": ctime(&st),
     }))
 }
 
@@ -121,20 +287,18 @@ pub(crate) fn list(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
     let after = super::opt_str(params, "cursor")?
         .map(super::decode_cursor)
         .transpose()?;
-    let meta = std::fs::metadata(&p).map_err(|e| io_error(&e))?;
-    if !meta.is_dir() {
+    if !at::is_dir(&lstat(&p)?) {
         return Err(app_invalid_params("path is not a directory"));
     }
+    let fd = at::open_dir(&p).map_err(|e| io_error(&e))?;
     let mut entries: Vec<(String, Value)> = Vec::new();
-    for entry in std::fs::read_dir(&p).map_err(|e| io_error(&e))? {
-        let Ok(entry) = entry else { continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for (raw, st) in at::entries(&fd).map_err(|e| io_error(&e))? {
+        let name = raw.to_string_lossy().into_owned();
         if !include_hidden && name.starts_with('.') {
             continue;
         }
-        let child = p.join(entry.file_name());
         // Blocked and sensitive subtrees are cut out of a broader root.
-        if !ctx.policy.root_reaches(&root, &child) {
+        if !ctx.policy.root_reaches(&root, &p.join(&raw)) {
             continue;
         }
         if after
@@ -143,16 +307,13 @@ pub(crate) fn list(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
         {
             continue;
         }
-        let Ok(m) = std::fs::symlink_metadata(&child) else {
-            continue;
-        };
         entries.push((
             name.clone(),
             json!({
                 "name": name,
-                "type": kind(m.file_type()),
-                "sizeBytes": m.len(),
-                "modifiedAt": iso(m.modified()),
+                "type": at::kind(&st),
+                "sizeBytes": size(&st),
+                "modifiedAt": mtime(&st),
             }),
         ));
     }
@@ -180,9 +341,14 @@ pub(crate) fn read(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
     if !(1..=MAX_FS_BYTES as u64).contains(&length) {
         return Err(app_invalid_params("length must be 1–16777216"));
     }
-    let mut file = open_no_follow(std::fs::OpenOptions::new().read(true))
-        .open(&p)
-        .map_err(|e| io_error(&e))?;
+    let (dir, name) = at::parent(&p).map_err(|e| io_error(&e))?;
+    let mut file = at::open_in(
+        &dir,
+        name,
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NONBLOCK,
+        0,
+    )
+    .map_err(|e| io_error(&e))?;
     let meta = file.metadata().map_err(|e| io_error(&e))?;
     if !meta.is_file() {
         return Err(app_invalid_params("path is not a file"));
@@ -204,6 +370,7 @@ pub(crate) fn read(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value
 }
 
 pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value, Error> {
+    use nix::fcntl::OFlag;
     let p = req_path(params)?;
     ctx.check(&p, Access::Write)?;
     let content = match params.get("contentBase64") {
@@ -217,64 +384,74 @@ pub(crate) fn write(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
         return Err(app_invalid_params("content is larger than 16 MiB"));
     }
     let mode = super::opt_str(params, "mode")?.unwrap_or("overwrite");
+    if !matches!(mode, "overwrite" | "create" | "append") {
+        return Err(app_invalid_params(
+            "mode must be overwrite, create or append",
+        ));
+    }
     let create_parents = super::opt_bool(params, "createParents")?;
-    let parent = p
+    let parent_path = p
         .parent()
         .ok_or_else(|| app_invalid_params("path has no parent"))?
         .to_path_buf();
-    if !parent.is_dir() {
-        if !create_parents {
-            return Err(not_found());
+    let dir = match at::open_dir(&parent_path) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_parents => {
+            // Everything between the root and the file is inside the root
+            // (the path is), and each step is created anchored.
+            at::mkdir_all(&parent_path).map_err(|e| io_error(&e))?;
+            at::open_dir(&parent_path).map_err(|e| io_error(&e))?
         }
-        std::fs::create_dir_all(&parent).map_err(|e| io_error(&e))?;
-        // The created parents must still resolve inside the root.
-        let canon = std::fs::canonicalize(&parent).map_err(|e| io_error(&e))?;
-        ctx.check(
-            &canon.join(p.file_name().unwrap_or_default()),
-            Access::Write,
-        )?;
-    }
-    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+        Err(e) => return Err(io_error(&e)),
+    };
+    let name = p.file_name().unwrap_or_default();
+    if at::lstat_in(&dir, name).is_ok_and(|st| at::is_dir(&st)) {
         return Err(app_invalid_params("path is a directory"));
     }
     match mode {
         "create" => {
-            let mut f = open_no_follow(std::fs::OpenOptions::new().write(true).create_new(true))
-                .open(&p)
-                .map_err(|e| io_error(&e))?;
+            let mut f = at::open_in(
+                &dir,
+                name,
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+                0o644,
+            )
+            .map_err(|e| io_error(&e))?;
             f.write_all(&content).map_err(|e| io_error(&e))?;
         }
         "append" => {
-            let mut f = open_no_follow(std::fs::OpenOptions::new().append(true).create(true))
-                .open(&p)
-                .map_err(|e| io_error(&e))?;
+            let mut f = at::open_in(
+                &dir,
+                name,
+                OFlag::O_WRONLY | OFlag::O_APPEND | OFlag::O_CREAT,
+                0o644,
+            )
+            .map_err(|e| io_error(&e))?;
             f.write_all(&content).map_err(|e| io_error(&e))?;
         }
-        "overwrite" => {
-            let tmp = parent.join(format!(
+        _ => {
+            let tmp = OsString::from(format!(
                 ".intent-app-write-{}",
                 uuid::Uuid::new_v4().simple()
             ));
             let result = (|| -> std::io::Result<()> {
-                let mut f =
-                    open_no_follow(std::fs::OpenOptions::new().write(true).create_new(true))
-                        .open(&tmp)?;
+                let mut f = at::open_in(
+                    &dir,
+                    &tmp,
+                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+                    0o644,
+                )?;
                 f.write_all(&content)?;
                 f.sync_all()?;
-                std::fs::rename(&tmp, &p)
+                at::rename_in(&dir, &tmp, name)
             })();
             if let Err(e) = result {
-                let _ = std::fs::remove_file(&tmp);
+                let _ = at::unlink_in(&dir, &tmp, false);
                 return Err(io_error(&e));
             }
         }
-        _ => {
-            return Err(app_invalid_params(
-                "mode must be overwrite, create or append",
-            ))
-        }
     }
-    let size = std::fs::symlink_metadata(&p).map_or(0, |m| m.len());
+    let size = at::lstat_in(&dir, name).map_or(0, |st| size(&st));
     Ok(json!({ "sizeBytes": size }))
 }
 
@@ -282,33 +459,33 @@ pub(crate) fn mkdir(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Valu
     let p = req_path(params)?;
     ctx.check(&p, Access::Write)?;
     let recursive = super::opt_bool(params, "recursive")?;
-    match std::fs::symlink_metadata(&p) {
-        Ok(m) if m.is_dir() => return Ok(json!({ "created": false })),
+    match lstat(&p) {
+        Ok(st) if at::is_dir(&st) => return Ok(json!({ "created": false })),
         Ok(_) => return Err(app_invalid_params("path exists and is not a directory")),
         Err(_) => {}
     }
     let r = if recursive {
-        std::fs::create_dir_all(&p)
+        at::mkdir_all(&p)
     } else {
-        std::fs::create_dir(&p)
+        at::parent(&p).and_then(|(dir, name)| at::mkdir_in(&dir, name))
     };
     r.map_err(|e| io_error(&e))?;
     Ok(json!({ "created": true }))
 }
 
 pub(crate) fn delete(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Value, Error> {
+    let raw = super::req_str(params, "path")?;
+    if super::paths::has_dot_segment(raw) {
+        return Err(app_invalid_params("path segments must not be . or .."));
+    }
     // Resolve the parent and keep the last name as given: a delete acts on
     // the entry itself and never follows a symlink to its target.
-    let raw = super::req_str(params, "path")?;
     let raw_path = Path::new(raw);
     let (Some(parent), Some(name)) = (raw_path.parent(), raw_path.file_name()) else {
         return Err(app_invalid_params("path has no parent"));
     };
     let parent = resolve(&parent.to_string_lossy())?;
     let p = parent.join(name);
-    if super::paths::has_dot_segment(raw) {
-        return Err(app_invalid_params("path segments must not be . or .."));
-    }
     let root = check_access(ctx.policy, ctx.roots, &p, Access::Write)?
         .path
         .clone();
@@ -316,34 +493,44 @@ pub(crate) fn delete(ctx: &FsCtx<'_>, params: &Map<String, Value>) -> Result<Val
         return Err(outside_root("outside-root", &p));
     }
     let recursive = super::opt_bool(params, "recursive")?;
-    let Ok(meta) = std::fs::symlink_metadata(&p) else {
+    let dir = match at::open_dir(&parent) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({ "deleted": false }))
+        }
+        Err(e) => return Err(io_error(&e)),
+    };
+    let name: &OsStr = name;
+    let Ok(st) = at::lstat_in(&dir, name) else {
         return Ok(json!({ "deleted": false }));
     };
-    if meta.is_dir() {
-        // A recursive delete must not take a blocked or unreachable
-        // sensitive subtree with it.
+    if at::is_dir(&st) {
+        // A recursive delete must not take a blocked subtree, or a
+        // sensitive one this root does not reach, with it.
         if ctx.policy.touches_blocked(&p) {
             return Err(outside_root("blocked", &p));
         }
-        if !ctx.policy.root_reaches(&root, &p) {
+        if ctx.policy.cuts_sensitive(&root, &p) {
             return Err(outside_root("blocked", &p));
         }
         if recursive {
-            std::fs::remove_dir_all(&p).map_err(|e| io_error(&e))?;
+            at::remove_tree_in(&dir, name).map_err(|e| io_error(&e))?;
         } else {
-            let empty = std::fs::read_dir(&p)
-                .map_err(|e| io_error(&e))?
-                .next()
-                .is_none();
-            if !empty {
-                return Err(app_invalid_params(
-                    "the directory is not empty; pass recursive: true",
-                ));
+            match at::unlink_in(&dir, name, true) {
+                Ok(()) => {}
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ENOTEMPTY)
+                        || e.raw_os_error() == Some(libc::EEXIST) =>
+                {
+                    return Err(app_invalid_params(
+                        "the directory is not empty; pass recursive: true",
+                    ))
+                }
+                Err(e) => return Err(io_error(&e)),
             }
-            std::fs::remove_dir(&p).map_err(|e| io_error(&e))?;
         }
     } else {
-        std::fs::remove_file(&p).map_err(|e| io_error(&e))?;
+        at::unlink_in(&dir, name, false).map_err(|e| io_error(&e))?;
     }
     Ok(json!({ "deleted": true }))
 }
@@ -533,5 +720,69 @@ mod tests {
         let e = list(&ctx, &p(json!({ "path": f.base.join("data") }))).unwrap_err();
         assert!(e.to_string().contains("blocked"), "{e}");
         assert!(list(&ctx, &p(json!({ "path": f.base.join("home/.ssh") }))).is_err());
+    }
+
+    #[test]
+    fn the_anchored_walk_never_follows_a_symlinked_ancestor() {
+        let f = fixture();
+        std::os::unix::fs::symlink(f.base.join("outside"), f.base.join("root/swapped")).unwrap();
+        // A path checked as canonical whose ancestor became a symlink.
+        let e = at::open_dir(&f.base.join("root/swapped")).unwrap_err();
+        assert!(
+            matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "a symlink is refused (Linux ELOOP, macOS ENOTDIR): {e}"
+        );
+        let e = at::parent(&f.base.join("root/swapped/secret")).unwrap_err();
+        assert!(
+            matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "a symlink is refused (Linux ELOOP, macOS ENOTDIR): {e}"
+        );
+        assert!(at::open_dir(&f.base.join("root/sub")).is_ok());
+    }
+
+    #[test]
+    fn a_recursive_delete_never_takes_an_unreached_sensitive_subtree() {
+        let f = fixture();
+        std::fs::write(f.base.join("home/.ssh/id"), b"k").unwrap();
+        let home = vec![Root {
+            path: f.base.join("home"),
+            access: Access::Write,
+        }];
+        let ctx = FsCtx {
+            policy: &f.policy,
+            roots: &home,
+        };
+        std::fs::create_dir_all(f.base.join("home/docs")).unwrap();
+        let e = delete(
+            &ctx,
+            &p(json!({ "path": f.base.join("home/.ssh"), "recursive": true })),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("blocked"), "{e}");
+        assert!(f.base.join("home/.ssh/id").exists());
+        // A broader root that contains home: deleting home would take .ssh.
+        let broad = vec![Root {
+            path: f.base.clone(),
+            access: Access::Write,
+        }];
+        let ctx = FsCtx {
+            policy: &f.policy,
+            roots: &broad,
+        };
+        let e = delete(
+            &ctx,
+            &p(json!({ "path": f.base.join("home"), "recursive": true })),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("blocked"), "{e}");
+        assert!(f.base.join("home/.ssh/id").exists());
+        assert_eq!(
+            delete(
+                &ctx,
+                &p(json!({ "path": f.base.join("root"), "recursive": true }))
+            )
+            .unwrap()["deleted"],
+            true
+        );
     }
 }
