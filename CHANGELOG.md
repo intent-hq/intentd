@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.324] - 2026-11-29
+
+### 🚀 Features
+
+- *(apps)* Persist app secrets in the Linux Secret Service ([#3898](https://github.com/intent-hq/intentd/pull/3898))
+- *(apps)* Intent apps M3 privileged capabilities ([#3896](https://github.com/intent-hq/intentd/pull/3896))
+
+### 🐛 Bug Fixes
+
+- *(store)* Share task projection baselines across processes ([#3906](https://github.com/intent-hq/intentd/pull/3906))
+- *(services)* Send monitoring-idle advisories only for PR waits ([#3904](https://github.com/intent-hq/intentd/pull/3904))
+
+
 ## [0.11.323] - 2026-11-29
 
 ### 🐛 Bug Fixes
