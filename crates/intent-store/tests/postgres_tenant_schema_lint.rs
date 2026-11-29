@@ -22,7 +22,7 @@
 //! Limit: a text-level check of the generated DDL shapes, not a SQL parser.
 //! A table reference spelled through a CTE or a view is not seen.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use intent_store::{Store, AGENT_SESSION_PROMPT_COLUMNS, TRANSFER_TABLES};
@@ -31,7 +31,7 @@ use intent_store::{Store, AGENT_SESSION_PROMPT_COLUMNS, TRANSFER_TABLES};
 mod postgres_schema;
 #[path = "support/postgres_sql.rs"]
 mod postgres_sql;
-use postgres_schema::{migrations, paren_body, table_columns, without_comments};
+use postgres_schema::{add_table_columns, migrations, paren_body, table_columns, without_comments};
 use postgres_sql::{same_level, table_refs};
 
 /// Last `SQLite` migration in the generated part of the Postgres schema's
@@ -338,6 +338,54 @@ async fn transfer_tables_export_the_same_columns_on_both_backends() {
          column in postgres/migrations/0001_schema.sql, or the SQLite migration):\n{}",
         diffs.join("\n")
     );
+}
+
+/// The schema reader on the shapes that could make it drop or invent a
+/// column: literals holding `)`, `,` or `--`, case folding, generated vs
+/// identity columns, and column-changing statements spelled across lines.
+#[test]
+fn the_schema_reader_keeps_every_stored_column() {
+    let schema = "CREATE TABLE IF NOT EXISTS sample (
+        tenant_id text NOT NULL,
+        label text NOT NULL DEFAULT ')', -- a ( comment
+        sep text CHECK (sep IN ('(', ',', '--')),
+        \"MixedCase\" text,
+        CreatedAt text,
+        search tsvector GENERATED ALWAYS AS (to_tsvector('simple', label)) STORED,
+        seq bigint GENERATED ALWAYS AS IDENTITY,
+        PRIMARY KEY (tenant_id, label)
+    );
+    CREATE TABLE next_one (tenant_id text NOT NULL, x int);
+    ALTER TABLE
+        next_one DROP CONSTRAINT IF EXISTS k, ADD CONSTRAINT k UNIQUE (tenant_id, x);";
+    let mut tables = BTreeMap::new();
+    add_table_columns("sample.sql", schema, &mut tables);
+    let names = |cols: &[&str]| {
+        cols.iter()
+            .map(|c| (*c).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        tables,
+        BTreeMap::from([
+            (
+                "sample".to_owned(),
+                names(&["tenant_id", "label", "sep", "MixedCase", "createdat", "seq"])
+            ),
+            ("next_one".to_owned(), names(&["tenant_id", "x"])),
+        ])
+    );
+    for unmodelled in [
+        "ALTER TABLE\n    sample ADD COLUMN y int;",
+        "ALTER  TABLE sample\tADD y int;",
+        "ALTER TABLE sample RENAME COLUMN label TO title;",
+        "DROP TABLE\nsample;",
+    ] {
+        let caught = std::panic::catch_unwind(|| {
+            add_table_columns("change.sql", unmodelled, &mut BTreeMap::new());
+        });
+        assert!(caught.is_err(), "not rejected: {unmodelled:?}");
+    }
 }
 
 /// Text-search configurations the store may name: Postgres built-ins only.
