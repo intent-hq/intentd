@@ -15,7 +15,9 @@
 //!
 //! It also pairs migrations: each `SQLite` migration after the baseline needs
 //! a `-- sqlite: <file>` line in the Postgres schema where it is ported, or an
-//! entry with a reason in `postgres/sqlite-noop.txt`.
+//! entry with a reason in `postgres/sqlite-noop.txt`. And each transfer
+//! table must export the same columns on both backends; the Postgres side
+//! is read from the schema file, so this runs without a database.
 //!
 //! Limit: a text-level check of the generated DDL shapes, not a SQL parser.
 //! A table reference spelled through a CTE or a view is not seen.
@@ -23,8 +25,13 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use intent_store::{Store, AGENT_SESSION_PROMPT_COLUMNS, TRANSFER_TABLES};
+
+#[path = "support/postgres_schema.rs"]
+mod postgres_schema;
 #[path = "support/postgres_sql.rs"]
 mod postgres_sql;
+use postgres_schema::{migrations, paren_body, table_columns, without_comments};
 use postgres_sql::{same_level, table_refs};
 
 /// Last `SQLite` migration in the generated part of the Postgres schema's
@@ -40,52 +47,18 @@ const GIN_EXCEPTIONS: &[&str] = &["agent_message_search_tsv", "note_search_tsv"]
 /// Every other table's key leads with `tenant_id` and has more.
 const ONE_ROW_PER_TENANT: &[&str] = &["queue_order_tag", "tenant_config", "tenant_writer"];
 
+/// Postgres-only columns that export never reads: the tenant key, the
+/// rowid order (`row_seq`) and the multi-process claim leases.
+const POSTGRES_ONLY_COLUMNS: &[&str] = &[
+    "tenant_id",
+    "row_seq",
+    "claim_epoch",
+    "claim_token",
+    "claim_expires_at",
+];
+
 fn store_dir() -> PathBuf {
     intentd_test_support::source_lint::package_dir()
-}
-
-fn migrations() -> Vec<(String, String)> {
-    let dir = store_dir().join("postgres/migrations");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read postgres/migrations")
-        .map(|e| e.expect("entry").path())
-        .filter(|p| p.extension().is_some_and(|x| x == "sql"))
-        .collect();
-    files.sort();
-    files
-        .into_iter()
-        .map(|p| {
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            (name, std::fs::read_to_string(&p).expect("read migration"))
-        })
-        .collect()
-}
-
-/// Strip `--` comments so prose never satisfies or trips a rule.
-fn without_comments(sql: &str) -> String {
-    sql.lines()
-        .map(|l| l.split("--").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Text from `open` (an index of `(`) to its matching `)`, exclusive.
-#[track_caller]
-fn paren_body(s: &str, open: usize) -> &str {
-    let mut depth = 0usize;
-    for (i, c) in s[open..].char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &s[open + 1..open + i];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("unbalanced parentheses after byte {open}");
 }
 
 fn word_after<'a>(s: &'a str, keyword: &str) -> Option<&'a str> {
@@ -315,6 +288,55 @@ fn every_sqlite_migration_after_the_baseline_has_a_postgres_counterpart() {
         missing.is_empty(),
         "SQLite migrations without a Postgres counterpart (port it in \
          postgres/migrations/0001_schema.sql with `-- sqlite: <file>`, or a reasoned line in postgres/sqlite-noop.txt): {missing:?}"
+    );
+}
+
+/// Archives move between backends, so each transfer table exports the same
+/// columns on both: the live `SQLite` columns (plus the
+/// `agent_session_prompt` columns export joins into `agent_session`) against
+/// the Postgres schema file. `postgres_backend`'s
+/// `the_schema_file_columns_match_the_migrated_database` checks that reading
+/// against a live Postgres.
+#[tokio::test]
+async fn transfer_tables_export_the_same_columns_on_both_backends() {
+    let postgres = table_columns();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sqlite = Store::open(&dir.path().join("intent.db"))
+        .await
+        .expect("open sqlite store");
+    let mut diffs = Vec::new();
+    for (table, _) in TRANSFER_TABLES {
+        let mut lite: BTreeSet<String> = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+            format!("SELECT name FROM pragma_table_info('{table}')"),
+        ))
+        .fetch_all(sqlite.read_pool())
+        .await
+        .expect("sqlite columns")
+        .into_iter()
+        .collect();
+        if *table == "agent_session" {
+            lite.extend(AGENT_SESSION_PROMPT_COLUMNS.map(String::from));
+        }
+        let pg: BTreeSet<String> = postgres
+            .get(*table)
+            .into_iter()
+            .flatten()
+            .filter(|c| !POSTGRES_ONLY_COLUMNS.contains(&c.as_str()))
+            .cloned()
+            .collect();
+        let only_sqlite: Vec<_> = lite.difference(&pg).collect();
+        let only_postgres: Vec<_> = pg.difference(&lite).collect();
+        if !only_sqlite.is_empty() || !only_postgres.is_empty() {
+            diffs.push(format!(
+                "{table}: only in SQLite {only_sqlite:?}, only in Postgres {only_postgres:?}"
+            ));
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "transfer tables export different columns on SQLite and Postgres (port the \
+         column in postgres/migrations/0001_schema.sql, or the SQLite migration):\n{}",
+        diffs.join("\n")
     );
 }
 

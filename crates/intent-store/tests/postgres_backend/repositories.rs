@@ -5,6 +5,7 @@
 //! as absent are created by the decoy after its own probes, so a statement
 //! without its tenant filter reaches a decoy row on the subject run.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -18,10 +19,11 @@ use intent_store::{
     RepositoryAcpCompatibilityResult, RepositoryAcpInitialization, RepositoryInitializationBinding,
     RepositoryLifecycleKey, RepositoryLifecycleMutationTicket, RepositoryLifecycleObserver,
     RepositorySelectionChange, RepositorySelectionPersistence, RepositorySelectionWriteResult,
-    RepositoryStoredSelection, Store, AGENT_SESSION_PROMPT_COLUMNS, TRANSFER_TABLES,
+    RepositoryStoredSelection, Store, TRANSFER_TABLES,
 };
 
 use crate::harness::{open_trapped, parity_test, sqlite_store, test_db};
+use crate::postgres_schema;
 
 const T0: &str = "2026-03-01T00:00:00.000Z";
 
@@ -784,39 +786,29 @@ parity_test!(transfer_rows_export_and_import, |store, tenant| {
     }
 });
 
-/// Archives move between backends, so each transfer table exports the same
-/// columns on both.
+/// `postgres_tenant_schema_lint`'s transfer column parity test reads the
+/// Postgres columns from the schema file; this proves that reading matches
+/// the migrated database, for every tenant table.
 #[tokio::test]
-async fn transfer_tables_export_the_same_columns_on_both_backends() {
+async fn the_schema_file_columns_match_the_migrated_database() {
     let Some(db) = test_db(false).await else {
         return;
     };
-    let (sqlite, _dir) = sqlite_store().await;
-    for table in TRANSFER_TABLES.iter().map(|(t, _)| *t) {
-        let mut lite: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT name FROM pragma_table_info('{table}')"
-        )))
-        .fetch_all(sqlite.read_pool())
-        .await
-        .unwrap();
-        if table == "agent_session" {
-            // SQLite stores these in agent_session_prompt (0205); export
-            // joins them back into each session row.
-            lite.extend(AGENT_SESSION_PROMPT_COLUMNS.map(String::from));
-        }
-        let mut pg: Vec<String> = sqlx::query_scalar(
-            "SELECT column_name::text FROM information_schema.columns \
-             WHERE table_schema = current_schema() AND table_name = $1 \
-             AND is_generated = 'NEVER' \
-             AND column_name NOT IN ('tenant_id', 'row_seq', 'claim_epoch', 'claim_token', \
-                 'claim_expires_at')",
-        )
-        .bind(table)
-        .fetch_all(&db.admin)
-        .await
-        .unwrap();
-        lite.sort();
-        pg.sort();
-        assert_eq!(lite, pg, "{table}");
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.table_name::text, c.column_name::text FROM information_schema.columns c \
+         JOIN information_schema.tables t \
+           ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
+         WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE' \
+         AND c.is_generated = 'NEVER'",
+    )
+    .fetch_all(&db.admin)
+    .await
+    .unwrap();
+    let mut live: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (table, column) in rows {
+        live.entry(table).or_default().insert(column);
     }
+    live.retain(|_, columns| columns.contains("tenant_id"));
+    assert!(live.len() > 50, "found only {} tenant tables", live.len());
+    assert_eq!(postgres_schema::table_columns(), live);
 }

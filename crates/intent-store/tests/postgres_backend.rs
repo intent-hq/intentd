@@ -74,6 +74,8 @@ mod mcp_oauth;
 mod nodes;
 #[path = "postgres_backend/notes.rs"]
 mod notes;
+#[path = "support/postgres_schema.rs"]
+mod postgres_schema;
 #[path = "postgres_backend/pr_monitors.rs"]
 mod pr_monitors;
 #[path = "postgres_backend/presence_focus.rs"]
