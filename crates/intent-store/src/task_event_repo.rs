@@ -86,12 +86,22 @@ impl Store {
     /// # Errors
     ///
     /// `Error::Internal` if the read or the snapshot's decoding fails.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "only the Postgres backend awaits; the signature is shared"
+        )
+    )]
     pub async fn task_projection_baseline(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Option<SharedTaskBaseline>> {
         match &self.backend {
-            crate::Backend::Sqlite(_) => Ok(None),
+            crate::Backend::Sqlite(_) => {
+                let _ = workspace_id;
+                Ok(None)
+            }
             #[cfg(feature = "postgres")]
             crate::Backend::Postgres(backend) => {
                 crate::postgres::boxed_call(|| backend.task_projection_baseline(workspace_id)).await
@@ -110,6 +120,13 @@ impl Store {
     ///
     /// `Error::InvalidInput` on `SQLite` (its baseline is in memory); otherwise
     /// a write error. Nothing is written or handed off on an error.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(
+            clippy::unused_async,
+            reason = "only the Postgres backend awaits; the signature is shared"
+        )
+    )]
     pub async fn commit_task_projection(
         &self,
         workspace_id: &WorkspaceId,
