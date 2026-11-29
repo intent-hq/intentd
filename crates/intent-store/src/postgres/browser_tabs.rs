@@ -312,7 +312,9 @@ impl PgStore {
         };
         self.rehome_tab(&mut tx, &updated).await?;
         let moved = Some((updated, changes));
-        let local = self.browser_tab_displayed.forgetting(moved_hosts(&moved));
+        let local = self
+            .browser_tab_displayed
+            .forgetting(moved_hosts(moved.as_ref()));
         tx.commit_with_events(&moved, events, local).await?;
         Ok(moved)
     }

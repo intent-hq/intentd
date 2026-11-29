@@ -210,7 +210,7 @@ pub(crate) fn copy_remote_launch_fields(created: &Value, result: &mut Value) {
 /// `agent:queue:updated` data: the queue snapshot and, on a store other
 /// processes share, the stored queue version it shows (at least), so a
 /// client can drop a snapshot older than one it already applied.
-fn queue_updated_data(agent_id: &AgentId, queue: Vec<Value>, version: Option<u64>) -> Value {
+fn queue_updated_data(agent_id: &AgentId, queue: &[Value], version: Option<u64>) -> Value {
     let mut data = json!({
         "agentId": agent_id.0,
         "queue": queue,
@@ -22330,7 +22330,7 @@ impl Services {
             correlation_id: None,
             parent_event_id: None,
             metadata: None,
-            data: queue_updated_data(agent_id, queue, queue_version),
+            data: queue_updated_data(agent_id, &queue, queue_version),
         };
         crate::publish_event(self.event_bus.as_ref(), event).await;
     }

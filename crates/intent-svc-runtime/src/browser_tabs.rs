@@ -764,12 +764,11 @@ impl Assignment {
         let claimed = !data["tab"]["ownerAgentId"].is_null();
         match self {
             Self::Always => true,
-            Self::Claimed => claimed,
             Self::Report if event_type == BROWSER_TAB_UPDATED => {
                 let changes = &data["changes"];
                 changes.get("ownerAgentId").is_some() || changes.get("hostClientId").is_some()
             }
-            Self::Report => claimed,
+            Self::Claimed | Self::Report => claimed,
         }
     }
 }

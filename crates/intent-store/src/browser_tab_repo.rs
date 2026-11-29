@@ -651,7 +651,7 @@ impl crate::SqliteStore {
                 }
                 .await;
                 let local =
-                    displayed.forgetting(body.as_ref().map(moved_hosts).unwrap_or_default());
+                    displayed.forgetting(moved_hosts(body.as_ref().ok().and_then(Option::as_ref)));
                 tx.commit_with_events(body, events, local).await
             }
         })
@@ -887,7 +887,7 @@ pub(crate) fn reassigned(
 
 /// The ids whose `displayed` fact a claim's re-home clears: the tab's, when
 /// its host changed.
-pub(crate) fn moved_hosts(moved: &Option<(BrowserTab, serde_json::Value)>) -> Vec<String> {
+pub(crate) fn moved_hosts(moved: Option<&(BrowserTab, serde_json::Value)>) -> Vec<String> {
     match moved {
         Some((tab, changes)) if changes.get("hostClientId").is_some() => {
             vec![tab.tab_id.clone()]
