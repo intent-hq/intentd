@@ -289,25 +289,20 @@ impl Fixture {
             Who::Guest => Some(&self.guest),
             Who::Agent => None,
         };
-        match person {
-            Some(principal) => {
-                assert_eq!(metadata["fromPrincipalId"], principal.0, "{at}");
-                assert!(metadata.get("fromAgentId").is_none(), "{at}");
-                let preamble = match who {
-                    Who::Owner => {
-                        assert_eq!(preamble, None, "{at}");
-                        return;
-                    }
-                    _ => preamble.unwrap_or_else(|| panic!("{at}: no sender preamble")),
-                };
-                assert!(text.starts_with(&format!("{preamble}\n\n")), "{at}");
-            }
-            None => {
-                assert_eq!(metadata["fromAgentId"], self.sender.0, "{at}");
-                assert_eq!(metadata["fromAgentName"], SENDER_NAME, "{at}");
-                assert!(metadata.get("fromPrincipalId").is_none(), "{at}");
-                assert_eq!(preamble, None, "{at}");
-            }
+        let Some(principal) = person else {
+            assert_eq!(metadata["fromAgentId"], self.sender.0, "{at}");
+            assert_eq!(metadata["fromAgentName"], SENDER_NAME, "{at}");
+            assert!(metadata.get("fromPrincipalId").is_none(), "{at}");
+            assert_eq!(preamble, None, "{at}");
+            return;
+        };
+        assert_eq!(metadata["fromPrincipalId"], principal.0, "{at}");
+        assert!(metadata.get("fromAgentId").is_none(), "{at}");
+        if matches!(who, Who::Owner) {
+            assert_eq!(preamble, None, "{at}");
+        } else {
+            let preamble = preamble.unwrap_or_else(|| panic!("{at}: no sender preamble"));
+            assert!(text.starts_with(&format!("{preamble}\n\n")), "{at}");
         }
     }
 }
@@ -389,19 +384,16 @@ async fn delegate_note_fallback_is_attributed_to_the_delegating_sender() {
             Who::Guest => Some(&f.guest),
             Who::Agent => None,
         };
-        match person {
-            Some(principal) => {
-                assert_eq!(
-                    metadata["fromPrincipalId"], principal.0,
-                    "{who:?}: {metadata}"
-                );
-                assert!(metadata.get("fromAgentId").is_none(), "{who:?}: {metadata}");
-            }
-            None => {
-                assert!(metadata.get("fromPrincipalId").is_none(), "{metadata}");
-                assert_eq!(metadata["fromAgentId"], f.sender.0, "{metadata}");
-                assert_eq!(metadata["fromAgentName"], SENDER_NAME, "{metadata}");
-            }
+        if let Some(principal) = person {
+            assert_eq!(
+                metadata["fromPrincipalId"], principal.0,
+                "{who:?}: {metadata}"
+            );
+            assert!(metadata.get("fromAgentId").is_none(), "{who:?}: {metadata}");
+        } else {
+            assert!(metadata.get("fromPrincipalId").is_none(), "{metadata}");
+            assert_eq!(metadata["fromAgentId"], f.sender.0, "{metadata}");
+            assert_eq!(metadata["fromAgentName"], SENDER_NAME, "{metadata}");
         }
     }
 }
