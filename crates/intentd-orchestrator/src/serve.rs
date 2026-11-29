@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use intent_app::tenant::{Admission, TenantRuntime};
 use intent_app::{RuntimeServicesExt as _, StartupExt as _};
-use intent_core::tenant_fence::{SelfFenceReport, TenantFence};
+use intent_core::tenant_fence::{SelfFenceReport, TenantFence, SELF_FENCE_STEP_BUDGET};
 use intent_core::{Error, Result};
 use intent_services::host_exec_stream::HostExecStreamRegistry;
 use intent_services::retention::TenantSweepTiming;
@@ -25,11 +25,14 @@ use intent_transport::PrimaryReverseRegistry;
 
 /// How a tenant's lease is held: claimed and renewed for `ttl`, with the
 /// fence firing `margin` before the lease's local deadline when no renewal
-/// succeeded ([`TenantLeaseKeeper::spawn_with_margin`]).
+/// succeeded ([`TenantLeaseKeeper::spawn_with_margin`]). Once it fires, each
+/// self-fence step may take `step_budget` before the runner moves on
+/// ([`SELF_FENCE_STEP_BUDGET`] by default, sized to fit `margin`).
 #[derive(Debug, Clone, Copy)]
 pub struct LeaseTiming {
     pub ttl: Duration,
     pub margin: Duration,
+    pub step_budget: Duration,
 }
 
 impl Default for LeaseTiming {
@@ -37,6 +40,7 @@ impl Default for LeaseTiming {
         Self {
             ttl: LEASE_TTL,
             margin: LEASE_FENCE_MARGIN,
+            step_budget: SELF_FENCE_STEP_BUDGET,
         }
     }
 }
@@ -274,7 +278,8 @@ async fn try_serve_tenant_with(
     );
     let settings_follower = follow_settings(&services, &fence);
     let mut runner = intent_services::self_fence::tenant_self_fence(services.clone())
-        .ok_or_else(|| Error::Internal(format!("tenant {tenant}: the store has no fence")))?;
+        .ok_or_else(|| Error::Internal(format!("tenant {tenant}: the store has no fence")))?
+        .with_step_budget(timing.step_budget);
     let admission = Unfenced(fence.clone());
     let recovered = match recover_tenant(&services, &bus, &dir, &fence).await {
         Ok(recovered) => recovered,

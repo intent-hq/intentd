@@ -55,6 +55,7 @@ async fn a_tenant_whose_renewals_stop_is_fenced_alone() {
     let short = LeaseTiming {
         ttl: Duration::from_secs(4),
         margin: Duration::from_millis(500),
+        ..LeaseTiming::default()
     };
     let mut a = serve_tenant(
         pool.clone(),

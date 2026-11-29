@@ -100,7 +100,12 @@ async fn serve(pool: &PgPool, tenant: &str, data_dir: &Path, instance: &str) -> 
         tenant,
         data_dir,
         instance,
-        LeaseTiming::default(),
+        LeaseTiming {
+            // A stop step the whole process is frozen through (a stalled
+            // runner) must not read as an overrun; a hung step still does.
+            step_budget: intentd_test_support::test_timeout(Duration::from_secs(5)),
+            ..LeaseTiming::default()
+        },
         keyring(),
         OrchestratorOnly::for_tests(),
     )
