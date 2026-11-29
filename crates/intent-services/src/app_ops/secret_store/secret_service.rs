@@ -466,7 +466,7 @@ mod tests {
             .unwrap();
         let app2 = app.clone();
         let got = rt
-            .block_on(tokio::task::spawn_blocking(move || {
+            .block_on(rt.spawn_blocking(move || {
                 let k = SecretService::session();
                 let v = k.get(&app2, "U");
                 k.delete(&app2, "U").unwrap();
