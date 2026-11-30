@@ -483,7 +483,8 @@ hourly when idle. `intentd update` always checks immediately.
 A **Waiting** update means a delegated agent is idle while it monitors a PR;
 it is not a completion. Its completion watch stays armed for the final result.
 You get one update per PR wait, even when the agent wakes for monitor updates or
-messages; a later PR wait can send another. Waits on background hooks or scripts
+messages, plus one more each time it starts monitoring another PR (marked new);
+a later PR wait can send another. Waits on background hooks or scripts
 send no update. Consecutive identical waiting updates share one row with the
 latest details. Older versions may differ.
 

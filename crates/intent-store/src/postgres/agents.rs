@@ -4257,22 +4257,51 @@ impl PgStore {
         parent_agent_id: &AgentId,
         child_agent_id: &AgentId,
         delivered_at: &str,
+        advised_pr_monitor_ids: &[String],
     ) -> Result<()> {
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO advisory_wake_delivery \
-             (tenant_id, parent_agent_id, child_agent_id, delivered_at) VALUES ($1, $2, $3, $4) \
+             (tenant_id, parent_agent_id, child_agent_id, delivered_at, advised_pr_monitor_ids) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (tenant_id, parent_agent_id, child_agent_id) DO UPDATE SET \
-             delivered_at = excluded.delivered_at",
+             delivered_at = excluded.delivered_at, \
+             advised_pr_monitor_ids = excluded.advised_pr_monitor_ids",
         )
         .bind(self.tenant())
         .bind(&parent_agent_id.0)
         .bind(&child_agent_id.0)
         .bind(delivered_at)
+        .bind(crate::advisory_wake_delivery_repo::encode_advised_pr_monitor_ids(
+            advised_pr_monitor_ids,
+        ))
         .execute(&mut *tx)
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)
+    }
+
+    pub async fn get_advisory_wake_delivery(
+        &self,
+        parent_agent_id: &AgentId,
+        child_agent_id: &AgentId,
+    ) -> Result<Option<crate::AdvisoryWakeDelivery>> {
+        let mut tx = self.begin().await?;
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT advised_pr_monitor_ids FROM advisory_wake_delivery \
+             WHERE tenant_id = $1 AND parent_agent_id = $2 AND child_agent_id = $3",
+        )
+        .bind(self.tenant())
+        .bind(&parent_agent_id.0)
+        .bind(&child_agent_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.map(|(raw,)| crate::AdvisoryWakeDelivery {
+            advised_pr_monitor_ids:
+                crate::advisory_wake_delivery_repo::decode_advised_pr_monitor_ids(raw.as_deref()),
+        }))
     }
 
     pub async fn has_advisory_wake_delivery(

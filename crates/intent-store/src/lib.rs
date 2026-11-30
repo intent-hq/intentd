@@ -83,6 +83,7 @@ macro_rules! sqlite_only {
 }
 
 mod advisory_wake_delivery_repo;
+pub use advisory_wake_delivery_repo::AdvisoryWakeDelivery;
 mod app_repo;
 pub use app_repo::AppStorageWrite;
 mod agent_flipped_completion_repo;
