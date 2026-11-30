@@ -1229,6 +1229,12 @@ pub(crate) fn project(
                     ))
                 }
             };
+            // §5.53: a path whose only refusal was a 404 answers `not-found`
+            // again without a forge request (repeated name checks).
+            if connection.project_known_missing(&path) {
+                r.public()?;
+                return Ok(CheckoutResult::unavailable(CheckoutUnavailable::NotFound));
+            }
             let project = match load_project(&lease, &connection, &path).await? {
                 Ok(p) => p,
                 // §5.53 "Creating a project": a name check reads a 404 as

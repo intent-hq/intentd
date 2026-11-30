@@ -168,12 +168,18 @@ async fn checkout_create_project_creates_once_and_the_project_is_observed() {
     server.set(NEW_ROUTE, 404);
     let mut check = bound(&checkout);
     check["projectPath"] = json!(NEW_PATH);
-    let available = client.rpc("sourceControl.checkout.project", check).await;
-    assert_eq!(
-        success(&available),
-        &json!({"status":"unavailable","reason":"not-found"}),
-        "{available}"
-    );
+    // Checking the same unused name again (the user retypes it) is still
+    // `not-found`, answered without another forge request.
+    for attempt in 0..2 {
+        let available = client
+            .rpc("sourceControl.checkout.project", check.clone())
+            .await;
+        assert_eq!(
+            success(&available),
+            &json!({"status":"unavailable","reason":"not-found"}),
+            "check {attempt}: {available}"
+        );
+    }
     let before = server.count();
 
     let response = client

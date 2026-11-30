@@ -90,7 +90,9 @@ impl Services {
 mod tests {
     use intent_core::{WorkspaceApi, WorkspaceCreate, WorkspaceListFilter};
 
-    use crate::test_support::retire_workspace::{create_workspace, fixture};
+    #[cfg(unix)]
+    use crate::test_support::retire_workspace::create_workspace;
+    use crate::test_support::retire_workspace::fixture;
     use crate::test_support::test_tempdir;
 
     fn path_create(path: &std::path::Path) -> WorkspaceCreate {
