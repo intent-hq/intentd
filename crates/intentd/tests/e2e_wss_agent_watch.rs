@@ -3336,8 +3336,15 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
     .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
     req_id += 1;
-    assert_eq!(rows.len(), 1, "one advisory for the subscription wait: {rows:?}");
-    assert!(rows[0].contains("note:*"), "names the subscription: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        1,
+        "one advisory for the subscription wait: {rows:?}"
+    );
+    assert!(
+        rows[0].contains("note:*"),
+        "names the subscription: {rows:?}"
+    );
     assert!(
         rows[0].contains("waitingOnEventSubscriptions")
             && rows[0].contains("\"watchStillArmed\":true"),

@@ -10146,8 +10146,7 @@ impl Services {
         // real completion — a matching event wakes it again. Like PR
         // monitors, subscriptions have no TTL, so this wait also advises.
         // Read live from the in-memory registry.
-        let active_event_subscriptions = if event.event_type == AGENT_IDLE && !completion_reported
-        {
+        let active_event_subscriptions = if event.event_type == AGENT_IDLE && !completion_reported {
             self.event_subscription_wait_entries(child_id)
         } else {
             Vec::new()

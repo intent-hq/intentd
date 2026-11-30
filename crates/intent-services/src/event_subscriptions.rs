@@ -212,7 +212,10 @@ impl Services {
             if let Err(e) = self.store.delete_event_subscription(&entry.record.id).await {
                 tracing::warn!("event_subscription delete failed {}: {e}", entry.record.id);
             }
-            if self.list_event_subscriptions_for_agent(subscriber).is_empty() {
+            if self
+                .list_event_subscriptions_for_agent(subscriber)
+                .is_empty()
+            {
                 Box::pin(self.redeliver_completion_after_queue_mutation(subscriber)).await;
             }
         }

@@ -27709,7 +27709,11 @@ async fn new_event_subscription_in_same_wait_advises_again() {
         .await
         .expect("parent session");
     let metadata = serde_json::to_value(&session.messages[0].metadata).expect("metadata");
-    assert_eq!(metadata["childExternallyWaiting"], json!(true), "{metadata}");
+    assert_eq!(
+        metadata["childExternallyWaiting"],
+        json!(true),
+        "{metadata}"
+    );
     assert_eq!(
         metadata["waitingOnEventSubscriptions"][0]["subscriptionId"],
         json!(first),
@@ -27717,7 +27721,13 @@ async fn new_event_subscription_in_same_wait_advises_again() {
     );
 
     let (second, _) = svc
-        .register_event_subscription(&ws, Some(child.clone()), &["task:*".to_string()], None, None)
+        .register_event_subscription(
+            &ws,
+            Some(child.clone()),
+            &["task:*".to_string()],
+            None,
+            None,
+        )
         .await;
     svc.handle_completion_event(&idle()).await;
     assert_eq!(
