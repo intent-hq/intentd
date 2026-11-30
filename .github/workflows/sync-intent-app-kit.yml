@@ -97,7 +97,8 @@ jobs:
           git commit -m "$title"
           git push --force origin "$branch"
           body="Re-vendors the intent-app kit (skill, templates, SDK) from intent-hq/intent-apps@$upstream with scripts/sync-intent-app-kit.sh. Review the SKILL.md and template changes; a human merges this PR."
-          if gh pr view "$branch" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
+          state=$(gh pr view "$branch" --json state --jq .state 2>/dev/null || true)
+          if [ "$state" = OPEN ]; then
             gh pr edit "$branch" --title "$title" --body "$body"
           else
             gh pr create --base main --head "$branch" --title "$title" --body "$body"
