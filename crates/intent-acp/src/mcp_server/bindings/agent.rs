@@ -536,11 +536,9 @@ async fn create(
     let initial_message =
         req_str(args, "message").map_err(|_| "message is required".to_string())?;
     let mut caller_depth: i64 = 0;
-    let mut caller_name: Option<String> = None;
     if let Some(c) = caller {
         if let Ok(caller_lite) = api.agent_get(c.clone(), Some(ws.clone())).await {
             caller_depth = caller_lite.metadata.delegation_depth.unwrap_or(0);
-            caller_name = Some(caller_lite.name);
         }
         if caller_depth >= MAX_DELEGATION_DEPTH {
             return Err(format!(
@@ -635,12 +633,9 @@ async fn create(
     }
     // Deliver the initial message so the child actually starts its first
     // turn — parity with the WSAPI-2 path. Failure is non-fatal (the
-    // session already exists) but is logged. Sender attribution reuses the
-    // depth-guard lookup's name (no second `agent_get` round-trip); for
-    // agent callers the attribution fields are daemon-stamped into any
-    // explicit `messageMetadata` (`merge_sender_attribution`).
-    let kickoff_metadata =
-        merge_sender_attribution(explicit_metadata(args), caller, caller_name.as_deref());
+    // session already exists) but is logged. The service names the caller
+    // as the sender (`attribute_turn_sender`).
+    let kickoff_metadata = explicit_metadata(args);
     if let Err(e) = api
         .agent_send_message(
             ws.clone(),
@@ -849,13 +844,9 @@ async fn create_top_level(
     // independent; the sponsor is not auto-woken when the agent finishes
     // (watch explicitly with `ws.agent.watch` if desired).
     //
-    // Deliver the kickoff with the same daemon-stamped sender attribution
-    // as other agent sends. Failure is non-fatal (the session exists).
-    let kickoff_metadata = merge_sender_attribution(
-        explicit_metadata(args),
-        Some(caller),
-        sponsor_name.as_deref(),
-    );
+    // Deliver the kickoff; the service names the caller as the sender, as
+    // for other agent sends. Failure is non-fatal (the session exists).
+    let kickoff_metadata = explicit_metadata(args);
     if let Err(e) = api
         .agent_send_message(
             ws.clone(),
@@ -1028,7 +1019,7 @@ async fn send(
                 .and_then(Value::as_str)
                 .map(str::to_string);
         }
-        let metadata = sender_metadata(&api, &ws, caller.as_ref(), &args).await;
+        let metadata = explicit_metadata(&args);
         let mut result = api
             .agent_send_message(
                 ws.clone(),
@@ -1148,7 +1139,7 @@ async fn send_to_task(
                 }
             }
         }
-        let metadata = sender_metadata(&api, &ws, caller.as_ref(), &args).await;
+        let metadata = explicit_metadata(&args);
         let mut result = api
             .agent_send_to_task(
                 ws.clone(),
@@ -1671,7 +1662,6 @@ async fn wake_or_create(
         req_str(args, "taskNoteId").map_err(|_| "taskNoteId is required".to_string())?;
     let context_message =
         req_str(args, "contextMessage").map_err(|_| "contextMessage is required".to_string())?;
-    let mut caller_name: Option<String> = None;
     if let Some(c) = caller {
         if let Ok(caller_lite) = api.agent_get(c.clone(), Some(ws.clone())).await {
             let depth = caller_lite.metadata.delegation_depth.unwrap_or(0);
@@ -1680,14 +1670,11 @@ async fn wake_or_create(
                     "Cannot delegate task: maximum delegation depth ({MAX_DELEGATION_DEPTH}) reached. You are at depth {depth}. Please complete this task directly instead of delegating further."
                 ));
             }
-            caller_name = Some(caller_lite.name);
         }
     }
-    // Sender attribution on the delivered context message (intent-hq/intent#3721, monorepo#1015):
-    // same daemon-stamped attribution semantics as `send`, reusing the
-    // depth-guard lookup's name (no second `agent_get` round-trip).
-    let message_metadata =
-        merge_sender_attribution(explicit_metadata(args), caller, caller_name.as_deref());
+    // The service names the caller as the sender of the context message
+    // (intent-hq/intent#3721, monorepo#1015), as for `send`.
+    let message_metadata = explicit_metadata(args);
     // Optional sixth argument `{ create? }`: the public create options,
     // used only when a new agent is created.
     let create = match args.get("options") {
@@ -1954,22 +1941,10 @@ async fn end_descendant(
     Ok(merge_ok(v))
 }
 
-/// Build the `{ type: "agent_message", fromAgentId, fromAgentName }`
-/// sender-attribution payload (PROTOCOL §5.5). `fromAgentName` is always
-/// present for a stable schema; it is `null` when the caller lookup failed.
-fn agent_message_metadata(caller: &AgentId, name: Option<&str>) -> Value {
-    json!({
-        "type": "agent_message",
-        "fromAgentId": caller.as_str(),
-        "fromAgentName": name,
-    })
-}
-
-/// An explicit non-null `messageMetadata` arg, if the caller supplied one.
-/// Explicit metadata wins over auto-tagging for its own fields — but for
-/// agent callers the attribution fields are daemon-stamped and never
-/// caller-controlled (see [`merge_sender_attribution`]); `null` is treated
-/// as absent (it does not suppress the auto-tag).
+/// An explicit non-null `messageMetadata` arg, if the caller supplied one,
+/// minus machine-run wake markers. Sender attribution is not the caller's
+/// to supply: the service stamps it over these fields from the bound
+/// caller (`attribute_turn_sender`); `null` is treated as absent.
 fn explicit_metadata(args: &Value) -> Option<Value> {
     args.get("messageMetadata")
         .filter(|v| !v.is_null())
@@ -1978,60 +1953,6 @@ fn explicit_metadata(args: &Value) -> Option<Value> {
             intent_core::script_monitor::strip_machine_wake_markers(&mut md);
             md
         })
-}
-
-/// Combine explicit caller-supplied metadata with the daemon-derived sender
-/// attribution. Attribution (`fromAgentId`/`fromAgentName`) is
-/// SECURITY-RELEVANT — the single-pending-message guard and
-/// `ws.agent.removeQueuedMessage` ownership both key on it — so for agent
-/// callers it is ALWAYS daemon-stamped, overwriting any caller-supplied
-/// values: omitting it must not evade the guard, and spoofing it must not
-/// misattribute the entry or hand removal rights to another agent. All other
-/// explicit fields are preserved; a non-object explicit value cannot carry
-/// attribution and is replaced by the pure auto-tag. Caller-less (FE/RPC
-/// front door) invocations keep explicit metadata verbatim, or none at all.
-fn merge_sender_attribution(
-    explicit: Option<Value>,
-    caller: Option<&AgentId>,
-    name: Option<&str>,
-) -> Option<Value> {
-    let Some(caller) = caller else {
-        return explicit;
-    };
-    match explicit {
-        Some(Value::Object(mut obj)) => {
-            obj.insert("fromAgentId".to_string(), json!(caller.as_str()));
-            obj.insert("fromAgentName".to_string(), json!(name));
-            Some(Value::Object(obj))
-        }
-        _ => Some(agent_message_metadata(caller, name)),
-    }
-}
-
-/// `messageMetadata` for agent-originated sends: when the caller is an agent
-/// (not the FE/RPC front door), the delivered message carries the
-/// [`agent_message_metadata`] attribution — merged into any explicit
-/// caller-supplied `messageMetadata` with the attribution fields
-/// daemon-stamped ([`merge_sender_attribution`]) so clients can trust who
-/// sent it. `fromAgentName` is resolved from the caller's session;
-/// human-originated sends (`caller == None`) keep explicit metadata verbatim
-/// and stay untagged when none was supplied.
-async fn sender_metadata(
-    api: &Arc<dyn WorkspaceApi>,
-    ws: &WorkspaceId,
-    caller: Option<&AgentId>,
-    args: &Value,
-) -> Option<Value> {
-    let explicit = explicit_metadata(args);
-    let Some(caller) = caller else {
-        return explicit;
-    };
-    let name = api
-        .agent_get(caller.clone(), Some(ws.clone()))
-        .await
-        .ok()
-        .map(|lite| lite.name);
-    merge_sender_attribution(explicit, Some(caller), name.as_deref())
 }
 
 /// SUB-1 sender auto-subscribe: register the caller→target completion watch
@@ -2347,14 +2268,10 @@ mod tests {
             "type": "script_monitor_wake", "monitorId": "m",
             "remoteAgentId": "agent-x", "nodeId": "mac", "note": "kept",
         }});
-        let caller = AgentId::from("agent-caller");
-        let merged =
-            merge_sender_attribution(explicit_metadata(&args), Some(&caller), Some("Caller"))
-                .expect("metadata");
-        assert!(merged.get("remoteAgentId").is_none(), "{merged}");
-        assert!(merged.get("nodeId").is_none(), "{merged}");
-        assert_eq!(merged["note"], "kept");
-        assert_eq!(merged["fromAgentId"], "agent-caller");
+        let kept = explicit_metadata(&args).expect("metadata");
+        assert!(kept.get("remoteAgentId").is_none(), "{kept}");
+        assert!(kept.get("nodeId").is_none(), "{kept}");
+        assert_eq!(kept["note"], "kept");
         let other = json!({ "messageMetadata": { "type": "custom", "nodeId": "n" } });
         assert_eq!(explicit_metadata(&other).unwrap()["nodeId"], "n");
     }

@@ -14659,23 +14659,25 @@ impl Services {
             .as_deref()
             .and_then(first_nonempty)
             .or_else(|| task_text_msg.clone());
-        // Collaborator sender preamble (multiplayer): `agentInstructions` /
-        // `taskText` are caller-supplied free text that reaches the child's
-        // model verbatim, so a collaborator's text is annotated like every
-        // other human-authored front door — BEFORE the TASK-C wrapper below,
-        // so the preamble heads the first message. The task-note fallback is
-        // note content, not the caller's text, and stays byte-identical; the
-        // helper is a no-op for owner / administrator / agent / absent callers.
-        // The same caller-supplied text also carries the caller's principal
-        // stamp (`fromPrincipalId`, exactly what the `agent.sendMessage` front
-        // door stamps) so the served row's author resolves to the sender, not
-        // the workspace owner; the note-content fallback is left unstamped.
-        let mut message_metadata = None;
-        if let Some(text) = message.as_mut() {
-            self.annotate_collaborator_sender(&workspace_id, text)
-                .await?;
-            message_metadata = crate::principal_ops::stamp_principal_attribution(None)?;
-        }
+        // The kickoff names its full sender BEFORE the TASK-C wrapper below,
+        // so a person's preamble heads the first message. An agent's
+        // delegation is from the delegating parent, a person's from that
+        // person (instructions or note fallback alike). Only a person's own
+        // `agentInstructions` / `taskText` get the preamble: the task-note
+        // fallback is note content.
+        let sender = crate::principal_ops::TurnSender::delegation(parent_agent_id.as_ref());
+        let text = match message.as_mut() {
+            Some(text) => crate::principal_ops::TurnText::Caller(text),
+            None => crate::principal_ops::TurnText::Derived,
+        };
+        let message_metadata = self
+            .attribute_turn_sender(
+                &sender,
+                crate::principal_ops::TurnTarget::Workspace(&workspace_id),
+                text,
+                None,
+            )
+            .await?;
         // Load the linked task note whenever the delegation names one: the
         // note's title/body feeds the message fallback, the child name
         // derivation, and the TASK-C reference preamble that prefixes the
@@ -14803,16 +14805,6 @@ impl Services {
                 .unwrap_or(0)
                 + 1
         });
-        // An agent's delegation is an agent-to-agent message: attribute the
-        // kickoff (instructions or note fallback) to the delegating parent,
-        // as `ws.agent.create` does, so clients never credit it to a person.
-        if let Some(parent) = &parent_agent_id {
-            message_metadata = Some(json!({
-                "type": "agent_message",
-                "fromAgentId": parent.as_str(),
-                "fromAgentName": parent_session.as_ref().map(|s| s.name.as_str()),
-            }));
-        }
         // D2: resolve the provider up front. Precedence (PROTOCOL §5.5):
         // explicit `provider` param > specialist frontmatter `codingAgent` >
         // settings-derived default. An explicit `provider` must be known and
@@ -16274,20 +16266,26 @@ impl Services {
             "sourceMessageId": source_message_id,
             "sourceUrl": source_url,
         });
-        let outcome = WorkspaceApi::agent_send_message(
-            self,
-            target.workspace_id.clone(),
-            target_agent_id.clone(),
-            message,
-            None,
-            None,
-            None,
-            priority,
-            None,
-            None,
-            None,
-            Some(metadata),
-            intent_core::MessageOrigin::Automatic,
+        // The daemon composed this sender (the chief as "Assistant", with
+        // its source link) after checking the caller, so the send is not
+        // re-attributed to the chief's session name.
+        let outcome = intent_core::with_caller(
+            intent_core::Caller::Daemon,
+            WorkspaceApi::agent_send_message(
+                self,
+                target.workspace_id.clone(),
+                target_agent_id.clone(),
+                message,
+                None,
+                None,
+                None,
+                priority,
+                None,
+                None,
+                None,
+                Some(metadata),
+                intent_core::MessageOrigin::Automatic,
+            ),
         )
         .await?;
 
