@@ -995,7 +995,7 @@ pub struct Services {
     /// the same period boundaries as the marker (genuine settlement, turn
     /// start). In-memory only: after a restart only the persisted marker
     /// guards, so the accepted one-duplicate residual window remains.
-    advisory_wake_periods: Arc<Mutex<HashMap<(AgentId, AgentId), BTreeSet<String>>>>,
+    advisory_wake_periods: Arc<Mutex<AdvisedPrMonitorPeriods>>,
     /// Agent-owned secrets and pending secret requests (PROTOCOL §5.56).
     /// Memory only: never persisted, so a restart drops every value.
     secret_vault: Arc<secret_requests::SecretVault>,
@@ -16837,6 +16837,10 @@ impl Drop for ArchiveFenceGuard {
 
 /// `(workspace_id, idempotency_key)` — the dedupe identity of one
 /// [`with_idempotency`] call (`workspace_id` is `""` for global methods).
+/// `(parent, child)` → the PR monitor ids that pair's advisories covered in
+/// the current wait (see `Services::advisory_wake_periods`).
+type AdvisedPrMonitorPeriods = HashMap<(AgentId, AgentId), BTreeSet<String>>;
+
 pub(crate) type IdempotencyIdent = (String, String);
 
 /// The [`with_idempotency`] in-flight registry: a same-key caller racing the

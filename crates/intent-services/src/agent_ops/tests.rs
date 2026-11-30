@@ -27736,7 +27736,12 @@ async fn owner_pr_unmonitor_settles_deferred_watch() {
     // Advisory already delivered this episode: the monitoring idle defers
     // silently (marker recorded, watch armed) — the backstop under test.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &[monitor.monitor_id.0.clone()])
+        .record_advisory_wake_delivery(
+            &parent,
+            &child,
+            &now_iso(),
+            std::slice::from_ref(&monitor.monitor_id.0),
+        )
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
