@@ -28,7 +28,7 @@ pub use invite::InviteLinkResolver;
 #[cfg(windows)]
 pub use listener::pipe_name_for_socket_path;
 #[cfg(unix)]
-pub use listener::serve_uds_with_connections;
+pub use listener::{bind_uds, serve_bound_uds_with_connections, serve_uds_with_connections};
 pub use listener::{serve_uds, serve_uds_with_reverse};
 pub use protocol::{MAX_INBOUND_MESSAGE_BYTES, MAX_OUTBOUND_MESSAGE_BYTES, PROTOCOL_VERSION};
 pub use reverse::{

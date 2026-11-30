@@ -191,16 +191,66 @@ pub async fn serve_uds_with_connections<F>(
 where
     F: Future<Output = ()>,
 {
+    let listener = bind_uds(socket_path)?;
+    serve_bound_uds_with_connections(
+        listener,
+        api,
+        bus,
+        socket_path,
+        control,
+        server_pairing_info,
+        reverse_registry,
+        limiter,
+        connections,
+        shutdown,
+    )
+    .await
+}
+
+/// Bind the local socket at `socket_path` with mode `0600`, removing a stale
+/// socket file first (§5.1). The socket accepts connections once this
+/// returns: a caller that binds before spawning the serve loop can announce
+/// the socket without racing its `listen(2)`.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error if the socket cannot be bound.
+#[cfg(unix)]
+pub fn bind_uds(socket_path: &Path) -> std::io::Result<UnixListener> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Remove a stale socket file before binding (§5.1).
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
-
     let listener = UnixListener::bind(socket_path)?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// [`serve_uds_with_connections`] on a socket [`bind_uds`] bound at
+/// `socket_path`; the socket file is removed when serving stops.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error if serving the local socket fails.
+#[cfg(unix)]
+#[expect(clippy::too_many_arguments)]
+pub async fn serve_bound_uds_with_connections<F>(
+    listener: UnixListener,
+    api: Arc<dyn WorkspaceApi>,
+    bus: EventBus,
+    socket_path: &Path,
+    control: Option<Arc<dyn SystemControl>>,
+    server_pairing_info: Option<Arc<dyn crate::server::ServerPairingInfo>>,
+    reverse_registry: Arc<PrimaryReverseRegistry>,
+    limiter: RpcLimiter,
+    connections: Option<crate::connection_set::ConnectionHook>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
     tracing::info!(path = %socket_path.display(), "intentd listening on UDS");
     // REV-2: `client:*` events for the shared registry (no-op when the WSS
     // listener already spawned the publisher).
