@@ -2009,6 +2009,11 @@ const STAGED_RESTART_SCRIPT_WAIT_CAP: Duration = Duration::from_secs(90 * 60);
 /// stays testable without a script registry.
 type CommandScriptsProbe = Arc<dyn Fn() -> intent_services::CommandScriptActivity + Send + Sync>;
 
+/// Probe for other backends' work on this machine
+/// (`executor::ExecutorSlot::work`); injected like [`CommandScriptsProbe`].
+#[cfg(unix)]
+type RemoteWorkProbe = Arc<dyn Fn() -> executor::RemoteWork + Send + Sync>;
+
 /// Exit status mirroring a default-disposition SIGPIPE death (128 + 13), the
 /// code shells report for standard Unix tools whose output pipe closes early.
 const SIGPIPE_EXIT_CODE: i32 = 141;
@@ -3056,9 +3061,13 @@ async fn cmd_serve_owned(
         Arc::new(move || services.command_script_activity())
     };
     #[cfg(unix)]
-    let idle_update_state = Arc::new(IdleUpdateState::with_command_scripts(
+    let idle_update_state = Arc::new(IdleUpdateState::with_probes(
         SITTER_IDLE_RESTART.load(std::sync::atomic::Ordering::Relaxed),
         command_scripts.clone(),
+        {
+            let slot = executor_slot.clone();
+            Arc::new(move || slot.work())
+        },
     ));
 
     let remote_links: Arc<dyn Fn() -> intent_transport::RemoteLinks + Send + Sync> = {
@@ -5866,6 +5875,12 @@ struct IdleUpdateState {
     restart_pending: std::sync::atomic::AtomicBool,
     /// Running command-mode scripts count as busy for the handshake.
     command_scripts: CommandScriptsProbe,
+    /// Other backends' remote turns and machine script runs count as busy
+    /// too (intent-hq/intent#10372).
+    remote_work: RemoteWorkProbe,
+    /// When remote work was last seen running. The probe is sampled, so this
+    /// stands in for the settle edge local runs record.
+    remote_busy_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// When a pending staged restart stops waiting for running command
     /// scripts ([`STAGED_RESTART_SCRIPT_WAIT_CAP`] after scripts first held
     /// it alone); `None` until then.
@@ -5933,12 +5948,24 @@ impl IdleUpdateState {
         Self::with_command_scripts(advertised, Arc::new(Default::default))
     }
 
+    /// Test constructor: no remote work.
+    #[cfg(test)]
     fn with_command_scripts(advertised: bool, command_scripts: CommandScriptsProbe) -> Self {
+        Self::with_probes(advertised, command_scripts, Arc::new(Default::default))
+    }
+
+    fn with_probes(
+        advertised: bool,
+        command_scripts: CommandScriptsProbe,
+        remote_work: RemoteWorkProbe,
+    ) -> Self {
         Self {
             advertised,
             boot_at: std::time::Instant::now(),
             restart_pending: std::sync::atomic::AtomicBool::new(false),
             command_scripts,
+            remote_work,
+            remote_busy_at: std::sync::Mutex::new(None),
             script_wait_deadline: std::sync::Mutex::new(None),
             shutdown_cause: std::sync::atomic::AtomicU8::new(ShutdownCause::Undecided as u8),
             timing: std::sync::Mutex::new(IdleUpdateTiming::default()),
@@ -5979,8 +6006,40 @@ impl IdleUpdateState {
         self.shutdown_cause() == ShutdownCause::RestartForUpdate
     }
 
+    /// Command runs in flight: this daemon's and other backends' machine
+    /// script runs. A remote run's settle is when remote work was last
+    /// seen.
     fn command_scripts(&self) -> intent_services::CommandScriptActivity {
-        (self.command_scripts)()
+        let local = (self.command_scripts)();
+        let remote = self.remote_work();
+        intent_services::CommandScriptActivity {
+            in_flight: local.in_flight + remote.scripts,
+            last_settled_at: local.last_settled_at.max(self.remote_busy_at()),
+        }
+    }
+
+    /// Turns in flight: `local` plus other backends' remote turns.
+    fn busy_turns(&self, local: usize) -> usize {
+        local + self.remote_work().turns
+    }
+
+    fn remote_work(&self) -> executor::RemoteWork {
+        let work = (self.remote_work)();
+        if work.turns > 0 || work.scripts > 0 {
+            *self
+                .remote_busy_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
+        }
+        work
+    }
+
+    fn remote_busy_at(&self) -> Option<std::time::Instant> {
+        *self
+            .remote_busy_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn script_wait_deadline(&self) -> Option<std::time::Instant> {
@@ -6101,8 +6160,11 @@ impl DaemonControl {
             .effective
             .updates
             .check_on_idle;
+        let busy_turns = self
+            .idle_update_state
+            .busy_turns(self.manager.list_busy().len());
         self.idle_update_state
-            .status(enabled, supervised, self.manager.list_busy().len())
+            .status(enabled, supervised, busy_turns)
     }
 
     #[cfg(not(unix))]
@@ -6288,8 +6350,9 @@ fn spawn_idle_update_requester(
             ticker.tick().await;
             let now = std::time::Instant::now();
             let mut timing = state.timing();
+            let turns_idle_since = manager.idle_since().filter(|_| state.busy_turns(0) == 0);
             timing.idle_since = combined_idle_since(
-                manager.idle_since(),
+                turns_idle_since,
                 scripts_idle_since(state.command_scripts(), state.boot_at),
             );
             let policy = IdleUpdatePolicy::from_settings(
@@ -6417,7 +6480,7 @@ fn spawn_staged_restart_watcher(
                     );
                     return;
                 }
-                let busy = manager.list_busy().len();
+                let busy = state.busy_turns(manager.list_busy().len());
                 let scripts = state.command_scripts().in_flight;
                 let now = std::time::Instant::now();
                 if busy == 0 && scripts > 0 && script_deadline.is_none() {
@@ -9741,6 +9804,52 @@ for line in sys.stdin:
 
         // A turn in flight still blocks regardless of scripts.
         assert_eq!(combined_idle_since(None, Some(boot)), None);
+    }
+
+    /// intent-hq/intent#10372: a node restarted for an idle update while
+    /// another backend's agent ran a turn and a script on it. Remote turns
+    /// and machine script runs count as busy like local ones, and the idle
+    /// grace starts again when they end, not at boot.
+    #[cfg(unix)]
+    #[test]
+    fn remote_work_counts_as_busy_for_the_idle_update() {
+        let remote = Arc::new(std::sync::Mutex::new(executor::RemoteWork::default()));
+        let probe = remote.clone();
+        let state = IdleUpdateState::with_probes(
+            true,
+            Arc::new(Default::default),
+            Arc::new(move || *probe.lock().unwrap()),
+        );
+        assert_eq!(state.busy_turns(0), 0);
+        assert_eq!(
+            state.command_scripts(),
+            intent_services::CommandScriptActivity::default()
+        );
+
+        *remote.lock().unwrap() = executor::RemoteWork {
+            turns: 1,
+            scripts: 2,
+        };
+        let seen = std::time::Instant::now();
+        assert_eq!(state.busy_turns(3), 4, "remote turns add to local ones");
+        assert_eq!(state.command_scripts().in_flight, 2);
+        assert_eq!(state.status(true, true, 0).running_scripts, 2);
+        assert_eq!(
+            scripts_idle_since(state.command_scripts(), state.boot_at),
+            None
+        );
+
+        *remote.lock().unwrap() = executor::RemoteWork::default();
+        let after = state.command_scripts();
+        assert_eq!(after.in_flight, 0);
+        assert!(
+            after.last_settled_at.is_some_and(|at| at >= seen),
+            "the grace restarts from the last remote work seen: {after:?}"
+        );
+        assert_eq!(
+            scripts_idle_since(after, state.boot_at),
+            after.last_settled_at
+        );
     }
 
     /// `system.status` reports the in-flight command runs, and the script

@@ -1965,6 +1965,130 @@ async fn shutdown_stops_backends_together() {
     node.stop().await;
 }
 
+/// Poll `service.work()` until `want` holds; panics after [`wait`].
+async fn work_reaches(
+    service: &crate::executor::ExecutorService,
+    want: impl Fn(crate::executor::RemoteWork) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + wait();
+    loop {
+        let work = service.work();
+        if want(work) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "remote work stuck at {work:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// intent-hq/intent#10372: a node restarted for an idle update while a
+/// backend's remote agent ran a turn and a script on it, because the idle
+/// check saw only local work. A remote turn in flight counts as work.
+#[tokio::test]
+async fn a_remote_turn_in_flight_counts_as_work() {
+    let Some(providers) = fixture_providers() else {
+        eprintln!("skipping: node not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start_with(
+        dir.path(),
+        MachineApi::new(),
+        CountAdmission::new(2),
+        providers,
+    )
+    .await;
+    let mut dialed = dial_link(&node.endpoint, hello(1, "lease-1", 0))
+        .await
+        .unwrap();
+    replay_complete(&mut dialed).await;
+    let agent = AgentId::from("a-busy");
+    dialed
+        .link
+        .send(&launch_of(&agent.0, "mock"))
+        .await
+        .unwrap();
+    assert_eq!(node.service.work(), crate::executor::RemoteWork::default());
+    dialed
+        .link
+        .send(&LinkFrame::Prompt {
+            agent_id: agent.clone(),
+            turn_id: "t1".into(),
+            prompt: vec![serde_json::json!({ "type": "text", "text": "@block" })],
+        })
+        .await
+        .unwrap();
+    work_reaches(&node.service, |work| work.turns == 1).await;
+    dialed
+        .link
+        .send(&LinkFrame::Cancel {
+            agent_id: agent.clone(),
+        })
+        .await
+        .unwrap();
+    work_reaches(&node.service, |work| work.turns == 0).await;
+    node.stop().await;
+}
+
+/// A remote agent's machine script run counts as work until it exits
+/// (intent-hq/intent#10372: the node's update killed `./scripts/setup.sh`).
+#[tokio::test]
+async fn a_remote_script_run_counts_as_work() {
+    use intent_core::node_link::{ScriptProcessRef, ScriptStartCommand};
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start(dir.path(), 2).await;
+    let agent = AgentId::from("a-script");
+    let mut offer = hello(1, "lease-1", 0);
+    offer.lease_agents = vec![agent.clone()];
+    let mut dialed = dial_link(&node.endpoint, offer).await.unwrap();
+    replay_complete(&mut dialed).await;
+    std::fs::create_dir_all(
+        dir.path()
+            .join("executor")
+            .join(&node.api.credential(&token()).id.0)
+            .join("agents")
+            .join(&agent.0)
+            .join("work"),
+    )
+    .unwrap();
+    dialed
+        .link
+        .send(&LinkFrame::ScriptStart(ScriptStartCommand {
+            owner: agent.clone().into(),
+            script_id: "s1".into(),
+            spawn_id: "spawn-1".into(),
+            command: "sleep 60".into(),
+            mode: intent_core::ScriptMode::Command,
+            cwd: None,
+            env: vec![],
+        }))
+        .await
+        .unwrap();
+    loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptStarted(started)) if started.spawn_id == "spawn-1" => break,
+            Some(LinkFrame::ScriptExited(exited)) => panic!("script did not start: {exited:?}"),
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    }
+    work_reaches(&node.service, |work| work.scripts == 1 && work.turns == 0).await;
+    dialed
+        .link
+        .send(&LinkFrame::ScriptStop(ScriptProcessRef {
+            owner: agent.clone().into(),
+            script_id: "s1".into(),
+            spawn_id: "spawn-1".into(),
+        }))
+        .await
+        .unwrap();
+    work_reaches(&node.service, |work| work.scripts == 0).await;
+    node.stop().await;
+}
+
 /// A final stop over a script whose reaper never finishes is not
 /// acknowledged (the backend resends it), and it answers within the reap
 /// bound instead of hanging, so a later stop or launch is not stuck behind

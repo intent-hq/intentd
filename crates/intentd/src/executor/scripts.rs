@@ -459,6 +459,12 @@ impl ScriptProcesses {
         Self::wait_reaped(waits).await;
     }
 
+    /// How many processes are recorded as running (each until its reaper
+    /// has recorded its exit): the idle update counts them as work.
+    pub(super) fn running_count(&self) -> usize {
+        lock(&self.running).len()
+    }
+
     /// Whether `process` is still recorded as running (until its reaper
     /// has recorded its exit).
     #[cfg(test)]

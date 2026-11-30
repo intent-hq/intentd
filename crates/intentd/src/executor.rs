@@ -663,6 +663,17 @@ impl ExecutorService {
             .collect()
     }
 
+    /// Every linked backend's work here now (see [`RemoteWork`]).
+    pub(crate) fn work(&self) -> RemoteWork {
+        lock(&self.backends)
+            .values()
+            .map(|backend| backend.runner.work())
+            .fold(RemoteWork::default(), |sum, work| RemoteWork {
+                turns: sum.turns + work.turns,
+                scripts: sum.scripts + work.scripts,
+            })
+    }
+
     /// How many backends hold an open inbound link to this machine now.
     pub(crate) fn linked_backends(&self) -> usize {
         lock(&self.backends)
@@ -913,6 +924,17 @@ impl ExecutorLiveness for ExecutorService {
     }
 }
 
+/// Other backends' work on this machine now. The idle update counts it as
+/// busy like local work: turns hold a staged restart, script runs hold it up
+/// to the script cap (intent-hq/intent#10372).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RemoteWork {
+    /// Remote agents' turns running.
+    pub(crate) turns: usize,
+    /// Machine script runs: remote agents' and their workspace homes'.
+    pub(crate) scripts: usize,
+}
+
 /// The executor host the daemon's listeners are built with before the
 /// service exists (the listener starts before the store is ready). Until
 /// the service is installed, `/node/*` is refused as disabled.
@@ -931,6 +953,14 @@ impl ExecutorSlot {
         self.0
             .get()
             .map(|service| service.agent_roots())
+            .unwrap_or_default()
+    }
+
+    /// [`ExecutorService::work`]; none before the service is installed.
+    pub(crate) fn work(&self) -> RemoteWork {
+        self.0
+            .get()
+            .map(|service| service.work())
             .unwrap_or_default()
     }
 

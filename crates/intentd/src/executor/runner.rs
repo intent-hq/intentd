@@ -1467,6 +1467,20 @@ impl Runner {
         ids
     }
 
+    /// This backend's work here now: turns running and machine script
+    /// runs (its agents' and its homes').
+    pub(super) fn work(&self) -> super::RemoteWork {
+        let turns = lock(&self.inner.state)
+            .agents
+            .values()
+            .filter(|agent| *agent.busy.borrow())
+            .count();
+        super::RemoteWork {
+            turns,
+            scripts: self.inner.scripts.running_count(),
+        }
+    }
+
     /// Every running agent's provider process pid with what its launch
     /// said, tagged with `owner`, for the memory sampler. Agents still
     /// starting (no process yet) or already stopped are left out.
