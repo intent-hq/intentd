@@ -685,6 +685,7 @@ impl McpHub {
             .collect();
         // Remote probes run concurrently (each bounded by [`PROBE_TIMEOUT`]),
         // so slow endpoints cannot serialize the sweep and starve stdio pings.
+        // request-scope: allow — joined in place; MCP health probes (the hub and mcp.* methods are owner-only)
         let mut remote_probes = tokio::task::JoinSet::new();
         for (id, probe) in targets {
             if self.background_stopping() {

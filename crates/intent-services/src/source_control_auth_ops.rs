@@ -1752,7 +1752,7 @@ impl crate::Services {
     ) -> Result<crate::direct_secret_ops::Completion> {
         self.secrets
             .persist_gitlab_pat_observed(
-                self.gitlab_secret_store.clone(),
+                (*self.gitlab_secret_store).clone(),
                 token,
                 guard.lease(),
                 write
@@ -1837,7 +1837,7 @@ impl crate::Services {
                 ));
             }
             let stored = intent_sourcecontrol::gitlab_auth::stored_credential(
-                self.gitlab_secret_store.clone(),
+                (*self.gitlab_secret_store).clone(),
             )
             .await
             .map_err(crate::pr_ops::map_sc_err)?;
@@ -1849,7 +1849,7 @@ impl crate::Services {
                 };
                 let write = write.map_err(crate::pr_ops::map_sc_err)?;
                 crate::source_control_auth_ops::revoke_owned(
-                    self.gitlab_secret_store.clone(),
+                    (*self.gitlab_secret_store).clone(),
                     &self.secrets,
                     guard,
                     write.clone(),
@@ -1918,7 +1918,7 @@ impl crate::Services {
         let started = intent_sourcecontrol::gitlab_auth::start_device_grant_with_store(
             &host,
             &client_id,
-            self.gitlab_secret_store.clone(),
+            (*self.gitlab_secret_store).clone(),
         )
         .await;
         let mut guard = self.gitlab_auth.lock().await;
@@ -1965,12 +1965,12 @@ impl crate::Services {
         let _poll = self
             .store_tasks
             .spawn_draining(run_gitlab_poll_loop(
-                self.gitlab_auth.clone(),
-                self.settings_tasks.clone(),
-                self.secrets.clone(),
+                (*self.gitlab_auth).clone(),
+                (*self.settings_tasks).clone(),
+                (*self.secrets).clone(),
                 self.event_bus.clone(),
-                self.settings_registry.clone(),
-                self.gitlab_credential_gate.clone(),
+                (*self.settings_registry).clone(),
+                (*self.gitlab_credential_gate).clone(),
                 flow_id,
                 host.clone(),
                 flow,

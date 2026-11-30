@@ -1434,6 +1434,7 @@ pub async fn provider_auth_status<S: std::hash::BuildHasher>(
     // JoinSet (not bare `tokio::spawn`) so dropping this future — client
     // disconnect / request cancellation — aborts in-flight probe tasks
     // instead of leaving CLIs/ACP probes running in the background.
+    // request-scope: allow — joined in place; provider sign-in probes, no store access
     let mut set = tokio::task::JoinSet::new();
     for (index, id) in selected.iter().enumerate() {
         let id: &'static str = id;

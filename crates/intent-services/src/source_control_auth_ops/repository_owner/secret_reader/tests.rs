@@ -185,7 +185,7 @@ pub(crate) async fn refresh_original(
     assert!(crate::source_control_auth_ops::try_refresh(
         host,
         client.as_deref(),
-        service.gitlab_secret_store.clone(),
+        (*service.gitlab_secret_store).clone(),
         &service.secrets,
         &guard,
         write
@@ -638,7 +638,7 @@ async fn reader_post_load_authority_denial_or_real_replacement_prevents_http() {
         let server = Server::new().await;
         let f = Fixture::new(&server).await;
         let authority = Arc::new(PausedAuthority {
-            gate: f.service.gitlab_credential_gate.clone(),
+            gate: (*f.service.gitlab_credential_gate).clone(),
             pause: intentd_test_support::PausePoint::unshared("authority revalidation"),
             deny: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1057,7 +1057,7 @@ async fn original_auth_probe_receipt_rejects_late_200_and_401_for_same_token_suc
 async fn observed_auth_material_mismatch_retires_only_original_proof_without_byte_resurrection() {
     let server = Server::new().await;
     let f = Fixture::new(&server).await;
-    let source = f.service.gitlab_secret_store.clone();
+    let source = (*f.service.gitlab_secret_store).clone();
     let bytes = std::fs::read(source.path()).unwrap();
     let request = f.request();
     assert_eq!(
@@ -1100,7 +1100,7 @@ async fn observed_auth_material_mismatch_retires_only_original_proof_without_byt
 async fn external_removal_between_own_token_reads_cannot_authorize_cold_empty_operand() {
     let server = Server::new().await;
     let f = Fixture::unadopted(&server).await;
-    let source = f.service.gitlab_secret_store.clone();
+    let source = (*f.service.gitlab_secret_store).clone();
     source.delete(SECRET_ACCOUNT).unwrap();
     f.service
         .reconcile_gitlab_repository_binding()
@@ -1167,7 +1167,7 @@ async fn refresh_operand_interval(retry: bool, rewrite: bool) {
     let mut f = Fixture::unadopted(&server).await;
     let bus = crate::events::EventBus::new(f.service.store.clone());
     Arc::get_mut(&mut f.service).unwrap().event_bus = Some(bus);
-    let source = f.service.gitlab_secret_store.clone();
+    let source = (*f.service.gitlab_secret_store).clone();
     source.store(REFRESH_SECRET_ACCOUNT, "old-refresh").unwrap();
     source
         .store(

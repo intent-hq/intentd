@@ -505,6 +505,7 @@ impl Services {
         let candidates = self.import_candidates(params.provider.as_deref())?;
         let manager = self.require_import_manager()?;
         let cwd = std::env::temp_dir();
+        // request-scope: allow — joined in place; session import is owner-only and these tasks read provider transcripts
         let mut tasks = tokio::task::JoinSet::new();
         for (index, provider) in candidates.iter().cloned().enumerate() {
             let manager = manager.clone();
@@ -1103,6 +1104,7 @@ async fn attach_repo_roots(page: &mut [Value]) {
         .collect();
     distinct.sort();
     distinct.dedup();
+    // request-scope: allow — joined in place; resolves repository roots on disk, no store access
     let mut tasks = tokio::task::JoinSet::new();
     for cwd in distinct {
         tasks.spawn(async move {

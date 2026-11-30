@@ -269,16 +269,49 @@ where
     tokio::spawn(with_caller(Caller::Daemon, f))
 }
 
+/// `tokio::spawn` as is, binding no caller (the task sees none unless `f`
+/// binds one, as `with_caller(captured, …)` does), for the store and for
+/// service work that must not change its caller. Inside a request-write
+/// scope this is a tripwire hit ([`crate::request_scope::owner_local`]): the
+/// spawned task drops the scope and writes as the owner. Service code
+/// prefers [`spawn_daemon`] or [`spawn_with_current_caller`]; the
+/// caller-binding lint treats this like a bare `tokio::spawn`.
+pub fn spawn_detached<F>(f: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    crate::request_scope::owner_local("spawn_detached");
+    tokio::spawn(f)
+}
+
+/// [`spawn_detached`] on `runtime`, for code that holds a runtime handle
+/// (a `Drop` guard that may run outside a runtime context). Inside a
+/// request-write scope this is a tripwire hit.
+pub fn spawn_detached_on<F>(
+    runtime: &tokio::runtime::Handle,
+    f: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    crate::request_scope::owner_local("spawn_detached");
+    runtime.spawn(f)
+}
+
 /// Spawn work with the current caller and wire credential captured at spawn.
 /// Unlike daemon-internal work, a request's child must not acquire daemon
 /// authority. An absent caller stays absent, including for standalone tools.
 /// Dropping the returned handle detaches the task, just like `tokio::spawn`;
 /// resource owners can therefore finish cleanup after their waiter is canceled.
+/// Inside a request-write scope this is a tripwire hit, like [`spawn_daemon`].
 pub fn spawn_with_current_caller<F>(f: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    crate::request_scope::owner_local("spawn_with_current_caller");
     let caller = current_caller();
     let credential = current_wire_credential();
     tokio::spawn(with_wire_credential(credential, async move {

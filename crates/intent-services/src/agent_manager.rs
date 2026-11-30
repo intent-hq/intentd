@@ -3552,7 +3552,7 @@ fn spawn_unsloth_status_publisher(
 ) -> tokio::sync::mpsc::UnboundedSender<(crate::unsloth_server::StatusLevel, String)> {
     let (status_tx, mut status_rx) =
         tokio::sync::mpsc::unbounded_channel::<(crate::unsloth_server::StatusLevel, String)>();
-    let tasks = services.store_tasks.clone();
+    let tasks = (*services.store_tasks).clone();
     let _ = tasks.spawn_draining(async move {
         while let Some((level, message)) = status_rx.recv().await {
             services
@@ -3876,7 +3876,7 @@ impl AgentManager {
 
         // Keep idle agents with running provider workers (§5.5b) out of the
         // TTL sweep and last in pressure eviction.
-        let workers = services.agent_workers.clone();
+        let workers = (*services.agent_workers).clone();
         let keep_alive: KeepAliveFn = Arc::new(move |id| workers.has_running_workers(id));
 
         Self {
@@ -10315,7 +10315,7 @@ impl AgentManager {
         redrive_error_park: bool,
     ) -> intent_core::BoxFuture<'static, ()> {
         Box::pin(async move {
-            let tasks = self.services.turn_start_tasks.clone();
+            let tasks = (*self.services.turn_start_tasks).clone();
             let drain = Box::pin(async move {
                 let services = self.services.clone();
                 services
@@ -14598,7 +14598,7 @@ impl AgentManager {
                 let id = id.clone();
                 // The released claim can discover revoked queue entries before
                 // delivery admission. Own that durable cleanup through final drain.
-                let tasks = services.store_tasks.clone();
+                let tasks = (*services.store_tasks).clone();
                 let _ = tasks.spawn_draining(async move {
                     let Some(mgr) = services.agent_manager() else {
                         return;
@@ -14850,10 +14850,11 @@ fn spawn_owned_cleanup<F>(runtime: &tokio::runtime::Handle, cleanup: F) -> JoinH
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    runtime.spawn(intent_core::with_caller(
-        intent_core::Caller::Daemon,
-        cleanup,
-    ))
+    // caller-binding: allow — binds Caller::Daemon itself (with_caller)
+    intent_core::caller::spawn_detached_on(
+        runtime,
+        intent_core::with_caller(intent_core::Caller::Daemon, cleanup),
+    )
 }
 
 /// A launch dir travelling through the owned cleanup: [`Self::remove`]

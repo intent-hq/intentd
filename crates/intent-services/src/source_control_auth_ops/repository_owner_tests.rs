@@ -529,7 +529,7 @@ async fn wrong_host_and_old_rejection_are_noops_but_matching_cleanup_retires() {
     disconnect_gitlab_if_current(
         &f.svc.secrets,
         &Arc::new(std::sync::Mutex::new(None)),
-        f.svc.gitlab_secret_store.clone(),
+        (*f.svc.gitlab_secret_store).clone(),
         &|| true,
         &f.svc.gitlab_credential_gate,
         None,
@@ -544,7 +544,7 @@ async fn wrong_host_and_old_rejection_are_noops_but_matching_cleanup_retires() {
     disconnect_gitlab_if_current(
         &f.svc.secrets,
         &Arc::new(std::sync::Mutex::new(None)),
-        f.svc.gitlab_secret_store.clone(),
+        (*f.svc.gitlab_secret_store).clone(),
         &|| true,
         &f.svc.gitlab_credential_gate,
         None,
@@ -745,7 +745,7 @@ async fn real_refresh_retains_in_flight_quota_and_ignores_old_token_rejection() 
     f.device_expiry("0");
     let binding = f.directory.binding().unwrap();
     let admission = f.admission(&server);
-    let reader = FixtureSecretReader(f.svc.gitlab_secret_store.clone());
+    let reader = FixtureSecretReader((*f.svc.gitlab_secret_store).clone());
     let ticket = f
         .directory
         .acquire_exact(&admission, &reader, Duration::from_secs(2))
@@ -818,7 +818,7 @@ impl EffectPause {
         let held = pause.clone();
         let count = AtomicUsize::new(0);
         let directory = f.directory.clone();
-        let store = f.svc.gitlab_secret_store.clone();
+        let store = (*f.svc.gitlab_secret_store).clone();
         f.svc
             .gitlab_credential_gate
             .set_write_probe(Arc::new(move || {

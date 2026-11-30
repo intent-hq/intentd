@@ -13,9 +13,20 @@
 //!
 //! `SQLite` (one daemon per database) only records the writes it opens.
 //!
+//! A service's process-local state is wrapped in [`ProcessLocal`], so every
+//! access to it under the scope is a tripwire hit; an inventory test in
+//! `intent-services` (`request_role_inventory`) classifies every `Services`
+//! field, as `tenant_registry::request_role_inventory` does for the
+//! Postgres store's tenant state. Not covered: the feature crates' state,
+//! the agent manager's own maps, and a handle taken out of a
+//! `ProcessLocal` before the scope (recorded when taken, not when used).
+//!
 //! The scope is set in one place, the router; services must not branch on
 //! it. A task spawned from inside the scope does not inherit it: its writes
-//! run as the owner, so [`crate::spawn_daemon`] counts as a tripwire hit.
+//! run as the owner, so [`crate::spawn_daemon`],
+//! [`crate::caller::spawn_with_current_caller`] and [`crate::spawn_detached`]
+//! count as tripwire hits, and a source lint (`caller_binding_lint`) keeps
+//! raw spawns out of `intent-services` and `intent-store`.
 //! See `docs/ARCHITECTURE.md` (monorepo), "Owner work vs request writes".
 
 use std::collections::BTreeSet;
@@ -49,6 +60,18 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
         "the event bus hands a durable event to its writer task, which appends it as the \
          owner outside the scope; stage D needs the append in the request's own write \
          (or a cross-process event writer)",
+    ),
+    (
+        "event_fanout",
+        "the event bus fans an event out to this process's subscribers (and the machine's \
+         home relay) only; stage D needs a cross-process fabric so the clients of other \
+         processes see it",
+    ),
+    (
+        "agent_activity",
+        "replies read the live agent activity (running agents and the idle grace window) \
+         through `workspace_activity` (`ProcessLocal::accepted_read`); writes to it still \
+         trip. Stage D needs it shared or read from the process that runs the agents",
     ),
     (
         "display_status_cache",
@@ -147,9 +170,175 @@ pub fn owner_local(gate: &'static str) {
     }
 }
 
+/// Process-local state of a long-lived service part, behind the tripwire:
+/// every access (each [`Deref`](std::ops::Deref)) inside a request-write
+/// scope records the state's gate, through [`owner_local`] or, for state
+/// made with [`ProcessLocal::accepted`], [`accepted_owner_local`]. Outside a
+/// scope an access costs one task-local lookup.
+///
+/// Wrapping the field, rather than calling the tripwire at chosen entry
+/// points, means no access path can miss it. Clones share the state, like
+/// the `Arc` it replaces, and the handle is one pointer wide.
+pub struct ProcessLocal<T>(Arc<Local<T>>);
+
+struct Local<T> {
+    gate: &'static str,
+    accepted: bool,
+    value: T,
+}
+
+impl<T> ProcessLocal<T> {
+    /// Process-local state named `gate`: a request write that reaches it is
+    /// not yet safe across processes.
+    pub fn new(gate: &'static str, value: T) -> Self {
+        Self(Arc::new(Local {
+            gate,
+            accepted: false,
+            value,
+        }))
+    }
+
+    /// Process-local state accepted for stage C: `gate` is one of
+    /// [`ACCEPTED_OWNER_LOCAL`], which says what stage D needs instead.
+    ///
+    /// # Panics
+    /// When `gate` is not listed in [`ACCEPTED_OWNER_LOCAL`].
+    pub fn accepted(gate: &'static str, value: T) -> Self {
+        assert!(
+            ACCEPTED_OWNER_LOCAL.iter().any(|(name, _)| *name == gate),
+            "{gate} is not in ACCEPTED_OWNER_LOCAL"
+        );
+        Self(Arc::new(Local {
+            gate,
+            accepted: true,
+            value,
+        }))
+    }
+
+    /// The same gate, of the same kind, over a new value: for a builder
+    /// that swaps the state before the service is shared.
+    #[must_use]
+    pub fn renew(this: &Self, value: T) -> Self {
+        Self(Arc::new(Local {
+            gate: this.0.gate,
+            accepted: this.0.accepted,
+            value,
+        }))
+    }
+
+    /// The state, mutably, while this is its only handle (a builder or a
+    /// test, before the service is shared); records nothing.
+    pub fn get_mut(this: &mut Self) -> Option<&mut T> {
+        Arc::get_mut(&mut this.0).map(|local| &mut local.value)
+    }
+
+    /// The state, read under accepted gate `gate` (one of
+    /// [`ACCEPTED_OWNER_LOCAL`]) instead of its own: for the one read site
+    /// a request-safe method may reach, while every other access, writes
+    /// included, still records the state's own gate.
+    ///
+    /// # Panics
+    /// In debug builds, when `gate` is not listed in [`ACCEPTED_OWNER_LOCAL`].
+    #[must_use]
+    pub fn accepted_read<'a>(this: &'a Self, gate: &'static str) -> &'a T {
+        accepted_owner_local(gate);
+        &this.0.value
+    }
+
+    /// The gate an access records.
+    #[must_use]
+    pub fn gate(this: &Self) -> &'static str {
+        this.0.gate
+    }
+
+    /// Whether both handles share one state.
+    #[must_use]
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        Arc::ptr_eq(&this.0, &other.0)
+    }
+}
+
+impl<T> Clone for ProcessLocal<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::ops::Deref for ProcessLocal<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        let local = &*self.0;
+        if local.accepted {
+            accepted_owner_local(local.gate);
+        } else {
+            owner_local(local.gate);
+        }
+        &local.value
+    }
+}
+
+impl<T> std::fmt::Debug for ProcessLocal<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessLocal")
+            .field("gate", &self.0.gate)
+            .field("accepted", &self.0.accepted)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn process_local_state_records_every_scoped_access() {
+        let local = ProcessLocal::new("queues", Mutex::new(0_u32));
+        let shown = ProcessLocal::accepted("display_status_cache", 7_u32);
+        *local.lock().unwrap() += 1;
+        assert_eq!(*shown, 7);
+        let log = ScopeLog::default();
+        let clone = local.clone();
+        scope(log.clone(), async {
+            *clone.lock().unwrap() += 1;
+            assert_eq!(*shown, 7);
+        })
+        .await;
+        assert_eq!(*local.lock().unwrap(), 2, "clones share the state");
+        assert!(ProcessLocal::ptr_eq(&local, &clone));
+        assert_eq!(ProcessLocal::gate(&local), "queues");
+        let read_log = ScopeLog::default();
+        scope(read_log.clone(), async {
+            assert_eq!(
+                *ProcessLocal::accepted_read(&local, "agent_activity")
+                    .lock()
+                    .unwrap(),
+                2
+            );
+        })
+        .await;
+        assert_eq!(read_log.counts().accepted, vec!["agent_activity"]);
+        assert!(read_log.counts().owner_local.is_empty());
+        let renewed = ProcessLocal::renew(&shown, 8_u32);
+        assert!(!ProcessLocal::ptr_eq(&renewed, &shown.clone()));
+        assert_eq!(ProcessLocal::gate(&renewed), "display_status_cache");
+        let counts = log.counts();
+        assert_eq!(counts.owner_local, vec!["queues"]);
+        assert_eq!(counts.accepted, vec!["display_status_cache"]);
+        assert_eq!(
+            std::mem::size_of::<ProcessLocal<HashMapLike>>(),
+            std::mem::size_of::<usize>(),
+            "one pointer wide, like the Arc it replaces"
+        );
+    }
+
+    type HashMapLike = std::collections::HashMap<String, Vec<String>>;
+
+    #[test]
+    #[should_panic(expected = "not in ACCEPTED_OWNER_LOCAL")]
+    fn accepted_state_must_be_listed() {
+        let _ = ProcessLocal::accepted("unlisted", ());
+    }
 
     #[tokio::test]
     async fn the_scope_logs_only_inside_it() {

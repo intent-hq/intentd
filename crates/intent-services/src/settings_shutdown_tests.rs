@@ -595,7 +595,11 @@ async fn gitlab_probe_retains_refresh_and_disconnect_results_through_shutdown() 
             let mut services = services
                 .with_gitlab_secret_store(raw.clone())
                 .with_secret_store(Arc::new(raw.clone()));
-            Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+            Arc::get_mut(
+                intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+            )
+            .unwrap()
+            .write_timeout = Duration::from_millis(10);
             for account in [
                 SECRET_ACCOUNT,
                 REFRESH_SECRET_ACCOUNT,
@@ -903,7 +907,11 @@ async fn gitlab_direct_mutations_retain_actual_results_and_guards() {
             let mut services = services
                 .with_gitlab_secret_store(raw.clone())
                 .with_secret_store(Arc::new(raw.clone()));
-            Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+            Arc::get_mut(
+                intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+            )
+            .unwrap()
+            .write_timeout = Duration::from_millis(10);
             for account in [
                 SECRET_ACCOUNT,
                 REFRESH_SECRET_ACCOUNT,
@@ -1381,7 +1389,11 @@ async fn gitlab_poll_retains_prewrite_and_worker_failure_through_real_drain() {
                 json!("private-client"),
             )])
             .unwrap();
-        Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+        Arc::get_mut(
+            intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+        )
+        .unwrap()
+        .write_timeout = Duration::from_millis(10);
         for account in [
             SECRET_ACCOUNT,
             REFRESH_SECRET_ACCOUNT,
@@ -1739,7 +1751,7 @@ async fn github_poll_provenance_panic_keeps_finalization_guard() {
         .unwrap()
         .clone();
     let (panic_worker, worker_failure) = tokio::sync::oneshot::channel();
-    let secrets = services.secrets.clone();
+    let secrets = (*services.secrets).clone();
     // Arm the worker failure only after the engine Result has been captured.
     // Its mutation already passed the caller-panic seam; the next mutation is
     // the provenance write under the separately acquired finalization guard.
@@ -1940,7 +1952,11 @@ async fn github_poll_shutdown_retains_real_write_and_panic_settlement() {
         let (dir, services, bus) = harness().await;
         let raw = intent_core::FileSecretStore::with_path(dir.path().join("secrets.json"));
         let mut services = services.with_secret_store(Arc::new(raw.clone()));
-        Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+        Arc::get_mut(
+            intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+        )
+        .unwrap()
+        .write_timeout = Duration::from_millis(10);
         let (entered, release) = hold_github_write(&services.secrets, outcome);
         let (panic_worker, worker_failure) = tokio::sync::oneshot::channel();
         if outcome == 3 {
@@ -2029,7 +2045,11 @@ async fn github_poll_late_result_cannot_overwrite_newer_generation() {
     let (dir, services, bus) = harness().await;
     let raw = intent_core::FileSecretStore::with_path(dir.path().join("secrets.json"));
     let mut services = services.with_secret_store(Arc::new(raw.clone()));
-    Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+    Arc::get_mut(
+        intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+    )
+    .unwrap()
+    .write_timeout = Duration::from_millis(10);
     let (entered, release) = hold_github_write(&services.secrets, 0);
     let flow = crate::github_auth_ops::credential_tests::authorize(
         &services,
@@ -2050,9 +2070,12 @@ async fn github_poll_late_result_cannot_overwrite_newer_generation() {
     // Share its actual state/generation, while allowing the new real filesystem
     // operation its normal wait budget after it acquires that same lock.
     let mut newer_services = services.clone();
-    let mut newer_secrets = (*services.secrets).clone();
+    let mut newer_secrets = (**services.secrets).clone();
     newer_secrets.write_timeout = DEFAULT_WRITE_TIMEOUT;
-    newer_services.secrets = Arc::new(newer_secrets);
+    newer_services.secrets = intent_core::request_scope::ProcessLocal::renew(
+        &newer_services.secrets,
+        Arc::new(newer_secrets),
+    );
     let newer = newer_services
         .settings_update(json!([{"path":"sourceControl.github.token","value":"newer-token"}]));
     tokio::pin!(newer);
@@ -2641,7 +2664,11 @@ async fn direct_secret_timeout_retains_actual_outcome_and_refuses_after_close() 
             }
             let mut services = services.with_secret_store(backend.clone());
             services.github_login_base_uri = Some("http://127.0.0.1:1".into());
-            Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+            Arc::get_mut(
+                intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+            )
+            .unwrap()
+            .write_timeout = Duration::from_millis(10);
             let writer = services.clone();
             let response = intent_core::spawn_daemon(async move {
                 if github {
@@ -2788,7 +2815,11 @@ async fn direct_revoke_timeout_serializes_newer_settings_owner() {
     backend.inner.store(backend.account, "old").unwrap();
     let mut services = services.with_secret_store(backend.clone());
     services.github_login_base_uri = Some("http://127.0.0.1:1".into());
-    Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+    Arc::get_mut(
+        intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+    )
+    .unwrap()
+    .write_timeout = Duration::from_millis(10);
     let writer = services.clone();
     let response = intent_core::spawn_daemon(async move { writer.github_revoke().await });
     timeout(
@@ -3117,7 +3148,10 @@ async fn settings_owner_recovers_captured_result_after_completion_observer_panic
         pause: pause.clone(),
     });
     let mut services = services.with_secret_store(backend.clone());
-    let secrets = Arc::get_mut(&mut services.secrets).unwrap();
+    let secrets = Arc::get_mut(
+        intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+    )
+    .unwrap();
     secrets.write_timeout = Duration::from_millis(10);
     secrets.settle_timeout = Duration::from_millis(10);
     let prior = services

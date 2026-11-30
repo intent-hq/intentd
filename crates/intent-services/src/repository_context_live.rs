@@ -259,7 +259,7 @@ impl RepositoryContextOwner {
         self.jobs.active.fetch_add(1, Ordering::AcqRel);
         let running = RunningJob(self.jobs.clone());
         // caller-binding: allow — all three callers supply a with_caller future for the original owner
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let _running = running;
             let result = future.await;
             let _ = tx.send(result);
@@ -445,8 +445,7 @@ impl RepositoryContextOwner {
             selections.push(SelectionFacts::read(services, root).await?);
             records.push(record);
         }
-        let registry = services
-            .settings_registry
+        let registry = (*services.settings_registry)
             .clone()
             .ok_or(AdmissionError::Unavailable)?;
         let owner_services = services.clone();

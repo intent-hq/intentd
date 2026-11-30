@@ -695,6 +695,7 @@ impl Services {
                 .as_ref()
                 .ok_or_else(|| error("desktop-offline", "No desktop connected"))?
                 .desktop_candidates(&owner);
+            // request-scope: allow — joined in place; desktop.* methods are owner-only (desktop connections live in this process)
             let mut prepares = tokio::task::JoinSet::new();
             for connection in connections {
                 let services = self.clone();

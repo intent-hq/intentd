@@ -285,6 +285,7 @@ fn run_version_probe(path: &Path) -> Option<String> {
     let start = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
+        // request-scope: allow — reads a version probe pipe on an OS thread; no store access
         std::thread::spawn(move || {
             let mut out = Vec::new();
             let limit = u64::try_from(MAX_OUTPUT_BYTES).unwrap_or(u64::MAX);

@@ -97,7 +97,7 @@ impl PreparedMonitorTurn {
     /// it never substitutes for admission at enqueue, persistence or transfer.
     pub(crate) fn track(mut self, services: &crate::Services) -> Option<Self> {
         let completion = Arc::new(self.admission.completion(&self.row));
-        let registry = services.review_monitor_deliveries.clone();
+        let registry = (*services.review_monitor_deliveries).clone();
         {
             let mut records = registry.lock().unwrap();
             if records.contains_key(completion.monitor_id()) {

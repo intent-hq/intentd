@@ -1654,7 +1654,7 @@ pub(super) fn capture_frame(c: &Connection, frame: Frame) -> Arc<dyn RepositoryR
         #[cfg(any(test, feature = "repository-test-fixtures"))]
         let observation = r.probe.clone();
         // caller-binding: allow — only finishes an unentered request lifetime; no service capability calls
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let timeout = async {
                 if let Some(deadline) = deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -2186,7 +2186,7 @@ pub(crate) fn prepare(s: &Services, q: Prepare) -> BoxFuture<'_, Result<Value>> 
             #[cfg(any(test, feature = "repository-test-fixtures"))]
             let observation = r.probe.clone();
             // caller-binding: allow — binds the original caller and wire credential in this future
-            tokio::spawn(with_caller(
+            intent_core::spawn_detached(with_caller(
                 caller,
                 with_wire_credential(wire, async move {
                     #[cfg(any(test, feature = "repository-test-fixtures"))]
@@ -2745,7 +2745,7 @@ async fn remote_branch(
 fn monitor(op: &Arc<Operation>) {
     let weak = Arc::downgrade(op);
     // caller-binding: allow — only observes captured metadata and retires leases; no caller-based capability gate
-    tokio::spawn(async move {
+    intent_core::spawn_detached(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let Some(op) = weak.upgrade() else {
@@ -2838,7 +2838,7 @@ pub(crate) fn execute(s: &Services, q: Execute) -> BoxFuture<'_, Result<Value>> 
                 let owned = op.clone();
                 let queue_deadline = r.created + frame_ttl();
                 // caller-binding: allow — binds the original caller and wire credential in this future
-                tokio::spawn(with_caller(
+                intent_core::spawn_detached(with_caller(
                     c.caller.caller().clone(),
                     with_wire_credential(c.caller.wire_credential().cloned(), async move {
                         let mut companion_finish =
@@ -3325,7 +3325,7 @@ async fn run_stages(
         pending.stage = None;
         let alarm = op.write.retirement();
         // caller-binding: allow — only ends the owned stage scope after its deadline
-        let _timer = AbortOnDrop(tokio::spawn(async move {
+        let _timer = AbortOnDrop(intent_core::spawn_detached(async move {
             tokio::time::sleep(STAGE_TTL).await;
             alarm.end_scope();
         }));
@@ -3668,7 +3668,7 @@ async fn final_prepare_lock(c: Arc<Connection>, op: Arc<Operation>) -> Result<Fi
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     // caller-binding: allow — binds the original caller and wire credential in this future
-    tokio::spawn(with_caller(
+    intent_core::spawn_detached(with_caller(
         c.caller.caller().clone(),
         with_wire_credential(c.caller.wire_credential().cloned(), async move {
             let _capacity = capacity;

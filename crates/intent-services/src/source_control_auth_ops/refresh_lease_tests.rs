@@ -136,7 +136,7 @@ async fn refresh(svc: &Services, host: &GitlabHost) -> Result<(), RefreshFailure
     try_refresh(
         host,
         Some("lease-client"),
-        svc.gitlab_secret_store.clone(),
+        (*svc.gitlab_secret_store).clone(),
         &svc.secrets,
         &guard,
         None,

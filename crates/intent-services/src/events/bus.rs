@@ -227,6 +227,9 @@ impl EventBus {
 
     /// Hand a home record's event to the tap only.
     fn tap_home_record(&self, ev: &NewEvent) -> Event {
+        // An in-process channel to this machine's relay: accepted
+        // owner-local state for stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("event_fanout");
         let event = unpublished(ev);
         if self.home_tap.receiver_count() > 0 {
             let _ = self.home_tap.send(Arc::new(event.clone()));

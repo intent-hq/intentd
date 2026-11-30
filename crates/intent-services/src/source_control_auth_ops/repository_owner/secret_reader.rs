@@ -1665,7 +1665,7 @@ impl crate::Services {
     pub(crate) fn gitlab_repository_settled_connection(
         &self,
     ) -> Result<super::RepositorySettledConnection> {
-        let gate = self.gitlab_credential_gate.clone();
+        let gate = (*self.gitlab_credential_gate).clone();
         let owner = gate.repository.get().cloned().ok_or(Error::Unverified)?;
         RepositorySettledConnection::observe(gate, owner, None)
     }
@@ -1690,7 +1690,7 @@ impl crate::Services {
     pub(crate) fn gitlab_repository_secret_reader(
         &self,
     ) -> Result<Arc<dyn RepositorySecretReader>> {
-        let gate = self.gitlab_credential_gate.clone();
+        let gate = (*self.gitlab_credential_gate).clone();
         let owner = gate.repository.get().cloned().ok_or(Error::Unverified)?;
         let settings = owner.settings.get().ok_or(Error::Unverified)?;
         let store = settings.store.clone().ok_or(Error::Unverified)?;

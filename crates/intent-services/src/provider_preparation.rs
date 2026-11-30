@@ -400,7 +400,8 @@ impl Drop for ChildGroup {
         let held = self.held.take();
         let pid = self.pid;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            // caller-binding: allow — reaps a child process from Drop; never reaches a capability gate
+            intent_core::caller::spawn_detached_on(&runtime, async move {
                 crate::acp_adapter::reap_child(&mut child, pid).await;
                 drop(held);
             });

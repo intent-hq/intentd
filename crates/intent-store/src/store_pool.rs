@@ -75,6 +75,7 @@ impl StorePool {
         // owned pools install their SQLite destructor before blocking PRAGMAs.
         // Keep the wrapper future small in deeply nested service operations.
         Box::pin(async move {
+            // request-scope: allow — awaited in place; acquires a pooled connection and writes nothing
             tokio::spawn(async move { pool.acquire().await })
                 .await
                 .map_err(|error| {

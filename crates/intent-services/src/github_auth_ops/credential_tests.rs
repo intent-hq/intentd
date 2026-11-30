@@ -130,13 +130,13 @@ pub(crate) async fn authorize(
         &base,
         "client",
         &["repo"],
-        services.gitlab_secret_store.clone(),
+        (*services.gitlab_secret_store).clone(),
     )
     .await
     .unwrap();
     let flow_id = next_flow_id();
     let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(30));
-    let state = services.github_auth_flow.clone();
+    let state = (*services.github_auth_flow).clone();
     *state.lock().await = Some(FlowSlot {
         flow_id,
         user_code: "CODE".into(),
@@ -145,7 +145,7 @@ pub(crate) async fn authorize(
         deadline,
         phase: FlowPhase::Pending,
     });
-    let owner = CredentialOwner::new(&services.secrets, services.settings_tasks.clone());
+    let owner = CredentialOwner::new(&services.secrets, (*services.settings_tasks).clone());
     let flow = flow
         .with_store(raw.clone())
         .with_identity_guard(None, owner.identity_guard(identity, state.clone(), flow_id));
@@ -354,9 +354,12 @@ async fn finalizer_ownership_timeout(replace_flow: bool) {
         ..Default::default()
     });
     let mut services = crate::Services::new_isolated(store).with_event_bus(bus);
-    services.secrets = Arc::new(
-        crate::settings::AsyncSecretStore::new(Arc::new(raw.clone()))
-            .with_settle_timeout(Duration::from_millis(100)),
+    services.secrets = intent_core::request_scope::ProcessLocal::renew(
+        &services.secrets,
+        Arc::new(
+            crate::settings::AsyncSecretStore::new(Arc::new(raw.clone()))
+                .with_settle_timeout(Duration::from_millis(100)),
+        ),
     );
     let pause = intentd_test_support::PausePoint::new("identity lease drop");
     let leased = std::sync::atomic::AtomicBool::new(false);

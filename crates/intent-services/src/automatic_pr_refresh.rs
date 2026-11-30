@@ -144,7 +144,7 @@ impl Services {
             return None;
         }
         Some(Permit {
-            admission: self.automatic_pr_refresh.clone(),
+            admission: (*self.automatic_pr_refresh).clone(),
             key,
             store: self.store.clone(),
         })

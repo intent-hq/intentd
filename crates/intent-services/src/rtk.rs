@@ -70,6 +70,7 @@ fn do_detect() -> RtkStatus {
 
     // 1. Check if rtk exists with a timeout
     let (tx, rx) = mpsc::channel();
+    // request-scope: allow — runs a detection command on an OS thread; no store access
     std::thread::spawn(move || {
         let result = Command::new("which")
             .arg("rtk")
@@ -91,6 +92,7 @@ fn do_detect() -> RtkStatus {
 
     // 2. Parse subcommands from `rtk help` with a timeout
     let (tx, rx) = mpsc::channel();
+    // request-scope: allow — runs a detection command on an OS thread; no store access
     std::thread::spawn(move || {
         let result = Command::new(rtk_path)
             .arg("help")

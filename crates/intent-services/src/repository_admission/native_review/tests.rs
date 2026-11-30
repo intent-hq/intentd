@@ -2969,7 +2969,7 @@ async fn native_review_companion_child_acquisition_cancel_retains_original_http_
             let (parent, _, _) = companion_parent(&f, &s).await;
             let c = s.concrete(&f).await;
             let child = companion_child(&f, &parent);
-            let hold = f.services.worktree_locks.clone();
+            let hold = (*f.services.worktree_locks).clone();
             let (ready, waiting) = tokio::sync::oneshot::channel();
             let (release, released) = tokio::sync::oneshot::channel();
             let path = f.git.path.clone();
@@ -4092,7 +4092,7 @@ async fn companion_diagnostic_group2_once_cancel_expiry_capacity() {
                 } else if scenario<4 {
                     let (ready,waiting)=tokio::sync::oneshot::channel();
                     let (release,released)=tokio::sync::oneshot::channel();
-                    let path=f.git.path.clone();let locks=f.services.worktree_locks.clone();
+                    let path=f.git.path.clone();let locks=(*f.services.worktree_locks).clone();
                     let holder=if scenario==2{Some(tokio::spawn(async move{locks.with_lock(&path,||async {ready.send(()).unwrap();let _=released.await;}).await;}))}else{None};
                     if scenario==2{waiting.await.unwrap();}else{*f.server.control.pause.lock().unwrap()=Some("/projects/".into());}
                     let call=diagnostic_request(&f,&s,Frame::Prepare(child.clone()),&observer);tokio::pin!(call);

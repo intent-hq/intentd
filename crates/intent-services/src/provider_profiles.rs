@@ -2117,6 +2117,7 @@ impl Services {
             .collect();
         // Probes run in parallel and abort with this future (JoinSet), like
         // the base sweep; response order follows the saved profile order.
+        // request-scope: allow — joined in place; provider sign-in probes, no store access
         let mut probes = tokio::task::JoinSet::new();
         for (index, reference) in refs.into_iter().enumerate() {
             let profile = match self.resolve_profile_env(&reference).await {
@@ -2256,6 +2257,7 @@ impl Services {
             .map(|base| json!({ "id": base, "authenticated": null }))
             .collect();
         // Probes run in parallel, like the base and profile sweeps.
+        // request-scope: allow — joined in place; provider sign-in probes, no store access
         let mut probes = tokio::task::JoinSet::new();
         for (index, base) in bases.into_iter().enumerate() {
             match self.resolve_profile_env(base).await {
@@ -2651,9 +2653,12 @@ impl Services {
             .ok_or_else(|| Error::Internal("provider profile caller missing".into()))?;
         let credential = intent_core::caller::current_wire_credential();
         let mut operation = self.clone();
-        operation.secrets = Arc::new(
-            self.secrets
-                .settled_operation(Arc::new(tokio::sync::Notify::new())),
+        operation.secrets = intent_core::request_scope::ProcessLocal::renew(
+            &operation.secrets,
+            Arc::new(
+                self.secrets
+                    .settled_operation(Arc::new(tokio::sync::Notify::new())),
+            ),
         );
         intent_core::spawn_daemon(intent_core::with_caller(
             caller,

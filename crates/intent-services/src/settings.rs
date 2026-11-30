@@ -5777,7 +5777,8 @@ mod tests {
             Duration::from_secs(60),
         ));
         let mut services = crate::Services::new_isolated(store).with_settings_registry(registry);
-        services.secrets = secrets.clone();
+        services.secrets =
+            intent_core::request_scope::ProcessLocal::renew(&services.secrets, secrets.clone());
         let writer = services.clone();
         let mut update = intent_core::spawn_daemon(async move {
             writer
@@ -5951,7 +5952,11 @@ mod tests {
         let (_dir, mut services, raw, entered, mut release, _sub) =
             parked_settings_harness(delete).await;
         if during_settle {
-            Arc::get_mut(&mut services.secrets).unwrap().write_timeout = Duration::from_millis(10);
+            Arc::get_mut(
+                intent_core::request_scope::ProcessLocal::get_mut(&mut services.secrets).unwrap(),
+            )
+            .unwrap()
+            .write_timeout = Duration::from_millis(10);
         }
         let prior_volume = services
             .settings_get("notifications.volume".into())

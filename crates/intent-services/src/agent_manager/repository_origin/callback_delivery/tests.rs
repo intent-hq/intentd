@@ -1730,7 +1730,7 @@ async fn blueprint_retains_the_same_typed_services_allocation_after_original_ins
     let weak = Arc::downgrade(&original);
     let origin = RepositoryOrigin::allocate(&original, &f.row).await;
     let directory = original.repository_connection_directory();
-    let observer = original.repository_lifecycle_registry.clone();
+    let observer = (*original.repository_lifecycle_registry).clone();
     // Capture cannot await either shared gate and must retain this very Arc.
     let credential = original.gitlab_credential_gate.lock().await;
     let read_owner = original
@@ -5442,7 +5442,7 @@ mod live_context {
         let gate = PausePoint::new("native hold");
         let held = gate.clone();
         let path = h.git.path.clone();
-        let locks = h.original.worktree_locks.clone();
+        let locks = (*h.original.worktree_locks).clone();
         let holder = tokio::spawn(async move {
             locks
                 .with_lock(&path, || async { held.pause().await })

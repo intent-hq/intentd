@@ -838,7 +838,8 @@ impl Drop for VersionChild {
     fn drop(&mut self) {
         if let Some((mut child, pid)) = self.0.take() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
+                // caller-binding: allow — reaps a child process from Drop; never reaches a capability gate
+                intent_core::caller::spawn_detached_on(&handle, async move {
                     crate::acp_adapter::reap_child(&mut child, pid).await;
                 });
             }

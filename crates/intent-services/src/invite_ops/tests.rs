@@ -565,7 +565,7 @@ async fn identity_switch_rechecks_the_lock_after_a_concurrent_mint() {
         .await
         .expect("lock state"));
 
-    let held = services.identity_transition.clone().lock_owned().await;
+    let held = (*services.identity_transition).clone().lock_owned().await;
     let switch = tokio::spawn({
         let services = services.clone();
         let primary = primary.clone();
@@ -619,7 +619,7 @@ async fn invite_mint_waits_for_the_transition_and_revalidates_the_creator() {
     let tmp = TempDb::new();
     let f = fixture(&tmp).await;
 
-    let held = f.services.identity_transition.clone().lock_owned().await;
+    let held = (*f.services.identity_transition).clone().lock_owned().await;
     let mint = tokio::spawn({
         let services = f.services.clone();
         let (ws, owner) = (f.ws.clone(), f.owner.clone());
@@ -652,7 +652,7 @@ async fn invite_mint_waits_for_the_transition_and_revalidates_the_creator() {
         0
     );
 
-    let held = f.services.identity_transition.clone().lock_owned().await;
+    let held = (*f.services.identity_transition).clone().lock_owned().await;
     let mint = tokio::spawn({
         let services = f.services.clone();
         let (ws, owner) = (f.ws.clone(), f.owner.clone());

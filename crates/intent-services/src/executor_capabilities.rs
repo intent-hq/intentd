@@ -171,6 +171,7 @@ impl Services {
             launchable.push((provider, status));
         }
         // Probes run in parallel and abort with this future.
+        // request-scope: allow — joined in place; provider sign-in probes, no store access
         let mut probes = tokio::task::JoinSet::new();
         for (index, (provider, status)) in launchable.iter().enumerate() {
             if *status == ProviderStatus::Unknown {

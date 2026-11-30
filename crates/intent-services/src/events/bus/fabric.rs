@@ -147,10 +147,16 @@ impl std::ops::Deref for LocalFabric {
 
 impl EventFabric for LocalFabric {
     fn publish(&self, envelope: Arc<BroadcastEvent>) {
+        // Only this process's subscribers see the envelope: accepted
+        // owner-local state for stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("event_fanout");
         self.send(envelope);
     }
 
     fn receiver(&self) -> RawSubscription {
+        // A subscription on this process's ring only: accepted owner-local
+        // state for stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("event_fanout");
         LocalFabric::receiver(self)
     }
 

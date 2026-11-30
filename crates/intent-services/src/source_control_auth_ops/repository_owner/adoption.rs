@@ -654,9 +654,12 @@ impl crate::Services {
         guard: GitlabCredentialGuard,
     ) -> Result<()> {
         let mut operation = self.clone();
-        operation.secrets = Arc::new(
-            self.secrets
-                .settled_operation(Arc::new(tokio::sync::Notify::new())),
+        operation.secrets = intent_core::request_scope::ProcessLocal::renew(
+            &operation.secrets,
+            Arc::new(
+                self.secrets
+                    .settled_operation(Arc::new(tokio::sync::Notify::new())),
+            ),
         );
         let handle = self
             .settings_tasks
@@ -684,10 +687,11 @@ impl crate::Services {
             false,
             self.gitlab_api_base_uri.as_deref(),
         )?;
-        let credential =
-            intent_sourcecontrol::gitlab_auth::stored_credential(self.gitlab_secret_store.clone())
-                .await
-                .map_err(crate::pr_ops::map_sc_err)?;
+        let credential = intent_sourcecontrol::gitlab_auth::stored_credential(
+            (*self.gitlab_secret_store).clone(),
+        )
+        .await
+        .map_err(crate::pr_ops::map_sc_err)?;
         if credential == StoredCredential::None {
             return Ok(());
         }
@@ -709,7 +713,7 @@ impl crate::Services {
             let result = super::super::try_refresh(
                 &host,
                 client_id.as_deref(),
-                self.gitlab_secret_store.clone(),
+                (*self.gitlab_secret_store).clone(),
                 &self.secrets,
                 &guard,
                 write.clone(),
@@ -718,7 +722,7 @@ impl crate::Services {
             // Persistence timeout is distinct from completion: join its exact
             // worker before releasing the last physical credential lease.
             self.secrets.finish_operation().await;
-            let persisted = load_material(self.gitlab_secret_store.clone(), guard.lease()).await;
+            let persisted = load_material((*self.gitlab_secret_store).clone(), guard.lease()).await;
             let completion = if let Some(write) = &write {
                 if write.native_retirement_pending() {
                     drop(guard);
@@ -737,9 +741,10 @@ impl crate::Services {
                     joined?;
                     if let Some(write) = write {
                         let persisted = persisted.map_err(|_| unavailable())?;
-                        let after = load_material(self.gitlab_secret_store.clone(), guard.lease())
-                            .await
-                            .map_err(|_| unavailable())?;
+                        let after =
+                            load_material((*self.gitlab_secret_store).clone(), guard.lease())
+                                .await
+                                .map_err(|_| unavailable())?;
                         if registry.snapshot().effective.source_control.gitlab != original_settings
                             || persisted.fingerprint(&write.owner.evidence)
                                 != after.fingerprint(&write.owner.evidence)

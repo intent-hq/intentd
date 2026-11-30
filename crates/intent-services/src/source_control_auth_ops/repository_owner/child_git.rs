@@ -330,7 +330,7 @@ impl crate::Services {
             original,
             owner,
             store,
-            gate: self.gitlab_credential_gate.clone(),
+            gate: (*self.gitlab_credential_gate).clone(),
             reader: self.gitlab_repository_secret_reader().map_err(local)?,
             #[cfg(test)]
             write_probe: None,

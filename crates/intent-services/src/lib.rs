@@ -24,6 +24,7 @@ use intent_core::events::{
     WORKSPACE_SETUP_COMPLETED, WORKSPACE_SETUP_STARTED, WORKSPACE_TOKEN_USAGE_CHANGED,
     WORKSPACE_UPDATED,
 };
+use intent_core::request_scope::ProcessLocal;
 use intent_core::{
     chief_workspace, iso_minutes_ago, now_epoch_ms, now_iso, parse_iso, ActorType,
     AgentDelegateInput, AgentId, AgentLite, AgentSession, AuthorType, BoxFuture, ClientHostInfo,
@@ -305,6 +306,8 @@ mod push_relay;
 mod quota_failover;
 mod rate_limit;
 pub mod repo_config;
+#[cfg(test)]
+mod request_role_inventory;
 pub mod retention;
 mod rtk;
 mod runtime_config;
@@ -657,6 +660,10 @@ struct WorkspaceAggregateSnapshot {
 /// `WorkspaceApi` so it can be handed to `intent-acp` as `Arc<dyn WorkspaceApi>`
 /// (§6.8) and dispatched to by the transport router.
 #[derive(Clone)]
+#[expect(
+    clippy::type_complexity,
+    reason = "process-local fields keep their full type inside ProcessLocal<..>, which the request role inventory reads"
+)]
 pub struct Services {
     store: Store,
     /// Root directory for note assets, laid out as `<root>/<workspaceId>/<assetId>`.
@@ -673,13 +680,14 @@ pub struct Services {
     /// batch window, and its running bus delivery task (monorepo#937). This
     /// is the service-style surface only; WS streaming is the separate
     /// `events.*` fast-path (§6).
-    event_subscriptions: Arc<Mutex<HashMap<String, event_subscriptions::EventSubscriptionEntry>>>,
+    event_subscriptions:
+        ProcessLocal<Arc<Mutex<HashMap<String, event_subscriptions::EventSubscriptionEntry>>>>,
     /// Shared event bus that CRUD mutations publish change events onto (§10).
     /// `None` until wired by the composition root; when unset, mutations persist
     /// as before but emit no events (keeps read-only/test wiring unchanged).
     event_bus: Option<EventBus>,
     /// Provider worker observations per live agent generation (§5.5b).
-    agent_workers: Arc<agent_workers::AgentWorkers>,
+    agent_workers: ProcessLocal<Arc<agent_workers::AgentWorkers>>,
     /// Per-agent in-memory send queues backing `agent.queueMessage` /
     /// `agent.getQueue` (and the `agent.sendMessage` auto-queue fallback). The
     /// live-stream coupling (flipping `queued` while a turn is mid-flight) lands
@@ -687,14 +695,14 @@ pub struct Services {
     /// A cache of the stored `agent_queue` rows: when other processes share the
     /// store (Postgres), writes merge with their changes and reads and drains
     /// refresh from it first ([`agent_ops::Services::refresh_queue_from_store`]).
-    agent_queues: Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>,
+    agent_queues: ProcessLocal<Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>>,
     /// Per agent, the stored queue version [`Self::agent_queues`] shows (at
     /// least), on a store other processes share: noted under the persist
     /// gate after each queue write or adoption, never before memory holds
     /// the rows, so a published `agent:queue:updated` never labels older
     /// rows with a newer `queueVersion`. Empty on `SQLite`.
-    queue_versions_shown: Arc<Mutex<HashMap<AgentId, u64>>>,
-    queue_submission_order: Arc<AtomicU64>,
+    queue_versions_shown: ProcessLocal<Arc<Mutex<HashMap<AgentId, u64>>>>,
+    queue_submission_order: ProcessLocal<Arc<AtomicU64>>,
     /// Entries a drain arm has popped from `agent_queues` but whose user rows
     /// are not yet persisted (PROTOCOL §6.5 drain ordering). Client-visible
     /// snapshots ([`agent_ops::Services::queue_snapshot`]) keep listing them
@@ -703,9 +711,10 @@ pub struct Services {
     /// never shows the entry gone before its row exists. Shutdown freezes and
     /// persists this overlay before dropping cancelled owners.
     /// Lock order: this mutex is taken BEFORE `agent_queues`, never after.
-    draining_queue_entries: Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>,
+    draining_queue_entries:
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, Vec<agent_ops::QueuedMessage>>>>>,
     /// Freeze popped payloads before cancelling their owners at shutdown.
-    draining_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    draining_shutdown: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
     /// Queue-entry id of an `agent.sendMessage` into an `Error` session that
     /// lost the in-flight slot to a worker still holding it
     /// (intent-hq/intent#4962). The documented recovery for an `Error`
@@ -729,7 +738,7 @@ pub struct Services {
     /// order: `draining_queue_entries` → `agent_queues` → this mutex, all
     /// nested inside the `AgentManager` `busy` lock when taken from the slot
     /// claim. Never persisted.
-    parked_recovery_sends: Arc<Mutex<HashMap<AgentId, String>>>,
+    parked_recovery_sends: ProcessLocal<Arc<Mutex<HashMap<AgentId, String>>>>,
     /// Serializes [`agent_ops`] queue write-through persists. Each persist
     /// snapshots the live queue *inside* this async lock, so the last write to
     /// the `agent_queue` table always reflects the newest in-memory state — an
@@ -738,10 +747,10 @@ pub struct Services {
     /// ([`agent_ops::Services::claim_queue_pop`]) run under it too. Other
     /// processes are ordered by the store (writer lock + queue version), not
     /// by this lock.
-    agent_queue_persist_gate: Arc<tokio::sync::Mutex<()>>,
+    agent_queue_persist_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// The lease-guarded delivery's shared state: one field, so `Services`
     /// (cloned into large futures such as `workspace.create`) stays small.
-    delivery_guards: Arc<DeliveryGuards>,
+    delivery_guards: ProcessLocal<Arc<DeliveryGuards>>,
     /// Serializes every `agent:queue:updated` publish
     /// ([`agent_ops::Services::publish_queue_event`]): the snapshot is read
     /// *inside* this async lock, immediately before the bus write, so a
@@ -751,7 +760,7 @@ pub struct Services {
     /// no old overlay copy arriving after the settled shrink. This orders
     /// one process's publishes; across processes each snapshot carries the
     /// stored queue version it shows (`queueVersion`, Postgres).
-    agent_queue_publish_gate: Arc<tokio::sync::Mutex<()>>,
+    agent_queue_publish_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// Serializes this process's `workspace.setBrowserClient` calls, so each
     /// reply follows its own pin in commit order. The pin's
     /// `workspace:updated` delta commits with the pin
@@ -760,7 +769,7 @@ pub struct Services {
     /// in the move's transaction (`Store::reassign_claimed_browser_tabs_to_pin`),
     /// which orders both across processes too.
     browser_client_pin_gate: Arc<tokio::sync::Mutex<()>>,
-    desktop: Arc<desktop::Runtime>,
+    desktop: ProcessLocal<Arc<desktop::Runtime>>,
     /// Serializes this process's browser tab registry mutations
     /// (`browser.upsertTab` / `removeTab` / `syncTabs`, claims, migrations),
     /// so the checks each makes before its write see the previous one's
@@ -768,15 +777,15 @@ pub struct Services {
     /// transaction ([`intent_store::TxEvents`]), which keeps the event log
     /// in row order across processes: no `tab-closed` lands between a
     /// `syncTabs` commit and that sync's `tab-opened`.
-    browser_tab_gate: Arc<tokio::sync::Mutex<()>>,
+    browser_tab_gate: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// Per-target ordering of retirement cleanup and restore.
-    agent_retirement_gates: agent_ops::AgentRetirementGates,
+    agent_retirement_gates: ProcessLocal<agent_ops::AgentRetirementGates>,
     /// Per-entry debounce-hold release timers, keyed by queue-entry id: each
     /// held [`agent_ops::QueuedMessage`] gets a spawned sleeper that flushes
     /// the hold marker at `holdUntil` and kicks delivery. Release/retract
     /// aborts the entry's timer; rehydration re-arms timers for surviving
     /// holds. Shared across clones so the abort reaches the live task.
-    hold_release_timers: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    hold_release_timers: ProcessLocal<Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>>,
     /// Per-agent ordering of this process's pending-question, proposal and
     /// secret-resolution metadata writes. Each write reads and writes the
     /// session metadata with its `agent:updated` in one store transaction
@@ -789,7 +798,7 @@ pub struct Services {
     /// (PROTOCOL §5.24). The `stats` field on `AgentSession` is derived/not
     /// persisted, so this in-memory cache lets a refresh detect a change and push
     /// `agent:session-stats-changed` only when the rollup actually moved (§6.5).
-    session_stats_cache: Arc<Mutex<HashMap<AgentId, SessionStats>>>,
+    session_stats_cache: ProcessLocal<Arc<Mutex<HashMap<AgentId, SessionStats>>>>,
     /// The one `models.list` model cache (PROTOCOL §5.30): entries keyed by
     /// provider id + registry-derived version key, re-probed once aged (a
     /// probe runs on a cache miss, on an entry at or past the 24h staleness
@@ -801,7 +810,7 @@ pub struct Services {
     /// (`providerId`) and the legacy no-`providerId` auggie path resolve the
     /// same registered auggie source — same provider id, same version key —
     /// so the two can never diverge. Shared across clones.
-    models_catalog: Arc<model_catalog::ModelCatalogCache>,
+    models_catalog: ProcessLocal<Arc<model_catalog::ModelCatalogCache>>,
     /// Test-only override for the auggie binary the one-shot CLI RPCs
     /// (`agent.enhancePrompt` §5.31, `agent.completeOnce` §5.32) spawn.
     /// Production composition leaves this `None` and the ops resolve the CLI
@@ -836,16 +845,16 @@ pub struct Services {
     /// an entry is younger than the cool-down window the idle path skips
     /// generation up front and commits the fallback subject. In-memory only,
     /// shared across clones like the other registries.
-    auto_commit_cooldowns: Arc<Mutex<HashMap<WorkspaceId, std::time::Instant>>>,
+    auto_commit_cooldowns: ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, std::time::Instant>>>>,
     /// `workspace id \0 repository path` keys this lifecycle has queued for
     /// the repository owner/name backfill. Per `Services`, not per process: a
     /// tenant served again in the same orchestrator must probe again.
-    repository_backfills: Arc<Mutex<HashSet<String>>>,
+    repository_backfills: ProcessLocal<Arc<Mutex<HashSet<String>>>>,
     /// Workspaces last observed with a missing checkout folder
     /// (intent-hq/intent#7183). Gates auto-commit and the tracked-changes
     /// sweep and is shared with the watcher registry's presence probe.
     /// In-memory only, shared across clones.
-    worktree_presence: worktree_presence::WorktreePresence,
+    worktree_presence: ProcessLocal<worktree_presence::WorktreePresence>,
     /// Per-workspace setup-stage state (§6.5 lifecycle) backing
     /// [`WorkspaceApi::workspace_setup_status`]: written at every
     /// `workspace:setup:started` / `workspace:setup:completed` publish site
@@ -853,13 +862,13 @@ pub struct Services {
     /// `pending` before the initial agent's first message is sent so a turn
     /// started at create time can observe it. In-memory only — a workspace
     /// absent from the map reads `unknown` — shared across clones.
-    workspace_setup_states: WorkspaceSetupStates,
+    workspace_setup_states: ProcessLocal<WorkspaceSetupStates>,
     /// How far each workspace home's opening has got on its machine
     /// (nodes.md "Opening the home"). In-memory only, shared across clones.
-    home_setups: home_setup::HomeSetups,
+    home_setups: ProcessLocal<home_setup::HomeSetups>,
     /// Per-workspace gates held while an `archiveScript` runs, so a delete or
     /// purge waits for it before removing the folder.
-    archive_script_gates: archive_script::ArchiveScriptGates,
+    archive_script_gates: ProcessLocal<archive_script::ArchiveScriptGates>,
     /// Daemon-global parent→child completion-watch registry (AS-2). One table
     /// for all workspaces: each watch/group carries its own workspace anchors
     /// (parent home + child workspace), so the same code path serves
@@ -868,29 +877,29 @@ pub struct Services {
     /// `immediate` over the MCP front door; the delivery worker (AS-3) and
     /// the `after_all` group fan-in (AS-4) consume it later. Shared across
     /// clones like the other in-memory registries.
-    agent_subscriptions: Arc<Mutex<agent_subscriptions::SubscriptionRegistry>>,
+    agent_subscriptions: ProcessLocal<Arc<Mutex<agent_subscriptions::SubscriptionRegistry>>>,
     /// Sender side of the delegation-group persistence lane: every write to
     /// the `delegation_group` table is enqueued here (under the registry
     /// lock) and executed by ONE worker task in enqueue order, so a
     /// best-effort upsert spawned at group create/enroll can never land after
     /// a later sweep/settlement delete and resurrect the row
     /// (intent-hq/intent#4460). Lazily spawned on first use.
-    group_persist_lane: Arc<OnceLock<agent_subscriptions::GroupPersistLane>>,
+    group_persist_lane: ProcessLocal<Arc<OnceLock<agent_subscriptions::GroupPersistLane>>>,
     /// Cancellation and drain ownership for automatic agent delivery tasks.
-    delivery_tasks: Arc<delivery_tasks::DeliveryTasks>,
+    delivery_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
     /// Finite derived-state writers drained after request and agent producers.
-    store_tasks: Arc<delivery_tasks::DeliveryTasks>,
-    settings_tasks: Arc<delivery_tasks::DeliveryTasks>,
+    store_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
+    settings_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
     /// Set only inside a registered settings/primary-auth owner. Its finite
     /// primary-auth children may finish after root admission closes.
     primary_auth_admitted: bool,
-    terminal_tasks: Arc<delivery_tasks::DeliveryTasks>,
+    terminal_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
     /// Detached claim-to-spawn deliveries (intent-hq/intent#9927), joined by
     /// the agent shutdown checkpoint before it snapshots queues and turns.
-    turn_start_tasks: Arc<delivery_tasks::DeliveryTasks>,
-    pending_delete_tasks: Arc<delivery_tasks::DeliveryTasks>,
-    host_exec_runtime: Arc<host_exec::HostExecRuntime>,
-    provider_preparation: Arc<provider_preparation::Preparation>,
+    turn_start_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
+    pending_delete_tasks: ProcessLocal<Arc<delivery_tasks::DeliveryTasks>>,
+    host_exec_runtime: ProcessLocal<Arc<host_exec::HostExecRuntime>>,
+    provider_preparation: ProcessLocal<Arc<provider_preparation::Preparation>>,
     /// Child agent ids with an active terminal-delivery retry task, mapped
     /// to pending attempts and a schedule generation. Ownership is coalesced per CHILD, not per
     /// watch (intent-hq/intent#3728): one delivery pass processes ALL of the
@@ -900,12 +909,12 @@ pub struct Services {
     /// its stable message id without waiting for another event; scheduling
     /// while a task is live bumps the generation, which the task re-checks
     /// before exiting so a racing failure never loses its retry owner.
-    completion_delivery_retries: Arc<Mutex<HashMap<String, CompletionDeliveryRetry>>>,
+    completion_delivery_retries: ProcessLocal<Arc<Mutex<HashMap<String, CompletionDeliveryRetry>>>>,
     /// One bounded-backoff owner per child deferred by a pending script wake
     /// or an unreadable outbox. Generations prevent losing a racing deferral.
-    pending_completion_retries: Arc<Mutex<HashMap<AgentId, u64>>>,
+    pending_completion_retries: ProcessLocal<Arc<Mutex<HashMap<AgentId, u64>>>>,
     /// Delegation-group ids with an active aggregated-wake retry task.
-    completion_group_delivery_retries: Arc<Mutex<HashSet<String>>>,
+    completion_group_delivery_retries: ProcessLocal<Arc<Mutex<HashSet<String>>>>,
     /// Per-agent consecutive-identical-terminal-failure streak (monorepo#840):
     /// `agent_id → (last error text, consecutive count)`. Incremented by the
     /// terminal-failure handler when the same error text repeats back-to-back,
@@ -915,7 +924,7 @@ pub struct Services {
     /// even when the error text is not a recognized provider block. In-memory
     /// only — a daemon restart forgets the streak (the provider-block
     /// classifier still applies via the persisted `stop_reason`).
-    agent_failure_streaks: Arc<Mutex<HashMap<AgentId, (String, u32)>>>,
+    agent_failure_streaks: ProcessLocal<Arc<Mutex<HashMap<AgentId, (String, u32)>>>>,
     /// Handoff slot for a terminal error the streaming path already persisted
     /// (monorepo#2050): `agent_id → PersistedTerminalError`. When
     /// `run_prompt_turn` (or the worker's idle-timeout-cap branch) persists
@@ -928,7 +937,7 @@ pub struct Services {
     /// single-shot: the handler removes the slot as soon as it settles the
     /// failure, so a stale entry never bleeds into a later turn. In-memory only.
     pending_terminal_error:
-        Arc<Mutex<HashMap<AgentId, crate::agent_manager::PersistedTerminalError>>>,
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, crate::agent_manager::PersistedTerminalError>>>>,
     /// Last `agent:failed` wake delivered per `(parent, child)` pair
     /// (monorepo#840): the error text of the most recent failure wake. A
     /// repeated child failure with an UNCHANGED error is suppressed (the
@@ -937,7 +946,7 @@ pub struct Services {
     /// Bounds duplicate failure fan-out when a poisoned child's turn is
     /// replayed. In-memory only, like the completion-watch registry's
     /// live delivery state.
-    failure_wake_dedup: Arc<Mutex<HashMap<(AgentId, AgentId), String>>>,
+    failure_wake_dedup: ProcessLocal<Arc<Mutex<HashMap<(AgentId, AgentId), String>>>>,
     /// Child agents whose most recent `agent:idle` was skipped as an interim
     /// idle for at least one ungrouped watch (monorepo#1280). The follow-up
     /// completion is normally guaranteed by the queue drain, but a retraction
@@ -947,7 +956,7 @@ pub struct Services {
     /// re-run watch delivery so the skipped watch still gets its completion
     /// wake. Cleared by any non-interim completion delivery. In-memory only,
     /// like the other live delivery state.
-    interim_skipped_idles: Arc<Mutex<HashSet<AgentId>>>,
+    interim_skipped_idles: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     /// Subset of [`Self::interim_skipped_idles`] whose marker was recorded by
     /// a REGISTRATION-TIME hook/PR-monitor deferral (monorepo#2532 Gap B):
     /// the new watcher armed AFTER the child's persisted completion report,
@@ -958,7 +967,7 @@ pub struct Services {
     /// settlement wake. Cleared with the marker (any take), and superseded by
     /// a live interim idle (the child ran a new turn, so the session report
     /// is current again). In-memory only, like the parent set.
-    stale_report_interim_skips: Arc<Mutex<HashSet<AgentId>>>,
+    stale_report_interim_skips: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     /// Subset of [`Self::interim_skipped_idles`] whose LIVE `agent:idle` was
     /// hook-/PR-monitor-waiting and would have fired the monitoring-idle
     /// advisory, but was classified interim solely by the BUSY probe — the
@@ -974,7 +983,7 @@ pub struct Services {
     /// never advise. Cleared with the marker (any take) and superseded by
     /// any re-mark that does not re-qualify. In-memory only, like the
     /// parent set.
-    advisory_pending_interim_skips: Arc<Mutex<HashSet<AgentId>>>,
+    advisory_pending_interim_skips: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     /// The completion delivery passes in flight per child
     /// (intent-hq/intent#4367) and what overlapping passes share: the
     /// child's consumed flipped-completion triggers, so a split snapshot
@@ -983,7 +992,8 @@ pub struct Services {
     /// claim, a stored lease that orders the passes of this process and of
     /// every other process alike. In-memory only, like the other live
     /// delivery state.
-    completion_deliveries_in_flight: Arc<Mutex<HashMap<AgentId, ChildCompletionPasses>>>,
+    completion_deliveries_in_flight:
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, ChildCompletionPasses>>>>,
     /// Process-local mirror of the persisted `advisory_wake_delivery`
     /// once-per-period markers: `(parent, child)` pairs whose monitoring-idle
     /// advisory was delivered this waiting period (PR #1686 review), with the
@@ -996,16 +1006,16 @@ pub struct Services {
     /// the same period boundaries as the marker (genuine settlement, turn
     /// start). In-memory only: after a restart only the persisted marker
     /// guards, so the accepted one-duplicate residual window remains.
-    advisory_wake_periods: Arc<Mutex<AdvisedPrPeriods>>,
+    advisory_wake_periods: ProcessLocal<Arc<Mutex<AdvisedPrPeriods>>>,
     /// Agent-owned secrets and pending secret requests (PROTOCOL §5.56).
     /// Memory only: never persisted, so a restart drops every value.
-    secret_vault: Arc<secret_requests::SecretVault>,
+    secret_vault: ProcessLocal<Arc<secret_requests::SecretVault>>,
     /// Back-reference to the runtime [`AgentManager`] so the `agent.*` RPC
     /// handlers drive the real spawn/turn/MCP loop (§6.8). Held as a [`Weak`] to
     /// break the `AgentManager → Services` ownership cycle; the composition root
     /// keeps the strong `Arc<AgentManager>` for the daemon's lifetime. `None`
     /// until attached, so read-only/test wiring keeps the store-only behavior.
-    agent_manager: Arc<OnceLock<Weak<AgentManager>>>,
+    agent_manager: ProcessLocal<Arc<OnceLock<Weak<AgentManager>>>>,
     /// Active forge for the `pr.*` methods (§7). `None` until wired by the
     /// composition root or a test; when unset, the `pr.*` handlers build the
     /// provider from default settings (token from env / `gh` / keychain).
@@ -1041,11 +1051,11 @@ pub struct Services {
     /// backing the `voice.transcribe` workspace-vocabulary injection and
     /// `voice.getWorkspaceVocabulary`. Shared across clones so repeated calls
     /// hit the same content-hash cache.
-    workspace_vocabulary: Arc<workspace_vocabulary::WorkspaceVocabularyCache>,
+    workspace_vocabulary: ProcessLocal<Arc<workspace_vocabulary::WorkspaceVocabularyCache>>,
     /// Per-worktree async locks (`withGitWorktreeLock` parity, §9.5) so the
     /// `accept-changes.execute` commit/push path never races concurrent agents
     /// or operations on the same worktree.
-    worktree_locks: intent_git::worktree::WorktreeLocks,
+    worktree_locks: ProcessLocal<intent_git::worktree::WorktreeLocks>,
     /// Root directory `workspace.create` provisions worktrees under
     /// (`<root>/<workspaceId>/<repo-slug>`). `None` resolves the default at
     /// call time: `$INTENTD_WORKSPACES_DIR`, else `~/intent/workspaces` (the
@@ -1065,24 +1075,24 @@ pub struct Services {
     /// Shared across clones so every handle observes the same slot.
     /// `workspace.create` never consults this flag; its cache ensure
     /// serializes on the per-repo cache lock inside `intent_git::repo_cache`.
-    warm_in_flight: Arc<Mutex<Option<(String, String)>>>,
+    warm_in_flight: ProcessLocal<Arc<Mutex<Option<(String, String)>>>>,
     /// Per-request cancellation registry for `search.*` (§14.3). Keyed by
     /// `requestId`, it lets `search.cancel` abort an in-flight search. Shares
     /// its inner map across clones so a cancel observed by any handle reaches
     /// the running walk.
-    search_cancels: intent_search::CancelRegistry,
+    search_cancels: ProcessLocal<intent_search::CancelRegistry>,
     /// Per-workspace count of in-flight agent sessions backing the **derived**
     /// `WorkspaceActivity` green dot (§9.9). Shared across clones so the
     /// [`AgentManager`] (which holds a [`Services`]) and the `WorkspaceApi`
     /// read door observe the same state. Never persisted: `AgentRunning` iff a
     /// workspace's count is non-zero. Transitions to/from zero emit
     /// `workspace:activity-changed`.
-    agent_activity: Arc<Mutex<HashMap<WorkspaceId, usize>>>,
+    agent_activity: ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, usize>>>>,
     /// The unified PTY host backing `terminal.*` and the ACP `terminal/*`
     /// adapter (§12). Shared across clones so every service handle — and the
     /// [`AgentManager`] that builds the ACP terminal adapter — drives the same
     /// terminals.
-    pty: Arc<intent_pty::PtyHost>,
+    pty: ProcessLocal<Arc<intent_pty::PtyHost>>,
     /// Where on-disk per-run script output logs live (`<data_dir>/script-output`).
     /// The composition root points it at the daemon data dir; until then it
     /// uses a per-instance temp dir so unconfigured instances never share logs.
@@ -1094,9 +1104,9 @@ pub struct Services {
     script_too_fast_ms: u128,
     /// Serves pieces of local agents' checkout files to `ws.file.pull`,
     /// packing folders under `<data_dir>/pulls`; made on first use.
-    pulls: Arc<std::sync::OnceLock<Arc<checkout_transfer::PieceSource>>>,
+    pulls: ProcessLocal<Arc<std::sync::OnceLock<Arc<checkout_transfer::PieceSource>>>>,
     /// Which caller opened each `ws.file.pull` transfer.
-    pull_transfers: Arc<checkout_transfer::PullTransfers>,
+    pull_transfers: ProcessLocal<Arc<checkout_transfer::PullTransfers>>,
     /// Test park seam (monorepo#1180) for the `script.*` supervisor
     /// pre-registration race window. `None` in production wiring; tests
     /// inject via the `#[cfg(test)]`-only `with_script_supervise_park`.
@@ -1175,7 +1185,7 @@ pub struct Services {
     task_update_projection_park: Option<Arc<runtime_config::SupervisePark>>,
     /// Per-workspace archive ↔ unarchive fence (see [`ArchiveFence`]);
     /// shared across [`Services`] clones.
-    archive_fence: Arc<ArchiveFence>,
+    archive_fence: ProcessLocal<Arc<ArchiveFence>>,
     /// Test park seam for the `workspace.archive` post-commit tail: parks
     /// the detached tail INSIDE the fenced window — after the guest sweep
     /// committed and its removal deltas went out, before the fence is
@@ -1206,33 +1216,33 @@ pub struct Services {
     /// Wrapped in an [`AsyncSecretStore`](settings::AsyncSecretStore) so every
     /// backing call runs on the blocking pool with a bounded timeout + single-
     /// flight cache, keeping the async runtime free if the backing store stalls.
-    secrets: Arc<settings::AsyncSecretStore>,
+    secrets: ProcessLocal<Arc<settings::AsyncSecretStore>>,
     /// Layered `config.toml` registry backing the TOML-backed subset of
     /// `settings.*` ([`KNOWN_PATHS`]). Wired by the composition root (and by
     /// tests that exercise the file-backed path); `None` keeps the legacy
     /// SQLite-only behavior for read-only/unit-test wiring. Shared across
     /// clones so every handle reads/writes the same file + snapshot.
-    settings_registry: Option<Arc<SettingsRegistry>>,
+    settings_registry: ProcessLocal<Option<Arc<SettingsRegistry>>>,
     /// Daemon-lifetime monotonic revision for the global settings surface.
     /// Incremented only after a mutation has committed successfully, then
     /// copied into both its response and `settings:changed` event.
-    settings_revision: Arc<AtomicU64>,
+    settings_revision: ProcessLocal<Arc<AtomicU64>>,
     /// Orders ordinary settings persistence, revision allocation and event
     /// publication against snapshots. Secret I/O uses per-setting gates and
     /// finishes before acquiring this gate to commit the ordinary subset.
-    settings_revision_gate: Arc<tokio::sync::RwLock<()>>,
-    settings_secret_gates: Arc<settings::SecretSettingsGates>,
+    settings_revision_gate: ProcessLocal<Arc<tokio::sync::RwLock<()>>>,
+    settings_secret_gates: ProcessLocal<Arc<settings::SecretSettingsGates>>,
     /// Named provider profile metadata (`<data_dir>/provider-profiles.json`),
     /// mutation lock and revision watermark (PROTOCOL §5.54). In-memory until
     /// the composition root calls [`Services::with_provider_profiles_dir`].
-    provider_profiles: Arc<provider_profiles::ProviderProfileStore>,
+    provider_profiles: ProcessLocal<Arc<provider_profiles::ProviderProfileStore>>,
     /// Intent apps (PROTOCOL §5.60): library root, session table and rate
     /// limits. A per-instance temp root until the composition root calls
     /// [`Services::with_apps_dir`].
-    apps: Arc<app_ops::AppsState>,
+    apps: ProcessLocal<Arc<app_ops::AppsState>>,
     /// Live profile processes and the settings fingerprint each started
     /// with (PROTOCOL §5.54 activation); in-memory, per daemon process.
-    profile_activation: Arc<profile_activation::ProfileActivation>,
+    profile_activation: ProcessLocal<Arc<profile_activation::ProfileActivation>>,
     /// Override for the **user** specialists directory (§18.2). `None` resolves
     /// to `~/.intent/specialists/`; tests inject a temp dir for hermetic
     /// 3-tier coverage.
@@ -1245,67 +1255,67 @@ pub struct Services {
     /// restarts stdio servers and runs the health monitor, pushing
     /// `mcp.servers:status-changed`. Shared across clones (and with the
     /// composition root, which spawns the monitor + reaps on shutdown).
-    mcp_hub: Arc<McpHub>,
+    mcp_hub: ProcessLocal<Arc<McpHub>>,
     /// Context engine backing `search.codebase` retrieval (§8). Defaults to the
     /// `auggie`-backed engine; `search.codebase` falls back to the ripgrep/symbol
     /// path when the engine is `Unavailable` (§8.3). Shared across clones.
-    context_engine: Arc<dyn intent_context::ContextEngine>,
+    context_engine: ProcessLocal<Arc<dyn intent_context::ContextEngine>>,
     /// Per-agent in-flight ("live") turn slots (CS-0 D5): the partial assistant
     /// message for an agent currently mid-`run_prompt_turn`, so a `chat.subscribe`
     /// arriving mid-turn can merge it into the seq-0 snapshot. Shared across
     /// clones so the [`AgentManager`]'s turn writer and the `WorkspaceApi` chat
     /// read door observe the same state; populated only while a turn streams.
-    live_turns: agent_session::LiveTurns,
+    live_turns: ProcessLocal<agent_session::LiveTurns>,
     /// Per-agent latest context-window occupancy from ACP `usage_update`
     /// (intent-hq/intent#3797): see [`agent_session::ContextUsages`]. Shared
     /// across clones so the notification writer and the `agent.get`/
     /// `agent.list` projection overlay observe the same state.
-    context_usages: agent_session::ContextUsages,
+    context_usages: ProcessLocal<agent_session::ContextUsages>,
     /// Per-agent chain of detached turn-end usage-bookkeeping tasks
     /// (monorepo#738): see [`agent_session::TurnBookkeeping`]. Shared across
     /// clones so consecutive turns of one agent chain onto the same handle.
-    turn_bookkeeping: agent_session::TurnBookkeeping,
+    turn_bookkeeping: ProcessLocal<agent_session::TurnBookkeeping>,
     /// Set once this process has confirmed the usage-stats activity
     /// tracked-since stamp exists (§5.36 `activityTrackedSince`), so the
     /// recorders write it at most once per process.
-    usage_activity_stamped: Arc<std::sync::atomic::AtomicBool>,
+    usage_activity_stamped: ProcessLocal<Arc<std::sync::atomic::AtomicBool>>,
     /// Per-agent silent tail of the most recently ended turn
     /// (intent-hq/monorepo#2669): see [`agent_session::LastTurnSilentTails`].
     /// Shared across clones so the turn writer and the `agent.diagnostics`
     /// read door observe the same state.
-    last_turn_silent_tails: agent_session::LastTurnSilentTails,
+    last_turn_silent_tails: ProcessLocal<agent_session::LastTurnSilentTails>,
     /// Per-agent consecutive suspected-truncation auto-redrive counter
     /// (intent-hq/monorepo#2863): see [`agent_session::TruncationRedrives`].
     /// Shared across clones so consecutive turns of one agent accumulate the
     /// same stall-episode streak.
-    truncation_redrives: agent_session::TruncationRedrives,
+    truncation_redrives: ProcessLocal<agent_session::TruncationRedrives>,
     /// Per-agent quota failover chain of the user turn in flight
     /// (PROTOCOL §5.54 Backup failover): see
     /// [`quota_failover::QuotaFailoverChains`]. Shared across clones so the
     /// turn worker's arm and the failure seam's switch observe the same chain.
-    quota_failover_chains: quota_failover::QuotaFailoverChains,
+    quota_failover_chains: ProcessLocal<quota_failover::QuotaFailoverChains>,
     /// Continue-the-cut-short-turn replay marks (PROTOCOL §5.54): see
     /// [`quota_failover::QuotaFailoverReplays`].
-    quota_failover_replays: quota_failover::QuotaFailoverReplays,
+    quota_failover_replays: ProcessLocal<quota_failover::QuotaFailoverReplays>,
     /// Remote agents' quota switches awaiting their node's start
     /// (intent-hq/intent#8317).
-    pending_remote_failovers: quota_failover::PendingRemoteFailovers,
+    pending_remote_failovers: ProcessLocal<quota_failover::PendingRemoteFailovers>,
     /// Remote agents' accepted `agent.setModel` switches awaiting their
     /// next start, which relaunches them on their machine: see
     /// [`agent_ops::RemoteModelSwitches`].
-    remote_model_switches: agent_ops::RemoteModelSwitches,
+    remote_model_switches: ProcessLocal<agent_ops::RemoteModelSwitches>,
     /// Pending `provider_returned` announcements (PROTOCOL §5.54): see
     /// [`provider_return::ProviderReturnAnnouncements`].
-    provider_return_announcements: provider_return::ProviderReturnAnnouncements,
+    provider_return_announcements: ProcessLocal<provider_return::ProviderReturnAnnouncements>,
     /// Daemon-wide quota health per provider configuration (PROTOCOL §5.54):
     /// see [`provider_quota_cache::ProviderQuotaCache`].
-    provider_quota_cache: provider_quota_cache::ProviderQuotaCache,
+    provider_quota_cache: ProcessLocal<provider_quota_cache::ProviderQuotaCache>,
     /// One-shot truncation auto-redrive handoff flags
     /// (intent-hq/monorepo#2863): see
     /// [`agent_session::PendingTruncationRedrives`]. Shared across clones so
     /// the `run_prompt_turn` arm and the turn worker's take observe the same
     /// state.
-    pending_truncation_redrive: agent_session::PendingTruncationRedrives,
+    pending_truncation_redrive: ProcessLocal<agent_session::PendingTruncationRedrives>,
     /// Test-only override for [`WorkspaceApi::agent_is_busy`]: lets unit/UDS
     /// tests simulate an in-flight worker without spawning a real
     /// [`AgentManager`]. Production composition always attaches a manager and
@@ -1330,7 +1340,7 @@ pub struct Services {
     /// restart loses the queue — the persisted session fields then surface
     /// through the ordinary list/get reads). Shared across clones so the
     /// raising op and the turn worker observe the same map.
-    deferred_attention: Arc<Mutex<HashMap<AgentId, Vec<DeferredAttention>>>>,
+    deferred_attention: ProcessLocal<Arc<Mutex<HashMap<AgentId, Vec<DeferredAttention>>>>>,
     /// Per-agent ordering of this process's attention raises, clears and
     /// deferred surfacings, with [`Self::deferred_attention`]. Across
     /// processes, each clear appends its `agent:updated` in its store
@@ -1345,7 +1355,7 @@ pub struct Services {
     /// `line-attribution:updated` emit. Shared across clones so every
     /// service handle observes the same in-flight timers.
     line_attribution_debouncers:
-        Arc<Mutex<HashMap<(WorkspaceId, NoteId), tokio::task::AbortHandle>>>,
+        ProcessLocal<Arc<Mutex<HashMap<(WorkspaceId, NoteId), tokio::task::AbortHandle>>>>,
     /// Per-workspace debouncers for `workspace:updated { lastActivity }` event
     /// emission (§10.1). Each write that can move derived `lastActivity`
     /// schedules a trailing-edge debounced emit; rapid bumps coalesce into one
@@ -1356,9 +1366,10 @@ pub struct Services {
     /// To prevent race conditions where an old task removes a newer handle, each
     /// entry stores a generation counter alongside the abort handle. Tasks only
     /// remove their own entry if the generation still matches.
-    last_activity_debouncers: Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>,
+    last_activity_debouncers:
+        ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>>,
     /// Generation counter for debounce tasks (incremented on each schedule).
-    last_activity_debounce_gen: Arc<Mutex<u64>>,
+    last_activity_debounce_gen: ProcessLocal<Arc<Mutex<u64>>>,
     /// Per-workspace debouncers for the busy→idle `workspace:activity-changed`
     /// event emission (§10.1). When `agent_activity_end` transitions a workspace
     /// count to zero, the idle flip is scheduled after a debounce window (~3s,
@@ -1374,27 +1385,28 @@ pub struct Services {
     /// Lock order when nested with `agent_activity`: `agent_activity` →
     /// `idle_debouncers` (`workspace_activity`, `agent_activity_end`). Never
     /// take `agent_activity` while holding this lock.
-    idle_debouncers: Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>,
+    idle_debouncers:
+        ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, (u64, tokio::task::AbortHandle)>>>>,
     /// Generation counter for idle debounce tasks (incremented on each schedule).
-    idle_debounce_gen: Arc<Mutex<u64>>,
+    idle_debounce_gen: ProcessLocal<Arc<Mutex<u64>>>,
     /// Last-observed derived `displayStatus` per workspace (PROTOCOL §6.5):
     /// the recompute-and-compare seam behind
     /// [`Services::maybe_emit_display_status_changed`]. See
     /// [`workspace_status::DisplayStatusCache`] — the map is private to the
     /// `workspace_status` module. Shared across clones so every service
     /// handle compares against the same last-emitted value.
-    last_display_statuses: Arc<workspace_status::DisplayStatusCache>,
+    last_display_statuses: ProcessLocal<Arc<workspace_status::DisplayStatusCache>>,
     /// Last-observed orthogonal `waiting` flag per workspace (PROTOCOL §5.1):
     /// the recompute-and-compare seam behind
     /// [`Services::maybe_emit_waiting_changed`]. See
     /// [`workspace_status::WaitingStatusCache`] — the map is private to the
     /// `workspace_status` module. Shared across clones so every service
     /// handle compares against the same last-emitted value.
-    last_waiting_statuses: Arc<workspace_status::WaitingStatusCache>,
+    last_waiting_statuses: ProcessLocal<Arc<workspace_status::WaitingStatusCache>>,
     /// `Workspace.scriptsRunning` recompute state (§5.1): the transition
     /// baseline, per-workspace ordering gates and test seam, behind one `Arc`
     /// to keep `Services` (and every future holding a clone) small.
-    scripts_running_state: Arc<workspace_status::ScriptsRunningState>,
+    scripts_running_state: ProcessLocal<Arc<workspace_status::ScriptsRunningState>>,
     /// REV-1 agent-initiated reverse-dispatch seam: when an agent calls
     /// `ws.browser.exec` via the MCP front door there is no ambient client
     /// connection to reverse-dispatch on, so [`WorkspaceApi::browser_exec`]
@@ -1416,9 +1428,9 @@ pub struct Services {
     /// the composition root like `server_control`. Shared across clones.
     agent_rpc: Arc<OnceLock<Arc<dyn intent_core::agent_rpc::AgentRpcSurface>>>,
     /// Assistant `rpc-call` proposals held for the user's approval.
-    rpc_proposals: Arc<agent_rpc::RpcProposalRegistry>,
+    rpc_proposals: ProcessLocal<Arc<agent_rpc::RpcProposalRegistry>>,
     /// Backends owner apps reported for the Assistant (`backends.report`).
-    backend_reports: Arc<agent_rpc_backends::BackendReports>,
+    backend_reports: ProcessLocal<Arc<agent_rpc_backends::BackendReports>>,
     /// Rebuilds an open invite's `intent://invite?…` link for
     /// `workspace.invite.list` (multiplayer w4). Attached after
     /// the `api` Arc like `server_control` (the transport owns the pairing
@@ -1429,14 +1441,14 @@ pub struct Services {
     /// When both are unchanged
     /// since the last scan, the workspace is skipped. A restart rescans once.
     /// Shared across clones so every scan tick observes the same watermark state.
-    token_usage_watermarks: Arc<Mutex<HashMap<WorkspaceId, (u64, u64)>>>,
+    token_usage_watermarks: ProcessLocal<Arc<Mutex<HashMap<WorkspaceId, (u64, u64)>>>>,
     /// The single in-flight (or last-terminal) GitHub device-flow slot backing
     /// `github.connect` / `github.cancelAuth` / `github.authStatus` (§5.27).
     /// At most one flow exists at a time; a `connect` while one is pending
     /// returns the same codes. Shared across clones so the background poll
     /// task and every RPC handle observe the same slot.
-    github_auth_flow: github_auth_ops::FlowState,
-    collaboration_auth: collaboration_auth_ops::AuthState,
+    github_auth_flow: ProcessLocal<github_auth_ops::FlowState>,
+    collaboration_auth: ProcessLocal<collaboration_auth_ops::AuthState>,
     /// Test-only override for the GitHub login host the device flow talks to
     /// (`None` → `$INTENTD_GITHUB_LOGIN_BASE_URI` → `https://github.com`).
     /// Unit tests inject an invalid/mock URI so `github.connect` never
@@ -1445,12 +1457,12 @@ pub struct Services {
     /// The GitLab device-grant slot + unsupported-host memory backing the
     /// `sourceControl.*` auth methods for `provider: "gitlab"` (§5.27, v10.5).
     /// Shared across clones like [`Self::github_auth_flow`].
-    gitlab_auth: source_control_auth_ops::GitlabAuthStateHandle,
+    gitlab_auth: ProcessLocal<source_control_auth_ops::GitlabAuthStateHandle>,
     /// The file-backed secret store the GitLab engine persists its credential
     /// pair into (`sourceControl.gitlab.token` + refresh token + expiry).
     /// Production wiring uses the daemon default (`$INTENTD_SECRETS_FILE`);
     /// tests inject a scratch path.
-    gitlab_secret_store: intent_core::FileSecretStore,
+    gitlab_secret_store: ProcessLocal<intent_core::FileSecretStore>,
     /// Owns the scratch directory of a test-constructed instance
     /// ([`Services::new_isolated`] keeps its secrets file there, and every
     /// test constructor its default workspaces root); removed when the last
@@ -1460,60 +1472,61 @@ pub struct Services {
     /// Serialises refresh / persist / delete of the GitLab credential pair
     /// (see [`source_control_auth_ops::GitlabCredentialGate`]). Shared across
     /// clones.
-    gitlab_credential_gate: source_control_auth_ops::GitlabCredentialGate,
+    gitlab_credential_gate: ProcessLocal<source_control_auth_ops::GitlabCredentialGate>,
     /// The one repository credential directory for this server incarnation.
     /// Clones share it; construction alone leaves the connection unverified.
-    repository_connection_directory: Arc<repository_credentials::RepositoryConnectionDirectory>,
+    repository_connection_directory:
+        ProcessLocal<Arc<repository_credentials::RepositoryConnectionDirectory>>,
     /// Shared identity of this server incarnation, allocated with its repository directory.
     daemon_boot_id: String,
     /// Exact ordinary API allocation; clones cannot bind replacement owners.
     repository_wire_owner: Arc<OnceLock<Weak<Services>>>,
-    repository_review_capacity: Arc<repository_native_wire::review::Capacity>,
-    repository_resource_capacity: Arc<repository_native_wire::resource::Capacity>,
-    repository_child_git_capacity: Arc<repository_native_wire::child_git::Capacity>,
-    repository_checkout_capacity: Arc<repository_native_wire::checkout::Capacity>,
-    repository_selection_capacity: Arc<repository_native_wire::selection::Capacity>,
+    repository_review_capacity: ProcessLocal<Arc<repository_native_wire::review::Capacity>>,
+    repository_resource_capacity: ProcessLocal<Arc<repository_native_wire::resource::Capacity>>,
+    repository_child_git_capacity: ProcessLocal<Arc<repository_native_wire::child_git::Capacity>>,
+    repository_checkout_capacity: ProcessLocal<Arc<repository_native_wire::checkout::Capacity>>,
+    repository_selection_capacity: ProcessLocal<Arc<repository_native_wire::selection::Capacity>>,
     /// Original invalidation owner for this Services instance. Clones share it;
     /// Store must accept this exact observer before it can be used.
     repository_lifecycle_registry:
-        Arc<repository_admission::lifecycle::RepositoryLifecycleRegistry>,
+        ProcessLocal<Arc<repository_admission::lifecycle::RepositoryLifecycleRegistry>>,
     /// When the primary principal's GitHub profile was last refreshed from
     /// `GET /user` on a `principal.me` read (multiplayer w1); shared across
     /// clones so the rate limit spans every RPC handle.
-    principal_identity_refreshed_at: principal_ops::IdentityRefreshState,
+    principal_identity_refreshed_at: ProcessLocal<principal_ops::IdentityRefreshState>,
     /// Serialises the primary identity's lock check + write against invite
     /// minting (multiplayer w4): see
     /// [`principal_ops::IdentityTransitionLock`]. Shared across clones.
-    identity_transition: principal_ops::IdentityTransitionLock,
+    identity_transition: ProcessLocal<principal_ops::IdentityTransitionLock>,
     /// Bumped by every `identity.provider` write; an in-flight re-key
     /// commits only when it still holds the current generation (see
     /// [`principal_ops::IdentityRekeyGeneration`]). Shared across clones.
-    identity_rekey_generation: principal_ops::IdentityRekeyGeneration,
+    identity_rekey_generation: ProcessLocal<principal_ops::IdentityRekeyGeneration>,
     /// Live feed of principals whose credentials were just revoked
     /// (`principal.revokeSelf`), consumed by the transport to close their
     /// connections (multiplayer w4).
-    principal_revocations: invite_ops::PrincipalRevocations,
+    principal_revocations: ProcessLocal<invite_ops::PrincipalRevocations>,
     /// Push relay key, link bookkeeping and publisher wake-up.
-    push_relay: Arc<push_relay::PushRelay>,
+    push_relay: ProcessLocal<Arc<push_relay::PushRelay>>,
     /// Live feed of executor credentials just revoked, consumed by the
     /// transport to close their `/node/*` connections with `1008`.
-    executor_revocations: executor_link::ExecutorRevocations,
+    executor_revocations: ProcessLocal<executor_link::ExecutorRevocations>,
     /// Where the executor link can be dialed (`executor.mint`), attached by
     /// the composition root; the transport owns the listener.
     machine_routes: Arc<OnceLock<Arc<dyn intent_core::machines::MachineRoutesSource>>>,
     /// The owner's capture of executor-link traffic (`remoteLinkTraffic.*`),
     /// tapped by the backend's and the machine's links.
-    link_traffic: Arc<intent_core::link_traffic::LinkTraffic>,
+    link_traffic: ProcessLocal<Arc<intent_core::link_traffic::LinkTraffic>>,
     /// Live status of executor credentials (`executor.list`), attached by
     /// the executor link; unset reads every credential as disconnected.
     executor_liveness: Arc<OnceLock<Arc<dyn intent_core::machines::ExecutorLiveness>>>,
-    human_instruction_authority: Arc<tokio::sync::RwLock<()>>,
+    human_instruction_authority: ProcessLocal<Arc<tokio::sync::RwLock<()>>>,
     /// Per-agent ordering of this process's discussion stop / retry
     /// controls and their in-memory queue edits. Their `discussion:activity`
     /// events are transient and carry the row's activity `version`, bumped
     /// in the control's own transaction: clients merge by version, so they
     /// need no cross-process order.
-    discussion_control_gates: Arc<agent_ops::AgentGates>,
+    discussion_control_gates: ProcessLocal<Arc<agent_ops::AgentGates>>,
     #[cfg(test)]
     invite_create_commit_pause: Arc<member_removal::MutationBarrier>,
     #[cfg(test)]
@@ -1528,7 +1541,7 @@ pub struct Services {
     queue_drain_commit_pause: Arc<member_removal::MutationBarrier>,
     /// Ephemeral workspace / note presence table (multiplayer w5), shared
     /// with the caret coalescer's trailing-flush tasks.
-    presence: Arc<presence::PresenceRegistry>,
+    presence: ProcessLocal<Arc<presence::PresenceRegistry>>,
     /// Test-only override for the GitHub API base the invite identity reads
     /// (`invite.prove`, the primary's `GET /user` refresh) talk to (`None` →
     /// `$INTENTD_GITHUB_API_BASE_URI` → api.github.com).
@@ -1543,11 +1556,11 @@ pub struct Services {
     /// TTL'd stale-while-revalidate entries whose walks run detached on the
     /// blocking pool, so serving the method never blocks a call (first
     /// compute omits and backfills). Shared across clones.
-    disk_usage: Arc<disk_usage::DiskUsageCache>,
+    disk_usage: ProcessLocal<Arc<disk_usage::DiskUsageCache>>,
     /// Cached agent.list message projections per workspace. Invalidated on
     /// message append / session create+delete so focus-time list bursts hit
     /// memory instead of re-running the `SQLite` JSON window.
-    agent_list_cache: Arc<agent_list_cache::AgentListProjectionCache>,
+    agent_list_cache: ProcessLocal<Arc<agent_list_cache::AgentListProjectionCache>>,
     /// Turn-attachment registry (§7.1 deterministic attach): canonical
     /// MIME-typed resource payloads registered in-process by the per-agent
     /// MCP dispatch (keyed by a nonce embedded in the model-facing output),
@@ -1556,7 +1569,7 @@ pub struct Services {
     /// when the provider garbles the echo. Shared across clones (and with
     /// each agent's [`WorkspaceMcpServer`]) so registration and claim observe
     /// the same state.
-    turn_attachments: Arc<intent_core::TurnAttachmentRegistry>,
+    turn_attachments: ProcessLocal<Arc<intent_core::TurnAttachmentRegistry>>,
     #[cfg(test)]
     periodic_commit_hold: Arc<Mutex<Option<periodic_shutdown_tests::CommitHold>>>,
     /// Single-flight registry for in-flight `git.diffs` walks: concurrent
@@ -1564,12 +1577,12 @@ pub struct Services {
     /// identity coalesce onto one blocking-pool libgit2 walk and share its
     /// result; non-identical requests run independently. Shared across clones
     /// so every service handle observes the same in-flight set.
-    git_diffs_inflight: Arc<git_diff_singleflight::DiffSingleFlight>,
+    git_diffs_inflight: ProcessLocal<Arc<git_diff_singleflight::DiffSingleFlight>>,
     /// Per-workspace rate limiter for the `git.diffs` "slow worktree hunk
     /// walk" WARN: at most one WARN per workspace per 60s; further slow walks
     /// within the window log at DEBUG so a busy workspace cannot flood
     /// stderr. Shared across clones.
-    git_diffs_slow_warns: Arc<git_diff_singleflight::SlowWalkWarnLimiter>,
+    git_diffs_slow_warns: ProcessLocal<Arc<git_diff_singleflight::SlowWalkWarnLimiter>>,
     /// Test seam: when set, invoked on the blocking pool immediately before
     /// each underlying `git.diffs` walk (counting + parking for coalescing
     /// tests). Production wiring keeps `None`; tests inject via the
@@ -1583,7 +1596,7 @@ pub struct Services {
     /// [`intent_git::status::status`] scan that every concurrent caller shares;
     /// distinct worktrees never serialize. Shared across clones — and with the
     /// [`GitStatusRefresher`] — so every handle observes one cache.
-    git_status_cache: Arc<git_status_cache::GitStatusCache>,
+    git_status_cache: ProcessLocal<Arc<git_status_cache::GitStatusCache>>,
     /// Test seam: when set, invoked on the blocking pool immediately before
     /// each underlying working-tree status scan (counting + parking for
     /// coalescing tests). Production wiring keeps `None`; tests inject via the
@@ -1596,7 +1609,7 @@ pub struct Services {
     /// working-tree scan coalescing `git_status_cache` already provides.
     /// Coalescing only — no cache/TTL, so a call after the flight settles
     /// always runs a fresh build. Shared across clones.
-    ac_status_inflight: Arc<ac_status_singleflight::AcStatusSingleFlight>,
+    ac_status_inflight: ProcessLocal<Arc<ac_status_singleflight::AcStatusSingleFlight>>,
     /// Cap on concurrently active (scheduled/running) hooks per agent
     /// (`[hooks] maxPerAgent`, default 5). Wired from `Config` by the
     /// composition root via [`Services::with_hooks_max_per_agent`].
@@ -1640,39 +1653,40 @@ pub struct Services {
     /// queue, so a newer wake replaces it instead of queueing behind it
     /// ([`pr_monitor::QueuedPrMonitorWake`]). In-memory only; shared across
     /// clones.
-    pr_monitor_queued_wakes: pr_monitor::PrMonitorQueuedWakes,
+    pr_monitor_queued_wakes: ProcessLocal<pr_monitor::PrMonitorQueuedWakes>,
     /// Monitors whose next poll must deliver without waiting out the debounce
     /// window (`ws.pr.monitor` restart catch-up). Populated by
     /// [`Services::rehydrate_pr_monitors`] and consumed by the first poll
     /// that acts on each entry; shared across clones.
-    pr_monitor_catch_up: pr_monitor::PrMonitorCatchUp,
+    pr_monitor_catch_up: ProcessLocal<pr_monitor::PrMonitorCatchUp>,
     /// What each monitored PR looked like at the monitor's last read, and
     /// which PRs another fresh read (workspace PR refresh, on-demand reads)
     /// has since seen move, so the sweep polls them at once instead of on
     /// its idle cadence ([`pr_monitor::ObservationFeed`]). Shared across
     /// clones.
-    pr_monitor_feed: Arc<Mutex<pr_monitor::ObservationFeed>>,
+    pr_monitor_feed: ProcessLocal<Arc<Mutex<pr_monitor::ObservationFeed>>>,
     /// Wakes the monitor loop for an immediate due-sweep when the feed marks
     /// a PR changed. Shared across clones.
-    pr_monitor_kick: Arc<tokio::sync::Notify>,
+    pr_monitor_kick: ProcessLocal<Arc<tokio::sync::Notify>>,
     /// The shared PR cache: every PR read's memory of its last full forge
     /// read (PR record, shared snapshot, change fingerprint), so the
     /// monitor sweep reuses the previous sub-fetches while the fingerprint
     /// is unchanged and the on-demand readers are served from the newest
     /// read within `prCache.maxAgeSeconds` (see [`pr_monitor::PrCache`]).
     /// In-memory only; shared across clones.
-    pr_cache: pr_monitor::PrCache,
-    automatic_pr_refresh: Arc<Mutex<automatic_pr_refresh::Admission>>,
-    pr_discovery: pr_discovery::Discovery,
+    pr_cache: ProcessLocal<pr_monitor::PrCache>,
+    automatic_pr_refresh: ProcessLocal<Arc<Mutex<automatic_pr_refresh::Admission>>>,
+    pr_discovery: ProcessLocal<pr_discovery::Discovery>,
     /// Agent-created PRs being listed on their git root
     /// ([`Services::spawn_link_created_prs`]), so a second report of one
     /// joins its retry. In-memory only; shared across clones.
-    created_pr_retries: Arc<Mutex<HashSet<(WorkspaceId, intent_sourcecontrol::RepoRef, u64)>>>,
+    created_pr_retries:
+        ProcessLocal<Arc<Mutex<HashSet<(WorkspaceId, intent_sourcecontrol::RepoRef, u64)>>>>,
     /// The issue cache behind `github.issues.get`: each issue's last forge
     /// read, served within `prCache.maxAgeSeconds` like the PR cache and
     /// retained under the same unmonitored policy (see
     /// [`issue_cache::IssueCache`]). In-memory only; shared across clones.
-    issue_cache: issue_cache::IssueCache,
+    issue_cache: ProcessLocal<issue_cache::IssueCache>,
     /// Explicit override for how old a cached PR (or issue) read may be and
     /// still be served on demand (seconds). `None` — the production wiring
     /// — reads `prCache.maxAgeSeconds` live from the settings registry;
@@ -1704,7 +1718,7 @@ pub struct Services {
     /// The last cadence (effective per-PR poll interval, or a quota
     /// deferral) the monitor loop logged, so a cadence change is logged
     /// once — never per tick. Shared across clones.
-    pr_monitor_logged_interval: Arc<Mutex<Option<pr_monitor::LoggedCadence>>>,
+    pr_monitor_logged_interval: ProcessLocal<Arc<Mutex<Option<pr_monitor::LoggedCadence>>>>,
     /// Explicit override for the debounce quiet window (seconds) before a
     /// changed PR's consolidated wake is delivered. `None` — the production
     /// wiring — reads `prMonitor.debounceSeconds` live from the settings
@@ -1715,23 +1729,29 @@ pub struct Services {
     pr_monitors_max_per_agent: Option<u32>,
     /// Serialize quota admission through persistence per owner, including
     /// adoption; unrelated owners never wait on each other's forge reads.
-    pr_monitor_registration: Arc<KeyedInflight<AgentId>>,
+    pr_monitor_registration: ProcessLocal<Arc<KeyedInflight<AgentId>>>,
     /// Original qualified registration lifetimes, never rebuilt from stored IDs.
-    review_monitor_authorities: Arc<
-        Mutex<HashMap<intent_core::PrMonitorId, Arc<repository_read_source::MonitorAuthority>>>,
+    review_monitor_authorities: ProcessLocal<
+        Arc<
+            Mutex<HashMap<intent_core::PrMonitorId, Arc<repository_read_source::MonitorAuthority>>>,
+        >,
     >,
     /// GitLab's configured connection has an independent, non-overlapping poll lane.
-    review_monitor_poll_lane: Arc<tokio::sync::Mutex<()>>,
+    review_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// The legacy PR-monitor sweep's lane: loop ticks wait for it, an
     /// `agent:idle` nudge skips while it is held, so the two never poll the
     /// same monitors concurrently.
-    legacy_pr_monitor_poll_lane: Arc<tokio::sync::Mutex<()>>,
+    legacy_pr_monitor_poll_lane: ProcessLocal<Arc<tokio::sync::Mutex<()>>>,
     /// Bounded controls consumed by the existing monitor loop, never a wake queue.
-    review_monitor_controls: Arc<
-        Mutex<Option<tokio::sync::mpsc::Sender<repository_native_wire::monitor::flush::Command>>>,
+    review_monitor_controls: ProcessLocal<
+        Arc<
+            Mutex<
+                Option<tokio::sync::mpsc::Sender<repository_native_wire::monitor::flush::Command>>,
+            >,
+        >,
     >,
     /// Current original deliveries; never reconstructed from persisted wake metadata.
-    review_monitor_deliveries: repository_read_source::MonitorDeliveries,
+    review_monitor_deliveries: ProcessLocal<repository_read_source::MonitorDeliveries>,
     /// Explicit fixture receipt for tests that exercise the real session launcher.
     /// Captured once by the original read owner; absent from production builds.
     #[cfg(test)]
@@ -1760,15 +1780,15 @@ pub struct Services {
     /// clones so the sweep loop and every other handle observe one pause.
     /// In-memory only — a daemon restart re-learns the limit on the first
     /// rate-limited call.
-    sweep_rate_limit: Arc<rate_limit::RateLimitGate>,
+    sweep_rate_limit: ProcessLocal<Arc<rate_limit::RateLimitGate>>,
     /// In-memory pending workspace deletions for the delete grace window
     /// (§5.1): `workspace.delete` with `undoDelayMs > 0` registers the timer
     /// here; `workspace.cancelDelete` removes it. Never persisted — a daemon
     /// restart drops every pending deletion. Shared across clones so every
     /// front door observes one set.
-    pending_workspace_deletes: delete_grace::OwnedPendingDeletes,
+    pending_workspace_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     workspace_mutations: workspace_mutations::WorkspaceMutations,
-    startup_resume_candidates: Arc<Mutex<HashSet<AgentId>>>,
+    startup_resume_candidates: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     #[cfg(test)]
     interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
     #[cfg(test)]
@@ -1784,10 +1804,10 @@ pub struct Services {
     /// so workspace and Agent key spaces never collide. Never persisted — a daemon restart drops
     /// every pending deletion. Shared across clones so every front door
     /// observes one set.
-    pending_agent_deletes: delete_grace::OwnedPendingDeletes,
+    pending_agent_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     /// Coalesced safe-context invalidations and bounded provider verdicts.
-    execution_invalidation: Arc<tokio::sync::Notify>,
-    execution_readiness: Arc<Mutex<HashMap<String, Option<bool>>>>,
+    execution_invalidation: ProcessLocal<Arc<tokio::sync::Notify>>,
+    execution_readiness: ProcessLocal<Arc<Mutex<HashMap<String, Option<bool>>>>>,
     /// In-flight staged attachment uploads (`file.attachmentUpload.*`, keyed
     /// by `uploadId`): destination + declared size/sha + chunk cursor
     /// between `begin` and `commit`/`abort`. Shared across clones so chunks
@@ -1795,17 +1815,19 @@ pub struct Services {
     /// only — a daemon restart drops pending uploads (staging dirs are swept
     /// lazily by the next `begin`), and the client simply restarts the
     /// upload.
-    attachment_uploads: Arc<Mutex<HashMap<String, attachment_upload::AttachmentUploadSession>>>,
+    attachment_uploads:
+        ProcessLocal<Arc<Mutex<HashMap<String, attachment_upload::AttachmentUploadSession>>>>,
     /// Per-`(workspace, idempotencyKey)` in-flight guard for keyed attachment
     /// placements (intent-hq/intent#4691): a same-key caller racing the
     /// first placement waits on the key's lock and then replays the binding
     /// instead of racing it to the store (whose primary key is the last line
     /// of defence). Entries are dropped once no caller holds them.
-    attachment_idempotency_inflight: Arc<Mutex<attachment_upload::IdempotencyInflight>>,
+    attachment_idempotency_inflight:
+        ProcessLocal<Arc<Mutex<attachment_upload::IdempotencyInflight>>>,
     /// Per-`(workspace, idempotencyKey)` in-flight guard behind
     /// [`with_idempotency`]: same-key first-use callers serialize on the
     /// key so one runs the operation and the rest replay its stored result.
-    idempotency_inflight: Arc<IdempotencyInflight>,
+    idempotency_inflight: ProcessLocal<Arc<IdempotencyInflight>>,
     /// Registered feature ports (see [`feature_ports`]); shared across
     /// clones.
     ports: feature_ports::FeaturePorts,
@@ -1997,86 +2019,203 @@ impl Services {
             store,
             assets_root: None,
             chief_cwd_root: None,
-            event_subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            event_subscriptions: ProcessLocal::new(
+                "event_subscriptions",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             event_bus: None,
-            agent_workers: Arc::new(agent_workers::AgentWorkers::default()),
-            agent_queues: Arc::new(Mutex::new(HashMap::new())),
-            queue_versions_shown: Arc::default(),
-            queue_submission_order: Arc::new(AtomicU64::new(0)),
-            draining_queue_entries: Arc::new(Mutex::new(HashMap::new())),
-            draining_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            parked_recovery_sends: Arc::new(Mutex::new(HashMap::new())),
-            agent_queue_persist_gate: Arc::new(tokio::sync::Mutex::new(())),
-            delivery_guards: Arc::default(),
-            agent_queue_publish_gate: Arc::new(tokio::sync::Mutex::new(())),
+            agent_workers: ProcessLocal::new(
+                "agent_workers",
+                Arc::new(agent_workers::AgentWorkers::default()),
+            ),
+            agent_queues: ProcessLocal::new("agent_queues", Arc::new(Mutex::new(HashMap::new()))),
+            queue_versions_shown: ProcessLocal::new("queue_versions_shown", Arc::default()),
+            queue_submission_order: ProcessLocal::new(
+                "queue_submission_order",
+                Arc::new(AtomicU64::new(0)),
+            ),
+            draining_queue_entries: ProcessLocal::new(
+                "draining_queue_entries",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            draining_shutdown: ProcessLocal::new(
+                "draining_shutdown",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ),
+            parked_recovery_sends: ProcessLocal::new(
+                "parked_recovery_sends",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            agent_queue_persist_gate: ProcessLocal::new(
+                "agent_queue_persist_gate",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
+            delivery_guards: ProcessLocal::new("delivery_guards", Arc::default()),
+            agent_queue_publish_gate: ProcessLocal::new(
+                "agent_queue_publish_gate",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
             browser_client_pin_gate: Arc::new(tokio::sync::Mutex::new(())),
-            desktop: Arc::new(desktop::Runtime::default()),
-            browser_tab_gate: Arc::new(tokio::sync::Mutex::new(())),
-            agent_retirement_gates,
-            hold_release_timers: Arc::new(Mutex::new(HashMap::new())),
+            desktop: ProcessLocal::new("desktop", Arc::new(desktop::Runtime::default())),
+            browser_tab_gate: ProcessLocal::new(
+                "browser_tab_gate",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
+            agent_retirement_gates: ProcessLocal::new(
+                "agent_retirement_gates",
+                agent_retirement_gates,
+            ),
+            hold_release_timers: ProcessLocal::new(
+                "hold_release_timers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             pending_question_mutation_locks: agent_ops::PendingQuestionMutationLocks::default(),
             pending_marker_mutation_park: None,
-            session_stats_cache: Arc::new(Mutex::new(HashMap::new())),
-            models_catalog: Arc::new(model_catalog::ModelCatalogCache::new(None)),
+            session_stats_cache: ProcessLocal::new(
+                "session_stats_cache",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            models_catalog: ProcessLocal::new(
+                "models_catalog",
+                Arc::new(model_catalog::ModelCatalogCache::new(None)),
+            ),
             auggie_bin: None,
             branches_ls_remote_base: None,
             one_shot_npx: None,
             auto_commit_timeout_ms: None,
             auto_commit_cooldown_ms: None,
-            auto_commit_cooldowns: Arc::new(Mutex::new(HashMap::new())),
-            repository_backfills: Arc::default(),
-            worktree_presence: worktree_presence::WorktreePresence::default(),
-            workspace_setup_states: WorkspaceSetupStates::default(),
-            home_setups: home_setup::HomeSetups::default(),
-            archive_script_gates: archive_script::ArchiveScriptGates::default(),
-            agent_subscriptions: Arc::new(Mutex::new(
-                agent_subscriptions::SubscriptionRegistry::default(),
-            )),
-            group_persist_lane: Arc::new(OnceLock::new()),
-            delivery_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
-            store_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
-            settings_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
+            auto_commit_cooldowns: ProcessLocal::new(
+                "auto_commit_cooldowns",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            repository_backfills: ProcessLocal::new("repository_backfills", Arc::default()),
+            worktree_presence: ProcessLocal::new(
+                "worktree_presence",
+                worktree_presence::WorktreePresence::default(),
+            ),
+            workspace_setup_states: ProcessLocal::new(
+                "workspace_setup_states",
+                WorkspaceSetupStates::default(),
+            ),
+            home_setups: ProcessLocal::new("home_setups", home_setup::HomeSetups::default()),
+            archive_script_gates: ProcessLocal::new(
+                "archive_script_gates",
+                archive_script::ArchiveScriptGates::default(),
+            ),
+            agent_subscriptions: ProcessLocal::new(
+                "agent_subscriptions",
+                Arc::new(Mutex::new(
+                    agent_subscriptions::SubscriptionRegistry::default(),
+                )),
+            ),
+            group_persist_lane: ProcessLocal::new("group_persist_lane", Arc::new(OnceLock::new())),
+            delivery_tasks: ProcessLocal::new(
+                "delivery_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            store_tasks: ProcessLocal::new(
+                "store_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            settings_tasks: ProcessLocal::new(
+                "settings_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
             primary_auth_admitted: false,
-            terminal_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
-            turn_start_tasks: Arc::new(delivery_tasks::DeliveryTasks::default()),
-            pending_delete_tasks,
-            host_exec_runtime: Arc::default(),
-            provider_preparation: Arc::default(),
-            completion_delivery_retries: Arc::new(Mutex::new(HashMap::new())),
-            pending_completion_retries: Arc::new(Mutex::new(HashMap::new())),
-            completion_group_delivery_retries: Arc::new(Mutex::new(HashSet::new())),
-            agent_failure_streaks: Arc::new(Mutex::new(HashMap::new())),
-            pending_terminal_error: Arc::new(Mutex::new(HashMap::new())),
-            failure_wake_dedup: Arc::new(Mutex::new(HashMap::new())),
-            interim_skipped_idles: Arc::new(Mutex::new(HashSet::new())),
-            advisory_wake_periods: Arc::new(Mutex::new(HashMap::new())),
-            stale_report_interim_skips: Arc::new(Mutex::new(HashSet::new())),
-            advisory_pending_interim_skips: Arc::new(Mutex::new(HashSet::new())),
-            completion_deliveries_in_flight: Arc::new(Mutex::new(HashMap::new())),
-            secret_vault: Arc::new(secret_requests::SecretVault::default()),
-            agent_manager: Arc::new(OnceLock::new()),
+            terminal_tasks: ProcessLocal::new(
+                "terminal_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            turn_start_tasks: ProcessLocal::new(
+                "turn_start_tasks",
+                Arc::new(delivery_tasks::DeliveryTasks::default()),
+            ),
+            pending_delete_tasks: ProcessLocal::new("pending_delete_tasks", pending_delete_tasks),
+            host_exec_runtime: ProcessLocal::new("host_exec_runtime", Arc::default()),
+            provider_preparation: ProcessLocal::new("provider_preparation", Arc::default()),
+            completion_delivery_retries: ProcessLocal::new(
+                "completion_delivery_retries",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pending_completion_retries: ProcessLocal::new(
+                "pending_completion_retries",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            completion_group_delivery_retries: ProcessLocal::new(
+                "completion_group_delivery_retries",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            agent_failure_streaks: ProcessLocal::new(
+                "agent_failure_streaks",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pending_terminal_error: ProcessLocal::new(
+                "pending_terminal_error",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            failure_wake_dedup: ProcessLocal::new(
+                "failure_wake_dedup",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            interim_skipped_idles: ProcessLocal::new(
+                "interim_skipped_idles",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            advisory_wake_periods: ProcessLocal::new(
+                "advisory_wake_periods",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            stale_report_interim_skips: ProcessLocal::new(
+                "stale_report_interim_skips",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            advisory_pending_interim_skips: ProcessLocal::new(
+                "advisory_pending_interim_skips",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            completion_deliveries_in_flight: ProcessLocal::new(
+                "completion_deliveries_in_flight",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            secret_vault: ProcessLocal::new(
+                "secret_vault",
+                Arc::new(secret_requests::SecretVault::default()),
+            ),
+            agent_manager: ProcessLocal::new("agent_manager", Arc::new(OnceLock::new())),
             source_control: None,
             linear_engine: None,
             sentry_engine: None,
             sentry_api_base_url: None,
             voice_engine: None,
             autocomplete_upstream: Arc::default(),
-            workspace_vocabulary: Arc::new(workspace_vocabulary::WorkspaceVocabularyCache::new()),
-            worktree_locks: intent_git::worktree::WorktreeLocks::new(),
+            workspace_vocabulary: ProcessLocal::new(
+                "workspace_vocabulary",
+                Arc::new(workspace_vocabulary::WorkspaceVocabularyCache::new()),
+            ),
+            worktree_locks: ProcessLocal::new(
+                "worktree_locks",
+                intent_git::worktree::WorktreeLocks::new(),
+            ),
             workspaces_root: None,
             base_refresh_timeout: None,
-            warm_in_flight: Arc::new(Mutex::new(None)),
-            search_cancels: intent_search::CancelRegistry::new(),
-            agent_activity: Arc::new(Mutex::new(HashMap::new())),
-            pty: Arc::new(intent_pty::PtyHost::new()),
+            warm_in_flight: ProcessLocal::new("warm_in_flight", Arc::new(Mutex::new(None))),
+            search_cancels: ProcessLocal::new(
+                "search_cancels",
+                intent_search::CancelRegistry::new(),
+            ),
+            agent_activity: ProcessLocal::new(
+                "agent_activity",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pty: ProcessLocal::new("pty", Arc::new(intent_pty::PtyHost::new())),
             daemon_boot_id,
             script_output_config: runtime_config::ScriptOutputConfig {
                 data_dir: std::env::temp_dir().join(format!("intentd-{}", uuid::Uuid::new_v4())),
                 max_bytes_per_run: intent_core::config::DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN,
             },
             script_too_fast_ms: runtime_config::TOO_FAST_MS,
-            pulls: Arc::new(std::sync::OnceLock::new()),
-            pull_transfers: Arc::default(),
+            pulls: ProcessLocal::new("pulls", Arc::new(std::sync::OnceLock::new())),
+            pull_transfers: ProcessLocal::new("pull_transfers", Arc::default()),
             script_parks: runtime_config::ScriptParks::default(),
             completion_classify_park: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -2094,76 +2233,205 @@ impl Services {
             fold_hit_park: None,
             wake_archived_park: None,
             task_update_projection_park: None,
-            archive_fence,
+            archive_fence: ProcessLocal::new("archive_fence", archive_fence),
             archive_tail_park: None,
             archive_predrop_park: None,
             queue_mutation_gate_park: None,
-            secrets: Arc::new(settings::AsyncSecretStore::paired_gitlab(
-                gitlab_secret_store.clone(),
-            )),
-            settings_registry: None,
-            settings_revision: Arc::new(AtomicU64::new(0)),
-            settings_revision_gate: Arc::new(tokio::sync::RwLock::new(())),
-            settings_secret_gates: Arc::new(settings::SecretSettingsGates::default()),
-            provider_profiles: Arc::new(provider_profiles::ProviderProfileStore::in_memory()),
-            apps: Arc::new(app_ops::AppsState::new(app_ops::default_apps_root(), None)),
-            profile_activation: profile_activation.clone(),
+            secrets: ProcessLocal::new(
+                "secrets",
+                Arc::new(settings::AsyncSecretStore::paired_gitlab(
+                    gitlab_secret_store.clone(),
+                )),
+            ),
+            settings_registry: ProcessLocal::new("settings_registry", None),
+            settings_revision: ProcessLocal::new("settings_revision", Arc::new(AtomicU64::new(0))),
+            settings_revision_gate: ProcessLocal::new(
+                "settings_revision_gate",
+                Arc::new(tokio::sync::RwLock::new(())),
+            ),
+            settings_secret_gates: ProcessLocal::new(
+                "settings_secret_gates",
+                Arc::new(settings::SecretSettingsGates::default()),
+            ),
+            provider_profiles: ProcessLocal::new(
+                "provider_profiles",
+                Arc::new(provider_profiles::ProviderProfileStore::in_memory()),
+            ),
+            apps: ProcessLocal::new(
+                "apps",
+                Arc::new(app_ops::AppsState::new(app_ops::default_apps_root(), None)),
+            ),
+            profile_activation: ProcessLocal::new("profile_activation", profile_activation.clone()),
             specialists_user_dir: None,
             specialists_bundled_dir: None,
-            mcp_hub,
-            context_engine: Arc::new(intent_context::AuggieContextEngine::new()),
-            live_turns: Arc::new(Mutex::new(HashMap::new())),
-            context_usages: Arc::new(Mutex::new(HashMap::new())),
-            turn_bookkeeping: Arc::new(Mutex::new(HashMap::new())),
-            usage_activity_stamped: Arc::default(),
-            last_turn_silent_tails: Arc::new(Mutex::new(HashMap::new())),
-            truncation_redrives: Arc::new(Mutex::new(HashMap::new())),
-            quota_failover_chains: Arc::new(Mutex::new(HashMap::new())),
-            quota_failover_replays: Arc::new(Mutex::new(HashSet::new())),
-            pending_remote_failovers: Arc::new(Mutex::new(HashMap::new())),
-            remote_model_switches: Arc::new(Mutex::new(HashMap::new())),
-            provider_return_announcements: Arc::new(Mutex::new(HashSet::new())),
-            provider_quota_cache: provider_quota_cache::ProviderQuotaCache::new(profile_activation),
-            pending_truncation_redrive: Arc::new(Mutex::new(HashSet::new())),
+            mcp_hub: ProcessLocal::new("mcp_hub", mcp_hub),
+            context_engine: ProcessLocal::new(
+                "context_engine",
+                Arc::new(intent_context::AuggieContextEngine::new()),
+            ),
+            live_turns: ProcessLocal::new("live_turns", Arc::new(Mutex::new(HashMap::new()))),
+            context_usages: ProcessLocal::new(
+                "context_usages",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            turn_bookkeeping: ProcessLocal::new(
+                "turn_bookkeeping",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            usage_activity_stamped: ProcessLocal::new("usage_activity_stamped", Arc::default()),
+            last_turn_silent_tails: ProcessLocal::new(
+                "last_turn_silent_tails",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            truncation_redrives: ProcessLocal::new(
+                "truncation_redrives",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            quota_failover_chains: ProcessLocal::new(
+                "quota_failover_chains",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            quota_failover_replays: ProcessLocal::new(
+                "quota_failover_replays",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            pending_remote_failovers: ProcessLocal::new(
+                "pending_remote_failovers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            remote_model_switches: ProcessLocal::new(
+                "remote_model_switches",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            provider_return_announcements: ProcessLocal::new(
+                "provider_return_announcements",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
+            provider_quota_cache: ProcessLocal::new(
+                "provider_quota_cache",
+                provider_quota_cache::ProviderQuotaCache::new(profile_activation),
+            ),
+            pending_truncation_redrive: ProcessLocal::new(
+                "pending_truncation_redrive",
+                Arc::new(Mutex::new(HashSet::new())),
+            ),
             test_busy: Arc::new(Mutex::new(HashSet::new())),
-            deferred_attention: Arc::new(Mutex::new(HashMap::new())),
+            deferred_attention: ProcessLocal::new(
+                "deferred_attention",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
             attention_mutation_gates: agent_ops::AttentionMutationGates::default(),
-            line_attribution_debouncers: Arc::new(Mutex::new(HashMap::new())),
-            last_activity_debouncers: Arc::new(Mutex::new(HashMap::new())),
-            last_activity_debounce_gen: Arc::new(Mutex::new(0)),
-            idle_debouncers: Arc::new(Mutex::new(HashMap::new())),
-            idle_debounce_gen: Arc::new(Mutex::new(0)),
-            last_display_statuses: Arc::new(workspace_status::DisplayStatusCache::default()),
-            last_waiting_statuses: Arc::new(workspace_status::WaitingStatusCache::default()),
-            scripts_running_state: Arc::new(workspace_status::ScriptsRunningState::default()),
+            line_attribution_debouncers: ProcessLocal::new(
+                "line_attribution_debouncers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            last_activity_debouncers: ProcessLocal::new(
+                "last_activity_debouncers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            last_activity_debounce_gen: ProcessLocal::new(
+                "last_activity_debounce_gen",
+                Arc::new(Mutex::new(0)),
+            ),
+            idle_debouncers: ProcessLocal::new(
+                "idle_debouncers",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            idle_debounce_gen: ProcessLocal::new("idle_debounce_gen", Arc::new(Mutex::new(0))),
+            last_display_statuses: ProcessLocal::accepted(
+                "display_status_cache",
+                Arc::new(workspace_status::DisplayStatusCache::default()),
+            ),
+            last_waiting_statuses: ProcessLocal::accepted(
+                "display_status_cache",
+                Arc::new(workspace_status::WaitingStatusCache::default()),
+            ),
+            scripts_running_state: ProcessLocal::accepted(
+                "display_status_cache",
+                Arc::new(workspace_status::ScriptsRunningState::default()),
+            ),
             reverse_dispatch: None,
             server_control: Arc::new(OnceLock::new()),
             agent_rpc: Arc::new(OnceLock::new()),
-            rpc_proposals: Arc::new(agent_rpc::RpcProposalRegistry::default()),
-            backend_reports: Arc::new(agent_rpc_backends::BackendReports::default()),
+            rpc_proposals: ProcessLocal::new(
+                "rpc_proposals",
+                Arc::new(agent_rpc::RpcProposalRegistry::default()),
+            ),
+            backend_reports: ProcessLocal::new(
+                "backend_reports",
+                Arc::new(agent_rpc_backends::BackendReports::default()),
+            ),
             invite_links: Arc::new(OnceLock::new()),
-            token_usage_watermarks: Arc::new(Mutex::new(HashMap::new())),
-            github_auth_flow: Arc::new(tokio::sync::Mutex::new(None)),
-            collaboration_auth: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            token_usage_watermarks: ProcessLocal::new(
+                "token_usage_watermarks",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            github_auth_flow: ProcessLocal::new(
+                "github_auth_flow",
+                Arc::new(tokio::sync::Mutex::new(None)),
+            ),
+            collaboration_auth: ProcessLocal::new(
+                "collaboration_auth",
+                Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            ),
             github_login_base_uri: None,
-            gitlab_auth: source_control_auth_ops::new_gitlab_state(),
-            gitlab_secret_store,
+            gitlab_auth: ProcessLocal::new(
+                "gitlab_auth",
+                source_control_auth_ops::new_gitlab_state(),
+            ),
+            gitlab_secret_store: ProcessLocal::new("gitlab_secret_store", gitlab_secret_store),
             #[cfg(any(test, feature = "test-hooks", feature = "repository-test-fixtures"))]
             isolated_scratch_dir: None,
-            gitlab_credential_gate,
-            repository_connection_directory,
-            repository_lifecycle_registry: Arc::default(),
+            gitlab_credential_gate: ProcessLocal::new(
+                "gitlab_credential_gate",
+                gitlab_credential_gate,
+            ),
+            repository_connection_directory: ProcessLocal::new(
+                "repository_connection_directory",
+                repository_connection_directory,
+            ),
+            repository_lifecycle_registry: ProcessLocal::new(
+                "repository_lifecycle_registry",
+                Arc::default(),
+            ),
             repository_wire_owner: Arc::default(),
-            repository_resource_capacity: Arc::default(),
-            repository_child_git_capacity: Arc::default(),
-            repository_checkout_capacity: Arc::default(),
-            repository_review_capacity: Arc::default(),
-            repository_selection_capacity: Arc::default(),
-            principal_identity_refreshed_at: Arc::new(tokio::sync::Mutex::new(None)),
-            identity_transition: Arc::new(tokio::sync::Mutex::new(())),
-            identity_rekey_generation: Arc::new(AtomicU64::new(0)),
-            human_instruction_authority: Arc::new(tokio::sync::RwLock::new(())),
-            discussion_control_gates: Arc::default(),
+            repository_resource_capacity: ProcessLocal::new(
+                "repository_resource_capacity",
+                Arc::default(),
+            ),
+            repository_child_git_capacity: ProcessLocal::new(
+                "repository_child_git_capacity",
+                Arc::default(),
+            ),
+            repository_checkout_capacity: ProcessLocal::new(
+                "repository_checkout_capacity",
+                Arc::default(),
+            ),
+            repository_review_capacity: ProcessLocal::new(
+                "repository_review_capacity",
+                Arc::default(),
+            ),
+            repository_selection_capacity: ProcessLocal::new(
+                "repository_selection_capacity",
+                Arc::default(),
+            ),
+            principal_identity_refreshed_at: ProcessLocal::new(
+                "principal_identity_refreshed_at",
+                Arc::new(tokio::sync::Mutex::new(None)),
+            ),
+            identity_transition: ProcessLocal::new(
+                "identity_transition",
+                Arc::new(tokio::sync::Mutex::new(())),
+            ),
+            identity_rekey_generation: ProcessLocal::new(
+                "identity_rekey_generation",
+                Arc::new(AtomicU64::new(0)),
+            ),
+            human_instruction_authority: ProcessLocal::new(
+                "human_instruction_authority",
+                Arc::new(tokio::sync::RwLock::new(())),
+            ),
+            discussion_control_gates: ProcessLocal::new("discussion_control_gates", Arc::default()),
             #[cfg(test)]
             invite_create_commit_pause: Arc::new(member_removal::MutationBarrier::default()),
             #[cfg(test)]
@@ -2176,32 +2444,56 @@ impl Services {
             member_removal_publication_pause: Arc::new(member_removal::MutationBarrier::default()),
             #[cfg(test)]
             queue_drain_commit_pause: Arc::new(member_removal::MutationBarrier::default()),
-            principal_revocations: tokio::sync::broadcast::channel(
-                invite_ops::REVOCATION_CHANNEL_CAPACITY,
-            )
-            .0,
-            push_relay: Arc::default(),
-            executor_revocations: tokio::sync::broadcast::channel(
-                invite_ops::REVOCATION_CHANNEL_CAPACITY,
-            )
-            .0,
+            principal_revocations: ProcessLocal::new(
+                "principal_revocations",
+                tokio::sync::broadcast::channel(invite_ops::REVOCATION_CHANNEL_CAPACITY).0,
+            ),
+            push_relay: ProcessLocal::new("push_relay", Arc::default()),
+            executor_revocations: ProcessLocal::new(
+                "executor_revocations",
+                tokio::sync::broadcast::channel(invite_ops::REVOCATION_CHANNEL_CAPACITY).0,
+            ),
             machine_routes: Arc::new(OnceLock::new()),
-            link_traffic: Arc::default(),
+            link_traffic: ProcessLocal::new("link_traffic", Arc::default()),
             executor_liveness: Arc::new(OnceLock::new()),
-            presence: Arc::new(presence::PresenceRegistry::default()),
+            presence: ProcessLocal::new(
+                "presence",
+                Arc::new(presence::PresenceRegistry::default()),
+            ),
             github_api_base_uri: None,
             gitlab_api_base_uri: None,
-            disk_usage: Arc::new(disk_usage::DiskUsageCache::new()),
-            agent_list_cache: Arc::new(agent_list_cache::AgentListProjectionCache::new()),
-            turn_attachments: Arc::new(intent_core::TurnAttachmentRegistry::new()),
+            disk_usage: ProcessLocal::new(
+                "disk_usage",
+                Arc::new(disk_usage::DiskUsageCache::new()),
+            ),
+            agent_list_cache: ProcessLocal::new(
+                "agent_list_cache",
+                Arc::new(agent_list_cache::AgentListProjectionCache::new()),
+            ),
+            turn_attachments: ProcessLocal::new(
+                "turn_attachments",
+                Arc::new(intent_core::TurnAttachmentRegistry::new()),
+            ),
             #[cfg(test)]
             periodic_commit_hold: Arc::default(),
-            git_diffs_inflight: Arc::new(git_diff_singleflight::DiffSingleFlight::default()),
-            git_diffs_slow_warns: Arc::new(git_diff_singleflight::SlowWalkWarnLimiter::default()),
+            git_diffs_inflight: ProcessLocal::new(
+                "git_diffs_inflight",
+                Arc::new(git_diff_singleflight::DiffSingleFlight::default()),
+            ),
+            git_diffs_slow_warns: ProcessLocal::new(
+                "git_diffs_slow_warns",
+                Arc::new(git_diff_singleflight::SlowWalkWarnLimiter::default()),
+            ),
             git_diffs_walk_probe: None,
-            git_status_cache: Arc::new(git_status_cache::GitStatusCache::new()),
+            git_status_cache: ProcessLocal::new(
+                "git_status_cache",
+                Arc::new(git_status_cache::GitStatusCache::new()),
+            ),
             git_status_scan_probe: None,
-            ac_status_inflight: Arc::new(ac_status_singleflight::AcStatusSingleFlight::default()),
+            ac_status_inflight: ProcessLocal::new(
+                "ac_status_inflight",
+                Arc::new(ac_status_singleflight::AcStatusSingleFlight::default()),
+            ),
             hooks_max_per_agent: intent_core::config::DEFAULT_HOOKS_MAX_PER_AGENT,
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
@@ -2211,39 +2503,75 @@ impl Services {
             #[cfg(any(test, feature = "test-hooks"))]
             hook_store_fault: None,
             suspend_tracker: None,
-            pr_monitor_queued_wakes: Arc::new(Mutex::new(HashMap::new())),
-            pr_monitor_catch_up: Arc::new(Mutex::new(HashMap::new())),
-            pr_monitor_feed: Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),
-            pr_monitor_kick: Arc::new(tokio::sync::Notify::new()),
-            pr_cache: Arc::new(Mutex::new(HashMap::new())),
-            automatic_pr_refresh: Arc::new(Mutex::new(automatic_pr_refresh::Admission::default())),
-            pr_discovery: pr_discovery::Discovery::default(),
-            created_pr_retries: Arc::default(),
-            issue_cache: Arc::new(Mutex::new(HashMap::new())),
+            pr_monitor_queued_wakes: ProcessLocal::new(
+                "pr_monitor_queued_wakes",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pr_monitor_catch_up: ProcessLocal::new(
+                "pr_monitor_catch_up",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            pr_monitor_feed: ProcessLocal::new(
+                "pr_monitor_feed",
+                Arc::new(Mutex::new(pr_monitor::ObservationFeed::default())),
+            ),
+            pr_monitor_kick: ProcessLocal::new(
+                "pr_monitor_kick",
+                Arc::new(tokio::sync::Notify::new()),
+            ),
+            pr_cache: ProcessLocal::new("pr_cache", Arc::new(Mutex::new(HashMap::new()))),
+            automatic_pr_refresh: ProcessLocal::new(
+                "automatic_pr_refresh",
+                Arc::new(Mutex::new(automatic_pr_refresh::Admission::default())),
+            ),
+            pr_discovery: ProcessLocal::new("pr_discovery", pr_discovery::Discovery::default()),
+            created_pr_retries: ProcessLocal::new("created_pr_retries", Arc::default()),
+            issue_cache: ProcessLocal::new("issue_cache", Arc::new(Mutex::new(HashMap::new()))),
             pr_cache_max_age_seconds: None,
             pr_read_park: None,
             pr_monitor_poll_seconds: None,
             pr_monitor_hourly_request_budget: None,
             pr_monitor_quota_share_percent: None,
-            pr_monitor_logged_interval: Arc::new(Mutex::new(None)),
+            pr_monitor_logged_interval: ProcessLocal::new(
+                "pr_monitor_logged_interval",
+                Arc::new(Mutex::new(None)),
+            ),
             pr_monitor_debounce_seconds: None,
             pr_monitors_max_per_agent: None,
-            pr_monitor_registration: Arc::default(),
-            review_monitor_authorities: Arc::default(),
-            review_monitor_poll_lane: Arc::default(),
-            legacy_pr_monitor_poll_lane: Arc::default(),
-            review_monitor_controls: Arc::default(),
-            review_monitor_deliveries: Arc::default(),
+            pr_monitor_registration: ProcessLocal::new("pr_monitor_registration", Arc::default()),
+            review_monitor_authorities: ProcessLocal::new(
+                "review_monitor_authorities",
+                Arc::default(),
+            ),
+            review_monitor_poll_lane: ProcessLocal::new("review_monitor_poll_lane", Arc::default()),
+            legacy_pr_monitor_poll_lane: ProcessLocal::new(
+                "legacy_pr_monitor_poll_lane",
+                Arc::default(),
+            ),
+            review_monitor_controls: ProcessLocal::new("review_monitor_controls", Arc::default()),
+            review_monitor_deliveries: ProcessLocal::new(
+                "review_monitor_deliveries",
+                Arc::default(),
+            ),
             #[cfg(test)]
             test_review_monitoring_recipient: false,
             #[cfg(test)]
             test_review_monitor_write_ready: Arc::new(Mutex::new(None)),
             pr_monitor_fetch_timeout: pr_monitor::PR_MONITOR_FETCH_TIMEOUT,
             pr_refresh_fetch_timeout: PR_REFRESH_FETCH_TIMEOUT,
-            sweep_rate_limit: Arc::new(rate_limit::RateLimitGate::default()),
-            pending_workspace_deletes: pending_deletes.clone(),
+            sweep_rate_limit: ProcessLocal::new(
+                "sweep_rate_limit",
+                Arc::new(rate_limit::RateLimitGate::default()),
+            ),
+            pending_workspace_deletes: ProcessLocal::new(
+                "pending_workspace_deletes",
+                pending_deletes.clone(),
+            ),
             workspace_mutations: workspace_mutations::WorkspaceMutations::default(),
-            startup_resume_candidates: Arc::default(),
+            startup_resume_candidates: ProcessLocal::new(
+                "startup_resume_candidates",
+                Arc::default(),
+            ),
             #[cfg(test)]
             interrupted_list_park: None,
             #[cfg(test)]
@@ -2252,12 +2580,27 @@ impl Services {
             workspace_delete_test_gate: tests::workspace_delete::DeleteGate::default(),
             #[cfg(all(test, unix))]
             pending_delete_test_gate: repository_pending_delete_tests::DeletionGates::default(),
-            pending_agent_deletes: pending_deletes,
-            execution_invalidation: Arc::new(tokio::sync::Notify::new()),
-            execution_readiness: Arc::new(Mutex::new(HashMap::new())),
-            attachment_uploads: Arc::new(Mutex::new(HashMap::new())),
-            attachment_idempotency_inflight: Arc::new(Mutex::new(HashMap::new())),
-            idempotency_inflight: Arc::new(IdempotencyInflight::default()),
+            pending_agent_deletes: ProcessLocal::new("pending_agent_deletes", pending_deletes),
+            execution_invalidation: ProcessLocal::new(
+                "execution_invalidation",
+                Arc::new(tokio::sync::Notify::new()),
+            ),
+            execution_readiness: ProcessLocal::new(
+                "execution_readiness",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            attachment_uploads: ProcessLocal::new(
+                "attachment_uploads",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            attachment_idempotency_inflight: ProcessLocal::new(
+                "attachment_idempotency_inflight",
+                Arc::new(Mutex::new(HashMap::new())),
+            ),
+            idempotency_inflight: ProcessLocal::new(
+                "idempotency_inflight",
+                Arc::new(IdempotencyInflight::default()),
+            ),
             ports: feature_ports::FeaturePorts::default(),
             features: feature_ports::FeatureSet::default(),
         };
@@ -2698,7 +3041,7 @@ impl Services {
     /// claims from.
     #[must_use]
     pub fn turn_attachments(&self) -> Arc<intent_core::TurnAttachmentRegistry> {
-        self.turn_attachments.clone()
+        (*self.turn_attachments).clone()
     }
 
     /// Override the GitHub login host the device flow talks to (§5.27 test
@@ -2735,7 +3078,7 @@ impl Services {
     #[must_use]
     pub fn with_gitlab_secret_store(mut self, store: intent_core::FileSecretStore) -> Self {
         self.retire_repository_before_source_override();
-        self.gitlab_secret_store = store;
+        self.gitlab_secret_store = ProcessLocal::renew(&self.gitlab_secret_store, store);
         self
     }
 
@@ -2743,7 +3086,7 @@ impl Services {
     pub(crate) fn repository_connection_directory(
         &self,
     ) -> Arc<repository_credentials::RepositoryConnectionDirectory> {
-        self.repository_connection_directory.clone()
+        (*self.repository_connection_directory).clone()
     }
 
     fn retire_repository_before_source_override(&self) {
@@ -2791,7 +3134,7 @@ impl Services {
     /// (§8.3).
     #[must_use]
     pub fn with_context_engine(mut self, engine: Arc<dyn intent_context::ContextEngine>) -> Self {
-        self.context_engine = engine;
+        self.context_engine = ProcessLocal::renew(&self.context_engine, engine);
         self
     }
 
@@ -2806,7 +3149,10 @@ impl Services {
     #[must_use]
     pub fn with_secret_store(mut self, secrets: Arc<dyn settings::SecretStore>) -> Self {
         self.retire_repository_before_source_override();
-        self.secrets = Arc::new(settings::AsyncSecretStore::new(secrets));
+        self.secrets = ProcessLocal::renew(
+            &self.secrets,
+            Arc::new(settings::AsyncSecretStore::new(secrets)),
+        );
         self
     }
 
@@ -2817,7 +3163,7 @@ impl Services {
     #[must_use]
     pub fn with_settings_registry(mut self, registry: Arc<SettingsRegistry>) -> Self {
         self.retire_repository_before_source_override();
-        self.settings_registry = Some(registry);
+        self.settings_registry = ProcessLocal::renew(&self.settings_registry, Some(registry));
         self
     }
 
@@ -2825,7 +3171,7 @@ impl Services {
     /// live-reload watcher use).
     #[must_use]
     pub fn settings_registry(&self) -> Option<Arc<SettingsRegistry>> {
-        self.settings_registry.clone()
+        (*self.settings_registry).clone()
     }
 
     /// The effective typed settings (defaults ⊕ `config.toml` ⊕ startup pins)
@@ -3361,7 +3707,7 @@ impl Services {
     /// Borrow the shared PTY host (composition root / ACP terminal-adapter use).
     #[must_use]
     pub fn pty(&self) -> Arc<intent_pty::PtyHost> {
-        self.pty.clone()
+        (*self.pty).clone()
     }
 
     /// Test seam: raise the `script.*` too-fast-exit floor so the no-restart
@@ -3781,7 +4127,10 @@ impl Services {
     /// (expiry coverage advances the paused runtime clock past it).
     #[cfg(test)]
     pub(crate) fn with_git_status_cache_ttl(mut self, ttl: std::time::Duration) -> Self {
-        self.git_status_cache = Arc::new(git_status_cache::GitStatusCache::with_ttl(ttl));
+        self.git_status_cache = ProcessLocal::renew(
+            &self.git_status_cache,
+            Arc::new(git_status_cache::GitStatusCache::with_ttl(ttl)),
+        );
         self
     }
 
@@ -3790,7 +4139,7 @@ impl Services {
     /// auto-commit / sweep gates agree on one transition log.
     #[must_use]
     pub fn worktree_presence(&self) -> worktree_presence::WorktreePresence {
-        self.worktree_presence.clone()
+        (*self.worktree_presence).clone()
     }
 
     /// The shared event-invalidated working-tree status cache (monorepo#1648),
@@ -3976,12 +4325,18 @@ impl Services {
     /// `AgentRunning` until the debounce fires, ensuring list/get/update responses
     /// and the event stream agree on the derived state.
     pub(crate) fn workspace_activity(&self, workspace_id: &WorkspaceId) -> WorkspaceActivity {
-        let map = self.agent_activity.lock().unwrap();
+        // A read replies make: accepted owner-local state for stage C
+        // (`request_scope`); writes to either map still trip.
+        let map = ProcessLocal::accepted_read(&self.agent_activity, "agent_activity")
+            .lock()
+            .unwrap();
         match map.get(workspace_id) {
             Some(count) if *count > 0 => WorkspaceActivity::AgentRunning,
             _ => {
                 // Check if there's a pending idle debounce (grace window).
-                if let Ok(debouncers) = self.idle_debouncers.lock() {
+                if let Ok(debouncers) =
+                    ProcessLocal::accepted_read(&self.idle_debouncers, "agent_activity").lock()
+                {
                     if debouncers.contains_key(workspace_id) {
                         return WorkspaceActivity::AgentRunning;
                     }
@@ -4092,7 +4447,7 @@ impl Services {
 
         // Clone the state we'll need in the spawned task.
         let this = self.clone();
-        let debouncers = self.last_activity_debouncers.clone();
+        let debouncers = (*self.last_activity_debouncers).clone();
         let ws_id = workspace_id.clone();
 
         // Debounce window: production constant, overridable via env for tests.
@@ -5125,7 +5480,7 @@ impl Services {
 
         // Clone the state we'll need in the spawned task.
         let this = self.clone();
-        let debouncers = self.idle_debouncers.clone();
+        let debouncers = (*self.idle_debouncers).clone();
         let ws_id = workspace_id.clone();
 
         // Debounce window: production constant (~3s), overridable via env for tests.
@@ -5754,10 +6109,13 @@ impl Services {
     /// §5.60). Composition-root only — call before the surface is shared.
     #[must_use]
     pub fn with_apps_dir(mut self, data_dir: &Path) -> Self {
-        self.apps = Arc::new(app_ops::AppsState::new(
-            app_ops::apps_root(data_dir),
-            Some(data_dir),
-        ));
+        self.apps = ProcessLocal::renew(
+            &self.apps,
+            Arc::new(app_ops::AppsState::new(
+                app_ops::apps_root(data_dir),
+                Some(data_dir),
+            )),
+        );
         self
     }
 
@@ -5768,7 +6126,10 @@ impl Services {
     /// then run [`Services::sweep_provider_profile_secrets`] once.
     #[must_use]
     pub fn with_provider_profiles_dir(mut self, data_dir: &Path) -> Self {
-        self.provider_profiles = Arc::new(provider_profiles::ProviderProfileStore::load(data_dir));
+        self.provider_profiles = ProcessLocal::renew(
+            &self.provider_profiles,
+            Arc::new(provider_profiles::ProviderProfileStore::load(data_dir)),
+        );
         self
     }
 
@@ -5777,9 +6138,12 @@ impl Services {
     /// Composition-root only — call before the surface is shared/cloned.
     #[must_use]
     pub fn with_models_cache_dir(mut self, dir: &Path) -> Self {
-        self.models_catalog = Arc::new(model_catalog::ModelCatalogCache::new(Some(
-            dir.join(model_catalog::MODELS_CACHE_FILE),
-        )));
+        self.models_catalog = ProcessLocal::renew(
+            &self.models_catalog,
+            Arc::new(model_catalog::ModelCatalogCache::new(Some(
+                dir.join(model_catalog::MODELS_CACHE_FILE),
+            ))),
+        );
         self
     }
 
@@ -5876,7 +6240,7 @@ impl Services {
     /// owns a private map.
     #[must_use]
     pub fn with_workspace_setup_states(mut self, states: WorkspaceSetupStates) -> Self {
-        self.workspace_setup_states = states;
+        self.workspace_setup_states = ProcessLocal::renew(&self.workspace_setup_states, states);
         self
     }
 
@@ -6076,7 +6440,7 @@ impl Services {
     /// + reap external MCP servers on shutdown, §18.3).
     #[must_use]
     pub fn mcp_hub(&self) -> Arc<McpHub> {
-        self.mcp_hub.clone()
+        (*self.mcp_hub).clone()
     }
 
     /// Start every enabled, non-disabled external MCP server on daemon boot
@@ -7050,7 +7414,7 @@ impl Services {
         }
         let services = self.clone();
         let workspace_id = workspace_id.clone();
-        let pending = self.created_pr_retries.clone();
+        let pending = (*self.created_pr_retries).clone();
         // The retry loop sleeps between attempts, so it is not a drained
         // store task (shutdown would wait out every pause); each finite
         // attempt is, and the loop stops once the store writers close.
@@ -8469,7 +8833,7 @@ impl Services {
     /// Shared one-shot command owner for the wire and agent-JS surfaces.
     #[must_use]
     pub fn host_exec_runtime(&self) -> Arc<host_exec::HostExecRuntime> {
-        self.host_exec_runtime.clone()
+        (*self.host_exec_runtime).clone()
     }
 
     /// Drain finite derived-state writers after all request/agent producers
@@ -17026,7 +17390,8 @@ impl HeldReservation {
                 method.to_string(),
                 claim.clone(),
             );
-            runtime.spawn(async move {
+            // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
+            intent_core::caller::spawn_detached_on(&runtime, async move {
                 loop {
                     tokio::time::sleep(IDEMPOTENCY_RENEW_EVERY).await;
                     match store.renew_idempotent(&workspace_id, &key, &claim).await {
@@ -17085,7 +17450,8 @@ impl Drop for HeldReservation {
         // after a later reservation of the key (this process's next caller,
         // which no longer waits once the in-process lock is dropped), it
         // leaves that one alone.
-        runtime.spawn(async move {
+        // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
+        intent_core::caller::spawn_detached_on(&runtime, async move {
             if let Err(e) = store.release_idempotent(&workspace_id, &key, &claim).await {
                 tracing::warn!(method, error = %e, "idempotency key release failed");
             }
@@ -18250,7 +18616,7 @@ impl Services {
         matches: Vec<serde_json::Value>,
         token: intent_search::CancelToken,
     ) -> serde_json::Value {
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         let stream_target = match (&self.event_bus, workspace_id) {
             // A machine's hidden home record answers inline: its backend
             // streams the matches to its own clients.
@@ -18745,7 +19111,7 @@ impl Services {
             None
         };
         let revision_guard = admission
-            .wait(self.settings_revision_gate.clone().write_owned())
+            .wait((*self.settings_revision_gate).clone().write_owned())
             .await?;
         let (sender, receiver) = tokio::sync::oneshot::channel::<Completion>();
         let services = self.clone();
@@ -18765,7 +19131,7 @@ impl Services {
                                 .filter(|write| write.native_retirement_pending())
                             {
                                 let completed = write
-                                    .completed_source(services.gitlab_secret_store.clone())
+                                    .completed_source((*services.gitlab_secret_store).clone())
                                     .await;
                                 drop(revision_guard);
                                 write.release_native_wait_lease();
@@ -18780,7 +19146,7 @@ impl Services {
                                 if let Err(error) = write
                                     .check_completed_source(
                                         completed,
-                                        services.gitlab_secret_store.clone(),
+                                        (*services.gitlab_secret_store).clone(),
                                     )
                                     .await
                                 {
@@ -19166,7 +19532,7 @@ impl Services {
         original_claim: Option<delete_grace::PendingDeleteClaim>,
     ) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
-        let worktree_locks = self.worktree_locks.clone();
+        let worktree_locks = (*self.worktree_locks).clone();
         let bus = self.event_bus.clone();
         let workspaces_root = self
             .workspaces_root
@@ -19182,7 +19548,7 @@ impl Services {
         // reference; read-only/test wiring with no manager attached simply
         // skips the runtime stop and still sweeps the in-memory registries.
         let manager = self.agent_manager();
-        let agent_subscriptions = self.agent_subscriptions.clone();
+        let agent_subscriptions = (*self.agent_subscriptions).clone();
         // Full handle for the direct completion delivery below (Services is
         // Clone — the same capture pattern the spawn helpers use).
         let services = self.clone();
@@ -21275,7 +21641,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let mut opts = search_ops::parse_opts(opts)?;
@@ -21321,7 +21687,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             let request_id = request_id.unwrap_or_else(intent_search::mint_request_id);
@@ -21357,7 +21723,7 @@ impl WorkspaceApi for Services {
     }
 
     fn search_cancel(&self, request_id: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         Box::pin(async move {
             // Idempotent: cancelling an unknown/finished id is a no-op success.
             // A collaborator cancels only searches it started (the id is
@@ -21380,7 +21746,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         let services = self.clone();
         Box::pin(async move {
             if let Some(ws) = workspace_id.as_ref() {
@@ -21451,7 +21817,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
+        let registry = (*self.search_cancels).clone();
         let services = self.clone();
         Box::pin(async move {
             if let Some(ws) = workspace_id.as_ref() {
@@ -21595,8 +21961,8 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let registry = self.search_cancels.clone();
-        let engine = self.context_engine.clone();
+        let registry = (*self.search_cancels).clone();
+        let engine = (*self.context_engine).clone();
         let services = self.clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -22947,7 +23313,7 @@ impl WorkspaceApi for Services {
         }
         let native_checkout = repository_native_wire::checkout::create::prepare(self, &input);
         let store = self.store.clone();
-        let worktree_locks = self.worktree_locks.clone();
+        let worktree_locks = (*self.worktree_locks).clone();
         let workspaces_root = self.workspaces_root.clone();
         let bus = self.event_bus.clone();
         let services = self.clone();
@@ -23030,7 +23396,7 @@ impl WorkspaceApi for Services {
             // (stored result, op skipped) is distinguishable afterwards.
             let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let executed_op = executed.clone();
-            let inflight = services.idempotency_inflight.clone();
+            let inflight = (*services.idempotency_inflight).clone();
             let result = boxed_await(|| with_idempotency(
                 &inflight,
                 &store,
@@ -25198,7 +25564,7 @@ impl WorkspaceApi for Services {
                         boxed_await(|| checkout.current()).await?;
                     }
                     let bus_for_setup = self.event_bus.clone();
-                    let setup_states = self.workspace_setup_states.clone();
+                    let setup_states = (*self.workspace_setup_states).clone();
                     let services_for_setup = self.clone();
                     if let (Some(worktree_path_buf), Some(script)) =
                         (setup_worktree, effective_setup_script)
@@ -26231,7 +26597,7 @@ impl WorkspaceApi for Services {
                 let delta = bus.prepare_append(&delta).await?;
                 let hand_off = Arc::new(PinHandOff {
                     bus: bus.clone(),
-                    desktop: self.desktop.clone(),
+                    desktop: (*self.desktop).clone(),
                     workspace: id.clone(),
                 });
                 store
@@ -26666,7 +27032,7 @@ impl WorkspaceApi for Services {
             }
             let ws_scope = workspace_id.0.clone();
             let op_store = store.clone();
-            let inflight = services.idempotency_inflight.clone();
+            let inflight = (*services.idempotency_inflight).clone();
             with_idempotency(
                 &inflight,
                 &store,
@@ -28765,7 +29131,7 @@ impl WorkspaceApi for Services {
             // Emission lives inside the idempotency scope so a replayed add
             // (same idempotencyKey) returns the cached result without a second
             // `comment:added` (design note TB-0 §5).
-            let inflight = services.idempotency_inflight.clone();
+            let inflight = (*services.idempotency_inflight).clone();
             let result = with_idempotency(
                 &inflight,
                 &store,
@@ -30166,7 +30532,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -30210,7 +30576,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<()>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -30252,8 +30618,8 @@ impl WorkspaceApi for Services {
         );
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
-        let registry = self.settings_registry.clone();
+        let locks = (*self.worktree_locks).clone();
+        let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
@@ -30343,8 +30709,8 @@ impl WorkspaceApi for Services {
         );
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
-        let registry = self.settings_registry.clone();
+        let locks = (*self.worktree_locks).clone();
+        let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
@@ -30412,7 +30778,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -30461,7 +30827,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -30506,7 +30872,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         let status_cache = self.git_status_invalidator();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
@@ -30571,7 +30937,7 @@ impl WorkspaceApi for Services {
         workspace_id: WorkspaceId,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             self.refuse_if_retired(&workspace_id).await?;
@@ -30639,7 +31005,7 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<intent_core::GitPullResult>> {
         let store = self.store.clone();
         let event_bus = self.event_bus.clone();
-        let registry = self.settings_registry.clone();
+        let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
         let status_cache = self.git_status_invalidator();
         self.execution_call(async move {
@@ -30736,7 +31102,7 @@ impl WorkspaceApi for Services {
         request_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let bus = self.event_bus.clone();
-        let registry = self.settings_registry.clone();
+        let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
         self.execution_call(async move {
             self.require_host_execution("git.clone").await?;
@@ -30859,9 +31225,9 @@ impl WorkspaceApi for Services {
     }
 
     fn repo_warm_cache(&self, github_url: String) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let registry = self.settings_registry.clone();
+        let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
-        let warm_in_flight = self.warm_in_flight.clone();
+        let warm_in_flight = (*self.warm_in_flight).clone();
         let workspaces_root = self.workspaces_root.clone();
         let worktrees_location = settings::worktrees_location(&self.effective_settings());
         // Same startup-pin precedence as `workspace.create`, so the warm
@@ -30987,7 +31353,7 @@ impl WorkspaceApi for Services {
         let store = self.store.clone();
         let bus = self.event_bus.clone();
         let this = self.clone();
-        let tasks = self.store_tasks.clone();
+        let tasks = (*self.store_tasks).clone();
         Box::pin(async move {
             self.refuse_if_retired(&workspace_id).await?;
             let caller = intent_core::current_caller();
@@ -31277,7 +31643,7 @@ impl WorkspaceApi for Services {
                             None => operation.await,
                         }
                     };
-                    let worker = tokio::spawn(request); // caller-binding: allow — preserves the captured optional caller, including absence.
+                    let worker = intent_core::spawn_detached(request); // caller-binding: allow — preserves the captured optional caller, including absence.
                     worker.await.map_err(|error| {
                         Error::Internal(format!("Git commit worker failed: {error}"))
                     })?
@@ -35075,7 +35441,7 @@ impl WorkspaceApi for Services {
             .configured_worktrees_location()
             .or_else(|| self.workspaces_root.clone())
             .unwrap_or_else(default_workspaces_root);
-        let registry = self.settings_registry.clone();
+        let registry = (*self.settings_registry).clone();
         let secrets = self.secret_source();
         let ls_remote_base = self.branches_ls_remote_base.clone();
         self.execution_call(async move {
@@ -35244,7 +35610,7 @@ impl WorkspaceApi for Services {
 
     fn github_auth_status(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         let injected = self.source_control.clone();
-        let state = self.github_auth_flow.clone();
+        let state = (*self.github_auth_flow).clone();
         Box::pin(async move {
             Self::require_administrator("github.authStatus")?;
             // A missing/invalid token is the graceful "not configured" state,
@@ -35271,9 +35637,9 @@ impl WorkspaceApi for Services {
         // Start (or return the still-pending) GitHub OAuth device flow
         // (§5.27). The daemon polls GitHub in the background; the token is
         // persisted server-side by the engine and never crosses the wire.
-        let state = self.github_auth_flow.clone();
+        let state = (*self.github_auth_flow).clone();
         let bus = self.event_bus.clone();
-        let secrets = self.secrets.clone();
+        let secrets = (*self.secrets).clone();
         let client_id = self
             .effective_settings()
             .source_control
@@ -35314,7 +35680,7 @@ impl WorkspaceApi for Services {
                 &base_uri,
                 &client_id,
                 intent_sourcecontrol::device_flow::DEFAULT_SCOPES,
-                self.gitlab_secret_store.clone(),
+                (*self.gitlab_secret_store).clone(),
             )
             .await
             .map_err(pr_ops::map_sc_err)?;
@@ -35337,7 +35703,7 @@ impl WorkspaceApi for Services {
             }
             let flow_id = github_auth_ops::next_flow_id();
             let owner =
-                github_auth_ops::CredentialOwner::new(&secrets, self.settings_tasks.clone());
+                github_auth_ops::CredentialOwner::new(&secrets, (*self.settings_tasks).clone());
             let flow = flow.with_identity_guard(
                 api_base.as_deref(),
                 owner.identity_guard(identity_guard, state.clone(), flow_id),
@@ -35381,7 +35747,7 @@ impl WorkspaceApi for Services {
         &self,
         flow_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let state = self.github_auth_flow.clone();
+        let state = (*self.github_auth_flow).clone();
         Box::pin(async move {
             Self::require_administrator("github.cancelAuth")?;
             let mut slot = state.lock().await;
@@ -36827,7 +37193,7 @@ impl WorkspaceApi for Services {
         params: serde_json::Value,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let injected = self.voice_engine.clone();
-        let vocab_cache = self.workspace_vocabulary.clone();
+        let vocab_cache = (*self.workspace_vocabulary).clone();
         Box::pin(async move {
             let parsed = voice_ops::parse_request(&params)?;
             // Provider: per-call override, else the `voice.provider` setting.
@@ -36905,7 +37271,7 @@ impl WorkspaceApi for Services {
         &self,
         workspace_id: WorkspaceId,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let vocab_cache = self.workspace_vocabulary.clone();
+        let vocab_cache = (*self.workspace_vocabulary).clone();
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             // Unlike the tolerant `workspaceId?` on `voice.transcribe`, the
@@ -38272,7 +38638,7 @@ impl Services {
         })?;
         let branch = ws.branch.clone();
 
-        let locks = self.worktree_locks.clone();
+        let locks = (*self.worktree_locks).clone();
         locks
             .with_lock(&worktree, || async {
                 let outcome = self
@@ -41023,7 +41389,8 @@ impl Services {
             .get()
             .is_none_or(|control| control.is_tcp_connection());
         let mut operation = self.clone();
-        operation.secrets = Arc::new(self.secrets.operation());
+        operation.secrets =
+            ProcessLocal::renew(&operation.secrets, Arc::new(self.secrets.operation()));
         let (response, receiver) = tokio::sync::oneshot::channel();
         if self.settings_tasks.spawn_draining(async move {
             operation.primary_auth_admitted = true;
@@ -41062,7 +41429,7 @@ impl Services {
                 // Complete actual persistence first, then release every physical
                 // guard. The original logical mutation stays retained in native.
                 operation.secrets.finish_operation().await;
-                let completed = write.completed_source(operation.gitlab_secret_store.clone()).await;
+                let completed = write.completed_source((*operation.gitlab_secret_store).clone()).await;
                 write.release_native_wait_lease();
                 drop(account_guards.take());
                 drop(credential_guard.take());
@@ -41072,7 +41439,7 @@ impl Services {
                         credential_guard = Some(Arc::new(operation.gitlab_credential_gate.lock().await));
                         account_guards = Some(operation.settings_secret_gates.write(&path_refs).await);
                         write.restore_native_wait_lease(credential_guard.as_deref().unwrap());
-                        let current = write.check_completed_source(completed, operation.gitlab_secret_store.clone()).await;
+                        let current = write.check_completed_source(completed, (*operation.gitlab_secret_store).clone()).await;
                         if current.is_ok() {
                             let (settled, compensated) = native.lock().unwrap().settlement.unwrap_or((false, false));
                             operation.settle_gitlab_repository_settings(Some(&write), settled, compensated).await;
