@@ -365,6 +365,10 @@ impl ExecutorCredential {
     }
 }
 
+/// `error.data.code` of a machine none of whose routes bound: a dial may
+/// bind on the next try.
+pub const MACHINE_UNREACHABLE: &str = "machine-unreachable";
+
 /// `RemoteMachine.state` on the backend. `connected` describes a live link
 /// and is never persisted; the backend keeps the other, resting states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

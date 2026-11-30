@@ -18853,7 +18853,8 @@ fn persist_retry_backoff_ms() -> Vec<u64> {
 
 /// Classify whether an error from `ensure_started` is retryable. Retryable
 /// errors include session/new or session/load timeouts and handshake failures
-/// (e.g., "agent stdout closed" when the child dies immediately). Non-retryable
+/// (e.g., "agent stdout closed" when the child dies immediately), and a remote
+/// machine that is unreachable for now. Non-retryable
 /// errors include `InvalidParams`, `NotFound`, Conflict, provider resolution
 /// failures, mock provider missing env, and unknown Internal errors (fail-fast
 /// by default to avoid retry loops on non-transient errors).
@@ -18863,6 +18864,14 @@ fn is_retryable_spawn_error(err: &Error) -> bool {
     match err {
         Error::InvalidParams(_) | Error::NotFound(_) | Error::Conflict { .. } => {
             return false;
+        }
+        // A remote machine whose link is briefly down: the connector keeps
+        // redialing, and the next attempt dials again (intent#10372).
+        Error::RemoteMachine(failure)
+            if failure.data["code"].as_str()
+                == Some(intent_core::machines::MACHINE_UNREACHABLE) =>
+        {
+            return true;
         }
         _ => {}
     }
@@ -25861,6 +25870,33 @@ mod retry_tests {
         let err =
             Error::Internal("handshake failed: JSON-RPC error 0: agent stdout closed".to_string());
         assert!(is_retryable_spawn_error(&err));
+    }
+
+    /// intent-hq/intent#10372: a remote agent's respawn failed on one dial
+    /// during a 50 s link outage; the connector bound again 9 s after that
+    /// failure. The next attempt dials again, so it is retried.
+    #[test]
+    fn unreachable_remote_machine_is_retryable() {
+        let err = Error::remote_machine(
+            true,
+            "Could not reach Mac Studio on any of its routes.",
+            serde_json::json!({ "code": intent_core::machines::MACHINE_UNREACHABLE, "attempts": [] }),
+        );
+        assert!(is_retryable_spawn_error(&err));
+    }
+
+    /// Revocation and other remote machine refusals do not clear by
+    /// dialing again.
+    #[test]
+    fn other_remote_machine_refusals_are_not_retryable() {
+        for code in [
+            "machine-revoked",
+            "machine-orchestrator",
+            "relay-unreachable",
+        ] {
+            let err = Error::remote_machine(true, "refused", serde_json::json!({ "code": code }));
+            assert!(!is_retryable_spawn_error(&err), "{code}");
+        }
     }
 
     #[test]

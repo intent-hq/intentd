@@ -24,7 +24,7 @@ use intent_node_link::{self as link, codes, Backoff, DialedLink, NodeEndpoint};
 use crate::machine::{MachineTarget, Route};
 
 /// `error.data.code` of a machine none of whose routes bound.
-pub const MACHINE_UNREACHABLE: &str = "machine-unreachable";
+pub const MACHINE_UNREACHABLE: &str = intent_core::machines::MACHINE_UNREACHABLE;
 /// `error.data.code` of a machine that refused this backend's credential.
 pub const MACHINE_REVOKED: &str = "machine-revoked";
 /// `error.data.code` of a machine that now runs as an orchestrator.
