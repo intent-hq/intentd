@@ -397,11 +397,14 @@ mod tests {
     /// Records `file_create_bytes`; `file_list` answers `listing` (or fails
     /// like a missing or unreadable folder); a path in `existing` fails to
     /// create like an existing file.
+    /// One recorded write: path, bytes, caller.
+    type Written = (String, Vec<u8>, Option<AgentId>);
+
     #[derive(Default)]
     struct FilesApi {
         listing: Option<Value>,
         existing: Vec<String>,
-        written: std::sync::Mutex<Vec<(String, Vec<u8>, Option<AgentId>)>>,
+        written: std::sync::Mutex<Vec<Written>>,
     }
 
     impl WorkspaceApi for FilesApi {

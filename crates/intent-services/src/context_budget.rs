@@ -63,11 +63,12 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// Workspace Title rule (+51 chars) and the ordered machine list's
 /// preference line (+168 chars, with a remote machine in the fixture), and
 /// the PR routing row that sends parents to sub-agent reports (+165 chars),
-/// and the default-on secret requests line for top-level agents (+60 chars).
-/// Revisit if either CLI's native load can be confirmed: add it to
+/// and the default-on secret requests line for top-level agents (+60 chars),
+/// and the Labs `ws.appLibrary` map line and app routing row (about +285
+/// chars; intentd#3949). Revisit if either CLI's native load can be confirmed: add it to
 /// `native_rules` and drop its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
-    &[("droid", 58_453, 56_531), ("grok", 58_453, 56_531)];
+    &[("droid", 58_734, 56_823), ("grok", 58_734, 56_823)];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
 /// sub-agent chars)`. Measured on harness 3.12: the 3.10 compact ws.*
@@ -76,21 +77,23 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
 /// released visuals (2026-11-10), plus 3.13's explicit-rename Workspace
 /// Title rule (+51 chars) and the PR routing row that sends parents to
 /// sub-agent reports (+165 chars), and the default-on secret requests line
-/// for top-level agents (+60 chars). Lower each row again as further cuts land.
+/// for top-level agents (+60 chars), and the Labs `ws.appLibrary` map line
+/// and app routing row (about +285 chars; intentd#3949, so agents find
+/// Intent apps). Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 27_669, 25_747),
-    ("claude-code", 27_948, 26_026),
-    ("codex", 27_669, 25_747),
-    ("cortex", 27_669, 25_747),
-    ("opencode", 27_669, 25_747),
-    ("unsloth", 27_669, 25_747),
-    ("pi", 27_669, 25_747),
-    ("droid", 27_948, 26_026),
-    ("grok", 27_948, 26_026),
-    ("antigravity", 27_669, 25_747),
-    ("cursor", 27_897, 25_975),
-    ("dsh", 27_669, 25_747),
-    ("mock", 27_669, 25_747),
+    ("auggie", 27_953, 26_042),
+    ("claude-code", 28_232, 26_321),
+    ("codex", 27_953, 26_042),
+    ("cortex", 27_953, 26_042),
+    ("opencode", 27_953, 26_042),
+    ("unsloth", 27_953, 26_042),
+    ("pi", 27_953, 26_042),
+    ("droid", 28_232, 26_321),
+    ("grok", 28_232, 26_321),
+    ("antigravity", 27_953, 26_042),
+    ("cursor", 28_181, 26_270),
+    ("dsh", 27_953, 26_042),
+    ("mock", 27_953, 26_042),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the
