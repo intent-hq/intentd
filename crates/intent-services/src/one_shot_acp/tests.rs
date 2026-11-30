@@ -14,7 +14,8 @@ use tokio::sync::mpsc;
 #[cfg(unix)]
 use super::run_one_shot_acp_in;
 use super::{
-    run_one_shot_acp, serve_requests_while, OneShotCommand, OneShotEffort, OneShotError, Responder,
+    run_one_shot_acp, run_one_shot_acp_with_tools, serve_requests_while, OneShotCommand,
+    OneShotEffort, OneShotError, OneShotToolUse, OneShotTools, Responder,
 };
 #[cfg(unix)]
 use crate::acp_adapter::AdapterSlots;
@@ -715,6 +716,140 @@ const onPrompt = (id) => {{
     .await
     .expect("one-shot succeeds after the auto-deny");
     assert_eq!(text, "denied=\"cancelled\"");
+}
+
+/// Mock adapter for the web tool policy: three tool calls (`WebFetch`,
+/// `WebSearch`, then `Bash`), each announced by a `tool_call` carrying
+/// `_meta.claudeCode.toolName` and followed by a permission request that
+/// names only the `toolCallId`, as claude-agent-acp sends them. The reply is
+/// the permission answers by request id.
+const WEB_POLICY_ADAPTER: &str = r"
+const OPTIONS = [
+  { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+  { optionId: 'once', name: 'Allow', kind: 'allow_once' },
+  { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+];
+const answers = {};
+const ask = (id, callId, toolName, title) => {
+  note('session/update', {
+    sessionId: 's1',
+    update: { sessionUpdate: 'tool_call', toolCallId: callId, title, kind: 'fetch', status: 'pending',
+              _meta: { claudeCode: { toolName } } },
+  });
+  send({ jsonrpc: '2.0', id, method: 'session/request_permission',
+         params: { sessionId: 's1', toolCall: { toolCallId: callId, title }, options: OPTIONS } });
+};
+const onPrompt = (id) => {
+  onClientResponse = (msg) => {
+    answers[msg.id] = msg.result.outcome;
+    if (msg.id === 9001) return ask(9002, 't2', 'WebSearch', 'rust acp');
+    if (msg.id === 9002) return ask(9003, 't3', 'Bash', 'rm -rf /');
+    note('session/update', {
+      sessionId: 's1',
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 't2', title: 'Search: rust acp' },
+    });
+    chunk(JSON.stringify(answers));
+    result(id, { stopReason: 'end_turn' });
+  };
+  ask(9001, 't1', 'WebFetch', 'Fetch https://example.com');
+};
+";
+
+/// With web tools, only a web tool's permission request is approved, and
+/// only with `allow_once`; any other tool keeps the auto-deny. The turn's
+/// tool calls come back with their names and latest titles.
+#[tokio::test]
+async fn web_tools_approve_only_web_tool_permissions() {
+    let (cmd, _dir) = mock_adapter(&format!("{ADAPTER_PRELUDE}{WEB_POLICY_ADAPTER}"));
+    let output = run_one_shot_acp_with_tools(
+        None,
+        cmd,
+        "look it up",
+        None,
+        None,
+        Duration::from_secs(30),
+        &OneShotEffort::default(),
+        OneShotTools::Web,
+    )
+    .await
+    .expect("one-shot succeeds");
+    let answers: Value = serde_json::from_str(&output.text).expect("answers parse");
+    assert_eq!(
+        answers,
+        json!({
+            "9001": { "outcome": "selected", "optionId": "once" },
+            "9002": { "outcome": "selected", "optionId": "once" },
+            "9003": { "outcome": "cancelled" },
+        })
+    );
+    let named = |name: &str, title: &str| OneShotToolUse {
+        name: Some(name.to_owned()),
+        title: title.to_owned(),
+    };
+    assert_eq!(
+        output.tool_uses,
+        vec![
+            named("WebFetch", "Fetch https://example.com"),
+            named("WebSearch", "Search: rust acp"),
+            named("Bash", "rm -rf /"),
+        ]
+    );
+}
+
+/// Without web tools, a web tool's permission request is denied like any
+/// other: the default posture is unchanged.
+#[tokio::test]
+async fn without_web_tools_web_permissions_are_denied() {
+    let (cmd, _dir) = mock_adapter(&format!("{ADAPTER_PRELUDE}{WEB_POLICY_ADAPTER}"));
+    let output = run_one_shot_acp_with_tools(
+        None,
+        cmd,
+        "look it up",
+        None,
+        None,
+        Duration::from_secs(30),
+        &OneShotEffort::default(),
+        OneShotTools::None,
+    )
+    .await
+    .expect("one-shot succeeds");
+    let answers: Value = serde_json::from_str(&output.text).expect("answers parse");
+    for id in ["9001", "9002", "9003"] {
+        assert_eq!(answers[id], json!({ "outcome": "cancelled" }), "{answers}");
+    }
+}
+
+/// A web tool permission without an `allow_once` option is denied: the
+/// policy never selects a persistent rule.
+#[tokio::test]
+async fn web_tools_never_select_a_persistent_option() {
+    let (cmd, _dir) = mock_adapter(&format!(
+        "{ADAPTER_PRELUDE}
+const onPrompt = (id) => {{
+  onClientResponse = (msg) => {{
+    chunk(JSON.stringify(msg.result.outcome));
+    result(id, {{ stopReason: 'end_turn' }});
+  }};
+  send({{ jsonrpc: '2.0', id: 9001, method: 'session/request_permission',
+         params: {{ sessionId: 's1',
+                   toolCall: {{ toolCallId: 't1', _meta: {{ claudeCode: {{ toolName: 'WebFetch' }} }} }},
+                   options: [{{ optionId: 'always', name: 'Always', kind: 'allow_always' }}] }} }});
+}};
+"
+    ));
+    let output = run_one_shot_acp_with_tools(
+        None,
+        cmd,
+        "look it up",
+        None,
+        None,
+        Duration::from_secs(30),
+        &OneShotEffort::default(),
+        OneShotTools::Web,
+    )
+    .await
+    .expect("one-shot succeeds");
+    assert_eq!(output.text, r#"{"outcome":"cancelled"}"#);
 }
 
 #[tokio::test]

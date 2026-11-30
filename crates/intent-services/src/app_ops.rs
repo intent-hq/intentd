@@ -56,6 +56,7 @@ use sha2::{Digest, Sha256};
 use self::bundle::{Manifest, Publisher, Signature, WindowSpec};
 use self::paths::{PathPolicy, Root};
 use self::scopes::{ExecutionPolicy, Scopes};
+use crate::one_shot_acp::OneShotTools;
 use crate::Services;
 
 /// Per-app storage quota: key bytes plus serialized value bytes.
@@ -66,6 +67,9 @@ const NOTIFY_LIMIT: usize = 10;
 const NOTIFY_WINDOW: Duration = Duration::from_secs(60);
 const COMPLETE_MAX_IN_FLIGHT: usize = 2;
 const COMPLETE_DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Default `app.complete` timeout when web tools run: searches and fetches
+/// add round trips to the turn.
+const COMPLETE_WEB_DEFAULT_TIMEOUT_MS: u64 = 240_000;
 /// Providers `app.complete` can use: the one-shot-capable providers of
 /// `agent.completeOnce` (§5.32).
 const ONE_SHOT_PROVIDERS: &[&str] = &["auggie", "claude-code", "codex", "pi"];
@@ -521,6 +525,30 @@ fn opt_str<'a>(params: &'a Map<String, Value>, key: &str) -> Result<Option<&'a s
         Some(Value::String(s)) => Ok(Some(s)),
         Some(_) => Err(app_invalid_params(format!("{key} must be a string"))),
     }
+}
+
+/// `app.complete` `tools`: an allowlist of tool groups, where `"web"` (the
+/// provider's web search and web fetch) is the only name. `None` when the
+/// key is absent; `Some(OneShotTools::None)` for an empty list.
+fn opt_complete_tools(params: &Map<String, Value>) -> Result<Option<OneShotTools>> {
+    let items = match params.get("tools") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) if items.len() <= 8 => items,
+        Some(_) => {
+            return Err(app_invalid_params(
+                "tools must be an array of tool names (\"web\")",
+            ))
+        }
+    };
+    let mut tools = OneShotTools::None;
+    for item in items {
+        match item.as_str() {
+            Some("web") => tools = OneShotTools::Web,
+            Some(other) => return Err(app_invalid_params(format!("unknown tool: {other}"))),
+            None => return Err(app_invalid_params("tools must be an array of strings")),
+        }
+    }
+    Ok(Some(tools))
 }
 
 fn opt_bool(params: &Map<String, Value>, key: &str) -> Result<bool> {
@@ -1764,6 +1792,11 @@ impl Services {
                 .into_iter()
                 .map(|row| json!({ "id": row.id, "displayName": row.name }))
                 .collect();
+            // Web tools run on the local ACP route only; an orchestrator's
+            // machine call runs without tools.
+            let web_tools = local
+                && crate::complete_ops::WEB_TOOL_PROVIDERS
+                    .contains(&intent_providers::base_provider_id(provider_ref));
             providers.push(json!({
                 "providerId": provider_ref,
                 "displayName": display,
@@ -1771,6 +1804,7 @@ impl Services {
                 "reason": ready.err().map(|e| e.to_string()),
                 "defaultModel": catalog.cached_default_model(provider_ref),
                 "models": models,
+                "webTools": web_tools,
             }));
         }
         // The effective default as configured (a profile reference stays a
@@ -1800,8 +1834,9 @@ impl Services {
             return Err(app_invalid_params("system must be at most 50000 chars"));
         }
         let reasoning_effort = opt_str(params, "reasoningEffort")?;
-        let timeout_ms = opt_u64(params, "timeoutMs")?.unwrap_or(COMPLETE_DEFAULT_TIMEOUT_MS);
-        if !(1000..=300_000).contains(&timeout_ms) {
+        let requested_tools = opt_complete_tools(params)?;
+        let requested_timeout = opt_u64(params, "timeoutMs")?;
+        if requested_timeout.is_some_and(|t| !(1000..=300_000).contains(&t)) {
             return Err(app_invalid_params("timeoutMs must be 1000–300000"));
         }
         let (default, providers) = self.app_model_providers();
@@ -1816,6 +1851,24 @@ impl Services {
                 return Ok(json!({ "available": false, "reason": reason }))
             }
         };
+        // A provider without web tool support runs without tools; the
+        // result's `tools` says what the call could use.
+        let tools = match requested_tools {
+            Some(OneShotTools::Web)
+                if providers.iter().any(|p| {
+                    p["providerId"].as_str() == Some(provider_id.as_str())
+                        && p["webTools"] == json!(true)
+                }) =>
+            {
+                OneShotTools::Web
+            }
+            _ => OneShotTools::None,
+        };
+        let timeout_ms = requested_timeout.unwrap_or(if tools == OneShotTools::Web {
+            COMPLETE_WEB_DEFAULT_TIMEOUT_MS
+        } else {
+            COMPLETE_DEFAULT_TIMEOUT_MS
+        });
 
         let _slot = {
             let mut map = self
@@ -1842,6 +1895,7 @@ impl Services {
             app_id = %app.app_id,
             provider = %provider_id,
             model = model.as_deref().unwrap_or(""),
+            web_tools = tools == OneShotTools::Web,
             "app.complete"
         );
         // The call runs in its own task and the deadline is applied from
@@ -1872,6 +1926,7 @@ impl Services {
                 crate::complete_ops::CompleteOnceCwd::Private(cwd.path().to_path_buf()),
                 Some(inner_timeout),
                 inner_timeout,
+                tools,
             ))
             .await;
             drop(cwd);
@@ -1912,12 +1967,39 @@ impl Services {
             .map(str::to_owned)
             .or(model)
             .unwrap_or_default();
-        Ok(json!({
+        let mut reply = json!({
             "available": true,
             "text": text,
             "provider": provider_id,
             "model": model_used,
-        }))
+        });
+        // Only a call that asked about tools gets the tool fields, so the
+        // reply to every other call is unchanged.
+        if requested_tools.is_some() {
+            let tool_uses = result.get("toolUses").cloned().unwrap_or_else(|| json!([]));
+            let names: Vec<&str> = tool_uses
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u["name"].as_str())
+                .collect();
+            if !names.is_empty() {
+                tracing::info!(
+                    app_id = %app.app_id,
+                    provider = %provider_id,
+                    tool_uses = names.len(),
+                    tools = ?names,
+                    "app.complete tool use"
+                );
+            }
+            reply["tools"] = if tools == OneShotTools::Web {
+                json!(["web"])
+            } else {
+                json!([])
+            };
+            reply["toolUses"] = tool_uses;
+        }
+        Ok(reply)
     }
 }
 

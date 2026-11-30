@@ -1003,6 +1003,9 @@ async fn complete_validates_provider_and_model() {
         json!({ "prompt": "p", "timeoutMs": 10 }),
         json!({ "prompt": "p", "timeoutMs": 300_001 }),
         json!({ "prompt": "p", "system": "s".repeat(50_001) }),
+        json!({ "prompt": "p", "tools": "web" }),
+        json!({ "prompt": "p", "tools": ["shell"] }),
+        json!({ "prompt": "p", "tools": [1] }),
     ] {
         let e = f
             .call_as(app.clone(), "app.complete", bad)
@@ -1353,6 +1356,37 @@ async fn unrunnable_providers_are_unavailable_in_list_and_complete() {
         .unwrap();
     assert_eq!(r["available"], false, "{r}");
     assert!(r["reason"].is_string());
+}
+
+/// `webTools` marks the providers whose `app.complete` can run web search
+/// and web fetch: claude-code (and its profiles) on the local route only.
+#[intent_test_macros::daemon_test]
+async fn models_list_reports_web_tool_support() {
+    let (f, app) = models_fx().await;
+    let listed = f.call_as(app, "app.models.list", json!({})).await.unwrap();
+    assert_eq!(row(&listed, "claude-code")["webTools"], true, "{listed}");
+    for id in ["codex", "auggie"] {
+        assert_eq!(row(&listed, id)["webTools"], false, "{listed}");
+    }
+}
+
+/// A call asking for web tools on a provider without them gets the typed
+/// unavailable result unchanged when the provider cannot run, and the
+/// `tools` key is accepted (an empty list is valid).
+#[intent_test_macros::daemon_test]
+async fn complete_accepts_tools_on_an_unavailable_provider() {
+    let (f, app) = models_fx().await;
+    for tools in [json!(["web"]), json!([])] {
+        let r = f
+            .call_as(
+                app.clone(),
+                "app.complete",
+                json!({ "prompt": "hi", "provider": "auggie", "tools": tools }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["available"], false, "{r}");
+    }
 }
 
 /// A named-profile default stays a profile reference: it is listed as its

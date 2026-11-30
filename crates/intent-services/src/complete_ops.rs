@@ -35,7 +35,10 @@ use crate::enhance_ops::{
     clean_agent_message, run_auggie_print, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
 };
 use crate::file_ops;
-use crate::one_shot_acp::{run_one_shot_acp, OneShotCommand, OneShotEffort, OneShotError};
+use crate::one_shot_acp::{
+    run_one_shot_acp_with_tools, OneShotCommand, OneShotEffort, OneShotError, OneShotTools,
+    WEB_TOOL_NAMES,
+};
 use crate::Services;
 
 /// Providers served by the ephemeral ACP one-shot runner. Every other
@@ -48,6 +51,14 @@ const ACP_ONE_SHOT_PROVIDERS: &[&str] = &["claude-code", "codex", "pi"];
 /// completion must not load, so the slot is always filled.
 const CLAUDE_CODE_UTILITY_SYSTEM_PROMPT: &str =
     "You are a text-only utility answering a single request. Reply with the requested output and nothing else.";
+
+/// [`CLAUDE_CODE_UTILITY_SYSTEM_PROMPT`] for a one-shot with web tools.
+const CLAUDE_CODE_WEB_UTILITY_SYSTEM_PROMPT: &str =
+    "You are a utility answering a single request. You may use web search and web fetch when the request needs current or external information. Reply with the requested output and nothing else.";
+
+/// Base providers whose one-shot can run with [`OneShotTools::Web`]: their
+/// session shape enables only the web tools. Others run without tools.
+pub(crate) const WEB_TOOL_PROVIDERS: &[&str] = &["claude-code"];
 
 /// The typed `{ available: false, reason }` result for a provider that cannot
 /// serve a one-shot completion.
@@ -103,23 +114,36 @@ fn compose_prompt(prompt: &str, system_prompt: Option<&str>) -> String {
 ///   their tool schemas. The adapter never sets it on its own, and it only
 ///   passes `--mcp-config` for a non-empty `mcpServers` map (the one-shot
 ///   sends none), so strict mode means zero MCP servers.
+///
+/// With [`OneShotTools::Web`], `tools` and `allowedTools` both name only
+/// [`WEB_TOOL_NAMES`]: the CLI gets just those two built-ins (no file, shell
+/// or edit tools; still no MCP servers), and they run without a permission
+/// prompt. The runner also approves a web tool's permission request, so a
+/// user deny rule that still asks cannot stall the turn.
 pub(crate) fn one_shot_session_shape(
     provider_id: &str,
     prompt: &str,
     system_prompt: Option<&str>,
+    tools: OneShotTools,
 ) -> (String, Option<Value>) {
     if provider_id != "claude-code" {
         return (compose_prompt(prompt, system_prompt), None);
     }
+    let (default_system, tool_names): (_, &[&str]) = match tools {
+        OneShotTools::None => (CLAUDE_CODE_UTILITY_SYSTEM_PROMPT, &[]),
+        OneShotTools::Web => (CLAUDE_CODE_WEB_UTILITY_SYSTEM_PROMPT, WEB_TOOL_NAMES),
+    };
+    let mut options = json!({
+        "tools": tool_names,
+        "settingSources": ["user"],
+        "strictMcpConfig": true,
+    });
+    if !tool_names.is_empty() {
+        options["allowedTools"] = json!(tool_names);
+    }
     let meta = json!({
-        "systemPrompt": system_prompt.unwrap_or(CLAUDE_CODE_UTILITY_SYSTEM_PROMPT),
-        "claudeCode": {
-            "options": {
-                "tools": [],
-                "settingSources": ["user"],
-                "strictMcpConfig": true,
-            }
-        }
+        "systemPrompt": system_prompt.unwrap_or(default_system),
+        "claudeCode": { "options": options }
     });
     (prompt.to_string(), Some(meta))
 }
@@ -469,6 +493,7 @@ impl Services {
             CompleteOnceCwd::Workspace(workspace_id),
             timeout_ms,
             MAX_TIMEOUT_MS,
+            OneShotTools::None,
         )
         .await
     }
@@ -477,6 +502,8 @@ impl Services {
     /// provider gates, effort resolution, orchestrator hand-off, cwd and the
     /// auggie / ACP runners. `app.complete` (PROTOCOL §5.60) enters here with
     /// the app's explicit provider and model and a private temporary cwd.
+    /// `tools` applies on the local ACP route of a [`WEB_TOOL_PROVIDERS`]
+    /// provider only; every other route runs without tools.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn complete_once_on_route(
         &self,
@@ -491,6 +518,7 @@ impl Services {
         cwd: CompleteOnceCwd,
         timeout_ms: Option<u64>,
         max_timeout_ms: u64,
+        tools: OneShotTools,
     ) -> Result<Value> {
         // Keep named-profile replacement errors intact; a bare selection uses
         // the existing one-shot unavailable result. Check the resolved route,
@@ -568,6 +596,7 @@ impl Services {
                     cwd,
                     timeout,
                     &effort,
+                    tools,
                 )
                 .await;
         }
@@ -671,6 +700,7 @@ impl Services {
         cwd: Option<PathBuf>,
         timeout_ms: u64,
         effort: &OneShotEffort,
+        tools: OneShotTools,
     ) -> Result<Value> {
         let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
         let home = crate::provider_profiles::canonical_selection(selection);
@@ -704,6 +734,7 @@ impl Services {
                             .max(1),
                         effort,
                         selected.overlay,
+                        tools,
                     )
                     .await;
                 Ok::<_, Error>((selected.read, started, result))
@@ -817,6 +848,7 @@ impl Services {
             timeout_ms,
             effort,
             profile,
+            OneShotTools::None,
         )
         .await
         .map_err(|failure| failure.error)
@@ -829,6 +861,11 @@ impl Services {
     /// no npx) both return `{ available: false, reason }`; a resolved adapter
     /// that then fails the turn surfaces as an error, matching the auggie
     /// route's spawn/exit failures, flagged when it is a quota rejection.
+    ///
+    /// With `tools` other than none, the reply also carries `tools` (what the
+    /// turn could use: `["web"]`, or `[]` for a provider outside
+    /// [`WEB_TOOL_PROVIDERS`]) and `toolUses`. Without, it is `{ text }` as
+    /// it always was.
     #[expect(clippy::too_many_arguments)]
     async fn complete_once_attempt(
         &self,
@@ -840,7 +877,14 @@ impl Services {
         timeout_ms: u64,
         effort: &OneShotEffort,
         profile: Option<std::sync::Arc<intent_acp::ProfileEnv>>,
+        tools: OneShotTools,
     ) -> std::result::Result<Value, AttemptFailure> {
+        let requested_tools = tools;
+        let tools = if WEB_TOOL_PROVIDERS.contains(&provider_id) {
+            tools
+        } else {
+            OneShotTools::None
+        };
         if !ACP_ONE_SHOT_PROVIDERS.contains(&provider_id) {
             return Ok(unavailable(format!(
                 "completeOnce is not supported for the resolved provider: {provider_id}"
@@ -912,8 +956,8 @@ impl Services {
             Err(reason) => return Ok(unavailable(reason)),
         };
         let (turn_prompt, session_meta) =
-            one_shot_session_shape(provider_id, prompt, system_prompt);
-        match run_one_shot_acp(
+            one_shot_session_shape(provider_id, prompt, system_prompt, tools);
+        match run_one_shot_acp_with_tools(
             Some((
                 provider_id,
                 Box::pin(async {
@@ -929,10 +973,22 @@ impl Services {
             session_meta,
             Duration::from_millis(timeout_ms),
             effort,
+            tools,
         )
         .await
         {
-            Ok(reply) => Ok(json!({ "text": clean_agent_message(&reply) })),
+            Ok(output) if requested_tools == OneShotTools::None => {
+                Ok(json!({ "text": clean_agent_message(&output.text) }))
+            }
+            Ok(output) => Ok(json!({
+                "text": clean_agent_message(&output.text),
+                "tools": if tools == OneShotTools::Web { json!(["web"]) } else { json!([]) },
+                "toolUses": output
+                    .tool_uses
+                    .iter()
+                    .map(|u| json!({ "name": u.name, "title": u.title }))
+                    .collect::<Vec<_>>(),
+            })),
             // Queueing pressure is its own error shape, not a generic internal
             // failure: the caller waited out its whole timeout for a slot in
             // the daemon-wide adapter bound and no provider was ever launched,
@@ -1527,6 +1583,151 @@ rl.on('line', (line) => {
         assert_eq!(seen["prompt"], "summarize");
     }
 
+    /// A fake ACP adapter that, mid-turn, announces a `WebSearch` tool call,
+    /// asks permission for it, and replies with the `session/new` params it
+    /// saw plus the permission answer.
+    #[cfg(unix)]
+    fn fake_acp_adapter_asking_web_permission(tag: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::tests::test_tempdir(&format!("intentd-complete-acp-web-{tag}-"));
+        let script = dir.path().join("adapter.mjs");
+        std::fs::write(
+            &script,
+            r"import readline from 'node:readline';
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+let sessionNew = null;
+let prompt = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') return send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === 'session/new') { sessionNew = msg.params; return send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1' } }); }
+  if (msg.method === 'session/set_config_option') return send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  if (msg.method === 'session/prompt') {
+    const text = msg.params.prompt?.[0]?.text;
+    if (text?.startsWith('/rename ')) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'session_info_update', title: text.slice(8).trim() } } });
+      return send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+    prompt = msg.id;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: {
+      sessionUpdate: 'tool_call', toolCallId: 'ws1', title: 'intent apps', kind: 'fetch', status: 'pending',
+      _meta: { claudeCode: { toolName: 'WebSearch' } } } } });
+    return send({ jsonrpc: '2.0', id: 7001, method: 'session/request_permission', params: {
+      sessionId: 's1', toolCall: { toolCallId: 'ws1', title: 'intent apps' },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }] } });
+  }
+  if (msg.id === 7001 && msg.method === undefined) {
+    const text = JSON.stringify({ sessionNew, permission: msg.result.outcome });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    send({ jsonrpc: '2.0', id: prompt, result: { stopReason: 'end_turn' } });
+  }
+});
+",
+        )
+        .expect("write mock adapter");
+        let bin = dir.path().join("acp-adapter");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nexec node {:?} \"$@\"\n",
+                script.to_string_lossy()
+            ),
+        )
+        .expect("write adapter wrapper");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, bin)
+    }
+
+    /// Run the shared route (as `app.complete` does) on `provider` with web
+    /// tools against [`fake_acp_adapter_asking_web_permission`]; returns the
+    /// reply and the adapter's parsed observation.
+    #[cfg(unix)]
+    async fn complete_with_web_tools(provider: &str, bin: &std::path::Path) -> (Value, Value) {
+        let (_tmp, services) = services_with_settings(&[
+            ("model.defaultProvider", serde_json::json!(provider)),
+            (
+                "providers.paths",
+                serde_json::json!({ provider: bin.to_string_lossy() }),
+            ),
+        ])
+        .await;
+        let services =
+            if intent_providers::installed_cli::InstalledCli::for_provider(provider).is_some() {
+                services.with_one_shot_npx(Some(bin.to_path_buf()))
+            } else {
+                services
+            };
+        let settings = services.effective_settings();
+        let reply = services
+            .complete_once_on_route(
+                &settings,
+                Some(provider),
+                provider.to_owned(),
+                None,
+                None,
+                None,
+                "what is new".into(),
+                None,
+                CompleteOnceCwd::Workspace(None),
+                Some(30_000),
+                MAX_TIMEOUT_MS,
+                OneShotTools::Web,
+            )
+            .await
+            .unwrap();
+        let seen = serde_json::from_str(reply["text"].as_str().expect("text reply"))
+            .expect("observation parses");
+        (reply, seen)
+    }
+
+    /// claude-code with web tools: the session enables only `WebSearch` and
+    /// `WebFetch` (no MCP servers, same settings lockdown), the web search
+    /// permission is approved once, and the reply reports the tool use.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn complete_once_claude_code_web_tools_session_and_permission() {
+        let (_dir, bin) = fake_acp_adapter_asking_web_permission("claude");
+        let (reply, seen) = complete_with_web_tools("claude-code", &bin).await;
+        assert_eq!(
+            seen["sessionNew"]["_meta"],
+            json!({
+                "systemPrompt": CLAUDE_CODE_WEB_UTILITY_SYSTEM_PROMPT,
+                "claudeCode": {
+                    "options": {
+                        "tools": ["WebSearch", "WebFetch"],
+                        "allowedTools": ["WebSearch", "WebFetch"],
+                        "settingSources": ["user"],
+                        "strictMcpConfig": true,
+                    }
+                },
+            })
+        );
+        assert_eq!(seen["sessionNew"]["mcpServers"], json!([]));
+        assert_eq!(
+            seen["permission"],
+            json!({ "outcome": "selected", "optionId": "allow" })
+        );
+        assert_eq!(reply["tools"], json!(["web"]));
+        assert_eq!(
+            reply["toolUses"],
+            json!([{ "name": "WebSearch", "title": "intent apps" }])
+        );
+    }
+
+    /// A provider without web tool support runs without tools even when they
+    /// are requested: plain session, permission denied, `tools: []`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn complete_once_web_tools_unsupported_provider_runs_without_tools() {
+        let (_dir, bin) = fake_acp_adapter_asking_web_permission("codex");
+        let (reply, seen) = complete_with_web_tools("codex", &bin).await;
+        assert!(seen["sessionNew"].get("_meta").is_none(), "{seen}");
+        assert_eq!(seen["permission"], json!({ "outcome": "cancelled" }));
+        assert_eq!(reply["tools"], json!([]));
+    }
+
     /// Other ACP providers are untouched: no `_meta` on `session/new`, and the
     /// system prompt still rides the turn as the `System:` composition.
     #[cfg(unix)]
@@ -1545,25 +1746,52 @@ rl.on('line', (line) => {
 
     #[test]
     fn one_shot_session_shape_per_provider() {
-        let (prompt, meta) = one_shot_session_shape("claude-code", "p", Some("s"));
+        let none = OneShotTools::None;
+        let (prompt, meta) = one_shot_session_shape("claude-code", "p", Some("s"), none);
         assert_eq!(prompt, "p");
         assert_eq!(meta.as_ref().unwrap()["systemPrompt"], "s");
-        let (prompt, meta) = one_shot_session_shape("claude-code", "p", None);
+        let (prompt, meta) = one_shot_session_shape("claude-code", "p", None, none);
         assert_eq!(prompt, "p");
         assert_eq!(
             meta.as_ref().unwrap()["systemPrompt"],
             CLAUDE_CODE_UTILITY_SYSTEM_PROMPT
         );
+        assert!(meta.as_ref().unwrap()["claudeCode"]["options"]
+            .get("allowedTools")
+            .is_none());
         for provider in ["codex", "pi"] {
-            assert_eq!(
-                one_shot_session_shape(provider, "p", Some("s")),
-                ("System: s\n\np".to_string(), None)
-            );
-            assert_eq!(
-                one_shot_session_shape(provider, "p", None),
-                ("p".to_string(), None)
-            );
+            for tools in [OneShotTools::None, OneShotTools::Web] {
+                assert_eq!(
+                    one_shot_session_shape(provider, "p", Some("s"), tools),
+                    ("System: s\n\np".to_string(), None)
+                );
+                assert_eq!(
+                    one_shot_session_shape(provider, "p", None, tools),
+                    ("p".to_string(), None)
+                );
+            }
         }
+    }
+
+    /// Web tools enable only `WebSearch` and `WebFetch` (pre-approved), keep
+    /// the MCP and settings lockdown, and swap the default system prompt.
+    #[test]
+    fn one_shot_session_shape_with_web_tools() {
+        let (prompt, meta) = one_shot_session_shape("claude-code", "p", None, OneShotTools::Web);
+        assert_eq!(prompt, "p");
+        let meta = meta.unwrap();
+        assert_eq!(
+            meta["claudeCode"]["options"],
+            json!({
+                "tools": ["WebSearch", "WebFetch"],
+                "allowedTools": ["WebSearch", "WebFetch"],
+                "settingSources": ["user"],
+                "strictMcpConfig": true,
+            })
+        );
+        assert_eq!(meta["systemPrompt"], CLAUDE_CODE_WEB_UTILITY_SYSTEM_PROMPT);
+        let (_, meta) = one_shot_session_shape("claude-code", "p", Some("s"), OneShotTools::Web);
+        assert_eq!(meta.unwrap()["systemPrompt"], "s");
     }
 
     #[tokio::test]
@@ -1859,7 +2087,7 @@ rl.on('line', (line) => {
                     ))
                     .await
                     .unwrap();
-                let reply = run_one_shot_acp(
+                let reply = crate::one_shot_acp::run_one_shot_acp(
                     None,
                     cmd,
                     "hello",

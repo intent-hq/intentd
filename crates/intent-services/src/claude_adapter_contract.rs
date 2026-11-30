@@ -33,7 +33,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::complete_ops::one_shot_session_shape;
-use crate::one_shot_acp::{run_one_shot_acp_in, OneShotCommand, OneShotEffort};
+use crate::one_shot_acp::{run_one_shot_acp_in, OneShotCommand, OneShotEffort, OneShotTools};
 use crate::test_support::test_tempdir;
 
 const FIXTURE_ENV: &str = "INTENT_CLAUDE_ADAPTER_PIN_FIXTURE";
@@ -377,7 +377,8 @@ async fn caller_system_prompt_utility_session_is_applied() {
     let Some(adapter) = adapter_dir() else { return };
     let prompt = "Summarize: contract prompt 41b9";
     let system = "Contract system prompt 9f3e. Reply with the summary only.";
-    let (turn, meta) = one_shot_session_shape("claude-code", prompt, Some(system));
+    let (turn, meta) =
+        one_shot_session_shape("claude-code", prompt, Some(system), OneShotTools::None);
     let seen = complete(&adapter, &turn, meta).await;
     assert_utility_contract(&seen, prompt, system);
 }
@@ -386,7 +387,7 @@ async fn caller_system_prompt_utility_session_is_applied() {
 async fn default_utility_system_prompt_is_applied() {
     let Some(adapter) = adapter_dir() else { return };
     let prompt = "Write a commit title: contract prompt 5a21";
-    let (turn, meta) = one_shot_session_shape("claude-code", prompt, None);
+    let (turn, meta) = one_shot_session_shape("claude-code", prompt, None, OneShotTools::None);
     let system = meta
         .as_ref()
         .and_then(|m| m["systemPrompt"].as_str())
