@@ -23,6 +23,7 @@ pub mod error;
 pub mod fs;
 pub mod handler;
 pub mod handshake;
+pub mod intent_app_kit;
 pub mod io_priority;
 pub mod mcp_bridge;
 pub mod mcp_config;

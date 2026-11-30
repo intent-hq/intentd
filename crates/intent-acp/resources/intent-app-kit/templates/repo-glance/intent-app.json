@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 1,
+  "id": "repo-glance",
+  "name": "Repo Glance",
+  "version": "0.1.0",
+  "description": "Pick a Git repository folder and see its status, branches and recent commits.",
+  "icon": "icon.png",
+  "entry": "index.html",
+  "permissions": {
+    "level": 3,
+    "features": ["exec", "fsRead", "clipboardWrite"],
+    "scopes": {
+      "exec": { "commands": ["git"], "cwdMode": "approved-dirs" },
+      "fs": { "read": ["$USER_PICK"] }
+    }
+  },
+  "window": {
+    "width": 820,
+    "height": 640,
+    "minWidth": 480,
+    "minHeight": 400
+  }
+}

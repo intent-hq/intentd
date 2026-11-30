@@ -22189,6 +22189,35 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn file_create_bytes(
+        &self,
+        workspace_id: WorkspaceId,
+        path: String,
+        content: Vec<u8>,
+        caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let store = self.store.clone();
+        Box::pin(async move {
+            let _mutation = self.workspace_mutations.enter(&workspace_id)?;
+            self.require_member(&workspace_id).await?;
+            self.refuse_if_retired(&workspace_id).await?;
+            let root = file_ops::resolve_root(
+                &store,
+                &workspace_id,
+                caller_agent_id.as_ref(),
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
+            let result = file_ops::create_bytes(&root, &path, &content)?;
+            // Attribution as for `file_write` (monorepo#939).
+            if let Some(agent) = caller_agent_id.as_ref() {
+                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "added")
+                    .await;
+            }
+            Ok(result)
+        })
+    }
+
     fn file_list(
         &self,
         workspace_id: WorkspaceId,

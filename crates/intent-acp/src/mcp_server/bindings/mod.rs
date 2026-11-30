@@ -572,7 +572,7 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("appLibrary.") {
-        return app_library::dispatch(api, workspace_id, rest, args)
+        return app_library::dispatch(api, workspace_id, caller_agent_id, rest, args)
             .await
             .map(Some);
     }

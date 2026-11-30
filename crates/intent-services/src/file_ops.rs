@@ -371,6 +371,34 @@ pub fn write(root: &str, path: &str, content: &str) -> Result<Value> {
     Ok(json!({ "ok": true, "path": path, "size": size }))
 }
 
+/// `file_create_bytes`: create a new file with bytes that need not be
+/// UTF-8; `size` is the byte length. Never overwrites: an existing file or
+/// link at `path` fails with `file-exists:` and is left as it was.
+pub fn create_bytes(root: &str, path: &str, content: &[u8]) -> Result<Value> {
+    use std::io::Write as _;
+    let full = resolve_within(root, path)?;
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).map_err(|e: std::io::Error| io_err(&e))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&full)
+        .map_err(|e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::InvalidParams(format!("{FILE_EXISTS_CODE}: {path} already exists"))
+            } else {
+                io_err(&e)
+            }
+        })?;
+    file.write_all(content)
+        .map_err(|e: std::io::Error| io_err(&e))?;
+    Ok(json!({ "ok": true, "path": path, "size": content.len() }))
+}
+
+/// The message code [`create_bytes`] gives an existing file.
+pub const FILE_EXISTS_CODE: &str = "file-exists";
+
 /// Reduce a client-supplied attachment file name to a safe basename: keep
 /// only the final path component (either separator style), then drop any
 /// remaining `..`/`.`/empty outcome. `None` when nothing usable is left.
@@ -1915,5 +1943,26 @@ mod tests {
         let s = stat(&root, "file-link.txt").unwrap();
         assert_eq!(s["isSymlink"], json!(true));
         assert_eq!(s["isFile"], json!(true));
+    }
+
+    #[test]
+    fn create_bytes_writes_new_files_and_never_overwrites() {
+        let t = TempRoot::new();
+        let root = t.root();
+        let out = create_bytes(&root, "apps/x/icon.png", &[0x89, b'P', 0xff]).unwrap();
+        assert_eq!(out["size"], json!(3));
+        assert_eq!(
+            std::fs::read(t.path.join("apps/x/icon.png")).unwrap(),
+            [0x89, b'P', 0xff]
+        );
+        let err = create_bytes(&root, "apps/x/icon.png", b"new").unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidParams(m) if m.starts_with("file-exists: apps/x/icon.png")),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(t.path.join("apps/x/icon.png")).unwrap(),
+            [0x89, b'P', 0xff]
+        );
     }
 }

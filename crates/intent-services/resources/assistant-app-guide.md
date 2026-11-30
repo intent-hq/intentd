@@ -234,7 +234,9 @@ Older versions may differ.
 
 <!-- Labs (Intent apps): describe only when the user asks about Intent apps or the app
 library, and say it is a Labs feature. An agent can build a small web app in a workspace
-and install it with `ws.appLibrary.install` (agents cannot approve or open apps). The user
+(every agent has the intent-app skill and can start from a template with
+`ws.appLibrary.scaffold`) and install it with `ws.appLibrary.install` (agents cannot
+approve or open apps). The user
 approves each version (bundle hash) in the app library; any change to the app's files
 needs a new approval. Approved apps open from the Apps button at the bottom of a workspace's
 sidebar: a launcher with a search field and the apps. An app that is starting shows a
@@ -256,7 +258,8 @@ restarts (the app library shows which). Each app has an audit log in the app lib
 An app with the models permission can make one-shot model calls with the user's providers.
 With Claude Code (and its profiles) such a call can also use web search and web fetch, and
 no other tools; other providers answer without them. Older versions may differ.
-Sources: packages/cloudlands-fe/src/features/intent-apps/launcher/IntentAppLauncherButton.svelte,
+Sources: packages/intentd/crates/intent-acp/src/intent_app_kit/mod.rs,
+packages/cloudlands-fe/src/features/intent-apps/launcher/IntentAppLauncherButton.svelte,
 packages/cloudlands-fe/src/features/intent-apps/main/app-launcher-request.ts,
 packages/cloudlands-fe/src/features/intent-apps/main/app-bridge.ts (models.complete),
 packages/intentd/crates/intent-services/src/app_ops/privileged.rs,

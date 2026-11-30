@@ -668,6 +668,11 @@ impl PluginPaths {
         self.base.join("plugins")
     }
 
+    /// Where intentd writes the skills it ships (`crate::skills`).
+    pub(crate) fn bundled_skills_dir(&self) -> PathBuf {
+        self.base.join("bundled-skills")
+    }
+
     pub(crate) fn plugin_dir(&self, name: &str) -> PathBuf {
         self.plugins_dir().join(name)
     }

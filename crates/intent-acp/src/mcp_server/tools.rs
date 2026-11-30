@@ -141,14 +141,14 @@ Parameters:
 
 Namespaces (index — full signatures in API below):
   ws.help(namespace?) — index or namespace docs
-  ws.workspace.* — info, title, status message
-  ws.app.question.* — ask the user structured questions
+  ws.workspace.* — info, title, status
+  ws.app.question.* — ask the user questions
   ws.note.* — notes; the spec is note id "spec"
   ws.discussion.* — Labs chats
   ws.comment.* — note comment threads
-  ws.task.* — task notes + checkbox statuses
+  ws.task.* — task notes + checkboxes
   ws.primitive.* — rich note blocks
-  ws.agent.* — create/delegate/message/watch agents
+  ws.agent.* — create/delegate/message/watch
   ws.git.* — commits, git roots
   ws.event.* — activity + subscriptions
   ws.script.* — build/test/service scripts
@@ -159,9 +159,10 @@ Namespaces (index — full signatures in API below):
   ws.browser.* — browser automation
   ws.terminal.* — read terminal output
   ws.mcp.* — external MCP tools
-  ws.crossWorkspace.* — read sibling workspaces
+  ws.crossWorkspace.* — sibling workspaces
   ws.search(query) — notes + agent messages
-  ws.file.* — read/write workspace project files
+  ws.file.* — read/write project files
+  ws.appLibrary.* — Labs: Intent apps
   ws.pr.* — pr.monitor = daemon-run PR watch (preferred); pr.snapshot = one-shot state
   ws.mr.* — pr aliases
 
@@ -363,6 +364,12 @@ API:
   ws.file.getAttachment(attachmentId, destDir?) → { path, fileName, mimeType?, size, uploadedAt }  // Copies a user-uploaded attachment into your working directory and returns the relative `path` to read it from. The attachment is referenced by an attachment notice in a message; the default destination is `.intent/attachments/` (git-ignored). Skips the copy when an identical file is already present. If the attachment's file was deleted by the user, the error says so — continue without the file instead of retrying. Attachments over 200 MiB (209715200 bytes) fail with `attachment-exceeds-cap` and nothing is copied.
   ws.file.pull({ fromAgentId, path, to? }) → { path, kind, size, sha256, files, skipped }  // Copies another agent's file or folder into your checkout. `to` defaults to `path`; use it for a log or result bundle that agent of this workspace staged in its checkout. Works between local and remote agents. Both paths must stay inside their checkout (no `..`, absolute paths, `.git`, or links that lead outside). At most 200 MiB and 100000 entries per pull; a folder merges into an existing folder, and `skipped` counts folder entries left out (`.git`, links that lead outside). Errors start with a `file-pull-*` code. The copy is neither committed nor git-ignored.
 
+  ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new app bundle from a bundled template. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
+  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs: install an app bundle into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
+    The user approves each bundle hash in the app library. Agents cannot approve or open apps, so tell the user `nextStep`. Errors start with the contract code: `invalid-manifest` (with the JSON pointer `field`), `invalid-bundle`, `path-not-found`, `app-exists`. A level 3 manifest lists `permissions.scopes` for each of `network`, `exec`, `fsRead` / `fsWrite` (`fs`) and `secrets`; the user can narrow each scope at approval, and `app.risk` shows what the approval dialog flags as critical.
+  ws.appLibrary.list() → { apps }  // Labs. Installed apps as `install` summary rows, sorted by name.
+  ws.appLibrary.get(appId) → { app }  // Labs. One installed app with every field (window, source, publisher, signature); an unknown id fails with `app-not-found`.
+
   ws.pr.monitor(prNumber, { repo? }) → { ok, monitor, requirements, pausedUntil?, adoptedFrom? }  // Watch a PR with the daemon’s shared merge checklist. PREFERRED PR watch: monitors `prNumber` (workspace repo unless `repo: "owner/name"` overrides it) with the checklist — `requirements` carries `state`, `isDraft`, `hasConflicts`, `isBehind`, `ancestry`, `branchUpdateRequired?`, `mergeable`, `checks` (`failingRequired` / `pendingRequired` named, `requiredKnown` false when required checks are unreported), `approvals` (`decision`, `have`, `needed?`, `changesRequested`, `latestReviews?`), `threads` (`unresolved?`, `resolutionRequired?`), `mergeStateStatus?`, `mergeBlockedReason?`, `isInMergeQueue?` (true while queued), `mergeQueueEjection?` and `rulesKnown`.
     Qualified PR/MR watches require addressed support from this session and daemon in addition to the captured `agentFeatures.prMonitor` switch. They are prepared but production-disabled; an installed alias or connected account alone is not support. Native polling needs neither gh nor glab. With support, use the same `gitRootId` or `target` options described under `ws.pr.snapshot`, for example `ws.mr.monitor(7, { target: { repository: { provider: "gitlab", instanceBaseUrl: "https://git.example:8443/gitlab", projectPath: "team/sub/app" }, kind: "merge-request", number: 7 } })`. Existing watches keep their original target/account through remote changes and restart; never re-register them against a new origin. Reconnect the original account for `reconnect-required`; restricted, disabled, unsupported or unresolved monitors do not permit a replacement-account fallback. Retained pending changes are not delivery confirmation: use the existing Check/Flush controls with a fresh check for explicit recovery. An unchanged check can leave pending changes intact; interrupted external work cannot be recalled or guaranteed exactly once.
     `threads.unresolved?` is omitted (never null) when the thread resolution state was unreadable; 0 is the ordinary known count when every thread is resolved — treat absence as unknown. `passed` excludes checks the forge skipped without running; they are counted in `skipped` (named in `checks.skippedNames`, item status `skipped`) and do not block merge. `requirements.checksNotStarted` `{ headSha, headCommittedAt, thresholdMinutes }` appears when CI never started on the head (zero checks 15+ min after its commit time); push again or rebase to trigger it. `requirements.approvals.latestReviews?` lists each reviewer's latest review, newest first (a standing approval or change request outranks later comment-only reviews such as thread replies; the PR author is skipped) — `{ reviewer, state, submittedAt, commitSha?, onCurrentHead?, id? }` (`state` approved|changes_requested|commented; `onCurrentHead: false` = it covers an older commit) — and is omitted when reviews were unreadable. The monitor wakes on every newly submitted review, even when the decision is unchanged, and when an approval or change request no longer covers the head.
@@ -432,15 +439,15 @@ Parameters:
 
 Namespaces (index — full signatures in API below):
   ws.help(namespace?) — index or namespace docs
-  ws.workspace.* — info, title, status message
+  ws.workspace.* — info, title, status
   ws.rpc.* — any daemon JSON-RPC (preferred; changes need approval)
   ws.app.* — agents, chats, mcp, proposal, settings, specialists, ui, workspaces
-  ws.app.question.* — ask the user structured questions
+  ws.app.question.* — ask the user questions
   ws.note.* — notes; the spec is note id "spec"
   ws.comment.* — note comment threads
-  ws.task.* — task notes + checkbox statuses
+  ws.task.* — task notes + checkboxes
   ws.primitive.* — rich note blocks
-  ws.agent.* — create/delegate/message/watch agents
+  ws.agent.* — create/delegate/message/watch
   ws.git.* — commits, git roots
   ws.event.* — activity + subscriptions
   ws.script.* — build/test/service scripts
@@ -449,9 +456,10 @@ Namespaces (index — full signatures in API below):
   ws.browser.* — browser automation
   ws.terminal.* — read terminal output
   ws.mcp.* — external MCP tools
-  ws.crossWorkspace.* — read sibling workspaces
+  ws.crossWorkspace.* — sibling workspaces
   ws.search(query) — notes + agent messages
-  ws.file.* — read/write workspace project files
+  ws.file.* — read/write project files
+  ws.appLibrary.* — Labs: Intent apps
   ws.pr.* — pr.monitor = daemon-run PR watch (preferred); pr.snapshot = one-shot state
   ws.mr.* — pr aliases
 
@@ -683,6 +691,12 @@ API:
   ws.file.rename(oldPath, newPath) → { ok, oldPath, newPath }  // Renames/moves a file or directory inside the workspace.
   ws.file.getAttachment(attachmentId, destDir?) → { path, fileName, mimeType?, size, uploadedAt }  // Copies a user-uploaded attachment into your working directory and returns the relative `path` to read it from. The attachment is referenced by an attachment notice in a message; the default destination is `.intent/attachments/` (git-ignored). Skips the copy when an identical file is already present. If the attachment's file was deleted by the user, the error says so — continue without the file instead of retrying. Attachments over 200 MiB (209715200 bytes) fail with `attachment-exceeds-cap` and nothing is copied.
   ws.file.pull({ fromAgentId, path, to? }) → { path, kind, size, sha256, files, skipped }  // Copies another agent's file or folder into your checkout. `to` defaults to `path`; use it for a log or result bundle that agent of this workspace staged in its checkout. Works between local and remote agents. Both paths must stay inside their checkout (no `..`, absolute paths, `.git`, or links that lead outside). At most 200 MiB and 100000 entries per pull; a folder merges into an existing folder, and `skipped` counts folder entries left out (`.git`, links that lead outside). Errors start with a `file-pull-*` code. The copy is neither committed nor git-ignored.
+
+  ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new app bundle from a bundled template. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
+  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs: install an app bundle into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
+    The user approves each bundle hash in the app library. Agents cannot approve or open apps, so tell the user `nextStep`. Errors start with the contract code: `invalid-manifest` (with the JSON pointer `field`), `invalid-bundle`, `path-not-found`, `app-exists`. A level 3 manifest lists `permissions.scopes` for each of `network`, `exec`, `fsRead` / `fsWrite` (`fs`) and `secrets`; the user can narrow each scope at approval, and `app.risk` shows what the approval dialog flags as critical.
+  ws.appLibrary.list() → { apps }  // Labs. Installed apps as `install` summary rows, sorted by name.
+  ws.appLibrary.get(appId) → { app }  // Labs. One installed app with every field (window, source, publisher, signature); an unknown id fails with `app-not-found`.
 
   ws.pr.monitor(prNumber, { repo? }) → { ok, monitor, requirements, pausedUntil?, adoptedFrom? }  // Watch a PR with the daemon’s shared merge checklist. PREFERRED PR watch: monitors `prNumber` (workspace repo unless `repo: "owner/name"` overrides it) with the checklist — `requirements` carries `state`, `isDraft`, `hasConflicts`, `isBehind`, `ancestry`, `branchUpdateRequired?`, `mergeable`, `checks` (`failingRequired` / `pendingRequired` named, `requiredKnown` false when required checks are unreported), `approvals` (`decision`, `have`, `needed?`, `changesRequested`, `latestReviews?`), `threads` (`unresolved?`, `resolutionRequired?`), `mergeStateStatus?`, `mergeBlockedReason?`, `isInMergeQueue?` (true while queued), `mergeQueueEjection?` and `rulesKnown`.
     Qualified PR/MR watches require addressed support from this session and daemon in addition to the captured `agentFeatures.prMonitor` switch. They are prepared but production-disabled; an installed alias or connected account alone is not support. Native polling needs neither gh nor glab. With support, use the same `gitRootId` or `target` options described under `ws.pr.snapshot`, for example `ws.mr.monitor(7, { target: { repository: { provider: "gitlab", instanceBaseUrl: "https://git.example:8443/gitlab", projectPath: "team/sub/app" }, kind: "merge-request", number: 7 } })`. Existing watches keep their original target/account through remote changes and restart; never re-register them against a new origin. Reconnect the original account for `reconnect-required`; restricted, disabled, unsupported or unresolved monitors do not permit a replacement-account fallback. Retained pending changes are not delivery confirmation: use the existing Check/Flush controls with a fresh check for explicit recovery. An unchanged check can leave pending changes intact; interrupted external work cannot be recalled or guaranteed exactly once.
@@ -1384,11 +1398,6 @@ pub(super) fn help_namespace(
         .trim_start_matches("ws.")
         .trim_end_matches('*')
         .trim_end_matches('.');
-    // Labs: `ws.appLibrary` is installed for every agent but documented only
-    // here, outside the description (and so outside the system prompt).
-    if ns == "appLibrary" {
-        return Ok(super::bindings::app_library::HELP.to_owned());
-    }
     let desc = workspace_api_description_for_bridge(is_chief, features, is_sub_agent);
     if !ns.is_empty() {
         // Direct calls like `ws.help(...)` are documented without a trailing
@@ -1923,6 +1932,26 @@ mod tests {
     // module (except the deferred stubs) must be advertised in the tool
     // description. Guards against a new binding shipping without a doc
     // entry, which would silently reduce agent-visible surface.
+    // `ws.appLibrary` (Labs) is documented by one const, pasted verbatim
+    // into both static descriptions; `ws.help("appLibrary")` cuts it back out.
+    #[test]
+    fn app_library_docs_are_the_bindings_help_in_both_descriptions() {
+        let help = super::super::bindings::app_library::HELP;
+        for desc in [WORKSPACE_API_DESCRIPTION, WORKSPACE_API_DESCRIPTION_CHIEF] {
+            assert!(
+                desc.contains(help),
+                "paste app_library::HELP into the description"
+            );
+        }
+        let features = AgentFeaturesSettings::default();
+        for (is_chief, is_sub_agent) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(
+                help_namespace(is_chief, &features, is_sub_agent, "appLibrary").unwrap(),
+                help,
+            );
+        }
+    }
+
     #[test]
     fn every_bound_method_is_documented() {
         let deferred = deferred();
@@ -1932,14 +1961,11 @@ mod tests {
             [("agent", "machineModels"), ("workspace", "retrySetup")]
                 .into_iter()
                 .collect();
-        // Labs: documented only by `ws.help("appLibrary")` (`app_library::HELP`).
-        let help_only: HashSet<&str> = ["appLibrary"].into_iter().collect();
         let documented = extract_ws_methods(WORKSPACE_API_DESCRIPTION);
         for (ns, src) in all_namespaces() {
             for method in bound_methods(src) {
                 if deferred.contains(&(*ns, method.as_str()))
                     || capability_gated.contains(&(*ns, method.as_str()))
-                    || help_only.contains(ns)
                 {
                     continue;
                 }
@@ -2600,7 +2626,12 @@ mod tests {
     // Raised from 23_600 when secret requests turned on by default
     // (intent-hq/intent#9740): the existing opt-in `ws.secret.*` lines and
     // the `secretEnv` option joined the default description (+476 bytes).
-    const CONDENSED_DESCRIPTION_BUDGET: usize = 24_100;
+    // Raised from 24_100 for the Labs `ws.appLibrary.*` lines, which moved
+    // from `ws.help("appLibrary")` into the description so agents can find
+    // Intent apps (intentd#3949): four method lines (~420 bytes, first
+    // sentences already cut to a few words), after the PR won back ~110
+    // bytes of `Namespaces` index text.
+    const CONDENSED_DESCRIPTION_BUDGET: usize = 24_600;
 
     /// Bytes desktop-control signatures may add on top of the rest.
     const DESKTOP_SIGNATURES_ALLOWANCE: usize = 1_500;
