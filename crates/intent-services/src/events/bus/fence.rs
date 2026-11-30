@@ -31,6 +31,9 @@ impl FenceHandle {
     /// # Panics
     /// Panics if the raw publication cursor lock is poisoned.
     pub fn request(&self) -> Result<oneshot::Receiver<()>, &'static str> {
+        // Fences this process's ring only: accepted owner-local state for
+        // stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("event_fanout");
         let tail = self.tail.upgrade().ok_or("source closed")?;
         let boundary = *tail.lock().expect("raw bus cursor");
         let (ack, receipt) = oneshot::channel();

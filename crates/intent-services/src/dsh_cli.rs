@@ -262,6 +262,7 @@ fn run_bounded(
     let mut child = cmd.spawn().ok()?;
     let pgid = child.id();
     let mut stdout = child.stdout.take()?;
+    // request-scope: allow — reads a child pipe on an OS thread; no store access
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);

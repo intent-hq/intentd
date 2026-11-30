@@ -116,7 +116,8 @@ impl Drop for ClaimedNonce {
             return;
         };
         let key = std::mem::take(&mut self.key);
-        runtime.spawn(async move {
+        // caller-binding: allow — a Drop guard spending its own invite nonce; binds no caller, as the runtime.spawn it replaces
+        intent_core::caller::spawn_detached_on(&runtime, async move {
             if let Err(e) = store.delete_invite_nonce(&key).await {
                 tracing::warn!(error = %e, "invite.prove: could not spend a cancelled prove's nonce");
             }

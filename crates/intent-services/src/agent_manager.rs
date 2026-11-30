@@ -14850,10 +14850,11 @@ fn spawn_owned_cleanup<F>(runtime: &tokio::runtime::Handle, cleanup: F) -> JoinH
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    runtime.spawn(intent_core::with_caller(
-        intent_core::Caller::Daemon,
-        cleanup,
-    ))
+    // caller-binding: allow — binds Caller::Daemon itself (with_caller)
+    intent_core::caller::spawn_detached_on(
+        runtime,
+        intent_core::with_caller(intent_core::Caller::Daemon, cleanup),
+    )
 }
 
 /// A launch dir travelling through the owned cleanup: [`Self::remove`]

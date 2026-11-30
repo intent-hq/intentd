@@ -154,6 +154,9 @@ impl EventFabric for LocalFabric {
     }
 
     fn receiver(&self) -> RawSubscription {
+        // A subscription on this process's ring only: accepted owner-local
+        // state for stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("event_fanout");
         LocalFabric::receiver(self)
     }
 

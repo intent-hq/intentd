@@ -81,7 +81,7 @@ fn bare_spawns(src: &str, whole: bool) -> Vec<usize> {
         let [before, spawn, open] = window else {
             return None;
         };
-        (spawn.is("spawn_detached")
+        ((spawn.is("spawn_detached") || spawn.is("spawn_detached_on"))
             && open.is("(")
             && !before.is("fn")
             && !text.in_test(spawn.start)
@@ -176,8 +176,10 @@ fn after() { tokio::spawn(async {}); }
 const SCOPE_TAG: &str = "request-scope";
 const SCOPE_SCANNED: &[&str] = &["crates/intent-services/src/", "crates/intent-store/src/"];
 
-/// The line of every raw `tokio::spawn(` / `tokio::task::spawn(` and every
-/// `JoinSet::new(` / `JoinSet::default(` outside test code in `src` with no
+/// The line of every raw spawn outside test code in `src` (`tokio::spawn(`,
+/// `tokio::task::spawn(`, `spawn_local(`, `thread::spawn(`, a
+/// `runtime` / `handle` / `rt` / `Handle::current()` `.spawn(`, and any
+/// `JoinSet::` path) with no
 /// well-formed `request-scope` marker in the comment block right above it
 /// or trailing its line.
 fn unscoped_spawns(src: &str, whole: bool) -> Vec<usize> {
@@ -216,8 +218,16 @@ fn unscoped_spawns(src: &str, whole: bool) -> Vec<usize> {
         let rest = &tokens[i..];
         let hit = is(rest, &["tokio", "::", "spawn", "("])
             || is(rest, &["tokio", "::", "task", "::", "spawn", "("])
-            || is(rest, &["JoinSet", "::", "new", "("])
-            || is(rest, &["JoinSet", "::", "default", "("]);
+            || is(rest, &["spawn_local", "("])
+            || is(rest, &["thread", "::", "spawn", "("])
+            || is(rest, &["runtime", ".", "spawn", "("])
+            || is(rest, &["handle", ".", "spawn", "("])
+            || is(rest, &["rt", ".", "spawn", "("])
+            || is(
+                rest,
+                &["Handle", "::", "current", "(", ")", ".", "spawn", "("],
+            )
+            || is(rest, &["JoinSet", "::"]);
         let start = &tokens[i];
         if hit && !text.in_test(start.start) && !marked(start.line) {
             lines.push(start.line);
@@ -273,12 +283,20 @@ fn a() {
     spawn_daemon(async move {});
     // tokio::spawn(async move {});
     let s = \"tokio::spawn(\";
+    runtime.spawn(async move {});
+    std::thread::spawn(move || {});
+    let typed = JoinSet::<u8>::new();
+    tokio::runtime::Handle::current().spawn(async {});
+    intent_core::caller::spawn_detached_on(&runtime, async {});
 }
 #[cfg(test)]
 mod tests {
     fn t() { tokio::spawn(async {}); }
 }
 ";
-    assert_eq!(unscoped_spawns(src, false), vec![2, 3, 10, 11, 12]);
+    assert_eq!(
+        unscoped_spawns(src, false),
+        vec![2, 3, 10, 11, 12, 19, 20, 21, 22]
+    );
     assert!(unscoped_spawns(src, true).is_empty());
 }

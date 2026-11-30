@@ -157,36 +157,41 @@ impl ProbeProcess {
         drop(self.stdin.take());
         drop(self.stdout.take());
         drop(self.stderr.take());
-        self.cleanup_task = Some(handle.spawn(async move {
-            #[cfg(all(test, target_os = "linux"))]
-            if let Some(hook) = &hook {
-                hook.before().await;
-            }
-            let cleaned = tokio::time::timeout(Duration::from_secs(5), ownership.cleanup()).await;
-            #[cfg(all(test, target_os = "linux"))]
-            let cleaned = if hook.as_ref().is_some_and(test_control::CleanupHook::fail) {
-                Ok(Err(std::io::Error::other(
-                    "test cleanup confirmation unavailable",
-                )))
-            } else {
-                cleaned
-            };
-            let result = match cleaned {
-                Ok(Ok(())) => {
-                    let own = home.map(ProbeHome::remove).transpose();
-                    let shared = dependency.map(ProbeHome::remove).transpose();
-                    own.and(shared)
-                        .map(|_| ())
-                        .map_err(|_| UnknownReason::CleanupFailed)
+        // caller-binding: allow — process cleanup task; never reaches a capability gate
+        self.cleanup_task = Some(intent_core::caller::spawn_detached_on(
+            &handle,
+            async move {
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some(hook) = &hook {
+                    hook.before().await;
                 }
-                _ => Err(UnknownReason::CleanupFailed),
-            };
-            #[cfg(all(test, target_os = "linux"))]
-            if let Some(hook) = &hook {
-                hook.after();
-            }
-            result
-        }));
+                let cleaned =
+                    tokio::time::timeout(Duration::from_secs(5), ownership.cleanup()).await;
+                #[cfg(all(test, target_os = "linux"))]
+                let cleaned = if hook.as_ref().is_some_and(test_control::CleanupHook::fail) {
+                    Ok(Err(std::io::Error::other(
+                        "test cleanup confirmation unavailable",
+                    )))
+                } else {
+                    cleaned
+                };
+                let result = match cleaned {
+                    Ok(Ok(())) => {
+                        let own = home.map(ProbeHome::remove).transpose();
+                        let shared = dependency.map(ProbeHome::remove).transpose();
+                        own.and(shared)
+                            .map(|_| ())
+                            .map_err(|_| UnknownReason::CleanupFailed)
+                    }
+                    _ => Err(UnknownReason::CleanupFailed),
+                };
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some(hook) = &hook {
+                    hook.after();
+                }
+                result
+            },
+        ));
         Ok(())
     }
 }

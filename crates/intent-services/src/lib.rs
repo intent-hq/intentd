@@ -2202,7 +2202,7 @@ impl Services {
                 "search_cancels",
                 intent_search::CancelRegistry::new(),
             ),
-            agent_activity: ProcessLocal::accepted(
+            agent_activity: ProcessLocal::new(
                 "agent_activity",
                 Arc::new(Mutex::new(HashMap::new())),
             ),
@@ -2332,8 +2332,8 @@ impl Services {
                 "last_activity_debounce_gen",
                 Arc::new(Mutex::new(0)),
             ),
-            idle_debouncers: ProcessLocal::accepted(
-                "agent_activity",
+            idle_debouncers: ProcessLocal::new(
+                "idle_debouncers",
                 Arc::new(Mutex::new(HashMap::new())),
             ),
             idle_debounce_gen: ProcessLocal::new("idle_debounce_gen", Arc::new(Mutex::new(0))),
@@ -4324,12 +4324,18 @@ impl Services {
     /// `AgentRunning` until the debounce fires, ensuring list/get/update responses
     /// and the event stream agree on the derived state.
     pub(crate) fn workspace_activity(&self, workspace_id: &WorkspaceId) -> WorkspaceActivity {
-        let map = self.agent_activity.lock().unwrap();
+        // A read replies make: accepted owner-local state for stage C
+        // (`request_scope`); writes to either map still trip.
+        let map = ProcessLocal::accepted_read(&self.agent_activity, "agent_activity")
+            .lock()
+            .unwrap();
         match map.get(workspace_id) {
             Some(count) if *count > 0 => WorkspaceActivity::AgentRunning,
             _ => {
                 // Check if there's a pending idle debounce (grace window).
-                if let Ok(debouncers) = self.idle_debouncers.lock() {
+                if let Ok(debouncers) =
+                    ProcessLocal::accepted_read(&self.idle_debouncers, "agent_activity").lock()
+                {
                     if debouncers.contains_key(workspace_id) {
                         return WorkspaceActivity::AgentRunning;
                     }
@@ -17383,7 +17389,8 @@ impl HeldReservation {
                 method.to_string(),
                 claim.clone(),
             );
-            runtime.spawn(async move {
+            // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
+            intent_core::caller::spawn_detached_on(&runtime, async move {
                 loop {
                     tokio::time::sleep(IDEMPOTENCY_RENEW_EVERY).await;
                     match store.renew_idempotent(&workspace_id, &key, &claim).await {
@@ -17442,7 +17449,8 @@ impl Drop for HeldReservation {
         // after a later reservation of the key (this process's next caller,
         // which no longer waits once the in-process lock is dropped), it
         // leaves that one alone.
-        runtime.spawn(async move {
+        // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
+        intent_core::caller::spawn_detached_on(&runtime, async move {
             if let Err(e) = store.release_idempotent(&workspace_id, &key, &claim).await {
                 tracing::warn!(method, error = %e, "idempotency key release failed");
             }

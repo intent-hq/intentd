@@ -17,7 +17,9 @@
 //! access to it under the scope is a tripwire hit; an inventory test in
 //! `intent-services` (`request_role_inventory`) classifies every `Services`
 //! field, as `tenant_registry::request_role_inventory` does for the
-//! Postgres store's tenant state.
+//! Postgres store's tenant state. Not covered: the feature crates' state,
+//! the agent manager's own maps, and a handle taken out of a
+//! `ProcessLocal` before the scope (recorded when taken, not when used).
 //!
 //! The scope is set in one place, the router; services must not branch on
 //! it. A task spawned from inside the scope does not inherit it: its writes
@@ -67,9 +69,9 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
     ),
     (
         "agent_activity",
-        "replies and the display status read the live agent activity (running agents and \
-         the idle grace window), which only the agent runtime writes; stage D needs it \
-         shared or read from the process that runs the agents",
+        "replies read the live agent activity (running agents and the idle grace window) \
+         through `workspace_activity` (`ProcessLocal::accepted_read`); writes to it still \
+         trip. Stage D needs it shared or read from the process that runs the agents",
     ),
     (
         "display_status_cache",
@@ -230,6 +232,19 @@ impl<T> ProcessLocal<T> {
         Arc::get_mut(&mut this.0).map(|local| &mut local.value)
     }
 
+    /// The state, read under accepted gate `gate` (one of
+    /// [`ACCEPTED_OWNER_LOCAL`]) instead of its own: for the one read site
+    /// a request-safe method may reach, while every other access, writes
+    /// included, still records the state's own gate.
+    ///
+    /// # Panics
+    /// In debug builds, when `gate` is not listed in [`ACCEPTED_OWNER_LOCAL`].
+    #[must_use]
+    pub fn accepted_read<'a>(this: &'a Self, gate: &'static str) -> &'a T {
+        accepted_owner_local(gate);
+        &this.0.value
+    }
+
     /// The gate an access records.
     #[must_use]
     pub fn gate(this: &Self) -> &'static str {
@@ -292,6 +307,18 @@ mod tests {
         assert_eq!(*local.lock().unwrap(), 2, "clones share the state");
         assert!(ProcessLocal::ptr_eq(&local, &clone));
         assert_eq!(ProcessLocal::gate(&local), "queues");
+        let read_log = ScopeLog::default();
+        scope(read_log.clone(), async {
+            assert_eq!(
+                *ProcessLocal::accepted_read(&local, "agent_activity")
+                    .lock()
+                    .unwrap(),
+                2
+            );
+        })
+        .await;
+        assert_eq!(read_log.counts().accepted, vec!["agent_activity"]);
+        assert!(read_log.counts().owner_local.is_empty());
         let renewed = ProcessLocal::renew(&shown, 8_u32);
         assert!(!ProcessLocal::ptr_eq(&renewed, &shown.clone()));
         assert_eq!(ProcessLocal::gate(&renewed), "display_status_cache");

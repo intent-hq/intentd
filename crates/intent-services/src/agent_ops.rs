@@ -24175,7 +24175,8 @@ impl Drop for DismissalNoticeClaim {
             self.agent_id.clone(),
             std::mem::take(&mut self.message_id),
         );
-        runtime.spawn(async move {
+        // caller-binding: allow — a Drop guard releasing its own dismissal notice; binds no caller, as the runtime.spawn it replaces
+        intent_core::caller::spawn_detached_on(&runtime, async move {
             release_dismissal_notice(&store, &agent_id, &message_id).await;
         });
     }

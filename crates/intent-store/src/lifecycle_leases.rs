@@ -158,7 +158,9 @@ impl Drop for LifecycleLease {
         }
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { keeper.release(&store).await });
+                intent_core::caller::spawn_detached_on(&runtime, async move {
+                    keeper.release(&store).await;
+                });
             }
             // No runtime to release on: the lease lapses after its TTL.
             Err(_) => drop(keeper),

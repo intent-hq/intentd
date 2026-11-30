@@ -721,13 +721,17 @@ impl AdapterChild {
             drop(slot);
             return None;
         };
-        Some(handle.spawn(async move {
-            reap_child(&mut child, spawn_pid).await;
-            launch_dir.remove();
-            drop(child);
-            drop(slot);
-            drop(preparation_guard);
-        }))
+        // caller-binding: allow — reaps a child process; never reaches a capability gate
+        Some(intent_core::caller::spawn_detached_on(
+            &handle,
+            async move {
+                reap_child(&mut child, spawn_pid).await;
+                launch_dir.remove();
+                drop(child);
+                drop(slot);
+                drop(preparation_guard);
+            },
+        ))
     }
 }
 

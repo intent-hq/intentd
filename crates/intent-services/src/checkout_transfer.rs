@@ -228,7 +228,7 @@ impl PieceSource {
         let weak = std::sync::Arc::downgrade(source);
         let every = (source.ttl / 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
         // caller-binding: allow — removes expired snapshot files; acts for no caller
-        runtime.spawn(async move {
+        intent_core::caller::spawn_detached_on(&runtime, async move {
             loop {
                 tokio::time::sleep(every).await;
                 let Some(source) = weak.upgrade() else {

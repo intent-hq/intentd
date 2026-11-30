@@ -387,7 +387,10 @@ impl Drop for ActivationLease {
         let services = (*self.services).clone();
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { services.publish_activation_changes(changes).await });
+                // caller-binding: allow — a Drop guard publishing activation changes; binds no caller, as the runtime.spawn it replaces
+                intent_core::caller::spawn_detached_on(&runtime, async move {
+                    services.publish_activation_changes(changes).await;
+                });
             }
             Err(_) => {
                 tracing::debug!(agent = %self.agent_id, "no runtime; activation change events skipped");

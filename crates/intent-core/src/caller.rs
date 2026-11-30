@@ -285,6 +285,21 @@ where
     tokio::spawn(f)
 }
 
+/// [`spawn_detached`] on `runtime`, for code that holds a runtime handle
+/// (a `Drop` guard that may run outside a runtime context). Inside a
+/// request-write scope this is a tripwire hit.
+pub fn spawn_detached_on<F>(
+    runtime: &tokio::runtime::Handle,
+    f: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    crate::request_scope::owner_local("spawn_detached");
+    runtime.spawn(f)
+}
+
 /// Spawn work with the current caller and wire credential captured at spawn.
 /// Unlike daemon-internal work, a request's child must not acquire daemon
 /// authority. An absent caller stays absent, including for standalone tools.

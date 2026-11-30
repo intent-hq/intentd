@@ -21,6 +21,13 @@
 //! The golden test fails when a field is added, removed or reordered
 //! without an entry, and when a field's kind disagrees with its type or its
 //! constructor, so a new process-local map cannot slip in unseen.
+//!
+//! What it does not cover (stage D's boundary): the feature crates'
+//! state behind `ports` / `features` (`intent-svc-*`), the `AgentManager`'s
+//! own maps, and inner handles a part took out of a `ProcessLocal` at
+//! construction (`AgentManager.workers`, the orchestrator's RPC limiter, the
+//! tenant watch's worktree presence), which later accesses reach without a
+//! `Deref`. None is reachable from today's request-safe methods.
 //! `tenant_registry::request_role_inventory` in `intent-store` does the same
 //! for the Postgres store's tenant state.
 
@@ -124,7 +131,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("base_refresh_timeout", Handle),
     ("warm_in_flight", Local),
     ("search_cancels", Local),
-    ("agent_activity", Accepted("agent_activity")),
+    ("agent_activity", Local),
     ("pty", Local),
     ("script_output_config", Handle),
     ("script_too_fast_ms", Handle),
@@ -178,7 +185,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("line_attribution_debouncers", Local),
     ("last_activity_debouncers", Local),
     ("last_activity_debounce_gen", Local),
-    ("idle_debouncers", Accepted("agent_activity")),
+    ("idle_debouncers", Local),
     ("idle_debounce_gen", Local),
     ("last_display_statuses", Accepted("display_status_cache")),
     ("last_waiting_statuses", Accepted("display_status_cache")),
@@ -341,9 +348,11 @@ fn fields(source: &str, struct_name: &str) -> Vec<(String, String)> {
     let mut decls = Vec::new();
     let (mut depth, mut current) = (0_i32, String::new());
     for c in code.chars() {
+        // The `>` of a `->` (in `dyn Fn() -> T`) closes nothing.
+        let arrow = c == '>' && current.ends_with('-');
         match c {
             '<' | '(' | '[' => depth += 1,
-            '>' | ')' | ']' => depth -= 1,
+            '>' | ')' | ']' if !arrow => depth -= 1,
             ',' if depth == 0 => {
                 decls.push(std::mem::take(&mut current));
                 continue;
@@ -492,6 +501,7 @@ pub struct Sample {
         Option<(&'static str, Arc<Park>)>, // trailing
     #[expect(clippy::option_option)] // why
     pub c: Option<Option<PathBuf>>,
+    d: Option<Arc<dyn Fn(u8) -> Result<(), String> + Send>>,
 }
 ";
     assert_eq!(
@@ -506,6 +516,10 @@ pub struct Sample {
                 "Option<(&'static str, Arc<Park>)>".to_owned()
             ),
             ("c".to_owned(), "Option<Option<PathBuf>>".to_owned()),
+            (
+                "d".to_owned(),
+                "Option<Arc<dyn Fn(u8) -> Result<(), String> + Send>>".to_owned()
+            ),
         ]
     );
 }
