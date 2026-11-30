@@ -87,6 +87,7 @@ mod conversation_goal;
 mod executor_capabilities;
 mod executor_ops;
 pub mod host_resources;
+mod import_placement;
 mod link_traffic_ops;
 pub mod lock_order;
 pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
@@ -2537,21 +2538,37 @@ impl Services {
     /// On an orchestrator, refuse `what` for `agent_id` when it is a local
     /// agent (created before the switch): it can never start here
     /// (nodes.md "Orchestrator mode"). Checked at the front door, before any
-    /// queue or session write; remote agents and other daemons pass.
+    /// queue or session write; remote agents and other daemons pass. On every
+    /// daemon, a transferred agent whose import placement is still pending
+    /// is placed first.
     ///
     /// # Errors
     ///
     /// [`Error::OrchestratorMode`] for a local agent on an orchestrator; the
-    /// session read's error.
+    /// session read's error (an unknown agent only on an orchestrator); the
+    /// placement's error.
     pub async fn refuse_local_agent_in_orchestrator_mode(
         &self,
         agent_id: &AgentId,
         what: &str,
     ) -> Result<()> {
+        let mut session = match self.store.get_agent_session_summary(agent_id).await {
+            Ok(session) => session,
+            // An unknown agent passes on a daemon that runs agents itself, so
+            // the caller reports it in its own terms.
+            Err(Error::NotFound(_)) if self.may_spawn_provider_locally() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // A transferred agent that found no runner at import tries again,
+        // on every daemon: a regular one runs it here only after the walk.
+        if import_placement::placement_pending(session.metadata.as_ref()) {
+            self.place_imported_agent(&session.workspace_id, agent_id)
+                .await?;
+            session = self.store.get_agent_session_summary(agent_id).await?;
+        }
         if self.may_spawn_provider_locally() {
             return Ok(());
         }
-        let session = self.store.get_agent_session_summary(agent_id).await?;
         if intent_core::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref())
             .is_none()
         {

@@ -138,6 +138,9 @@ impl TransferModelSelectionExt for intent_services::feature_api::Services {
     /// catalog reads are destination-local and never spawn a turn or probe.
     fn reconcile_imported_selections(&self, rows: &mut [(String, Vec<Value>)]) {
         let settings = self.effective_settings();
+        // An orchestrator installs no provider: its machines run them, and
+        // placement checks the selection against what they report.
+        let local = self.may_spawn_provider_locally();
         // One discovery per provider, not per imported agent.
         let mut availability = std::collections::HashMap::new();
         let mut available = |provider: &str| -> Result<(), String> {
@@ -146,6 +149,9 @@ impl TransferModelSelectionExt for intent_services::feature_api::Services {
                 .or_insert_with(|| {
                     self.ensure_selectable_provider(IMPORT_METHOD, provider)
                         .and_then(|()| {
+                            if !local {
+                                return Ok(());
+                            }
                             self.ensure_provider_available_for(
                                 IMPORT_METHOD,
                                 provider,

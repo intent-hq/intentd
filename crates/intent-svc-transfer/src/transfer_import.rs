@@ -545,6 +545,10 @@ impl TransferImportExt for Services {
         })
         .await
         .map_err(|e| Error::Internal(format!("import selection resolution failed: {e}")))?;
+        let pending_placements = crate::transfer_placement::mark_imported_placements(
+            &mut outcome.rows,
+            !self.may_spawn_provider_locally(),
+        );
 
         // Materialize the git payload BEFORE the rows land, so the seam can
         // rewrite the transformed workspace row to the target checkout
@@ -647,6 +651,14 @@ impl TransferImportExt for Services {
             workspace_setup_completed_event(&workspace_id, false, None),
         )
         .await;
+        // A home (on an orchestrator) and runners for the marked agents,
+        // after the reply: choosing them may wait on machines to connect.
+        if self.workspace_homes() || !pending_placements.is_empty() {
+            let services = self.clone();
+            let workspace_id = workspace_id.clone();
+            // caller-binding: allow — places the imported workspace on this daemon's machines
+            tokio::spawn(async move { services.place_imported_workspace(&workspace_id).await });
+        }
 
         Ok(serde_json::json!({
             "workspace": ws,

@@ -61,6 +61,7 @@ mod script_archive;
 mod secrets;
 mod setup_retry;
 mod sub_agents;
+mod transfer_import;
 
 const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 
