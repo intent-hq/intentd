@@ -369,7 +369,7 @@ async fn output(
     args: &Value,
 ) -> Result<Value, String> {
     let script_id = req_str(args, "scriptId").map_err(|_| "scriptId is required".to_string())?;
-    if args.get("remoteAgentId").is_some() {
+    if names_remote_agent(args) {
         return api
             .script_machine_run(ws.clone(), "output".into(), args.clone())
             .await
@@ -388,6 +388,11 @@ async fn output(
     Ok(machine_runs_pointer(api, ws, &script_id)
         .await
         .map_or(reply, Value::String))
+}
+
+/// Whether the call names a remote agent's machine run (`null` names none).
+fn names_remote_agent(args: &Value) -> bool {
+    args.get("remoteAgentId").is_some_and(|id| !id.is_null())
 }
 
 /// The backend's reply for a script with no output in its own run log.
@@ -422,10 +427,14 @@ async fn machine_runs_pointer(
         .collect();
     let (first, _) = runs.first()?;
     let listed: Vec<&str> = runs.iter().map(|(_, line)| line.as_str()).collect();
+    // JSON strings are valid JS string literals, whatever the ids contain.
+    let quote = |text: &str| Value::String(text.to_owned()).to_string();
     Some(format!(
         "No output yet on this backend. Remote agents ran this script on their machines: {}. \
-         Read one with ws.script.output(\"{script_id}\", maxLines, {{ remoteAgentId: \"{first}\" }}).",
-        listed.join("; ")
+         Read one with ws.script.output({}, maxLines, {{ remoteAgentId: {} }}).",
+        listed.join("; "),
+        quote(script_id),
+        quote(first),
     ))
 }
 
@@ -449,7 +458,7 @@ async fn status(
     args: &Value,
 ) -> Result<Value, String> {
     let script_id = req_str(args, "scriptId").map_err(|_| "scriptId is required".to_string())?;
-    if args.get("remoteAgentId").is_some() {
+    if names_remote_agent(args) {
         return api
             .script_machine_run(ws.clone(), "status".into(), args.clone())
             .await
