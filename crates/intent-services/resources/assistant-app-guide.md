@@ -238,7 +238,11 @@ library, and say it is a Labs feature. An agent can build a small web app in a w
 `ws.appLibrary.scaffold`) and install it with `ws.appLibrary.install` (agents cannot
 approve or open apps). The user
 approves each version (bundle hash) in the app library; any change to the app's files
-needs a new approval. Full-access (level 3) apps, which an intentd on Windows does not offer
+needs a new approval. Approved apps open from the Apps button at the bottom of a workspace's
+sidebar: a launcher with a search field and the apps. An app that is starting shows a
+loader; a running app shows a running mark and a Stop button that closes its window, and a
+click brings it forward. Apps also open from the app library, and on Intent OS from the Apps
+button in the top bar, which opens the same launcher. Older versions may differ. Full-access (level 3) apps, which an intentd on Windows does not offer
 yet, can ask for network requests, commands,
 folders and secrets. Each comes from a list in the app's manifest, the user can narrow or
 decline each one in the approval dialog, and intentd enforces only what the user granted.
@@ -252,6 +256,8 @@ keyring or shows a prompt: when the store is missing or locked (for example on a
 server), and on other computers, the values stay in memory and are lost when intentd
 restarts (the app library shows which). Each app has an audit log in the app library.
 Sources: packages/intentd/crates/intent-acp/src/intent_app_kit/mod.rs,
+packages/cloudlands-fe/src/features/intent-apps/launcher/IntentAppLauncherButton.svelte,
+packages/cloudlands-fe/src/features/intent-apps/main/app-launcher-request.ts,
 packages/intentd/crates/intent-services/src/app_ops/privileged.rs,
 packages/intentd/crates/intent-services/src/app_ops/scopes.rs,
 packages/intentd/crates/intent-services/src/app_ops/paths.rs,
@@ -616,8 +622,9 @@ Intent OS has no Notch dock: the dock stays off, and its switch in Settings and
 **Window → Show Intent Dock** are not shown (older versions may differ).
 On Intent OS a browser page's **⋮** menu and its tab's right-click menu show **Full
 screen** instead of **Open in external browser**: the page moves to a full-screen
-window of its own, and that window's header button moves it back. It needs **Browser
-pages in the main process** on (older versions may differ).
+window of its own, and that window's header button moves it back. **Browser pages in
+the main process** is on by default there; with it turned off, the page itself fills the
+screen and Escape exits (older versions may differ).
 
 <!-- Free OpenCode and npm runtimes: packages/cloudlands-fe/src/features/onboarding/utils/order-onboarding-providers.ts; packages/cloudlands-fe/src/features/onboarding/utils/resolve-onboarding-backup-provider.ts; packages/cloudlands-fe/src/features/onboarding/messages/{AgentGrid,ProviderCard}.svelte; packages/cloudlands-fe/src/store/renderer/seeders/provider-status-bridge-seeder.ts; packages/cloudlands-fe/src/shared/provider-visibility.ts; packages/intentd/crates/intent-services/src/{provider_cli_launch,installed_cli,provider_auth}.rs; packages/intentd/crates/intent-services/src/provider_models/parse.rs; packages/intentd/crates/intent-providers/src/config.rs. -->
 OpenCode, Claude Code, Codex and Grok need no install when Node.js

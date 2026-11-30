@@ -45,7 +45,7 @@ pub(crate) fn start(
         prewarm.prewarm_repository_metadata().await;
     }));
 
-    let api: Arc<dyn WorkspaceApi> = Arc::new(HeadCheckouts(services.clone()));
+    let api: Arc<dyn WorkspaceApi> = Arc::new(HeadCheckouts::new(services.clone()));
     let git_status_refresher = Arc::new(GitStatusRefresher::start_with_presence(
         bus.clone(),
         api.clone(),
@@ -105,12 +105,24 @@ const STOP_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
 /// created, opened or unarchived (its watches stop when its home moves to a
 /// machine), and reads as remote, so the git-status refresher does not scan
 /// head's copy whatever triggers a refresh.
-struct HeadCheckouts(Services);
+struct HeadCheckouts {
+    services: Services,
+    #[cfg(test)]
+    between_reads: Option<Arc<intentd_test_support::PausePoint>>,
+}
 
 impl HeadCheckouts {
+    fn new(services: Services) -> Self {
+        Self {
+            services,
+            #[cfg(test)]
+            between_reads: None,
+        }
+    }
+
     async fn homed_on_machine(&self, id: &WorkspaceId) -> Result<bool> {
         Ok(self
-            .0
+            .services
             .store()
             .get_workspace_home(id)
             .await?
@@ -125,7 +137,7 @@ fn on_machine(home: &intent_core::WorkspaceHome) -> bool {
 impl WorkspaceApi for HeadCheckouts {
     fn get_workspace(&self, id: WorkspaceId) -> BoxFuture<'_, Result<Workspace>> {
         Box::pin(async move {
-            let mut workspace = WorkspaceApi::get_workspace(&self.0, id.clone()).await?;
+            let mut workspace = WorkspaceApi::get_workspace(&self.services, id.clone()).await?;
             if self.homed_on_machine(&id).await? {
                 workspace.is_remote = true;
             }
@@ -150,12 +162,92 @@ impl WorkspaceApi for HeadCheckouts {
         filter: WorkspaceListFilter,
     ) -> BoxFuture<'_, Result<Vec<Workspace>>> {
         Box::pin(async move {
-            let homes = self.0.store().list_workspace_homes().await?;
-            let workspaces = WorkspaceApi::list_workspaces(&self.0, filter).await?;
+            // Workspaces before homes: a workspace homed after the homes
+            // read publishes a home change, which stops its watch.
+            let workspaces = WorkspaceApi::list_workspaces(&self.services, filter).await?;
+            #[cfg(test)]
+            if let Some(pause) = &self.between_reads {
+                pause.pause().await;
+            }
+            let homes = self.services.store().list_workspace_homes().await?;
             Ok(workspaces
                 .into_iter()
                 .filter(|workspace| !homes.get(&workspace.id).is_some_and(on_machine))
                 .collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use intent_core::{HomeId, HomeState, WorkspaceHome};
+    use intentd_test_support::PausePoint;
+
+    use super::*;
+
+    /// A workspace homed on a machine while head lists its checkouts at boot
+    /// is left out of the list: either the homes read sees the home, or the
+    /// home change it publishes reaches the registry after the list.
+    #[tokio::test]
+    async fn a_workspace_homed_between_the_list_reads_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = intent_store::Store::open(&dir.path().join("state.db"))
+            .await
+            .unwrap();
+        let services = Services::new(store);
+        let id = WorkspaceId("ws-homed".to_owned());
+        let now = intent_core::now_iso();
+        services
+            .store()
+            .insert_workspace(&Workspace {
+                id: id.clone(),
+                title: "homed".into(),
+                branch: "main".into(),
+                repository_path: Some(dir.path().to_string_lossy().into_owned()),
+                created_at: now.clone(),
+                updated_at: now,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let pause = PausePoint::new("between head's list reads");
+        let checkouts = HeadCheckouts {
+            services: services.clone(),
+            between_reads: Some(pause.clone()),
+        };
+        let mut list = intent_core::spawn_daemon(async move {
+            WorkspaceApi::list_workspaces(&checkouts, WorkspaceListFilter::ACTIVE).await
+        });
+        assert!(pause.reached(&mut list).await.is_none());
+        services
+            .store()
+            .set_workspace_home(
+                &id,
+                &WorkspaceHome {
+                    home_id: HomeId::from("home-homed"),
+                    node_id: Some("machine-1".to_owned()),
+                    cloud_machine_id: None,
+                    name: "machine".into(),
+                    state: HomeState::Attached,
+                    since: intent_core::now_iso(),
+                    last_backup_at: None,
+                    backup_warning: false,
+                    setup: None,
+                },
+            )
+            .await
+            .unwrap();
+        pause.release();
+
+        let listed = list.await.unwrap().unwrap();
+        assert!(
+            listed.iter().all(|workspace| workspace.id != id),
+            "head would watch its copy of a workspace homed on a machine: {:?}",
+            listed
+                .iter()
+                .map(|workspace| &workspace.id)
+                .collect::<Vec<_>>()
+        );
     }
 }
