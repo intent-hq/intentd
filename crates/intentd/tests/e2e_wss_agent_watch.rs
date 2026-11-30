@@ -24,11 +24,11 @@
 //!    live delivery path and the registration-time reconcile (re-arm on an
 //!    already-idle-but-waiting target) — and delivers exactly once when the
 //!    chain settles;
-//!  - monitoring-idle advisory: a child idling with only active hooks / PR
-//!    monitors delivers ONE advisory wake per waiting period that leaves the
-//!    ungrouped watch armed (`watchStillArmed: true`, `ws.agent.unwatch`
-//!    opt-out; intent-hq/intent#4254); the SAME watch stays silent for the
-//!    rest of the period and fires exactly once at the genuine completion.
+//!  - monitoring-idle advisory: a child idling while it monitors PRs delivers
+//!    ONE advisory wake per PR wait, plus one more for each PR monitor it adds,
+//!    and leaves the ungrouped watch armed (`watchStillArmed: true`,
+//!    `ws.agent.unwatch` opt-out; intent-hq/intent#4254); hook-only waits stay
+//!    silent; the SAME watch fires exactly once at the genuine completion.
 //!
 //! Gated on `node` + the mock script; skips cleanly otherwise.
 //!
@@ -2857,5 +2857,305 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)).count(),
         0,
         "no advisory wake for a hook-only wait: {rows:?}"
+    );
+}
+
+/// Rows of the watcher's conversation that are monitoring-idle advisories.
+async fn advisory_rows(rpc: &mut TlsWs, id: i64, ws_id: &str, agent_id: &str) -> Vec<String> {
+    wake_rows_serialized(rpc, id, ws_id, agent_id)
+        .await
+        .into_iter()
+        .filter(|r| r.contains("idle but still waiting on external monitoring"))
+        .collect()
+}
+
+/// Insert an active PR monitor on `acme/widgets#pr` owned by `agent`, as
+/// `ws.pr.monitor` would. A real registration needs a forge; the daemon's
+/// egress is dead, so its own polls of this row fail and never wake the owner.
+async fn seed_pr_monitor(
+    store: &intent_store::Store,
+    ws_id: &str,
+    agent: &str,
+    pr: i64,
+) -> intent_core::PrMonitorId {
+    let now = intent_core::now_iso();
+    let monitor = intent_core::PrMonitor {
+        monitor_id: intent_core::PrMonitorId::new(),
+        workspace_id: intent_core::WorkspaceId::from(ws_id),
+        agent_id: intent_core::AgentId::from(agent),
+        repo_owner: "acme".into(),
+        repo_name: "widgets".into(),
+        pr_number: pr,
+        state: intent_core::PrMonitorState::Active,
+        last_snapshot: None,
+        baseline_snapshot: None,
+        pending_changes: Vec::new(),
+        pending_since: None,
+        last_change_at: None,
+        last_polled_at: None,
+        last_error: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let target = intent_core::ReviewTarget {
+        repository: intent_core::RepositoryTarget {
+            provider: intent_core::RepositoryProvider::Github,
+            instance_base_url: "https://github.com".into(),
+            project_path: "acme/widgets".into(),
+        },
+        kind: intent_core::RepositoryResourceKind::PullRequest,
+        number: u64::try_from(pr).expect("pr number"),
+    };
+    assert!(
+        store
+            .insert_qualified_pr_monitor(
+                &monitor,
+                &target,
+                intent_store::MonitorTargetProvenance::LegacyGithubWriter,
+            )
+            .await
+            .expect("insert pr monitor"),
+        "pr monitor #{pr} inserted"
+    );
+    monitor.monitor_id
+}
+
+/// Send the child a poke and wait for the idle that ends its turn.
+async fn poke_child_until_idle(
+    setup: &mut Setup,
+    id: i64,
+    child: &str,
+    deadline: tokio::time::Instant,
+) -> Value {
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        id,
+        "agent.sendMessage",
+        json!({ "workspaceId": setup.ws_id, "agentId": child, "content": "WATCH9_POKE_GO" }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "poke send ok: {sent}");
+    await_idle_event(&mut setup.sub, child, deadline).await
+}
+
+/// PR-monitor waits over the real transport: a child that idles while it
+/// monitors a PR sends its watcher ONE advisory. Its later turns inside the
+/// same wait (pokes standing in for monitor wakes) and an on-demand monitor
+/// check that finds nothing stay silent. Adding a second PR monitor sends
+/// exactly one more advisory naming it; a monitor that ends while another
+/// remains stays silent; and the watch fires its genuine completion once
+/// when no monitor is left.
+#[tokio::test]
+async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
+    const WATCH_GO: &str = "WATCH9_WATCH_GO";
+    let Some(script) = gate("WSS PR-wait advisory E2E") else {
+        return;
+    };
+    let budget = Budget::start();
+
+    let watch_js = r"
+        const agents = await ws.agent.list(true);
+        const t = agents.find(a => a.name === 'PrChild');
+        if (!t) { return 'watched=missing'; }
+        try { const r = await ws.agent.watch(t.id); return 'watched=' + r.ok; }
+        catch (e) { return 'watched=rejected'; }
+    ";
+    let behavior = json!({
+        "rules": [
+            { "ifPromptContains": "[WORKSPACE EVENTS]", "response": "wake acknowledged" },
+            { "ifPromptContains": "WATCH9_POKE_GO", "response": "child poked" },
+            {
+                "ifPromptContains": WATCH_GO,
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": watch_js, "summary": "parent watches the child" }
+                },
+                "emitToolBlocks": true,
+                "response": "watch armed",
+            },
+        ],
+        "response": "ok",
+    })
+    .to_string();
+    let mut setup = boot_daemon(&script, &behavior, json!(["agent:*"]), budget).await;
+    let ws_id = setup.ws_id.clone();
+    let parent = create_agent(&mut setup.rpc, 10, &ws_id, "PrParent").await;
+    let child = create_agent(&mut setup.rpc, 11, &ws_id, "PrChild").await;
+    let db = setup._daemon.data_dir.path().join("intentd.db");
+    // live-store-write: allow — PR monitor rows need a forge no RPC can reach here; each write is one BEGIN IMMEDIATE insert or one autocommit update, so it waits instead of upgrading
+    let store = intent_store::Store::open(&db).await.expect("open store");
+    let pr42 = seed_pr_monitor(&store, &ws_id, &child, 42).await;
+
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        12,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": parent, "content": WATCH_GO }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "watch send ok: {sent}");
+    let mut req_id = 100i64;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "watched=true",
+        budget.step(60),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        1,
+        budget.step(30),
+    )
+    .await;
+
+    // First idle inside the PR wait: one advisory naming #42.
+    let idle = poke_child_until_idle(&mut setup, 20, &child, budget.step(60)).await;
+    assert!(
+        idle["data"]["waitingOnPrMonitors"].is_array(),
+        "child idle is stamped PR-monitor-waiting: {idle}"
+    );
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "idle but still waiting on external monitoring",
+        budget.step(60),
+    )
+    .await;
+    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
+        .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(rows.len(), 1, "one advisory for the PR wait: {rows:?}");
+    assert!(rows[0].contains("acme/widgets#42"), "names #42: {rows:?}");
+
+    // An on-demand monitor check runs against the dead forge and delivers
+    // nothing: no child turn, no parent wake.
+    let check = json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "prMonitor.flush",
+        "params": { "workspaceId": ws_id, "monitorId": pr42.as_str(), "check": true },
+    });
+    setup
+        .rpc
+        .send(Message::Text(check.to_string().into()))
+        .await
+        .expect("send flush");
+    let deadline = budget.step(45);
+    let flushed = loop {
+        let next = tokio::time::timeout_at(deadline, setup.rpc.next())
+            .await
+            .expect("flush reply");
+        if let Some(Ok(Message::Text(text))) = next {
+            let v: Value = serde_json::from_str(&text).expect("json frame");
+            if v["id"] == json!(30) {
+                break v;
+            }
+        }
+    };
+    assert!(
+        flushed.get("error").is_some() || flushed["result"]["flushed"] == false,
+        "the failed check delivers nothing: {flushed}"
+    );
+
+    // More child turns inside the same PR wait stay silent.
+    for i in 0..2 {
+        let idle = poke_child_until_idle(&mut setup, 40 + i, &child, budget.step(60)).await;
+        assert!(idle["data"]["waitingOnPrMonitors"].is_array(), "{idle}");
+    }
+    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
+        .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(rows.len(), 1, "turns inside the PR wait stay silent: {rows:?}");
+
+    // A second PR monitor: exactly one more advisory, naming #43.
+    let pr43 = seed_pr_monitor(&store, &ws_id, &child, 43).await;
+    poke_child_until_idle(&mut setup, 50, &child, budget.step(60)).await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "acme/widgets#43 (new)",
+        budget.step(60),
+    )
+    .await;
+    poke_child_until_idle(&mut setup, 51, &child, budget.step(60)).await;
+    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
+        .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(rows.len(), 2, "one advisory per new PR monitor: {rows:?}");
+    assert!(rows[1].contains("acme/widgets#43"), "names #43: {rows:?}");
+
+    // #42 ends while #43 stays: a smaller set is not news.
+    assert!(store
+        .update_pr_monitor_state(
+            &pr42,
+            intent_core::PrMonitorState::Completed,
+            &intent_core::now_iso()
+        )
+        .await
+        .expect("complete #42"));
+    poke_child_until_idle(&mut setup, 60, &child, budget.step(60)).await;
+    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
+        .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(rows.len(), 2, "a monitor ending sends no advisory: {rows:?}");
+
+    // No monitor left: the next idle is the genuine completion.
+    assert!(store
+        .update_pr_monitor_state(
+            &pr43,
+            intent_core::PrMonitorState::Completed,
+            &intent_core::now_iso()
+        )
+        .await
+        .expect("complete #43"));
+    poke_child_until_idle(&mut setup, 70, &child, budget.step(60)).await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "completed.",
+        budget.step(60),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        0,
+        budget.step(30),
+    )
+    .await;
+    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
+        .await;
+    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    assert_eq!(
+        rows.iter().filter(|r| r.contains("completed.")).count(),
+        1,
+        "exactly one genuine completion wake: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.contains("idle but still waiting on external monitoring"))
+            .count(),
+        2,
+        "two advisories in total: {rows:?}"
     );
 }

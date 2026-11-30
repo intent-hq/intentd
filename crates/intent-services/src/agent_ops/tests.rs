@@ -25848,6 +25848,237 @@ async fn pr_wait_keeps_advisory_period_for_grouped_watch() {
     );
 }
 
+/// A plain live `agent:idle` for `child`.
+async fn child_idles(svc: &Services, ws: &WorkspaceId, child: &AgentId) {
+    svc.handle_completion_event(&completion_event(
+        ws,
+        AGENT_IDLE,
+        child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+}
+
+async fn complete_pr_monitor(svc: &Services, monitor: &intent_core::PrMonitor) {
+    assert!(svc
+        .store()
+        .update_pr_monitor_state(
+            &monitor.monitor_id,
+            intent_core::PrMonitorState::Completed,
+            &now_iso(),
+        )
+        .await
+        .expect("complete monitor"));
+}
+
+/// The advisory set grows, never shrinks: within one PR wait a child that
+/// adds a PR monitor sends its watcher exactly one more advisory, which marks
+/// the new PR; a monitor that ends while another stays is not news.
+#[tokio::test]
+async fn pr_wait_readvises_when_the_child_adds_a_pr_monitor() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+
+    child_idles(&svc, &ws, &child).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "a new PR monitor sends one more advisory"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(text.contains("acme/widgets#43 (new)"), "marks the new PR: {text}");
+    assert!(
+        !text.contains("acme/widgets#42 (new)"),
+        "the PR already advised is not new: {text}"
+    );
+
+    child_idles(&svc, &ws, &child).await;
+    complete_pr_monitor(&svc, &first).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "repeat idles and a monitor ending stay silent"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// A child that swaps its only PR monitor for another between two idles
+/// never leaves the PR wait, but the new PR is still news.
+#[tokio::test]
+async fn pr_wait_readvises_when_the_child_replaces_its_pr_monitor() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+
+    complete_pr_monitor(&svc, &first).await;
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+    assert!(parent_messages_text(&svc, &parent)
+        .await
+        .contains("acme/widgets#43 (new)"));
+}
+
+/// The advised set is persisted: after the process-local mirror is lost
+/// (a restart), the same monitors stay silent and only a new one advises.
+#[tokio::test]
+async fn persisted_advised_pr_monitors_survive_process_local_loss() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        svc.store()
+            .get_advisory_wake_delivery(&parent, &child)
+            .await
+            .expect("marker read")
+            .expect("marker")
+            .advised_pr_monitor_ids,
+        Some(vec![first.monitor_id.0.clone()])
+    );
+
+    svc.clear_advisory_wake_periods_in_memory_for_child(&child);
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "the persisted set still covers #42"
+    );
+
+    svc.clear_advisory_wake_periods_in_memory_for_child(&child);
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+}
+
+/// A marker written before the advised set existed covers the monitors the
+/// child holds at its next idle: that idle records them silently, and only a
+/// later new monitor advises.
+#[tokio::test]
+async fn legacy_marker_without_advised_set_backfills_silently() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    sqlx::query(
+        "INSERT INTO advisory_wake_delivery (parent_agent_id, child_agent_id, delivered_at) \
+         VALUES (?, ?, ?)",
+    )
+    .bind(&parent.0)
+    .bind(&child.0)
+    .bind(now_iso())
+    .execute(svc.store().write_pool())
+    .await
+    .expect("seed legacy marker");
+
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        0,
+        "the legacy marker covers the wait in progress"
+    );
+    assert_eq!(
+        svc.store()
+            .get_advisory_wake_delivery(&parent, &child)
+            .await
+            .expect("marker read")
+            .expect("marker")
+            .advised_pr_monitor_ids,
+        Some(vec![first.monitor_id.0.clone()]),
+        "the idle backfills the current set"
+    );
+
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+}
+
+/// Grouped counterpart: an `after_all` watch also hears one more advisory
+/// when the child adds a PR monitor, and the group stays open.
+#[tokio::test]
+async fn grouped_watch_readvises_when_the_child_adds_a_pr_monitor() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    let gid = svc.get_or_create_delegation_group(&ws, &parent);
+    svc.enroll_child_in_group(&gid, &child);
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        Some(gid.clone()),
+    )
+    .expect("grouped watch");
+
+    child_idles(&svc, &ws, &child).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    seed_active_pr_monitor(&svc, &ws, &child, 43).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 2);
+    assert_eq!(
+        svc.find_watches_for_child(&child).len(),
+        1,
+        "the grouped watch stays armed for group settlement"
+    );
+}
+
 /// The advisory wake's metadata is machine-readable: `watchStillArmed: true`
 /// (advisories never consume watches — intent-hq/intent#4254),
 /// `childExternallyWaiting: true`, and the active hook/monitor lists.
@@ -27386,7 +27617,7 @@ async fn external_hook_cancel_settles_deferred_watch() {
     // Advisory already delivered this episode: the monitoring idle defers
     // silently (marker recorded, watch armed) — the backstop under test.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &[])
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -27502,7 +27733,7 @@ async fn owner_pr_unmonitor_settles_deferred_watch() {
     // Advisory already delivered this episode: the monitoring idle defers
     // silently (marker recorded, watch armed) — the backstop under test.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &[monitor.monitor_id.0.clone()])
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -44676,7 +44907,7 @@ async fn retire_settles_hook_deferred_watch_with_retired_notice() {
     // idle defers silently — interim-skip marker recorded, no wake, watch
     // armed (the retire backstop under test).
     svc.store()
-        .record_advisory_wake_delivery(&watcher, &target, &now_iso())
+        .record_advisory_wake_delivery(&watcher, &target, &now_iso(), &[])
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -44765,7 +44996,7 @@ async fn manual_archive_redelivers_script_monitor_completions_outside_the_fence(
     )
     .expect("register watch");
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &[])
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
@@ -44843,7 +45074,7 @@ async fn archive_keeps_deferred_watch_armed_until_the_childs_real_turn_ends(
     // idle defers silently — interim-skip marker recorded, no wake, watch
     // armed.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso())
+        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &monitor.iter().map(|m| m.monitor_id.0.clone()).collect::<Vec<_>>())
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(
