@@ -27747,6 +27747,55 @@ async fn new_event_subscription_in_same_wait_advises_again() {
     assert_eq!(svc.find_watches_for_child(&child).len(), 1);
 }
 
+/// A subscriber whose last subscription goes with a deleted workspace (a
+/// chief agent subscribed to another workspace) settles its deferred watch.
+#[tokio::test]
+async fn workspace_delete_sweep_settles_subscription_deferred_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    let other = WorkspaceId::from("ws-watched-elsewhere");
+    svc.register_event_subscription(
+        &other,
+        Some(child.clone()),
+        &["note:*".to_string()],
+        None,
+        None,
+    )
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1, "advisory");
+
+    assert_eq!(
+        svc.remove_event_subscriptions_for_workspace(&other).await,
+        1
+    );
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "the sweep settles the deferred watch"
+    );
+    assert!(parent_messages_text(&svc, &parent)
+        .await
+        .contains("completed"));
+    assert!(svc.find_watches_for_child(&child).is_empty());
+}
+
 /// The child's explicit report settles the watch even while it still holds
 /// subscriptions (monorepo#1945 report bypass); the subscription stays live.
 #[tokio::test]
@@ -29578,6 +29627,49 @@ async fn pre_publish_group_record_skips_agent_waiting_child() {
     assert!(
         group.completed_agent_ids.contains(&b),
         "child records once the waiting reason is gone"
+    );
+}
+
+/// Event-subscription deferral in the pre-publish group record: the worker
+/// records a grouped child's settlement before publishing its idle, so a
+/// child holding a live subscription must not be recorded there either; a
+/// reported idle still records.
+#[tokio::test]
+async fn pre_publish_group_record_skips_event_subscription_waiting_child() {
+    let (_t, svc, ws) = setup().await;
+    let p = create_agent(&svc, &ws, "P").await;
+    let b = create_agent(&svc, &ws, "B").await;
+    let gid = svc.get_or_create_delegation_group(&ws, &p);
+    svc.enroll_child_in_group(&gid, &b);
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        p.clone(),
+        "P".into(),
+        b.clone(),
+        Some(gid.clone()),
+    )
+    .expect("grouped watch P→B");
+    subscribe_child_to_notes(&svc, &ws, &b).await;
+
+    svc.record_group_completion_pre_publish(&ws, &b, &json!({ "agentId": b.0 }))
+        .await;
+    let group = svc.delegation_group_for_parent(&p).expect("group exists");
+    assert!(
+        group.completed_agent_ids.is_empty(),
+        "subscription-waiting child not recorded pre-publish"
+    );
+
+    svc.record_group_completion_pre_publish(
+        &ws,
+        &b,
+        &json!({ "agentId": b.0, "completionReport": "done" }),
+    )
+    .await;
+    let group = svc.delegation_group_for_parent(&p).expect("group exists");
+    assert!(
+        group.completed_agent_ids.contains(&b),
+        "a reported idle records despite the subscription"
     );
 }
 

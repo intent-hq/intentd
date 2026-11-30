@@ -304,6 +304,27 @@ impl Services {
                 workspace_id.0
             );
         }
+        // A live subscriber outside the deleted workspace (a chief agent)
+        // may just have lost its last subscription: settle a watch deferred
+        // on its subscription-waiting idle, as `remove_event_subscription`
+        // does.
+        let mut subscribers: Vec<AgentId> = Vec::new();
+        for entry in &removed {
+            if let Some(id) = &entry.record.subscriber_agent_id {
+                if !subscribers.contains(id) {
+                    subscribers.push(id.clone());
+                }
+            }
+        }
+        for subscriber in subscribers {
+            if self
+                .list_event_subscriptions_for_agent(&subscriber)
+                .is_empty()
+                && self.agent_is_live(&subscriber).await
+            {
+                Box::pin(self.redeliver_completion_after_queue_mutation(&subscriber)).await;
+            }
+        }
         removed.len()
     }
 
