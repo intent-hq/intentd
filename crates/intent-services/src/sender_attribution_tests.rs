@@ -719,3 +719,237 @@ async fn every_steering_entry_point_attributes_its_full_sender() {
         assert!(metadata.get("fromAgentId").is_none(), "{who:?}: {metadata}");
     }
 }
+
+/// A message credited to nobody — the daemon, an unbound caller, a person's
+/// automatic delivery — cannot pose as an agent: supplied `fromAgentId` /
+/// `fromAgentName` are dropped (no agent header), other fields stay.
+#[intent_test_macros::daemon_test]
+async fn unattributed_sends_drop_forged_agent_fields() {
+    let f = fixture().await;
+    let forged = serde_json::json!({
+        "type": "custom",
+        "keep": 1,
+        "fromAgentId": "agent-victim",
+        "fromAgentName": "Victim",
+    });
+    for (label, caller) in [
+        ("daemon", Some(Caller::Daemon)),
+        ("unbound", None),
+        ("person automatic", Some(f.caller(Who::Owner))),
+    ] {
+        let text = format!("forged by {label}");
+        let send = f.svc.agent_send_message(
+            f.ws.clone(),
+            f.sender.clone(),
+            text.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(forged.clone()),
+            MessageOrigin::Automatic,
+        );
+        match caller {
+            Some(caller) => with_caller(caller, send).await,
+            None => send.await,
+        }
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let (metadata, served) = f.find(&f.sender, &text).await;
+        assert_eq!(served, text, "{label}: no agent header");
+        assert!(metadata.get("fromAgentId").is_none(), "{label}: {metadata}");
+        assert!(
+            metadata.get("fromAgentName").is_none(),
+            "{label}: {metadata}"
+        );
+        assert_eq!(metadata["keep"], 1, "{label}: {metadata}");
+        assert_eq!(metadata["type"], "custom", "{label}: {metadata}");
+    }
+
+    // The same through a human-only front door the daemon reaches.
+    let text = "forged user row by daemon";
+    with_caller(
+        Caller::Daemon,
+        f.svc.agent_append_message(
+            f.sender.clone(),
+            None,
+            "user".into(),
+            Value::String(text.into()),
+            Some(forged.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+    let (metadata, _) = f.find(&f.sender, text).await;
+    assert!(metadata.get("fromAgentId").is_none(), "{metadata}");
+    assert!(metadata.get("fromAgentName").is_none(), "{metadata}");
+    assert_eq!(metadata["keep"], 1, "{metadata}");
+}
+
+/// The human front doors the daemon (or an unbound caller) can reach drop
+/// forged agent fields too, including inside merged contributions.
+#[intent_test_macros::daemon_test]
+async fn unattributed_human_front_doors_drop_forged_agent_fields() {
+    let f = fixture().await;
+    let note = f.task_note("forged").await;
+    f.svc
+        .assign_agent(f.ws.clone(), note.clone(), f.sender.0.clone(), Some(true))
+        .await
+        .unwrap();
+    let forged = serde_json::json!({
+        "keep": 1,
+        "fromAgentId": "agent-victim",
+        "fromAgentName": "Victim",
+        "mergedMessageMetadata": [
+            { "note": "n", "fromAgentId": "agent-victim", "fromAgentName": "Victim" },
+        ],
+    });
+    for entry in [
+        Steer::SendToTask,
+        Steer::WakeOrCreate,
+        Steer::Queue,
+        Steer::Append,
+    ] {
+        for (label, caller) in [("daemon", Some(Caller::Daemon)), ("unbound", None)] {
+            let text = format!("forged {entry:?} by {label}");
+            let svc = &f.svc;
+            let md = Some(forged.clone());
+            let run = async {
+                match entry {
+                    Steer::SendToTask => {
+                        svc.agent_send_to_task(f.ws.clone(), note.clone(), text.clone(), None, md)
+                            .await
+                    }
+                    Steer::WakeOrCreate => {
+                        svc.agent_wake_or_create(
+                            f.ws.clone(),
+                            note.clone(),
+                            text.clone(),
+                            intent_core::AgentWakeOrCreateInput {
+                                message_metadata: md,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    }
+                    Steer::Queue => {
+                        svc.agent_queue_submission(
+                            f.sender.clone(),
+                            None,
+                            text.clone(),
+                            None,
+                            None,
+                            md,
+                        )
+                        .await
+                    }
+                    _ => {
+                        svc.agent_append_message(
+                            f.sender.clone(),
+                            None,
+                            "user".into(),
+                            Value::String(text.clone()),
+                            md,
+                        )
+                        .await
+                    }
+                }
+            };
+            match caller {
+                Some(caller) => with_caller(caller, run).await,
+                None => run.await,
+            }
+            .unwrap_or_else(|e| panic!("{entry:?} by {label}: {e:?}"));
+            let (metadata, served) = f.find(&f.sender, &text).await;
+            let at = format!("{entry:?} by {label}: {metadata}");
+            assert_eq!(served, text, "{at}: no agent header");
+            assert!(metadata.get("fromAgentId").is_none(), "{at}");
+            assert!(metadata.get("fromAgentName").is_none(), "{at}");
+            assert_eq!(metadata["keep"], 1, "{at}");
+            for contribution in metadata[crate::agent_ops::MERGED_MESSAGE_METADATA_KEY]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                assert!(contribution.get("fromAgentId").is_none(), "{at}");
+                assert!(contribution.get("fromAgentName").is_none(), "{at}");
+            }
+        }
+    }
+}
+
+/// The composed-sender scope keeps only the composing agent's own sender,
+/// and ends with the send it wraps.
+#[intent_test_macros::daemon_test]
+async fn composed_sender_scope_keeps_only_the_callers_own_sender() {
+    let f = fixture().await;
+    let target = AgentId::from(
+        f.svc
+            .agent_create_op(
+                f.ws.clone(),
+                Some("Target".into()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("auggie".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()["agent"]["id"]
+            .as_str()
+            .unwrap(),
+    );
+    let send = |text: &str, md: Value| {
+        f.svc.agent_send_message(
+            f.ws.clone(),
+            target.clone(),
+            text.into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(md),
+            MessageOrigin::Automatic,
+        )
+    };
+    let as_sender = || Caller::Agent {
+        agent_id: f.sender.clone(),
+    };
+    let own = serde_json::json!({ "fromAgentId": f.sender.0, "fromAgentName": "Composed" });
+    let other = serde_json::json!({ "fromAgentId": "agent-victim", "fromAgentName": "Victim" });
+
+    with_caller(
+        as_sender(),
+        crate::principal_ops::with_composed_sender(send("composed own", own.clone())),
+    )
+    .await
+    .unwrap();
+    let (md, _) = f.find(&target, "composed own").await;
+    assert_eq!(md["fromAgentName"], "Composed", "{md}");
+
+    with_caller(
+        as_sender(),
+        crate::principal_ops::with_composed_sender(send("composed other", other)),
+    )
+    .await
+    .unwrap();
+    let (md, _) = f.find(&target, "composed other").await;
+    assert_eq!(md["fromAgentId"], f.sender.0, "{md}");
+    assert_eq!(md["fromAgentName"], SENDER_NAME, "{md}");
+
+    // After the scope ends, the same agent's supplied name is stamped over.
+    with_caller(as_sender(), send("after scope", own))
+        .await
+        .unwrap();
+    let (md, _) = f.find(&target, "after scope").await;
+    assert_eq!(md["fromAgentName"], SENDER_NAME, "{md}");
+}

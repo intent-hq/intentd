@@ -5240,16 +5240,21 @@ async fn app_agents_send_delivers_despite_target_pending_questions() {
         "real question row must set the marker"
     );
 
-    let result = svc
-        .app_agents_send_op(
+    // Bound as the chief agent, as the MCP binding runs it.
+    let result = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: chief.clone(),
+        },
+        svc.app_agents_send_op(
             chief_ws.clone(),
             chief.clone(),
             target.clone(),
             "Not parked behind the questions".into(),
             Some("normal".into()),
-        )
-        .await
-        .expect("Chief send");
+        ),
+    )
+    .await
+    .expect("Chief send");
     assert_eq!(result["queued"], false, "{result}");
     assert!(result.get("heldForQuestions").is_none(), "{result}");
     assert!(
@@ -17737,20 +17742,27 @@ async fn send_message_rejects_self_targeted_interrupt_before_runtime() {
     let (_t, svc, _manager, bus, ws) = setup_with_manager().await;
     let agent_id = create_agent(&svc, &ws, "SelfInterrupter").await;
     let mut sub = bus.subscribe(SubscriptionFilter::default());
-    let err = WorkspaceApi::agent_send_message(
-        &svc,
-        ws.clone(),
-        agent_id.clone(),
-        "note to self".into(),
-        None,
-        None,
-        None,
-        Some("interrupt".into()),
-        None,
-        None,
-        None,
-        Some(self_sender_metadata(&agent_id)),
-        MessageOrigin::Automatic,
+    // Sent as the agent itself: the sender fields are stamped from the
+    // caller, never taken from the daemon's or an unbound caller's metadata.
+    let err = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: agent_id.clone(),
+        },
+        WorkspaceApi::agent_send_message(
+            &svc,
+            ws.clone(),
+            agent_id.clone(),
+            "note to self".into(),
+            None,
+            None,
+            None,
+            Some("interrupt".into()),
+            None,
+            None,
+            None,
+            Some(self_sender_metadata(&agent_id)),
+            MessageOrigin::Automatic,
+        ),
     )
     .await
     .expect_err("self-targeted interrupt send must be rejected");
