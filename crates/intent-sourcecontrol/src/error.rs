@@ -124,6 +124,13 @@ impl Error {
     pub fn is_insufficient_scope(&self) -> bool {
         matches!(self, Self::Auth(message) if message.contains("insufficient_scope") || message.contains("requires a token with"))
     }
+
+    /// A repository create the forge refused because the owner already has a
+    /// repository with that name (GitHub `422` "name already exists").
+    #[must_use]
+    pub fn is_repo_name_taken(&self) -> bool {
+        matches!(self, Self::Conflict(message) if message.contains("name already exists"))
+    }
 }
 
 /// Result alias used throughout the crate.

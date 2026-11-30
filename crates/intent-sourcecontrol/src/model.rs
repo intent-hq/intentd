@@ -33,6 +33,34 @@ pub struct Repo {
     pub updated_at: Option<String>,
 }
 
+/// Kind of account a new repository can be created under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoOwnerKind {
+    User,
+    Organization,
+}
+
+/// An account a new repository can be created under (`github.repos.owners`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoOwner {
+    pub login: String,
+    pub kind: RepoOwnerKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+/// A repository to create (`github.repos.create`). The provider always
+/// initializes it with one README commit so it has its default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRepo {
+    pub owner: String,
+    pub name: String,
+    pub private: bool,
+    pub description: Option<String>,
+}
+
 /// A remote branch (`GET /repos/{owner}/{name}/branches` item).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

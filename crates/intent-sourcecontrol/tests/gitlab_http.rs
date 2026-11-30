@@ -2242,6 +2242,228 @@ fn checkout_callback_classifies_only_the_exact_read_picker_endpoints() {
             .checkout_project()
             .is_err()
     );
+    // Namespace discovery for project creation: reads only, one encoded path.
+    for path in ["namespaces", "namespaces/Team%2FSub", "namespaces/alice"] {
+        assert_eq!(
+            GitlabCredentialRequest::direct(&descriptor, path, false)
+                .checkout_project()
+                .unwrap(),
+            None
+        );
+        assert!(GitlabCredentialRequest::direct(&descriptor, path, true)
+            .checkout_project()
+            .is_err());
+    }
+    for path in ["namespaces/", "namespaces/Team/Sub", "namespaces/1/members"] {
+        assert!(GitlabCredentialRequest::direct(&descriptor, path, false)
+            .checkout_project()
+            .is_err());
+    }
+}
+
+/// Records each admitted request's checkout classification, as the checkout
+/// connection does before releasing a token.
+struct ClassifyingCredentials {
+    classified: Mutex<Vec<(String, bool, Option<Option<String>>)>>,
+}
+#[async_trait]
+impl GitlabRequestCredentials for ClassifyingCredentials {
+    async fn token_for(&self, _: &GitlabInstance) -> intent_sourcecontrol::Result<SecretString> {
+        Ok(SecretString::from("fixture-token".to_string()))
+    }
+    async fn token_for_request(
+        &self,
+        _: &GitlabInstance,
+        request: intent_sourcecontrol::gitlab::GitlabCredentialRequest<'_>,
+    ) -> intent_sourcecontrol::Result<SecretString> {
+        let classified = request.checkout_project().ok();
+        self.classified.lock().unwrap().push((
+            request.path.to_string(),
+            request.writing,
+            classified.clone(),
+        ));
+        if classified.is_none() {
+            return Err(Error::AdmissionRetired);
+        }
+        Ok(SecretString::from("fixture-token".to_string()))
+    }
+}
+
+fn classifying_provider(f: &Fixture) -> (GitLabSourceControl, Arc<ClassifyingCredentials>) {
+    let credentials = Arc::new(ClassifyingCredentials {
+        classified: Mutex::new(vec![]),
+    });
+    let provider = GitLabSourceControl::new(
+        GitlabDescriptor::with_loopback_endpoint(
+            GitlabInstance::parse(INSTANCE).unwrap(),
+            &f.endpoint,
+        )
+        .unwrap(),
+        credentials.clone(),
+    )
+    .unwrap();
+    (provider, credentials)
+}
+
+#[tokio::test]
+async fn namespaces_list_personal_first_and_keep_the_search() {
+    let f = Fixture::new(|_| {
+        reply(
+            200,
+            json!([
+                {"id":5,"kind":"group","full_path":"team","name":"Team","avatar_url":"uploads/team.png"},
+                {"id":2,"kind":"user","full_path":"alice","name":"Alice"},
+                {"id":9,"kind":"group","full_path":"team/sub","name":"Sub"},
+                {"id":11,"kind":"unknown","full_path":"x","name":"X"}
+            ]),
+        )
+    })
+    .await;
+    let (provider, credentials) = classifying_provider(&f);
+    let page = provider
+        .list_namespaces(Some("te"), PageParams::first(20))
+        .await
+        .unwrap();
+    let paths: Vec<_> = page.items.iter().map(|n| n.full_path.as_str()).collect();
+    assert_eq!(paths, ["alice", "team", "team/sub"]);
+    assert_eq!(
+        page.items[1].avatar_url.as_deref(),
+        Some("https://git.example:8443/forge/uploads/team.png")
+    );
+    assert!(page.next_cursor.is_none());
+    let requests = f.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.starts_with("/fixture/api/v4/namespaces?"));
+    assert!(requests[0].path.contains("search=te"));
+    assert_eq!(
+        credentials.classified.lock().unwrap()[0],
+        ("namespaces".into(), false, Some(None))
+    );
+}
+
+#[tokio::test]
+async fn create_project_resolves_the_namespace_and_posts_once_with_a_readme() {
+    let f = Fixture::new(|r| {
+        if r.method == "GET" {
+            return reply(200, json!({"id":42,"kind":"group","full_path":"Team/Sub"}));
+        }
+        reply(
+            201,
+            json!({"id":99,"path_with_namespace":"Team/Sub/new-app","web_url":format!("{INSTANCE}/Team/Sub/new-app"),"default_branch":"main"}),
+        )
+    })
+    .await;
+    let (provider, credentials) = classifying_provider(&f);
+    let repo = provider
+        .create_project(
+            "Team/Sub",
+            "new-app",
+            intent_sourcecontrol::gitlab::GitlabProjectVisibility::Private,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (repo.owner.as_str(), repo.name.as_str()),
+        ("Team/Sub", "new-app")
+    );
+    assert_eq!(repo.default_branch.as_deref(), Some("main"));
+    let requests = f.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/fixture/api/v4/namespaces/Team%2FSub");
+    assert_eq!(
+        (requests[1].method.as_str(), requests[1].path.as_str()),
+        ("POST", "/fixture/api/v4/projects")
+    );
+    assert_eq!(
+        requests[1].body,
+        json!({"namespace_id":42,"path":"new-app","name":"new-app","visibility":"private","initialize_with_readme":true})
+    );
+    // The checkout classifier admits exactly this write and nothing else.
+    let classified = credentials.classified.lock().unwrap().clone();
+    assert_eq!(classified[1], ("projects".into(), true, Some(None)));
+}
+
+#[tokio::test]
+async fn create_project_reports_a_taken_path_apart_from_other_rejections() {
+    for (body, taken) in [
+        (
+            json!({"message":{"path":["has already been taken"],"name":["has already been taken"]}}),
+            true,
+        ),
+        (json!({"message":{"name":["has already been taken"]}}), true),
+        (json!({"message":{"path":["is reserved"]}}), false),
+        (json!("not an object"), false),
+    ] {
+        let f = Fixture::new(move |r| {
+            if r.method == "GET" {
+                return reply(200, json!({"id":42,"kind":"group","full_path":"team"}));
+            }
+            reply(400, body.clone())
+        })
+        .await;
+        let (provider, _) = classifying_provider(&f);
+        let error = provider
+            .create_project(
+                "team",
+                "app",
+                intent_sourcecontrol::gitlab::GitlabProjectVisibility::Public,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+        assert_eq!(error.is_project_path_taken(), taken, "{error:?}");
+        assert_eq!(f.requests()[1].body["visibility"], "public");
+    }
+}
+
+#[tokio::test]
+async fn create_project_refuses_a_namespace_answered_for_another_path() {
+    let f = Fixture::new(|_| reply(200, json!({"id":42,"kind":"group","full_path":"other"}))).await;
+    let (provider, _) = classifying_provider(&f);
+    let error = provider
+        .create_project(
+            "team",
+            "app",
+            intent_sourcecontrol::gitlab::GitlabProjectVisibility::Private,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+    assert_eq!(
+        f.requests().len(),
+        1,
+        "no POST after a mismatched namespace"
+    );
+}
+
+#[tokio::test]
+async fn create_project_denied_namespace_is_a_resource_denial() {
+    let f = Fixture::new(|r| {
+        if r.method == "GET" {
+            return reply(200, json!({"id":42,"kind":"group","full_path":"team"}));
+        }
+        reply(403, json!({"message":"403 Forbidden"}))
+    })
+    .await;
+    let (provider, _) = classifying_provider(&f);
+    let error = provider
+        .create_project(
+            "team",
+            "app",
+            intent_sourcecontrol::gitlab::GitlabProjectVisibility::Private,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Provider(ProviderFailure {
+                kind: ProviderFailureKind::ResourceDenied,
+                status: Some(403)
+            })
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]

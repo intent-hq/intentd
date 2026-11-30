@@ -45,6 +45,10 @@ mod avatars;
 mod creation;
 mod discussions;
 mod observation;
+mod project_create;
+pub use project_create::{
+    GitlabNamespace, GitlabNamespaceKind, GitlabProjectVisibility, PROJECT_PATH_TAKEN,
+};
 mod search;
 
 const MAX_PAGES: u32 = 100;
@@ -126,10 +130,23 @@ impl GitlabCredentialRequest<'_> {
     /// Refuses other endpoints, malformed project paths and all writes.
     pub fn checkout_project(self) -> Result<Option<String>> {
         if self.writing {
-            return Err(Error::AdmissionRetired);
+            // The one admitted write: the provider-built project create.
+            return if self.path == "projects" && self.provenance.is_project_create() {
+                Ok(None)
+            } else {
+                Err(Error::AdmissionRetired)
+            };
         }
-        if self.path == "projects" {
+        if self.path == "projects" || self.path == "namespaces" {
             return Ok(None);
+        }
+        if let Some(namespace) = self.path.strip_prefix("namespaces/") {
+            // One encoded namespace path (`team%2Fsub`), never a sub-resource.
+            return if !namespace.is_empty() && !namespace.contains('/') {
+                Ok(None)
+            } else {
+                Err(Error::AdmissionRetired)
+            };
         }
         let rest = self
             .path

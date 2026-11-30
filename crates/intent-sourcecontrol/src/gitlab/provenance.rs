@@ -41,6 +41,8 @@ pub(super) enum RequestProvenance<'a> {
         branch: &'a str,
     },
     ReviewCreate(ConfirmedProject<'a>),
+    /// The pre-workspace `POST /projects`; evidence for no existing project.
+    ProjectCreate,
     Pipeline(ConfirmedPipeline<'a>),
 }
 
@@ -85,7 +87,7 @@ impl<'a> RequestProvenance<'a> {
     pub(super) fn allows(self, project: &str, path: &str, writing: bool) -> bool {
         match self {
             Self::Direct => within(path, &format!("projects/{}", encode(project))),
-            Self::Unconfirmed => false,
+            Self::Unconfirmed | Self::ProjectCreate => false,
             Self::Branch {
                 project: confirmed,
                 branch,
@@ -114,6 +116,12 @@ impl<'a> RequestProvenance<'a> {
                         )
             }
         }
+    }
+}
+
+impl RequestProvenance<'_> {
+    pub(super) fn is_project_create(self) -> bool {
+        matches!(self, Self::ProjectCreate)
     }
 }
 
