@@ -1160,7 +1160,11 @@ fn stable_help_lists_identity_only_in_the_users_order() {
             "2026-10-30",
             "signed-in",
             "opus",
-            "connected",
+            // A machine line's live state; the lookup's doc line names the
+            // state values, so the bare word may appear.
+            ", connected",
+            ", unreachable",
+            "needs an Intent update",
             "last seen",
             "d-gone",
         ] {
