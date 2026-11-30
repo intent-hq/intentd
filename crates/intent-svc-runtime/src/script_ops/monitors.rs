@@ -801,8 +801,7 @@ impl ScriptManager {
         launch: Launch,
     ) -> Result<PtyId> {
         if let Some(park) = &self.parks.before_spawn {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         // Dialed before the monitor lane: a home's spawn below then finds
         // its link up and holds the lane only for the open.

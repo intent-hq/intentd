@@ -9,15 +9,13 @@
 pub mod probe {
     use std::collections::HashMap;
     use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-    use tokio::sync::Notify;
 
-    /// One armed pause: the reader notifies `entered` once it has run its
-    /// first statement, then waits for `release`.
-    #[derive(Clone, Default)]
-    pub struct ReadPause {
-        pub entered: Arc<Notify>,
-        pub release: Arc<Notify>,
-    }
+    use intentd_test_support::PausePoint;
+
+    /// One armed pause: the reader pauses here once it has run its first
+    /// statement; the test waits with `reached` and lets it go with
+    /// `release`.
+    pub type ReadPause = Arc<PausePoint>;
 
     type Key = (String, &'static str);
 
@@ -27,7 +25,7 @@ pub mod probe {
     /// `tenant`'s next call; returns the pause to wait on and release.
     #[must_use]
     pub fn pause(tenant: &str, reader: &'static str) -> ReadPause {
-        let pause = ReadPause::default();
+        let pause = PausePoint::new(format!("{reader} read for {tenant}"));
         PAUSES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -42,8 +40,7 @@ pub mod probe {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(tenant.to_owned(), reader));
         if let Some(pause) = armed {
-            pause.entered.notify_one();
-            pause.release.notified().await;
+            pause.pause().await;
         }
     }
 }

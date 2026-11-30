@@ -136,8 +136,7 @@ impl ScriptManager {
             notified.await;
         }
         if let Some(park) = &self.parks.settlement_ready {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         let publication = self.locks.publication_lock(id);
         let _publishing = publication.lock().await;
@@ -167,8 +166,7 @@ impl ScriptManager {
         {
             Ok(true) => {
                 if let Some(park) = &self.parks.settlement_committed {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
                 let mut scripts = self.scripts.lock().unwrap();
                 if let Some(m) = scripts.get_mut(&key).filter(|m| m.generation == generation) {

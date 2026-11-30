@@ -90,16 +90,18 @@ async fn assert_deferred_before_delivery(
     timeout(intentd_test_support::test_timeout(Duration::from_secs(2)), async {
         tokio::select! {
             () = svc.redeliver_completion_after_queue_mutation(child) => {},
-            () = park.entered.notified() => panic!("pending notification admitted synthetic completion"),
+            () = park.wait_reached() => panic!("pending notification admitted synthetic completion"),
         }
-    }).await.expect("bounded completion admission");
+    })
+    .await
+    .expect("bounded completion admission");
     assert!(svc.has_interim_skipped_idle(child));
 }
 
 #[intent_test_macros::daemon_test]
 async fn pending_notification_preserves_marker_before_synthetic_delivery() {
     let (_tmp, svc, ws) = setup().await;
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion classify");
     let svc = svc.with_completion_classify_park(park.clone());
     let child = create_agent(&svc, &ws, "Child").await;
     pending_monitor(&svc, &ws, &child).await;
@@ -183,7 +185,7 @@ async fn wait_for_completion(svc: &Services, parent: &AgentId, child: &AgentId) 
 #[intent_test_macros::daemon_test]
 async fn pending_query_error_preserves_advisory_provenance_before_delivery() {
     let (_tmp, svc, ws) = setup().await;
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion classify");
     let svc = svc.with_completion_classify_park(park.clone());
     let child = create_agent(&svc, &ws, "Child").await;
     break_pending_query(&svc).await;
@@ -307,20 +309,15 @@ async fn pending_notification_settling_before_marker_is_retried() {
     let child = create_agent(&svc, &ws, "Child").await;
     let parent = watch_child(&svc, &ws, &child).await;
     let row = pending_monitor(&svc, &ws, &child).await;
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion classify");
     let parked = svc.clone().with_completion_classify_park(park.clone());
     let event = completion_event(&ws, AGENT_IDLE, &child, json!({"agentId":child.0}));
     let delivery = tokio::spawn(async move { parked.handle_completion_event(&event).await });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .unwrap();
+    park.wait_reached().await;
     assert!(!svc.has_interim_skipped_idle(&child));
     deliver_pending_notification(&svc, &row).await;
     assert_eq!(parent_message_count(&svc, &parent).await, 0);
-    park.release.notify_one();
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(2)),
         delivery,
@@ -329,13 +326,8 @@ async fn pending_notification_settling_before_marker_is_retried() {
     .unwrap()
     .unwrap();
     // The deferred retry observes settlement after the marker exists.
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(5)),
-        park.entered.notified(),
-    )
-    .await
-    .unwrap();
-    park.release.notify_one();
+    park.wait_reached().await;
+    park.release();
     wait_for_completion(&svc, &parent, &child).await;
     svc.shutdown_agent_deliveries().await;
 }
@@ -391,21 +383,28 @@ async fn pending_advisory_provenance_clears_when_notification_settles() {
         .finish_script_monitor_wake(&row.monitor_id, true)
         .await
         .unwrap();
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion classify");
     let svc = svc.with_completion_classify_park(park.clone());
     let delivery = svc.redeliver_completion_after_queue_mutation(&child);
     tokio::pin!(delivery);
-    timeout(intentd_test_support::test_timeout(Duration::from_secs(2)), async {
-        tokio::select! {
-            () = &mut delivery => panic!("owed advisory must enter delivery"),
-            () = park.entered.notified() => {},
-        }
-        park.release.notify_one();
-        tokio::select! {
-            () = &mut delivery => {},
-            () = park.entered.notified() => panic!("delivered advisory incorrectly re-entered delivery"),
-        }
-    }).await.expect("one bounded advisory delivery");
+    timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(2)),
+        async {
+            assert!(
+                park.reached(&mut delivery).await.is_none(),
+                "owed advisory must enter delivery"
+            );
+            park.release();
+            delivery.await;
+        },
+    )
+    .await
+    .expect("one bounded advisory delivery");
+    assert_eq!(
+        park.arrivals(),
+        1,
+        "delivered advisory incorrectly re-entered delivery"
+    );
     assert!(!svc.has_advisory_pending_interim_skip(&child));
     assert_eq!(parent_message_count(&svc, &parent).await, 1);
     assert_eq!(svc.find_watches_for_child(&child).len(), 1);

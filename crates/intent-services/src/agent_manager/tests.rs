@@ -14692,7 +14692,7 @@ async fn archived_wake_park_self_heals_when_unarchived_during_enqueue() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let bus = EventBus::new(store.clone());
-    let park = Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("wake archived");
     let services = Services::new_isolated(store)
         .with_event_bus(bus.clone())
         .with_wake_archived_park(park.clone());
@@ -14720,7 +14720,7 @@ async fn archived_wake_park_self_heals_when_unarchived_during_enqueue() {
                 .await
         })
     };
-    park.entered.notified().await;
+    park.wait_reached().await;
 
     // The unarchive lands inside the window: its drain kick sees no
     // ready-to-send work (the enqueue has not happened yet) and does
@@ -14735,7 +14735,7 @@ async fn archived_wake_park_self_heals_when_unarchived_during_enqueue() {
 
     // Release the enqueue; the post-enqueue re-check observes the workspace
     // no longer archived and kicks the drain itself.
-    park.release.notify_one();
+    park.release();
     let out = deliver
         .await
         .expect("join wake delivery")

@@ -12576,8 +12576,7 @@ mod change_event_parity {
     #[intent_test_macros::daemon_test]
     async fn archive_tail_fence_orders_unarchive_and_readd_behind_the_guest_drop() {
         use intent_core::{InviteErrorKind, MessageOrigin, WorkspaceApi, WorkspaceRole};
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("archive tail");
         let mut h = harness().await;
         h.services = h.services.clone().with_archive_tail_park(park.clone());
         let guest = seat_collaborator(&h, "guest").await;
@@ -12608,7 +12607,7 @@ mod change_event_parity {
             let ws = h.ws.clone();
             async move { svc.archive_workspace(ws, None).await }
         });
-        park.entered.notified().await;
+        park.wait_reached().await;
 
         // Inside the window: the sweep committed and the guest's stale
         // message is gone, but the fence is still held.
@@ -12647,7 +12646,7 @@ mod change_event_parity {
             "{refused:?}"
         );
 
-        park.release.notify_one();
+        park.release();
         unarchive
             .await
             .expect("unarchive task")
@@ -12757,8 +12756,7 @@ mod change_event_parity {
             InviteErrorKind, MessageOrigin, WorkspaceApi, WorkspaceRole, WorkspaceStatus,
             WorkspaceUpdate,
         };
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("archive predrop");
         let mut h = harness().await;
         h.services = h.services.clone().with_archive_predrop_park(park.clone());
         let guest = seat_collaborator(&h, "guest").await;
@@ -12789,7 +12787,7 @@ mod change_event_parity {
             let ws = h.ws.clone();
             async move { svc.archive_workspace(ws, None).await }
         });
-        park.entered.notified().await;
+        park.wait_reached().await;
 
         // Inside the window: committed, but the stale message is NOT dropped
         // yet and nothing has been announced.
@@ -12847,7 +12845,7 @@ mod change_event_parity {
             "{refused:?}"
         );
 
-        park.release.notify_one();
+        park.release();
         let updated = update
             .await
             .expect("update task")
@@ -12955,8 +12953,7 @@ mod change_event_parity {
         use intent_core::{
             InviteErrorKind, MessageOrigin, WorkspaceApi, WorkspaceStatus, WorkspaceUpdate,
         };
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("archive predrop");
         let mut h = harness().await;
         h.services = h.services.clone().with_archive_predrop_park(park.clone());
         let guest = seat_collaborator(&h, "guest").await;
@@ -12986,7 +12983,7 @@ mod change_event_parity {
             let ws = h.ws.clone();
             async move { svc.archive_workspace(ws, None).await }
         });
-        park.entered.notified().await;
+        park.wait_reached().await;
 
         // Inside the window: the stale full-row write and a card-only
         // update both complete without the fence and leave the row archived.
@@ -13031,7 +13028,7 @@ mod change_event_parity {
         );
         assert_eq!(h.services.queue_snapshot(&agent_id).len(), 1);
 
-        park.release.notify_one();
+        park.release();
         let archived = archive
             .await
             .expect("archive task")
@@ -13946,8 +13943,7 @@ mod change_event_parity {
     #[intent_test_macros::daemon_test]
     async fn mark_seen_race_preserves_concurrent_row_mutation() {
         use intent_core::{WorkspaceApi, WorkspaceAttention};
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("attention");
         let h = harness_with_attention_park(Some(park.clone())).await;
         // Seed attention via the store (the armed park would hold the
         // service-path raise too).
@@ -13959,12 +13955,7 @@ mod change_event_parity {
         let services = h.services.clone();
         let ws_id = h.ws.clone();
         let task = intent_core::spawn_daemon(async move { services.mark_seen(ws_id).await });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("mark_seen reaches the attention write window");
+        park.wait_reached().await;
 
         // Concurrent mutation while mark_seen sits parked before its write.
         let mut concurrent = h.store.get_workspace(&h.ws).await.expect("load");
@@ -13974,7 +13965,7 @@ mod change_event_parity {
             .update_workspace(&concurrent)
             .await
             .expect("concurrent write");
-        park.release.notify_one();
+        park.release();
 
         let seen = task.await.expect("join").expect("mark_seen");
         assert_eq!(seen.attention, WorkspaceAttention::None);
@@ -13995,8 +13986,7 @@ mod change_event_parity {
     #[intent_test_macros::daemon_test]
     async fn dismiss_attention_race_preserves_concurrent_row_mutation() {
         use intent_core::{WorkspaceApi, WorkspaceAttention};
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("attention");
         let h = harness_with_attention_park(Some(park.clone())).await;
         let mut seeded = h.store.get_workspace(&h.ws).await.expect("load");
         seeded.attention = WorkspaceAttention::ReviewRequired;
@@ -14007,12 +13997,7 @@ mod change_event_parity {
         let ws_id = h.ws.clone();
         let task =
             intent_core::spawn_daemon(async move { services.dismiss_attention(ws_id).await });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("dismiss_attention reaches the attention write window");
+        park.wait_reached().await;
 
         let mut concurrent = h.store.get_workspace(&h.ws).await.expect("load");
         concurrent.title = "renamed while parked".to_string();
@@ -14021,7 +14006,7 @@ mod change_event_parity {
             .update_workspace(&concurrent)
             .await
             .expect("concurrent write");
-        park.release.notify_one();
+        park.release();
 
         let dismissed = task.await.expect("join").expect("dismiss");
         assert_eq!(dismissed.attention, WorkspaceAttention::None);
@@ -14044,8 +14029,7 @@ mod change_event_parity {
     #[tokio::test]
     async fn raise_attention_race_preserves_concurrent_title_change() {
         use intent_core::WorkspaceAttention;
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("attention");
         let h = harness_with_attention_park(Some(park.clone())).await;
 
         let services = h.services.clone();
@@ -14055,12 +14039,7 @@ mod change_event_parity {
                 .raise_attention(&ws_id, WorkspaceAttention::Unread)
                 .await
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("raise_attention reaches the attention write window");
+        park.wait_reached().await;
 
         let mut concurrent = h.store.get_workspace(&h.ws).await.expect("load");
         concurrent.title = "renamed while parked".to_string();
@@ -14069,7 +14048,7 @@ mod change_event_parity {
             .update_workspace(&concurrent)
             .await
             .expect("concurrent write");
-        park.release.notify_one();
+        park.release();
 
         task.await.expect("join").expect("raise");
         let reloaded = h.store.get_workspace(&h.ws).await.expect("reload");
@@ -16609,7 +16588,7 @@ mod change_event_parity {
     /// (the writer's own `todo` redirect is refused by the terminal guard).
     #[intent_test_macros::daemon_test]
     async fn linked_line_write_serializes_with_concurrent_completion() {
-        let park = std::sync::Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("task update");
         let h = harness_with_task_update_park(park.clone()).await;
         insert_task_note(&h, T1, TaskStatus::InProgress).await;
         // Versioned write so a snapshot exists at the writer's read rev: the
@@ -16663,12 +16642,7 @@ mod change_event_parity {
                     .await
             })
         };
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("task.update parks before its parent write");
+        park.wait_reached().await;
 
         // Another caller completes the task inside the window. The task note
         // write lands, but its materialization waits on the parent's lane.
@@ -16703,7 +16677,7 @@ mod change_event_parity {
             "the completion's line rewrite queues behind the parked writer's lane"
         );
 
-        park.release.notify_one();
+        park.release();
         let r = tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(2)),
             writer,
@@ -22166,7 +22140,7 @@ pub(crate) mod pr {
     /// `max_age` — folds the record whole.
     #[intent_test_macros::daemon_test]
     async fn pulls_get_hit_on_a_concurrent_fill_projects_nothing_but_the_queue_signal() {
-        let park = Arc::new(crate::CompletionClassifyPark::default());
+        let park = crate::CompletionClassifyPark::new("park");
         let forge = Arc::new(StubForge {
             merged_linked: true,
             ..Default::default()
@@ -22192,12 +22166,7 @@ pub(crate) mod pr {
             let svc = svc.clone();
             async move { svc.github_pulls_get("o".into(), "r".into(), 42).await }
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(std::time::Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("pulls.get reaches the miss→fetch window");
+        park.wait_reached().await;
         assert!(forge.seen_get_pr.lock().unwrap().is_empty());
 
         // The concurrent fill (another on-demand reader or a sweep) stores
@@ -22213,7 +22182,7 @@ pub(crate) mod pr {
         .await
         .expect("concurrent fill");
         assert_eq!(*forge.seen_get_pr.lock().unwrap(), vec![42]);
-        park.release.notify_one();
+        park.release();
 
         let v = parked.await.expect("join").expect("pulls.get");
         assert_eq!(v["pull"]["number"], 42);
@@ -22245,7 +22214,7 @@ pub(crate) mod pr {
         // Aged past max_age, the next read fetches — and that one folds the
         // record whole. (The still-armed park is released ahead of the read.)
         svc.backdate_pr_cache(std::time::Duration::from_secs(61));
-        park.release.notify_one();
+        park.release();
         svc.github_pulls_get("o".into(), "r".into(), 42)
             .await
             .expect("pulls.get after expiry");
@@ -22610,7 +22579,7 @@ pub(crate) mod pr {
     #[intent_test_macros::daemon_test]
     async fn hit_projection_lands_on_a_same_head_refresh_committed_mid_window() {
         let (_t, _root, svc, ws_id) = cached_hover_setup(queue_signal_forge(true), None).await;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("fold hit");
         let svc = svc.with_fold_hit_park(park.clone());
         assert_eq!(
             seed_display_status(&svc, &ws_id).await,
@@ -22620,7 +22589,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut ws = svc.store().get_workspace(&ws_id).await.unwrap();
             let mut fresher = ws.pull_requests.as_ref().unwrap()[0].clone();
             fresher.title = "renamed by the sweep".into();
@@ -22630,7 +22599,7 @@ pub(crate) mod pr {
             ws.pull_requests = Some(vec![fresher.clone(), other.clone()]);
             ws.active_pull_request = Some(fresher.clone());
             svc.store().update_workspace_pr_linkage(&ws).await.unwrap();
-            park.release.notify_one();
+            park.release();
             (fresher, other)
         };
         let (outcome, (fresher, other)) = tokio::join!(fold, refresh);
@@ -22671,7 +22640,7 @@ pub(crate) mod pr {
     #[intent_test_macros::daemon_test]
     async fn hit_projection_writes_nothing_when_the_head_moved_mid_window() {
         let (_t, _root, svc, ws_id) = cached_hover_setup(queue_signal_forge(true), None).await;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("fold hit");
         let svc = svc.with_fold_hit_park(park.clone());
         assert_eq!(
             seed_display_status(&svc, &ws_id).await,
@@ -22681,7 +22650,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut ws = svc.store().get_workspace(&ws_id).await.unwrap();
             let mut moved = ws.pull_requests.as_ref().unwrap()[0].clone();
             moved.head_sha = Some("moved-past-the-cached-head".into());
@@ -22690,7 +22659,7 @@ pub(crate) mod pr {
             ws.active_pull_request = Some(moved);
             ws.updated_at = "2099-01-01T00:00:00Z".into();
             svc.store().update_workspace_pr_linkage(&ws).await.unwrap();
-            park.release.notify_one();
+            park.release();
             ws
         };
         let (outcome, refreshed) = tokio::join!(fold, refresh);
@@ -22732,7 +22701,7 @@ pub(crate) mod pr {
             "",
         )]);
         svc.store().upsert_workspace_git_root(&root).await.unwrap();
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("fold hit");
         let svc = svc.with_fold_hit_park(park.clone());
         assert_eq!(
             seed_display_status(&svc, &ws_id).await,
@@ -22752,7 +22721,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut root = svc
                 .store()
                 .list_workspace_git_roots(&ws_id)
@@ -22769,7 +22738,7 @@ pub(crate) mod pr {
                 .update_workspace_git_root_pr(&root)
                 .await
                 .unwrap();
-            park.release.notify_one();
+            park.release();
             (fresher, other)
         };
         let (outcome, (fresher, other)) = tokio::join!(fold, refresh);
@@ -22805,7 +22774,7 @@ pub(crate) mod pr {
         let (repo, pr) = (RepoRef::new("o", "r"), sample_pr());
         let fold = svc.fold_served_pr(&repo, &pr, Some(true), false);
         let refresh = async {
-            park.entered.notified().await;
+            park.wait_reached().await;
             let mut root = svc
                 .store()
                 .list_workspace_git_roots(&ws_id)
@@ -22821,7 +22790,7 @@ pub(crate) mod pr {
                 .update_workspace_git_root_pr(&root)
                 .await
                 .unwrap();
-            park.release.notify_one();
+            park.release();
             root
         };
         let (outcome, refreshed) = tokio::join!(fold, refresh);
@@ -45242,8 +45211,7 @@ mod derived_workspace_unread {
     /// believe the workspace is caught up while the derivation reads unread.
     #[intent_test_macros::daemon_test]
     async fn settle_race_new_message_in_gap_never_clears() {
-        use std::sync::Arc;
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let park = crate::runtime_config::SupervisePark::new("park");
         let h = harness_with_park(Some(park.clone())).await;
         let last_a = seed_session(&h, "agent-a", &["user", "assistant"]).await;
         // Stored flag raised as the turn-end gate would have left it (seeded
@@ -45260,17 +45228,12 @@ mod derived_workspace_unread {
                 .agent_mark_seen_op(ws_id, AgentId::from("agent-a"), last_a)
                 .await
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("settle reaches the attention write window");
+        park.wait_reached().await;
 
         // New unread session lands while the settle sits parked between its
         // probe (which saw "all seen") and its write.
         seed_session(&h, "agent-b", &["user", "assistant"]).await;
-        park.release.notify_one();
+        park.release();
 
         task.await.expect("join").expect("mark seen");
         // The atomic clear re-checked the derivation inside the write and
@@ -45474,9 +45437,8 @@ mod derived_workspace_unread {
     /// released into the attention-write park.
     #[intent_test_macros::daemon_test]
     async fn agent_retire_concurrent_unread_sessions_settle_exactly_once() {
-        use std::sync::Arc;
-        let entry = Arc::new(crate::runtime_config::SupervisePark::default());
-        let park = Arc::new(crate::runtime_config::SupervisePark::default());
+        let entry = crate::runtime_config::SupervisePark::new("entry");
+        let park = crate::runtime_config::SupervisePark::new("park");
         let h = harness_with_parks(Some(park.clone()), Some(entry.clone())).await;
         seed_session(&h, "agent-a", &["user", "assistant"]).await;
         seed_session(&h, "agent-b", &["user", "assistant"]).await;
@@ -45501,27 +45463,17 @@ mod derived_workspace_unread {
         // entry: neither has probed yet, so neither can early-return on the
         // other's still-pending write.
         for _ in 0..2 {
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(10)),
-                entry.entered.notified(),
-            )
-            .await
-            .expect("retire reaches the settle entry");
+            entry.wait_reached().await;
         }
-        entry.release.notify_one();
-        entry.release.notify_one();
+        entry.release();
+        entry.release();
         // Both probes now see every session retired, so both settles reach
         // the attention-write window: neither has cleared yet.
         for _ in 0..2 {
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(10)),
-                park.entered.notified(),
-            )
-            .await
-            .expect("settle reaches the attention write window");
+            park.wait_reached().await;
         }
-        park.release.notify_one();
-        park.release.notify_one();
+        park.release();
+        park.release();
         for task in tasks {
             let res = task.await.expect("join").expect("retire");
             assert_eq!(res["success"], true);

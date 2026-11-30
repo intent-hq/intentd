@@ -967,7 +967,7 @@ async fn auto_retire_with_a_huge_window_is_a_no_op() {
 #[intent_test_macros::daemon_test]
 async fn auto_retire_op_does_not_stop_scripts_of_a_workspace_unarchived_while_waiting() {
     let f = fixture().await;
-    let park = std::sync::Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("script workspace closed");
     let svc = f
         .svc
         .clone()
@@ -1004,13 +1004,9 @@ async fn auto_retire_op_does_not_stop_scripts_of_a_workspace_unarchived_while_wa
     .expect("join")
     .expect("no error");
     assert!(out.is_none(), "no longer due: {out:?}");
-    assert!(
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_millis(100)),
-            park.entered.notified(),
-        )
-        .await
-        .is_err(),
+    assert_eq!(
+        park.arrivals(),
+        0,
         "scripts must not be closed for a workspace that is no longer due"
     );
     let row = f.store.get_workspace(&ws.id).await.unwrap();
@@ -1026,7 +1022,7 @@ async fn auto_retire_op_does_not_stop_scripts_of_a_workspace_unarchived_while_wa
 #[intent_test_macros::daemon_test]
 async fn manual_retire_does_not_stop_scripts_of_a_workspace_unarchived_while_waiting() {
     let f = fixture().await;
-    let park = std::sync::Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("script workspace closed");
     let svc = f
         .svc
         .clone()
@@ -1060,13 +1056,9 @@ async fn manual_retire_does_not_stop_scripts_of_a_workspace_unarchived_while_wai
     .expect("join")
     .unwrap_err();
     assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
-    assert!(
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_millis(100)),
-            park.entered.notified(),
-        )
-        .await
-        .is_err(),
+    assert_eq!(
+        park.arrivals(),
+        0,
         "scripts must not be closed for a workspace that was unarchived"
     );
     let row = f.store.get_workspace(&ws.id).await.unwrap();

@@ -3224,12 +3224,7 @@ async fn old_answer_cannot_clear_newer_pending_marker() {
                 .await
         })
     };
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("old answer reached clear window");
+    park.point.wait_reached().await;
 
     let newer = services
         .agent_append_message_op(
@@ -3241,7 +3236,7 @@ async fn old_answer_cannot_clear_newer_pending_marker() {
         .await
         .expect("append question B");
     let newer_id = newer["message"]["id"].as_str().unwrap().to_string();
-    park.release.notify_waiters();
+    park.point.release();
     answering
         .await
         .unwrap()
@@ -3277,12 +3272,7 @@ async fn older_question_completion_cannot_overwrite_newer_marker() {
                 .await
         })
     };
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("older question reached marker window");
+    park.point.wait_reached().await;
 
     let newer = services
         .agent_append_message_op(
@@ -3294,7 +3284,7 @@ async fn older_question_completion_cannot_overwrite_newer_marker() {
         .await
         .expect("append newer question");
     let newer_id = newer["message"]["id"].as_str().unwrap().to_string();
-    park.release.notify_waiters();
+    park.point.release();
     older
         .await
         .unwrap()
@@ -3330,12 +3320,7 @@ async fn delayed_question_set_cannot_resurrect_answered_marker() {
                 .await
         })
     };
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("question reached the pre-lock marker window");
+    park.point.wait_reached().await;
 
     let question = bus
         .store()
@@ -3365,7 +3350,7 @@ async fn delayed_question_set_cannot_resurrect_answered_marker() {
         None
     );
 
-    park.release.notify_waiters();
+    park.point.release();
     let asked = asking
         .await
         .expect("question task joins")

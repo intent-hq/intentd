@@ -15,16 +15,14 @@ async fn purged_scripts_are_not_reseeded_by_an_inflight_first_list() {
             .execute(h.services.store().write_pool())
             .await
             .unwrap();
-        let park = Arc::new(SupervisePark::default());
+        let park = script_park("bootstrap persist");
         let mut mgr = h.services.script_manager();
         mgr.parks.bootstrap_persist = Some(park.clone());
         let listing = {
             let ws = h.ws.clone();
             intent_core::spawn_daemon(async move { mgr.list(&ws).await })
         };
-        tokio::time::timeout(LIVENESS, park.entered.notified())
-            .await
-            .expect("first list reached persistence after observing no scripts");
+        park.wait_reached().await;
         let id = create_simple(&h, "custom", "true", ScriptMode::Command).await;
         if remove_custom {
             h.services
@@ -32,7 +30,7 @@ async fn purged_scripts_are_not_reseeded_by_an_inflight_first_list() {
                 .await
                 .unwrap();
         }
-        park.release.notify_one();
+        park.release();
         let listed = tokio::time::timeout(LIVENESS, listing)
             .await
             .unwrap()
@@ -219,18 +217,16 @@ async fn concurrent_list_never_sees_a_partial_bootstrap() {
         .execute(h.services.store().write_pool())
         .await
         .unwrap();
-    let park = Arc::new(SupervisePark::default());
+    let park = script_park("bootstrap registered");
     let mut mgr = h.services.script_manager();
     mgr.parks.bootstrap_registered = Some(park.clone());
     let bootstrapping = {
         let ws = h.ws.clone();
         intent_core::spawn_daemon(async move { mgr.list(&ws).await })
     };
-    tokio::time::timeout(LIVENESS, park.entered.notified())
-        .await
-        .expect("bootstrap published its first script");
+    park.wait_reached().await;
     let concurrent = tokio::time::timeout(LIVENESS, h.services.script_list(h.ws.clone())).await;
-    park.release.notify_one();
+    park.release();
     let bootstrapped = tokio::time::timeout(LIVENESS, bootstrapping)
         .await
         .unwrap()

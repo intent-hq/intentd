@@ -9931,8 +9931,7 @@ impl AgentManager {
         #[cfg(test)]
         if options.reject_on_shutdown {
             if let Some(park) = &self.services.interrupted_resume_park {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
         }
         let session_status = session.status;

@@ -11,7 +11,6 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::{
@@ -115,7 +114,7 @@ async fn the_last_pin_delta_in_seq_order_is_the_committed_pin_across_processes()
             .expect("seed a hello'd client");
     }
 
-    let park = Arc::new(CompletionClassifyPark::default());
+    let park = CompletionClassifyPark::new("browser pin");
     let a = process(store_a.clone()).with_browser_pin_park_for_test(park.clone());
     let b = process(store_b.clone());
 
@@ -126,19 +125,14 @@ async fn the_last_pin_delta_in_seq_order_is_the_committed_pin_across_processes()
                 .await
         })
     });
-    tokio::time::timeout(
-        test_timeout(Duration::from_secs(30)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("A reaches the window before its delta is published");
+    park.wait_reached().await;
     with_caller(
         Caller::Daemon,
         b.set_workspace_browser_client(ws.clone(), None),
     )
     .await
     .expect("B clears the pin inside A's window");
-    park.release.notify_one();
+    park.release();
     let pinned_a = tokio::time::timeout(test_timeout(Duration::from_secs(30)), pin_a)
         .await
         .expect("A finishes")

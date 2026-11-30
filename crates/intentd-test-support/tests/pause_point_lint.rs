@@ -10,18 +10,25 @@
 //! `intentd_test_support::PausePoint` bounds every wait by `test_timeout` and
 //! reports the operation's error when it ends before the pause point.
 //!
-//! This source-scanning test fails, naming `file:line`, for a `struct` in
-//! test code (see `source_lint::test_code_files`) that looks like a
-//! hand-rolled pause point and is neither marked nor grandfathered:
+//! This source-scanning test fails, naming `file:line`, for a `struct` that
+//! looks like a hand-rolled pause point and is neither marked nor
+//! grandfathered:
 //!
-//! - **Name:** a CamelCase word of its name is one of [`PAUSE_WORDS`]
-//!   (`Gate`, `Pause`, `Park`, `Hold`, `Latch`, `Checkpoint`, …): `Gate`,
-//!   `WritePause`, `ParkLease`. Adjectives (`GatedSecrets`, `PausedStore`)
-//!   name the fake that owns one, not the pause point, and do not count.
-//! - **Shape:** its named fields include one of [`ENTERED_FIELDS`] and one of
-//!   [`RELEASE_FIELDS`] (`entered` + `release`), whatever it is called.
+//! - **Name** (test code only, see `source_lint::test_code_files`; items
+//!   gated on `cfg(any(test, feature = "test-hooks"))` count): a CamelCase
+//!   word of its name is one of [`PAUSE_WORDS`] (`Gate`, `Pause`, `Park`,
+//!   `Hold`, `Latch`, `Checkpoint`, …): `Gate`, `WritePause`, `ParkLease`.
+//!   Adjectives (`GatedSecrets`, `PausedStore`) name the fake that owns one,
+//!   not the pause point, and do not count.
+//! - **Shape** (anywhere, production code too): its named fields include one
+//!   of [`ENTERED_FIELDS`] and one of [`RELEASE_FIELDS`] (`entered` +
+//!   `release`), whatever it is called. Outside test code both fields must
+//!   also hold a signal type ([`SIGNAL_TYPES`]: `Notify`, a channel end, …). Test seams built into the library
+//!   (`SupervisePark`, `CompletionClassifyPark`) used to be ungated, so a
+//!   test-code-only scan never saw their unbounded waits.
 //!
-//! Fix: hold a `PausePoint` instead (`pause.pause().await` /
+//! Fix: hold a `PausePoint` instead (outside test code, gate the seam on
+//! `cfg(any(test, feature = "test-hooks"))` first) (`pause.pause().await` /
 //! `pause_blocking()` in the fake, `pause.reached(&mut op).await` and
 //! `pause.release()` in the test). A struct that only looks like one opts
 //! out with a standalone `// pause-point: allow — <reason>` on the line above
@@ -67,6 +74,23 @@ const ENTERED_FIELDS: &[&str] = &[
 const RELEASE_FIELDS: &[&str] = &[
     "release", "released", "resume", "proceed", "unblock", "unpark", "go",
 ];
+/// Type words that make a field a signal. Outside test code a pause-point
+/// shape counts only when its fields hold one, so plain data such as
+/// `started: Instant` + `released: bool` is not reported.
+const SIGNAL_TYPES: &[&str] = &[
+    "Notify",
+    "Semaphore",
+    "Barrier",
+    "Condvar",
+    "Sender",
+    "Receiver",
+    "UnboundedSender",
+    "UnboundedReceiver",
+    "oneshot",
+    "mpsc",
+    "watch",
+    "broadcast",
+];
 /// Channel-end and signal suffixes stripped from a field name before it is
 /// matched (`entered_tx`, `release_rx`, `started_signal`).
 const FIELD_SUFFIXES: &[&str] = &[
@@ -84,6 +108,8 @@ struct Hit {
     line: usize,
     name: String,
     malformed: bool,
+    /// Outside test code: a seam compiled into production.
+    production: bool,
 }
 
 /// CamelCase words of `name`, each in `Title` case. An acronym run is one
@@ -149,24 +175,28 @@ fn struct_end(tokens: &[Token], at: usize) -> usize {
     tokens.len() - 1
 }
 
-/// Named fields of the `{ … }` body opening at token `open`.
-fn field_names(tokens: &[Token], open: usize) -> Vec<String> {
+/// Named fields of the `{ … }` body opening at token `open`, each with
+/// whether its type names one of [`SIGNAL_TYPES`].
+fn fields(tokens: &[Token], open: usize) -> Vec<(String, bool)> {
     let depth = tokens[open].depth + 1;
-    let mut out = Vec::new();
+    let closes = |t: &Token| t.is("}") && t.depth + 1 == depth;
+    let mut out: Vec<(String, bool)> = Vec::new();
     let mut i = open + 1;
-    while i < tokens.len() && !(tokens[i].is("}") && tokens[i].depth + 1 == depth) {
-        if tokens[i].depth == depth
-            && tokens[i].is_ident()
-            && tokens.get(i + 1).is_some_and(|t| t.is(":"))
-        {
-            out.push(tokens[i].text.clone());
+    while i < tokens.len() && !closes(&tokens[i]) {
+        let t = &tokens[i];
+        if t.depth == depth && t.is_ident() && tokens.get(i + 1).is_some_and(|n| n.is(":")) {
+            out.push((t.text.clone(), false));
+        } else if let Some(last) = out.last_mut() {
+            last.1 |= SIGNAL_TYPES.contains(&t.text.as_str());
         }
         i += 1;
     }
     out
 }
 
-fn why(tokens: &[Token], at: usize) -> Option<String> {
+/// Why the `struct` at `at` is a pause point; outside test code
+/// (`in_test` false) only its shape counts.
+fn why(tokens: &[Token], at: usize, in_test: bool) -> Option<String> {
     let name = &tokens[at + 1].text;
     // A fake that holds the shared helper is the migration, not a hand-rolled
     // pause point (`struct WritePause { pause: Arc<PausePoint> }`).
@@ -176,9 +206,10 @@ fn why(tokens: &[Token], at: usize) -> Option<String> {
     {
         return None;
     }
-    if camel_words(name)
-        .iter()
-        .any(|w| PAUSE_WORDS.contains(&w.as_str()))
+    if in_test
+        && camel_words(name)
+            .iter()
+            .any(|w| PAUSE_WORDS.contains(&w.as_str()))
     {
         return Some(name.clone());
     }
@@ -187,8 +218,12 @@ fn why(tokens: &[Token], at: usize) -> Option<String> {
         .position(|t| t.is("{") || t.is(";") || t.is("("))
         .map(|p| at + 2 + p)
         .filter(|p| tokens[*p].is("{"))?;
-    let fields = field_names(tokens, open);
-    let has = |set: &[&str]| fields.iter().any(|f| set.contains(&field_stem(f)));
+    let fields = fields(tokens, open);
+    let has = |set: &[&str]| {
+        fields
+            .iter()
+            .any(|(f, signal)| set.contains(&field_stem(f)) && (in_test || *signal))
+    };
     (has(ENTERED_FIELDS) && has(RELEASE_FIELDS)).then(|| name.clone())
 }
 
@@ -204,13 +239,11 @@ fn scan_source(src: &str, whole: bool) -> Vec<Hit> {
     let tokens = tokenize(&text.chars);
     let mut out = Vec::new();
     for (at, token) in tokens.iter().enumerate() {
-        if !token.is("struct")
-            || !tokens.get(at + 1).is_some_and(Token::is_ident)
-            || !text.in_test(token.start)
-        {
+        if !token.is("struct") || !tokens.get(at + 1).is_some_and(Token::is_ident) {
             continue;
         }
-        let Some(name) = why(&tokens, at) else {
+        let in_test = text.in_test(token.start);
+        let Some(name) = why(&tokens, at, in_test) else {
             continue;
         };
         let consulted = [
@@ -224,6 +257,7 @@ fn scan_source(src: &str, whole: bool) -> Vec<Hit> {
             line: token.line,
             name,
             malformed: consulted.contains(&Marker::Malformed),
+            production: !in_test,
         });
     }
     out
@@ -264,7 +298,13 @@ fn report(found: &BTreeMap<String, Vec<Hit>>, baseline: &BTreeMap<String, usize>
                     "{path}: {count} hand-rolled pause point(s), {allowed}:"
                 ));
                 for hit in hits {
-                    out.push(format!("  {path}:{}: struct {}", hit.line, hit.name));
+                    let gate = if hit.production {
+                        " (compiled into production: gate it on \
+                         `cfg(any(test, feature = \"test-hooks\"))`)"
+                    } else {
+                        ""
+                    };
+                    out.push(format!("  {path}:{}: struct {}{gate}", hit.line, hit.name));
                 }
                 out.push(
                     "  fix: hold an `intentd_test_support::PausePoint` instead — the fake calls \
@@ -295,6 +335,8 @@ fn test_pause_points_use_the_bounded_helper() {
     let root = workspace_root();
     let baseline = read_count_baselines(&root, BASELINE_DIR, "hand-rolled pause points")
         .unwrap_or_else(|e| panic!("{e}"));
+    // Every source file: test code by name or shape, production code by
+    // shape (`scan_source`).
     let found: BTreeMap<String, Vec<Hit>> = test_code_files(&root)
         .into_iter()
         // Blanking only removes text, so a file without `struct` has no hit;
@@ -419,15 +461,75 @@ fn acronym_runs_split_into_words() {
 }
 
 #[test]
-fn only_test_code_is_scanned() {
+fn names_count_only_in_test_code() {
     let src = "\
-pub struct Gate { entered: u8, release: u8 }
+pub struct Gate { state: u8 }
+pub struct AdmissionHold;
 #[cfg(test)]
 mod tests {
-    struct Pause { entered: u8, release: u8 }
+    struct Pause;
 }
 ";
-    assert_eq!(names(src, false), vec![(4, "Pause".into())]);
+    assert_eq!(names(src, false), vec![(5, "Pause".into())]);
+}
+
+#[test]
+fn an_ungated_seam_in_production_code_is_flagged_by_shape() {
+    let src = "\
+/// Test seam: signal `entered`, await `release`.
+#[derive(Default)]
+pub struct SupervisePark {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+pub(crate) struct PendingMarkerMutationPark {
+    target: String,
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+pub struct Rendezvous { started_tx: Option<oneshot::Sender<()>>, go: Arc<Semaphore> }
+pub struct Timing { started: Instant, released: bool }
+pub struct Half { entered: Notify, release: bool }
+";
+    let hits = scan_source(src, false);
+    let found: Vec<_> = hits
+        .iter()
+        .map(|h| (h.line, h.name.as_str(), h.production))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (3, "SupervisePark", true),
+            (7, "PendingMarkerMutationPark", true),
+            (12, "Rendezvous", true)
+        ]
+    );
+}
+
+#[test]
+fn a_test_hooks_gated_seam_is_test_code() {
+    let src = "\
+#[cfg(any(test, feature = \"test-hooks\"))]
+pub struct SupervisePark {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+#[cfg(any(test, feature = \"test-hooks\"))]
+pub struct LeaseGate;
+#[cfg(any(test, feature = \"test-hooks\"))]
+pub type CompletionClassifyPark = intentd_test_support::PausePoint;
+#[cfg(not(any(test, feature = \"test-hooks\")))]
+pub enum SupervisePark {}
+";
+    let hits = scan_source(src, false);
+    let found: Vec<_> = hits
+        .iter()
+        .map(|h| (h.line, h.name.as_str(), h.production))
+        .collect();
+    assert_eq!(
+        found,
+        vec![(2, "SupervisePark", false), (7, "LeaseGate", false)]
+    );
 }
 
 #[test]
@@ -460,6 +562,7 @@ fn report_follows_the_ratchet() {
         line,
         name: "Gate".into(),
         malformed: false,
+        production: false,
     };
     let path = "crates/x/tests/a.rs".to_string();
     let mut found = BTreeMap::new();

@@ -223,14 +223,10 @@ async fn wait_parked<T: std::fmt::Debug>(
     park: &intent_services::lifecycle_fence::LifecyclePark,
     run: &mut tokio::task::JoinHandle<T>,
 ) {
-    tokio::time::timeout(test_timeout(Duration::from_secs(60)), async {
-        tokio::select! {
-            () = park.entered.notified() => {}
-            ended = run => panic!("the operation ended before its parked step: {ended:?}"),
-        }
-    })
-    .await
-    .expect("the operation reaches its parked step");
+    assert!(
+        park.reached(run).await.is_none(),
+        "the operation is held at its parked step"
+    );
 }
 
 /// The stalled operation's result once released; it must end on its own
@@ -288,7 +284,7 @@ async fn a_deletion_that_lost_its_lease_writes_nothing_and_another_process_finis
     .expect("the lapsed lease is free")
     .unwrap();
 
-    park.release.notify_one();
+    park.release();
     let late = finish(stale).await;
     assert!(is_lease_lost(&late), "the stale delete stops: {late:?}");
     store_b
@@ -355,7 +351,7 @@ async fn a_retire_that_lost_its_lease_writes_nothing_and_another_process_finishe
         .expect("the lapsed lease is free")
         .unwrap();
 
-        park.release.notify_one();
+        park.release();
         let late = finish(stale).await;
         assert!(
             is_lease_lost(&late),
@@ -412,7 +408,7 @@ async fn an_archive_that_lost_its_lease_writes_nothing_and_another_process_finis
     .expect("the lapsed lease is free")
     .unwrap();
 
-    park.release.notify_one();
+    park.release();
     let late = finish(stale).await;
     assert!(is_lease_lost(&late), "the stale archive stops: {late:?}");
     let row = store_b.get_workspace(&ws).await.unwrap();
@@ -492,7 +488,7 @@ async fn a_retire_retry_never_sweeps_an_agent_restored_meanwhile() {
     .await
     .expect("the restore waits for the retry's hold");
 
-    park.release.notify_one();
+    park.release();
     let retried = finish(retry).await.expect("the retry");
     assert_eq!(retried["alreadyRetired"], true, "{retried}");
     let restored = finish(restore).await.expect("the restore");

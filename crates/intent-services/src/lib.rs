@@ -461,14 +461,8 @@ pub fn is_stale_in_flight_status(status: intent_core::AgentStatus) -> bool {
 /// intent-hq/monorepo#1468 follow-up): `deliver_completion_to_watches` parks
 /// between the `agent_waiting` probe and `mark_interim_skipped_idle` so a
 /// test can land a concurrent watch removal deterministically inside that
-/// window. Same shape as [`runtime_config::SupervisePark`].
-#[derive(Default)]
-pub struct CompletionClassifyPark {
-    /// Signaled by the parked delivery on entering the window.
-    pub entered: tokio::sync::Notify,
-    /// Held by the parked delivery inside the window until the test releases it.
-    pub release: tokio::sync::Notify,
-}
+/// window. The bounded [`runtime_config::SupervisePark`] seam.
+pub type CompletionClassifyPark = runtime_config::SupervisePark;
 
 /// Test seams inside the identity transition: each parks the step right
 /// before its store write, after the service's own checks, so a test can
@@ -590,18 +584,17 @@ impl Drop for CompletionPassGuard<'_> {
 pub(crate) struct PendingMarkerMutationPark {
     target: String,
     claimed: std::sync::atomic::AtomicBool,
-    pub(crate) entered: tokio::sync::Notify,
-    pub(crate) release: tokio::sync::Notify,
+    pub(crate) point: Arc<runtime_config::SupervisePark>,
 }
 
 impl PendingMarkerMutationPark {
     #[cfg(test)]
     pub(crate) fn new(target: impl Into<String>) -> Self {
+        let target = target.into();
         Self {
-            target: target.into(),
+            point: runtime_config::SupervisePark::new(format!("pending marker {target}")),
+            target,
             claimed: std::sync::atomic::AtomicBool::new(false),
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
         }
     }
 }
@@ -3626,8 +3619,7 @@ impl Services {
             return;
         }
         if let Some(park) = &self.task_update_projection_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -3678,16 +3670,14 @@ impl Services {
         {
             return;
         }
-        park.entered.notify_waiters();
-        park.release.notified().await;
+        park.point.pause().await;
     }
 
     /// Park immediately before the scoped attention write when the test seam
     /// is armed (no-op in production wiring).
     async fn park_attention_write(&self) {
         if let Some(park) = &self.attention_write_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -3695,8 +3685,7 @@ impl Services {
     /// (no-op in production wiring).
     async fn park_unread_settle_entry(&self) {
         if let Some(park) = &self.unread_settle_entry_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -3704,8 +3693,7 @@ impl Services {
     /// is armed (no-op in production wiring).
     async fn park_fold_hit(&self) {
         if let Some(park) = &self.fold_hit_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
     }
 
@@ -9130,8 +9118,7 @@ impl Services {
             // window is deterministic.
             if let Some(park) = &self.completion_flip_take_park {
                 if !taken.is_empty() {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
             }
             taken
@@ -10144,8 +10131,7 @@ impl Services {
         // concurrent watch removal between the `agent_waiting` probe above
         // and the marker write below.
         if let Some(park) = &self.completion_classify_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         // monorepo#1280/#1281: record the interim skip up front — even when
         // no ungrouped watch matches — so a later queue retraction/edit that
@@ -10852,8 +10838,7 @@ impl Services {
             // concurrent delivery pass for the same child while this one
             // holds the claim.
             if let Some(park) = &self.completion_claim_park {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             // A claim lost before the send (renewals failed past its TTL,
             // so another holder may have it) delivers nothing here.
@@ -11700,8 +11685,7 @@ impl Services {
         // Test seam: park after the idempotency probe, right before the
         // wake is written, so a test can let the delivery claim lapse there.
         if let Some(park) = self.delivery_guards.send_park.get() {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         if let Some(manager) = self.agent_manager() {
             // Boxed: the send is a large future, awaited deep inside the
@@ -26151,8 +26135,7 @@ impl WorkspaceApi for Services {
             }
             #[cfg(any(test, feature = "test-hooks"))]
             if let Some(park) = &self.browser_pin_park {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             // Migrate to the pin in effect now: another process's setter may
             // have replaced this one since it committed.
@@ -33566,8 +33549,7 @@ impl WorkspaceApi for Services {
             let mut rows = self.store.list_interrupted_agents().await?;
             #[cfg(test)]
             if let Some(park) = &self.interrupted_list_park {
-                park.entered.notify_one();
-                park.release.notified().await;
+                park.pause().await;
             }
             rows.retain(|ia| !reserved.contains(&ia.agent_id));
             // Cross-workspace surface: a collaborator sees only member workspaces.
@@ -41195,15 +41177,13 @@ impl Services {
                 // a waiting unarchive proceeds only once the drops and the
                 // removal deltas are done.
                 if let Some(park) = &this.archive_predrop_park {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
                 fence
                     .guard_writes(this.publish_archived_guest_deltas(&id, &guest_sweep))
                     .await;
                 if let Some(park) = &this.archive_tail_park {
-                    park.entered.notify_one();
-                    park.release.notified().await;
+                    park.pause().await;
                 }
                 drop(fence);
                 // The script-monitor cancel's completion redelivery, now

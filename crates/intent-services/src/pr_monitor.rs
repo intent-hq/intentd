@@ -2586,8 +2586,7 @@ impl Services {
         // Test seam: park in the miss→fetch window so a test can land a
         // concurrent fill before the shared path's authoritative lookup.
         if let Some(park) = &self.pr_read_park {
-            park.entered.notify_one();
-            park.release.notified().await;
+            park.pause().await;
         }
         read_pr_via_with_fetched(
             sc.as_ref(),
@@ -12290,7 +12289,7 @@ mod tests {
     /// preflight miss would have reported a fetch that never happened.
     #[tokio::test]
     async fn serve_pr_reports_a_hit_when_a_concurrent_fill_lands_in_the_miss_window() {
-        let park = Arc::new(crate::CompletionClassifyPark::default());
+        let park = crate::CompletionClassifyPark::new("pr read");
         let (_db, _root, svc, forge, _ws, _owner) = setup().await;
         let svc = svc
             .with_pr_cache_max_age_seconds(60)
@@ -12302,12 +12301,7 @@ mod tests {
             let repo = repo.clone();
             async move { svc.serve_pr(&repo, 42).await }
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            park.entered.notified(),
-        )
-        .await
-        .expect("serve_pr reaches the miss→fetch window");
+        park.wait_reached().await;
         assert_eq!(forge.fetches(), 0, "parked before its own fetch");
 
         // The concurrent fill: another reader stores #42 while the first
@@ -12324,7 +12318,7 @@ mod tests {
         .await
         .expect("concurrent fill");
         assert_eq!(forge.fetches(), 1);
-        park.release.notify_one();
+        park.release();
 
         let (entry, fetched) = parked.await.expect("join").expect("serve_pr");
         assert!(!fetched, "the authoritative lookup hit the concurrent fill");

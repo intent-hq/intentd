@@ -14948,7 +14948,7 @@ async fn queue_mutations_recheck_ownership_against_the_entry_at_mutation_time() 
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("queue mutation gate");
     let svc = Services::new_isolated(store)
         .with_settings_registry(test_registry_with_default_provider(&tmp))
         .with_queue_mutation_gate_park(Arc::clone(&park));
@@ -15005,18 +15005,13 @@ async fn queue_mutations_recheck_ownership_against_the_entry_at_mutation_time() 
                 }
             }))
         };
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(10)),
-            park.entered.notified(),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{op}: the guest op never reached the mutation window"));
+        park.wait_reached().await;
 
         // The owner's send loses its slot (or its persist fails): the entry
         // is restored at the front of the live queue and leaves the overlay.
         svc.requeue_front(&id, popped);
         drop(draining);
-        park.release.notify_one();
+        park.release();
 
         let result = timeout(
             intentd_test_support::test_timeout(Duration::from_secs(10)),
@@ -27684,7 +27679,7 @@ async fn unwatch_in_classify_mark_window_still_settles_watcher() {
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion classify");
     let svc = Services::new_isolated(store).with_completion_classify_park(park.clone());
     let a = create_agent(&svc, &ws, "A").await;
     let b = create_agent(&svc, &ws, "B").await;
@@ -27702,12 +27697,7 @@ async fn unwatch_in_classify_mark_window_still_settles_watcher() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("delivery parked in the classify→mark window");
+    park.wait_reached().await;
 
     // Concurrent unwatch inside the window: removes B's last outgoing watch;
     // its backstop redelivery no-ops (no marker exists yet).
@@ -27723,14 +27713,9 @@ async fn unwatch_in_classify_mark_window_still_settles_watcher() {
     // Release the delivery: it marks the interim skip, defers on the stale
     // snapshot, then the tail re-probe observes the emptied watch set and
     // hands off to the redelivery — whose synthetic pass parks once more.
-    park.release.notify_one();
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("synthetic redelivery pass parked");
-    park.release.notify_one();
+    park.release();
+    park.wait_reached().await;
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         delivery,
@@ -27763,7 +27748,7 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion claim");
     let svc = Services::new_isolated(store).with_completion_claim_park(park.clone());
     let a = create_agent(&svc, &ws, "A").await;
     let b = create_agent(&svc, &ws, "B").await;
@@ -27777,12 +27762,7 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("first pass parked in the claim→send window");
+    park.wait_reached().await;
 
     // Second pass for the same completion inside the window: the watch is
     // claimed, so it must neither wake A nor retire the watch.
@@ -27804,7 +27784,7 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
         "concurrent pass leaves the claimed watch armed"
     );
 
-    park.release.notify_one();
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         first,
@@ -27831,13 +27811,8 @@ async fn concurrent_completion_passes_deliver_one_terminal_wake() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("re-armed delivery claims the new watch");
-    park.release.notify_one();
+    park.wait_reached().await;
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         second,
@@ -27961,8 +27936,8 @@ async fn concurrent_completion_passes_share_flipped_triggers_across_parents() {
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
     store.insert_workspace(&workspace(&ws)).await.expect("ws");
-    let park = Arc::new(crate::CompletionClassifyPark::default());
-    let flip_park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion claim");
+    let flip_park = crate::CompletionClassifyPark::new("completion claim");
     let svc = Services::new_isolated(store)
         .with_completion_claim_park(park.clone())
         .with_completion_flip_take_park(flip_park.clone());
@@ -27991,12 +27966,7 @@ async fn concurrent_completion_passes_share_flipped_triggers_across_parents() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("first pass parked on its claimed watch");
+    park.wait_reached().await;
     // Pass 2 skips the claimed watch, claims the other one, and parks too:
     // the snapshot is now split between the two passes.
     let second = tokio::spawn({
@@ -28004,32 +27974,22 @@ async fn concurrent_completion_passes_share_flipped_triggers_across_parents() {
         let event = completion_event(&ws, AGENT_IDLE, &b, json!({ "agentId": b.0 }));
         async move { svc.handle_completion_event(&event).await }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("second pass parked on the other claimed watch");
+    park.wait_reached().await;
 
     // Release pass 1 alone: it consumes the child's flips from the store and
     // parks before publishing them.
-    park.release.notify_one();
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        flip_park.entered.notified(),
-    )
-    .await
-    .expect("first pass parked between its flip take and the publish");
+    park.release();
+    flip_park.wait_reached().await;
     // Release pass 2 while pass 1 holds that window: it reaches the flip
     // take with the store already drained and must await pass 1's result
     // rather than take (and stamp) an empty set.
-    park.release.notify_one();
+    park.release();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !second.is_finished(),
         "second pass must not settle its wake before the flips are published"
     );
-    flip_park.release.notify_one();
+    flip_park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         first,
@@ -38033,17 +37993,12 @@ async fn assert_suspend_claim_shutdown(reset: bool) {
     if let Some(manager) = &manager {
         svc.attach_agent_manager(manager);
     }
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("interrupted resume");
     svc.interrupted_resume_park = Some(park.clone());
     let owner = svc.clone();
     let caller =
         intent_core::spawn_daemon(async move { owner.resume_suspend_interrupted_agents().await });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(5)),
-        park.entered.notified(),
-    )
-    .await
-    .unwrap();
+    park.wait_reached().await;
     assert!(
         svc.store
             .get_interrupted_agent(&aid)
@@ -38072,7 +38027,7 @@ async fn assert_suspend_claim_shutdown(reset: bool) {
     )
     .await
     .unwrap();
-    park.release.notify_one();
+    park.release();
     if pending {
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
@@ -49917,20 +49872,15 @@ async fn startup_resume_listing_never_exposes_a_stale_successful_candidate() {
         .await
         .unwrap();
     let reservations = svc.prepare_startup_resume().await.unwrap();
-    let park = Arc::new(crate::runtime_config::SupervisePark::default());
+    let park = crate::runtime_config::SupervisePark::new("interrupted list");
     let mut listing = svc.clone();
     listing.interrupted_list_park = Some(park.clone());
     let (result, ()) = tokio::join!(listing.agent_list_interrupted(), async {
-        timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(5)),
-            park.entered.notified(),
-        )
-        .await
-        .unwrap();
+        park.wait_reached().await;
         svc.resume_startup_candidate(&reservations, &id)
             .await
             .unwrap();
-        park.release.notify_one();
+        park.release();
     });
     let result = result.unwrap();
     assert_eq!(
@@ -50433,7 +50383,7 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
             .unwrap();
     }
     wait_for_persisted_watches(&svc, 2).await;
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("completion claim");
     let restarted = Services::new_isolated(Store::open(&tmp.path).await.unwrap())
         .with_completion_claim_park(park.clone());
     let recovery = restarted.prepare_startup_completion_recovery().await;
@@ -50446,12 +50396,7 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
                 .await;
         }
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(5)),
-        park.entered.notified(),
-    )
-    .await
-    .expect("recovery claimed first wake");
+    park.wait_reached().await;
     // Live completion racing deferred boot delivery yields to its existing claim.
     restarted
         .handle_completion_event(&completion_event(
@@ -50463,7 +50408,7 @@ async fn completion_startup_stop_drains_claimed_wake_and_skips_next_child() {
         .await;
     stop.send(true).unwrap();
     assert!(!worker.is_finished(), "an admitted wake must drain");
-    park.release.notify_one();
+    park.release();
     timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         worker,
@@ -50694,7 +50639,7 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
     let (_tmp, svc, ws) = setup().await;
     let bus = EventBus::new(svc.store.clone());
     let mut svc = svc.with_event_bus(bus.clone());
-    let park = Arc::new(crate::CompletionClassifyPark::default());
+    let park = crate::CompletionClassifyPark::new("interrupted resume");
     if inside_send {
         svc.interrupted_resume_park = Some(park.clone());
     }
@@ -50741,12 +50686,7 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
     let resume = intent_core::spawn_daemon(async move {
         resuming.resume_startup_candidate(&candidates, &id).await
     });
-    timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(5)),
-        park.entered.notified(),
-    )
-    .await
-    .unwrap();
+    park.wait_reached().await;
     assert!(
         svc.store
             .get_interrupted_agent(&agent)
@@ -50762,7 +50702,7 @@ async fn shutdown_claimed_resume_at_barrier(inside_send: bool) {
     manager.begin_shutdown();
     manager.checkpoint_shutdown().await;
     svc.shutdown_agent_deliveries().await;
-    park.release.notify_one();
+    park.release();
     let outcome = timeout(
         intentd_test_support::test_timeout(Duration::from_secs(5)),
         resume,
@@ -50911,7 +50851,7 @@ async fn script_monitor_waiting_defers_silently_and_after_all_retire_on_silent_c
     for grouped in [false, true] {
         let (_t, svc, ws) = setup().await;
         let svc = FakeRuntime::install(svc);
-        let park = Arc::new(crate::CompletionClassifyPark::default());
+        let park = crate::CompletionClassifyPark::new("completion claim");
         let svc = if grouped {
             svc
         } else {
@@ -50977,12 +50917,7 @@ async fn script_monitor_waiting_defers_silently_and_after_all_retire_on_silent_c
             }
         });
         if !grouped {
-            timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(5)),
-                park.entered.notified(),
-            )
-            .await
-            .expect("cancellation redelivery claims the watch");
+            park.wait_reached().await;
             // The competing idle pass must yield to the existing delivery;
             // its return does not promise that the winner has retired yet.
             svc.handle_completion_event(&completion_event(
@@ -50994,7 +50929,7 @@ async fn script_monitor_waiting_defers_silently_and_after_all_retire_on_silent_c
             .await;
             assert_eq!(svc.find_watches_for_child(&child).len(), 1);
             assert_eq!(parent_message_count(&svc, &parent).await, 0);
-            park.release.notify_one();
+            park.release();
         }
         timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
