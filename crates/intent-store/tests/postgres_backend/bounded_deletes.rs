@@ -424,7 +424,10 @@ async fn a_writer_of_the_same_tenant_runs_between_purge_batches() {
     assert_eq!(probe.batches().len(), 1);
     pause.release();
 
-    let outcome = deleting.await.unwrap();
+    let outcome = tokio::time::timeout(test_timeout(Duration::from_secs(30)), deleting)
+        .await
+        .expect("the released purge finishes")
+        .unwrap();
     delete_probe::set(SUBJECT, None);
     outcome.result.unwrap();
     assert_eq!(
@@ -476,7 +479,10 @@ async fn rows_added_while_a_workspace_drains_go_with_it() {
     .await;
     pause.release();
 
-    let outcome = deleting.await.unwrap();
+    let outcome = tokio::time::timeout(test_timeout(Duration::from_secs(30)), deleting)
+        .await
+        .expect("the released purge finishes")
+        .unwrap();
     delete_probe::set(SUBJECT, None);
     outcome.result.unwrap();
     assert_eq!(
@@ -559,7 +565,10 @@ async fn desktop_writes_of_other_workspaces_run_while_a_workspace_drains() {
     ));
     pause.release();
 
-    let outcome = deleting.await.unwrap();
+    let outcome = tokio::time::timeout(test_timeout(Duration::from_secs(30)), deleting)
+        .await
+        .expect("the released purge finishes")
+        .unwrap();
     delete_probe::set(SUBJECT, None);
     outcome.result.unwrap();
     assert_eq!(
@@ -772,7 +781,10 @@ async fn a_failed_late_session_settlement_still_reports_the_commit() {
     store.insert_agent_session(&agent("a3", WS)).await.unwrap();
     pause.release();
 
-    let outcome = deleting.await.unwrap();
+    let outcome = tokio::time::timeout(test_timeout(Duration::from_secs(30)), deleting)
+        .await
+        .expect("the released purge finishes")
+        .unwrap();
     delete_probe::set(SUBJECT, None);
     assert!(
         matches!(&outcome.result, Err(Error::Internal(m)) if m.contains("late settlement")),

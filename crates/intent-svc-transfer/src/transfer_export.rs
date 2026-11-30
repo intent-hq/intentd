@@ -1340,7 +1340,14 @@ mod tests {
             .bind(r#"{"type":"pr_monitor_wake","resource":{}}"#).bind(now_iso())
             .execute(svc.store().write_pool()).await.unwrap();
         pause.release();
-        let started = start.await.unwrap().unwrap();
+        let started = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+            start,
+        )
+        .await
+        .expect("the released export start finishes")
+        .unwrap()
+        .unwrap();
         let export_id = started["exportId"].as_str().unwrap();
         assert!(
             !wait_ready(&svc, export_id).await,
@@ -1457,7 +1464,14 @@ mod tests {
         sqlx::query("INSERT INTO discussion_conversation(id,workspace_id,kind,participants_json,created_at) VALUES('private-race',?,'direct','[]',?)")
             .bind(&id_for_insert.0).bind(now_iso()).execute(svc.store().write_pool()).await.unwrap();
         pause.release();
-        let started = start.await.unwrap().unwrap();
+        let started = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+            start,
+        )
+        .await
+        .expect("the released export start finishes")
+        .unwrap()
+        .unwrap();
         let export_id = started["exportId"].as_str().unwrap();
         assert!(
             !wait_ready(&svc, export_id).await,

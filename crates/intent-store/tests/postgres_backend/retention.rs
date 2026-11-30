@@ -254,7 +254,11 @@ async fn a_writer_of_the_same_tenant_runs_between_sweep_batches() {
         assert_eq!(batches_on(&probe, sweep.table()).len(), 1, "{sweep:?}");
         pause.release();
 
-        let removed = sweeping.await.unwrap().unwrap();
+        let removed = tokio::time::timeout(test_timeout(Duration::from_secs(30)), sweeping)
+            .await
+            .expect("the released sweep finishes")
+            .unwrap()
+            .unwrap();
         delete_probe::set(&tenant, None);
         assert_eq!(removed, ROWS.unsigned_abs(), "{sweep:?}");
         assert!(batches_on(&probe, sweep.table()).len() > 1, "{sweep:?}");
@@ -337,7 +341,10 @@ async fn a_fenced_tenant_sweeps_nothing_more() {
         );
         assert!(store.tenant_fence().expect("an owned store").fire("test"));
         pause.release();
-        let refused = sweeping.await.unwrap();
+        let refused = tokio::time::timeout(test_timeout(Duration::from_secs(30)), sweeping)
+            .await
+            .expect("the released sweep finishes")
+            .unwrap();
         delete_probe::set(&tenant, None);
         assert!(
             matches!(refused, Err(Error::NotOwner(_))),

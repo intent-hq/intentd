@@ -242,10 +242,17 @@ fn is_notify_pair(tokens: &[Token], open: usize) -> bool {
         return false;
     };
     let depth = tokens[open].depth + 1;
+    // Commas inside generic arguments (`HashMap<K, V>`) do not split.
+    let mut angles = 0usize;
     let mut with_notify = 0;
     let mut current = false;
     for t in &tokens[open + 1..close] {
-        if t.depth == depth && t.is(",") {
+        if t.is("<") {
+            angles += 1;
+        } else if t.is(">") {
+            angles = angles.saturating_sub(1);
+        }
+        if t.depth == depth && angles == 0 && t.is(",") {
             with_notify += usize::from(current);
             current = false;
         } else {
@@ -267,14 +274,14 @@ fn scan_source(src: &str, whole: bool) -> Vec<Hit> {
     let tokens = tokenize(&text.chars);
     let mut out = Vec::new();
     for (at, token) in tokens.iter().enumerate() {
-        let in_test = text.in_test(token.start);
-        let name = if token.is("(") && is_notify_pair(&tokens, at) {
-            NOTIFY_PAIR.to_string()
+        let (name, in_test) = if token.is("(") && is_notify_pair(&tokens, at) {
+            (NOTIFY_PAIR.to_string(), text.in_test(token.start))
         } else if token.is("struct") && tokens.get(at + 1).is_some_and(Token::is_ident) {
+            let in_test = text.in_test(token.start);
             let Some(name) = why(&tokens, at, in_test) else {
                 continue;
             };
-            name
+            (name, in_test)
         } else {
             continue;
         };
@@ -501,13 +508,16 @@ fn gate() { let g = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::n
 async fn hold(entered: &Notify, release: &Notify) {}
 fn one(changed: &Notify, n: usize) {}
 const S: (u8, u8) = (1, 2);
+type Keyed = (HashMap<Arc<Notify>, Arc<Notify>>, u8);
+type Nested = Option<((Arc<Notify>, u8), Arc<Notify>)>;
 ";
     let pair = || NOTIFY_PAIR.to_string();
     assert_eq!(
         names(src, true),
-        vec![(1, pair()), (2, pair()), (3, pair())]
+        vec![(1, pair()), (2, pair()), (3, pair()), (7, pair())],
+        "generic commas do not split; nested elements still count"
     );
-    assert_eq!(names(src, false).len(), 3, "production code counts too");
+    assert_eq!(names(src, false).len(), 4, "production code counts too");
 }
 
 #[test]
