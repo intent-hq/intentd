@@ -539,10 +539,17 @@ async fn retirement_during_durable_read_cannot_produce_a_live_stage_stamp() {
     let operation = rig.capture(vec![NativeReviewStage::Commit]).await.unwrap();
     let pause = intentd_test_support::PausePoint::new("authority read");
     *rig.source.pause.lock().unwrap() = Some(pause.clone());
-    let worker = tokio::spawn(async move {
+    let mut worker = tokio::spawn(async move {
         revalidate_repository_stage(&operation, NativeReviewStage::Commit).await
     });
-    pause.wait_reached().await;
+    {
+        // The stage stamp is not `Debug`; report only whether it succeeded.
+        let mut running = std::pin::pin!(async { (&mut worker).await.map(|r| r.is_ok()) });
+        assert!(
+            pause.reached(&mut running).await.is_none(),
+            "the stage revalidation is held in its durable read"
+        );
+    }
     rig.retirement.retire();
     pause.release();
     assert!(matches!(

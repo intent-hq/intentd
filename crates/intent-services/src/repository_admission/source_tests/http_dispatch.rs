@@ -6,17 +6,6 @@ use std::pin::Pin;
 
 use super::*;
 
-async fn reached<F: Future>(operation: &mut Pin<Box<F>>, pause: &intentd_test_support::PausePoint) {
-    timeout(BUDGET, async {
-        tokio::select! {
-            () = pause.wait_reached() => {},
-            _ = operation => panic!("HTTP completed before the required original authority fence"),
-        }
-    })
-    .await
-    .expect("original authority fence was not reached");
-}
-
 async fn reached_hold<F: Future>(
     operation: &mut Pin<Box<F>>,
     pause: &intentd_test_support::PausePoint,
@@ -35,9 +24,9 @@ async fn hold_final<F: Future>(
     operation: &mut Pin<Box<F>>,
     pause: &intentd_test_support::PausePoint,
 ) {
-    reached(operation, pause).await;
+    reached_hold(operation, pause).await;
     pause.release(); // Consume the first, token-release fence.
-    reached(operation, pause).await; // The SAME authority, now after preparation.
+    reached_hold(operation, pause).await; // The SAME authority, now after preparation.
 }
 
 #[intent_test_macros::daemon_test]
@@ -224,7 +213,7 @@ async fn final_revalidation_observes_retryable_git_unavailability_after_token_re
                 pause.clone(),
                 provider.get_repo("group", "project"),
             ));
-            reached(&mut call, &pause).await;
+            reached_hold(&mut call, &pause).await;
             let moved = f.git.dir.path().join("http-unavailable-worktree");
             std::fs::rename(&f.git.path, &moved).unwrap();
             pause.release();

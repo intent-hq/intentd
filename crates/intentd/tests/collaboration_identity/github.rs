@@ -6,16 +6,13 @@ struct GithubState {
     authorize: AtomicBool,
     account: AtomicUsize,
     hold_grant: AtomicBool,
-    grant_held: Notify,
-    release_grant: Notify,
+    grant_pause: PausePoint,
     requests: Mutex<Vec<(String, String, String)>>,
     gist: Mutex<Option<Value>>,
     hold_proof: AtomicBool,
-    proof_held: Notify,
-    release_proof: Notify,
+    proof_pause: PausePoint,
     hold_user: AtomicBool,
-    user_held: Notify,
-    release_user: Notify,
+    user_pause: PausePoint,
     scopes: Mutex<Option<String>>,
 }
 
@@ -86,8 +83,7 @@ async fn github_request(mut stream: TcpStream, state: Arc<GithubState>) -> std::
         ("POST", "/login/oauth/access_token") if state.authorize.load(Ordering::SeqCst) => {
             let id = state.account.load(Ordering::SeqCst);
             if state.hold_grant.swap(false, Ordering::SeqCst) {
-                state.grant_held.notify_one();
-                state.release_grant.notified().await;
+                state.grant_pause.pause().await;
             }
             (
                 200,
@@ -97,8 +93,7 @@ async fn github_request(mut stream: TcpStream, state: Arc<GithubState>) -> std::
         ("POST", "/login/oauth/access_token") => (200, json!({"error":"authorization_pending"})),
         ("GET", "/user") => {
             if state.hold_user.swap(false, Ordering::SeqCst) {
-                state.user_held.notify_one();
-                state.release_user.notified().await;
+                state.user_pause.pause().await;
             }
             let id = bearer
                 .rsplit('-')
@@ -114,8 +109,7 @@ async fn github_request(mut stream: TcpStream, state: Arc<GithubState>) -> std::
             let posted: Value = serde_json::from_str(&body).unwrap();
             *state.gist.lock().unwrap() = Some(posted);
             if state.hold_proof.swap(false, Ordering::SeqCst) {
-                state.proof_held.notify_one();
-                state.release_proof.notified().await;
+                state.proof_pause.pause().await;
             }
             (201, json!({"id":"abcdef"}))
         }
@@ -383,7 +377,7 @@ async fn collaboration_github_cancelled_grant_cannot_overwrite_newer_authorizati
         json!({"provider":"github"}),
     )
     .await;
-    await_latch(&state.grant_held, "held GitHub grant").await;
+    await_held(&state.grant_pause, "held GitHub grant").await;
     let flow = v["result"]["flowId"].clone();
     let v = wss_rpc(
         &mut rpc,
@@ -396,11 +390,11 @@ async fn collaboration_github_cancelled_grant_cannot_overwrite_newer_authorizati
     state.account.store(200, Ordering::SeqCst);
     authorize(&h, &state, &mut rpc, 3).await;
     state.hold_user.store(true, Ordering::SeqCst);
-    state.release_grant.notify_one();
+    state.grant_pause.release();
     // The stale completion now holds the persistence gate during its account
     // check. A following read can finish only after that completion is settled.
-    await_latch(&state.user_held, "stale grant account check").await;
-    state.release_user.notify_one();
+    await_held(&state.user_pause, "stale grant account check").await;
+    state.user_pause.release();
     let v = wss_rpc(
         &mut rpc,
         4,
@@ -453,7 +447,7 @@ async fn collaboration_proof_superseded_by_selection_or_new_flow_is_cleaned_up()
         let proof = tokio::spawn(async move {
             wss_rpc(&mut proof_ws, 2, "sourceControl.identityProof.create", json!({"provider":"github","purpose":"collaboration","expectedIdentity":{"provider":"github","host":"github.com","externalUserId":"100"},"nonce":"stale","hostLabel":"h"})).await
         });
-        await_latch(&state.proof_held, "proof upload held").await;
+        await_held(&state.proof_pause, "proof upload held").await;
         if new_selection {
             select_gitlab(&mut rpc).await;
         } else {
@@ -477,7 +471,7 @@ async fn collaboration_proof_superseded_by_selection_or_new_flow_is_cleaned_up()
             .await;
             assert_eq!(v["result"]["cancelled"], true, "{v}");
         }
-        state.release_proof.notify_one();
+        state.proof_pause.release();
         let v = proof.await.unwrap();
         assert_eq!(v["error"]["data"]["code"], "identity-mismatch", "{v}");
         assert!(
@@ -504,9 +498,9 @@ async fn collaboration_select_cannot_overtake_newer_explicit_choice_and_emits_id
         )
         .await
     });
-    await_latch(&state.user_held, "older identity choice held").await;
+    await_held(&state.user_pause, "older identity choice held").await;
     let selected = select_gitlab(&mut rpc).await;
-    state.release_user.notify_one();
+    state.user_pause.release();
     let v = old.await.unwrap();
     assert_eq!(v["error"]["data"]["code"], "identity-mismatch", "{v}");
     let event = timeout(

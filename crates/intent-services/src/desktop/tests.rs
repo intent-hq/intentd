@@ -15,11 +15,9 @@ struct Executor {
     fail: Mutex<Option<String>>,
     failure: Mutex<Option<DesktopError>>,
     hold_start: std::sync::atomic::AtomicBool,
-    start_seen: tokio::sync::Notify,
-    release_start: tokio::sync::Notify,
+    start_pause: Arc<intentd_test_support::PausePoint>,
     hold_end: std::sync::atomic::AtomicBool,
-    end_seen: tokio::sync::Notify,
-    release_end: tokio::sync::Notify,
+    end_pause: Arc<intentd_test_support::PausePoint>,
     result: Mutex<Option<Value>>,
 }
 impl AgentReverseDispatch for Executor {
@@ -76,8 +74,7 @@ impl AgentReverseDispatch for Executor {
             if params["operation"] == "startControl"
                 && self.hold_start.load(std::sync::atomic::Ordering::Relaxed)
             {
-                self.start_seen.notify_one();
-                self.release_start.notified().await;
+                self.start_pause.pause().await;
             }
             if self.fail.lock().unwrap().as_deref() == params["operation"].as_str() {
                 return Err(self
@@ -90,8 +87,7 @@ impl AgentReverseDispatch for Executor {
             if params["operation"] == "endControl"
                 && self.hold_end.load(std::sync::atomic::Ordering::Relaxed)
             {
-                self.end_seen.notify_one();
-                self.release_end.notified().await;
+                self.end_pause.pause().await;
             }
             Ok(match params["operation"].as_str().unwrap() {
                 "prepare" => {
@@ -201,11 +197,9 @@ impl Harness {
             fail: Mutex::new(None),
             failure: Mutex::new(None),
             hold_start: std::sync::atomic::AtomicBool::default(),
-            start_seen: tokio::sync::Notify::default(),
-            release_start: tokio::sync::Notify::default(),
+            start_pause: intentd_test_support::PausePoint::new("desktop startControl"),
             hold_end: std::sync::atomic::AtomicBool::default(),
-            end_seen: tokio::sync::Notify::default(),
-            release_end: tokio::sync::Notify::default(),
+            end_pause: intentd_test_support::PausePoint::new("desktop endControl"),
             result: Mutex::new(None),
         });
         let settings =
@@ -937,13 +931,13 @@ async fn expired_request_cannot_accept_delayed_readiness() {
     )
     .await
     .unwrap();
-    h.executor.start_seen.notified().await;
+    h.executor.start_pause.wait_reached().await;
     let mut live = h.services.desktop.get(&h.agent).unwrap();
     if let Phase::Pending { expires, .. } = &mut live.phase {
         *expires = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
     }
     h.services.desktop.put(live);
-    h.executor.release_start.notify_one();
+    h.executor.start_pause.release();
     let gate = h.services.desktop.gate(&h.agent);
     let _guard = gate.lock().await;
     assert_eq!(h.services.desktop.state(&h.agent), DesktopState::Inactive);
@@ -969,7 +963,7 @@ async fn user_stop_during_activation_wins_and_has_one_correlated_outcome() {
     )
     .await
     .unwrap();
-    h.executor.start_seen.notified().await;
+    h.executor.start_pause.wait_reached().await;
     let start = h
         .executor
         .calls
@@ -980,7 +974,7 @@ async fn user_stop_during_activation_wins_and_has_one_correlated_outcome() {
         .unwrap()
         .clone();
     h.client("revoke",json!({"sessionId":start["sessionId"],"reason":"user_stop","stopReport":{"reportId":id(),"computerId":"physical","connectionEpoch":"epoch","stopReportToken":start["stopReportToken"]}})).await.unwrap();
-    h.executor.release_start.notify_one();
+    h.executor.start_pause.release();
     let gate = h.services.desktop.gate(&h.agent);
     let _guard = gate.lock().await;
     assert_eq!(h.services.desktop.state(&h.agent), DesktopState::Inactive);

@@ -2776,13 +2776,16 @@ mod tests {
         }
         let generation = entry.state.lock().await.generation;
         let worker = service.clone();
-        let caller = intent_core::spawn_daemon(async move {
+        let mut caller = intent_core::spawn_daemon(async move {
             worker
                 .identity_connect("gitlab".into(), Some(host.host().into()), None, None)
                 .await
         });
         if close_during_http {
-            pause.wait_reached().await;
+            assert!(
+                pause.reached(&mut caller).await.is_none(),
+                "the device start is held in its HTTP request"
+            );
             service.begin_settings_shutdown();
             pause.release();
         }

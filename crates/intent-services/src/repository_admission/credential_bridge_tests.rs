@@ -466,8 +466,11 @@ async fn secret_wait_cannot_outlive_stage_retirement_or_directory_replacement() 
         let pause = intentd_test_support::PausePoint::new("secret read");
         *bridge.secrets.pause.lock().unwrap() = Some(pause.clone());
         let owner = bridge.clone();
-        let pending = tokio::spawn(async move { owner.token(&callback, false).await });
-        pause.wait_reached().await;
+        let mut pending = tokio::spawn(async move { owner.token(&callback, false).await });
+        assert!(
+            pause.reached(&mut pending).await.is_none(),
+            "the token request is held in its secret read"
+        );
         match variant {
             0 => bridge.rig.retirement.retire(),
             1 => {
@@ -507,8 +510,11 @@ async fn retirement_during_authority_read_cannot_release_a_secret() {
     let pause = intentd_test_support::PausePoint::new("secret read");
     *bridge.rig.source.pause.lock().unwrap() = Some(pause.clone());
     let owner = bridge.clone();
-    let pending = tokio::spawn(async move { owner.token(&callback, false).await });
-    pause.wait_reached().await;
+    let mut pending = tokio::spawn(async move { owner.token(&callback, false).await });
+    assert!(
+        pause.reached(&mut pending).await.is_none(),
+        "the token request is held in its authority read"
+    );
     bridge.rig.retirement.retire();
     pause.release();
     assert!(matches!(
