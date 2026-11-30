@@ -307,6 +307,66 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    /// One writer transaction: when `guard`'s row passes `held`, write each
+    /// of `restore` (`None` deletes) and return `true`; else write nothing
+    /// and return `false`. The writer lock serializes every tenant write,
+    /// and the row lock keeps the check and the writes in one step.
+    async fn restore_tenant_secrets_if_unchanged(
+        &self,
+        guard: &str,
+        held: impl FnOnce(&Sealed) -> bool + Send,
+        restore: &[(String, Option<Sealed>)],
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query_as::<_, Sealed>(
+            "SELECT key_id, nonce, ciphertext FROM tenant_secrets \
+             WHERE tenant_id = $1 AND account = $2 FOR UPDATE",
+        )
+        .bind(self.tenant())
+        .bind(guard)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !row.as_ref().is_some_and(held) {
+            tx.rollback().await.map_err(db)?;
+            return Ok(false);
+        }
+        let now = now_iso();
+        for (account, sealed) in restore {
+            match sealed {
+                Some(sealed) => {
+                    sqlx::query(
+                        "INSERT INTO tenant_secrets \
+                         (tenant_id, account, key_id, nonce, ciphertext, updated_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6) \
+                         ON CONFLICT (tenant_id, account) DO UPDATE SET \
+                         key_id = excluded.key_id, nonce = excluded.nonce, \
+                         ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+                    )
+                    .bind(self.tenant())
+                    .bind(account)
+                    .bind(&sealed.key_id)
+                    .bind(&sealed.nonce)
+                    .bind(&sealed.ciphertext)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                }
+                None => {
+                    sqlx::query("DELETE FROM tenant_secrets WHERE tenant_id = $1 AND account = $2")
+                        .bind(self.tenant())
+                        .bind(account)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                }
+            }
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
     async fn delete_tenant_secret(&self, account: &str) -> Result<()> {
         let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM tenant_secrets WHERE tenant_id = $1 AND account = $2")
@@ -327,6 +387,11 @@ pub struct TenantSecretStore {
     store: PgStore,
     keyring: Arc<SecretKeyring>,
     runtime: tokio::runtime::Handle,
+    /// The nonce of the last value this handle (and its clones) stored per
+    /// account. Each seal draws a fresh random nonce, so a row still
+    /// carrying it holds exactly that write: what
+    /// [`Self::restore_if_unchanged`] checks before it undoes the write.
+    written: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
 }
 
 impl fmt::Debug for TenantSecretStore {
@@ -367,6 +432,7 @@ impl TenantSecretStore {
             store: (**pg).clone(),
             keyring,
             runtime,
+            written: Arc::default(),
         })
     }
 
@@ -391,7 +457,9 @@ impl TenantSecretStore {
     /// past the writer wait budget; `Error::Internal` when the database fails.
     pub async fn store(&self, account: &str, value: &str) -> Result<()> {
         let sealed = self.keyring.seal(self.store.tenant(), account, value)?;
-        self.store.put_tenant_secret(account, &sealed).await
+        self.store.put_tenant_secret(account, &sealed).await?;
+        self.remember(account, Some(&sealed));
+        Ok(())
     }
 
     /// Deletes the secret for `account`; absence is a success.
@@ -399,7 +467,96 @@ impl TenantSecretStore {
     /// # Errors
     /// As [`Self::store`].
     pub async fn delete(&self, account: &str) -> Result<()> {
-        self.store.delete_tenant_secret(account).await
+        self.store.delete_tenant_secret(account).await?;
+        self.remember(account, None);
+        Ok(())
+    }
+
+    /// Undoes this handle's write of `guard`: writes each of `restore`
+    /// (`None` deletes) only while `guard`'s row is still the one this
+    /// handle stored last, holding `written`. Returns `false` and writes
+    /// nothing when another writer (another process included) wrote
+    /// `guard` since, even with the same value. Check and writes share one
+    /// writer transaction.
+    ///
+    /// # Errors
+    /// As [`Self::store`].
+    pub async fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &str,
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let Some(nonce) = self.last_written(guard) else {
+            return Ok(false);
+        };
+        let tenant = self.store.tenant();
+        let sealed = restore
+            .iter()
+            .map(|(account, prior)| {
+                let sealed = prior
+                    .map(|value| self.keyring.seal(tenant, account, value))
+                    .transpose()?;
+                Ok(((*account).to_owned(), sealed))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if !self
+            .store
+            .restore_tenant_secrets_if_unchanged(
+                guard,
+                |row| {
+                    row.nonce == nonce
+                        && self
+                            .keyring
+                            .open(tenant, guard, row)
+                            .is_ok_and(|value| value.as_str() == written)
+                },
+                &sealed,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        for (account, sealed) in &sealed {
+            self.remember(account, sealed.as_ref());
+        }
+        Ok(true)
+    }
+
+    /// [`Self::restore_if_unchanged`] for synchronous callers.
+    ///
+    /// # Errors
+    /// As [`Self::restore_if_unchanged`], and see [`Self::block`].
+    pub fn restore_if_unchanged_blocking(
+        &self,
+        guard: &str,
+        written: &str,
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.block(self.restore_if_unchanged(guard, written, restore))
+    }
+
+    fn last_written(&self, account: &str) -> Option<Vec<u8>> {
+        self.written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(account)
+            .cloned()
+    }
+
+    fn remember(&self, account: &str, sealed: Option<&Sealed>) {
+        let mut written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sealed {
+            Some(sealed) => {
+                written.insert(account.to_owned(), sealed.nonce.clone());
+            }
+            None => {
+                written.remove(account);
+            }
+        }
     }
 
     /// [`Self::load`] for synchronous callers.

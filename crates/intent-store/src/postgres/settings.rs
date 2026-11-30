@@ -67,6 +67,37 @@ impl PgStore {
         Ok(removed > 0)
     }
 
+    pub async fn restore_setting_if_unchanged(
+        &self,
+        key: &str,
+        written: &str,
+        prior: Option<&str>,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let query = match prior {
+            Some(prior) => sqlx::query(
+                "UPDATE settings SET value = $3 \
+                 WHERE tenant_id = $1 AND key = $2 AND value = $4",
+            )
+            .bind(self.tenant())
+            .bind(key)
+            .bind(prior),
+            None => {
+                sqlx::query("DELETE FROM settings WHERE tenant_id = $1 AND key = $2 AND value = $3")
+                    .bind(self.tenant())
+                    .bind(key)
+            }
+        };
+        let restored = query
+            .bind(written)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(restored > 0)
+    }
+
     pub async fn get_agent_creation_preferences(
         &self,
         id: &WorkspaceId,

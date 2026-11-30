@@ -912,6 +912,55 @@ impl AsyncSecretStore {
         Ok(())
     }
 
+    /// Undo this operation's write of `guard` (see
+    /// [`SecretStore::restore_if_unchanged`]): put back `restore` only while
+    /// `guard` still holds `written`. `Ok(false)`: another writer changed
+    /// `guard` since, nothing was written, and that newer write stands.
+    /// Runs as one mutation on `guard`, so a later settle on it waits for
+    /// this restore too.
+    pub(crate) async fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &str,
+        restore: Vec<(String, Option<String>)>,
+    ) -> Result<bool> {
+        let inner = self.inner.clone();
+        let operation = self.clone();
+        let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outcome = restored.clone();
+        let owned_guard = guard.to_string();
+        let owned_written = written.to_string();
+        let accounts: Vec<String> = std::iter::once(guard.to_string())
+            .chain(restore.iter().map(|(account, _)| account.clone()))
+            .collect();
+        let result = self
+            .mutate(guard, move || {
+                let _lease = operation
+                    .repository_write
+                    .as_ref()
+                    .map(|write| write.lease());
+                for (account, _) in &restore {
+                    operation.check_repository_write(account)?;
+                }
+                let restore: Vec<(&str, Option<&str>)> = restore
+                    .iter()
+                    .map(|(account, prior)| (account.as_str(), prior.as_deref()))
+                    .collect();
+                let done = inner.restore_if_unchanged(&owned_guard, &owned_written, &restore)?;
+                outcome.store(done, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+        // Whichever way it went, the cache may no longer match the store.
+        {
+            let mut state = self.state.lock().unwrap();
+            for account in &accounts {
+                state.entries.remove(account);
+            }
+        }
+        result.map(|()| restored.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     /// Observation only: a serialization observer cannot acknowledge another
     /// operation's receipt. Even a completed timeout remains visible to its
     /// original rollback. The bool means a timed-out mutation was observed,
@@ -3609,7 +3658,13 @@ impl SecretSettingsGates {
 pub(crate) struct SecretSettingsUpdate {
     repository_write: Option<Arc<RepositorySettingsWrite>>,
     applied: Vec<(usize, Value)>,
+    /// The value each account held before this batch first wrote it: the
+    /// written settings and their forge siblings.
     prior: Vec<(String, Option<String>)>,
+    /// The value this batch last stored per written setting. A rollback
+    /// restores a setting and its siblings only while the setting still
+    /// holds it, so a newer write (another process's included) stands.
+    written: Vec<(String, String)>,
     github_generation: Option<u64>,
 }
 
@@ -3665,18 +3720,26 @@ impl SecretSettingsUpdate {
             } else {
                 None
             };
-            for (path, prior) in self
-                .prior
+            for (path, written) in self
+                .written
                 .iter()
                 .filter(|(path, _)| is_github_credential(path) == github)
             {
-                let restored = match prior {
-                    Some(value) => secrets.store(path, value).await,
-                    None => secrets.delete(path).await,
-                };
-                if let Err(error) = restored {
-                    tracing::error!(path, %error, "settings.update secret rollback failed");
-                    failed = true;
+                let restore: Vec<_> = std::iter::once(path.as_str())
+                    .chain(forge_token_secret_siblings(path).iter().copied())
+                    .filter_map(|account| self.prior.iter().find(|(p, _)| p == account))
+                    .cloned()
+                    .collect();
+                match secrets.restore_if_unchanged(path, written, restore).await {
+                    Ok(true) => {}
+                    Ok(false) => tracing::info!(
+                        path,
+                        "settings.update secret rollback skipped: a newer write replaced this one"
+                    ),
+                    Err(error) => {
+                        tracing::error!(path, %error, "settings.update secret rollback failed");
+                        failed = true;
+                    }
                 }
             }
         }
@@ -4001,6 +4064,9 @@ impl<'a> SettingsService<'a> {
                                 *value = self.secrets().load_fresh(path).await?;
                             }
                             update.prior.retain(|(path, _)| !is_github_credential(path));
+                            update
+                                .written
+                                .retain(|(path, _)| !is_github_credential(path));
                             update.github_generation = None;
                         }
                         Some(guard)
@@ -4044,6 +4110,7 @@ impl<'a> SettingsService<'a> {
                         for path in std::iter::once(def.path).chain(siblings.iter().copied()) {
                             if self.secrets().settle_detached(path).await.is_err() {
                                 update.prior.retain(|(path, _)| !owns_account(path));
+                                update.written.retain(|(path, _)| !owns_account(path));
                                 break;
                             }
                         }
@@ -4059,6 +4126,8 @@ impl<'a> SettingsService<'a> {
                         update.prior.push((path.clone(), value.clone()));
                     }
                 }
+                update.written.retain(|(path, _)| path != def.path);
+                update.written.push((def.path.to_string(), desired));
             }
             update.applied.push((
                 index,
@@ -4277,18 +4346,28 @@ impl<'a> SettingsService<'a> {
                 return Err(settle_err);
             }
         }
-        for (account, prior_value) in prior {
-            let restored = match prior_value {
-                Some(v) => self.secrets().store(account, &v).await,
-                None => self.secrets().delete(account).await,
-            };
-            if let Err(restore_err) = restored {
-                tracing::error!(
-                    account = %account,
-                    error = %restore_err,
-                    "settings.update secret rollback failed after forge token write error"
-                );
-            }
+        // Put the token and its siblings back only while the token is still
+        // the one stored above: a newer token (another process's included)
+        // stands, with its own siblings.
+        let restore = prior
+            .into_iter()
+            .map(|(account, value)| (account.to_string(), value))
+            .collect();
+        match self
+            .secrets()
+            .restore_if_unchanged(path, value, restore)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::info!(
+                account = %path,
+                "settings.update secret rollback skipped after forge token write error: a newer write replaced this one"
+            ),
+            Err(restore_err) => tracing::error!(
+                account = %path,
+                error = %restore_err,
+                "settings.update secret rollback failed after forge token write error"
+            ),
         }
         Err(failure)
     }
@@ -10554,14 +10633,11 @@ mod rollback_order_tests {
             raw.load(SECRET_ACCOUNT).unwrap().as_deref(),
             Some("temporary-pat")
         );
-        assert_eq!(
-            raw.load(REFRESH_SECRET_ACCOUNT).unwrap().as_deref(),
-            Some("original-refresh")
-        );
-        assert_eq!(
-            raw.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap().as_deref(),
-            Some("12345")
-        );
+        // The token and its siblings restore as one group, token first: the
+        // failed token restore leaves the PAT with its cleared siblings, never
+        // paired with the old device grant's refresh token and expiry.
+        assert_eq!(raw.load(REFRESH_SECRET_ACCOUNT).unwrap(), None);
+        assert_eq!(raw.load(EXPIRES_AT_SECRET_ACCOUNT).unwrap(), None);
         assert_no_settings_events(&mut sub).await;
         assert_next_commit_is_revision_one(&services, &mut sub).await;
     }

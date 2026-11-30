@@ -159,6 +159,25 @@ impl SecretStore for PrefixedSecretStore {
         self.inner.delete(&self.account(account))
     }
 
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &str,
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let accounts: Vec<String> = restore
+            .iter()
+            .map(|(account, _)| self.account(account))
+            .collect();
+        let restore: Vec<(&str, Option<&str>)> = accounts
+            .iter()
+            .zip(restore)
+            .map(|(account, (_, prior))| (account.as_str(), *prior))
+            .collect();
+        self.inner
+            .restore_if_unchanged(&self.account(guard), written, &restore)
+    }
+
     fn allows_host_credentials(&self) -> bool {
         self.inner.allows_host_credentials()
     }
@@ -190,6 +209,38 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Returns an error if the backing store fails; absence is not an error.
     fn delete(&self, account: &str) -> Result<()>;
+    /// Undo a write this caller made: put back each `(account, prior)` of
+    /// `restore` (`None` deletes) only while `guard` still holds `written`,
+    /// the value this caller stored there. Returns `Ok(false)` and writes
+    /// nothing when another writer changed `guard` since; the newer write
+    /// stands.
+    ///
+    /// The default loads, compares and writes in separate calls, which is
+    /// enough for a store only this process writes (its in-process gates
+    /// order the calls). A store shared by processes (an orchestrator
+    /// tenant's rows) overrides it to check and write in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the check or a write fails; earlier writes of
+    /// `restore` may have landed then.
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &str,
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        if self.load(guard)?.as_deref() != Some(written) {
+            return Ok(false);
+        }
+        for (account, prior) in restore {
+            match prior {
+                Some(value) => self.store(account, value)?,
+                None => self.delete(account)?,
+            }
+        }
+        Ok(true)
+    }
     /// Whether credential resolvers may fall back to host-wide sources —
     /// process env vars (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `LINEAR_API_KEY`, …)
     /// and the host `gh` CLI login — when this store holds no value. `true`
@@ -219,6 +270,15 @@ impl SecretStore for WithoutHostCredentials {
         self.0.delete(account)
     }
 
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &str,
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.0.restore_if_unchanged(guard, written, restore)
+    }
+
     fn allows_host_credentials(&self) -> bool {
         false
     }
@@ -239,6 +299,28 @@ impl SecretStore for FileSecretStore {
 
     fn delete(&self, account: &str) -> Result<()> {
         FileSecretStore::delete(self, account)
+    }
+
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &str,
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        if let Some(backend) = &self.backend {
+            return backend.restore_if_unchanged(guard, written, restore);
+        }
+        // One process owns the file: load, compare, write, as the default.
+        if FileSecretStore::load(self, guard)?.as_deref() != Some(written) {
+            return Ok(false);
+        }
+        for (account, prior) in restore {
+            match prior {
+                Some(value) => FileSecretStore::store(self, account, value)?,
+                None => FileSecretStore::delete(self, account)?,
+            }
+        }
+        Ok(true)
     }
 
     fn allows_host_credentials(&self) -> bool {
@@ -804,6 +886,42 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A guarded restore writes only while the guard holds the caller's
+    /// value, on the file, on a backend handle, and through a derived
+    /// (prefixed) handle, whose accounts stay under its prefix.
+    #[test]
+    fn a_guarded_restore_writes_only_over_the_callers_value() {
+        let tmp = TempDir::new();
+        let backend = InMemorySecretStore::default();
+        let over_backend =
+            FileSecretStore::with_backend("tenant", std::sync::Arc::new(backend.clone()));
+        let derived = over_backend.derived("derived", "scope");
+        let stores: [&dyn SecretStore; 3] = [&tmp.store(), &over_backend, &derived];
+        for store in stores {
+            store.store("token", "mine").unwrap();
+            store.store("sibling", "meta").unwrap();
+            let restore = [("token", Some("old")), ("sibling", None)];
+            assert!(!store
+                .restore_if_unchanged("token", "other", &restore)
+                .unwrap());
+            assert_eq!(store.load("token").unwrap().as_deref(), Some("mine"));
+            assert_eq!(store.load("sibling").unwrap().as_deref(), Some("meta"));
+            assert!(store
+                .restore_if_unchanged("token", "mine", &restore)
+                .unwrap());
+            assert_eq!(store.load("token").unwrap().as_deref(), Some("old"));
+            assert_eq!(store.load("sibling").unwrap(), None);
+        }
+        // The derived handle wrote under its prefix, never the bare account.
+        assert_eq!(backend.load("token").unwrap().as_deref(), Some("old"));
+        assert!(backend
+            .map
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|account| account != "token" && account.ends_with("token")));
     }
 
     #[test]

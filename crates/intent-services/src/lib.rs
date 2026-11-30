@@ -40525,11 +40525,24 @@ impl Services {
                                         Ok(())
                                     }
                                     OldStore::Db => {
-                                        // Non-sensitive setting: restore to DB or delete
-                                        if let Some(val) = &old_val {
-                                            self.store.set_setting(&path, val).await
-                                        } else {
-                                            self.store.delete_setting(&path).await.map(|_| ())
+                                        // Non-sensitive setting: restore only a key this
+                                        // batch wrote, and only while it still holds that
+                                        // value. Another writer's newer value (another
+                                        // process's included) stands, with its own hooks.
+                                        let Some(written) = applied
+                                            .iter()
+                                            .find(|entry| entry["path"].as_str() == Some(path.as_str()))
+                                            .and_then(|entry| serde_json::to_string(&entry["value"]).ok())
+                                        else {
+                                            continue;
+                                        };
+                                        match self.store.restore_setting_if_unchanged(&path, &written, old_val.as_deref()).await {
+                                            Ok(true) => Ok(()),
+                                            Ok(false) => {
+                                                tracing::info!(path = %path, "settings.update rollback skipped: a newer write replaced this one");
+                                                continue;
+                                            }
+                                            Err(error) => Err(error),
                                         }
                                     }
                                 };
