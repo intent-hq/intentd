@@ -327,7 +327,7 @@ async fn seed_workspace_only(data_dir: &Path) -> String {
 /// (`agent:*` + the named extra types) and one RPC connection.
 struct Setup {
     // Held for its drop: it stops the daemon and removes the data dir.
-    _daemon: Daemon,
+    daemon: Daemon,
     ws_id: String,
     sub: TlsWs,
     rpc: TlsWs,
@@ -386,7 +386,7 @@ async fn boot_daemon(
     );
     let rpc = connect_ws(port, cfg).await;
     Setup {
-        _daemon: daemon,
+        daemon,
         ws_id,
         sub,
         rpc,
@@ -2981,7 +2981,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
     let ws_id = setup.ws_id.clone();
     let parent = create_agent(&mut setup.rpc, 10, &ws_id, "PrParent").await;
     let child = create_agent(&mut setup.rpc, 11, &ws_id, "PrChild").await;
-    let db = setup._daemon.data_dir.path().join("intentd.db");
+    let db = setup.daemon.data_dir.path().join("intentd.db");
     // live-store-write: allow — PR monitor rows need a forge no RPC can reach here; each write is one BEGIN IMMEDIATE insert or one autocommit update, so it waits instead of upgrading
     let store = intent_store::Store::open(&db).await.expect("open store");
     let pr42 = seed_pr_monitor(&store, &ws_id, &child, 42).await;
