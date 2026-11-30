@@ -163,6 +163,19 @@ async fn checkout_create_project_creates_once_and_the_project_is_observed() {
         "no forge request for invalid params"
     );
 
+    // The documented name check: a 404 for the unused path is `not-found`
+    // ("available"), and it does not stop creating and selecting that name.
+    server.set(NEW_ROUTE, 404);
+    let mut check = bound(&checkout);
+    check["projectPath"] = json!(NEW_PATH);
+    let available = client.rpc("sourceControl.checkout.project", check).await;
+    assert_eq!(
+        success(&available),
+        &json!({"status":"unavailable","reason":"not-found"}),
+        "{available}"
+    );
+    let before = server.count();
+
     let response = client
         .rpc(
             "sourceControl.checkout.createProject",
@@ -198,9 +211,13 @@ async fn checkout_create_project_creates_once_and_the_project_is_observed() {
         .await;
     assert_eq!(ready(&page)["items"][0]["name"], "main");
     assert_eq!(ready(&page)["defaultBranch"], "main");
-    assert!(
-        !routes(server).iter().any(|(_, p)| p == NEW_ROUTE),
-        "no extra project read"
+    assert_eq!(
+        routes(server)
+            .iter()
+            .filter(|(_, p)| p == NEW_ROUTE)
+            .count(),
+        1,
+        "only the name check read the project; branches reuse the created one"
     );
     assert!(h
         .store

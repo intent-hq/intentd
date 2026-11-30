@@ -17742,7 +17742,25 @@ pub(crate) mod pr {
         )
         .await
         .unwrap_err();
-        for err in [owners, created] {
+        // Agents are refused too: creating a repository is a user action.
+        let agent = intent_core::Caller::Agent {
+            agent_id: intent_core::AgentId::from("agent-1"),
+        };
+        let agent_owners = intent_core::with_caller(agent.clone(), svc.github_repos_owners())
+            .await
+            .unwrap_err();
+        let agent_created = intent_core::with_caller(
+            agent,
+            svc.github_repos_create(intent_core::GithubRepoCreate {
+                owner: "acme".into(),
+                name: "tool".into(),
+                private: true,
+                description: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        for err in [owners, created, agent_owners, agent_created] {
             assert!(
                 matches!(err, Error::Forbidden(ref d) if d == "repo-create-owner-only"),
                 "{err:?}"
@@ -17774,12 +17792,9 @@ pub(crate) mod pr {
         );
         assert_eq!(taken.code(), -32602);
 
-        // A 422 whose follow-up read finds nothing is not "taken".
+        // Any other conflict is not "taken".
         let unconfirmed = svc
-            .github_repos_create(intent_core::GithubRepoCreate {
-                owner: "ghost".into(),
-                ..create("taken")
-            })
+            .github_repos_create(create("conflict"))
             .await
             .unwrap_err();
         assert_eq!(unconfirmed.code(), -32603, "{unconfirmed:?}");

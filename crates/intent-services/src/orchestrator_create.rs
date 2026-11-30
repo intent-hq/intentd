@@ -29,22 +29,30 @@ impl Services {
             || input.is_new_repo == Some(true)
             || non_blank(input.clone_path.as_deref()).is_some()
             || non_blank(input.worktree_path.as_deref()).is_some()
+            // Legacy `path` is the workspace's on-disk root when set.
+            || non_blank(input.path.as_deref()).is_some()
         {
             return Err(Error::OrchestratorLocalFolder);
         }
         let Some(path) = non_blank(input.repository_path.as_deref()) else {
             return Ok(());
         };
-        // `~` first; canonical when the path exists, else lexical (`.` and
-        // `..` dropped), which can only match the cache. No git command runs.
+        // `~` first; then kernel semantics: the nearest existing ancestor is
+        // canonicalized (symlinks followed) and the missing tail applied, so a
+        // symlink inside the cache cannot lead outside it. An uncertain
+        // resolution is refused. No git command runs.
         let path = PathBuf::from(intent_core::expand_tilde_string(path));
         let exists = path.exists();
-        let path = crate::plain_folder::comparable(&path);
+        let Some(path) = crate::plain_folder::resolved(&path) else {
+            return Err(Error::OrchestratorLocalFolder);
+        };
         let root = self
             .configured_worktrees_location()
             .or_else(|| self.workspaces_root.clone())
             .unwrap_or_else(crate::default_workspaces_root);
-        let cache = crate::plain_folder::comparable(&intent_git::repo_cache::cache_root_for(&root));
+        let cache_root = intent_git::repo_cache::cache_root_for(&root);
+        let cache = crate::plain_folder::resolved(&cache_root)
+            .unwrap_or_else(|| crate::plain_folder::comparable(&cache_root));
         if path.starts_with(&cache) {
             return Ok(());
         }
@@ -92,6 +100,8 @@ mod tests {
         }
     }
 
+    // Unix only: the cache-escape case needs a symlink.
+    #[cfg(unix)]
     #[intent_test_macros::daemon_test]
     async fn orchestrator_refuses_local_folders_but_keeps_forge_and_known_repositories() {
         let f = fixture().await;
@@ -100,6 +110,12 @@ mod tests {
         let elsewhere = test_tempdir("intentd-orchestrator-folder-");
         let repo = std::path::PathBuf::from(existing.repository_path.clone().unwrap());
         std::fs::create_dir_all(repo.join("sub")).unwrap();
+        // `<cache>/o/r/link/../x` with `link -> <elsewhere>`: the kernel
+        // resolves it to `<elsewhere>/x`, outside the cache.
+        let cached = intent_git::repo_cache::cache_root_for(&f.root).join("o/r");
+        std::fs::create_dir_all(&cached).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), cached.join("link")).unwrap();
+        let escape = cached.join("link").join("..").join("x");
 
         // Refused: plain folder, new repo, and a path no workspace knows.
         for input in [
@@ -136,6 +152,16 @@ mod tests {
                 github_url: Some("https://github.com/o/r.git".into()),
                 ..path_create(elsewhere.path())
             },
+            // Legacy `path` is a caller-chosen on-disk root.
+            WorkspaceCreate {
+                github_url: Some("https://github.com/o/r".into()),
+                path: Some(elsewhere.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            // A symlink inside the cache cannot lead outside it.
+            path_create(&escape),
+            // A relative path cannot be resolved with certainty.
+            path_create(std::path::Path::new("relative/dir")),
         ] {
             let err = orchestrator
                 .refuse_local_folder_on_orchestrator(&input)

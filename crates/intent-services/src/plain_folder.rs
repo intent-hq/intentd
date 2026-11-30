@@ -319,7 +319,7 @@ pub(crate) fn comparable(path: &Path) -> PathBuf {
 /// the missing tail is appended. `None` when the resolution is uncertain: a
 /// relative path, a missing tail holding `.`/`..`, a dangling symlink, or any
 /// I/O error other than not-found. Never normalizes lexically first.
-fn resolved(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }

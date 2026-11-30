@@ -356,10 +356,15 @@ impl Services {
     }
 
     /// Repository creation (§5.27 "Creating repositories", §5.53 "Creating a
-    /// project") acts with the host owner's forge credential: a host Member
-    /// (or any other per-principal caller) is `-32003`
+    /// project") acts with the host owner's forge credential: a host Member,
+    /// an agent, or any other per-principal caller is `-32003`
     /// `{ code: "forbidden", detail: "repo-create-owner-only" }`.
     pub(crate) fn require_repo_create_owner(what: &str) -> Result<()> {
+        // Agents act for whoever runs them, never as the owner's own hand:
+        // creating a repository is a user action.
+        if matches!(current_caller(), Some(Caller::Agent { .. })) {
+            return Err(Error::Forbidden(REPO_CREATE_OWNER_ONLY.into()));
+        }
         match gated_collaborator_caller(what)? {
             None => Ok(()),
             Some(_) => Err(Error::Forbidden(REPO_CREATE_OWNER_ONLY.into())),

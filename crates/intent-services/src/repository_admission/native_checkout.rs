@@ -1123,6 +1123,18 @@ pub(crate) fn create_project(
                             repo,
                             lease.include_owner_avatar,
                         )?;
+                        // The created project must be exactly the one asked for.
+                        let expected = format!("{}/{}", q.namespace_path, q.name);
+                        if project.wire.project_path != expected {
+                            r.public()?;
+                            return Ok(CheckoutResult::unavailable(
+                                CheckoutUnavailable::InvalidTarget,
+                            ));
+                        }
+                        // A name check (`checkout.project`) answered 404 for
+                        // this then-missing path; the confirmed create lifts
+                        // that one denial so the project can be selected.
+                        connection.confirm_created_project(&expected)?;
                         // Observed on this capture: branches, warm and
                         // workspace.create accept it as a browsed project.
                         connection
@@ -1219,6 +1231,17 @@ pub(crate) fn project(
             };
             let project = match load_project(&lease, &connection, &path).await? {
                 Ok(p) => p,
+                // §5.53 "Creating a project": a name check reads a 404 as
+                // `not-found` ("available"); a 403 stays `access-denied`.
+                Err(intent_sourcecontrol::Error::Provider(
+                    intent_sourcecontrol::error::ProviderFailure {
+                        kind: intent_sourcecontrol::error::ProviderFailureKind::ProjectDenied,
+                        status: Some(404),
+                    },
+                )) => {
+                    r.public()?;
+                    return Ok(CheckoutResult::unavailable(CheckoutUnavailable::NotFound));
+                }
                 Err(e) => return failure(&r, &e),
             };
             r.private_projects(vec![path])?;

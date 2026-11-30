@@ -162,8 +162,8 @@ pub trait SourceControl: Send + Sync {
     }
 
     /// Create a repository with one initial README commit. Backs
-    /// `github.repos.create`. GitHub's `422` is an [`Error::Conflict`]; the
-    /// caller decides whether the name is taken by reading the repository.
+    /// `github.repos.create`. A `422` for a name a follow-up read finds is
+    /// [`Error::NameTaken`]; any other rejection keeps its usual error.
     async fn create_repo(&self, input: NewRepo) -> Result<Repo> {
         Err(Error::Unsupported(format!(
             "repository creation is not supported by this provider ({}/{})",

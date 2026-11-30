@@ -287,9 +287,7 @@ impl SourceControl for RecordingForge {
             input.description
         ]));
         if input.name == "taken" {
-            return Err(intent_sourcecontrol::Error::Conflict(
-                "422: Repository creation failed.".into(),
-            ));
+            return Err(intent_sourcecontrol::Error::NameTaken("acme/taken".into()));
         }
         Ok(serde_json::from_value(json!({
             "owner": input.owner, "name": input.name,
@@ -1794,11 +1792,6 @@ async fn repos_owners_and_create_wire_contract() {
     );
     assert!(
         calls.contains(&json!(["createRepo", "acme", "taken", false, null])),
-        "{calls:?}"
-    );
-    // "taken" is confirmed by reading the repository, not GitHub's text.
-    assert!(
-        calls.contains(&json!(["repo", "acme", "taken"])),
         "{calls:?}"
     );
 }

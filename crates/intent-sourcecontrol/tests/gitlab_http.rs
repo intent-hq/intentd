@@ -2374,6 +2374,38 @@ async fn namespaces_lead_with_the_personal_namespace_on_the_first_page_only() {
         .await
         .unwrap();
     assert_eq!(named.items[0].full_path, "alice");
+    // A page never exceeds its limit, the personal namespace included: groups
+    // are read `limit - 1` per page, and with limit 1 the personal namespace
+    // stands alone and its cursor starts the groups.
+    let requests_before = f.requests().len();
+    let single = provider
+        .list_namespaces(None, PageParams::first(1))
+        .await
+        .unwrap();
+    assert_eq!(single.items.len(), 1);
+    assert_eq!(single.items[0].full_path, "alice");
+    let groups = provider
+        .list_namespaces(
+            None,
+            PageParams {
+                limit: 1,
+                cursor: single.next_cursor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(groups.items.iter().all(|n| n.full_path != "alice"));
+    let new_requests = &f.requests()[requests_before..];
+    assert!(new_requests.iter().any(|r| r.path.contains("/namespaces?")
+        && r.path.contains("per_page=1")
+        && r.path.contains("page=1")));
+    let first_page_size = f
+        .requests()
+        .iter()
+        .find(|r| r.path.contains("/namespaces?"))
+        .map(|r| r.path.clone())
+        .unwrap();
+    assert!(first_page_size.contains("per_page=3"), "{first_page_size}");
     let namespace_requests: Vec<_> = f
         .requests()
         .into_iter()

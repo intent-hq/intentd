@@ -74,11 +74,13 @@ fn to_namespace(instance: &crate::GitlabInstance, value: &Value) -> Option<Gitla
 }
 
 impl GitLabSourceControl {
-    /// One page of candidate namespaces: the user's personal namespace
-    /// (`GET /user`) leads the first page only (no cursor) and, with a
-    /// `query`, only when its path or name contains it (ASCII
-    /// case-insensitive); then the groups `GET /namespaces` returns, in forge
-    /// order.
+    /// One page of candidate namespaces, at most `page.limit` items: the
+    /// user's personal namespace (`GET /user`) leads the first page only (no
+    /// cursor) and, with a `query`, only when its path or name contains it
+    /// (ASCII case-insensitive); then the groups `GET /namespaces` returns,
+    /// in forge order. Groups are read `limit - 1` per page so the first page
+    /// fits its personal row; with `limit` 1 the first page is the personal
+    /// namespace alone and its cursor starts the groups.
     ///
     /// # Errors
     /// Preserves typed upstream and pagination failures.
@@ -88,14 +90,14 @@ impl GitLabSourceControl {
         page: PageParams,
     ) -> Result<Page<GitlabNamespace>> {
         let query = query.map(str::trim).filter(|q| !q.is_empty());
-        let first = page.cursor.is_none();
-        let params = query
+        let limit = page.limit.clamp(1, 100);
+        let group_limit = limit.saturating_sub(1).max(1);
+        let params: Vec<(String, String)> = query
             .map(|q| vec![("search".into(), q.into())])
             .unwrap_or_default();
-        let groups = self.page("namespaces", params, page).await?;
         let instance = self.descriptor.instance();
         let mut items = Vec::new();
-        if first {
+        if page.cursor.is_none() {
             let user = self.get("user").await?;
             let username = string(&user, "username")?;
             let name = user["name"].as_str().unwrap_or(&username).to_owned();
@@ -112,8 +114,24 @@ impl GitLabSourceControl {
                     name,
                     kind: GitlabNamespaceKind::User,
                 });
+                if limit == 1 {
+                    return Ok(Page {
+                        items,
+                        next_cursor: Some(self.page_cursor("namespaces", &params, 1, 1)?),
+                    });
+                }
             }
         }
+        let groups = self
+            .page(
+                "namespaces",
+                params,
+                PageParams {
+                    limit: group_limit,
+                    cursor: page.cursor,
+                },
+            )
+            .await?;
         items.extend(
             groups
                 .items

@@ -1252,6 +1252,14 @@ pub const AGENT_FORBIDDEN_METHODS: &[(&str, &str)] = &[
         "github.identityProof.delete",
         "Deletes a forge identity proof.",
     ),
+    (
+        "github.repos.create",
+        "Creating a repository is a host owner's action (repo-create-owner-only).",
+    ),
+    (
+        "github.repos.owners",
+        "Repository creation is a host owner's action (repo-create-owner-only).",
+    ),
     ("github.revoke", "Revokes a forge credential."),
     ("host.exec", "Owner shell surface; agents use ws.host."),
     (

@@ -384,6 +384,36 @@ impl GitLabSourceControl {
         }
     }
 
+    /// The binding a page cursor carries: instance, pagination scope, path,
+    /// query and page size.
+    fn page_cursor_scope(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+        limit: u8,
+    ) -> Result<String> {
+        Ok(serde_json::to_string(&(
+            self.descriptor.instance().as_str(),
+            &self.pagination_scope,
+            path,
+            query,
+            limit,
+        ))?)
+    }
+
+    /// An opaque cursor for page `number` of `path`, bound like the cursors
+    /// [`Self::page_scoped`] returns.
+    fn page_cursor(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+        limit: u8,
+        number: u32,
+    ) -> Result<String> {
+        let scope = self.page_cursor_scope(path, query, limit.clamp(1, 100))?;
+        Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(&scope, number))?))
+    }
+
     async fn page_for(
         &self,
         path: &str,
@@ -402,13 +432,7 @@ impl GitLabSourceControl {
         request_scope: RequestScope<'_>,
     ) -> Result<Page<Value>> {
         let limit = page.limit.clamp(1, 100);
-        let scope = serde_json::to_string(&(
-            self.descriptor.instance().as_str(),
-            &self.pagination_scope,
-            path,
-            &query,
-            limit,
-        ))?;
+        let scope = self.page_cursor_scope(path, &query, limit)?;
         let current = match page.cursor {
             None => 1,
             Some(cursor) => {

@@ -1035,6 +1035,35 @@ impl RepositorySettledConnection {
                 });
     }
 
+    /// Lift a project denial for `selected` after the forge confirmed it
+    /// created that exact project with this credential (§5.53 "Creating a
+    /// project"): a name check's earlier 404 for the then-missing path must
+    /// not block selecting the new project. Other denials are untouched.
+    pub(crate) fn confirm_created_checkout_project(
+        &self,
+        selected: &RepositorySecretRequest,
+        project: &str,
+    ) {
+        let _ =
+            self.owner
+                .directory
+                .with_settled_metadata(Some(&selected.binding), |_, current| {
+                    if current != selected {
+                        return Err(Error::SecretMismatch);
+                    }
+                    let mut denials = self
+                        .owner
+                        .evidence
+                        .checkout_denials
+                        .lock()
+                        .map_err(|_| Error::Indeterminate)?;
+                    if denials.get(project) == Some(current) {
+                        denials.remove(project);
+                    }
+                    Ok(())
+                });
+    }
+
     pub(crate) fn observe_checkout_response(
         &self,
         stamp: &crate::repository_credentials::RepositoryDispatchStamp,

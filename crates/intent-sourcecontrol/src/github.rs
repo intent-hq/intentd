@@ -2143,8 +2143,18 @@ impl SourceControl for GitHubSourceControl {
         } else {
             format!("/orgs/{}/repos", input.owner)
         };
-        let v: Value = self.client().post(route, Some(&body)).await?;
-        map_repo(v)
+        match self.client().post::<_, Value>(route, Some(&body)).await {
+            Ok(v) => map_repo(v),
+            // Only a `422` may mean "taken", and only when the repository
+            // can then be read; GitHub's error text is never parsed.
+            Err(octocrab::Error::GitHub { ref source, .. })
+                if source.status_code.as_u16() == 422
+                    && self.get_repo(&input.owner, &input.name).await.is_ok() =>
+            {
+                Err(Error::NameTaken(format!("{}/{}", input.owner, input.name)))
+            }
+            Err(e) => Err(Error::from(e)),
+        }
     }
 
     async fn list_remote_branches(

@@ -417,13 +417,14 @@ impl SourceControl for StubForge {
             },
         ])
     }
-    /// `taken` → GitHub's 422; `denied` → an auth
+    /// `taken` → a confirmed taken name; `conflict` → another conflict; `denied` → an auth
     /// failure (missing scope / org policy); anything else is created.
     async fn create_repo(&self, input: intent_sourcecontrol::NewRepo) -> ScResult<Repo> {
         match input.name.as_str() {
-            // GitHub's 422; whether the name is taken is decided by a
-            // follow-up `get_repo` (`ghost` owners have no repositories).
-            "taken" => Err(ScError::Conflict("422: Repository creation failed.".into())),
+            // A 422 whose repository a follow-up read found.
+            "taken" => Err(ScError::NameTaken(format!("{}/taken", input.owner))),
+            // Any other conflict (a 409, or a 422 nothing confirms).
+            "conflict" => Err(ScError::Conflict("409: conflict".into())),
             "denied" => Err(ScError::Auth(
                 "You need admin access to the organization".into(),
             )),

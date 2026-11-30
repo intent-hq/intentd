@@ -35001,7 +35001,6 @@ impl WorkspaceApi for Services {
                 &self.secret_source(),
             )
             .await?;
-            let (owner, name) = (input.owner.clone(), input.name.clone());
             let created = sc
                 .create_repo(intent_sourcecontrol::NewRepo {
                     owner: input.owner,
@@ -35012,15 +35011,11 @@ impl WorkspaceApi for Services {
                 .await;
             match created {
                 Ok(r) => Ok(serde_json::json!({ "repo": github_browse_ops::repo_to_wire(&r) })),
-                // §5.27 "Creating repositories": a `422` is `repo-name-taken`
-                // only when a follow-up read finds the repository; GitHub's
-                // error text is never parsed. Anything else stays `-32603`.
-                Err(e @ intent_sourcecontrol::Error::Conflict(_)) => {
-                    if sc.get_repo(&owner, &name).await.is_ok() {
-                        Err(Error::RepoNameTaken(format!("{owner}/{name}")))
-                    } else {
-                        Err(pr_ops::map_sc_err(e))
-                    }
+                // §5.27 "Creating repositories": the provider reports a `422`
+                // whose repository a follow-up read found; anything else
+                // stays `-32603`.
+                Err(intent_sourcecontrol::Error::NameTaken(slug)) => {
+                    Err(Error::RepoNameTaken(slug))
                 }
                 Err(e) => Err(pr_ops::map_sc_err(e)),
             }

@@ -211,29 +211,22 @@ async fn create_for_another_owner_posts_to_the_org_and_omits_a_blank_description
     );
 }
 
-/// The provider only classifies by status: a `422` is a conflict whatever its
-/// text (the service decides "taken" with a follow-up read), a `403` is auth.
+/// Only a `422` triggers the read-back that confirms a taken name: a found
+/// repository is `NameTaken`, a missing one keeps the `422` conflict, and a
+/// `409` or `403` never reads back. GitHub's error text is never parsed.
 #[tokio::test]
-async fn create_rejections_are_classified_by_status_only() {
-    for (status, body) in [
-        (
-            422,
-            json!({"message":"Repository creation failed.","errors":[{"message":"name already exists on this account"}]}),
-        ),
-        (
-            422,
-            json!({"message":"Repository creation failed.","errors":[{"message":"visibility can't be private"}]}),
-        ),
-        (
-            403,
-            json!({"message":"You need admin access to the organization."}),
-        ),
+async fn only_a_confirmed_422_is_a_taken_name() {
+    for (status, exists, expect) in [
+        (422, true, "taken"),
+        (422, false, "conflict"),
+        (409, true, "conflict"),
+        (403, true, "auth"),
     ] {
-        let mock = spawn(move |seen| {
-            if seen.target == "/user" {
-                return (200, user());
-            }
-            (status, body.clone())
+        let mock = spawn(move |seen| match (seen.method.as_str(), seen.target.as_str()) {
+            ("GET", "/user") => (200, user()),
+            ("GET", "/repos/acme/tool") if exists => (200, created("acme", "tool")),
+            ("GET", "/repos/acme/tool") => (404, json!({"message":"Not Found"})),
+            _ => (status, json!({"message":"Repository creation failed.","errors":[{"message":"text the daemon ignores"}]})),
         })
         .await;
         let error = client(&mock)
@@ -245,10 +238,20 @@ async fn create_rejections_are_classified_by_status_only() {
             })
             .await
             .unwrap_err();
-        if status == 422 {
-            assert!(matches!(error, Error::Conflict(_)), "{error:?}");
-        } else {
-            assert!(matches!(error, Error::Auth(_)), "{error:?}");
+        match expect {
+            "taken" => assert!(
+                matches!(error, Error::NameTaken(ref s) if s == "acme/tool"),
+                "{error:?}"
+            ),
+            "conflict" => assert!(matches!(error, Error::Conflict(_)), "{error:?}"),
+            _ => assert!(matches!(error, Error::Auth(_)), "{error:?}"),
         }
+        let read_back = mock
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.target == "/repos/acme/tool");
+        assert_eq!(read_back, status == 422, "{status}");
     }
 }

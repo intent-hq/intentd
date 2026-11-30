@@ -106,6 +106,15 @@ impl GitlabCheckoutConnection {
         self.with_projects(&projects, None, false, action)
     }
 
+    /// After the forge confirmed creating `project` with this connection's
+    /// current credential, lift that project's denial (a name check's 404).
+    pub(crate) fn confirm_created_project(&self, project: &str) -> Result<()> {
+        let selected = self.selected(None).map_err(crate::pr_ops::map_sc_err)?;
+        self.original
+            .confirm_created_checkout_project(&selected, project);
+        Ok(())
+    }
+
     pub(crate) fn instance_base_url(&self) -> &str {
         self.original.descriptor().instance().as_str()
     }
