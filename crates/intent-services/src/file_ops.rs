@@ -371,6 +371,17 @@ pub fn write(root: &str, path: &str, content: &str) -> Result<Value> {
     Ok(json!({ "ok": true, "path": path, "size": size }))
 }
 
+/// `file_write_bytes`: [`write`] for bytes that need not be UTF-8; `size`
+/// is the byte length.
+pub fn write_bytes(root: &str, path: &str, content: &[u8]) -> Result<Value> {
+    let full = resolve_within(root, path)?;
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).map_err(|e: std::io::Error| io_err(&e))?;
+    }
+    std::fs::write(&full, content).map_err(|e: std::io::Error| io_err(&e))?;
+    Ok(json!({ "ok": true, "path": path, "size": content.len() }))
+}
+
 /// Reduce a client-supplied attachment file name to a safe basename: keep
 /// only the final path component (either separator style), then drop any
 /// remaining `..`/`.`/empty outcome. `None` when nothing usable is left.

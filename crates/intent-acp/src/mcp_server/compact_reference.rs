@@ -189,6 +189,10 @@ pub(crate) const ROUTES: &[(&str, &[&str])] = &[
         &["script.listPage", "script.create", "script.start"],
     ),
     (
+        "Build an app, tool, widget or utility to run in Intent → read the intent-app skill, then `ws.appLibrary.scaffold` a template and `ws.appLibrary.install` it (Labs; the user approves it).",
+        &["appLibrary.scaffold", "appLibrary.install"],
+    ),
+    (
         "Wait for a script → command mode: end your turn only when start's `autoMonitor.ok` is true. Service: `ws.script.monitor(scriptId, { ttlMs, runId, outputPattern })`, end your turn only on `ok: true`. On a refusal or `autoMonitorError` follow `ws.help(\"script\")`; `run-finished` means read `ws.script.output` now. Stop with `ws.script.stop`.",
         &["script.monitor", "script.output", "script.stop"],
     ),

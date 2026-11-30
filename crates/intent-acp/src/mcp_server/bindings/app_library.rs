@@ -1,8 +1,11 @@
 //! `ws.appLibrary.*` bindings — install Intent apps (PROTOCOL §5.60, Labs).
 //!
-//! An agent that built an app bundle in its workspace installs it into the
+//! An agent writes an app bundle into its workspace from a vendored template
+//! with `ws.appLibrary.scaffold` (no router call: the files come from
+//! [`crate::intent_app_kit`] and land through
+//! [`WorkspaceApi::file_write_bytes`] as the agent), installs it into the
 //! daemon's app library with `ws.appLibrary.install`, and reads the library
-//! with `list` / `get`. Every call runs the router `app.*` method through
+//! with `list` / `get`. Those three run the router `app.*` method through
 //! [`WorkspaceApi::app_call`] as the calling agent (`Caller::Agent`), bound
 //! to the caller's own workspace: the binding sets `workspaceId` itself and
 //! refuses one from the caller.
@@ -17,10 +20,11 @@
 
 use std::sync::Arc;
 
-use intent_core::{WorkspaceApi, WorkspaceId};
+use intent_core::{AgentId, WorkspaceApi, WorkspaceId};
 use serde_json::{json, Map, Value};
 
-use super::{opt_strict_bool, req_str};
+use super::{map_err, opt_str, opt_strict_bool, req_str};
+use crate::intent_app_kit;
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -31,15 +35,18 @@ pub(crate) const PRELUDE: &str = r"
                 ? { ...(opts || {}), path: pathOrOpts }
                 : (pathOrOpts || {}),
         }),
+        scaffold: (opts) => host({ method: 'appLibrary.scaffold', args: opts || {} }),
         list: () => host({ method: 'appLibrary.list', args: {} }),
         get: (appId) => host({ method: 'appLibrary.get', args: { appId } }),
     };
 ";
 
-/// `ws.help("appLibrary")`. Labs: the namespace is installed for every
-/// agent but documented only here, so the tool description and the system
-/// prompt do not promote it. The intent-apps skill names this tool.
-pub(crate) const HELP: &str = "  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs. Install an Intent app bundle from this workspace into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
+/// The `ws.appLibrary` doc lines, verbatim in both static tool descriptions
+/// (`tools::WORKSPACE_API_DESCRIPTION*`; a test holds them equal), so the
+/// capability map, the `Namespaces` index and `ws.help("appLibrary")` list
+/// the namespace on every bridge that installs it. Every line says Labs.
+pub(crate) const HELP: &str = "  ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new Intent app bundle into this workspace from a template bundled with Intent. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
+  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs: install an Intent app bundle from this workspace into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
     The user approves each bundle hash in the app library. Agents cannot approve or open apps, so tell the user `nextStep`. Errors start with the contract code: `invalid-manifest` (with the JSON pointer `field`), `invalid-bundle`, `path-not-found`, `app-exists`. A level 3 manifest lists `permissions.scopes` for each of `network`, `exec`, `fsRead` / `fsWrite` (`fs`) and `secrets`; the user can narrow each scope at approval, and `app.risk` shows what the approval dialog flags as critical.
   ws.appLibrary.list() → { apps }  // Labs. Installed apps as `install` summary rows, sorted by name.
   ws.appLibrary.get(appId) → { app }  // Labs. One installed app with every field (window, source, publisher, signature); an unknown id fails with `app-not-found`.";
@@ -75,15 +82,82 @@ const DRY_RUN_NOTE: &str =
 pub(crate) async fn dispatch(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
     match method {
+        "scaffold" => scaffold(api, ws, caller_agent_id, args).await,
         "install" => install(api, ws, args).await,
         "list" => list(api).await,
         "get" => get(api, args).await,
         other => Err(format!("host: unknown method `appLibrary.{other}`")),
     }
+}
+
+/// What the agent does after a scaffold.
+fn scaffold_next_step(path: &str) -> String {
+    format!(
+        "Edit the app in {path} (keep intent-sdk/ as is), then validate with ws.appLibrary.install({{ path: {}, dryRun: true }}) and install without dryRun.",
+        Value::from(path)
+    )
+}
+
+async fn scaffold(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+    args: &Value,
+) -> Result<Value, String> {
+    if let Some(key) = args.as_object().and_then(|obj| {
+        obj.keys()
+            .find(|k| !matches!(k.as_str(), "path" | "id" | "name" | "template"))
+    }) {
+        return Err(format!(
+            "invalid params: unknown key `{key}` (expected path, id, name, template?)"
+        ));
+    }
+    let path = req_str(args, "path")?;
+    let path = path.trim_end_matches('/');
+    if path.trim().is_empty() || path == "." {
+        return Err(
+            "invalid params: `path` must name a new bundle folder, for example apps/<id>"
+                .to_owned(),
+        );
+    }
+    let id = req_str(args, "id")?;
+    let name = req_str(args, "name")?;
+    let template = opt_str(args, "template");
+    let files =
+        intent_app_kit::scaffold(template.as_deref(), &id, &name).map_err(|e| e.to_string())?;
+    let caller = caller_agent_id.cloned();
+    // A missing folder fails to list; an existing one must be empty, so a
+    // scaffold never overwrites an app.
+    if let Ok(Value::Array(entries)) = api
+        .file_list(ws.clone(), path.to_owned(), caller.clone())
+        .await
+    {
+        if !entries.is_empty() {
+            return Err(format!(
+                "path-not-empty: {path} already has files; pick a new folder or edit the bundle there"
+            ));
+        }
+    }
+    let mut written = Vec::with_capacity(files.len());
+    for (rel, bytes) in files {
+        let file = format!("{path}/{rel}");
+        api.file_write_bytes(ws.clone(), file, bytes, caller.clone())
+            .await
+            .map_err(map_err)?;
+        written.push(rel);
+    }
+    Ok(json!({
+        "ok": true,
+        "path": path,
+        "template": template.as_deref().unwrap_or(intent_app_kit::TEMPLATES[0]),
+        "files": written,
+        "nextStep": scaffold_next_step(path),
+    }))
 }
 
 async fn install(
@@ -230,7 +304,7 @@ mod tests {
 
     #[test]
     fn help_names_every_bound_method() {
-        for method in ["install", "list", "get"] {
+        for method in ["scaffold", "install", "list", "get"] {
             assert!(
                 HELP.contains(&format!("  ws.appLibrary.{method}(")),
                 "{method}"
@@ -304,5 +378,117 @@ mod tests {
         )
         .into_error();
         assert_eq!(app_err(e), "invalid-bundle: invalid bundle: too many files");
+    }
+
+    /// Records `file_write_bytes`; `file_list` answers `listing` (or fails
+    /// like a missing folder).
+    #[derive(Default)]
+    struct FilesApi {
+        listing: Option<Value>,
+        written: std::sync::Mutex<Vec<(String, Vec<u8>, Option<AgentId>)>>,
+    }
+
+    impl WorkspaceApi for FilesApi {
+        fn file_list(
+            &self,
+            _workspace_id: WorkspaceId,
+            _path: String,
+            _caller_agent_id: Option<AgentId>,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+            let listing = self.listing.clone();
+            Box::pin(async move {
+                listing.ok_or_else(|| intent_core::Error::NotFound("missing".to_owned()))
+            })
+        }
+
+        fn file_write_bytes(
+            &self,
+            _workspace_id: WorkspaceId,
+            path: String,
+            content: Vec<u8>,
+            caller_agent_id: Option<AgentId>,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+            self.written
+                .lock()
+                .unwrap()
+                .push((path, content, caller_agent_id));
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+    }
+
+    #[tokio::test]
+    async fn scaffold_writes_a_template_bundle_as_the_agent() {
+        let fake = Arc::new(FilesApi::default());
+        let api: Arc<dyn WorkspaceApi> = fake.clone();
+        let agent = AgentId::from_string("agent-1".to_owned());
+        let args = json!({ "path": "apps/focus/", "id": "focus", "name": "Focus", "template": "repo-glance" });
+        let out = dispatch(&api, &ws(), Some(&agent), "scaffold", &args)
+            .await
+            .unwrap();
+        assert_eq!(out["path"], "apps/focus");
+        assert_eq!(out["template"], "repo-glance");
+        assert!(
+            out["nextStep"].as_str().unwrap().contains("dryRun: true"),
+            "{out}"
+        );
+        let written = fake.written.lock().unwrap();
+        assert_eq!(written.len(), out["files"].as_array().unwrap().len());
+        assert!(written
+            .iter()
+            .all(|(_, _, caller)| caller.as_ref() == Some(&agent)));
+        let manifest = written
+            .iter()
+            .find(|(path, _, _)| path == "apps/focus/intent-app.json")
+            .unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest.1).unwrap();
+        assert_eq!(
+            (manifest["id"].as_str(), manifest["name"].as_str()),
+            (Some("focus"), Some("Focus"))
+        );
+        assert!(written
+            .iter()
+            .any(|(path, _, _)| path == "apps/focus/icon.png"));
+        assert!(written
+            .iter()
+            .any(|(path, _, _)| path == "apps/focus/intent-sdk/index.js"));
+    }
+
+    #[tokio::test]
+    async fn scaffold_refuses_a_folder_with_files_and_bad_params() {
+        let api: Arc<dyn WorkspaceApi> = Arc::new(FilesApi {
+            listing: Some(json!([{ "name": "index.html", "type": "file" }])),
+            ..FilesApi::default()
+        });
+        let args = json!({ "path": "apps/x", "id": "xyz", "name": "X" });
+        let err = dispatch(&api, &ws(), None, "scaffold", &args)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("path-not-empty:"), "{err}");
+
+        let api: Arc<dyn WorkspaceApi> = Arc::new(FilesApi::default());
+        for (args, want) in [
+            (
+                json!({ "path": "apps/x", "id": "xyz", "name": "X", "force": true }),
+                "invalid params: unknown key `force`",
+            ),
+            (
+                json!({ "path": ".", "id": "xyz", "name": "X" }),
+                "invalid params: `path`",
+            ),
+            (json!({ "path": "apps/x", "name": "X" }), "id is required"),
+            (
+                json!({ "path": "apps/x", "id": "X", "name": "X" }),
+                "invalid-manifest:",
+            ),
+            (
+                json!({ "path": "apps/x", "id": "xyz", "name": "X", "template": "nope" }),
+                "unknown-template:",
+            ),
+        ] {
+            let err = dispatch(&api, &ws(), None, "scaffold", &args)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(want), "{args}: {err}");
+        }
     }
 }

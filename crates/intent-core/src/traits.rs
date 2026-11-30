@@ -9206,6 +9206,25 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// Like [`Self::file_write`] for bytes that need not be UTF-8 (an app
+    /// template's icon): same containment, guards and attribution, returning
+    /// `{ ok: true, path, size }` with `size` the byte length. Workspace API
+    /// only (`ws.appLibrary.scaffold`); no router method.
+    fn file_write_bytes(
+        &self,
+        workspace_id: WorkspaceId,
+        path: String,
+        content: Vec<u8>,
+        caller_agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, path, content, caller_agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_write_bytes not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `file.list`: directory entries as a **bare array** of
     /// `{ name, type }` (`type` = `"file"`/`"directory"`); `path` defaults to
     /// `"."` (PROTOCOL §5.10).
