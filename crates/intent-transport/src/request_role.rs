@@ -553,15 +553,27 @@ pub fn request_write_scope_enabled() -> bool {
     REQUEST_WRITE_SCOPE.load(Ordering::Relaxed)
 }
 
-/// `workspace.update` fields that reach owner work, so a call carrying one
-/// dispatches as the owner: `archived` and `status` can flip the archive
-/// lifecycle (the archive script and its in-process gates), and
-/// `repositoryPath` spawns the repository-owner backfill.
-pub const OWNER_ONLY_UPDATE_FIELDS: &[&str] = &["archived", "status", "repositoryPath"];
+/// The `workspace.update` fields a request-safe call may carry (besides
+/// `workspaceId`); a call with any other field dispatches as the owner. An
+/// allow-list, so a new `WorkspaceUpdate` field is owner work until someone
+/// adds it here with a fixture (`request_write_scope.rs` runs every one).
+/// Left out on purpose: `archived` and `status` can flip the archive
+/// lifecycle (the archive script and its in-process gates),
+/// `repositoryPath` spawns the repository-owner backfill, and the path,
+/// branch, setup and pull-request fields are not proven yet.
+pub const REQUEST_SAFE_UPDATE_FIELDS: &[&str] = &[
+    "title",
+    "tags",
+    "statusMessage",
+    "statusImageAssetId",
+    "label",
+    "autoArchiveDisabled",
+    "attention",
+];
 
 /// Whether a call of `method` with `params` is request-safe: its label is
-/// [`RequestLabel::RequestSafe`] and, for `workspace.update`, it carries no
-/// [`OWNER_ONLY_UPDATE_FIELDS`].
+/// [`RequestLabel::RequestSafe`] and, for `workspace.update`, it carries only
+/// [`REQUEST_SAFE_UPDATE_FIELDS`].
 #[must_use]
 pub fn request_safe_call(
     method: &str,
@@ -569,9 +581,9 @@ pub fn request_safe_call(
 ) -> bool {
     label(method) == Some(RequestSafe)
         && (method != "workspace.update"
-            || !OWNER_ONLY_UPDATE_FIELDS
-                .iter()
-                .any(|field| params.contains_key(*field)))
+            || params.keys().all(|field| {
+                field == "workspaceId" || REQUEST_SAFE_UPDATE_FIELDS.contains(&field.as_str())
+            }))
 }
 
 /// The scope log to dispatch a call under: `Some` only when the switch is
@@ -767,11 +779,19 @@ mod tests {
             "workspace.update",
             &params(serde_json::json!({ "workspaceId": "w", "title": "t", "tags": [] }))
         ));
-        for field in OWNER_ONLY_UPDATE_FIELDS {
+        for field in [
+            "archived",
+            "status",
+            "repositoryPath",
+            "branch",
+            "setupScript",
+            "prNumber",
+            "aFieldAddedLater",
+        ] {
             assert!(
                 !request_safe_call(
                     "workspace.update",
-                    &params(serde_json::json!({ "workspaceId": "w", *field: null }))
+                    &params(serde_json::json!({ "workspaceId": "w", "title": "t", field: null }))
                 ),
                 "{field}"
             );

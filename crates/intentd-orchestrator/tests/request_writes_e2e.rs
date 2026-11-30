@@ -68,16 +68,54 @@ fn with_database(url: &str, name: &str) -> String {
 
 /// A fresh database of its own: the binary serves client listeners only
 /// for the `default` tenant, so each test needs its own `default`.
-async fn fresh_database(base: &str, run: &str) -> String {
-    let name = format!("request_writes_e2e_{run}");
+/// Created as `{DB_PREFIX}<unix secs>_<uuid>`; [`drop_database`] removes it at
+/// the end, and a later run drops any left over an hour by a crashed one.
+const DB_PREFIX: &str = "request_writes_e2e_";
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+/// Drop database `name` (one of this test's), closing its connections.
+async fn drop_database(server: &postgres::PgPool, name: &str) {
+    // The name is this test's own `DB_PREFIX<secs>_<uuid>`.
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+    )))
+    .execute(server)
+    .await;
+}
+
+/// A fresh database; the name to drop it by and its URL.
+async fn fresh_database(base: &str, run: &str) -> (String, String) {
+    let now = unix_secs();
+    let name = format!("{DB_PREFIX}{now}_{run}");
     let server = postgres::connect(base, 1).await.expect("connect to server");
-    // The name is this test's own `request_writes_e2e_<uuid>`.
+    let leftovers: Vec<String> =
+        sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE $1")
+            .bind(format!("{DB_PREFIX}%"))
+            .fetch_all(&server)
+            .await
+            .expect("list leftover test databases");
+    for stale in leftovers {
+        let created = stale
+            .strip_prefix(DB_PREFIX)
+            .and_then(|rest| rest.split_once('_'))
+            .and_then(|(secs, _)| secs.parse::<u64>().ok());
+        if created.is_some_and(|secs| secs + 3600 < now) {
+            drop_database(&server, &stale).await;
+        }
+    }
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&server)
         .await
         .expect("create the test database");
     server.close().await;
-    with_database(base, &name)
+    let url = with_database(base, &name);
+    (name, url)
 }
 
 /// A local-socket client that keeps the event notifications it reads.
@@ -160,7 +198,7 @@ impl Client {
 async fn exercise(request_writes: bool) -> Option<String> {
     let base = url()?;
     let run = uuid::Uuid::new_v4().simple().to_string();
-    let url = fresh_database(&base, &run).await;
+    let (database, url) = fresh_database(&base, &run).await;
     let pool = postgres::connect(&url, 4).await.expect("connect");
     postgres::migrate(&pool).await.expect("migrate");
     // The one tenant with client listeners.
@@ -212,7 +250,7 @@ async fn exercise(request_writes: bool) -> Option<String> {
         command.env_remove(REQUEST_WRITES_ENV);
     }
     // Killed with its process group when this test ends.
-    let _child = GuardedChild::spawn(&mut command).expect("start the orchestrator");
+    let child = GuardedChild::spawn(&mut command).expect("start the orchestrator");
     let _log = LogOnPanic(log_path.clone());
 
     let mut client = Client::connect(&socket).await;
@@ -276,7 +314,17 @@ async fn exercise(request_writes: bool) -> Option<String> {
     let row = seed.get_workspace(&ws).await.expect("read the row back");
     assert_eq!(row.title, "Renamed");
     assert_eq!(row.attention, intent_core::WorkspaceAttention::None);
-    Some(std::fs::read_to_string(&log_path).unwrap())
+    let log = std::fs::read_to_string(&log_path).unwrap();
+
+    drop(child);
+    drop(seed);
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+    Some(log)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -836,11 +836,14 @@ pub(crate) async fn prepare_message(
         let result = match gate {
             Ok(()) => match api.home_route(method, &params).await {
                 // An allow-listed method, with the switch on, writes through
-                // the request role (`request_role`). The scope future is
-                // awaited directly so the request future does not grow.
+                // the request role (`request_role`). The scoped arm is boxed
+                // off this frame, so it cannot grow the request future.
                 None => match crate::request_role::request_write_scope(method, &params) {
                     Some(log) => {
-                        intent_core::request_scope::scope(log, dispatch(api, method, &params)).await
+                        crate::stack_frame::boxed_await(|| {
+                            intent_core::request_scope::scope(log, dispatch(api, method, &params))
+                        })
+                        .await
                     }
                     None => dispatch(api, method, &params).await,
                 },

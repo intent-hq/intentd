@@ -857,6 +857,9 @@ async fn request_scope_refuses_owner_only_writes() {
 /// in a process that holds a claim still compares the owner: once another
 /// process took the tenant over, the write refuses with `NotOwner` (and
 /// fires the claim's fence) instead of slipping through as a request write.
+/// This proves the scope does not loosen the claim fence (an unscoped owner
+/// write is refused the same way); `request_scope_refuses_owner_only_writes`
+/// proves the mapping to the request role.
 #[tokio::test]
 async fn a_scoped_owner_write_stops_at_a_takeover() {
     use intent_core::request_scope::{scope, ScopeLog};

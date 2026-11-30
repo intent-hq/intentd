@@ -409,6 +409,9 @@ impl EventBus {
             tokio::task::yield_now().await;
             return Ok(event);
         }
+        // The writer task appends the event as the owner, outside any
+        // request-write scope: accepted owner-local state for stage C.
+        intent_core::request_scope::accepted_owner_local("event_writer");
         let (tx, rx) = oneshot::channel();
         let req = (ev.clone(), tx);
         writer_tx

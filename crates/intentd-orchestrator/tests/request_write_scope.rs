@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use intent_core::request_scope::{scope, ScopeCounts, ScopeLog};
+use intent_core::request_scope::{scope, ScopeCounts, ScopeLog, ACCEPTED_OWNER_LOCAL};
 use intent_core::{with_caller, AgentId, Caller, WorkspaceId};
 use intent_services::feature_api::EventBus;
 use intent_services::test_support::fixtures;
@@ -163,6 +163,8 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 "statusMessage": "request write",
                 "label": "R1",
                 "autoArchiveDisabled": true,
+                "statusImageAssetId": null,
+                "attention": "review_required",
             }),
             events: &["workspace:updated"],
             effect: Effect::Title("Renamed"),
@@ -224,6 +226,23 @@ async fn request_safe_methods_touch_only_shared_gates() {
     let api = services(&store);
 
     let methods: Vec<_> = request_role::methods_labelled(RequestLabel::RequestSafe).collect();
+    // The workspace.update fixture runs every request-safe field.
+    let update = fixture("workspace.update", &api, &store, &WorkspaceId::new()).await;
+    let mut fields: Vec<&str> = update
+        .params
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .filter(|field| *field != "workspaceId")
+        .collect();
+    fields.sort_unstable();
+    let mut safe = request_role::REQUEST_SAFE_UPDATE_FIELDS.to_vec();
+    safe.sort_unstable();
+    assert_eq!(
+        fields, safe,
+        "the workspace.update fixture covers every request-safe field"
+    );
     assert!(!methods.is_empty());
     for method in methods {
         let ws = seed_workspace(&store).await;
@@ -244,6 +263,14 @@ async fn request_safe_methods_touch_only_shared_gates() {
             counts.owner_local.is_empty(),
             "{method} reached a process-local gate (or spawned a daemon task): {counts:?}"
         );
+        // Owner-local state it still hands work to must be on the accepted
+        // list, which says what stage D needs instead.
+        for gate in &counts.accepted {
+            assert!(
+                ACCEPTED_OWNER_LOCAL.iter().any(|(name, _)| name == gate),
+                "{method}: {gate} is not accepted: {counts:?}"
+            );
+        }
         assert!(
             counts.writes_opened >= 1,
             "{method} opened no write, so the fixture proves nothing: {counts:?}"
@@ -350,9 +377,11 @@ async fn wait_for_expiry(pool: &PgPool, tenant: &str) {
 
 /// Process 1 serves `workspace.setAutoCommit` inside the scope and is held
 /// right after the scope opens; process 2 takes the tenant over; on
-/// release, process 1's write is refused (the request fence still compares
-/// the owner in a process that holds a claim, and fires its fence) and the
-/// row is unchanged.
+/// release, process 1's write is refused with `NotOwner` and the row is
+/// unchanged. This proves the scope does not loosen the claim fence: the
+/// request fence still compares the owner in a process that holds a claim
+/// (an unscoped owner write is refused the same way). The scope-to-request
+/// mapping itself is `write_role.rs`'s `request_scope_refuses_owner_only_writes`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scoped_request_write_is_refused_after_a_takeover() {
     let Some(pool) = pool().await else { return };
@@ -391,7 +420,11 @@ async fn a_scoped_request_write_is_refused_after_a_takeover() {
     park.release();
     let reply = write.await.expect("the write task");
 
-    assert!(reply.get("error").is_some(), "refused: {reply}");
+    assert_eq!(
+        reply["error"]["code"],
+        json!(-32603),
+        "refused as NotOwner (an internal-class domain error): {reply}"
+    );
     let fence = store_1.tenant_fence().expect("process 1's claim");
     assert!(
         fence.is_fenced(),

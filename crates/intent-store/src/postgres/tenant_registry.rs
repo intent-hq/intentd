@@ -342,10 +342,27 @@ mod request_role_inventory {
         let body = body.split_once("\n}").expect("struct end").0;
         body.lines()
             .map(str::trim)
-            .filter(|line| !line.starts_with("//") && !line.starts_with('#'))
-            .filter_map(|line| line.trim_start_matches("pub(crate) ").split_once(':'))
-            .map(|(name, _)| name.trim().to_owned())
-            .filter(|name| !name.is_empty() && !name.contains(' '))
+            .filter(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'))
+            .map(|line| {
+                // Any visibility: `pub`, `pub(crate)`, `pub(super)`, `pub(in ..)`.
+                let rest = match line.strip_prefix("pub") {
+                    Some(rest) if rest.starts_with('(') => {
+                        rest.split_once(')').map_or(rest, |(_, after)| after)
+                    }
+                    Some(rest) if rest.starts_with(' ') => rest,
+                    _ => line,
+                };
+                let name = rest.split_once(':').map(|(name, _)| name.trim());
+                match name {
+                    Some(name)
+                        if !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                    {
+                        name.to_owned()
+                    }
+                    _ => panic!("{struct_name}: cannot read a field from {line:?}"),
+                }
+            })
             .collect()
     }
 
