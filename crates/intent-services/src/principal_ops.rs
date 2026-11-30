@@ -598,7 +598,7 @@ impl Services {
     /// [`crate::harness::Harness::collaborator_sender_preamble`] rendered
     /// from the principal row's `login` / `display_name` (a vanished row
     /// falls back to the principal id).
-    pub(crate) async fn collaborator_sender_preamble(
+    async fn collaborator_sender_preamble(
         &self,
         workspace_id: &WorkspaceId,
     ) -> Result<Option<String>> {
@@ -655,6 +655,17 @@ impl Services {
             display_name,
             &principal_id.0,
         )))
+    }
+
+    /// [`Self::collaborator_sender_preamble`] for tests outside this module.
+    /// Production code applies the preamble only through the shared sender
+    /// steps, together with the principal stamp.
+    #[cfg(test)]
+    pub(crate) async fn collaborator_sender_preamble_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<String>> {
+        self.collaborator_sender_preamble(workspace_id).await
     }
 
     /// [`Self::collaborator_sender_preamble`] keyed by the target agent
@@ -1975,6 +1986,22 @@ mod tests {
                 content, "edited",
                 "a rejected restamp leaves the text alone"
             );
+        })
+        .await;
+
+        let owner = QueuedEditSender {
+            person: true,
+            preamble: None,
+        };
+        with_caller(wire(&editor), async {
+            let mut content = "edited".to_string();
+            let QueuedEditMetadata::Replace(Some(metadata)) =
+                owner.attribute(&human, &mut content).expect("restamp")
+            else {
+                panic!("an owner's edit of a human entry is restamped");
+            };
+            assert_eq!(metadata[FROM_PRINCIPAL_ID_KEY], json!(editor.as_str()));
+            assert_eq!(content, "edited", "the owner gets no preamble");
         })
         .await;
 

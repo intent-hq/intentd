@@ -120,7 +120,7 @@ async fn member_sender_preamble_uses_bound_person_without_an_explicit_workspace_
     svc.store.insert_workspace(&workspace(&ws)).await.unwrap();
     with_caller(caller(&member), async {
         let preamble = svc
-            .collaborator_sender_preamble(&ws)
+            .collaborator_sender_preamble_for_test(&ws)
             .await
             .unwrap()
             .expect("member sender preamble");
@@ -154,7 +154,10 @@ async fn member_created_workspace_initial_prompt_carries_sender_preamble() {
                 .await
                 .unwrap();
             let ws = created.workspace.id.clone();
-            let preamble = svc.collaborator_sender_preamble(&ws).await.unwrap();
+            let preamble = svc
+                .collaborator_sender_preamble_for_test(&ws)
+                .await
+                .unwrap();
             let agent = AgentId::from(created.initial_agent.unwrap()["id"].as_str().unwrap());
             let session = svc
                 .store
