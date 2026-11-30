@@ -492,6 +492,17 @@ async fn a_guarded_restore_keeps_another_process_write() {
     assert_eq!(b_secrets.load("token").await.unwrap(), None);
     assert_eq!(b_secrets.load("sibling").await.unwrap(), None);
 
+    // A cleared secret (stored "") is this handle's write too.
+    a_secrets.store("token", "").await.unwrap();
+    assert!(a_secrets
+        .restore_if_unchanged("token", &[""], &[("token", Some("old"))])
+        .await
+        .unwrap());
+    assert_eq!(
+        b_secrets.load("token").await.unwrap().as_deref(),
+        Some("old")
+    );
+
     // A handle that never wrote the account has nothing to undo.
     b_secrets.store("token", "b2").await.unwrap();
     assert!(!a_secrets

@@ -231,10 +231,7 @@ pub trait SecretStore: Send + Sync {
         written: &[&str],
         restore: &[(&str, Option<&str>)],
     ) -> Result<bool> {
-        if !self
-            .load(guard)?
-            .is_some_and(|value| written.contains(&value.as_str()))
-        {
+        if !holds_written(self.load(guard)?.as_deref(), written) {
             return Ok(false);
         }
         for (account, prior) in restore {
@@ -288,6 +285,14 @@ impl SecretStore for WithoutHostCredentials {
     }
 }
 
+/// Whether a loaded value is one of `written`. `load` reports a stored empty
+/// value as absent, so an absent value matches a written `""` (a clear).
+fn holds_written(current: Option<&str>, written: &[&str]) -> bool {
+    written
+        .iter()
+        .any(|value| current == Some(*value) || (value.is_empty() && current.is_none()))
+}
+
 /// A shared handle to a [`SecretStore`], cheap to clone into a blocking task.
 pub type SharedSecretStore = std::sync::Arc<dyn SecretStore>;
 
@@ -315,9 +320,7 @@ impl SecretStore for FileSecretStore {
             return backend.restore_if_unchanged(guard, written, restore);
         }
         // One process owns the file: load, compare, write, as the default.
-        if !FileSecretStore::load(self, guard)?
-            .is_some_and(|value| written.contains(&value.as_str()))
-        {
+        if !holds_written(FileSecretStore::load(self, guard)?.as_deref(), written) {
             return Ok(false);
         }
         for (account, prior) in restore {
@@ -919,6 +922,15 @@ mod tests {
                 .unwrap());
             assert_eq!(store.load("token").unwrap().as_deref(), Some("old"));
             assert_eq!(store.load("sibling").unwrap(), None);
+        }
+        // A batch that cleared the secret (stored "") restores over its clear:
+        // `load` reports the empty value as absent.
+        for store in stores {
+            store.store("token", "").unwrap();
+            assert!(store
+                .restore_if_unchanged("token", &[""], &[("token", Some("old"))])
+                .unwrap());
+            assert_eq!(store.load("token").unwrap().as_deref(), Some("old"));
         }
         // The derived handle wrote under its prefix, never the bare account.
         assert_eq!(backend.load("token").unwrap().as_deref(), Some("old"));
