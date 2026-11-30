@@ -1949,19 +1949,44 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
     let (a, b, c) = (aid("agent-a"), aid("agent-b"), aid("agent-c"));
     assert!(!store.has_advisory_wake_delivery(&a, &b).await.unwrap());
     store
-        .record_advisory_wake_delivery(&a, &b, tenant)
+        .record_advisory_wake_delivery(&a, &b, tenant, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_advisory_wake_delivery(&a, &b)
+            .await
+            .unwrap()
+            .unwrap()
+            .advised_prs,
+        Some(Vec::new())
+    );
+    let advised = vec!["monitor-1".to_string(), "monitor-2".to_string()];
+    store
+        .record_advisory_wake_delivery(&a, &b, "again", &advised)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_advisory_wake_delivery(&a, &b)
+            .await
+            .unwrap()
+            .unwrap()
+            .advised_prs,
+        Some(advised),
+        "a refresh replaces the advised set"
+    );
+    assert!(store
+        .get_advisory_wake_delivery(&b, &a)
+        .await
+        .unwrap()
+        .is_none());
+    store
+        .record_advisory_wake_delivery(&a, &c, tenant, &[])
         .await
         .unwrap();
     store
-        .record_advisory_wake_delivery(&a, &b, "again")
-        .await
-        .unwrap();
-    store
-        .record_advisory_wake_delivery(&a, &c, tenant)
-        .await
-        .unwrap();
-    store
-        .record_advisory_wake_delivery(&c, &b, tenant)
+        .record_advisory_wake_delivery(&c, &b, tenant, &[])
         .await
         .unwrap();
     assert!(store.has_advisory_wake_delivery(&a, &b).await.unwrap());
@@ -1975,11 +2000,11 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
     assert!(!store.has_advisory_wake_delivery(&a, &b).await.unwrap());
     assert!(!store.has_advisory_wake_delivery(&c, &b).await.unwrap());
     store
-        .record_advisory_wake_delivery(&a, &b, tenant)
+        .record_advisory_wake_delivery(&a, &b, tenant, &[])
         .await
         .unwrap();
     store
-        .record_advisory_wake_delivery(&a, &c, tenant)
+        .record_advisory_wake_delivery(&a, &c, tenant, &[])
         .await
         .unwrap();
     store
@@ -1995,7 +2020,7 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
     if tenant == "decoy" {
         for (parent, child) in [(&a, &b), (&a, &c), (&c, &b)] {
             store
-                .record_advisory_wake_delivery(parent, child, "decoy")
+                .record_advisory_wake_delivery(parent, child, "decoy", &[])
                 .await
                 .unwrap();
         }

@@ -8620,7 +8620,7 @@ async fn clear_advisory_wake_deliveries_for_children_matches_child_side_only() {
     ];
     for (p, c) in pairs {
         store
-            .record_advisory_wake_delivery(p, c, "2026-01-01T00:00:00Z")
+            .record_advisory_wake_delivery(p, c, "2026-01-01T00:00:00Z", &[])
             .await
             .expect("record marker");
     }
