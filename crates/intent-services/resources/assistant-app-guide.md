@@ -665,8 +665,11 @@ prefer a saved login over a key, so their API key profiles run in a folder of th
 on the machine that runs the agent (`~/.intent/grok-api-key/`, `~/.intent/cursor-api-key/`):
 the user's own login is never used or changed, and a Grok key profile does not see the
 user's own Grok settings or skills. Cursor has no npm package, so each runner needs
-`cursor-agent` installed. Older versions may offer profiles for Claude Code and Codex
-only. **Advanced** is the raw editor: a name and
+`cursor-agent` installed. Grok, Cursor and DeepSeek Harness also offer **Set API key**,
+which saves the key on the provider's Default configuration instead of a profile, so
+agents that pick the provider without a profile use it; there a saved Grok or Cursor
+login (or a key saved with `dsh web`) still takes priority. Older versions may offer
+profiles for Claude Code and Codex only, or lack **Set API key**. **Advanced** is the raw editor: a name and
 environment variables (literal values, **Empty value**, or **Unset**; no shell
 expansion). Use `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or `GROK_HOME` to choose an account folder; there
 only, a leading `~` or `~/` means the provider host user's home folder (`~user` stays
