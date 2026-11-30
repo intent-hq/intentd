@@ -307,6 +307,66 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    /// One writer transaction: when `guard`'s row passes `held`, write each
+    /// of `restore` (`None` deletes) and return `true`; else write nothing
+    /// and return `false`. The writer lock serializes every tenant write,
+    /// and the row lock keeps the check and the writes in one step.
+    async fn restore_tenant_secrets_if_unchanged(
+        &self,
+        guard: &str,
+        held: impl FnOnce(&Sealed) -> bool + Send,
+        restore: &[(String, Option<Sealed>)],
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query_as::<_, Sealed>(
+            "SELECT key_id, nonce, ciphertext FROM tenant_secrets \
+             WHERE tenant_id = $1 AND account = $2 FOR UPDATE",
+        )
+        .bind(self.tenant())
+        .bind(guard)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !row.as_ref().is_some_and(held) {
+            tx.rollback().await.map_err(db)?;
+            return Ok(false);
+        }
+        let now = now_iso();
+        for (account, sealed) in restore {
+            match sealed {
+                Some(sealed) => {
+                    sqlx::query(
+                        "INSERT INTO tenant_secrets \
+                         (tenant_id, account, key_id, nonce, ciphertext, updated_at) \
+                         VALUES ($1, $2, $3, $4, $5, $6) \
+                         ON CONFLICT (tenant_id, account) DO UPDATE SET \
+                         key_id = excluded.key_id, nonce = excluded.nonce, \
+                         ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+                    )
+                    .bind(self.tenant())
+                    .bind(account)
+                    .bind(&sealed.key_id)
+                    .bind(&sealed.nonce)
+                    .bind(&sealed.ciphertext)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                }
+                None => {
+                    sqlx::query("DELETE FROM tenant_secrets WHERE tenant_id = $1 AND account = $2")
+                        .bind(self.tenant())
+                        .bind(account)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                }
+            }
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
     async fn delete_tenant_secret(&self, account: &str) -> Result<()> {
         let mut tx = self.begin_write().await?;
         sqlx::query("DELETE FROM tenant_secrets WHERE tenant_id = $1 AND account = $2")
@@ -319,6 +379,17 @@ impl PgStore {
     }
 }
 
+/// Record a write attempt of `nonce` in an account's candidate nonces: a
+/// committed write replaces them all; a failed one joins them, since its
+/// error may follow a commit that landed, while the row may still hold the
+/// earlier committed write.
+fn record_attempt(nonces: &mut Vec<Vec<u8>>, nonce: Vec<u8>, committed: bool) {
+    if committed {
+        nonces.clear();
+    }
+    nonces.push(nonce);
+}
+
 /// One tenant's secrets, encrypted in its Postgres rows (see the module
 /// docs). Cheap to clone. The `*_blocking` methods serve the synchronous
 /// `SecretStore` trait of `intent-services`.
@@ -327,6 +398,14 @@ pub struct TenantSecretStore {
     store: PgStore,
     keyring: Arc<SecretKeyring>,
     runtime: tokio::runtime::Handle,
+    /// Per account, the nonces of this handle's (and its clones') writes the
+    /// row may hold: the last committed one, plus any later attempt whose
+    /// outcome is unknown (an error may follow a commit that landed). Each
+    /// seal draws a fresh random nonce, so a row carrying one of them holds
+    /// exactly that write: what [`Self::restore_if_unchanged`] checks before
+    /// it undoes the write. Held across each write, so the set follows this
+    /// handle's commit order.
+    written: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Vec<Vec<u8>>>>>,
 }
 
 impl fmt::Debug for TenantSecretStore {
@@ -367,6 +446,7 @@ impl TenantSecretStore {
             store: (**pg).clone(),
             keyring,
             runtime,
+            written: Arc::default(),
         })
     }
 
@@ -391,7 +471,14 @@ impl TenantSecretStore {
     /// past the writer wait budget; `Error::Internal` when the database fails.
     pub async fn store(&self, account: &str, value: &str) -> Result<()> {
         let sealed = self.keyring.seal(self.store.tenant(), account, value)?;
-        self.store.put_tenant_secret(account, &sealed).await
+        let mut written = self.written.lock().await;
+        let result = self.store.put_tenant_secret(account, &sealed).await;
+        record_attempt(
+            written.entry(account.to_owned()).or_default(),
+            sealed.nonce,
+            result.is_ok(),
+        );
+        result
     }
 
     /// Deletes the secret for `account`; absence is a success.
@@ -399,7 +486,77 @@ impl TenantSecretStore {
     /// # Errors
     /// As [`Self::store`].
     pub async fn delete(&self, account: &str) -> Result<()> {
-        self.store.delete_tenant_secret(account).await
+        let mut written = self.written.lock().await;
+        let result = self.store.delete_tenant_secret(account).await;
+        if result.is_ok() {
+            written.remove(account);
+        }
+        result
+    }
+
+    /// Undoes this handle's writes of `guard`: writes each of `restore`
+    /// (`None` deletes) only while `guard`'s row is still the one this
+    /// handle stored last, holding one of `written`. Returns `false` and
+    /// writes nothing when another writer (another process included) wrote
+    /// `guard` since, even with the same value. Check and writes share one
+    /// writer transaction.
+    ///
+    /// # Errors
+    /// As [`Self::store`].
+    pub async fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        let mut nonces = self.written.lock().await;
+        let Some(ours) = nonces.get(guard).cloned() else {
+            return Ok(false);
+        };
+        let tenant = self.store.tenant();
+        let sealed = restore
+            .iter()
+            .map(|(account, prior)| {
+                let sealed = prior
+                    .map(|value| self.keyring.seal(tenant, account, value))
+                    .transpose()?;
+                Ok(((*account).to_owned(), sealed))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let held = |row: &Sealed| {
+            ours.contains(&row.nonce)
+                && self
+                    .keyring
+                    .open(tenant, guard, row)
+                    .is_ok_and(|value| written.contains(&value.as_str()))
+        };
+        if !self
+            .store
+            .restore_tenant_secrets_if_unchanged(guard, held, &sealed)
+            .await?
+        {
+            return Ok(false);
+        }
+        for (account, sealed) in sealed {
+            match sealed {
+                Some(sealed) => nonces.insert(account, vec![sealed.nonce]),
+                None => nonces.remove(&account),
+            };
+        }
+        Ok(true)
+    }
+
+    /// [`Self::restore_if_unchanged`] for synchronous callers.
+    ///
+    /// # Errors
+    /// As [`Self::restore_if_unchanged`], and see [`Self::block`].
+    pub fn restore_if_unchanged_blocking(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.block(self.restore_if_unchanged(guard, written, restore))
     }
 
     /// [`Self::load`] for synchronous callers.
@@ -592,6 +749,20 @@ mod tests {
             .unwrap()
             .with_previous_key("k1", &KEY_B)
             .is_err());
+    }
+
+    /// A failed write keeps the earlier committed nonce (the write may not
+    /// have landed) and adds its own (it may have); the next committed write
+    /// supersedes both.
+    #[test]
+    fn a_failed_write_keeps_the_committed_nonce_as_a_candidate() {
+        let mut nonces = Vec::new();
+        record_attempt(&mut nonces, vec![1], true);
+        assert_eq!(nonces, vec![vec![1]]);
+        record_attempt(&mut nonces, vec![2], false);
+        assert_eq!(nonces, vec![vec![1], vec![2]]);
+        record_attempt(&mut nonces, vec![3], true);
+        assert_eq!(nonces, vec![vec![3]]);
     }
 
     #[test]

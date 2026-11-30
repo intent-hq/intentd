@@ -423,3 +423,141 @@ async fn a_sqlite_store_has_no_tenant_secrets() {
         .to_string();
     assert!(err.contains("need a Postgres store"), "{err}");
 }
+
+/// `restore_if_unchanged` undoes this handle's write only while the row is
+/// still that write: another process's write (even of the same value) or a
+/// changed value makes it write nothing, and the restore puts back every
+/// account it names, deleting the absent ones, in one transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_restore_keeps_another_process_write() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let keys = ring("k1", &KEY_1);
+    let a = open_unclaimed(&db.app, "secrets-restore", "proc-a").await;
+    let b = open_unclaimed(&db.app, "secrets-restore", "proc-b").await;
+    let a_secrets = TenantSecretStore::new(&a, keys.clone()).unwrap();
+    let b_secrets = TenantSecretStore::new(&b, keys).unwrap();
+
+    // B writes after A: A's restore writes nothing, neither account.
+    a_secrets.store("token", "a").await.unwrap();
+    a_secrets.delete("sibling").await.unwrap();
+    b_secrets.store("token", "b").await.unwrap();
+    let restore = [("token", Some("old")), ("sibling", Some("meta"))];
+    assert!(!a_secrets
+        .restore_if_unchanged("token", &["a"], &restore)
+        .await
+        .unwrap());
+    assert_eq!(b_secrets.load("token").await.unwrap().as_deref(), Some("b"));
+    assert_eq!(b_secrets.load("sibling").await.unwrap(), None);
+
+    // B writes the very value A wrote: still a newer write.
+    a_secrets.store("token", "same").await.unwrap();
+    b_secrets.store("token", "same").await.unwrap();
+    assert!(!a_secrets
+        .restore_if_unchanged("token", &["same"], &restore)
+        .await
+        .unwrap());
+    assert_eq!(
+        b_secrets.load("token").await.unwrap().as_deref(),
+        Some("same")
+    );
+
+    // A names another value than it wrote: no restore.
+    a_secrets.store("token", "a2").await.unwrap();
+    assert!(!a_secrets
+        .restore_if_unchanged("token", &["other"], &restore)
+        .await
+        .unwrap());
+
+    // Nobody wrote since: the restore lands on both accounts, and a second
+    // one finds its own restore, not its write.
+    assert!(a_secrets
+        .restore_if_unchanged("token", &["a2"], &restore)
+        .await
+        .unwrap());
+    assert_eq!(
+        b_secrets.load("token").await.unwrap().as_deref(),
+        Some("old")
+    );
+    assert_eq!(
+        b_secrets.load("sibling").await.unwrap().as_deref(),
+        Some("meta")
+    );
+    a_secrets.store("token", "a3").await.unwrap();
+    assert!(a_secrets
+        .restore_if_unchanged("token", &["a3"], &[("token", None), ("sibling", None)])
+        .await
+        .unwrap());
+    assert_eq!(b_secrets.load("token").await.unwrap(), None);
+    assert_eq!(b_secrets.load("sibling").await.unwrap(), None);
+
+    // A cleared secret (stored "") is this handle's write too.
+    a_secrets.store("token", "").await.unwrap();
+    assert!(a_secrets
+        .restore_if_unchanged("token", &[""], &[("token", Some("old"))])
+        .await
+        .unwrap());
+    assert_eq!(
+        b_secrets.load("token").await.unwrap().as_deref(),
+        Some("old")
+    );
+
+    // A handle that never wrote the account has nothing to undo.
+    b_secrets.store("token", "b2").await.unwrap();
+    assert!(!a_secrets
+        .restore_if_unchanged("token", &["b2"], &restore)
+        .await
+        .unwrap());
+    assert_eq!(
+        b_secrets.load("token").await.unwrap().as_deref(),
+        Some("b2")
+    );
+}
+
+/// A guarded settings restore writes only while the key holds the value
+/// the caller wrote: another process's newer value stands; the caller's own
+/// write is put back, or deleted when the key was absent. Same on `SQLite`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_setting_restore_keeps_another_process_write() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let a = open_unclaimed(&db.app, "settings-restore", "proc-a").await;
+    let b = open_unclaimed(&db.app, "settings-restore", "proc-b").await;
+    let (sqlite, _dir) = sqlite_store().await;
+    for (a, b) in [(&a, &b), (&sqlite, &sqlite)] {
+        a.set_setting("k", "\"a\"").await.unwrap();
+        b.set_setting("k", "\"b\"").await.unwrap();
+        assert!(!a
+            .restore_setting_if_unchanged("k", "\"a\"", Some("\"old\""))
+            .await
+            .unwrap());
+        assert!(!a
+            .restore_setting_if_unchanged("k", "\"a\"", None)
+            .await
+            .unwrap());
+        assert_eq!(b.get_setting("k").await.unwrap().as_deref(), Some("\"b\""));
+
+        a.set_setting("k", "\"a\"").await.unwrap();
+        assert!(a
+            .restore_setting_if_unchanged("k", "\"a\"", Some("\"old\""))
+            .await
+            .unwrap());
+        assert_eq!(
+            b.get_setting("k").await.unwrap().as_deref(),
+            Some("\"old\"")
+        );
+        a.set_setting("k", "\"a\"").await.unwrap();
+        assert!(a
+            .restore_setting_if_unchanged("k", "\"a\"", None)
+            .await
+            .unwrap());
+        assert_eq!(b.get_setting("k").await.unwrap(), None);
+        assert!(!a
+            .restore_setting_if_unchanged("k", "\"a\"", Some("\"old\""))
+            .await
+            .unwrap());
+        assert_eq!(b.get_setting("k").await.unwrap(), None);
+    }
+}

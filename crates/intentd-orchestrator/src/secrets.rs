@@ -153,6 +153,16 @@ impl intent_services::SecretStore for TenantSecrets {
     fn delete(&self, account: &str) -> Result<()> {
         self.0.delete_blocking(account)
     }
+
+    fn restore_if_unchanged(
+        &self,
+        guard: &str,
+        written: &[&str],
+        restore: &[(&str, Option<&str>)],
+    ) -> Result<bool> {
+        self.0
+            .restore_if_unchanged_blocking(guard, written, restore)
+    }
 }
 
 #[cfg(test)]

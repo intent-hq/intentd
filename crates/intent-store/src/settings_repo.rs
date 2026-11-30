@@ -53,6 +53,24 @@ impl Store {
     pub async fn delete_setting(&self, key: &str) -> Result<bool> {
         dispatch!(self, backend => backend.delete_setting(key).await)
     }
+
+    /// Undo a write of `written` to `key`: put back `prior` (`None` deletes
+    /// the key) only while `key` still holds `written`, in one statement.
+    /// Returns `false`, writing nothing, when another writer changed `key`
+    /// since. A writer that stored the very same value in between cannot be
+    /// told apart (the table keeps no version) and is undone too.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn restore_setting_if_unchanged(
+        &self,
+        key: &str,
+        written: &str,
+        prior: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.restore_setting_if_unchanged(key, written, prior).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -96,6 +114,27 @@ impl crate::SqliteStore {
             .execute(self.write_pool())
             .await
             .map_err(|e| Error::Internal(format!("delete setting failed: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn restore_setting_if_unchanged(
+        &self,
+        key: &str,
+        written: &str,
+        prior: Option<&str>,
+    ) -> Result<bool> {
+        let query = match prior {
+            Some(prior) => {
+                sqlx::query("UPDATE settings SET value = ? WHERE key = ? AND value = ?").bind(prior)
+            }
+            None => sqlx::query("DELETE FROM settings WHERE key = ? AND value = ?"),
+        };
+        let res = query
+            .bind(key)
+            .bind(written)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("restore setting failed: {e}")))?;
         Ok(res.rows_affected() > 0)
     }
 }
