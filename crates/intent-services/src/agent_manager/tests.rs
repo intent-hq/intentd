@@ -5683,6 +5683,16 @@ async fn agent_file_change_records_tracked_change_and_diff() {
         diffs[0].hunks_json.contains("CHANGED"),
         "extracted hunks carry the new line"
     );
+    // The edit's tool-call diff counts its lines (§5.36); the ACP write must
+    // not count them a second time.
+    let lines: u64 = store
+        .list_usage_stats_hourly()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.lines_added + r.lines_deleted)
+        .sum();
+    assert_eq!(lines, 0);
 }
 
 /// Regression (intent-hq/intent#7266): an agent `file:changed` for an

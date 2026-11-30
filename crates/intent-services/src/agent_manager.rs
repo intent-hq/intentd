@@ -1439,32 +1439,17 @@ impl BusEventSink {
             additions: summary.as_ref().map_or(0, |s| s.additions),
             deletions: summary.as_ref().map_or(0, |s| s.deletions),
         };
-        let attributed_agent = change.agent_id.clone();
-        let (lines_added, lines_deleted) =
-            match crate::file_tracking::track_change(store, change).await {
-                Ok(delta) => delta,
-                Err(e) => {
-                    tracing::warn!(error = %e, "file-tracking: track_change failed");
-                    return;
-                }
-            };
+        if let Err(e) = crate::file_tracking::track_change(store, change).await {
+            tracing::warn!(error = %e, "file-tracking: track_change failed");
+            return;
+        }
         // Recompute the durable line-change aggregates so the metrics.* reads
         // (§17.5) reflect this edit. Best-effort: attribution is already recorded.
         if let Err(e) = crate::metrics::recompute(store, &workspace_id).await {
             tracing::warn!(error = %e, "metrics: recompute failed");
         }
-        // Global usage-stats (D5): fold the attributed lines-changed delta into
-        // the current `usage_stats_hourly` bucket under the acting agent's
-        // normalized model. Independent of the clearable metrics aggregates
-        // above. Best-effort inside.
-        crate::usage_stats::record_lines_changed(
-            store,
-            &workspace_id,
-            attributed_agent.as_deref(),
-            lines_added,
-            lines_deleted,
-        )
-        .await;
+        // No usage-stats lines here: the edit tool call's `diff` content
+        // already counts them at turn end (§5.36).
     }
 }
 

@@ -1991,6 +1991,55 @@ mod session_tests {
         assert_eq!(tc.input, json!({ "path": "src/lib.rs" }));
     }
 
+    /// Usage stats (§5.36): agents edit files with their own tools, so the
+    /// `diff` content they attach to the tool call is the only record of
+    /// the lines they changed. Context lines shared by old and new text do
+    /// not count; a create counts every new line; a delete every old line.
+    #[test]
+    fn maps_tool_call_diff_content_to_edit_lines() {
+        let lines = |frame: serde_json::Value| {
+            let update: SessionUpdate = serde_json::from_value(frame).unwrap();
+            let Some(MappedUpdate::ToolCall(tc)) = session::map_session_update(&update) else {
+                panic!("expected tool call");
+            };
+            tc.edit_lines.map(|l| (l.added, l.deleted))
+        };
+        assert_eq!(
+            lines(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "e", "title": "Edit", "kind": "edit",
+                "status": "pending",
+                "content": [{ "type": "diff", "path": "/w/a.rs",
+                              "oldText": "keep\nold one\nold two\ntail", "newText": "keep\nnew\ntail" }],
+            })),
+            Some((1, 2))
+        );
+        assert_eq!(
+            lines(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "e",
+                "content": [
+                    { "type": "diff", "path": "/w/a.rs", "oldText": null, "newText": "a\nb\nc\n" },
+                    { "type": "diff", "path": "/w/b.rs", "oldText": "x\ny", "newText": "" },
+                    { "type": "content", "content": { "type": "text", "text": "ok" } },
+                ],
+            })),
+            Some((3, 2))
+        );
+        assert_eq!(
+            lines(json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
+            })),
+            Some((0, 0)),
+            "content without a diff replaces the call's earlier diff"
+        );
+        assert_eq!(
+            lines(
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed" })
+            ),
+            None
+        );
+    }
+
     #[test]
     fn maps_tool_call_update_completed_and_error() {
         let done = ToolCallUpdate::new(
@@ -16612,6 +16661,7 @@ mod cursor_tool_mapping {
             output: None,
             status: "started",
             keeps_status: false,
+            edit_lines: None,
         };
         session::apply_cursor_tool_names(&mut call);
         assert_eq!(call.tool_name, "workspace_api");
