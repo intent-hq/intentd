@@ -595,7 +595,9 @@ impl MachineRuns {
             return Err(no_run(place));
         }
         self.link(place).await?;
-        if self.state(place).as_ref().is_some_and(is_live) {
+        // The run may have been removed while the link was looked up.
+        let state = self.state(place).ok_or_else(|| no_run(place))?;
+        if is_live(&state) {
             self.stop_because(place, "the run was restarted", StopWhen::Always)
                 .await?;
         }

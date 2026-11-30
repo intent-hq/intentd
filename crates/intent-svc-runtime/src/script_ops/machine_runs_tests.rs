@@ -544,6 +544,33 @@ async fn start_fails_when_the_machine_is_unreachable_or_too_old_for_a_restart() 
         .unwrap();
 }
 
+/// Review of intentd#3945: a run removed while a restart awaits the link
+/// (here a stop of the ended run) is gone; the restart must not start a
+/// fresh one on the machine.
+#[tokio::test]
+async fn a_restart_of_a_run_removed_during_the_link_lookup_starts_nothing() {
+    let rec = Arc::new(Recorded::default());
+    let runs = MachineRuns::new(hooks(&rec));
+    let agent = AgentId::new();
+    let here = place(&agent);
+    let def = script(ScriptMode::Command, "make");
+    runs.start(&here, &def, None).await.unwrap();
+    frame(&runs, exited(&last_start(&rec), Some(0), None)).await;
+
+    // join! polls the restart first: it parks in the link lookup, then the
+    // stop removes the ended run before the restart resumes.
+    let (restarted, stopped) = tokio::join!(runs.restart(&here, &def, None), runs.stop(&here));
+    stopped.unwrap();
+    let error = restarted.unwrap_err();
+    assert!(error.to_string().contains("has no machine run"), "{error}");
+    assert!(runs.entries(&ws(), "s1").is_empty());
+    assert_eq!(
+        script_starts(&rec),
+        1,
+        "no new scriptStart after the removal"
+    );
+}
+
 /// Review of intentd#3005: two starts of the same place racing across the
 /// link lookup send one `scriptStart` and track one process.
 #[tokio::test]
