@@ -28,7 +28,11 @@
 //!    ONE advisory wake per PR wait, plus one more for each PR monitor it adds,
 //!    and leaves the ungrouped watch armed (`watchStillArmed: true`,
 //!    `ws.agent.unwatch` opt-out; intent-hq/intent#4254); hook-only waits stay
-//!    silent; the SAME watch fires exactly once at the genuine completion.
+//!    silent; the SAME watch fires exactly once at the genuine completion;
+//!  - event-subscription waits: a child idling while it holds a live
+//!    `ws.event.subscribe` subscription advises once and keeps the watch
+//!    armed through the event's wake turn; `event.unsubscribe` of its last
+//!    subscription settles the watch.
 //!
 //! Gated on `node` + the mock script; skips cleanly otherwise.
 //!
@@ -3201,5 +3205,247 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
             .count(),
         2,
         "two advisories in total: {rows:?}"
+    );
+}
+
+/// Event-subscription waits over the real transport: a child that idles while
+/// it holds a live `ws.event.subscribe` subscription has not completed — it
+/// runs again when a matching event arrives. Its watcher gets ONE advisory
+/// naming the subscription and the watch stays armed; the event's wake turn
+/// ends in another subscription-waiting idle that stays silent; and removing
+/// the last subscription (`event.unsubscribe`) settles the still-armed watch
+/// with the child's genuine completion exactly once.
+#[tokio::test]
+async fn event_subscription_wait_keeps_watch_armed_over_wss() {
+    const WATCH_GO: &str = "WATCH10_WATCH_GO";
+    const SUB_GO: &str = "WATCH10_SUB_GO";
+    const ADVISORY_NEEDLE: &str = "idle but still waiting on external monitoring";
+    let Some(script) = gate("WSS event-subscription wait E2E") else {
+        return;
+    };
+    let budget = Budget::start();
+
+    let watch_js = r"
+        const agents = await ws.agent.list(true);
+        const t = agents.find(a => a.name === 'SubChild');
+        if (!t) { return 'watched=missing'; }
+        try { const r = await ws.agent.watch(t.id); return 'watched=' + r.ok; }
+        catch (e) { return 'watched=rejected'; }
+    ";
+    let sub_js = r"
+        const s = await ws.event.subscribe(['note:*'], { batchWindow: 50 });
+        return 'subscribed=' + (typeof s.subscriptionId === 'string');
+    ";
+    // Wake rules first: prompts replay history, so the event wake turn must
+    // not re-run the subscribe rule.
+    let behavior = json!({
+        "rules": [
+            { "ifPromptContains": "[WORKSPACE EVENTS]", "response": "wake acknowledged" },
+            {
+                "ifPromptContains": SUB_GO,
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": sub_js, "summary": "child subscribes to notes" }
+                },
+                "emitToolBlocks": true,
+                "response": "child waits for a note",
+            },
+            {
+                "ifPromptContains": WATCH_GO,
+                "toolCall": {
+                    "name": "workspace_api",
+                    "arguments": { "code": watch_js, "summary": "parent watches the child" }
+                },
+                "emitToolBlocks": true,
+                "response": "watch armed",
+            },
+        ],
+        "response": "ok",
+    })
+    .to_string();
+    let mut setup = boot_daemon(&script, &behavior, json!(["agent:*"]), budget).await;
+    let ws_id = setup.ws_id.clone();
+    let parent = create_agent(&mut setup.rpc, 10, &ws_id, "SubParent").await;
+    let child = create_agent(&mut setup.rpc, 11, &ws_id, "SubChild").await;
+
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        12,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": parent, "content": WATCH_GO }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "watch send ok: {sent}");
+    let mut req_id = 100i64;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "watched=true",
+        budget.step(60),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        1,
+        budget.step(30),
+    )
+    .await;
+
+    // The child subscribes and idles without reporting: one advisory, the
+    // watch stays armed, no completion wake.
+    let sent = wss_rpc(
+        &mut setup.rpc,
+        20,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": child, "content": SUB_GO }),
+    )
+    .await;
+    assert_eq!(sent["success"], true, "subscribe send ok: {sent}");
+    await_idle(&mut setup.sub, &child, budget.step(60)).await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &child,
+        "subscribed=true",
+        budget.step(30),
+    )
+    .await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        ADVISORY_NEEDLE,
+        budget.step(60),
+    )
+    .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
+    let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(rows.len(), 1, "one advisory for the subscription wait: {rows:?}");
+    assert!(rows[0].contains("note:*"), "names the subscription: {rows:?}");
+    assert!(
+        rows[0].contains("waitingOnEventSubscriptions")
+            && rows[0].contains("\"watchStillArmed\":true"),
+        "advisory metadata names the subscriptions and the armed watch: {rows:?}"
+    );
+    assert_eq!(
+        watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await,
+        1,
+        "the subscription-waiting idle leaves the watch armed"
+    );
+    req_id += 1;
+
+    // The awaited event arrives: the child's wake turn ends in another
+    // subscription-waiting idle, which stays silent.
+    wss_rpc(
+        &mut setup.rpc,
+        30,
+        "note.create",
+        json!({ "workspaceId": ws_id, "title": "Awaited", "content": "here" }),
+    )
+    .await;
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &child,
+        "note:created",
+        budget.step(30),
+    )
+    .await;
+    await_idle(&mut setup.sub, &child, budget.step(60)).await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
+    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    req_id += 1;
+    assert_eq!(
+        rows.iter().filter(|r| r.contains(ADVISORY_NEEDLE)).count(),
+        1,
+        "the event's wake turn stays inside the same wait: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains("completed.")),
+        "no completion wake while the child still holds its subscription: {rows:?}"
+    );
+    assert_eq!(
+        watch_count_on_target(&mut setup.rpc, req_id, &ws_id, &parent, &child).await,
+        1,
+        "the watch is still armed after the event's wake turn"
+    );
+    req_id += 1;
+
+    // Removing the last subscription settles the deferred watch.
+    let subs = wss_rpc(
+        &mut setup.rpc,
+        40,
+        "agent.getSubscriptions",
+        json!({ "workspaceId": ws_id, "agentId": child }),
+    )
+    .await;
+    let sub_id = subs["eventSubscriptions"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("child's event subscription listed: {subs}"))
+        .to_string();
+    let removed = wss_rpc(
+        &mut setup.rpc,
+        41,
+        "event.unsubscribe",
+        json!({ "workspaceId": ws_id, "subscriptionId": sub_id }),
+    )
+    .await;
+    assert_eq!(removed["ok"], true, "event.unsubscribe ok: {removed}");
+    await_conversation_contains(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        "completed.",
+        budget.step(60),
+    )
+    .await;
+    await_watch_count(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        &child,
+        0,
+        budget.step(30),
+    )
+    .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
+    let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
+    assert_eq!(
+        rows.iter().filter(|r| r.contains("completed.")).count(),
+        1,
+        "exactly one genuine completion wake: {rows:?}"
     );
 }
