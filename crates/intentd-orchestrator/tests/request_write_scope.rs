@@ -535,7 +535,7 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
             let note = seed_note(api, ws, "Blocks", "Plan").await;
             let lock = store.lock_note_content(ws, &note).await;
             let mut row = store.get_note(ws, &note).await.expect("the note");
-            row.content = "Plan\n\n@@@task\n# Block task\nDo the block.\n@@@".to_owned();
+            "Plan\n\n@@@task\n# Block task\nDo the block.\n@@@".clone_into(&mut row.content);
             store
                 .update_note(&lock, &row)
                 .await
@@ -774,7 +774,7 @@ async fn check_effect(
                 .list_comments_in_workspace(ws, &id)
                 .await
                 .expect("list comments");
-            let first = comments.first().map(|c| c.status.clone());
+            let first = comments.first().map(|c| c.status);
             ensure(
                 comments.len() == count && (status.is_none() || first == status),
                 format!("{} comments, first {first:?}", comments.len()),
