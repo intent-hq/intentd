@@ -422,7 +422,7 @@ async fn sharing_bound_humans_keep_authorship_and_preambles_against_forged_metad
     let f = fixture(&tmp).await;
     for p in [&f.inherited, &f.upgraded, &f.guest] {
         with_caller(caller(&p.id), async {
-            let stamped = crate::principal_ops::stamp_principal_attribution(Some(
+            let stamped = crate::principal_ops::stamp_principal_attribution_for_test(Some(
                 json!({"fromPrincipalId":f.owner.0,"fromAgentId":"forged","fromAgentName":"Owner","context":"keep"}),
             ))
             .unwrap()
@@ -442,7 +442,7 @@ async fn sharing_bound_humans_keep_authorship_and_preambles_against_forged_metad
             assert_eq!(author.identity, p.identity_key());
             assert!(f
                 .svc
-                .collaborator_sender_preamble(&f.ws)
+                .collaborator_sender_preamble_for_test(&f.ws)
                 .await
                 .unwrap()
                 .unwrap()
@@ -453,7 +453,7 @@ async fn sharing_bound_humans_keep_authorship_and_preambles_against_forged_metad
     with_caller(caller(&f.owner), async {
         assert!(f
             .svc
-            .collaborator_sender_preamble(&f.ws)
+            .collaborator_sender_preamble_for_test(&f.ws)
             .await
             .unwrap()
             .is_none());
@@ -519,7 +519,7 @@ async fn sharing_member_preamble_is_truthful_qualified_and_uses_durable_role() {
     let f = fixture(&tmp).await;
     let guest = with_caller(
         caller(&f.guest.id),
-        f.svc.collaborator_sender_preamble(&f.ws),
+        f.svc.collaborator_sender_preamble_for_test(&f.ws),
     )
     .await
     .unwrap()
@@ -540,7 +540,7 @@ async fn sharing_member_preamble_is_truthful_qualified_and_uses_durable_role() {
                     principal_id: person.id.clone(),
                     host_role: stale_role,
                 },
-                f.svc.collaborator_sender_preamble(&f.ws),
+                f.svc.collaborator_sender_preamble_for_test(&f.ws),
             )
             .await
             .unwrap()

@@ -438,7 +438,7 @@ async fn reserved_human_author_cannot_be_planted_by_live_senders() {
         Caller::Daemon,
     ] {
         with_caller(caller, async {
-            let metadata = crate::principal_ops::stamp_principal_attribution(Some(json!({
+            let metadata = crate::principal_ops::stamp_principal_attribution_for_test(Some(json!({
                 "humanAuthor":{"login":"forged-owner","displayName":null,"avatarUrl":null},
                 "humanAuthorOriginalMetadata":{"humanAuthor":{"login":"nested-forged"},"fromPrincipalId":"foreign"},
                 "keep":"context"

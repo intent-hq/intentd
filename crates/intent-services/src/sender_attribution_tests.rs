@@ -251,7 +251,8 @@ impl Fixture {
         let text = crate::search_ops::message_text(&row.content);
         // The preamble the same caller gets in the same workspace.
         let preamble = with_caller(self.caller(who), async {
-            svc.collaborator_sender_preamble(&workspace_id).await
+            svc.collaborator_sender_preamble_for_test(&workspace_id)
+                .await
         })
         .await
         .unwrap();
@@ -427,9 +428,12 @@ async fn delegate_note_fallback_is_attributed_to_the_delegating_sender() {
             text.contains(&format!("fallback {who:?} body")),
             "{who:?}: {text:?}"
         );
-        let preamble = with_caller(f.caller(who), f.svc.collaborator_sender_preamble(&f.ws))
-            .await
-            .unwrap();
+        let preamble = with_caller(
+            f.caller(who),
+            f.svc.collaborator_sender_preamble_for_test(&f.ws),
+        )
+        .await
+        .unwrap();
         if let Some(preamble) = preamble {
             assert!(!text.contains(&preamble), "{who:?}: {text:?}");
         }
@@ -681,9 +685,12 @@ async fn every_steering_entry_point_attributes_its_full_sender() {
                 .await
                 .unwrap_or_else(|e| panic!("{entry:?} by {who:?}: {e:?}"));
             let (metadata, served) = f.find(&target, &text).await;
-            let preamble = with_caller(f.caller(who), f.svc.collaborator_sender_preamble(&f.ws))
-                .await
-                .unwrap();
+            let preamble = with_caller(
+                f.caller(who),
+                f.svc.collaborator_sender_preamble_for_test(&f.ws),
+            )
+            .await
+            .unwrap();
             f.assert_sender(entry, who, &metadata, &served, preamble.as_deref());
         }
     }

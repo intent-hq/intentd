@@ -10817,27 +10817,9 @@ impl Services {
         editing: Option<bool>,
     ) -> Result<Value> {
         let gate = self.queue_entry_gate(&agent_id, true).await?;
-        // Principal stamp (multiplayer w2): an edit by a wire caller makes
-        // the editor the author of a human-authored entry; an agent /
-        // daemon edit leaves the original stamp alone. Human authorship is
-        // the entry's principal stamp (or a user-origin lifecycle) — NOT
-        // `user_origin` alone: a human wake parked by `deliver_wake_message`
-        // and a direct send that fell into the append-failure auto-queue are
-        // both enqueued as `Automatic` yet carry the author's stamp.
-        let restamp = matches!(
-            intent_core::current_caller(),
-            Some(intent_core::Caller::Wire { .. })
-        );
-        // Collaborator sender preamble (multiplayer): the editor's, on the
-        // same human-authored entries the restamp re-attributes. Resolved
-        // (one store read, collaborator callers only) BEFORE the queue lock
-        // is taken; applied to the replacement content below.
-        let preamble = if restamp {
-            self.collaborator_sender_preamble_for_agent(&agent_id)
-                .await?
-        } else {
-            None
-        };
+        // The editor's sender (stamp + preamble), resolved before the queue
+        // lock and applied to the entry under it.
+        let sender = self.queued_edit_sender(&agent_id).await?;
         self.park_queue_mutation_gate(gate.as_ref()).await;
         let (edited, was_editing, now_editing) = {
             let mut guard = self
@@ -10872,36 +10854,9 @@ impl Services {
             if message_id != *edit_id {
                 return Err(Error::InvalidParams("queued edit conflict: this draft was combined into another queued message; refresh before editing".into()));
             }
-            let human_authored = queue[position].user_origin
-                || crate::principal_ops::carries_principal_stamp(
-                    queue[position].message_metadata.as_ref(),
-                );
-            // The restamp is the one fallible step (a durable pre-attribution
-            // entry may carry scalar metadata, which the stamp rejects), so
-            // it is computed on a copy BEFORE anything on the entry moves: a
-            // rejected edit leaves content and metadata exactly as they were
-            // instead of a mutated entry that never published and that a
-            // later queue write would persist.
-            let restamped = if restamp && human_authored {
-                let mut metadata = crate::principal_ops::stamp_principal_attribution(
-                    queue[position].message_metadata.clone(),
-                )?;
-                if let Some(contributions) = queue[position]
-                    .message_metadata
-                    .as_ref()
-                    .and_then(|m| m.get(MERGED_MESSAGE_METADATA_KEY))
-                {
-                    if let Some(Value::Object(ref mut md)) = metadata {
-                        md.insert(MERGED_MESSAGE_METADATA_KEY.into(), contributions.clone());
-                    }
-                }
-                Some(metadata)
-            } else {
-                None
-            };
-            if let Some(preamble) = preamble.as_deref().filter(|_| human_authored) {
-                crate::principal_ops::prepend_collaborator_preamble(&mut content, preamble);
-            }
+            // Computed BEFORE anything on the entry moves: a rejected
+            // restamp leaves content and metadata exactly as they were.
+            let restamped = sender.attribute(&queue[position], &mut content)?;
             // A second client may have read the combined row while the first
             // still holds its original draft. Without an editor token there is
             // only one represented baseline: accepting a rebased acquisition
@@ -10973,7 +10928,7 @@ impl Services {
                 }
             }
             queue[position].content = content;
-            if let Some(metadata) = restamped {
+            if let crate::principal_ops::QueuedEditMetadata::Replace(metadata) = restamped {
                 queue[position].message_metadata = metadata;
             }
             if let Some(flag) = editing {
