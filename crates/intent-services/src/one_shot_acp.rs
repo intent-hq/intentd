@@ -771,24 +771,21 @@ impl ToolCalls {
         };
         let name = tool_name(update);
         let title = update["title"].as_str().filter(|t| !t.trim().is_empty());
-        match self.ids.get(id) {
-            Some(&at) => {
-                let known = &mut self.uses[at];
-                if known.name.is_none() {
-                    known.name = name;
-                }
-                if let Some(title) = title {
-                    title.clone_into(&mut known.title);
-                }
+        if let Some(&at) = self.ids.get(id) {
+            let known = &mut self.uses[at];
+            if known.name.is_none() {
+                known.name = name;
             }
+            if let Some(title) = title {
+                title.clone_into(&mut known.title);
+            }
+        } else {
             // A call first seen as an update still counts.
-            None => {
-                self.ids.insert(id.to_owned(), self.uses.len());
-                self.uses.push(OneShotToolUse {
-                    name,
-                    title: title.unwrap_or_default().to_owned(),
-                });
-            }
+            self.ids.insert(id.to_owned(), self.uses.len());
+            self.uses.push(OneShotToolUse {
+                name,
+                title: title.unwrap_or_default().to_owned(),
+            });
         }
     }
 
