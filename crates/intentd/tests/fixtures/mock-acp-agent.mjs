@@ -101,7 +101,7 @@ function log(msg) {
 // Node's `os.tmpdir()` and a file `mktemp` created from a shell, so tests can
 // prove each agent gets its own temp folder that shells and tools honor.
 // MOCK_AGENT_LOG_NPM_ENV opts into `shellNpmEnv`: the npm variables
-// (`npm_*` in any case, INIT_CWD, NODE), `INTENTD_NPX_*` and NODE_OPTIONS a
+// (`npm_*` in any case, INIT_CWD, NODE), `INTENTD_NPX_*`, NODE_OPTIONS and PATH a
 // shell started by this agent sees, so tests can prove npx's own variables
 // never reach agent tools.
 function shellNpmEnv() {
@@ -114,7 +114,7 @@ function shellNpmEnv() {
   }
   for (const line of out.split('\n')) {
     const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
-    if (m && (/^(npm_|INTENTD_NPX_)/i.test(m[1]) || ['INIT_CWD', 'NODE', 'NODE_OPTIONS'].includes(m[1]))) env[m[1]] = m[2];
+    if (m && (/^(npm_|INTENTD_NPX_)/i.test(m[1]) || ['INIT_CWD', 'NODE', 'NODE_OPTIONS', 'PATH'].includes(m[1]))) env[m[1]] = m[2];
   }
   return env;
 }
