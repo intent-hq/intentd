@@ -692,10 +692,11 @@ enabled, installed and not signed out, else the default; never the parent's prof
 Once a provider has profiles, its original configuration is listed first as the
 Default profile, where backups start from; it cannot be moved, and always shows a
 **Default** badge after its name: your custom name, else the account it signs in
-with when known, else **Your own setup**. The Default row has no ⋯ menu: the
-provider's own ⋯ menu holds its actions (**Log in**, **Set API key**, **Environment
-variables**, **Recheck**, **Fast mode**, **Use on remote machines**) next to
-provider-wide ones such as **Add profile**, whether or not profiles exist. To rename
+with when known, else **Your own setup**. The Default row has no ⋯ menu. The
+provider's own ⋯ menu lists provider-wide actions first (**Set custom path**, **Add
+profile**, **Disable**), then a **Default (name)** section with the Default
+profile's actions (**Log in**, **Set API key**, **Environment variables**, **Fast
+mode**, **Use on remote machines**, **Recheck**), whether or not profiles exist. To rename
 it or give it its own environment variables (same rules as a profile, without the
 backup switch), choose **Environment variables** in the provider's ⋯ menu; a blank
 name restores the default label. Older versions may show the Default row's own ⋯
