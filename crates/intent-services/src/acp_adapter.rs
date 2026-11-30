@@ -411,7 +411,15 @@ impl AcpAdapterCommand {
 
     pub(crate) fn probe_session_meta(&self) -> Option<Value> {
         (self.installed_cli == Some(intent_providers::installed_cli::InstalledCli::Claude))
-            .then(|| crate::complete_ops::one_shot_session_shape("claude-code", "", None).1)
+            .then(|| {
+                crate::complete_ops::one_shot_session_shape(
+                    "claude-code",
+                    "",
+                    None,
+                    crate::one_shot_acp::OneShotTools::None,
+                )
+                .1
+            })
             .flatten()
     }
 

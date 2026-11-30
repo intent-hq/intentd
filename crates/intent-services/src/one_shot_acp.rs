@@ -28,6 +28,13 @@
 //! Effort uses the resulting live thought-level selector: explicit invalid
 //! or failed values stop before the prompt; saved defaults fall back safely.
 //!
+//! With [`OneShotTools::Web`] the runner approves a permission request
+//! only for a web tool (`WebSearch` / `WebFetch`, named by the tool call's
+//! `_meta.claudeCode.toolName`) with its `allow_once` option; every other
+//! request keeps the auto-deny. The session's `_meta` decides which tools
+//! exist at all (see `complete_ops::one_shot_session_shape`); this policy is
+//! the second gate. The turn's tool calls are reported in [`OneShotOutput`].
+//!
 //! The caller may attach a provider-specific `session/new` `_meta` (the
 //! claude-code utility shape that replaces the preset system prompt and
 //! disables the built-in tools, see `complete_ops::one_shot_session_shape`);
@@ -50,6 +57,33 @@ use crate::agent_session::{discover_thought_level, ThoughtLevelOption};
 
 /// The one-shot launch description (shared with the model probe).
 pub(crate) use crate::acp_adapter::AcpAdapterCommand as OneShotCommand;
+
+/// Which tools a one-shot may use. `None` is the text-only default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum OneShotTools {
+    #[default]
+    None,
+    /// The provider's web search and web fetch tools, nothing else.
+    Web,
+}
+
+/// The tool names [`OneShotTools::Web`] allows (claude-code's built-ins).
+pub(crate) const WEB_TOOL_NAMES: &[&str] = &["WebSearch", "WebFetch"];
+
+/// One tool call the turn made: the tool name, when the adapter gave it,
+/// and the adapter's display title (for a web tool, the query or URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OneShotToolUse {
+    pub name: Option<String>,
+    pub title: String,
+}
+
+/// A finished one-shot: the reply text and the tool calls of the turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OneShotOutput {
+    pub text: String,
+    pub tool_uses: Vec<OneShotToolUse>,
+}
 
 /// Keep the explicit request and both saved candidates until model selection
 /// finishes. Cached effort metadata may describe a different model.
@@ -172,6 +206,61 @@ pub(crate) async fn run_one_shot_acp_in(
     prompt_timeout: Duration,
     effort: &OneShotEffort,
 ) -> Result<String, OneShotError> {
+    run_one_shot_acp_with_tools_in(
+        fast_mode,
+        slots,
+        cmd,
+        prompt,
+        config_option_model,
+        session_meta,
+        prompt_timeout,
+        effort,
+        OneShotTools::None,
+    )
+    .await
+    .map(|output| output.text)
+}
+
+/// [`run_one_shot_acp`] with a tool policy, returning the turn's tool calls
+/// with the text. `session_meta` must make the same tools available; with
+/// [`OneShotTools::None`] this is exactly [`run_one_shot_acp`].
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn run_one_shot_acp_with_tools(
+    fast_mode: Option<FastModePreference<'_>>,
+    cmd: OneShotCommand,
+    prompt: &str,
+    config_option_model: Option<&str>,
+    session_meta: Option<Value>,
+    prompt_timeout: Duration,
+    effort: &OneShotEffort,
+    tools: OneShotTools,
+) -> Result<OneShotOutput, OneShotError> {
+    run_one_shot_acp_with_tools_in(
+        fast_mode,
+        adapter_slots(),
+        cmd,
+        prompt,
+        config_option_model,
+        session_meta,
+        prompt_timeout,
+        effort,
+        tools,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn run_one_shot_acp_with_tools_in(
+    fast_mode: Option<FastModePreference<'_>>,
+    slots: &AdapterSlots,
+    cmd: OneShotCommand,
+    prompt: &str,
+    config_option_model: Option<&str>,
+    session_meta: Option<Value>,
+    prompt_timeout: Duration,
+    effort: &OneShotEffort,
+    tools: OneShotTools,
+) -> Result<OneShotOutput, OneShotError> {
     let mut adapter = spawn_adapter_in(slots, &cmd, prompt_timeout)
         .await
         .map_err(|e| match e {
@@ -193,6 +282,7 @@ pub(crate) async fn run_one_shot_acp_in(
         session_meta,
         prompt_timeout,
         effort,
+        tools,
     )
     .await;
 
@@ -220,7 +310,8 @@ async fn drive_one_shot(
     session_meta: Option<Value>,
     prompt_timeout: Duration,
     effort: &OneShotEffort,
-) -> Result<String, OneShotError> {
+    tools: OneShotTools,
+) -> Result<OneShotOutput, OneShotError> {
     // One responder for the whole lifecycle: a response send still pending
     // when a phase resolves is carried into the next phase's loop instead of
     // being dropped at the boundary (see `Responder`).
@@ -317,6 +408,7 @@ async fn drive_one_shot(
     tokio::pin!(prompt_fut);
 
     let mut text = String::new();
+    let mut calls = ToolCalls::default();
     let mut notifications_open = true;
     let mut requests_open = true;
     let outcome = loop {
@@ -325,14 +417,27 @@ async fn drive_one_shot(
             note = notifications.recv(), if notifications_open => match note {
                 // The turn's assistant text arrives as streamed chunks; the
                 // `session/prompt` response itself carries only a stopReason.
-                Some(note) => append_chunk_text(&note, &mut text),
+                Some(note) => {
+                    append_chunk_text(&note, &mut text);
+                    calls.observe(&note);
+                }
                 // Channel closed (connection dropped the sender): disable this
                 // branch so the select! cannot busy-spin.
                 None => notifications_open = false,
             },
             () = responder.flush(), if responder.in_flight() => {}
             req = requests.recv(), if requests_open && !responder.in_flight() => match req {
-                Some(req) => responder.start(req),
+                Some(req) => {
+                    // The transport dispatches stdout lines in order, so the
+                    // `tool_call` a permission request refers to is already
+                    // queued: read it before deciding.
+                    while let Ok(note) = notifications.try_recv() {
+                        append_chunk_text(&note, &mut text);
+                        calls.observe(&note);
+                    }
+                    let approve = calls.approval(tools, &req);
+                    responder.start_with(req, approve);
+                }
                 None => requests_open = false,
             },
         }
@@ -344,11 +449,15 @@ async fn drive_one_shot(
             // before deciding the turn produced nothing.
             while let Ok(note) = notifications.try_recv() {
                 append_chunk_text(&note, &mut text);
+                calls.observe(&note);
             }
             if text.trim().is_empty() {
                 Err(OneShotError::Empty)
             } else {
-                Ok(text)
+                Ok(OneShotOutput {
+                    text,
+                    tool_uses: calls.uses,
+                })
             }
         }
         Err(intent_acp::AcpError::Timeout(_)) => Err(OneShotError::PromptTimeout),
@@ -423,8 +532,14 @@ impl<'c> Responder<'c> {
     }
 
     fn start(&mut self, req: IncomingRequest) {
+        self.start_with(req, None);
+    }
+
+    /// [`Self::start`], selecting `approve` (a permission option id) instead
+    /// of the auto-deny when the tool policy allows the request.
+    fn start_with(&mut self, req: IncomingRequest, approve: Option<String>) {
         debug_assert!(self.in_flight.is_none());
-        self.in_flight = Some(Box::pin(auto_respond(self.conn, req)));
+        self.in_flight = Some(Box::pin(auto_respond(self.conn, req, approve)));
     }
 
     /// Drive the in-flight send to completion and clear it. Only polled
@@ -633,14 +748,95 @@ fn append_chunk_text(note: &intent_acp::IncomingNotification, text: &mut String)
     }
 }
 
+/// The tool calls a turn made, keyed by `toolCallId`, read from
+/// `session/update` `tool_call` / `tool_call_update` notifications.
+#[derive(Debug, Default)]
+struct ToolCalls {
+    ids: std::collections::HashMap<String, usize>,
+    uses: Vec<OneShotToolUse>,
+}
+
+impl ToolCalls {
+    fn observe(&mut self, note: &intent_acp::IncomingNotification) {
+        if note.method != "session/update" {
+            return;
+        }
+        let update = &note.params["update"];
+        let kind = update["sessionUpdate"].as_str();
+        if !matches!(kind, Some("tool_call" | "tool_call_update")) {
+            return;
+        }
+        let Some(id) = update["toolCallId"].as_str() else {
+            return;
+        };
+        let name = tool_name(update);
+        let title = update["title"].as_str().filter(|t| !t.trim().is_empty());
+        match self.ids.get(id) {
+            Some(&at) => {
+                let known = &mut self.uses[at];
+                if known.name.is_none() {
+                    known.name = name;
+                }
+                if let Some(title) = title {
+                    title.clone_into(&mut known.title);
+                }
+            }
+            // A call first seen as an update still counts.
+            None => {
+                self.ids.insert(id.to_owned(), self.uses.len());
+                self.uses.push(OneShotToolUse {
+                    name,
+                    title: title.unwrap_or_default().to_owned(),
+                });
+            }
+        }
+    }
+
+    /// The permission option to select for `req` under `tools`, or `None`
+    /// to deny. Only a web tool, named by the request itself or by the
+    /// `tool_call` it refers to, is approved, and only with `allow_once`:
+    /// never a persistent rule.
+    fn approval(&self, tools: OneShotTools, req: &IncomingRequest) -> Option<String> {
+        if tools != OneShotTools::Web || req.method != "session/request_permission" {
+            return None;
+        }
+        let call = &req.params["toolCall"];
+        let name = tool_name(call).or_else(|| {
+            let id = call["toolCallId"].as_str()?;
+            self.uses[*self.ids.get(id)?].name.clone()
+        })?;
+        if !WEB_TOOL_NAMES.contains(&name.as_str()) {
+            return None;
+        }
+        req.params["options"]
+            .as_array()?
+            .iter()
+            .find(|o| o["kind"].as_str() == Some("allow_once"))
+            .and_then(|o| o["optionId"].as_str())
+            .map(str::to_owned)
+    }
+}
+
+/// claude-code's tool name on a tool call (`_meta.claudeCode.toolName`).
+fn tool_name(call: &Value) -> Option<String> {
+    call["_meta"]["claudeCode"]["toolName"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Answer one agent→client request without any user interaction: a
 /// `session/request_permission` resolves as `cancelled` (the auto-deny the
-/// one-shot posture requires), and any other client-served method is refused
-/// with method-not-found so the adapter fails fast instead of blocking.
-async fn auto_respond(conn: &Connection, req: IncomingRequest) {
+/// one-shot posture requires) unless the tool policy chose an option to
+/// `approve`, and any other client-served method is refused with
+/// method-not-found so the adapter fails fast instead of blocking.
+async fn auto_respond(conn: &Connection, req: IncomingRequest, approve: Option<String>) {
     if req.method == "session/request_permission" {
+        let outcome = match approve {
+            Some(option_id) => PermissionOutcome::Selected { option_id },
+            None => PermissionOutcome::Cancelled,
+        };
         let _ = conn
-            .respond_result(req.id, PermissionOutcome::Cancelled.to_response_value())
+            .respond_result(req.id, outcome.to_response_value())
             .await;
         return;
     }
