@@ -1790,7 +1790,7 @@ impl crate::SqliteStore {
         loop {
             let store = self.clone();
             let id = id.clone();
-            let deleted = tokio::spawn(async move {
+            let deleted = intent_core::spawn_detached(async move {
                 // Keep the writer until eviction so a subsequent writer also
                 // observes the completed batch's overlay cleanup. Only the
                 // acquire is retried (nothing has run yet), so a saturated
@@ -1826,7 +1826,7 @@ impl crate::SqliteStore {
         // must survive cancellation at the commit boundary for the same reason.
         let store = self.clone();
         let id = id.clone();
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let result = store.finish_workspace_delete(&id).await;
             if result.is_ok() {
                 // Receipt only: the original commit and overlay eviction have

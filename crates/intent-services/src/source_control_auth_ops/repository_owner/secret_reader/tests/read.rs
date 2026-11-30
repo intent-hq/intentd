@@ -382,7 +382,7 @@ async fn refresh_original(
     crate::source_control_auth_ops::try_refresh(
         host,
         client.as_deref(),
-        service.gitlab_secret_store.clone(),
+        (*service.gitlab_secret_store).clone(),
         &service.secrets,
         &guard,
         write,
@@ -1452,7 +1452,7 @@ async fn settled_factory_requires_installed_paired_and_verified_source() {
     let registry = Arc::new(crate::SettingsRegistry::load(f.registry.config_path()).unwrap());
     let service = crate::Services::new_repository_fixture(
         f.service.store.clone(),
-        f.service.gitlab_secret_store.clone(),
+        (*f.service.gitlab_secret_store).clone(),
         None,
     )
     .with_settings_registry(registry.clone())
@@ -2204,7 +2204,10 @@ async fn facts_default_missing_boundary_and_pairing_are_not_secret_absence() {
 
     // Private negative fixture: production constructors always attach once.
     let mut unattached = service.clone();
-    unattached.gitlab_credential_gate = super::super::GitlabCredentialGate::new();
+    unattached.gitlab_credential_gate = intent_core::request_scope::ProcessLocal::renew(
+        &unattached.gitlab_credential_gate,
+        super::super::GitlabCredentialGate::new(),
+    );
     let facts = connection_facts(&unattached);
     assert!(facts.attachment() == RepositoryAttachmentState::Unattached);
     assert!(facts.descriptor().is_none());
@@ -3456,7 +3459,10 @@ async fn optional_output_original_absence_never_recaptures_installed_owner() {
     let secrets = FileSecretStore::with_path(dir.path().join("missing.json"));
     let mut service = crate::Services::new_repository_fixture(store, secrets.clone(), None)
         .with_settings_registry(registry.clone());
-    service.gitlab_credential_gate = super::super::GitlabCredentialGate::new(); // private absence fixture
+    service.gitlab_credential_gate = intent_core::request_scope::ProcessLocal::renew(
+        &service.gitlab_credential_gate,
+        super::super::GitlabCredentialGate::new(),
+    ); // private absence fixture
     let unattached = connection_facts(&service);
     assert!(!optional_only(Some(&unattached)));
     service

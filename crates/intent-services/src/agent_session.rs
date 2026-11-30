@@ -5621,7 +5621,7 @@ impl Services {
 
     pub(crate) fn schedule_suspend_self_heal(&self, debounce: Duration) -> bool {
         let services = self.clone();
-        let tasks = self.settings_tasks.clone();
+        let tasks = (*self.settings_tasks).clone();
         self.settings_tasks
             .spawn_draining(async move {
                 tokio::select! {

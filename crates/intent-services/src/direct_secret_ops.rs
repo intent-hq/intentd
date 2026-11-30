@@ -60,7 +60,10 @@ impl Services {
         let credential = intent_core::caller::current_wire_credential();
         let expired = Arc::new(tokio::sync::Notify::new());
         let mut operation = self.clone();
-        operation.secrets = Arc::new(self.secrets.settled_operation(expired.clone()));
+        operation.secrets = intent_core::request_scope::ProcessLocal::renew(
+            &operation.secrets,
+            Arc::new(self.secrets.settled_operation(expired.clone())),
+        );
         let (response, receiver) = tokio::sync::oneshot::channel();
         if self.settings_tasks.spawn_draining(async move {
             let mut response = Some(response);
@@ -129,14 +132,14 @@ impl Services {
                 // logical mutation ownership, but release every primary gate
                 // clone before waiting for the independently driven join.
                 operation.secrets.finish_operation().await;
-                let completed = write.completed_source(operation.gitlab_secret_store.clone(),
+                let completed = write.completed_source((*operation.gitlab_secret_store).clone(),
                     gitlab_guard.as_deref().unwrap().lease()).await;
                 drop(gitlab_guard.take());
                 if let Err(error) = write.join_native_retirement().await {
                     if result.is_ok() { result = Err(error); }
                 }
                 gitlab_guard = Some(Arc::new(operation.gitlab_credential_gate.lock().await));
-                let current = write.check_completed_source(completed, operation.gitlab_secret_store.clone(),
+                let current = write.check_completed_source(completed, (*operation.gitlab_secret_store).clone(),
                     gitlab_guard.as_deref().unwrap().lease()).await;
                 if result.is_ok() {
                     match current { Ok(()) => write.retry_native_settlement(), Err(error) => result = Err(error) }

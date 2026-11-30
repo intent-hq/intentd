@@ -11372,7 +11372,7 @@ async fn detached_queue_drain_reuses_the_callers_instruction_admission() {
     let ws = WorkspaceId::from("ws-drain-admission");
     let id = AgentId::from("drain-admission");
     seed_agent(&mgr, &ws, &id).await;
-    let authority = mgr.services.human_instruction_authority.clone();
+    let authority = (*mgr.services.human_instruction_authority).clone();
     let services = mgr.services.clone();
     let mut writer = None;
     timeout(
@@ -24211,7 +24211,7 @@ mod draining_overlay_tests {
             MessageOrigin::Automatic,
         );
 
-        let persist_gate = mgr.services.agent_queue_persist_gate.clone();
+        let persist_gate = (*mgr.services.agent_queue_persist_gate).clone();
         let held = persist_gate.lock().await;
         let publisher = tokio::spawn({
             let (mgr, ws, id) = (mgr.clone(), ws.clone(), id.clone());

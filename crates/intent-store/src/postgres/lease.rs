@@ -902,7 +902,7 @@ impl TenantLeaseKeeper {
         };
         let keeper = LeaseKeeper::keep_with_margin(renew, lease.lease, margin);
         let lost = keeper.fence();
-        let bridge = tokio::spawn(fire_on_loss(lost.clone(), fence.clone()));
+        let bridge = intent_core::spawn_detached(fire_on_loss(lost.clone(), fence.clone()));
         Self {
             keeper: tokio::sync::Mutex::new(Some(keeper)),
             lost,

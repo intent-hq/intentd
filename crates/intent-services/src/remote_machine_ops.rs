@@ -457,7 +457,7 @@ impl Services {
         let opener = self.clone();
         let workspace_id = workspace_id.clone();
         // caller-binding: allow — opens the new workspace's home on its machine
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             if let Err(error) = opener
                 .ports
                 .remote_launch()

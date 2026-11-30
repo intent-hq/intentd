@@ -23429,7 +23429,7 @@ impl Services {
             .extend(ids.iter().cloned());
         Ok(StartupResumeCandidates {
             ids,
-            reserved: self.startup_resume_candidates.clone(),
+            reserved: (*self.startup_resume_candidates).clone(),
         })
     }
 }

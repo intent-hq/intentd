@@ -1173,7 +1173,7 @@ async fn context_output_mixed_original_worktree_locks_omit_only_optional_and_kee
         } else {
             f.base.git.path.clone()
         };
-        let locks = f.base.auth.service.worktree_locks.clone();
+        let locks = (*f.base.auth.service.worktree_locks).clone();
         let held = Hold::new();
         let worker_hold = held.clone();
         let holder = tokio::spawn(async move {
@@ -1407,7 +1407,7 @@ async fn manager_prompt_output_unpolled_and_cancelled_preparation_retire_origina
         let (future,) =
             manager_prompt_worker(services.clone(), async move { (capture.prepare(),) }).await;
         if polled {
-            let locks = services.worktree_locks.clone();
+            let locks = (*services.worktree_locks).clone();
             let path = f.base.git.path.clone();
             let held = Hold::new();
             let h = held.clone();

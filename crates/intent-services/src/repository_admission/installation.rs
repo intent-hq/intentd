@@ -14,7 +14,7 @@ impl RepositoryReadOwner {
     /// installation. No SQL, Git, secret, caller or target observation occurs.
     pub(crate) fn capture(original: Arc<Services>) -> AdmissionResult<Arc<Self>> {
         let store = original.store().clone();
-        let registry = original.repository_lifecycle_registry.clone();
+        let registry = (*original.repository_lifecycle_registry).clone();
         let owner = Self::retain_original(original.clone(), store, registry)?;
         #[cfg(test)]
         let owner = if original.test_review_monitoring_recipient {
@@ -38,7 +38,7 @@ impl Services {
     pub(crate) async fn repository_lifecycle_registry(
         &self,
     ) -> AdmissionResult<Arc<RepositoryLifecycleRegistry>> {
-        let registry = self.repository_lifecycle_registry.clone();
+        let registry = (*self.repository_lifecycle_registry).clone();
         registry.install(self.store()).await?;
         let observer: Arc<dyn RepositoryLifecycleObserver> = registry.clone();
         if !self.store().has_repository_lifecycle_observer(&observer) {

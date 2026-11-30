@@ -664,7 +664,7 @@ async fn native_selection_pending_delete_and_equal_root_recreation_do_not_repair
     let f = Fixture::new().await;
     let s = f.socket().await;
     let edit = s.capture(&f).await.unwrap();
-    let registry = f.services.repository_lifecycle_registry.clone();
+    let registry = (*f.services.repository_lifecycle_registry).clone();
     let pending = registry
         .begin_pending_delete(&[RepositoryLifecycleKey::Workspace(f.workspace.id.clone())])
         .unwrap();

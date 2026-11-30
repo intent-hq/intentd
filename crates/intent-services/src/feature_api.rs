@@ -532,7 +532,8 @@ impl Services {
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn set_models_catalog_for_test(&mut self, cache: Arc<ModelCatalogCache>) {
-        self.models_catalog = cache;
+        self.models_catalog =
+            intent_core::request_scope::ProcessLocal::renew(&self.models_catalog, cache);
     }
 }
 

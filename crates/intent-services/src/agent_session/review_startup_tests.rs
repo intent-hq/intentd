@@ -391,7 +391,8 @@ async fn run_qualified_new(bad_echo: bool, drop_confirmed: bool, mutation_case: 
             &services.secrets,
             compensation_error,
         );
-        services.secrets = Arc::new(secrets);
+        services.secrets =
+            intent_core::request_scope::ProcessLocal::renew(&services.secrets, Arc::new(secrets));
         Some(failures)
     } else {
         None
@@ -403,7 +404,8 @@ async fn run_qualified_new(bad_echo: bool, drop_confirmed: bool, mutation_case: 
     let read_failure = if projection_failure {
         let (secrets, failure) =
             crate::settings::completion_read_tests::controlled(&services.secrets);
-        services.secrets = Arc::new(secrets);
+        services.secrets =
+            intent_core::request_scope::ProcessLocal::renew(&services.secrets, Arc::new(secrets));
         Some(failure)
     } else {
         None

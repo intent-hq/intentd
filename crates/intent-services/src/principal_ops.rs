@@ -1509,7 +1509,7 @@ impl Services {
             move |client: Arc<dyn intent_sourcecontrol::SourceControl>| {
                 let this = this.clone();
                 Box::pin(async move {
-                    let transition = this.identity_transition.clone().lock_owned().await;
+                    let transition = (*this.identity_transition).clone().lock_owned().await;
                     let primary = this
                         .store
                         .get_primary_principal()

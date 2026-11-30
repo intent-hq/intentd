@@ -419,7 +419,7 @@ pub(super) fn capture_frame(c: &Connection, frame: Frame) -> Arc<dyn RepositoryR
         let stop = lifetime.retirement();
         let deadline = request.deadline;
         // caller-binding: allow — only retires the original request lifetime; no service capability calls
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             tokio::select! { () = stop.native_cancelled() => return, () = tokio::time::sleep_until(deadline) => {} }
             if let Some(r) = weak.upgrade() {
                 r.finish();
@@ -729,9 +729,7 @@ async fn capture_inner(r: &Arc<Request>) -> Result<Capture> {
         )
         .map_err(denied)?;
     let authority = r.authority().await?;
-    let registry = c
-        .services
-        .settings_registry
+    let registry = (*c.services.settings_registry)
         .clone()
         .ok_or_else(unavailable)?;
     let settings = registry.snapshot();
@@ -811,7 +809,7 @@ async fn capture_inner(r: &Arc<Request>) -> Result<Capture> {
     let stop = lease.lifetime.retirement();
     let deadline = lease.deadline;
     // caller-binding: allow — only retires the original resource lease; no service capability calls
-    tokio::spawn(async move {
+    intent_core::spawn_detached(async move {
         tokio::select! { ()=stop.native_cancelled()=>{}, ()=tokio::time::sleep_until(deadline)=>{} }
         if let Some(c) = weak.upgrade() {
             c.resource.retire(&watched);

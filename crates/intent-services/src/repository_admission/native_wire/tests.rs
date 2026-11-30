@@ -680,7 +680,7 @@ async fn native_wire_final_transfer_joins_writer_and_keeps_completed_effect() {
         });
     });
     admitted.await.unwrap();
-    let registry = f.services.repository_lifecycle_registry.clone();
+    let registry = (*f.services.repository_lifecycle_registry).clone();
     let key = RepositoryLifecycleKey::Workspace(f.git.workspace.id.clone());
     let (started, waiting) = tokio::sync::oneshot::channel();
     let close = tokio::task::spawn_blocking(move || {

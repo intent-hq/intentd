@@ -745,7 +745,7 @@ impl PreparedDaemonStore {
     pub async fn open(self) -> Result<Store> {
         // SQLite initialization callbacks retain ownership even if this caller
         // disappears, matching open_for_daemon's existing cancellation guarantee.
-        tokio::spawn(crate::SqliteStore::finish_owned_startup(
+        intent_core::spawn_detached(crate::SqliteStore::finish_owned_startup(
             self.physical,
             self.owner,
         ))
@@ -1035,7 +1035,7 @@ impl crate::SqliteStore {
 
     pub fn spawn_periodic_wal_checkpoint(&self) -> tokio::task::JoinHandle<()> {
         let write_pool = self.write_pool.clone();
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {

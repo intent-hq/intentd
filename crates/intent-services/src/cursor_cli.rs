@@ -117,7 +117,7 @@ pub(crate) async fn run_cursor_cli(
     // EOF: a child the CLI leaves behind would keep the pipes open.
     let read = |pipe: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>| {
         // caller-binding: allow — only drains a child pipe into a buffer; never reaches a capability gate
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let mut buf = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;

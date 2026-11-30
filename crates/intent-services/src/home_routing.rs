@@ -934,7 +934,7 @@ impl Drop for OpenUpload {
         let mut abort = Map::new();
         abort.insert("uploadId".into(), json!(self.upload_id));
         // caller-binding: allow — best-effort end of an abandoned upload on the home
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let _ = services
                 .attachment_call(&home, &workspace_id, "file.attachmentUpload.abort", abort)
                 .await;

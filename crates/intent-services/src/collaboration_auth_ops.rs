@@ -3573,7 +3573,7 @@ mod tests {
             .await
             .unwrap();
         let second =
-            Services::new_with_file_secrets(second_store, service.gitlab_secret_store.clone());
+            Services::new_with_file_secrets(second_store, (*service.gitlab_secret_store).clone());
         let second_entry = second
             .collaboration_credential(&Target::Github)
             .await
@@ -3755,7 +3755,7 @@ mod tests {
             .unwrap();
         let restarted = Services::new_with_file_secrets(
             service.store.clone(),
-            service.gitlab_secret_store.clone(),
+            (*service.gitlab_secret_store).clone(),
         );
         let reloaded = restarted
             .collaboration_credential(&Target::Github)

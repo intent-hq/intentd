@@ -581,7 +581,7 @@ struct OriginalConnection {
 }
 
 fn capture_connection(services: &Services) -> Option<OriginalConnection> {
-    services.settings_registry.clone().map(|registry| {
+    (*services.settings_registry).clone().map(|registry| {
         let settings = registry.snapshot();
         let provider = services.capture_gitlab_checkout_connection();
         OriginalConnection {
@@ -722,7 +722,7 @@ pub(crate) fn capture(
             let stop = lease.lifetime.retirement();
             let deadline = lease.deadline;
             // caller-binding: allow — retires only the original checkout lease, no service capability calls
-            tokio::spawn(async move {
+            intent_core::spawn_detached(async move {
                 tokio::select! { ()=stop.native_cancelled()=>{}, ()=tokio::time::sleep_until(deadline)=>{} }
                 if let Some(c) = c.upgrade() {
                     c.checkout.retire(&id);

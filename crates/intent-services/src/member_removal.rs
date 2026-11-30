@@ -83,7 +83,10 @@ impl Services {
             return Box::pin(future);
         }
         Box::pin(async move {
-            let guard = self.human_instruction_authority.clone().read_owned().await;
+            let guard = (*self.human_instruction_authority)
+                .clone()
+                .read_owned()
+                .await;
             let authority = InstructionAuthority {
                 identity,
                 _guard: std::sync::Arc::new(guard),

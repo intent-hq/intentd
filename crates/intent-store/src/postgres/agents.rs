@@ -3396,7 +3396,7 @@ impl PgStore {
         // recorded version ahead of the database; the task also holds the
         // process's queue write lock until it is done.
         let store = self.clone();
-        tokio::spawn(async move {
+        intent_core::spawn_detached(async move {
             let _queue_write = queue_write;
             store.commit_and_reconcile(tx, &write_id, &bumped).await
         })

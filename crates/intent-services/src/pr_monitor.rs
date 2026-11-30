@@ -4257,12 +4257,15 @@ impl Services {
         // polling the same monitors meanwhile. A nudge never waits: a running
         // sweep already covers whatever is due.
         let _lane = if matches!(scope, SweepScope::Nudge { .. }) {
-            let Ok(lane) = self.legacy_pr_monitor_poll_lane.clone().try_lock_owned() else {
+            let Ok(lane) = (*self.legacy_pr_monitor_poll_lane).clone().try_lock_owned() else {
                 return;
             };
             lane
         } else {
-            self.legacy_pr_monitor_poll_lane.clone().lock_owned().await
+            (*self.legacy_pr_monitor_poll_lane)
+                .clone()
+                .lock_owned()
+                .await
         };
         let mut probed = None;
         if self.sweeps_rate_limited() {
@@ -13642,7 +13645,10 @@ mod tests {
         age_all(&svc, 120).await;
         forge.take_fetched_numbers();
 
-        let held = svc.legacy_pr_monitor_poll_lane.clone().lock_owned().await;
+        let held = (*svc.legacy_pr_monitor_poll_lane)
+            .clone()
+            .lock_owned()
+            .await;
         svc.nudge_workspace_pr_monitors(&ws, 60).await;
         assert!(
             forge.take_fetched_numbers().is_empty(),

@@ -56,7 +56,10 @@ impl crate::Services {
         let credential = intent_core::caller::current_wire_credential();
         let expired = Arc::new(tokio::sync::Notify::new());
         let mut operation = self.clone();
-        operation.secrets = Arc::new(self.secrets.settled_operation(expired.clone()));
+        operation.secrets = intent_core::request_scope::ProcessLocal::renew(
+            &operation.secrets,
+            Arc::new(self.secrets.settled_operation(expired.clone())),
+        );
         let (response, receiver) = tokio::sync::oneshot::channel();
         let owner = async move {
             operation.primary_auth_admitted = true;
@@ -79,7 +82,7 @@ impl crate::Services {
                             &host,
                             &|| worker.gitlab_host_is_bound(&host),
                             client_id.as_deref(),
-                            worker.gitlab_secret_store.clone(),
+                            (*worker.gitlab_secret_store).clone(),
                             &worker.gitlab_credential_gate,
                             worker.event_bus.as_ref(),
                             worker.secret_source().allows_host_credentials(),

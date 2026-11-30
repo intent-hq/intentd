@@ -1177,13 +1177,16 @@ impl SecretStore for GatedSecrets {
 
 /// Install `gated` behind an async wrapper with a `write_timeout` budget.
 fn install_gated(fx: &mut Fixture, gated: &Arc<GatedSecrets>, write_timeout: Duration) {
-    fx.svc.secrets = Arc::new(crate::settings::AsyncSecretStore::with_timings(
-        gated.clone(),
-        Duration::from_secs(5),
-        write_timeout,
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-    ));
+    fx.svc.secrets = intent_core::request_scope::ProcessLocal::renew(
+        &fx.svc.secrets,
+        Arc::new(crate::settings::AsyncSecretStore::with_timings(
+            gated.clone(),
+            Duration::from_secs(5),
+            write_timeout,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )),
+    );
 }
 
 /// Release the parked write only after the caller's write budget expired.

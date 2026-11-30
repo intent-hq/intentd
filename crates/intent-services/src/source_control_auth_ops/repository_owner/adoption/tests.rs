@@ -558,9 +558,12 @@ async fn unproven_transport_and_mixed_store_never_dispatch_a_managed_token() {
         let server = Server::new().await;
         let mut f = Fixture::uninstalled(&server).await;
         if mixed {
-            f.services.secrets = Arc::new(AsyncSecretStore::new(Arc::new(
-                crate::settings::InMemorySecretStore::default(),
-            )));
+            f.services.secrets = intent_core::request_scope::ProcessLocal::renew(
+                &f.services.secrets,
+                Arc::new(AsyncSecretStore::new(Arc::new(
+                    crate::settings::InMemorySecretStore::default(),
+                ))),
+            );
         }
         f.services
             .gitlab_credential_gate
@@ -1425,7 +1428,7 @@ async fn completed_descriptor_change_quarantines_all_stored_consumers_without_re
     for expired in [false, true] {
         let server = Server::new().await;
         let f = connect_fixture(&server).await;
-        let source = f.services.gitlab_secret_store.clone();
+        let source = (*f.services.gitlab_secret_store).clone();
         if expired {
             // A complete expired pair is retained as bytes, not adopted by the
             // descriptor-only change; it must never trigger an old refresh.

@@ -25,7 +25,7 @@ impl Services {
         scope: &SweepScope,
         now: time::OffsetDateTime,
     ) {
-        let Ok(_lane) = self.review_monitor_poll_lane.clone().try_lock_owned() else {
+        let Ok(_lane) = (*self.review_monitor_poll_lane).clone().try_lock_owned() else {
             return;
         };
         self.review_monitor_deliveries
@@ -166,7 +166,7 @@ impl Services {
         control: Arc<dyn intent_core::repository_request::RepositoryMonitorEventSource>,
         check: bool,
     ) -> AdmissionResult<bool> {
-        let _lane = self.review_monitor_poll_lane.clone().lock_owned().await;
+        let _lane = (*self.review_monitor_poll_lane).clone().lock_owned().await;
         control
             .with_current(&mut || Ok(()))
             .map_err(|_| AdmissionError::Retired)?;
