@@ -1555,19 +1555,25 @@ terminal being open. If setup stays running, inspect its last output before
 retrying. Include that output, the Intent version, and the operating system when
 reporting the problem.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/terminal/QuakeTerminalOverlay.svelte; src/features/layout/tab-types/TerminalTabType.svelte; src/lib/components/workspace/WorkspaceShellList.svelte (Start automatically toggle, ordering); src/features/scripts/confirm-script-deletion.ts; src/store/renderer/slices/scripts/scripts-selectors.ts; src/lib/components/chat/EventSubscriptionsCard.svelte; messages/en.json. Backend sources: packages/intentd/crates/intent-svc-runtime/src/script_monitor.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs (boot restore of running services); packages/intentd/crates/intent-svc-runtime/src/script_ops/home_runs.rs (autoStart); packages/intentd/crates/intent-svc-runtime/src/script_ops/machine_runs.rs (remote agents' runs, stopped on archive); packages/intentd/crates/intentd/src/main.rs (staged update restart watcher). -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/terminal/QuakeTerminalOverlay.svelte; src/lib/components/terminal/TerminalSidebar.svelte; src/features/layout/tab-types/TerminalTabType.svelte; src/lib/components/workspace/WorkspaceShellList.svelte (Start automatically toggle, ordering); src/features/scripts/confirm-script-deletion.ts; src/store/renderer/slices/scripts/scripts-selectors.ts; src/lib/components/chat/EventSubscriptionsCard.svelte; messages/en.json. Backend sources: packages/intentd/crates/intent-svc-runtime/src/script_monitor.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs (boot restore of running services); packages/intentd/crates/intent-svc-runtime/src/script_ops/home_runs.rs (autoStart); packages/intentd/crates/intent-svc-runtime/src/script_ops/machine_runs.rs (remote agents' runs, stopped on archive); packages/intentd/crates/intentd/src/main.rs (staged update restart watcher); packages/intentd/crates/intentd/src/executor.rs (other backends' work counted before an update). -->
 
 Script lists show unarchived scripts; use **Load more** when offered to see the
 next page. Open a script to view available output; use **Edit command** to inspect
-or edit its full definition. Output from each script's latest run is saved and
+or edit its full definition. When remote agents ran a script on their machines, the
+bottom bar lists each of those runs under the script; select one to see its status,
+machine and output, or to stop or restart it. In a script opened as a panel, choose
+the run under **Output from** in its **…** menu; the choice moves with the script
+between the panel and the bottom bar. Output from each script's latest run is saved and
 stays available after a restart or archive. Saved output is cleared 7 days (by
 default) after it was last written, when you delete the script, or when you delete
 the workspace, which also stops its scripts. Output of a script that is still running
 is never cleared by age. Very long runs keep only their most recent output. Script watches show
 only active monitors and disappear when they finish, trigger, expire, or are
 cancelled; completion notices remain in the agent conversation. An automatic
-background update waits for running one-off (command) scripts to finish, for up
-to 90 minutes, before restarting; long-running service scripts do not delay it.
+background update waits for agent turns in progress and for running one-off
+(command) scripts to finish (scripts for up to 90 minutes) before restarting,
+including those other backends' agents run on this machine; long-running service
+scripts do not delay it. Older versions may differ.
 A service script that was running when Intent stopped starts again when Intent
 restarts. To have a service start whenever Intent starts, open its **…** menu in the
 sidebar **Scripts** list and turn on **Start automatically**; it does not stop a
