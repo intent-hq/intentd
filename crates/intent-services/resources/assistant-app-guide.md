@@ -691,11 +691,19 @@ never follows the Default setting. Delegated agents follow their
 explicit or specialist selection, else their parent agent's provider when it is
 enabled, installed and not signed out, else the default; never the parent's profile.
 Once a provider has profiles, its original configuration is listed first as the
-Default profile, where backups start from; it cannot be moved, and shows its name
-with a **Default** badge once renamed. To rename it or give it its own environment
-variables (same rules as a profile, without the backup switch), choose **Edit** in
-its ⋯ menu, or **Environment variables** in the Codex or Claude Code ⋯ menu; a blank
-name restores **Default**. Settings → Providers does not mark the app's default
+Default profile, where backups start from; it cannot be moved, and always shows a
+**Default** badge after its name: your custom name, else the account it signs in
+with when known, else **Your own setup**. The Default row has no ⋯ menu. The
+provider's own ⋯ menu lists provider-wide actions first (**Set custom path**, **Add
+profile**, **Install**, **Disable**, as they apply), then a **Default (name)**
+section with the Default profile's actions: **Log in**, **Fast mode** (**Service
+Tier** for Codex) and **Recheck**, plus **Environment variables**, **Use on remote
+machines** and (DeepSeek Harness, Grok, Cursor) **Set API key** on providers with
+profiles, whether or not profiles exist yet. To rename
+it or give it its own environment variables (same rules as a profile, without the
+backup switch), choose **Environment variables** in the provider's ⋯ menu; a blank
+name restores the default label. Older versions may show the Default row's own ⋯
+menu with **Edit**. Settings → Providers does not mark the app's default
 model or provider; use **Default model** for that.
 
 **Backup profiles.** Drag a named profile in **Settings → Providers**, or focus its
