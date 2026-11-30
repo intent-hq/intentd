@@ -394,6 +394,48 @@ pub fn check_dump_config(dump: &str) -> Result<(), String> {
     }
 }
 
+/// The session `model` option value for a stored model id. DSH's model select
+/// is grouped (one group per DSH model provider) and its values are opaque
+/// `[provider, model]` JSON pairs while its names are the bare ids — a bare id
+/// sent verbatim to `session/set_config_option` is rejected, so it must be
+/// resolved to the pair first. A stored model matches either the opaque value
+/// verbatim (the root agent's form) or a bare name, case-insensitively.
+/// `options` is the session's `configOptions` array (from `session/new` /
+/// `session/load`).
+#[must_use]
+pub fn dsh_session_model_value(options: &serde_json::Value, model: &str) -> Option<String> {
+    let options = options.as_array()?;
+    let select = options
+        .iter()
+        .find(|o| o.get("id").and_then(serde_json::Value::as_str) == Some("model"))?;
+    for entry in select.get("options")?.as_array()? {
+        // A grouped entry (`{ group, name, options: [...] }`) holds its model
+        // options under `options`; a flat entry is itself a `{ value, name }`.
+        if let Some(inner) = entry.get("options").and_then(serde_json::Value::as_array) {
+            for option in inner {
+                if let Some(value) = dsh_option_value(option, model) {
+                    return Some(value);
+                }
+            }
+        } else if let Some(value) = dsh_option_value(entry, model) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn dsh_option_value(option: &serde_json::Value, model: &str) -> Option<String> {
+    let value = option.get("value").and_then(serde_json::Value::as_str)?;
+    let name_matches = option
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(model));
+    if value == model || name_matches {
+        return Some(value.to_string());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,5 +633,54 @@ mod tests {
             dsh_home_in(home, Some("/opt/dsh")),
             PathBuf::from("/opt/dsh")
         );
+    }
+
+    /// Config options shaped like a captured DSH `session/new` (grouped model
+    /// select: one group per DSH model provider).
+    fn dsh_config_options() -> serde_json::Value {
+        serde_json::json!([
+            {"id": "model", "type": "select", "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]", "options": [
+                {"group": "deepseek-official", "name": "DeepSeek", "options": [
+                    {"value": "[\"deepseek-official\",\"deepseek-v4-flash\"]", "name": "deepseek-v4-flash"},
+                    {"value": "[\"deepseek-official\",\"deepseek-v4-pro\"]", "name": "deepseek-v4-pro"}
+                ]},
+                {"group": "anthropic", "name": "Anthropic", "options": [
+                    {"value": "[\"anthropic\",\"claude-sonnet-4-5\"]", "name": "claude-sonnet-4-5"}
+                ]}
+            ]},
+            {"id": "reasoning_effort", "type": "select", "currentValue": "high", "options": [
+                {"value": "off", "name": "Off"}, {"value": "high", "name": "High"}
+            ]}
+        ])
+    }
+
+    #[test]
+    fn dsh_bare_model_names_resolve_to_the_opaque_pair() {
+        let options = dsh_config_options();
+        assert_eq!(
+            dsh_session_model_value(&options, "deepseek-v4-pro").as_deref(),
+            Some("[\"deepseek-official\",\"deepseek-v4-pro\"]")
+        );
+        assert_eq!(
+            dsh_session_model_value(&options, "claude-sonnet-4-5").as_deref(),
+            Some("[\"anthropic\",\"claude-sonnet-4-5\"]")
+        );
+    }
+
+    #[test]
+    fn dsh_opaque_pairs_pass_through_verbatim() {
+        let options = dsh_config_options();
+        assert_eq!(
+            dsh_session_model_value(&options, "[\"deepseek-official\",\"deepseek-v4-pro\"]")
+                .as_deref(),
+            Some("[\"deepseek-official\",\"deepseek-v4-pro\"]")
+        );
+    }
+
+    #[test]
+    fn dsh_unknown_model_resolves_to_none() {
+        let options = dsh_config_options();
+        assert_eq!(dsh_session_model_value(&options, "sonnet"), None);
+        assert_eq!(dsh_session_model_value(&options, ""), None);
     }
 }

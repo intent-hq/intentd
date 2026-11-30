@@ -591,6 +591,65 @@ async fn dsh_model_probe_survives_a_slow_first_run_over_wss() {
     );
 }
 
+/// A bare model name resolves to the session's opaque `[provider, model]`
+/// value before `session/set_config_option` (intent-hq/intent#10394): DSH's
+/// model select names are bare ids but its values are JSON pairs, so sending a
+/// bare id verbatim is rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dsh_bare_model_name_resolves_to_the_pair_over_wss() {
+    let Some(fx) = start("itd-wss-dsh-bare-model-", Some("sk-e2e-placeholder"), &[]).await else {
+        return;
+    };
+    let mut rpc = connect_ws(fx.port, fx.cfg.clone()).await;
+
+    let workspace = wss_rpc(
+        &mut rpc,
+        1,
+        "workspace.create",
+        json!({ "title": "DSH bare model", "noPrompt": true }),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"].as_str().unwrap().to_string();
+    let mut events = connect_ws(fx.port, fx.cfg.clone()).await;
+    wss_rpc(
+        &mut events,
+        1,
+        "events.subscribe",
+        json!({ "workspaceId": workspace_id, "eventTypes": ["agent:*"] }),
+    )
+    .await;
+    let created = wss_rpc(
+        &mut rpc,
+        2,
+        "agent.create",
+        json!({
+            "workspaceId": workspace_id,
+            "name": "DSH bare model",
+            "provider": "dsh",
+            "model": "deepseek-v4-pro"
+        }),
+    )
+    .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_string();
+    wss_rpc(
+        &mut rpc,
+        3,
+        "agent.sendMessage",
+        json!({ "workspaceId": workspace_id, "agentId": agent_id, "content": "check git status" }),
+    )
+    .await;
+    await_turn(&mut events, &agent_id).await;
+
+    let pro = r#"["deepseek-official","deepseek-v4-pro"]"#;
+    let frames = mock_log(&fx.log);
+    assert!(
+        sent(&frames, "session/set_config_option")
+            .iter()
+            .any(|f| f["params"]["configId"] == "model" && f["params"]["value"] == pro),
+        "the bare model name is resolved to the opaque pair: {frames:?}"
+    );
+}
+
 /// Without a DeepSeek key DSH reports signed out; a DSH whose upload row was
 /// renamed is unavailable and refused at agent start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
