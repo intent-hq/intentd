@@ -95,6 +95,7 @@ mod panic_guard;
 mod plain_folder_gate;
 mod presence;
 mod private_output;
+pub mod request_role;
 mod retired_gate;
 pub use private_output::OutboundFrame;
 mod protocol;

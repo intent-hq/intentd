@@ -75,6 +75,7 @@ pub mod repository_context;
 #[doc(hidden)]
 pub mod repository_request;
 pub mod repository_resource_pages;
+pub mod request_scope;
 pub mod secrets;
 pub mod server_control;
 pub mod settings_file;

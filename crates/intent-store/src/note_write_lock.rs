@@ -71,6 +71,7 @@ impl Drop for LaneSlot {
 
 impl NoteWriteLanes {
     pub(crate) async fn lock(self: &Arc<Self>, key: NoteKey) -> NoteWriteLock {
+        intent_core::request_scope::owner_local("lock_note_content");
         let mutex = {
             let mut lanes = self
                 .lanes

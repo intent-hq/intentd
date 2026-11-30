@@ -956,7 +956,7 @@ impl crate::SqliteStore {
             task_events_enabled: std::sync::Arc::default(),
             note_write_lanes: std::sync::Arc::default(),
             leases: crate::lease_repo::LocalLeases::default(),
-            write_pool: StorePool::new(write_pool, owner.is_some()),
+            write_pool: StorePool::new(write_pool, owner.is_some()).for_writes(),
             read_pool: StorePool::new(read_pool, owner.is_some()),
             _daemon_owner: owner,
             browser_tab_displayed: browser_tab_repo::DisplayedOverlay::default(),

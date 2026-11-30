@@ -262,3 +262,126 @@ mod tests {
         assert_eq!(Arc::strong_count(&tenant_state(key)), 1);
     }
 }
+
+/// The request role's inventory of a Postgres store's per-tenant state
+/// (stage C, `intent_core::request_scope`): every field of [`TenantState`]
+/// and of the store handle is a gate that holds across processes, a
+/// process-local gate with the tripwire, per-process by design, or plain
+/// handle data. The golden test below fails when a field is added without
+/// an entry, so a new process-local gate cannot slip in unseen.
+#[cfg(test)]
+mod request_role_inventory {
+    /// How one field relates to request writes.
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        /// Connection, tenant id, options or role: not a gate.
+        Handle,
+        /// A gate other processes see (the reason).
+        CrossProcess(&'static str),
+        /// A process-local gate: its entry points call
+        /// `request_scope::owner_local` with this name.
+        Tripwire(&'static str),
+        /// Per process on purpose (the reason): it names or fences this
+        /// process, so it never orders another's writes.
+        PerProcess(&'static str),
+    }
+    use Kind::{CrossProcess, Handle, PerProcess, Tripwire};
+
+    const TENANT_STATE: &[(&str, Kind)] = &[
+        ("note_write_lanes", Tripwire("lock_note_content")),
+        (
+            "task_event_baselines",
+            CrossProcess("orders this process's publications; the baseline itself is the shared task_projection row (commit_task_projection CAS)"),
+        ),
+        ("task_events_enabled", PerProcess("a feature switch, read only")),
+        ("browser_tab_displayed", Tripwire("browser_tab_displayed")),
+        ("desktop_writes", Tripwire("desktop_writes")),
+        (
+            "writer_slot",
+            CrossProcess("admission in front of the tenant_writer row lock every process takes"),
+        ),
+        ("claim", PerProcess("this process's tenant claim; the fence")),
+        ("queue_versions", Tripwire("queue_versions.write_lock")),
+        ("process_token", PerProcess("names this process in delivery claims")),
+        ("foreign_claims_cleared", PerProcess("a once-per-process startup step")),
+        ("queue_order_tag", PerProcess("this process's queue order tag")),
+    ];
+
+    const PG_STORE: &[(&str, Kind)] = &[
+        ("pool", Handle),
+        ("tenant", Handle),
+        ("options", Handle),
+        ("role", Handle),
+        ("note_write_lanes", Tripwire("lock_note_content")),
+        ("task_event_baselines", CrossProcess("see TenantState")),
+        ("task_events_enabled", PerProcess("see TenantState")),
+        ("browser_tab_displayed", Tripwire("browser_tab_displayed")),
+        ("desktop_writes", Tripwire("desktop_writes")),
+        ("writer_slot", CrossProcess("see TenantState")),
+        ("claim", PerProcess("see TenantState")),
+        ("queue_versions", Tripwire("queue_versions.write_lock")),
+        ("process_token", PerProcess("see TenantState")),
+        ("tenant_state", Handle),
+    ];
+
+    /// The sources that call the tripwire.
+    const TRIPWIRE_SOURCES: &[&str] = &[
+        include_str!("../note_write_lock.rs"),
+        include_str!("../desktop_repo.rs"),
+        include_str!("../browser_tab_repo.rs"),
+        include_str!("agents.rs"),
+    ];
+
+    /// The field names of `struct_name` in `source`, in order.
+    fn fields(source: &str, struct_name: &str) -> Vec<String> {
+        let start = format!("pub(crate) struct {struct_name} {{");
+        let body = source
+            .split_once(&start)
+            .unwrap_or_else(|| panic!("no `{start}`"))
+            .1;
+        let body = body.split_once("\n}").expect("struct end").0;
+        body.lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//") && !line.starts_with('#'))
+            .filter_map(|line| line.trim_start_matches("pub(crate) ").split_once(':'))
+            .map(|(name, _)| name.trim().to_owned())
+            .filter(|name| !name.is_empty() && !name.contains(' '))
+            .collect()
+    }
+
+    fn check(source: &str, struct_name: &str, inventory: &[(&str, Kind)]) {
+        let listed: Vec<&str> = inventory.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            fields(source, struct_name),
+            listed,
+            "classify every {struct_name} field in tenant_registry.rs's request role \
+             inventory: cross-process, tripwire (call request_scope::owner_local at its \
+             entry points), per-process or handle"
+        );
+        for (name, kind) in inventory {
+            if let CrossProcess(why) | PerProcess(why) = kind {
+                assert!(!why.is_empty(), "{struct_name}.{name}: say why");
+            }
+            if let Tripwire(gate) = kind {
+                let quoted = format!("\"{gate}\"");
+                assert!(
+                    TRIPWIRE_SOURCES
+                        .iter()
+                        .any(|src| src.contains(&quoted)
+                            && src.contains("request_scope::owner_local(")),
+                    "{struct_name}.{name}: no request_scope::owner_local({quoted}) call"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_tenant_gate_is_cross_process_or_has_the_tripwire() {
+        check(
+            include_str!("tenant_registry.rs"),
+            "TenantState",
+            TENANT_STATE,
+        );
+        check(include_str!("mod.rs"), "PgStore", PG_STORE);
+    }
+}
