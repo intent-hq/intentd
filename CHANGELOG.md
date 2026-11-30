@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.327] - 2026-11-30
+
+### 🚀 Features
+
+- Request-write scope for the first four RPCs (stage C slice 1) ([#3920](https://github.com/intent-hq/intentd/pull/3920))
+
+### 🐛 Bug Fixes
+
+- *(stats)* Count Code Written lines from agent edit-tool diffs ([#3924](https://github.com/intent-hq/intentd/pull/3924))
+
+
 ## [0.11.326] - 2026-11-30
 
 ### 🐛 Bug Fixes
