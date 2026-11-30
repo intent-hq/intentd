@@ -1650,7 +1650,7 @@ clear the selection.
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{HomeIntegrations,HomePullSummary,HomePullCode,HomeWorkspacePullBadge}.svelte; src/features/home/home-workspace-opening.ts; messages/en.json. -->
 
 In **Home → Workspaces**, PR badges update as Intent observes changes.
-**Queued** (purple hourglass) means the PR is in the merge queue, including while
+**Queued** (blue hourglass) means the PR is in the merge queue, including while
 queue checks are running. You do not need to open the workspace or hover over the
 PR to receive these updates. In chat, the icon on each **Monitoring PR** row uses
 the Home badge's icons for **Queued**, **Conflict**, **CI failed**, **Draft**, or
