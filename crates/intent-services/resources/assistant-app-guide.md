@@ -694,9 +694,11 @@ Default profile, where backups start from; it cannot be moved, and always shows 
 **Default** badge after its name: your custom name, else the account it signs in
 with when known, else **Your own setup**. The Default row has no ⋯ menu. The
 provider's own ⋯ menu lists provider-wide actions first (**Set custom path**, **Add
-profile**, **Disable**), then a **Default (name)** section with the Default
-profile's actions (**Log in**, **Set API key**, **Environment variables**, **Fast
-mode**, **Use on remote machines**, **Recheck**), whether or not profiles exist. To rename
+profile**, **Install**, **Disable**, as they apply), then a **Default (name)**
+section with the Default profile's actions: **Log in**, **Fast mode** (**Service
+Tier** for Codex) and **Recheck**, plus **Environment variables**, **Use on remote
+machines** and (DeepSeek Harness, Grok, Cursor) **Set API key** on providers with
+profiles, whether or not profiles exist yet. To rename
 it or give it its own environment variables (same rules as a profile, without the
 backup switch), choose **Environment variables** in the provider's ⋯ menu; a blank
 name restores the default label. Older versions may show the Default row's own ⋯
