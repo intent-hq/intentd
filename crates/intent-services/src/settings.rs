@@ -11307,7 +11307,7 @@ mod rollback_order_tests {
         let services = crate::Services::new_isolated(store.clone())
             .with_secret_store(Arc::new(InMemorySecretStore::default()));
         services.attach_server_control(Arc::new(FailStart));
-        services
+        let error = services
             .settings_update(json!([
                 {"path": "notifications.volume", "value": 0.5},
                 {"path": "notifications.volume", "value": 0.75},
@@ -11315,6 +11315,10 @@ mod rollback_order_tests {
             ]))
             .await
             .expect_err("the listener hook fails");
+        assert!(
+            error.to_string().contains("listener start failed"),
+            "{error}"
+        );
         assert_eq!(
             store.get_setting("notifications.volume").await.unwrap(),
             None
