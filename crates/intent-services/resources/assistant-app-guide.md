@@ -234,7 +234,9 @@ Older versions may differ.
 
 <!-- Labs (Intent apps): describe only when the user asks about Intent apps or the app
 library, and say it is a Labs feature. An agent can build a small web app in a workspace
-and install it with `ws.appLibrary.install` (agents cannot approve or open apps). The user
+(every agent has the intent-app skill and can start from a template with
+`ws.appLibrary.scaffold`) and install it with `ws.appLibrary.install` (agents cannot
+approve or open apps). The user
 approves each version (bundle hash) in the app library; any change to the app's files
 needs a new approval. Full-access (level 3) apps, which an intentd on Windows does not offer
 yet, can ask for network requests, commands,
@@ -249,7 +251,8 @@ example GNOME Keyring or KWallet), so they survive a restart. intentd never unlo
 keyring or shows a prompt: when the store is missing or locked (for example on a headless
 server), and on other computers, the values stay in memory and are lost when intentd
 restarts (the app library shows which). Each app has an audit log in the app library.
-Sources: packages/intentd/crates/intent-services/src/app_ops/privileged.rs,
+Sources: packages/intentd/crates/intent-acp/src/intent_app_kit/mod.rs,
+packages/intentd/crates/intent-services/src/app_ops/privileged.rs,
 packages/intentd/crates/intent-services/src/app_ops/scopes.rs,
 packages/intentd/crates/intent-services/src/app_ops/paths.rs,
 packages/intentd/crates/intent-services/src/app_ops/secret_store.rs,
