@@ -2984,6 +2984,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
     let db = setup.daemon.data_dir.path().join("intentd.db");
     // live-store-write: allow — PR monitor rows need a forge no RPC can reach here; each write is one BEGIN IMMEDIATE insert or one autocommit update, so it waits instead of upgrading
     let store = intent_store::Store::open(&db).await.expect("open store");
+    // live-store-write: allow — a PR monitor row needs a forge no RPC reaches here; the insert is one BEGIN IMMEDIATE transaction, so it waits instead of upgrading
     let pr42 = seed_pr_monitor(&store, &ws_id, &child, 42).await;
 
     let sent = wss_rpc(
@@ -3095,6 +3096,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
     );
 
     // A second PR monitor: exactly one more advisory, naming #43.
+    // live-store-write: allow — a PR monitor row needs a forge no RPC reaches here; the insert is one BEGIN IMMEDIATE transaction, so it waits instead of upgrading
     let pr43 = seed_pr_monitor(&store, &ws_id, &child, 43).await;
     poke_child_until_idle(&mut setup, 50, &child, budget.step(60)).await;
     await_conversation_contains(
