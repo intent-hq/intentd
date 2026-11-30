@@ -422,7 +422,7 @@ async fn sharing_bound_humans_keep_authorship_and_preambles_against_forged_metad
     let f = fixture(&tmp).await;
     for p in [&f.inherited, &f.upgraded, &f.guest] {
         with_caller(caller(&p.id), async {
-            let stamped = crate::principal_ops::stamp_principal_attribution(Some(
+            let stamped = crate::principal_ops::stamp_principal_attribution_for_test(Some(
                 json!({"fromPrincipalId":f.owner.0,"fromAgentId":"forged","fromAgentName":"Owner","context":"keep"}),
             ))
             .unwrap()

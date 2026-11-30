@@ -276,7 +276,7 @@ async fn queue_merge_retry_metadata_preserves_answers_and_authenticates_each_con
         host_role: HostRole::Member,
     };
     let stamped = with_caller(caller, async {
-        crate::principal_ops::stamp_principal_attribution(Some(supplied.clone()))
+        crate::principal_ops::stamp_principal_attribution_for_test(Some(supplied.clone()))
             .unwrap()
             .unwrap()
     })
@@ -306,7 +306,7 @@ async fn queue_merge_retry_metadata_preserves_answers_and_authenticates_each_con
     assert!(stamped[MERGED_MESSAGE_METADATA_KEY][2].is_null());
     for malformed in [json!({}), json!(["bad"]), json!([1]), json!(null)] {
         assert!(
-            crate::principal_ops::stamp_principal_attribution(Some(json!({
+            crate::principal_ops::stamp_principal_attribution_for_test(Some(json!({
                 "mergedMessageMetadata":malformed
             })))
             .is_err()
@@ -1020,7 +1020,7 @@ async fn submission_correlation_projects_aliases_and_live_merge_target() {
 async fn submission_correlation_strips_forged_metadata_at_all_ingress() {
     let forged = json!({"submissionIds":["victim"],"recoverySources":[{"messageId":"victim"}],
         "mergedMessageMetadata":[{"submissionIds":["victim"],"recoverySources":[{}]}]});
-    let stamped = crate::principal_ops::stamp_principal_attribution(Some(forged.clone()))
+    let stamped = crate::principal_ops::stamp_principal_attribution_for_test(Some(forged.clone()))
         .unwrap()
         .unwrap();
     assert!(stamped.get("submissionIds").is_none());

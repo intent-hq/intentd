@@ -254,9 +254,13 @@ pub(crate) fn principal_attribution_name(principal: &Principal) -> String {
 /// with the stamp by the same helper and only for a host member or a
 /// collaborator guest; the owner's (and every UDS / legacy-token) prompt
 /// stays byte-identical.
-pub(crate) fn stamp_principal_attribution(
-    message_metadata: Option<Value>,
-) -> Result<Option<Value>> {
+///
+/// Private to this module: every caller goes through
+/// [`Services::attribute_turn_sender`] or [`QueuedEditSender::attribute`],
+/// which apply the stamp and the preamble together, so a sender cannot be
+/// half-attached (intentd#3905). Tests outside this module use
+/// `stamp_principal_attribution_for_test`.
+fn stamp_principal_attribution(message_metadata: Option<Value>) -> Result<Option<Value>> {
     let mut obj = match message_metadata {
         None if stamping_principal_id().is_none() => return Ok(None),
         None => serde_json::Map::new(),
@@ -311,6 +315,16 @@ fn stamp_metadata_object(obj: &mut serde_json::Map<String, Value>) {
     }
 }
 
+/// [`stamp_principal_attribution`] for tests outside this module that build
+/// the metadata a stamped send would carry. Production code reaches the
+/// stamp only through the shared sender steps.
+#[cfg(test)]
+pub(crate) fn stamp_principal_attribution_for_test(
+    message_metadata: Option<Value>,
+) -> Result<Option<Value>> {
+    stamp_principal_attribution(message_metadata)
+}
+
 /// `true` when a queue entry / message payload carries the daemon's human
 /// principal stamp — the authoritative "a person wrote this" marker,
 /// independent of the entry's lifecycle origin (a human wake delivered
@@ -344,7 +358,7 @@ pub(crate) fn strip_principal_attribution(message_metadata: Option<Value>) -> Op
 /// layered front doors (`agent.editAndRegenerate` → `agent_send_message_op`)
 /// annotate once and a caller-authored lookalike first line never
 /// suppresses the genuine preamble.
-pub(crate) fn prepend_collaborator_preamble(content: &mut String, preamble: &str) {
+fn prepend_collaborator_preamble(content: &mut String, preamble: &str) {
     let annotated_head = format!("{preamble}\n\n");
     if content.starts_with(&annotated_head) {
         return;
@@ -360,7 +374,7 @@ pub(crate) fn prepend_collaborator_preamble(content: &mut String, preamble: &str
 /// model still sees the sender and a second pass recognises that block as
 /// already annotated. Any other shape carries no text the daemon can
 /// annotate and is left unchanged.
-pub(crate) fn prepend_collaborator_preamble_value(content: &mut Value, preamble: &str) {
+fn prepend_collaborator_preamble_value(content: &mut Value, preamble: &str) {
     match content {
         Value::String(text) => prepend_collaborator_preamble(text, preamble),
         Value::Array(blocks) => {
@@ -644,10 +658,10 @@ impl Services {
     }
 
     /// [`Self::collaborator_sender_preamble`] keyed by the target agent
-    /// (`agent.queueMessage`, `agent.editQueuedMessage`): resolves the
+    /// ([`TurnTarget::Agent`], [`Self::queued_edit_sender`]): resolves the
     /// agent's workspace with one metadata-only read, bound human wire
     /// callers only.
-    pub(crate) async fn collaborator_sender_preamble_for_agent(
+    async fn collaborator_sender_preamble_for_agent(
         &self,
         agent_id: &intent_core::AgentId,
     ) -> Result<Option<String>> {
@@ -656,6 +670,96 @@ impl Services {
         }
         let workspace_id = self.agent_workspace(agent_id).await?;
         self.collaborator_sender_preamble(&workspace_id).await
+    }
+}
+
+/// What a queued edit does to the entry's metadata.
+#[derive(Debug, PartialEq)]
+pub(crate) enum QueuedEditMetadata {
+    /// Leave the entry's metadata as it is.
+    Keep,
+    /// Replace it with the restamped metadata.
+    Replace(Option<Value>),
+}
+
+/// The sender step for `agent.editQueuedMessage`, split around the queue
+/// lock: [`Services::queued_edit_sender`] resolves the editor (and their
+/// preamble, one store read) before the lock is taken, and
+/// [`Self::attribute`] applies it to the entry under the lock. The stamp and
+/// the preamble are applied together here, as in
+/// [`Services::attribute_turn_sender`].
+pub(crate) struct QueuedEditSender {
+    /// The editor is a bound human wire caller.
+    person: bool,
+    /// The editor's sender preamble (host member or collaborator guest).
+    preamble: Option<String>,
+}
+
+impl QueuedEditSender {
+    /// Attribute an edit of `entry` whose replacement text is `content`.
+    ///
+    /// Only an entry a person wrote is re-attributed: human authorship is
+    /// the entry's principal stamp (or a user-origin lifecycle), NOT
+    /// `user_origin` alone, since a human wake parked by
+    /// `deliver_wake_message` and a direct send that fell into the
+    /// append-failure auto-queue are both enqueued as `Automatic` yet carry
+    /// the author's stamp. A person's edit of such an entry makes the editor
+    /// its author: the metadata is restamped (each combined contribution
+    /// keeps its own stamp) and the editor's preamble heads `content`. An
+    /// agent / daemon edit, or an edit of an automatic entry, changes
+    /// neither.
+    ///
+    /// Returns the restamped metadata, or [`QueuedEditMetadata::Keep`] when
+    /// the entry's metadata stays as it is. The restamp is the one fallible step (a durable
+    /// pre-attribution entry may carry scalar metadata, which the stamp
+    /// rejects), so it runs on a copy before `content` is touched and
+    /// nothing on the entry moves: the caller replaces the metadata only
+    /// once the whole edit is accepted.
+    pub(crate) fn attribute(
+        &self,
+        entry: &crate::agent_ops::QueuedMessage,
+        content: &mut String,
+    ) -> Result<QueuedEditMetadata> {
+        let human_authored =
+            entry.user_origin || carries_principal_stamp(entry.message_metadata.as_ref());
+        if !self.person || !human_authored {
+            return Ok(QueuedEditMetadata::Keep);
+        }
+        let mut metadata = stamp_principal_attribution(entry.message_metadata.clone())?;
+        if let Some(contributions) = entry
+            .message_metadata
+            .as_ref()
+            .and_then(|m| m.get(crate::agent_ops::MERGED_MESSAGE_METADATA_KEY))
+        {
+            if let Some(Value::Object(md)) = metadata.as_mut() {
+                md.insert(
+                    crate::agent_ops::MERGED_MESSAGE_METADATA_KEY.into(),
+                    contributions.clone(),
+                );
+            }
+        }
+        if let Some(preamble) = self.preamble.as_deref() {
+            prepend_collaborator_preamble(content, preamble);
+        }
+        Ok(QueuedEditMetadata::Replace(metadata))
+    }
+}
+
+impl Services {
+    /// Resolve the editor of a queued message for
+    /// [`QueuedEditSender::attribute`]; call it BEFORE taking the queue lock.
+    pub(crate) async fn queued_edit_sender(
+        &self,
+        agent_id: &intent_core::AgentId,
+    ) -> Result<QueuedEditSender> {
+        let person = is_human_wire_caller();
+        let preamble = if person {
+            self.collaborator_sender_preamble_for_agent(agent_id)
+                .await?
+        } else {
+            None
+        };
+        Ok(QueuedEditSender { person, preamble })
     }
 }
 
@@ -1799,6 +1903,91 @@ mod tests {
             principal_id: principal_id.clone(),
             host_role: intent_core::HostRole::Guest,
         }
+    }
+
+    fn queued_entry(user_origin: bool, metadata: Option<Value>) -> crate::agent_ops::QueuedMessage {
+        let mut entry: crate::agent_ops::QueuedMessage = serde_json::from_value(json!({
+            "id": "qm-edit",
+            "turnId": "qm-edit",
+            "content": "draft",
+            "queuedAt": now_iso(),
+            "editing": false,
+            "persisted": false,
+            "requeuedAfterFailure": false,
+            "interruptPriority": false,
+        }))
+        .expect("queued entry");
+        entry.user_origin = user_origin;
+        entry.message_metadata = metadata;
+        entry
+    }
+
+    /// The queued-edit sender step keeps the edit path's rule: only a
+    /// person's edit of an entry a person wrote is restamped and annotated,
+    /// each combined contribution keeps its own stamp, a rejected restamp
+    /// leaves the replacement text untouched, and the preamble is applied
+    /// once.
+    #[tokio::test]
+    async fn queued_edit_sender_restamps_and_annotates_only_human_entries() {
+        let editor = PrincipalId::new();
+        let contributions = json!([{ "fromPrincipalId": "earlier-author" }]);
+        let human = queued_entry(
+            false,
+            Some(json!({
+                FROM_PRINCIPAL_ID_KEY: "original-author",
+                "fromAgentId": "spoofed",
+                crate::agent_ops::MERGED_MESSAGE_METADATA_KEY: contributions.clone(),
+            })),
+        );
+        let person = QueuedEditSender {
+            person: true,
+            preamble: Some("[From Editor]".into()),
+        };
+        with_caller(wire(&editor), async {
+            let mut content = "edited".to_string();
+            let QueuedEditMetadata::Replace(Some(metadata)) =
+                person.attribute(&human, &mut content).expect("restamp")
+            else {
+                panic!("a human entry is restamped");
+            };
+            assert_eq!(metadata[FROM_PRINCIPAL_ID_KEY], json!(editor.as_str()));
+            assert!(metadata.get("fromAgentId").is_none());
+            assert_eq!(
+                metadata[crate::agent_ops::MERGED_MESSAGE_METADATA_KEY],
+                contributions
+            );
+            assert_eq!(content, "[From Editor]\n\nedited");
+            person.attribute(&human, &mut content).expect("again");
+            assert_eq!(content, "[From Editor]\n\nedited", "preamble applied once");
+
+            let automatic = queued_entry(false, Some(json!({ "source": "system" })));
+            let mut content = "edited".to_string();
+            assert_eq!(
+                person.attribute(&automatic, &mut content).expect("ok"),
+                QueuedEditMetadata::Keep
+            );
+            assert_eq!(content, "edited");
+
+            let scalar = queued_entry(true, Some(json!("legacy")));
+            let mut content = "edited".to_string();
+            assert!(person.attribute(&scalar, &mut content).is_err());
+            assert_eq!(
+                content, "edited",
+                "a rejected restamp leaves the text alone"
+            );
+        })
+        .await;
+
+        let not_person = QueuedEditSender {
+            person: false,
+            preamble: None,
+        };
+        let mut content = "edited".to_string();
+        assert_eq!(
+            not_person.attribute(&human, &mut content).expect("ok"),
+            QueuedEditMetadata::Keep
+        );
+        assert_eq!(content, "edited");
     }
 
     fn principal(login: &str) -> Principal {
