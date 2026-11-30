@@ -12,6 +12,8 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
+mod lease_timing;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -23,7 +25,8 @@ use intent_core::{HomeId, HomeState, WorkspaceHome, WorkspaceId};
 use intent_services::SubscriptionFilter;
 use intent_store::postgres::{self, PgPool, SecretKeyring};
 use intent_store::OrchestratorOnly;
-use intentd_orchestrator::serve::{serve_tenant, LeaseTiming, ServedTenant};
+use intentd_orchestrator::serve::{serve_tenant, ServedTenant};
+use lease_timing::lease_timing;
 
 async fn pool() -> Option<PgPool> {
     let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
@@ -100,12 +103,7 @@ async fn serve(pool: &PgPool, tenant: &str, data_dir: &Path, instance: &str) -> 
         tenant,
         data_dir,
         instance,
-        LeaseTiming {
-            // A stop step the whole process is frozen through (a stalled
-            // runner) must not read as an overrun; a hung step still does.
-            step_budget: intentd_test_support::test_timeout(Duration::from_secs(5)),
-            ..LeaseTiming::default()
-        },
+        lease_timing(),
         keyring(),
         OrchestratorOnly::for_tests(),
     )

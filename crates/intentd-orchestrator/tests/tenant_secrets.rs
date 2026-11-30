@@ -9,6 +9,8 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
+mod lease_timing;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +20,7 @@ use intent_store::postgres::{self, PgPool, PostgresOptions, SecretKeyring, Tenan
 use intent_store::{OrchestratorOnly, Store};
 use intentd_orchestrator::secrets::TenantSecrets;
 use intentd_orchestrator::serve::{serve_tenant, LeaseTiming, ServedTenant};
+use lease_timing::{lease_timing, short_lease};
 
 async fn pool() -> Option<PgPool> {
     let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
@@ -57,11 +60,7 @@ fn run_id() -> String {
 
 /// A short lease, so a takeover does not wait long once renewals stop.
 fn short() -> LeaseTiming {
-    LeaseTiming {
-        ttl: Duration::from_secs(3),
-        margin: Duration::from_millis(500),
-        ..LeaseTiming::default()
-    }
+    short_lease(Duration::from_secs(3), Duration::from_millis(500))
 }
 
 /// Serve `tenant` as `instance`, retrying while another instance's lease
@@ -80,7 +79,7 @@ async fn serve_when_free(
                 tenant,
                 data_dir,
                 instance,
-                LeaseTiming::default(),
+                lease_timing(),
                 keys.clone(),
                 OrchestratorOnly::for_tests(),
             )
@@ -223,7 +222,7 @@ async fn a_tenant_served_with_the_wrong_key_fails_closed_on_its_secrets() {
         &tenant,
         dir.path(),
         &format!("instance-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(0x22),
         OrchestratorOnly::for_tests(),
     )
@@ -249,7 +248,7 @@ async fn serving_on_a_current_thread_runtime_is_refused() {
         &format!("current-thread-{run}"),
         dir.path(),
         &format!("instance-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(0x11),
         OrchestratorOnly::for_tests(),
     )
@@ -299,7 +298,7 @@ async fn tenant_credentials_live_in_their_rows_not_the_host_file() {
             &tenant,
             root.path(),
             &format!("instance-{run}"),
-            LeaseTiming::default(),
+            lease_timing(),
             keys.clone(),
             OrchestratorOnly::for_tests(),
         )

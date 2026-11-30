@@ -7,13 +7,16 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
+mod lease_timing;
+
 use std::time::Duration;
 
 use intent_app::tenant;
 use intent_core::tenant_fence::FenceStep;
 use intent_store::postgres::{self, PgPool};
 use intent_store::OrchestratorOnly;
-use intentd_orchestrator::serve::{serve_tenant, LeaseTiming};
+use intentd_orchestrator::serve::serve_tenant;
+use lease_timing::{lease_timing, short_lease};
 
 async fn pool() -> Option<PgPool> {
     let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
@@ -52,11 +55,7 @@ async fn a_tenant_whose_renewals_stop_is_fenced_alone() {
     let instance = format!("orchestrator-test-{run}");
     let a_tenant = format!("a-{run}");
     // A short lease for A, so its fence fires soon once renewals stop.
-    let short = LeaseTiming {
-        ttl: Duration::from_secs(4),
-        margin: Duration::from_millis(500),
-        ..LeaseTiming::default()
-    };
+    let short = short_lease(Duration::from_secs(4), Duration::from_millis(500));
     let mut a = serve_tenant(
         pool.clone(),
         &a_tenant,
@@ -73,7 +72,7 @@ async fn a_tenant_whose_renewals_stop_is_fenced_alone() {
         &format!("b-{run}"),
         dir.path(),
         &instance,
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(),
         OrchestratorOnly::for_tests(),
     )
@@ -148,7 +147,7 @@ async fn a_tenant_another_instance_holds_is_refused_before_any_write() {
         &tenant,
         dir.path(),
         &format!("first-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(),
         OrchestratorOnly::for_tests(),
     )
@@ -160,7 +159,7 @@ async fn a_tenant_another_instance_holds_is_refused_before_any_write() {
         &tenant,
         other.path(),
         &format!("second-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(),
         OrchestratorOnly::for_tests(),
     )
