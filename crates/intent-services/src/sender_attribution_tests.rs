@@ -719,3 +719,71 @@ async fn every_steering_entry_point_attributes_its_full_sender() {
         assert!(metadata.get("fromAgentId").is_none(), "{who:?}: {metadata}");
     }
 }
+
+/// A message credited to nobody — the daemon, an unbound caller, a person's
+/// automatic delivery — cannot pose as an agent: supplied `fromAgentId` /
+/// `fromAgentName` are dropped (no agent header), other fields stay.
+#[intent_test_macros::daemon_test]
+async fn unattributed_sends_drop_forged_agent_fields() {
+    let f = fixture().await;
+    let forged = serde_json::json!({
+        "type": "custom",
+        "keep": 1,
+        "fromAgentId": "agent-victim",
+        "fromAgentName": "Victim",
+    });
+    for (label, caller) in [
+        ("daemon", Some(Caller::Daemon)),
+        ("unbound", None),
+        ("person automatic", Some(f.caller(Who::Owner))),
+    ] {
+        let text = format!("forged by {label}");
+        let send = f.svc.agent_send_message(
+            f.ws.clone(),
+            f.sender.clone(),
+            text.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(forged.clone()),
+            MessageOrigin::Automatic,
+        );
+        match caller {
+            Some(caller) => with_caller(caller, send).await,
+            None => send.await,
+        }
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let (metadata, served) = f.find(&f.sender, &text).await;
+        assert_eq!(served, text, "{label}: no agent header");
+        assert!(metadata.get("fromAgentId").is_none(), "{label}: {metadata}");
+        assert!(
+            metadata.get("fromAgentName").is_none(),
+            "{label}: {metadata}"
+        );
+        assert_eq!(metadata["keep"], 1, "{label}: {metadata}");
+        assert_eq!(metadata["type"], "custom", "{label}: {metadata}");
+    }
+
+    // The same through a human-only front door the daemon reaches.
+    let text = "forged user row by daemon";
+    with_caller(
+        Caller::Daemon,
+        f.svc.agent_append_message(
+            f.sender.clone(),
+            None,
+            "user".into(),
+            Value::String(text.into()),
+            Some(forged.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+    let (metadata, _) = f.find(&f.sender, text).await;
+    assert!(metadata.get("fromAgentId").is_none(), "{metadata}");
+    assert!(metadata.get("fromAgentName").is_none(), "{metadata}");
+    assert_eq!(metadata["keep"], 1, "{metadata}");
+}

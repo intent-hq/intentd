@@ -387,6 +387,19 @@ fn is_human_wire_caller() -> bool {
     matches!(current_caller(), Some(Caller::Wire { .. }))
 }
 
+tokio::task_local! {
+    /// Set while the daemon sends a message whose sender it built itself.
+    static COMPOSED_SENDER: ();
+}
+
+/// Run `send` as a message whose metadata already names its sender: the
+/// daemon built it after checking the caller (`app.agents.send`: the chief
+/// as "Assistant", with its source link), so
+/// [`Services::attribute_turn_sender`] keeps the supplied agent fields.
+pub(crate) async fn with_composed_sender<F: std::future::Future>(send: F) -> F::Output {
+    COMPOSED_SENDER.scope((), send).await
+}
+
 /// Who a message that starts or steers an agent turn is from. Built only
 /// from the bound caller, so an entry point cannot name a sender the
 /// request does not carry.
@@ -468,8 +481,11 @@ impl Services {
     ///   preamble ([`Self::collaborator_sender_preamble`]);
     /// - an agent: `fromAgentId` / `fromAgentName`, daemon-stamped over any
     ///   supplied values, and no person stamp;
-    /// - nobody: no person stamp (a supplied one is stripped); other
-    ///   metadata, agent fields included, passes through as before.
+    /// - nobody: no person stamp and no agent fields (supplied ones are
+    ///   stripped, so the message cannot pose as an agent).
+    ///
+    /// Inside [`with_composed_sender`] the supplied sender is kept, minus any
+    /// person stamp.
     pub(crate) async fn attribute_turn_sender(
         &self,
         sender: &TurnSender,
@@ -484,9 +500,19 @@ impl Services {
                 Ok(strip_principal_attribution(metadata))
             }
         };
+        if COMPOSED_SENDER.try_with(|()| ()).is_ok() {
+            return Ok(strip_principal_attribution(metadata));
+        }
         match (&sender.kind, text) {
             (TurnSenderKind::Person, TurnText::Derived) => stamp_principal_attribution(metadata),
-            (TurnSenderKind::Nobody, _) => sanitize(metadata),
+            (TurnSenderKind::Nobody, _) => {
+                let mut metadata = sanitize(metadata)?;
+                if let Some(Value::Object(obj)) = metadata.as_mut() {
+                    obj.remove("fromAgentId");
+                    obj.remove("fromAgentName");
+                }
+                Ok(metadata)
+            }
             (TurnSenderKind::Person, text) => {
                 let metadata = stamp_principal_attribution(metadata)?;
                 let preamble = match target {

@@ -17737,20 +17737,27 @@ async fn send_message_rejects_self_targeted_interrupt_before_runtime() {
     let (_t, svc, _manager, bus, ws) = setup_with_manager().await;
     let agent_id = create_agent(&svc, &ws, "SelfInterrupter").await;
     let mut sub = bus.subscribe(SubscriptionFilter::default());
-    let err = WorkspaceApi::agent_send_message(
-        &svc,
-        ws.clone(),
-        agent_id.clone(),
-        "note to self".into(),
-        None,
-        None,
-        None,
-        Some("interrupt".into()),
-        None,
-        None,
-        None,
-        Some(self_sender_metadata(&agent_id)),
-        MessageOrigin::Automatic,
+    // Sent as the agent itself: the sender fields are stamped from the
+    // caller, never taken from the daemon's or an unbound caller's metadata.
+    let err = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: agent_id.clone(),
+        },
+        WorkspaceApi::agent_send_message(
+            &svc,
+            ws.clone(),
+            agent_id.clone(),
+            "note to self".into(),
+            None,
+            None,
+            None,
+            Some("interrupt".into()),
+            None,
+            None,
+            None,
+            Some(self_sender_metadata(&agent_id)),
+            MessageOrigin::Automatic,
+        ),
     )
     .await
     .expect_err("self-targeted interrupt send must be rejected");
