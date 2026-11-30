@@ -410,10 +410,13 @@ exec '__NODE__' '__NPM__' '__SCRIPT__' "$@"
 /// npm's own Node process under the fake `npx` (argv: the mock script, then
 /// the npx argv). Like `@npmcli/config` `setEnvs` it exports its settings —
 /// `--yes`, the project root, `--allow-scripts` and, overriding a value the
-/// user set, `--ignore-scripts=false` — plus its run variables, then runs the
-/// adapter through `sh` as the `npx` lifecycle event with an explicit env,
-/// as `libnpmexec` / `@npmcli/run-script` do. `__ALLOW_SCRIPTS__` is
-/// substituted with [`intent_providers::NPM_ALLOW_SCRIPTS_ARG`].
+/// user set, `--ignore-scripts=false` — plus its run variables. Like
+/// `@npmcli/run-script` it puts the package's bin folder (a fake npx cache
+/// holding a `claude-agent-acp` that execs the mock), a `node_modules/.bin`
+/// for every ancestor of its cwd and its `node-gyp-bin` ahead of PATH, then
+/// runs `sh -c "'claude-agent-acp'"` (npm quotes the bin) as the `npx`
+/// lifecycle event with an
+/// explicit env, as `@npmcli/promise-spawn` does.
 const FAKE_NPM_SCRIPT: &str = r#"const { spawn } = require('node:child_process');
 const [script, ...npxArgs] = process.argv.slice(2);
 const allowFlag = '__ALLOW_SCRIPTS__=';
@@ -430,13 +433,24 @@ Object.assign(process.env, {
   INIT_CWD: process.cwd(),
   ...(allow ? { npm_config_allow_scripts: allow.slice(allowFlag.length) } : {}),
 });
+const fs = require('node:fs');
+const path = require('node:path');
+const cacheBin = path.join(__dirname, 'npx-cache', 'node_modules', '.bin');
+fs.mkdirSync(cacheBin, { recursive: true });
+const adapter = path.join(cacheBin, 'claude-agent-acp');
+const quote = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
+fs.writeFileSync(adapter, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} "$@"\n`, { mode: 0o755 });
+const binDirs = [cacheBin];
+for (let p = process.cwd(), pp; p !== pp; pp = p, p = path.dirname(p)) binDirs.push(path.join(p, 'node_modules', '.bin'));
+binDirs.push(path.join(path.dirname(__filename), 'node-gyp-bin'));
 const env = {
   ...process.env,
+  PATH: [...binDirs, process.env.PATH].join(path.delimiter),
   npm_lifecycle_event: 'npx',
-  npm_lifecycle_script: 'claude-agent-acp',
+  npm_lifecycle_script: "'claude-agent-acp'",
   npm_package_json: `${process.cwd()}/package.json`,
 };
-const child = spawn('/bin/sh', ['-c', 'exec "$0" "$1"', process.execPath, script], { stdio: 'inherit', env });
+const child = spawn('sh', ['-c', "'claude-agent-acp'"], { stdio: 'inherit', env });
 child.on('exit', (code) => process.exit(code ?? 1));
 "#;
 
@@ -883,6 +897,30 @@ async fn npx_launch_keeps_npx_settings_out_of_agent_shells() {
     assert!(
         launch_vars.is_empty(),
         "Intent's npx plumbing leaked: {launch_vars:?}"
+    );
+    // npm's PATH additions: only the package's bin folder may remain, after
+    // every launch PATH entry; no ancestor node_modules/.bin, no node-gyp-bin.
+    let shell_path: Vec<PathBuf> = std::env::split_paths(
+        shell_env
+            .get("PATH")
+            .and_then(Value::as_str)
+            .expect("agent reported its shell's PATH"),
+    )
+    .collect();
+    let cache_bin = bin_dir.join("npx-cache").join("node_modules").join(".bin");
+    let npm_dirs: Vec<&PathBuf> = shell_path
+        .iter()
+        .filter(|d| d.ends_with("node_modules/.bin") || d.ends_with("node-gyp-bin"))
+        .collect();
+    assert_eq!(
+        npm_dirs,
+        vec![&cache_bin],
+        "agent shells keep only the package's bin folder from npm's PATH: {shell_path:?}"
+    );
+    assert_eq!(
+        shell_path.last(),
+        Some(&cache_bin),
+        "the package's bin folder comes after the launch PATH: {shell_path:?}"
     );
     let node_options = shell_env
         .get("NODE_OPTIONS")

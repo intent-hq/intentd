@@ -1519,6 +1519,7 @@ pub(crate) mod npx_launch_tests {
     use super::*;
     use crate::test_support::test_tempdir;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// A workspace fixture reproducing the intent-hq/intent#5738 failure mode:
@@ -2041,9 +2042,24 @@ exit 0
         .unwrap();
         std::fs::write(adapter.join("cli"), bin_body).unwrap();
         let report = tmp.path().join("adapter-report");
+        // A user tool named like the adapter's bin, first on the launch PATH:
+        // npx must still run the pinned package's bin, never this one.
+        let user_bin = tmp.path().join("user bin");
+        std::fs::create_dir(&user_bin).unwrap();
+        let decoy = user_bin.join("intentd-test-env-adapter");
+        std::fs::write(&decoy, "#!/bin/sh\nexit 97\n").unwrap();
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launch_path = std::env::join_paths(
+            std::iter::once(user_bin.clone())
+                .chain(std::env::split_paths(&enhanced_path(Some(&npx)))),
+        )
+        .unwrap()
+        .into_string()
+        .unwrap();
 
         let mut cmd = AcpAdapterCommand::npx(npx, adapter.to_str().unwrap())
             .npx_launch_root(tmp.path().join("launch-root"))
+            .env("PATH", launch_path.as_str())
             .env("ADAPTER_REPORT", report.as_os_str())
             .env("DD_TRACE_ENABLED", "false")
             .env("NODE_OPTIONS", "--max-old-space-size=4096")
@@ -2122,6 +2138,22 @@ exit 0
             !vars.keys().any(|k| k.starts_with("INTENTD_NPX_")),
             "Intent's npx plumbing leaked: {vars:?}"
         );
+        // npm puts the package's bin folders, a node_modules/.bin for every
+        // ancestor of the launch dir and its node-gyp-bin ahead of PATH. The
+        // shell sees the launch PATH first; only the package's own bin
+        // folders (inside the npm cache) may follow it.
+        let path = vars.get("PATH").map_or("", String::as_str);
+        let rest = path.strip_prefix(launch_path.as_str()).unwrap_or_else(|| {
+            panic!("PATH must start with the launch PATH {launch_path:?}, got {path:?}")
+        });
+        let cache = tmp.path().join("npm-cache");
+        for dir in std::env::split_paths(rest).filter(|d| !d.as_os_str().is_empty()) {
+            assert!(
+                dir.starts_with(&cache),
+                "only the npx package's bin folders may follow the launch PATH, got {}",
+                dir.display()
+            );
+        }
         Some(vars)
     }
 
