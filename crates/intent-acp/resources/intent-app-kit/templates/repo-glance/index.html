@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Repo Glance</title>
+    <link rel="icon" href="icon.png" />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="icon.png" alt="" width="28" height="28" />
+      <h1 id="app-name">Repo Glance</h1>
+      <span id="mock-badge" class="badge" hidden title="window.intent is missing, so the SDK uses its mock bridge">Mock bridge</span>
+    </header>
+
+    <main>
+      <div class="row actions">
+        <button id="pick" type="button">Choose repository…</button>
+        <span id="repo" class="meta"></span>
+        <span id="status" role="status"></span>
+      </div>
+
+      <div class="row actions">
+        <button id="git-status" type="button" disabled>git status</button>
+        <button id="git-branches" type="button" disabled>Branches</button>
+        <button id="git-log" type="button" disabled>Recent commits</button>
+        <button id="copy" type="button" disabled>Copy output</button>
+      </div>
+
+      <section aria-labelledby="output-title">
+        <h2 id="output-title">Output</h2>
+        <pre id="output" aria-live="polite"></pre>
+        <p id="output-meta" class="meta"></p>
+      </section>
+
+      <section aria-labelledby="files-title">
+        <h2 id="files-title">Top-level files</h2>
+        <ul id="files"></ul>
+      </section>
+    </main>
+  </body>
+</html>

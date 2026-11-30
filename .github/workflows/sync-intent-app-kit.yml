@@ -1,0 +1,104 @@
+# The intent-app kit (crates/intent-acp/resources/intent-app-kit: the
+# `intent-app` skill every agent lists, the app templates and the SDK that
+# ws.appLibrary.scaffold writes) is vendored from intent-hq/intent-apps by
+# scripts/sync-intent-app-kit.sh.
+#
+# verify: on a PR that touches the kit, the vendored files must equal
+# intent-apps at the commit UPSTREAM records (no hand edits).
+# sync: daily, re-vendor from intent-apps main and open or update one rolling
+# PR (auto/intent-app-kit-sync) when anything but UPSTREAM changed. A human
+# reviews and merges it; this workflow never arms auto-merge. It pushes with
+# RELEASE_PLZ_TOKEN so the PR gets normal CI (GITHUB_TOKEN pushes would not);
+# without the token the run only warns.
+name: Sync intent-app kit
+
+permissions: {}
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/intent-acp/resources/intent-app-kit/**'
+      - 'crates/intent-acp/src/intent_app_kit/**'
+      - 'scripts/sync-intent-app-kit.sh'
+      - '.github/workflows/sync-intent-app-kit.yml'
+  schedule:
+    - cron: '41 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-intent-app-kit-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'sync' }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare the kit with intent-apps at its recorded commit
+        run: |
+          upstream=$(cut -d' ' -f2 crates/intent-acp/resources/intent-app-kit/UPSTREAM)
+          scripts/sync-intent-app-kit.sh --check --ref "$upstream"
+
+  sync:
+    if: >-
+      github.event_name != 'pull_request'
+      && github.repository == 'intent-hq/intentd' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check for RELEASE_PLZ_TOKEN
+        id: token
+        env:
+          RELEASE_PLZ_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+        run: |
+          if [ -n "$RELEASE_PLZ_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::RELEASE_PLZ_TOKEN is not set; the run reports drift but opens no PR."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ steps.token.outputs.present == 'true' && secrets.RELEASE_PLZ_TOKEN || github.token }}
+          persist-credentials: ${{ steps.token.outputs.present == 'true' }}
+
+      - name: Re-vendor from intent-apps main
+        run: scripts/sync-intent-app-kit.sh
+
+      - name: Open or update the sync PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          PRESENT: ${{ steps.token.outputs.present }}
+        run: |
+          kit=crates/intent-acp/resources/intent-app-kit
+          if [ -z "$(git status --porcelain -- . ":(exclude)$kit/UPSTREAM")" ]; then
+            echo "The intent-app kit matches intent-apps main."
+            exit 0
+          fi
+          upstream=$(cut -d' ' -f2 "$kit/UPSTREAM")
+          git status --short
+          if [ "$PRESENT" != true ]; then
+            echo "::warning::The intent-app kit differs from intent-apps@$upstream. Run scripts/sync-intent-app-kit.sh."
+            exit 0
+          fi
+          branch=auto/intent-app-kit-sync
+          title="chore: sync the intent-app kit from intent-apps@${upstream:0:12}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git add -A
+          git commit -m "$title"
+          git push --force origin "$branch"
+          body="Re-vendors the intent-app kit (skill, templates, SDK) from intent-hq/intent-apps@$upstream with scripts/sync-intent-app-kit.sh. Review the SKILL.md and template changes; a human merges this PR."
+          if gh pr view "$branch" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
+            gh pr edit "$branch" --title "$title" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "$title" --body "$body"
+          fi

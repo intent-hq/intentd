@@ -1,0 +1,884 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/intent-hq/intent-apps/schema/intent-app.schema.json",
+  "title": "Intent app manifest (intent-app.json)",
+  "description": "Manifest of an Intent app bundle, protocol §5.60 (manifestVersion 1), with the M3 permission scopes. Some rules need the bundle or code and are not in this schema: the name length after trim, minWidth ≤ width and minHeight ≤ height, icon and entry naming a file of the bundle, the 64 KiB file size, the full URL syntax of publisher.url and updateUrl, the canonical form of a network origin (no default port, IP literal forms), byte limits of paths, and that secret bindings name granted origins and commands. The SDK's validateManifest() checks all of them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifestVersion",
+    "id",
+    "name",
+    "version",
+    "permissions"
+  ],
+  "properties": {
+    "manifestVersion": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{1,62})[a-z0-9]$",
+      "description": "3–64 chars of a-z, 0-9 and -; no leading or trailing -."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+      "description": "1–64 chars after trim, no control characters."
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "description": "SemVer 2.0.0."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 280
+    },
+    "icon": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/bundlePath"
+        },
+        {
+          "pattern": "\\.[Pp][Nn][Gg]$"
+        }
+      ],
+      "description": "Bundle path of a PNG (square, 256 px or more recommended)."
+    },
+    "entry": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/bundlePath"
+        },
+        {
+          "pattern": "\\.[Hh][Tt][Mm][Ll]$"
+        }
+      ],
+      "default": "index.html",
+      "description": "Bundle path of the .html entry file."
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "level"
+      ],
+      "properties": {
+        "level": {
+          "enum": [
+            1,
+            2,
+            3
+          ],
+          "description": "1 Default, 2 App features, 3 Full access (needs a daemon with intentAppsPrivileged)."
+        },
+        "features": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "items": {
+            "enum": [
+              "notifications",
+              "models",
+              "globalShortcuts",
+              "alwaysOnTop",
+              "clipboardWrite",
+              "openExternal",
+              "tray",
+              "network",
+              "exec",
+              "fsRead",
+              "fsWrite",
+              "clipboardRead",
+              "secrets"
+            ]
+          }
+        },
+        "scopes": {
+          "$ref": "#/$defs/scopes"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "level": {
+                "const": 1
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "features": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "level": {
+                "const": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "features": {
+                "items": {
+                  "enum": [
+                    "notifications",
+                    "models",
+                    "globalShortcuts",
+                    "alwaysOnTop",
+                    "clipboardWrite",
+                    "openExternal",
+                    "tray"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "network"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "network"
+                ],
+                "properties": {
+                  "network": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "network"
+                ],
+                "properties": {
+                  "network": true
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "network"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "exec"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "exec"
+                ],
+                "properties": {
+                  "exec": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "exec"
+                ],
+                "properties": {
+                  "exec": true
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "exec"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "secrets"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "secrets"
+                ],
+                "properties": {
+                  "secrets": true
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "secrets"
+                ],
+                "properties": {
+                  "secrets": true
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "secrets"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "fsRead"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "fs"
+                ],
+                "properties": {
+                  "fs": {
+                    "required": [
+                      "read"
+                    ],
+                    "properties": {
+                      "read": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "fs"
+                ],
+                "properties": {
+                  "fs": {
+                    "required": [
+                      "read"
+                    ],
+                    "properties": {
+                      "read": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "fsRead"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "fsWrite"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "fs"
+                ],
+                "properties": {
+                  "fs": {
+                    "required": [
+                      "write"
+                    ],
+                    "properties": {
+                      "write": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "fs"
+                ],
+                "properties": {
+                  "fs": {
+                    "required": [
+                      "write"
+                    ],
+                    "properties": {
+                      "write": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "fsWrite"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "openExternal"
+                ],
+                "properties": {
+                  "openExternal": true
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "openExternal"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "scopes"
+            ],
+            "properties": {
+              "scopes": {
+                "required": [
+                  "fs"
+                ],
+                "properties": {
+                  "fs": true
+                }
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "features"
+                ],
+                "properties": {
+                  "features": {
+                    "contains": {
+                      "const": "fsRead"
+                    }
+                  }
+                }
+              },
+              {
+                "required": [
+                  "features"
+                ],
+                "properties": {
+                  "features": {
+                    "contains": {
+                      "const": "fsWrite"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 320,
+          "maximum": 4096,
+          "default": 960
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 4096,
+          "default": 640
+        },
+        "minWidth": {
+          "type": "integer",
+          "minimum": 320,
+          "maximum": 4096,
+          "description": "320–width."
+        },
+        "minHeight": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 4096,
+          "description": "240–height."
+        },
+        "resizable": {
+          "type": "boolean",
+          "default": true
+        },
+        "alwaysOnTop": {
+          "type": "boolean",
+          "default": false,
+          "description": "true needs the alwaysOnTop feature."
+        }
+      }
+    },
+    "publisher": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "description": "Reserved: stored and returned, never verified in M1. Covered by the bundle hash.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+          "description": "1–128 chars after trim, no control characters."
+        },
+        "url": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "keyId": {
+          "$ref": "#/$defs/keyId"
+        }
+      }
+    },
+    "updateUrl": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/httpsUrl"
+        }
+      ],
+      "description": "Reserved: never fetched in M1."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "window"
+        ],
+        "properties": {
+          "window": {
+            "required": [
+              "alwaysOnTop"
+            ],
+            "properties": {
+              "alwaysOnTop": {
+                "const": true
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "permissions"
+        ],
+        "properties": {
+          "permissions": {
+            "required": [
+              "features"
+            ],
+            "properties": {
+              "features": {
+                "contains": {
+                  "const": "alwaysOnTop"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "bundlePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*\\u0000)(?!(?:.*/)?\\.\\.(?:/|$)).*$",
+      "description": "Relative path with / separators, no .. segment, no leading /, no \\, no NUL, at most 512 UTF-8 bytes, naming a regular file of the bundle."
+    },
+    "httpsUrl": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^https://(?![/?#])[\\u0021-\\u005b\\u005d-\\u007e]+$",
+      "description": "Printable ASCII https URL, at most 2048 chars, no backslash, no / right after https://, with a host."
+    },
+    "keyId": {
+      "type": "string",
+      "pattern": "^[\\u0021-\\u007e]{1,256}$",
+      "description": "1–256 printable ASCII chars (U+0021–U+007E), opaque."
+    },
+    "origin": {
+      "type": "string",
+      "pattern": "^(?:\\*|https?://(?:\\*\\.(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)*[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\\[[0-9a-f:.]+\\])(?::[1-9][0-9]{0,4})?)$",
+      "description": "\"*\" (alone) or <scheme>://<host>[:<port>]: scheme https or http, lowercase ASCII host or IP literal, no default port, no path. \"*.\" as the first label matches every subdomain of the rest (at least two labels)."
+    },
+    "command": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^(?:\\*|[A-Za-z0-9._+-]{1,255}|/[^\\u0000]*|[A-Za-z]:[\\\\/][^\\u0000]*)$",
+      "not": {
+        "enum": [
+          ".",
+          ".."
+        ]
+      },
+      "description": "\"*\" (alone), a program name of [A-Za-z0-9._+-] (not . or ..), or an absolute path."
+    },
+    "fsEntry": {
+      "type": "string",
+      "maxLength": 4096,
+      "pattern": "^(?:\\$USER_PICK|(?!(?:.*[\\\\/])?\\.\\.(?:[\\\\/]|$))(?:/|~/|[A-Za-z]:[\\\\/])[^\\u0000]*)$",
+      "description": "\"$USER_PICK\" (once), an absolute path or a path that starts with ~/; no .. segment, no NUL, at most 4096 bytes."
+    },
+    "secretName": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$"
+    },
+    "scopes": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "M3 permission scopes (needs intentAppsPrivileged). A level 1 or 2 manifest may have only openExternal.",
+      "properties": {
+        "network": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "origins"
+          ],
+          "properties": {
+            "origins": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/origin"
+              },
+              "if": {
+                "contains": {
+                  "const": "*"
+                }
+              },
+              "then": {
+                "maxItems": 1
+              }
+            },
+            "methods": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "GET",
+                  "HEAD",
+                  "POST",
+                  "PUT",
+                  "PATCH",
+                  "DELETE",
+                  "OPTIONS"
+                ]
+              },
+              "default": [
+                "GET",
+                "HEAD"
+              ]
+            },
+            "allowPrivateNet": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        },
+        "exec": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "commands"
+          ],
+          "properties": {
+            "commands": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/command"
+              },
+              "if": {
+                "contains": {
+                  "const": "*"
+                }
+              },
+              "then": {
+                "maxItems": 1
+              }
+            },
+            "allowShell": {
+              "type": "boolean",
+              "default": false
+            },
+            "cwdMode": {
+              "enum": [
+                "temp",
+                "approved-dirs",
+                "any"
+              ],
+              "default": "temp"
+            }
+          }
+        },
+        "fs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "read": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/fsEntry"
+              }
+            },
+            "write": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/fsEntry"
+              }
+            }
+          }
+        },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "names"
+          ],
+          "properties": {
+            "names": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/secretName"
+              }
+            },
+            "bindings": {
+              "type": "object",
+              "propertyNames": {
+                "$ref": "#/$defs/secretName"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "origins": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "commands": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "description": "Optional. A key must be in names; origins must be in network.origins; commands in exec.commands or \"$SHELL\". Default: every name is bound to every origin and command."
+            }
+          }
+        },
+        "openExternal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schemes"
+          ],
+          "properties": {
+            "schemes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "https",
+                  "mailto"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
