@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 mod common;
+#[cfg(feature = "postgres")]
+mod lease_timing;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -252,9 +254,10 @@ async fn without_a_public_address_no_invite_is_minted() {
 mod postgres {
     use intent_store::postgres::{self, PgPool};
     use intent_store::OrchestratorOnly;
-    use intentd_orchestrator::serve::{serve_tenant, LeaseTiming};
+    use intentd_orchestrator::serve::serve_tenant;
 
     use super::*;
+    use crate::lease_timing::lease_timing;
 
     async fn pool() -> Option<PgPool> {
         let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
@@ -283,7 +286,7 @@ mod postgres {
             &tenant,
             dir.path(),
             &format!("orchestrator-test-{tenant}"),
-            LeaseTiming::default(),
+            lease_timing(),
             Arc::new(intent_store::postgres::SecretKeyring::new("test", &[0x5a; 32]).unwrap()),
             OrchestratorOnly::for_tests(),
         )

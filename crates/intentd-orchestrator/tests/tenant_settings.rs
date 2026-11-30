@@ -12,6 +12,7 @@
 #![cfg(all(unix, feature = "postgres"))]
 
 mod common;
+mod lease_timing;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use intent_transport::auth::TOKEN_ACCOUNT;
 use intentd_orchestrator::listen::ListenConfig;
 use intentd_orchestrator::serve::{serve_tenant, LeaseTiming, ServedTenant};
 use intentd_orchestrator::settings::TenantSettings;
+use lease_timing::{lease_timing, short_lease};
 use serde_json::{json, Value};
 
 const GITLAB_TOKEN: &str = "sourceControl.gitlab.token";
@@ -64,11 +66,7 @@ fn listen_config(dir: &Path) -> ListenConfig {
 
 /// A short lease, so a takeover does not wait long once renewals stop.
 fn short() -> LeaseTiming {
-    LeaseTiming {
-        ttl: Duration::from_secs(3),
-        margin: Duration::from_millis(500),
-        ..LeaseTiming::default()
-    }
+    short_lease(Duration::from_secs(3), Duration::from_millis(500))
 }
 
 /// Serve `tenant` from `data_dir` as `instance`, retrying while another
@@ -245,7 +243,7 @@ async fn settings_set_over_wss_survive_a_restart_on_a_fresh_data_dir() {
         &tenant,
         second_dir.path(),
         &format!("second-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
     )
     .await;
     let (mut ws, listeners) = connect(&second, second_dir.path()).await;
@@ -396,7 +394,7 @@ async fn a_served_tenant_adopts_another_writers_revision() {
         &tenant,
         dir.path(),
         &format!("instance-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
     )
     .await;
     let other = registry_on(&pool, &tenant).await;
@@ -444,7 +442,7 @@ async fn drain_and_stopped_join_the_settings_follower() {
         &format!("settings-drain-{run}"),
         drained_dir.path(),
         &format!("drain-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
     )
     .await;
     assert!(drained.settings_follower_running());
@@ -461,7 +459,7 @@ async fn drain_and_stopped_join_the_settings_follower() {
         &format!("settings-fence-{run}"),
         fenced_dir.path(),
         &format!("fence-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
     )
     .await;
     assert!(fenced.settings_follower_running());

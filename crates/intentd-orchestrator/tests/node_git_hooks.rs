@@ -8,6 +8,8 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(all(feature = "postgres", unix))]
 
+mod lease_timing;
+
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -15,7 +17,8 @@ use std::time::Duration;
 use intent_git::node_git::{service_command, AgentRemote, GitService};
 use intent_store::postgres::{self, PgPool};
 use intent_store::OrchestratorOnly;
-use intentd_orchestrator::serve::{serve_tenant, LeaseTiming};
+use intentd_orchestrator::serve::serve_tenant;
+use lease_timing::lease_timing;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 async fn pool() -> Option<PgPool> {
@@ -155,7 +158,7 @@ async fn a_served_tenant_accepts_a_node_push() {
         &format!("node-git-{run}"),
         dir.path(),
         &format!("orchestrator-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(),
         OrchestratorOnly::for_tests(),
     )

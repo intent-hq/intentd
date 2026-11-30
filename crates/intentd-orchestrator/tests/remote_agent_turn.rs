@@ -17,6 +17,7 @@
 #![cfg(all(feature = "postgres", unix))]
 
 mod common;
+mod lease_timing;
 
 use std::path::Path;
 use std::process::Command;
@@ -42,7 +43,8 @@ use intent_transport::{
     WsOptions,
 };
 use intentd_orchestrator::listen::ListenConfig;
-use intentd_orchestrator::serve::{serve_tenant, LeaseTiming, ServedTenant};
+use intentd_orchestrator::serve::{serve_tenant, ServedTenant};
+use lease_timing::lease_timing;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -418,7 +420,7 @@ impl RunningTurn {
             tenant,
             dir.path(),
             &format!("orchestrator-test-{tenant}"),
-            LeaseTiming::default(),
+            lease_timing(),
             keyring(),
             OrchestratorOnly::for_tests(),
         )
@@ -766,7 +768,7 @@ async fn claim(
         tenant,
         dir,
         instance,
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(),
         OrchestratorOnly::for_tests(),
     )
@@ -1288,7 +1290,7 @@ async fn serve_with_client(
         tenant,
         dir,
         instance,
-        LeaseTiming::default(),
+        lease_timing(),
         keyring(),
         OrchestratorOnly::for_tests(),
     )

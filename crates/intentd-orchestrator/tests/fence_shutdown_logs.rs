@@ -10,6 +10,7 @@
 #![cfg(all(feature = "postgres", unix))]
 
 mod common;
+mod lease_timing;
 
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +19,8 @@ use intent_store::postgres::{self, PgPool};
 use intent_store::OrchestratorOnly;
 use intent_transport::auth::TOKEN_ACCOUNT;
 use intentd_orchestrator::listen::ListenConfig;
-use intentd_orchestrator::serve::{serve_tenant, LeaseTiming};
+use intentd_orchestrator::serve::serve_tenant;
+use lease_timing::lease_timing;
 use serde_json::json;
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -83,7 +85,7 @@ async fn a_clean_stop_logs_no_error_for_the_fences_own_refusals() {
         &tenant,
         dir.path(),
         &format!("orchestrator-test-{tenant}"),
-        LeaseTiming::default(),
+        lease_timing(),
         Arc::new(intent_store::postgres::SecretKeyring::new("test", &[0x5a; 32]).unwrap()),
         OrchestratorOnly::for_tests(),
     )

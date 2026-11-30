@@ -9,12 +9,15 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
+mod lease_timing;
+
 use std::time::Duration;
 
 use intent_core::Error;
 use intent_store::postgres::{self, PgPool, TenantId};
 use intent_store::{OrchestratorOnly, Store, TenantState};
-use intentd_orchestrator::serve::{serve_tenant, LeaseTiming, ServedTenant};
+use intentd_orchestrator::serve::{serve_tenant, ServedTenant};
+use lease_timing::lease_timing;
 
 async fn pool() -> Option<PgPool> {
     let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
@@ -50,7 +53,7 @@ async fn serve(pool: &PgPool, tenant: &str, dir: &std::path::Path, run: &str) ->
             tenant,
             dir,
             &format!("orchestrator-{run}"),
-            LeaseTiming::default(),
+            lease_timing(),
             keyring(),
             OrchestratorOnly::for_tests(),
         ),

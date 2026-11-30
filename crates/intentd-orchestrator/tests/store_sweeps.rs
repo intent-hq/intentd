@@ -9,13 +9,16 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
+mod lease_timing;
+
 use std::time::Duration;
 
 use intent_app::tenant;
 use intent_services::retention::TenantSweepTiming;
 use intent_store::postgres::{self, PgPool, WriterLimits};
 use intent_store::OrchestratorOnly;
-use intentd_orchestrator::serve::{serve_tenant_with, LeaseTiming};
+use intentd_orchestrator::serve::serve_tenant_with;
+use lease_timing::lease_timing;
 
 const OLD: &str = "2020-01-01T00:00:00.000Z";
 
@@ -140,7 +143,7 @@ async fn a_served_tenant_sweeps_only_its_own_expired_rows_until_its_fence() {
         &subject,
         dir.path(),
         &format!("orchestrator-test-{run}"),
-        LeaseTiming::default(),
+        lease_timing(),
         fast(),
         std::sync::Arc::new(postgres::SecretKeyring::new("test", &[0x5a; 32]).unwrap()),
         OrchestratorOnly::for_tests(),
