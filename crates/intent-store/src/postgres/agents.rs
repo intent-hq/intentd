@@ -4272,9 +4272,11 @@ impl PgStore {
         .bind(&parent_agent_id.0)
         .bind(&child_agent_id.0)
         .bind(delivered_at)
-        .bind(crate::advisory_wake_delivery_repo::encode_advised_pr_monitor_ids(
-            advised_pr_monitor_ids,
-        ))
+        .bind(
+            crate::advisory_wake_delivery_repo::encode_advised_pr_monitor_ids(
+                advised_pr_monitor_ids,
+            ),
+        )
         .execute(&mut *tx)
         .await
         .map_err(db)?;

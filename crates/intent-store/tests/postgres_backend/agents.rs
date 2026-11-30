@@ -1976,7 +1976,11 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
         Some(advised),
         "a refresh replaces the advised set"
     );
-    assert!(store.get_advisory_wake_delivery(&b, &a).await.unwrap().is_none());
+    assert!(store
+        .get_advisory_wake_delivery(&b, &a)
+        .await
+        .unwrap()
+        .is_none());
     store
         .record_advisory_wake_delivery(&a, &c, tenant, &[])
         .await

@@ -3030,8 +3030,14 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         budget.step(60),
     )
     .await;
-    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
-        .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
     req_id += 1;
     assert_eq!(rows.len(), 1, "one advisory for the PR wait: {rows:?}");
@@ -3072,11 +3078,21 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         let idle = poke_child_until_idle(&mut setup, 40 + i, &child, budget.step(60)).await;
         assert!(idle["data"]["waitingOnPrMonitors"].is_array(), "{idle}");
     }
-    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
-        .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
     req_id += 1;
-    assert_eq!(rows.len(), 1, "turns inside the PR wait stay silent: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        1,
+        "turns inside the PR wait stay silent: {rows:?}"
+    );
 
     // A second PR monitor: exactly one more advisory, naming #43.
     let pr43 = seed_pr_monitor(&store, &ws_id, &child, 43).await;
@@ -3091,8 +3107,14 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
     )
     .await;
     poke_child_until_idle(&mut setup, 51, &child, budget.step(60)).await;
-    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
-        .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
     req_id += 1;
     assert_eq!(rows.len(), 2, "one advisory per new PR monitor: {rows:?}");
@@ -3108,11 +3130,21 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         .await
         .expect("complete #42"));
     poke_child_until_idle(&mut setup, 60, &child, budget.step(60)).await;
-    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
-        .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
     req_id += 1;
-    assert_eq!(rows.len(), 2, "a monitor ending sends no advisory: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        2,
+        "a monitor ending sends no advisory: {rows:?}"
+    );
 
     // No monitor left: the next idle is the genuine completion.
     assert!(store
@@ -3143,8 +3175,14 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         budget.step(30),
     )
     .await;
-    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &parent, budget.step(30))
-        .await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &parent,
+        budget.step(30),
+    )
+    .await;
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
     assert_eq!(
         rows.iter().filter(|r| r.contains("completed.")).count(),

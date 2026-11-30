@@ -25903,7 +25903,10 @@ async fn pr_wait_readvises_when_the_child_adds_a_pr_monitor() {
         "a new PR monitor sends one more advisory"
     );
     let text = parent_messages_text(&svc, &parent).await;
-    assert!(text.contains("acme/widgets#43 (new)"), "marks the new PR: {text}");
+    assert!(
+        text.contains("acme/widgets#43 (new)"),
+        "marks the new PR: {text}"
+    );
     assert!(
         !text.contains("acme/widgets#42 (new)"),
         "the PR already advised is not new: {text}"
@@ -45074,7 +45077,15 @@ async fn archive_keeps_deferred_watch_armed_until_the_childs_real_turn_ends(
     // idle defers silently — interim-skip marker recorded, no wake, watch
     // armed.
     svc.store()
-        .record_advisory_wake_delivery(&parent, &child, &now_iso(), &monitor.iter().map(|m| m.monitor_id.0.clone()).collect::<Vec<_>>())
+        .record_advisory_wake_delivery(
+            &parent,
+            &child,
+            &now_iso(),
+            &monitor
+                .iter()
+                .map(|m| m.monitor_id.0.clone())
+                .collect::<Vec<_>>(),
+        )
         .await
         .expect("seed advisory marker");
     svc.handle_completion_event(&completion_event(

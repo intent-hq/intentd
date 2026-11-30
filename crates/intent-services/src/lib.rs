@@ -11254,8 +11254,7 @@ impl Services {
                 return false;
             }
         };
-        let mut advised =
-            self.advised_pr_monitors_in_memory(&watch.parent_agent_id, child_id);
+        let mut advised = self.advised_pr_monitors_in_memory(&watch.parent_agent_id, child_id);
         let mut legacy_marker = false;
         if let Some(marker) = persisted {
             match marker.advised_pr_monitor_ids {
