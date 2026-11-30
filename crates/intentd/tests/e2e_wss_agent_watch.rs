@@ -31,7 +31,7 @@
 //!    silent; the SAME watch fires exactly once at the genuine completion;
 //!  - event-subscription waits: a child idling while it holds a live
 //!    `ws.event.subscribe` subscription advises once and keeps the watch
-//!    armed through the event's wake turn; `event.unsubscribe` of its last
+//!    armed through the event's wake turn; `agent.unsubscribe` of its last
 //!    subscription settles the watch.
 //!
 //! Gated on `node` + the mock script; skips cleanly otherwise.
@@ -3213,7 +3213,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
 /// runs again when a matching event arrives. Its watcher gets ONE advisory
 /// naming the subscription and the watch stays armed; the event's wake turn
 /// ends in another subscription-waiting idle that stays silent; and removing
-/// the last subscription (`event.unsubscribe`) settles the still-armed watch
+/// the last subscription (`agent.unsubscribe`) settles the still-armed watch
 /// with the child's genuine completion exactly once.
 #[tokio::test]
 async fn event_subscription_wait_keeps_watch_armed_over_wss() {
@@ -3417,11 +3417,11 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
     let removed = wss_rpc(
         &mut setup.rpc,
         41,
-        "event.unsubscribe",
+        "agent.unsubscribe",
         json!({ "workspaceId": ws_id, "subscriptionId": sub_id }),
     )
     .await;
-    assert_eq!(removed["ok"], true, "event.unsubscribe ok: {removed}");
+    assert_eq!(removed["success"], true, "agent.unsubscribe ok: {removed}");
     await_conversation_contains(
         &mut setup.rpc,
         &mut req_id,
