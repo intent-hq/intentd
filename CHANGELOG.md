@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.325] - 2026-11-30
+
+### 🐛 Bug Fixes
+
+- Explain agent startup failures in plain language ([#3910](https://github.com/intent-hq/intentd/pull/3910))
+
+
 ## [0.11.324] - 2026-11-29
 
 ### 🚀 Features
