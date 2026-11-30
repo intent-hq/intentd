@@ -40531,7 +40531,7 @@ impl Services {
                                         // process's included) stands, with its own hooks.
                                         let Some(written) = applied
                                             .iter()
-                                            .find(|entry| entry["path"].as_str() == Some(path.as_str()))
+                                            .rfind(|entry| entry["path"].as_str() == Some(path.as_str()))
                                             .and_then(|entry| serde_json::to_string(&entry["value"]).ok())
                                         else {
                                             continue;

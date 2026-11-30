@@ -629,10 +629,10 @@ impl AsyncSecretStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.entries.remove(&record.account);
-            if record.account == intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT {
-                for sibling in forge_token_secret_siblings(&record.account) {
-                    cache.entries.remove(*sibling);
-                }
+            // A forge token's mutation may write its siblings too (a device
+            // grant, or a guarded restore of the group).
+            for sibling in forge_token_secret_siblings(&record.account) {
+                cache.entries.remove(*sibling);
             }
             drop(cache);
             let MutationState::Captured(result) =
@@ -921,7 +921,7 @@ impl AsyncSecretStore {
     pub(crate) async fn restore_if_unchanged(
         &self,
         guard: &str,
-        written: &str,
+        written: Vec<String>,
         restore: Vec<(String, Option<String>)>,
     ) -> Result<bool> {
         let inner = self.inner.clone();
@@ -929,7 +929,6 @@ impl AsyncSecretStore {
         let restored = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let outcome = restored.clone();
         let owned_guard = guard.to_string();
-        let owned_written = written.to_string();
         let accounts: Vec<String> = std::iter::once(guard.to_string())
             .chain(restore.iter().map(|(account, _)| account.clone()))
             .collect();
@@ -946,7 +945,8 @@ impl AsyncSecretStore {
                     .iter()
                     .map(|(account, prior)| (account.as_str(), prior.as_deref()))
                     .collect();
-                let done = inner.restore_if_unchanged(&owned_guard, &owned_written, &restore)?;
+                let written: Vec<&str> = written.iter().map(String::as_str).collect();
+                let done = inner.restore_if_unchanged(&owned_guard, &written, &restore)?;
                 outcome.store(done, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             })
@@ -3661,10 +3661,11 @@ pub(crate) struct SecretSettingsUpdate {
     /// The value each account held before this batch first wrote it: the
     /// written settings and their forge siblings.
     prior: Vec<(String, Option<String>)>,
-    /// The value this batch last stored per written setting. A rollback
-    /// restores a setting and its siblings only while the setting still
-    /// holds it, so a newer write (another process's included) stands.
-    written: Vec<(String, String)>,
+    /// The values this batch stored per written setting (a timed-out write
+    /// may land after a later one). A rollback restores a setting and its
+    /// siblings only while the setting still holds one of them, so a newer
+    /// write (another process's included) stands.
+    written: Vec<(String, Vec<String>)>,
     github_generation: Option<u64>,
 }
 
@@ -3674,6 +3675,17 @@ fn is_github_credential(path: &str) -> bool {
 }
 
 impl SecretSettingsUpdate {
+    fn record_written(&mut self, path: &str, value: &str) {
+        match self.written.iter_mut().find(|(p, _)| p == path) {
+            Some((_, values)) => {
+                if !values.iter().any(|v| v == value) {
+                    values.push(value.to_owned());
+                }
+            }
+            None => self.written.push((path.to_owned(), vec![value.to_owned()])),
+        }
+    }
+
     pub(crate) fn merge_applied(&self, mut ordinary: Vec<(usize, Value)>) -> Vec<Value> {
         ordinary.extend(self.applied.iter().cloned());
         ordinary.sort_by_key(|(index, _)| *index);
@@ -3730,7 +3742,10 @@ impl SecretSettingsUpdate {
                     .filter_map(|account| self.prior.iter().find(|(p, _)| p == account))
                     .cloned()
                     .collect();
-                match secrets.restore_if_unchanged(path, written, restore).await {
+                match secrets
+                    .restore_if_unchanged(path, written.clone(), restore)
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => tracing::info!(
                         path,
@@ -4107,12 +4122,20 @@ impl<'a> SettingsService<'a> {
                     // this batch. Restore its original state only if the later
                     // failed mutation (including siblings) has settled.
                     if update.prior.iter().any(|(path, _)| owns_account(path)) {
+                        let mut settled = true;
                         for path in std::iter::once(def.path).chain(siblings.iter().copied()) {
                             if self.secrets().settle_detached(path).await.is_err() {
                                 update.prior.retain(|(path, _)| !owns_account(path));
                                 update.written.retain(|(path, _)| !owns_account(path));
+                                settled = false;
                                 break;
                             }
+                        }
+                        // The failed write may have landed, and its own
+                        // compensation may have failed: it is this batch's
+                        // value too.
+                        if settled {
+                            update.record_written(def.path, &desired);
                         }
                     }
                     // Per-account guards remain held by the caller, without
@@ -4126,8 +4149,7 @@ impl<'a> SettingsService<'a> {
                         update.prior.push((path.clone(), value.clone()));
                     }
                 }
-                update.written.retain(|(path, _)| path != def.path);
-                update.written.push((def.path.to_string(), desired));
+                update.record_written(def.path, &desired);
             }
             update.applied.push((
                 index,
@@ -4355,21 +4377,28 @@ impl<'a> SettingsService<'a> {
             .collect();
         match self
             .secrets()
-            .restore_if_unchanged(path, value, restore)
+            .restore_if_unchanged(path, vec![value.to_owned()], restore)
             .await
         {
-            Ok(true) => {}
-            Ok(false) => tracing::info!(
-                account = %path,
-                "settings.update secret rollback skipped after forge token write error: a newer write replaced this one"
-            ),
-            Err(restore_err) => tracing::error!(
-                account = %path,
-                error = %restore_err,
-                "settings.update secret rollback failed after forge token write error"
-            ),
+            Ok(true) => Err(failure),
+            Ok(false) => {
+                tracing::info!(
+                    account = %path,
+                    "settings.update secret rollback skipped after forge token write error: a newer write replaced this one"
+                );
+                Err(failure)
+            }
+            Err(restore_err) => {
+                tracing::error!(
+                    account = %path,
+                    error = %restore_err,
+                    "settings.update secret rollback failed after forge token write error"
+                );
+                Err(Error::Internal(format!(
+                    "settings.update failed ({failure}), and secret rollback was incomplete (see logs)"
+                )))
+            }
         }
-        Err(failure)
     }
 
     /// Delete the [`forge_token_secret_siblings`] of `path` after its secret
@@ -11189,6 +11218,111 @@ mod rollback_order_tests {
             json!({"revision":1,"changes":newer["applied"]})
         );
         assert_no_settings_events(&mut sub).await;
+    }
+
+    /// A store whose write of `landed` commits and then reports an error, as
+    /// a write whose caller timed out and that landed later.
+    struct LandThenFail {
+        raw: InMemorySecretStore,
+        landed: &'static str,
+    }
+
+    impl SecretStore for LandThenFail {
+        fn load(&self, account: &str) -> Result<Option<String>> {
+            self.raw.load(account)
+        }
+
+        fn store(&self, account: &str, value: &str) -> Result<()> {
+            self.raw.store(account, value)?;
+            if value == self.landed {
+                return Err(Error::Internal("write landed, then failed (test)".into()));
+            }
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> Result<()> {
+            self.raw.delete(account)
+        }
+    }
+
+    /// A batch writes one secret twice; the second write lands but fails.
+    /// The rollback must recognize the landed value as this batch's own and
+    /// restore the original, not skip it as another writer's.
+    #[intent_test_macros::daemon_test]
+    async fn a_repeated_secret_whose_later_write_landed_is_still_restored() {
+        let dir = crate::test_support::test_tempdir("settings-repeated-landed");
+        let store = Store::open(&dir.path().join("state.db")).await.unwrap();
+        let raw = InMemorySecretStore::default();
+        raw.store(intent_linear::token::SECRET_ACCOUNT, "original")
+            .unwrap();
+        let services =
+            crate::Services::new_isolated(store).with_secret_store(Arc::new(LandThenFail {
+                raw: raw.clone(),
+                landed: "second",
+            }));
+        let error = services
+            .settings_update(json!([
+                {"path": intent_linear::token::SECRET_ACCOUNT, "value": "first"},
+                {"path": intent_linear::token::SECRET_ACCOUNT, "value": "second"}
+            ]))
+            .await
+            .expect_err("the second write fails");
+        assert!(error.to_string().contains("write landed"), "{error}");
+        assert_eq!(
+            raw.load(intent_linear::token::SECRET_ACCOUNT)
+                .unwrap()
+                .as_deref(),
+            Some("original")
+        );
+    }
+
+    /// A server control whose listener start fails, so a batch that enables
+    /// the listener runs its hook-failure rollback.
+    struct FailStart;
+
+    impl ServerControl for FailStart {
+        fn start_ws_listener(&self) -> Pin<Box<dyn Future<Output = Result<u16>> + Send + '_>> {
+            Box::pin(async { Err(Error::Internal("listener start failed (test)".into())) })
+        }
+
+        fn stop_ws_listener(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
+
+        fn ws_listener_port(&self) -> Pin<Box<dyn Future<Output = Option<u16>> + Send + '_>> {
+            Box::pin(async { None })
+        }
+
+        fn is_tcp_connection(&self) -> bool {
+            false
+        }
+    }
+
+    /// A database-backed key written twice in one batch holds its last
+    /// value; the hook-failure rollback must restore it from that value.
+    #[intent_test_macros::daemon_test]
+    async fn a_repeated_database_setting_is_rolled_back_after_a_hook_failure() {
+        let dir = crate::test_support::test_tempdir("settings-repeated-db-rollback");
+        let store = Store::open(&dir.path().join("state.db")).await.unwrap();
+        let services = crate::Services::new_isolated(store.clone())
+            .with_secret_store(Arc::new(InMemorySecretStore::default()));
+        services.attach_server_control(Arc::new(FailStart));
+        services
+            .settings_update(json!([
+                {"path": "notifications.volume", "value": 0.5},
+                {"path": "notifications.volume", "value": 0.75},
+                {"path": "server.wsApi.enabled", "value": true}
+            ]))
+            .await
+            .expect_err("the listener hook fails");
+        assert_eq!(
+            store.get_setting("notifications.volume").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_setting("server.wsApi.enabled").await.unwrap(),
+            None
+        );
     }
 }
 

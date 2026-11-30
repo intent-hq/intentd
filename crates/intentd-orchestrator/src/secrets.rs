@@ -157,7 +157,7 @@ impl intent_services::SecretStore for TenantSecrets {
     fn restore_if_unchanged(
         &self,
         guard: &str,
-        written: &str,
+        written: &[&str],
         restore: &[(&str, Option<&str>)],
     ) -> Result<bool> {
         self.0

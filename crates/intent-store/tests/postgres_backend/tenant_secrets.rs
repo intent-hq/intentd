@@ -445,7 +445,7 @@ async fn a_guarded_restore_keeps_another_process_write() {
     b_secrets.store("token", "b").await.unwrap();
     let restore = [("token", Some("old")), ("sibling", Some("meta"))];
     assert!(!a_secrets
-        .restore_if_unchanged("token", "a", &restore)
+        .restore_if_unchanged("token", &["a"], &restore)
         .await
         .unwrap());
     assert_eq!(b_secrets.load("token").await.unwrap().as_deref(), Some("b"));
@@ -455,7 +455,7 @@ async fn a_guarded_restore_keeps_another_process_write() {
     a_secrets.store("token", "same").await.unwrap();
     b_secrets.store("token", "same").await.unwrap();
     assert!(!a_secrets
-        .restore_if_unchanged("token", "same", &restore)
+        .restore_if_unchanged("token", &["same"], &restore)
         .await
         .unwrap());
     assert_eq!(
@@ -466,14 +466,14 @@ async fn a_guarded_restore_keeps_another_process_write() {
     // A names another value than it wrote: no restore.
     a_secrets.store("token", "a2").await.unwrap();
     assert!(!a_secrets
-        .restore_if_unchanged("token", "other", &restore)
+        .restore_if_unchanged("token", &["other"], &restore)
         .await
         .unwrap());
 
     // Nobody wrote since: the restore lands on both accounts, and a second
     // one finds its own restore, not its write.
     assert!(a_secrets
-        .restore_if_unchanged("token", "a2", &restore)
+        .restore_if_unchanged("token", &["a2"], &restore)
         .await
         .unwrap());
     assert_eq!(
@@ -486,7 +486,7 @@ async fn a_guarded_restore_keeps_another_process_write() {
     );
     a_secrets.store("token", "a3").await.unwrap();
     assert!(a_secrets
-        .restore_if_unchanged("token", "a3", &[("token", None), ("sibling", None)])
+        .restore_if_unchanged("token", &["a3"], &[("token", None), ("sibling", None)])
         .await
         .unwrap());
     assert_eq!(b_secrets.load("token").await.unwrap(), None);
@@ -495,7 +495,7 @@ async fn a_guarded_restore_keeps_another_process_write() {
     // A handle that never wrote the account has nothing to undo.
     b_secrets.store("token", "b2").await.unwrap();
     assert!(!a_secrets
-        .restore_if_unchanged("token", "b2", &restore)
+        .restore_if_unchanged("token", &["b2"], &restore)
         .await
         .unwrap());
     assert_eq!(

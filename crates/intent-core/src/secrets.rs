@@ -162,7 +162,7 @@ impl SecretStore for PrefixedSecretStore {
     fn restore_if_unchanged(
         &self,
         guard: &str,
-        written: &str,
+        written: &[&str],
         restore: &[(&str, Option<&str>)],
     ) -> Result<bool> {
         let accounts: Vec<String> = restore
@@ -209,9 +209,10 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Returns an error if the backing store fails; absence is not an error.
     fn delete(&self, account: &str) -> Result<()>;
-    /// Undo a write this caller made: put back each `(account, prior)` of
-    /// `restore` (`None` deletes) only while `guard` still holds `written`,
-    /// the value this caller stored there. Returns `Ok(false)` and writes
+    /// Undo writes this caller made: put back each `(account, prior)` of
+    /// `restore` (`None` deletes) only while `guard` still holds one of
+    /// `written`, the values this caller stored there (a write that timed
+    /// out may land after a later one). Returns `Ok(false)` and writes
     /// nothing when another writer changed `guard` since; the newer write
     /// stands.
     ///
@@ -227,10 +228,13 @@ pub trait SecretStore: Send + Sync {
     fn restore_if_unchanged(
         &self,
         guard: &str,
-        written: &str,
+        written: &[&str],
         restore: &[(&str, Option<&str>)],
     ) -> Result<bool> {
-        if self.load(guard)?.as_deref() != Some(written) {
+        if !self
+            .load(guard)?
+            .is_some_and(|value| written.contains(&value.as_str()))
+        {
             return Ok(false);
         }
         for (account, prior) in restore {
@@ -273,7 +277,7 @@ impl SecretStore for WithoutHostCredentials {
     fn restore_if_unchanged(
         &self,
         guard: &str,
-        written: &str,
+        written: &[&str],
         restore: &[(&str, Option<&str>)],
     ) -> Result<bool> {
         self.0.restore_if_unchanged(guard, written, restore)
@@ -304,14 +308,16 @@ impl SecretStore for FileSecretStore {
     fn restore_if_unchanged(
         &self,
         guard: &str,
-        written: &str,
+        written: &[&str],
         restore: &[(&str, Option<&str>)],
     ) -> Result<bool> {
         if let Some(backend) = &self.backend {
             return backend.restore_if_unchanged(guard, written, restore);
         }
         // One process owns the file: load, compare, write, as the default.
-        if FileSecretStore::load(self, guard)?.as_deref() != Some(written) {
+        if !FileSecretStore::load(self, guard)?
+            .is_some_and(|value| written.contains(&value.as_str()))
+        {
             return Ok(false);
         }
         for (account, prior) in restore {
@@ -904,12 +910,12 @@ mod tests {
             store.store("sibling", "meta").unwrap();
             let restore = [("token", Some("old")), ("sibling", None)];
             assert!(!store
-                .restore_if_unchanged("token", "other", &restore)
+                .restore_if_unchanged("token", &["other"], &restore)
                 .unwrap());
             assert_eq!(store.load("token").unwrap().as_deref(), Some("mine"));
             assert_eq!(store.load("sibling").unwrap().as_deref(), Some("meta"));
             assert!(store
-                .restore_if_unchanged("token", "mine", &restore)
+                .restore_if_unchanged("token", &["first", "mine"], &restore)
                 .unwrap());
             assert_eq!(store.load("token").unwrap().as_deref(), Some("old"));
             assert_eq!(store.load("sibling").unwrap(), None);
