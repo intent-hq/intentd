@@ -236,8 +236,8 @@ CREATE TABLE IF NOT EXISTS advisory_wake_delivery (
     child_agent_id text NOT NULL,
     delivered_at text NOT NULL,
     row_seq bigint NOT NULL,
-    -- sqlite: 0207_advisory_wake_advised_pr_monitors.sql
-    advised_pr_monitor_ids text,
+    -- sqlite: 0207_advisory_wake_advised_prs.sql
+    advised_prs text,
     PRIMARY KEY (tenant_id, parent_agent_id, child_agent_id)
 );
 

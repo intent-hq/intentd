@@ -4,9 +4,9 @@
 //! monitoring idles in one wait stay silent; cleared when the wait ends — at
 //! the child's genuine settlement (completion/failure/deletion) or when the
 //! child goes idle with no active PR monitor — so the child's NEXT PR wait
-//! may advise the still-armed watchers again. The row also keeps the PR
-//! monitor ids the period's advisories covered, so a monitor the child adds
-//! within the same wait advises once more.
+//! may advise the still-armed watchers again. The row also keeps the PRs
+//! (`owner/repo#number`) the period's advisories covered, so a PR the child
+//! starts monitoring within the same wait advises once more.
 
 use intent_core::{AgentId, Error, Result};
 
@@ -15,22 +15,30 @@ use crate::Store;
 /// A stored advisory-delivered marker for one (parent, child) pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdvisoryWakeDelivery {
-    /// The PR monitor ids the advisories of the current wait covered.
-    /// `None` on a row written before the column existed (or unreadable).
-    pub advised_pr_monitor_ids: Option<Vec<String>>,
+    /// The PRs (`owner/repo#number`) the advisories of the current wait
+    /// covered. `None` on a row written before the column existed, or when
+    /// the stored value does not parse.
+    pub advised_prs: Option<Vec<String>>,
 }
 
-pub(crate) fn encode_advised_pr_monitor_ids(ids: &[String]) -> String {
-    serde_json::to_string(ids).expect("serialize monitor ids")
+pub(crate) fn encode_advised_prs(prs: &[String]) -> String {
+    serde_json::to_string(prs).expect("serialize advised PRs")
 }
 
-pub(crate) fn decode_advised_pr_monitor_ids(raw: Option<&str>) -> Option<Vec<String>> {
-    raw.and_then(|raw| serde_json::from_str(raw).ok())
+pub(crate) fn decode_advised_prs(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?;
+    match serde_json::from_str(raw) {
+        Ok(prs) => Some(prs),
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable advisory_wake_delivery.advised_prs; treating the row as legacy");
+            None
+        }
+    }
 }
 
 impl Store {
     /// Record (or refresh) the advisory-delivered marker for the pair, with
-    /// the PR monitor ids the period's advisories now cover.
+    /// the PRs the period's advisories now cover.
     ///
     /// # Errors
     ///
@@ -40,9 +48,9 @@ impl Store {
         parent_agent_id: &AgentId,
         child_agent_id: &AgentId,
         delivered_at: &str,
-        advised_pr_monitor_ids: &[String],
+        advised_prs: &[String],
     ) -> Result<()> {
-        dispatch!(self, backend => backend.record_advisory_wake_delivery(parent_agent_id, child_agent_id, delivered_at, advised_pr_monitor_ids).await)
+        dispatch!(self, backend => backend.record_advisory_wake_delivery(parent_agent_id, child_agent_id, delivered_at, advised_prs).await)
     }
 
     /// The advisory-delivered marker for the pair, if one stands.
@@ -127,20 +135,20 @@ impl crate::SqliteStore {
         parent_agent_id: &AgentId,
         child_agent_id: &AgentId,
         delivered_at: &str,
-        advised_pr_monitor_ids: &[String],
+        advised_prs: &[String],
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO advisory_wake_delivery (
-                parent_agent_id, child_agent_id, delivered_at, advised_pr_monitor_ids
+                parent_agent_id, child_agent_id, delivered_at, advised_prs
             ) VALUES (?,?,?,?)
             ON CONFLICT(parent_agent_id, child_agent_id) DO UPDATE SET
                 delivered_at = excluded.delivered_at,
-                advised_pr_monitor_ids = excluded.advised_pr_monitor_ids",
+                advised_prs = excluded.advised_prs",
         )
         .bind(&parent_agent_id.0)
         .bind(&child_agent_id.0)
         .bind(delivered_at)
-        .bind(encode_advised_pr_monitor_ids(advised_pr_monitor_ids))
+        .bind(encode_advised_prs(advised_prs))
         .execute(self.write_pool())
         .await
         .map_err(|e| Error::Internal(format!("record advisory_wake_delivery failed: {e}")))?;
@@ -153,7 +161,7 @@ impl crate::SqliteStore {
         child_agent_id: &AgentId,
     ) -> Result<Option<AdvisoryWakeDelivery>> {
         let row: Option<(Option<String>,)> = sqlx::query_as(
-            "SELECT advised_pr_monitor_ids FROM advisory_wake_delivery \
+            "SELECT advised_prs FROM advisory_wake_delivery \
              WHERE parent_agent_id = ? AND child_agent_id = ?",
         )
         .bind(&parent_agent_id.0)
@@ -162,7 +170,7 @@ impl crate::SqliteStore {
         .await
         .map_err(|e| Error::Internal(format!("get advisory_wake_delivery failed: {e}")))?;
         Ok(row.map(|(raw,)| AdvisoryWakeDelivery {
-            advised_pr_monitor_ids: decode_advised_pr_monitor_ids(raw.as_deref()),
+            advised_prs: decode_advised_prs(raw.as_deref()),
         }))
     }
 

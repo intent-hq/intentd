@@ -3062,11 +3062,15 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         let next = tokio::time::timeout_at(deadline, setup.rpc.next())
             .await
             .expect("flush reply");
-        if let Some(Ok(Message::Text(text))) = next {
-            let v: Value = serde_json::from_str(&text).expect("json frame");
-            if v["id"] == json!(30) {
-                break v;
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = serde_json::from_str(&text).expect("json frame");
+                if v["id"] == json!(30) {
+                    break v;
+                }
             }
+            Some(Ok(_)) => {}
+            other => panic!("rpc socket closed awaiting the flush reply: {other:?}"),
         }
     };
     assert!(

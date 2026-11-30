@@ -986,7 +986,7 @@ pub struct Services {
     /// Process-local mirror of the persisted `advisory_wake_delivery`
     /// once-per-period markers: `(parent, child)` pairs whose monitoring-idle
     /// advisory was delivered this waiting period (PR #1686 review), with the
-    /// PR monitor ids those advisories covered. The
+    /// PRs those advisories covered. The
     /// persisted marker is written best-effort AFTER the durable wake, so a
     /// sustained store write failure would otherwise let every fresh idle
     /// re-advise (fail-open, unbounded wakes); this set is consulted
@@ -995,7 +995,7 @@ pub struct Services {
     /// the same period boundaries as the marker (genuine settlement, turn
     /// start). In-memory only: after a restart only the persisted marker
     /// guards, so the accepted one-duplicate residual window remains.
-    advisory_wake_periods: Arc<Mutex<AdvisedPrMonitorPeriods>>,
+    advisory_wake_periods: Arc<Mutex<AdvisedPrPeriods>>,
     /// Agent-owned secrets and pending secret requests (PROTOCOL §5.56).
     /// Memory only: never persisted, so a restart drops every value.
     secret_vault: Arc<secret_requests::SecretVault>,
@@ -8899,10 +8899,10 @@ impl Services {
             .remove(&(parent_id.clone(), child_id.clone()));
     }
 
-    /// The PR monitor ids the process-local period map records as advised
-    /// for this pair, or `None` when no advisory was delivered this period
-    /// (see [`Self::advisory_wake_periods`]).
-    fn advised_pr_monitors_in_memory(
+    /// The PRs the process-local period map records as advised for this
+    /// pair, or `None` when no advisory was delivered this period (see
+    /// [`Self::advisory_wake_periods`]).
+    fn advised_prs_in_memory(
         &self,
         parent_id: &AgentId,
         child_id: &AgentId,
@@ -8914,8 +8914,8 @@ impl Services {
             .cloned()
     }
 
-    /// Record the advised PR monitor ids for this pair in the process-local
-    /// period map — called BEFORE the best-effort persisted marker write so
+    /// Record the advised PRs for this pair in the process-local period
+    /// map — called BEFORE the best-effort persisted marker write so
     /// a failing store cannot re-open the period.
     fn mark_advisory_wake_period_in_memory(
         &self,
@@ -10122,17 +10122,11 @@ impl Services {
         // own poll loop will wake the agent when it changes or settles.
         // Probed live, same as the hook probe, and independently of
         // `hook_waiting` so the GROUPED branch below can defer on either.
-        let pr_monitor_ids: BTreeSet<String> =
-            if event.event_type == AGENT_IDLE && !completion_reported {
-                self.active_pr_monitors_for_agent(child_id)
-                    .await
-                    .into_iter()
-                    .map(|m| m.monitor_id.0)
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
-        let pr_monitor_waiting = !pr_monitor_ids.is_empty();
+        let pr_monitor_waiting = if event.event_type == AGENT_IDLE && !completion_reported {
+            !self.active_pr_monitors_for_agent(child_id).await.is_empty()
+        } else {
+            false
+        };
         let active_pr_monitors = if pr_monitor_waiting {
             self.legacy_pr_monitor_wait_entries(child_id).await
         } else {
@@ -10534,7 +10528,6 @@ impl Services {
                             event,
                             &active_hooks,
                             &active_pr_monitors,
-                            &pr_monitor_ids,
                             true,
                             child_of_recipient,
                             &mut ungrouped_delivery_failed,
@@ -10727,7 +10720,6 @@ impl Services {
                         event,
                         &active_hooks,
                         &active_pr_monitors,
-                        &pr_monitor_ids,
                         false,
                         child_of_recipient,
                         &mut ungrouped_delivery_failed,
@@ -11169,7 +11161,7 @@ impl Services {
     /// means the parent already heard the advisory for this continuous
     /// waiting period, so the deferred idle skips silently (the watch
     /// stays armed for the genuine completion) — unless the child now holds
-    /// a PR monitor outside the marker's advised set, which advises once more
+    /// a monitor on a PR outside the marker's advised set, which advises once more
     /// and marks the new PR. The marker clears when the
     /// period ends — genuine settlement OR an interim idle with no active
     /// PR monitor; child turns inside one PR wait keep it — so a LATER PR wait
@@ -11208,7 +11200,6 @@ impl Services {
         event: &Event,
         active_hooks: &[serde_json::Value],
         active_pr_monitors: &[serde_json::Value],
-        pr_monitor_ids: &BTreeSet<String>,
         grouped: bool,
         child_of_recipient: bool,
         ungrouped_delivery_failed: &mut bool,
@@ -11236,7 +11227,7 @@ impl Services {
         // must add a real mutex, the marker alone is not one. The
         // process-local period map is merged in: it is set before the
         // persisted marker write, so a sustained store write failure still
-        // degrades to one advisory per new PR monitor for this process
+        // degrades to one advisory per newly monitored PR for this process
         // lifetime.
         let persisted = match self
             .store
@@ -11254,38 +11245,43 @@ impl Services {
                 return false;
             }
         };
-        let mut advised = self.advised_pr_monitors_in_memory(&watch.parent_agent_id, child_id);
+        // Keyed by PR, not monitor id: re-monitoring the same PR mints a new
+        // monitor row but is not news. Only PRs the advisory can name count,
+        // so a repeat advisory always has a "(new)" line.
+        let monitored_prs: BTreeSet<String> =
+            active_pr_monitors.iter().filter_map(pr_wait_key).collect();
+        let mut advised = self.advised_prs_in_memory(&watch.parent_agent_id, child_id);
         let mut legacy_marker = false;
         if let Some(marker) = persisted {
-            match marker.advised_pr_monitor_ids {
-                Some(ids) => advised.get_or_insert_with(BTreeSet::new).extend(ids),
+            match marker.advised_prs {
+                Some(prs) => advised.get_or_insert_with(BTreeSet::new).extend(prs),
                 None => legacy_marker = true,
             }
         }
         if legacy_marker {
-            // A marker written before the advised set existed covers the
-            // wait in progress: record the monitors held now, silently, so
-            // only a monitor added later advises.
+            // A marker written before the advised set existed (or whose set
+            // does not parse) covers the wait in progress: record the PRs
+            // monitored now, silently, so only a PR added later advises.
             let covered: BTreeSet<String> = advised
                 .unwrap_or_default()
-                .union(pr_monitor_ids)
+                .union(&monitored_prs)
                 .cloned()
                 .collect();
-            self.record_advised_pr_monitors(&watch.parent_agent_id, child_id, covered)
+            self.record_advised_prs(&watch.parent_agent_id, child_id, covered)
                 .await;
             return false;
         }
-        // The advised set only grows within a wait, so a monitor that ends
-        // (or ends and comes back) is never news; only a new id is.
-        let new_pr_monitor_ids: BTreeSet<String> = advised
+        // The advised set only grows within a wait: a PR whose monitor ends,
+        // or ends and is monitored again, is never news; only a new PR is.
+        let new_prs: BTreeSet<String> = advised
             .as_ref()
-            .map(|advised| pr_monitor_ids.difference(advised).cloned().collect())
+            .map(|advised| monitored_prs.difference(advised).cloned().collect())
             .unwrap_or_default();
-        if advised.is_some() && new_pr_monitor_ids.is_empty() {
+        if advised.is_some() && new_prs.is_empty() {
             tracing::debug!(
                 child = %child_id.0,
                 parent = %watch.parent_agent_id.0,
-                "skipping agent:idle wake — advisory already delivered for every active PR monitor this waiting period; watch stays armed"
+                "skipping agent:idle wake — advisory already delivered for every monitored PR this waiting period; watch stays armed"
             );
             return false;
         }
@@ -11294,7 +11290,7 @@ impl Services {
             event,
             active_hooks,
             active_pr_monitors,
-            &new_pr_monitor_ids,
+            &new_prs,
             grouped,
             child_of_recipient,
         );
@@ -11365,24 +11361,24 @@ impl Services {
         // The watch stays armed — advisories never consume watches
         // (intent-hq/intent#4254); genuine settlement owns retirement.
         // Only the shared period marker is recorded, now covering every
-        // active PR monitor. A persisted write failure only matters across a
+        // monitored PR. A persisted write failure only matters across a
         // restart, where the next idle's fresh event id (see the per-period
         // discriminator above) replays the send once — the accepted
         // one-duplicate worst case.
         let covered: BTreeSet<String> = advised
             .unwrap_or_default()
-            .union(pr_monitor_ids)
+            .union(&monitored_prs)
             .cloned()
             .collect();
-        self.record_advised_pr_monitors(&watch.parent_agent_id, child_id, covered)
+        self.record_advised_prs(&watch.parent_agent_id, child_id, covered)
             .await;
         true
     }
 
-    /// Record the PR monitor ids a period's advisories cover: the
+    /// Record the PRs a period's advisories cover: the
     /// process-local map first (so a failing store cannot re-open the period
     /// while this process lives), then the best-effort persisted marker.
-    async fn record_advised_pr_monitors(
+    async fn record_advised_prs(
         &self,
         parent_id: &AgentId,
         child_id: &AgentId,
@@ -16837,9 +16833,18 @@ impl Drop for ArchiveFenceGuard {
 
 /// `(workspace_id, idempotency_key)` — the dedupe identity of one
 /// [`with_idempotency`] call (`workspace_id` is `""` for global methods).
-/// `(parent, child)` → the PR monitor ids that pair's advisories covered in
-/// the current wait (see `Services::advisory_wake_periods`).
-type AdvisedPrMonitorPeriods = HashMap<(AgentId, AgentId), BTreeSet<String>>;
+/// `(parent, child)` → the PRs (`owner/repo#number`) that pair's advisories
+/// covered in the current wait (see `Services::advisory_wake_periods`).
+type AdvisedPrPeriods = HashMap<(AgentId, AgentId), BTreeSet<String>>;
+
+/// The advisory-period key of one `waitingOnPrMonitors` entry:
+/// `owner/repo#number`, with the repo folded through [`intent_core::RepoRef`].
+fn pr_wait_key(entry: &serde_json::Value) -> Option<String> {
+    let (owner, name) = entry.get("repo")?.as_str()?.split_once('/')?;
+    let number = entry.get("prNumber")?.as_i64()?;
+    let repo = intent_core::RepoRef::new(owner, name);
+    Some(format!("{}#{number}", repo.identity_key()))
+}
 
 pub(crate) type IdempotencyIdent = (String, String);
 
@@ -17408,8 +17413,8 @@ pub(crate) fn format_completion_wake(
 /// The advisory wake for a hook-/PR-monitor-deferred idle: the child is idle
 /// but still externally monitoring, so this is NOT its completion — the text
 /// names the active hooks (name + expiry) and PR monitors (repo#pr + title),
-/// marking the monitors in `new_pr_monitor_ids` (those a repeat advisory in
-/// the same wait is about) as "(new)".
+/// marking the PRs in `new_prs` (those a repeat advisory in the same wait is
+/// about) as "(new)".
 /// The watch stays armed either way (advisories never consume watches —
 /// intent-hq/intent#4254), so no trailer instructs re-arming; `grouped`
 /// only picks the trailer wording: `true` on the `after_all` path says the
@@ -17423,7 +17428,7 @@ pub(crate) fn format_monitoring_idle_advisory_wake(
     event: &Event,
     active_hooks: &[serde_json::Value],
     active_pr_monitors: &[serde_json::Value],
-    new_pr_monitor_ids: &BTreeSet<String>,
+    new_prs: &BTreeSet<String>,
     grouped: bool,
     child_of_recipient: bool,
 ) -> String {
@@ -17470,10 +17475,7 @@ pub(crate) fn format_monitoring_idle_advisory_wake(
                     let _ = write!(msg, "\n- {repo}");
                 }
             }
-            if m.get("monitorId")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| new_pr_monitor_ids.contains(id))
-            {
+            if pr_wait_key(m).is_some_and(|key| new_prs.contains(&key)) {
                 msg.push_str(" (new)");
             }
             if let Some(title) = m.get("title").and_then(|v| v.as_str()) {

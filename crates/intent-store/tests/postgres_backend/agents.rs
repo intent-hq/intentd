@@ -1958,7 +1958,7 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
             .await
             .unwrap()
             .unwrap()
-            .advised_pr_monitor_ids,
+            .advised_prs,
         Some(Vec::new())
     );
     let advised = vec!["monitor-1".to_string(), "monitor-2".to_string()];
@@ -1972,7 +1972,7 @@ parity_test!(wake_delivery_markers_round_trip, |store, tenant| {
             .await
             .unwrap()
             .unwrap()
-            .advised_pr_monitor_ids,
+            .advised_prs,
         Some(advised),
         "a refresh replaces the advised set"
     );

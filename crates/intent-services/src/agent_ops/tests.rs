@@ -25953,6 +25953,106 @@ async fn pr_wait_readvises_when_the_child_replaces_its_pr_monitor() {
         .contains("acme/widgets#43 (new)"));
 }
 
+/// Re-monitoring a PR mints a new monitor row for the same PR: not news.
+#[tokio::test]
+async fn pr_wait_stays_silent_when_the_child_remonitors_the_same_pr() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+
+    complete_pr_monitor(&svc, &first).await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "the same PR under a new monitor row is not news"
+    );
+}
+
+/// A marker read that fails skips the advisory (fail closed) and leaves the
+/// watch armed.
+#[tokio::test]
+async fn advisory_marker_read_failure_defers_silently() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    sqlx::query("DROP TABLE advisory_wake_delivery")
+        .execute(svc.store().write_pool())
+        .await
+        .expect("break marker reads");
+
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// A stored set that does not parse is treated like a legacy row: the idle
+/// records the current PRs without an advisory.
+#[tokio::test]
+async fn unreadable_advised_set_backfills_silently() {
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    sqlx::query(
+        "INSERT INTO advisory_wake_delivery \
+         (parent_agent_id, child_agent_id, delivered_at, advised_prs) VALUES (?, ?, ?, 'not json')",
+    )
+    .bind(&parent.0)
+    .bind(&child.0)
+    .bind(now_iso())
+    .execute(svc.store().write_pool())
+    .await
+    .expect("seed unreadable marker");
+
+    child_idles(&svc, &ws, &child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
+    assert_eq!(
+        svc.store()
+            .get_advisory_wake_delivery(&parent, &child)
+            .await
+            .expect("marker read")
+            .expect("marker")
+            .advised_prs,
+        Some(vec!["acme/widgets#42".to_string()])
+    );
+}
+
 /// The advised set is persisted: after the process-local mirror is lost
 /// (a restart), the same monitors stay silent and only a new one advises.
 #[tokio::test]
@@ -25961,7 +26061,7 @@ async fn persisted_advised_pr_monitors_survive_process_local_loss() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     svc.register_completion_watch(
         &ws,
         &ws,
@@ -25978,8 +26078,8 @@ async fn persisted_advised_pr_monitors_survive_process_local_loss() {
             .await
             .expect("marker read")
             .expect("marker")
-            .advised_pr_monitor_ids,
-        Some(vec![first.monitor_id.0.clone()])
+            .advised_prs,
+        Some(vec!["acme/widgets#42".to_string()])
     );
 
     svc.clear_advisory_wake_periods_in_memory_for_child(&child);
@@ -26005,7 +26105,7 @@ async fn legacy_marker_without_advised_set_backfills_silently() {
     let svc = FakeRuntime::install(svc);
     let parent = create_agent(&svc, &ws, "Parent").await;
     let child = create_agent(&svc, &ws, "Child").await;
-    let first = seed_active_pr_monitor(&svc, &ws, &child, 42).await;
+    seed_active_pr_monitor(&svc, &ws, &child, 42).await;
     svc.register_completion_watch(
         &ws,
         &ws,
@@ -26038,8 +26138,8 @@ async fn legacy_marker_without_advised_set_backfills_silently() {
             .await
             .expect("marker read")
             .expect("marker")
-            .advised_pr_monitor_ids,
-        Some(vec![first.monitor_id.0.clone()]),
+            .advised_prs,
+        Some(vec!["acme/widgets#42".to_string()]),
         "the idle backfills the current set"
     );
 
@@ -27740,7 +27840,7 @@ async fn owner_pr_unmonitor_settles_deferred_watch() {
             &parent,
             &child,
             &now_iso(),
-            std::slice::from_ref(&monitor.monitor_id.0),
+            &["acme/widgets#55".to_string()],
         )
         .await
         .expect("seed advisory marker");
@@ -45088,7 +45188,7 @@ async fn archive_keeps_deferred_watch_armed_until_the_childs_real_turn_ends(
             &now_iso(),
             &monitor
                 .iter()
-                .map(|m| m.monitor_id.0.clone())
+                .map(|m| format!("acme/widgets#{}", m.pr_number))
                 .collect::<Vec<_>>(),
         )
         .await
