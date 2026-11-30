@@ -694,7 +694,19 @@ async fn lifecycle_loop(
                 }
                 WORKSPACE_OPENED => {
                     if !services.watches_checkout_here(ws_id.clone()).await {
+                        // A boot list can predate the home move (head reads
+                        // homes and workspaces apart): stop that watch too.
                         tracing::debug!(workspace = %ws_id, "checkout watched on its home; not watching here");
+                        pending.remove(&ws_id);
+                        stop_watches(
+                            &mut file_watchers,
+                            &mut git_watchers,
+                            &ws_id,
+                            "checkout watched on its home",
+                        );
+                        probe.forget(&ws_id);
+                        skills.pause_workspace(&ws_id);
+                        specialists.pause_workspace(&ws_id);
                         continue;
                     }
                     note_plain_folder(&ev, services.as_ref(), &mut plain).await;
@@ -1023,13 +1035,20 @@ mod tests {
     /// seeds the registry, `get_workspace` resolves paths for `workspace:opened`.
     struct FakeApi {
         workspaces: Mutex<Vec<Workspace>>,
+        watched_on_home: Mutex<HashSet<WorkspaceId>>,
     }
 
     impl FakeApi {
         fn new(workspaces: Vec<Workspace>) -> Self {
             Self {
                 workspaces: Mutex::new(workspaces),
+                watched_on_home: Mutex::new(HashSet::new()),
             }
+        }
+
+        /// Move `id`'s checkout watch to its home, without any event.
+        fn watch_on_home(&self, id: &WorkspaceId) {
+            self.watched_on_home.lock().unwrap().insert(id.clone());
         }
     }
 
@@ -1053,6 +1072,11 @@ mod tests {
             Box::pin(async move {
                 found.ok_or_else(|| Error::NotFound(format!("workspace {}", id.as_str())))
             })
+        }
+
+        fn watches_checkout_here(&self, id: WorkspaceId) -> BoxFuture<'_, bool> {
+            let here = !self.watched_on_home.lock().unwrap().contains(&id);
+            Box::pin(async move { here })
         }
     }
 
@@ -1639,6 +1663,34 @@ mod tests {
              registration {}",
             registry.root_registration_state(&root.path)
         );
+    }
+
+    /// A boot list can still show a workspace as watched here after its home
+    /// moved to a machine without a home event reaching the registry (head's
+    /// list reads homes and workspaces apart). Its later `workspace:opened`,
+    /// once the checkout is watched on its home, must stop that watch rather
+    /// than leave head publishing file events for a stale copy.
+    #[tokio::test]
+    #[expect(clippy::await_holding_lock)]
+    async fn workspace_opened_for_a_checkout_watched_on_its_home_stops_a_boot_watch() {
+        let _serial = crate::events::WATCHER_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_db, bus, _sub) = bus_and_sub().await;
+        let root = TempDir::new("opened-homed");
+        let ws = test_workspace("ws-opened-homed", &root.path);
+        let fake = Arc::new(FakeApi::new(vec![ws.clone()]));
+        let api: Arc<dyn WorkspaceApi> = fake.clone();
+        let budget = TestBudget::liveness();
+
+        let registry = start_registry(&bus, api).await;
+        wait_for_root_within(&registry, &root.path, true, &budget).await;
+
+        fake.watch_on_home(&ws.id);
+        bus.publish(&lifecycle_event(WORKSPACE_OPENED, &ws, false))
+            .await
+            .expect("publish opened");
+        wait_for_root_within(&registry, &root.path, false, &budget).await;
     }
 
     /// Regression for intent-hq/intent#4872: a root wait draws from the
