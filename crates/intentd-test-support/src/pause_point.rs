@@ -90,6 +90,15 @@ pub struct PausePoint {
     hold_timeout: Duration,
 }
 
+/// An unnamed pause point, for a seam held in a `#[derive(Default)]`
+/// struct. Prefer [`PausePoint::new`]: only a name says which pause point
+/// failed.
+impl Default for PausePoint {
+    fn default() -> Self {
+        Self::unshared("unnamed")
+    }
+}
+
 impl PausePoint {
     /// A pause point named `name` (it appears in every failure message),
     /// with [`DEFAULT_REACH_TIMEOUT`] and [`DEFAULT_HOLD_TIMEOUT`] stretched

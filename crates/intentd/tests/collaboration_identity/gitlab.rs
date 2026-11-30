@@ -331,7 +331,7 @@ async fn collaboration_gitlab_cancel_inflight_grant_keeps_new_pat_and_repo_bindi
         json!({"provider":"gitlab"}),
     )
     .await;
-    await_latch(&mock.flags.authorize_held, "collaboration grant held").await;
+    await_held(&mock.flags.authorize_pause, "collaboration grant held").await;
     let v = wss_rpc(
         &mut rpc,
         2,
@@ -341,7 +341,7 @@ async fn collaboration_gitlab_cancel_inflight_grant_keeps_new_pat_and_repo_bindi
     .await;
     assert_eq!(v["result"]["cancelled"], true, "{v}");
     connected(&h, &mut rpc).await;
-    mock.flags.release_authorize.notify_one();
+    mock.flags.authorize_pause.release();
     let v=wss_rpc(&mut rpc,3,"sourceControl.identityProof.create",json!({"provider":"gitlab","purpose":"collaboration","expectedIdentity":identity(),"nonce":"pat-wins","hostLabel":"h"})).await;
     assert!(v.get("error").is_none(), "{v}");
     assert_eq!(mock.flags.snippets.lock().unwrap()[0].1, PAT_TOKEN);

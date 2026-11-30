@@ -23,7 +23,7 @@ const READ_PATH: &str = "projects/team%2Fsub%2Fapp/merge_requests";
 #[derive(Default)]
 struct Secrets {
     reads: Mutex<Vec<RepositorySecretRequest>>,
-    pause: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 
 impl RepositorySecretReader for Secrets {
@@ -34,9 +34,8 @@ impl RepositorySecretReader for Secrets {
         Box::pin(async move {
             self.reads.lock().unwrap().push(expected.clone());
             let pause = self.pause.lock().unwrap().take();
-            if let Some((entered, release)) = pause {
-                entered.notify_one();
-                release.notified().await;
+            if let Some(pause) = pause {
+                pause.pause().await;
             }
             Ok(RepositorySecretSnapshot {
                 request: expected.clone(),
@@ -464,17 +463,14 @@ async fn secret_wait_cannot_outlive_stage_retirement_or_directory_replacement() 
         let bridge = Arc::new(Bridge::new());
         let (operation, stamp) = bridge.create().await;
         let callback = bridge.adapter(&stamp);
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        *bridge.secrets.pause.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let pause = intentd_test_support::PausePoint::new("secret read");
+        *bridge.secrets.pause.lock().unwrap() = Some(pause.clone());
         let owner = bridge.clone();
-        let pending = tokio::spawn(async move { owner.token(&callback, false).await });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            entered.notified(),
-        )
-        .await
-        .unwrap();
+        let mut pending = tokio::spawn(async move { owner.token(&callback, false).await });
+        assert!(
+            pause.reached(&mut pending).await.is_none(),
+            "the token request is held in its secret read"
+        );
         match variant {
             0 => bridge.rig.retirement.retire(),
             1 => {
@@ -492,7 +488,7 @@ async fn secret_wait_cannot_outlive_stage_retirement_or_directory_replacement() 
                 );
             }
         }
-        release.notify_one();
+        pause.release();
         assert!(matches!(
             pending.await.unwrap(),
             Err(intent_sourcecontrol::Error::AdmissionRetired)
@@ -511,19 +507,16 @@ async fn retirement_during_authority_read_cannot_release_a_secret() {
     let bridge = Arc::new(Bridge::new());
     let (_, stamp) = bridge.create().await;
     let callback = bridge.adapter(&stamp);
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    *bridge.rig.source.pause.lock().unwrap() = Some((entered.clone(), release.clone()));
+    let pause = intentd_test_support::PausePoint::new("secret read");
+    *bridge.rig.source.pause.lock().unwrap() = Some(pause.clone());
     let owner = bridge.clone();
-    let pending = tokio::spawn(async move { owner.token(&callback, false).await });
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        entered.notified(),
-    )
-    .await
-    .unwrap();
+    let mut pending = tokio::spawn(async move { owner.token(&callback, false).await });
+    assert!(
+        pause.reached(&mut pending).await.is_none(),
+        "the token request is held in its authority read"
+    );
     bridge.rig.retirement.retire();
-    release.notify_one();
+    pause.release();
     assert!(matches!(
         pending.await.unwrap(),
         Err(intent_sourcecontrol::Error::AdmissionRetired)

@@ -2698,8 +2698,7 @@ mod tests {
         TempDb,
         Services,
         GitlabHost,
-        Arc<tokio::sync::Notify>,
-        Arc<tokio::sync::Notify>,
+        Arc<intentd_test_support::PausePoint>,
         tokio::task::JoinHandle<()>,
     ) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2709,11 +2708,9 @@ mod tests {
             .unwrap()
             .with_api_origin(&format!("http://{}", listener.local_addr().unwrap()))
             .unwrap();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
+        let pause = intentd_test_support::PausePoint::new("device authorization reply");
         let server = tokio::spawn({
-            let entered = entered.clone();
-            let release = release.clone();
+            let pause = pause.clone();
             async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut reader = BufReader::new(stream);
@@ -2734,8 +2731,7 @@ mod tests {
                     }
                 }
                 reader.read_exact(&mut vec![0; length]).await.unwrap();
-                entered.notify_one();
-                release.notified().await;
+                pause.pause().await;
                 let body=json!({"device_code":"private-code","user_code":"CODE","verification_uri":"https://gitlab.device.test/device","expires_in":900,"interval":3600}).to_string();
                 reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
             }
@@ -2759,14 +2755,13 @@ mod tests {
             tmp,
             service.with_settings_registry(registry),
             host,
-            entered,
-            release,
+            pause,
             server,
         )
     }
 
     async fn assert_device_start_refused(close_during_http: bool, final_close: bool) {
-        let (_tmp, service, host, entered, release, server) = device_start_fixture().await;
+        let (_tmp, service, host, pause, server) = device_start_fixture().await;
         let entry = service
             .collaboration_credential(&Target::Gitlab { host: host.clone() })
             .await
@@ -2777,24 +2772,22 @@ mod tests {
             } else {
                 service.begin_settings_shutdown();
             }
-            release.notify_one();
+            pause.release();
         }
         let generation = entry.state.lock().await.generation;
         let worker = service.clone();
-        let caller = intent_core::spawn_daemon(async move {
+        let mut caller = intent_core::spawn_daemon(async move {
             worker
                 .identity_connect("gitlab".into(), Some(host.host().into()), None, None)
                 .await
         });
         if close_during_http {
-            tokio::time::timeout(
-                intentd_test_support::test_timeout(Duration::from_secs(5)),
-                entered.notified(),
-            )
-            .await
-            .unwrap();
+            assert!(
+                pause.reached(&mut caller).await.is_none(),
+                "the device start is held in its HTTP request"
+            );
             service.begin_settings_shutdown();
-            release.notify_one();
+            pause.release();
         }
         let result = tokio::time::timeout(
             intentd_test_support::test_timeout(Duration::from_secs(5)),
@@ -2834,14 +2827,14 @@ mod tests {
 
     #[intent_test_macros::daemon_test]
     async fn collaboration_device_shutdown_joins_an_actually_sleeping_poll() {
-        let (_tmp, service, host, _entered, release, server) = device_start_fixture().await;
+        let (_tmp, service, host, pause, server) = device_start_fixture().await;
         let entry = service
             .collaboration_credential(&Target::Gitlab { host: host.clone() })
             .await
             .unwrap();
         let (pending, pending_rx) = tokio::sync::oneshot::channel();
         *entry.sleep_pending.lock().unwrap() = Some(pending);
-        release.notify_one();
+        pause.release();
         let result = service
             .identity_connect("gitlab".into(), Some(host.host().into()), None, None)
             .await

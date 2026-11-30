@@ -74,6 +74,9 @@ const PAUSE_WORDS: &[&str] = &[
 const ENTERED_FIELDS: &[&str] = &[
     "entered", "reached", "arrived", "parked", "paused", "started",
 ];
+/// Extra words for the "got here" half, matched only as one `_`-separated
+/// word of a signal-typed field (`start_seen`, `pat_held`).
+const ENTERED_WORDS: &[&str] = &["seen", "held"];
 /// Field names for the "let it continue" half.
 const RELEASE_FIELDS: &[&str] = &[
     "release", "released", "resume", "proceed", "unblock", "unpark", "go",
@@ -223,12 +226,20 @@ fn why(tokens: &[Token], at: usize, in_test: bool) -> Option<String> {
         .map(|p| at + 2 + p)
         .filter(|p| tokens[*p].is("{"))?;
     let fields = fields(tokens, open);
-    let has = |set: &[&str]| {
-        fields
-            .iter()
-            .any(|(f, signal)| set.contains(&field_stem(f)) && (in_test || *signal))
+    // An exact name counts in test code whatever its type; a name with the
+    // word anywhere among its `_`-separated words (`release_start`,
+    // `start_seen`) counts only when the field holds a signal.
+    let has = |set: &[&str], words: &[&str]| {
+        fields.iter().any(|(f, signal)| {
+            let stem = field_stem(f);
+            (set.contains(&stem) && (in_test || *signal))
+                || (*signal
+                    && stem
+                        .split('_')
+                        .any(|w| set.contains(&w) || words.contains(&w)))
+        })
     };
-    (has(ENTERED_FIELDS) && has(RELEASE_FIELDS)).then(|| name.clone())
+    (has(ENTERED_FIELDS, ENTERED_WORDS) && has(RELEASE_FIELDS, &[])).then(|| name.clone())
 }
 
 /// Name of a [`Hit`] for an `(entered, release)` Notify pair.
@@ -518,6 +529,20 @@ type Nested = Option<((Arc<Notify>, u8), Arc<Notify>)>;
         "generic commas do not split; nested elements still count"
     );
     assert_eq!(names(src, false).len(), 4, "production code counts too");
+}
+
+#[test]
+fn affixed_signal_fields_are_flagged() {
+    let src = "\
+struct Executor { hold_start: AtomicBool, start_seen: Notify, release_start: Notify }
+struct MockFlags { pat_held: Notify, release_pat: Notify }
+struct Clock { started_at: Instant, release_date: String }
+struct Bus { start_seen: Notify, shutdown: Notify }
+";
+    assert_eq!(
+        names(src, true),
+        vec![(1, "Executor".into()), (2, "MockFlags".into())]
+    );
 }
 
 #[test]

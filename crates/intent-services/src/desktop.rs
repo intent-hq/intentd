@@ -30,9 +30,9 @@ pub struct Runtime {
     watchers: Mutex<HashMap<AgentId, String>>,
     gates: Mutex<HashMap<AgentId, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
-    decision_barrier: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    decision_barrier: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
     #[cfg(test)]
-    action_barrier: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    action_barrier: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -904,9 +904,8 @@ impl Services {
         #[cfg(test)]
         {
             let barrier = self.desktop.action_barrier.lock().unwrap().take();
-            if let Some((seen, resume)) = barrier {
-                seen.notify_one();
-                resume.notified().await;
+            if let Some(pause) = barrier {
+                pause.pause().await;
             }
         }
         let (session_id, sequence) = self.desktop.reserve_command(&live)?;
@@ -1254,9 +1253,8 @@ impl Services {
             #[cfg(test)]
             {
                 let barrier = self.desktop.decision_barrier.lock().unwrap().take();
-                if let Some((seen, resume)) = barrier {
-                    seen.notify_one();
-                    resume.notified().await;
+                if let Some(pause) = barrier {
+                    pause.pause().await;
                 }
             }
             live.binding = binding;
