@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::{unavailable, AttemptFailure, FailureKind, MIN_BACKUP_BUDGET};
 use crate::feature_ports::{MachineOneShotAnswer, MachineOneShotRequest};
-use crate::one_shot_acp::OneShotEffort;
+use crate::one_shot_acp::{OneShotEffort, OneShotTools};
 use crate::provider_profiles::RemoteTarget;
 use crate::Services;
 
@@ -370,6 +370,7 @@ impl Services {
                                     saved: effort.saved,
                                 },
                                 profile.map(Arc::new),
+                                OneShotTools::None,
                             ),
                         )
                         .await

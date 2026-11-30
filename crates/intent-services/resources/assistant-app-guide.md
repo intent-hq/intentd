@@ -255,10 +255,16 @@ example GNOME Keyring or KWallet), so they survive a restart. intentd never unlo
 keyring or shows a prompt: when the store is missing or locked (for example on a headless
 server), and on other computers, the values stay in memory and are lost when intentd
 restarts (the app library shows which). Each app has an audit log in the app library.
+An app with the models permission can make one-shot model calls with the user's providers.
+With Claude Code (and its profiles) such a call can also use web search and web fetch, and
+no other tools; other providers answer without them. Older versions may differ.
 Sources: packages/intentd/crates/intent-acp/src/intent_app_kit/mod.rs,
 packages/cloudlands-fe/src/features/intent-apps/launcher/IntentAppLauncherButton.svelte,
 packages/cloudlands-fe/src/features/intent-apps/main/app-launcher-request.ts,
+packages/cloudlands-fe/src/features/intent-apps/main/app-bridge.ts (models.complete),
 packages/intentd/crates/intent-services/src/app_ops/privileged.rs,
+packages/intentd/crates/intent-services/src/app_ops.rs (app.complete),
+packages/intentd/crates/intent-services/src/complete_ops.rs (WEB_TOOL_PROVIDERS),
 packages/intentd/crates/intent-services/src/app_ops/scopes.rs,
 packages/intentd/crates/intent-services/src/app_ops/paths.rs,
 packages/intentd/crates/intent-services/src/app_ops/secret_store.rs,
