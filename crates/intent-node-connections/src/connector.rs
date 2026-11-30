@@ -172,13 +172,11 @@ impl std::fmt::Debug for ForgeResolver {
     }
 }
 
-/// A test gate in a grace task: it notifies the first [`Notify`] on
-/// reaching the gate, then waits for the second.
-///
-/// [`Notify`]: tokio::sync::Notify
+/// A test gate in a grace task: the task pauses there until the test
+/// releases it.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default, Debug)]
-pub struct GraceGate(pub Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>);
+pub struct GraceGate(pub Option<Arc<intentd_test_support::PausePoint>>);
 
 /// A test hook run with the connector's state just before a bound link is
 /// published.
@@ -1296,8 +1294,7 @@ impl Shared {
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(gate) = gate {
-                    gate.0.notify_one();
-                    gate.1.notified().await;
+                    gate.pause().await;
                 }
                 if let Some(shared) = shared.upgrade() {
                     lock(&shared.in_grace).remove(&stop_id);

@@ -3317,7 +3317,7 @@ mod final_stops {
         let mut machine = backend.machine().await;
         backend.expose(&mut machine).await.shutdown();
         let clock = crate::final_stop::Clock::default();
-        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let gate = intentd_test_support::PausePoint::new("final stop grace");
         let mut quick = tuning();
         quick.clock = clock.clone();
         quick.grace_gate = crate::connector::GraceGate(Some(gate.clone()));
@@ -3346,9 +3346,7 @@ mod final_stops {
         link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
 
         // The grace task stops at its gate, between its two steps.
-        tokio::time::timeout(wait(), gate.0.notified())
-            .await
-            .expect("the grace task reaches its gate");
+        gate.wait_reached().await;
         assert_eq!(shared.final_settles_for_test(), vec![agent.clone()]);
         clock.offset_secs.store(
             i64::try_from(intent_core::remote_launch::FINAL_STOP_BOUND.as_secs()).unwrap(),
@@ -3360,7 +3358,7 @@ mod final_stops {
             vec![agent.clone()],
             "the ack settled it; the load must not settle it again"
         );
-        gate.1.notify_one();
+        gate.release();
         let store = backend.store().clone();
         until("the grace task drops the record", || {
             let store = store.clone();

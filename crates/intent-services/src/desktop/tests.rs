@@ -1431,26 +1431,23 @@ async fn invalidation_during_permission_response_never_restores_request() {
             .push(second.clone());
         let pending = h.agent("startControl", json!({})).await.unwrap();
         let live = h.services.desktop.get(&h.agent).unwrap();
-        let seen = Arc::new(tokio::sync::Notify::new());
-        let resume = Arc::new(tokio::sync::Notify::new());
-        *h.services.desktop.decision_barrier.lock().unwrap() = Some((seen.clone(), resume.clone()));
+        let pause = intentd_test_support::PausePoint::new("desktop permission decision");
+        *h.services.desktop.decision_barrier.lock().unwrap() = Some(pause.clone());
         let services = h.services.clone();
         let owner = h.owner.clone();
         let args =
             json!({"workspaceId":h.workspace,"requestId":pending["requestId"],"decision":decision});
-        let response = tokio::spawn(async move {
+        let mut response = tokio::spawn(async move {
             intent_core::with_caller(
                 owner,
                 services.desktop_client_op("respondPermission".into(), args, second),
             )
             .await
         });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(2)),
-            seen.notified(),
-        )
-        .await
-        .unwrap();
+        assert!(
+            pause.reached(&mut response).await.is_none(),
+            "the decision is held before its binding"
+        );
         h.executor.extra_connections.lock().unwrap().clear();
         h.executor.connection.lock().unwrap().connection_epoch = "disconnected".into();
         intent_core::with_caller(
@@ -1464,7 +1461,7 @@ async fn invalidation_during_permission_response_never_restores_request() {
             .desktop
             .candidates(pending["requestId"].as_str().unwrap())
             .is_empty());
-        resume.notify_one();
+        pause.release();
         let error = response
             .await
             .expect("stale decision must not panic")
@@ -1863,29 +1860,26 @@ async fn stop_during_action_validation_never_restores_active_control() {
         .find(|call| call["operation"] == "startControl")
         .unwrap()
         .clone();
-    let seen = Arc::new(tokio::sync::Notify::new());
-    let resume = Arc::new(tokio::sync::Notify::new());
-    *h.services.desktop.action_barrier.lock().unwrap() = Some((seen.clone(), resume.clone()));
+    let pause = intentd_test_support::PausePoint::new("desktop action");
+    *h.services.desktop.action_barrier.lock().unwrap() = Some(pause.clone());
     let services = h.services.clone();
     let workspace = h.workspace.clone();
     let agent = h.agent.clone();
-    let action = tokio::spawn(async move {
+    let mut action = tokio::spawn(async move {
         intent_core::with_caller(
             Caller::Agent { agent_id: agent },
             services.desktop_agent_op(workspace, "type".into(), json!({"text":"stopped action"})),
         )
         .await
     });
-    tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(2)),
-        seen.notified(),
-    )
-    .await
-    .unwrap();
+    assert!(
+        pause.reached(&mut action).await.is_none(),
+        "the action is held before its command"
+    );
     let stopped = h.client("revoke", json!({"sessionId":active["sessionId"],"reason":"user_stop","stopReport":{"reportId":id(),"computerId":"physical","connectionEpoch":"epoch","stopReportToken":start["stopReportToken"]}})).await.unwrap();
     assert_eq!(stopped, json!({"revoked":true,"reported":true}));
     assert_eq!(h.services.desktop.state(&h.agent), DesktopState::Inactive);
-    resume.notify_one();
+    pause.release();
     let error = action
         .await
         .unwrap()
