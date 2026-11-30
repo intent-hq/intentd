@@ -349,12 +349,10 @@ pub(crate) async fn machine_run_call(
             "only the remote agent can start a run on its machine",
         )),
         "status" => Ok(json!(runs.state(&place).ok_or_else(unknown)?)),
-        "output" => {
-            runs.state(&place).ok_or_else(unknown)?;
-            Ok(runs
-                .output_reply(&place, max_lines(&params))
-                .unwrap_or_default())
-        }
+        // One lookup, so a run removed between two reads is `unknown`, not `null`.
+        "output" => runs
+            .output_reply(&place, max_lines(&params))
+            .ok_or_else(unknown),
         "stop" => Ok(json!(runs.stop(&place).await?)),
         "restart" => {
             runs.state(&place).ok_or_else(unknown)?;
