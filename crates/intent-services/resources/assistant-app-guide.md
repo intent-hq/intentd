@@ -1652,7 +1652,7 @@ clear the selection.
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{HomeIntegrations,HomePullSummary,HomePullCode,HomeWorkspacePullBadge}.svelte; src/features/home/home-workspace-opening.ts; messages/en.json. -->
 
 In **Home → Workspaces**, PR badges update as Intent observes changes.
-**Queued** (purple hourglass) means the PR is in the merge queue, including while
+**Queued** (blue hourglass) means the PR is in the merge queue, including while
 queue checks are running. You do not need to open the workspace or hover over the
 PR to receive these updates. In chat, the icon on each **Monitoring PR** row uses
 the Home badge's icons for **Queued**, **Conflict**, **CI failed**, **Draft**, or
@@ -1869,8 +1869,9 @@ workspace's current status. Hover over it for an explanation:
 - **PR Mergeable** (pull request icon): a pull request is reported ready to merge.
 - **PR Queued** (hourglass): a pull request is in the merge queue; it has not merged yet.
 
-Colors follow the current theme: Open and Queued use its informational color;
-Mergeable uses its success color. Use the label and tooltip to identify the state.
+Colors follow the current theme: Open uses its informational color and Mergeable
+its success color; Queued uses a blue that stays distinct from merged purple. Use
+the label and tooltip to identify the state.
 
 Questions, review requests, failures, and blockers can take precedence over PR
 icons. **PR Mergeable** does not grant permission to merge: agents still need the
