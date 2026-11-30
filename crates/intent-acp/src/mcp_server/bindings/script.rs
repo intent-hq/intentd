@@ -55,9 +55,10 @@ pub(crate) const PRELUDE: &str = r"
         start: (scriptId) => host({ method: 'script.start', args: { scriptId } }),
         stop: (scriptId) => host({ method: 'script.stop', args: { scriptId } }),
         restart: (scriptId) => host({ method: 'script.restart', args: { scriptId } }),
-        output: (scriptId, maxLines) =>
-            host({ method: 'script.output', args: { scriptId, maxLines } }),
-        status: (scriptId) => host({ method: 'script.status', args: { scriptId } }),
+        output: (scriptId, maxLines, options) =>
+            host({ method: 'script.output', args: { scriptId, maxLines, ...(options || {}) } }),
+        status: (scriptId, options) =>
+            host({ method: 'script.status', args: { scriptId, ...(options || {}) } }),
         run: (scriptId, options) =>
             host({ method: 'script.run', args: { scriptId, ...(options || {}) } }),
     };
@@ -368,11 +369,64 @@ async fn output(
     args: &Value,
 ) -> Result<Value, String> {
     let script_id = req_str(args, "scriptId").map_err(|_| "scriptId is required".to_string())?;
+    if args.get("remoteAgentId").is_some() {
+        return api
+            .script_machine_run(ws.clone(), "output".into(), args.clone())
+            .await
+            .map(plain_text)
+            .map_err(map_err);
+    }
     let max_lines = opt_i64(args, "maxLines");
-    api.script_output(ws.clone(), script_id, max_lines, None, None)
+    let reply = api
+        .script_output(ws.clone(), script_id.clone(), max_lines, None, None)
         .await
         .map(plain_text)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    if reply.as_str() != Some(NO_OUTPUT) {
+        return Ok(reply);
+    }
+    Ok(machine_runs_pointer(api, ws, &script_id)
+        .await
+        .map_or(reply, Value::String))
+}
+
+/// The backend's reply for a script with no output in its own run log.
+const NO_OUTPUT: &str = "No output yet.";
+
+/// The empty reply when remote agents ran the script on their machines
+/// (intent-hq/intent#10372): whose runs exist, where, and how to read one.
+/// `None` without machine runs, or when the row cannot be read.
+async fn machine_runs_pointer(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    script_id: &str,
+) -> Option<String> {
+    let row = api
+        .script_get(ws.clone(), script_id.to_owned())
+        .await
+        .ok()?;
+    let runs: Vec<(&str, String)> = row
+        .get("machineRuns")?
+        .as_array()?
+        .iter()
+        .filter_map(|run| {
+            let agent = run["remoteAgentId"].as_str()?;
+            let node = run["nodeId"].as_str().unwrap_or("its machine");
+            let status = run["runtime"]["status"].as_str().unwrap_or("unknown");
+            let exit = run["runtime"]["exitCode"]
+                .as_i64()
+                .map(|code| format!(", exit code {code}"))
+                .unwrap_or_default();
+            Some((agent, format!("{agent} on {node} ({status}{exit})")))
+        })
+        .collect();
+    let (first, _) = runs.first()?;
+    let listed: Vec<&str> = runs.iter().map(|(_, line)| line.as_str()).collect();
+    Some(format!(
+        "No output yet on this backend. Remote agents ran this script on their machines: {}. \
+         Read one with ws.script.output(\"{script_id}\", maxLines, {{ remoteAgentId: \"{first}\" }}).",
+        listed.join("; ")
+    ))
 }
 
 /// Agents get plain text: scripts run with `FORCE_COLOR=1`, so their raw
@@ -395,6 +449,12 @@ async fn status(
     args: &Value,
 ) -> Result<Value, String> {
     let script_id = req_str(args, "scriptId").map_err(|_| "scriptId is required".to_string())?;
+    if args.get("remoteAgentId").is_some() {
+        return api
+            .script_machine_run(ws.clone(), "status".into(), args.clone())
+            .await
+            .map_err(map_err);
+    }
     api.script_status(ws.clone(), script_id)
         .await
         .map_err(map_err)
@@ -506,6 +566,125 @@ mod tests {
                 .unwrap(),
             serde_json::json!({ "exitCode": 0, "output": "✓ ok\nProgress 100%\n" })
         );
+    }
+
+    /// A script whose backend run log is empty, with `machine_runs` as its
+    /// row's `machineRuns`; records each `script_machine_run` call.
+    struct MachineRunsApi {
+        machine_runs: Value,
+        calls: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    impl MachineRunsApi {
+        fn new(machine_runs: Value) -> Arc<Self> {
+            Arc::new(Self {
+                machine_runs,
+                calls: std::sync::Mutex::default(),
+            })
+        }
+    }
+
+    impl WorkspaceApi for MachineRunsApi {
+        fn script_output(
+            &self,
+            _: WorkspaceId,
+            _: String,
+            _: Option<i64>,
+            _: Option<bool>,
+            _: Option<String>,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+            Box::pin(async { Ok(Value::String("No output yet.".to_string())) })
+        }
+
+        fn script_get(
+            &self,
+            _: WorkspaceId,
+            script_id: String,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+            let mut row = serde_json::json!({ "id": script_id, "name": "mac-setup" });
+            if !self.machine_runs.is_null() {
+                row["machineRuns"] = self.machine_runs.clone();
+            }
+            Box::pin(async move { Ok(row) })
+        }
+
+        fn script_machine_run(
+            &self,
+            _: WorkspaceId,
+            method: String,
+            params: Value,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+            self.calls.lock().unwrap().push((method.clone(), params));
+            Box::pin(async move {
+                Ok(match method.as_str() {
+                    "output" => Value::String(COLORED.to_string()),
+                    _ => serde_json::json!({ "status": "exited", "exitCode": 1 }),
+                })
+            })
+        }
+    }
+
+    /// intent-hq/intent#10372: a parent on the backend could not read its
+    /// remote sub-agent's script output. With `remoteAgentId`, output and
+    /// status read that agent's machine run, as the app's `script.*` do.
+    #[tokio::test]
+    async fn remote_agent_id_reads_that_agents_machine_run() {
+        let fake = MachineRunsApi::new(Value::Null);
+        let api: Arc<dyn WorkspaceApi> = fake.clone();
+        let ws = WorkspaceId::from("ws");
+        let args =
+            serde_json::json!({ "scriptId": "s", "maxLines": 50, "remoteAgentId": "agent-x" });
+        assert_eq!(
+            output(&api, &ws, &args).await.unwrap(),
+            serde_json::json!("✓ ok\nProgress 100%\n")
+        );
+        assert_eq!(
+            status(&api, &ws, &args).await.unwrap(),
+            serde_json::json!({ "status": "exited", "exitCode": 1 })
+        );
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("output".to_string(), args.clone()),
+                ("status".to_string(), args)
+            ]
+        );
+    }
+
+    /// The backend never ran the script, but remote agents did: the empty
+    /// reply says so and how to read their runs, instead of a bare
+    /// "No output yet." that reads as a script that printed nothing.
+    #[tokio::test]
+    async fn empty_output_points_at_the_scripts_machine_runs() {
+        let api: Arc<dyn WorkspaceApi> = MachineRunsApi::new(serde_json::json!([{
+            "remoteAgentId": "agent-x",
+            "nodeId": "mac-studio",
+            "runtime": { "status": "exited", "exitCode": 1, "restartCount": 0 },
+        }]));
+        let ws = WorkspaceId::from("ws");
+        let reply = output(&api, &ws, &serde_json::json!({ "scriptId": "s" }))
+            .await
+            .unwrap();
+        let text = reply.as_str().unwrap();
+        assert!(text.starts_with("No output yet on this backend."), "{text}");
+        assert!(text.contains("agent-x"), "{text}");
+        assert!(text.contains("mac-studio"), "{text}");
+        assert!(text.contains("exit code 1"), "{text}");
+        assert!(text.contains("{ remoteAgentId: \"agent-x\" }"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn empty_output_without_machine_runs_stays_no_output_yet() {
+        let api: Arc<dyn WorkspaceApi> = MachineRunsApi::new(Value::Null);
+        let reply = output(
+            &api,
+            &WorkspaceId::from("ws"),
+            &serde_json::json!({ "scriptId": "s" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, serde_json::json!("No output yet."));
     }
 
     /// `remoteAuthor` is set by the backend only: a local agent supplying
