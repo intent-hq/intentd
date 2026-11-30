@@ -12376,7 +12376,57 @@ async fn tool_call_tally_counts_each_call_once_at_first_terminal_status() {
         transcript.tool_tally.peek(),
         super::ToolCallTally {
             total: 3,
-            failed: 1
+            failed: 1,
+            ..Default::default()
+        }
+    );
+}
+
+/// Usage stats (§5.36, Code written card): the lines an agent's own edit
+/// tools change are read from the tool call's `diff` content, as
+/// claude-agent-acp sends it — a snippet diff at `tool_call`, then the
+/// post-tool hunks (with context) that replace it, possibly after the
+/// `completed` status. Each succeeded call counts its latest diff once; a
+/// failed call and a call still open at turn end count nothing.
+#[tokio::test]
+async fn tool_call_tally_counts_lines_from_edit_diffs() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("m1".to_string());
+    let diff = |old: Option<&str>, new: &str| json!([{ "type": "diff", "path": "/w/a.rs", "oldText": old, "newText": new }]);
+    let updates = [
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "edit", "title": "Edit a.rs",
+                "kind": "edit", "status": "pending", "content": diff(Some("a\nb"), "A\nB") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "edit",
+                "content": diff(Some("ctx\na\nb\nctx\na\nb"), "ctx\nA\nB\nctx\nA\nB") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed",
+                "content": diff(Some("ctx\na\nb\nctx\na\nb"), "ctx\nA\nB\nctx\nA\nB") }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "write", "title": "Write b.rs",
+                "kind": "edit", "status": "pending", "content": diff(None, "1\n2\n3") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "write", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "denied", "title": "Edit c.rs",
+                "kind": "edit", "status": "pending", "content": diff(Some("x"), "y\nz") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "denied", "status": "failed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "open", "title": "Edit d.rs",
+                "kind": "edit", "status": "pending", "content": diff(None, "q") }),
+    ];
+    for update in &updates {
+        services
+            .route_notification(
+                &tool_call_notification(update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    assert_eq!(
+        transcript.tool_tally.peek(),
+        super::ToolCallTally {
+            total: 3,
+            failed: 1,
+            lines_added: 4 + 3,
+            lines_deleted: 4,
         }
     );
 }

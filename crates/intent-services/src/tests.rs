@@ -28542,7 +28542,11 @@ mod usage_stats_recording {
         let (_t, svc, ws) = setup().await;
         let agent = AgentId(create_agent(&svc, &ws, Some("claude-opus-4-8")).await);
         let now = time::OffsetDateTime::now_utc();
-        let tally = |total, failed| crate::agent_session::ToolCallTally { total, failed };
+        let tally = |total, failed| crate::agent_session::ToolCallTally {
+            total,
+            failed,
+            ..Default::default()
+        };
         // Completed turn: run, run time and tools.
         svc.record_turn_usage_stats_with_tools(
             &agent,
@@ -28604,11 +28608,15 @@ mod usage_stats_recording {
             crate::agent_session::ToolCallTally {
                 total: 4,
                 failed: 2,
+                lines_added: 30,
+                lines_deleted: 7,
             },
         );
         svc.store_tasks.drain_finite().await;
         assert_eq!(sum_rows(&svc, |r| r.tool_calls).await, 4);
         assert_eq!(sum_rows(&svc, |r| r.tool_calls_failed).await, 2);
+        assert_eq!(sum_rows(&svc, |r| r.lines_added).await, 30);
+        assert_eq!(sum_rows(&svc, |r| r.lines_deleted).await, 7);
         assert_eq!(sum_rows(&svc, |r| r.runs).await, 0);
         assert_eq!(sum_rows(&svc, |r| r.total_run_ms).await, 0);
         let after = svc.store().list_usage_stats_hourly().await.expect("list");
@@ -28639,6 +28647,7 @@ mod usage_stats_recording {
             crate::agent_session::ToolCallTally {
                 total: 1,
                 failed: 1,
+                ..Default::default()
             },
         )
         .await;

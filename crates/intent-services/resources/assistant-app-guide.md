@@ -439,7 +439,8 @@ Agent Team and Activity Streak; Tokens by Month and Activity Streak are hidden i
 Hover a card and choose **PNG** to save it as a 1080×1920 image.
 
 Stats count agent work on this machine's daemon across all workspaces. Code Written counts
-only lines agents changed. Tool calls, sub-agents and agent-hours start counting when the
+only lines agents changed with their edit tools; older daemons missed most edits, so earlier
+periods can read low. Tool calls, sub-agents and agent-hours start counting when the
 upgraded daemon first runs, with no backfill, so earlier periods show "Tracked since" and
 may read low. Agent-hours add up parallel agents, so they can exceed clock time. Older app
 versions show only the first five cards; with an older daemon, Tool Calls, Agent Team and

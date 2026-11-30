@@ -509,6 +509,11 @@ struct Transcript {
     /// `toolCallId`s that already reached a terminal status this turn, so
     /// the usage-stats tally (§5.36 `toolCalls`) counts each call once.
     terminal_tool_calls: HashSet<String>,
+    /// Latest `diff` line counts per `toolCallId` (§5.36 `linesAdded`).
+    edit_lines: HashMap<String, session::EditLines>,
+    /// `toolCallId`s whose first terminal status was `completed`: only
+    /// their edits count as lines written.
+    succeeded_tool_calls: HashSet<String>,
     /// This turn's terminal tool-call tally, shared with the live-turn slot
     /// and claimed once into the usage-stats bucket (§5.36).
     pub(crate) tool_tally: ToolTallyCell,
@@ -516,16 +521,21 @@ struct Transcript {
 
 /// Tool calls that reached a terminal status in one turn (§5.36): `total`
 /// counts each call id once, at its first `completed` or `error`; `failed`
-/// is the subset whose first terminal status was `error`.
+/// is the subset whose first terminal status was `error`. `lines_added` /
+/// `lines_deleted` sum the latest `diff` content of the calls that
+/// completed: agents edit files with their own tools, so these diffs are
+/// the record of the code they wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ToolCallTally {
     pub(crate) total: u64,
     pub(crate) failed: u64,
+    pub(crate) lines_added: u64,
+    pub(crate) lines_deleted: u64,
 }
 
 impl ToolCallTally {
     pub(crate) fn is_zero(self) -> bool {
-        self.total == 0
+        self.total == 0 && self.lines_added == 0 && self.lines_deleted == 0
     }
 }
 
@@ -547,6 +557,16 @@ impl ToolTallyCell {
                 if failed {
                     state.0.failed += 1;
                 }
+            }
+        }
+    }
+
+    /// Replace the turn's edit line totals; ignored once claimed.
+    fn set_lines(&self, lines: session::EditLines) {
+        if let Ok(mut state) = self.0.lock() {
+            if !state.1 {
+                state.0.lines_added = lines.added;
+                state.0.lines_deleted = lines.deleted;
             }
         }
     }
@@ -612,6 +632,8 @@ impl Transcript {
             media_refs_seen: 0,
             provider_output_seen: false,
             terminal_tool_calls: HashSet::new(),
+            edit_lines: HashMap::new(),
+            succeeded_tool_calls: HashSet::new(),
             tool_tally: ToolTallyCell::default(),
         }
     }
@@ -909,9 +931,20 @@ impl Transcript {
             // `completed`, never counts again.
             if self.terminal_tool_calls.insert(tc.tool_call_id.clone()) {
                 self.tool_tally.add(tc.status == "error");
+                if tc.status == "completed" {
+                    self.succeeded_tool_calls.insert(tc.tool_call_id.clone());
+                }
             }
         } else {
             self.open_tool_calls.insert(tc.tool_call_id.clone());
+        }
+        if let Some(lines) = tc.edit_lines {
+            self.edit_lines.insert(tc.tool_call_id.clone(), lines);
+        }
+        if (completed || tc.edit_lines.is_some())
+            && self.succeeded_tool_calls.contains(&tc.tool_call_id)
+        {
+            self.tool_tally.set_lines(self.succeeded_edit_lines());
         }
         if completed {
             if let Some(output) = &tc.output {
@@ -1020,6 +1053,18 @@ impl Transcript {
     fn tool_name_for(&self, tool_call_id: &str) -> Option<&str> {
         let &i = self.tool_use_index.get(tool_call_id)?;
         self.blocks[i].get("name").and_then(Value::as_str)
+    }
+
+    /// Sum of the latest edit line counts of the calls that completed.
+    fn succeeded_edit_lines(&self) -> session::EditLines {
+        let mut sum = session::EditLines::default();
+        for id in &self.succeeded_tool_calls {
+            if let Some(lines) = self.edit_lines.get(id) {
+                sum.added += lines.added;
+                sum.deleted += lines.deleted;
+            }
+        }
+        sum
     }
 
     /// The input the §7.1 registry claim's input-shape gate may inspect for
@@ -6624,6 +6669,8 @@ impl Services {
             total_run_ms: run_ms,
             tool_calls: tools.total,
             tool_calls_failed: tools.failed,
+            lines_added: tools.lines_added,
+            lines_deleted: tools.lines_deleted,
             ..Default::default()
         };
         self.ensure_usage_activity_tracked_since().await;

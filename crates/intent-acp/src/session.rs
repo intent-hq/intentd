@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol::schema::v1::{
     CancelNotification, LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse,
     ResumeSessionRequest, ResumeSessionResponse, SessionId, SessionNotification, ToolCall,
-    ToolCallStatus, ToolCallUpdate, ToolKind,
+    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use serde_json::Value;
 
@@ -646,6 +646,56 @@ pub struct MappedToolCall {
     /// tool keeps the status it already has: the marker must never reopen a
     /// completed or failed tool as `started`.
     pub keeps_status: bool,
+    /// Lines changed by the `diff` items in this update's `content`; `None`
+    /// when the update carried no diff. A later diff replaces an earlier one
+    /// for the same call (§5.36 `linesAdded` / `linesDeleted`).
+    pub edit_lines: Option<EditLines>,
+}
+
+/// Lines added and deleted across one tool call's ACP `diff` content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EditLines {
+    pub added: u64,
+    pub deleted: u64,
+}
+
+/// Bounds the line diff of one huge rewrite; past it the counts may be
+/// a little high but stay bounded by the old and new line totals.
+const EDIT_LINES_DIFF_BUDGET: Duration = Duration::from_millis(50);
+
+/// Count the lines the `diff` items of a tool call's `content` change.
+/// Lines shared by the old and new text (hunk context) do not count; a
+/// missing `oldText` is a created file. `None` when no item is a diff.
+fn edit_lines(content: &[ToolCallContent]) -> Option<EditLines> {
+    let mut total: Option<EditLines> = None;
+    for item in content {
+        let ToolCallContent::Diff(diff) = item else {
+            continue;
+        };
+        let old: Vec<&str> = diff
+            .old_text
+            .as_deref()
+            .map_or_else(Vec::new, |t| t.lines().collect());
+        let new: Vec<&str> = diff.new_text.lines().collect();
+        let deadline = Instant::now().checked_add(EDIT_LINES_DIFF_BUDGET);
+        let sum = total.get_or_insert_with(EditLines::default);
+        for op in
+            similar::capture_diff_slices_deadline(similar::Algorithm::Myers, &old, &new, deadline)
+        {
+            match op {
+                similar::DiffOp::Equal { .. } => {}
+                similar::DiffOp::Delete { old_len, .. } => sum.deleted += old_len as u64,
+                similar::DiffOp::Insert { new_len, .. } => sum.added += new_len as u64,
+                similar::DiffOp::Replace {
+                    old_len, new_len, ..
+                } => {
+                    sum.deleted += old_len as u64;
+                    sum.added += new_len as u64;
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Map a `session/update` to a [`MappedUpdate`], or `None` when the variant has
@@ -962,6 +1012,7 @@ fn map_tool_call(tool_call: &ToolCall) -> MappedToolCall {
         output: tool_call.raw_output.clone(),
         status: tool_status_word(tool_call.status),
         keeps_status: false,
+        edit_lines: edit_lines(&tool_call.content),
         tool_name,
         name_authoritative,
         title,
@@ -986,6 +1037,7 @@ fn map_tool_call_update(update: &ToolCallUpdate) -> MappedToolCall {
         tool_call_id: update.tool_call_id.0.to_string(),
         input,
         output: fields.raw_output.clone(),
+        edit_lines: fields.content.as_deref().and_then(edit_lines),
         tool_name,
         name_authoritative,
         title,

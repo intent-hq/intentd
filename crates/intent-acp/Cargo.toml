@@ -31,6 +31,8 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
+# Line counts of agent edit-tool diffs for usage stats (§5.36).
+similar = { version = "3.1.1", default-features = false, features = ["std"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
