@@ -5240,16 +5240,21 @@ async fn app_agents_send_delivers_despite_target_pending_questions() {
         "real question row must set the marker"
     );
 
-    let result = svc
-        .app_agents_send_op(
+    // Bound as the chief agent, as the MCP binding runs it.
+    let result = intent_core::with_caller(
+        intent_core::Caller::Agent {
+            agent_id: chief.clone(),
+        },
+        svc.app_agents_send_op(
             chief_ws.clone(),
             chief.clone(),
             target.clone(),
             "Not parked behind the questions".into(),
             Some("normal".into()),
-        )
-        .await
-        .expect("Chief send");
+        ),
+    )
+    .await
+    .expect("Chief send");
     assert_eq!(result["queued"], false, "{result}");
     assert!(result.get("heldForQuestions").is_none(), "{result}");
     assert!(

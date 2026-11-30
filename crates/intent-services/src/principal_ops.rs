@@ -484,7 +484,8 @@ impl Services {
     /// - nobody: no person stamp and no agent fields (supplied ones are
     ///   stripped, so the message cannot pose as an agent).
     ///
-    /// Inside [`with_composed_sender`] the supplied sender is kept, minus any
+    /// Inside [`with_composed_sender`], an agent's send whose supplied
+    /// `fromAgentId` is that agent keeps its supplied sender, minus any
     /// person stamp.
     pub(crate) async fn attribute_turn_sender(
         &self,
@@ -500,14 +501,30 @@ impl Services {
                 Ok(strip_principal_attribution(metadata))
             }
         };
-        if COMPOSED_SENDER.try_with(|()| ()).is_ok() {
-            return Ok(strip_principal_attribution(metadata));
+        // Only the composing agent's own send keeps its supplied sender.
+        if let TurnSenderKind::Agent(agent_id) = &sender.kind {
+            let supplied = metadata
+                .as_ref()
+                .and_then(|m| m.get("fromAgentId"))
+                .and_then(Value::as_str);
+            if COMPOSED_SENDER.try_with(|()| ()).is_ok() && supplied == Some(agent_id.as_str()) {
+                return Ok(strip_principal_attribution(metadata));
+            }
         }
         match (&sender.kind, text) {
             (TurnSenderKind::Person, TurnText::Derived) => stamp_principal_attribution(metadata),
             (TurnSenderKind::Nobody, _) => {
                 let mut metadata = sanitize(metadata)?;
                 if let Some(Value::Object(obj)) = metadata.as_mut() {
+                    let contributions = obj
+                        .get_mut(crate::agent_ops::MERGED_MESSAGE_METADATA_KEY)
+                        .and_then(Value::as_array_mut);
+                    for entry in contributions.into_iter().flatten() {
+                        if let Value::Object(contribution) = entry {
+                            contribution.remove("fromAgentId");
+                            contribution.remove("fromAgentName");
+                        }
+                    }
                     obj.remove("fromAgentId");
                     obj.remove("fromAgentName");
                 }
