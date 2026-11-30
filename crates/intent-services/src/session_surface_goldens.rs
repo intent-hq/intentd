@@ -174,11 +174,14 @@ fn check_table(
         .filter(|row| actual.iter().all(|r| r.0 != row.0))
         .map(|row| row.0)
         .collect();
-    Some(if changed.is_empty() && stale.is_empty() {
+    let what = if changed.is_empty() && stale.is_empty() {
         "rows out of provider order, or duplicated".to_owned()
     } else {
         format!("changed rows {changed:?}, stale rows {stale:?}")
-    })
+    };
+    // The measured table, so a deliberate change can be pasted from a CI
+    // log without a local test run.
+    Some(format!("{what}; measured {name} table:\n{body}\n"))
 }
 
 fn sha256_hex(text: &str) -> String {
