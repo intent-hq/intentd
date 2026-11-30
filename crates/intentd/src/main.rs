@@ -6023,6 +6023,12 @@ impl IdleUpdateState {
         local + self.remote_work().turns
     }
 
+    /// The local turns' idle start (`AgentManager::idle_since`), or `None`
+    /// while a remote turn runs.
+    fn turns_idle_since(&self, local: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        local.filter(|_| self.busy_turns(0) == 0)
+    }
+
     fn remote_work(&self) -> executor::RemoteWork {
         let work = (self.remote_work)();
         if work.turns > 0 || work.scripts > 0 {
@@ -6350,9 +6356,8 @@ fn spawn_idle_update_requester(
             ticker.tick().await;
             let now = std::time::Instant::now();
             let mut timing = state.timing();
-            let turns_idle_since = manager.idle_since().filter(|_| state.busy_turns(0) == 0);
             timing.idle_since = combined_idle_since(
-                turns_idle_since,
+                state.turns_idle_since(manager.idle_since()),
                 scripts_idle_since(state.command_scripts(), state.boot_at),
             );
             let policy = IdleUpdatePolicy::from_settings(
@@ -9832,6 +9837,11 @@ for line in sys.stdin:
         };
         let seen = std::time::Instant::now();
         assert_eq!(state.busy_turns(3), 4, "remote turns add to local ones");
+        assert_eq!(
+            state.turns_idle_since(Some(state.boot_at)),
+            None,
+            "a remote turn holds the requester"
+        );
         assert_eq!(state.command_scripts().in_flight, 2);
         assert_eq!(state.status(true, true, 0).running_scripts, 2);
         assert_eq!(
@@ -9842,6 +9852,10 @@ for line in sys.stdin:
         *remote.lock().unwrap() = executor::RemoteWork::default();
         let after = state.command_scripts();
         assert_eq!(after.in_flight, 0);
+        assert_eq!(
+            state.turns_idle_since(Some(state.boot_at)),
+            Some(state.boot_at)
+        );
         assert!(
             after.last_settled_at.is_some_and(|at| at >= seen),
             "the grace restarts from the last remote work seen: {after:?}"

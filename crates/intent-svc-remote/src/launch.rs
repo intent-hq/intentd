@@ -1491,6 +1491,9 @@ impl RemoteLaunchPort for RemoteLaunch {
                 .as_deref()
                 .is_some_and(|last| last != record.node_id)
                 .then(|| Box::new(MachineName(status.node_name.clone())));
+            // Read before the disk-resume mark is taken: a dial that fails
+            // here leaves the mark for the spawn's retry.
+            let protocol = link_protocol(&node).await?;
             // A machine that keeps only its disk started again since this
             // agent last ran there (a Northflank resume or restart).
             // Taken on every launch, so a mark never outlives the machine.
@@ -1525,7 +1528,7 @@ impl RemoteLaunchPort for RemoteLaunch {
             // the first prompt. The machine loads a recorded session only
             // after a disk resume, so `load` rides only then: the frame
             // carries one copy of the prompt otherwise.
-            let session_meta = if link_protocol(&node).await? >= SESSION_META_PROTOCOL {
+            let session_meta = if protocol >= SESSION_META_PROTOCOL {
                 svc.remote_session_meta(agent_id).await.map(|mut meta| {
                     if !resumed_from_disk {
                         meta.load = None;

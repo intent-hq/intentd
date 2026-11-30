@@ -102,6 +102,9 @@ type Key = (CheckoutOwner, String, String);
 struct Process {
     pty_id: PtyId,
     generation: NodeCounter,
+    /// A command run counts as work for the idle update; a service never
+    /// does, as locally.
+    mode: intent_core::ScriptMode,
     /// Turns true once its reaper has seen the process exit and recorded
     /// it, however the kill was started (`scriptStop`, the binding's end or
     /// the agent's stop). A closed channel counts as exited.
@@ -292,6 +295,7 @@ impl ScriptProcesses {
             Process {
                 pty_id,
                 generation,
+                mode: command.mode,
                 reaped,
             },
         );
@@ -459,10 +463,14 @@ impl ScriptProcesses {
         Self::wait_reaped(waits).await;
     }
 
-    /// How many processes are recorded as running (each until its reaper
-    /// has recorded its exit): the idle update counts them as work.
-    pub(super) fn running_count(&self) -> usize {
-        lock(&self.running).len()
+    /// How many command runs are recorded as running (each until its
+    /// reaper has recorded its exit): the idle update counts them as work.
+    /// Service runs never count, as local ones do not.
+    pub(super) fn commands_running(&self) -> usize {
+        lock(&self.running)
+            .values()
+            .filter(|process| process.mode == intent_core::ScriptMode::Command)
+            .count()
     }
 
     /// Whether `process` is still recorded as running (until its reaper

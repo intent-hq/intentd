@@ -25888,8 +25888,8 @@ mod retry_tests {
     }
 
     /// intent-hq/intent#10372: a remote agent's respawn failed on one dial
-    /// while its machine's link was down for 50 s, though the connector bound
-    /// again 9 s later. The next attempt dials again, so it is retried.
+    /// during a 50 s link outage; the connector bound again 9 s after that
+    /// failure. The next attempt dials again, so it is retried.
     #[test]
     fn unreachable_remote_machine_is_retryable() {
         let err = Error::remote_machine(

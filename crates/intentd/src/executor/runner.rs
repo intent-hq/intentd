@@ -1467,7 +1467,7 @@ impl Runner {
         ids
     }
 
-    /// This backend's work here now: turns running and machine script
+    /// This backend's work here now: turns running and machine command
     /// runs (its agents' and its homes').
     pub(super) fn work(&self) -> super::RemoteWork {
         let turns = lock(&self.inner.state)
@@ -1477,7 +1477,7 @@ impl Runner {
             .count();
         super::RemoteWork {
             turns,
-            scripts: self.inner.scripts.running_count(),
+            scripts: self.inner.scripts.commands_running(),
         }
     }
 

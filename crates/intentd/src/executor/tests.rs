@@ -2033,10 +2033,22 @@ async fn a_remote_turn_in_flight_counts_as_work() {
     node.stop().await;
 }
 
-/// A remote agent's machine script run counts as work until it exits
-/// (intent-hq/intent#10372: the node's update killed `./scripts/setup.sh`).
+/// A remote command run counts as work until it exits (intent-hq/intent#10372:
+/// the node's update killed `./scripts/setup.sh`); a service run never does,
+/// as a local service never holds the idle update.
 #[tokio::test]
 async fn a_remote_script_run_counts_as_work() {
+    assert_remote_script_work(intent_core::ScriptMode::Command, 1).await;
+}
+
+#[tokio::test]
+async fn a_remote_service_run_is_not_work() {
+    assert_remote_script_work(intent_core::ScriptMode::Service, 0).await;
+}
+
+/// Start a `sleep 60` machine run in `mode`, check `work().scripts` is
+/// `counted` while it runs, then stop it and check it is zero.
+async fn assert_remote_script_work(mode: intent_core::ScriptMode, counted: usize) {
     use intent_core::node_link::{ScriptProcessRef, ScriptStartCommand};
     let dir = tempfile::tempdir().unwrap();
     let node = Running::start(dir.path(), 2).await;
@@ -2061,7 +2073,7 @@ async fn a_remote_script_run_counts_as_work() {
             script_id: "s1".into(),
             spawn_id: "spawn-1".into(),
             command: "sleep 60".into(),
-            mode: intent_core::ScriptMode::Command,
+            mode,
             cwd: None,
             env: vec![],
         }))
@@ -2075,7 +2087,14 @@ async fn a_remote_script_run_counts_as_work() {
             None => panic!("the link closed"),
         }
     }
-    work_reaches(&node.service, |work| work.scripts == 1 && work.turns == 0).await;
+    // Recorded before `scriptStarted` is sent, so this is the running count.
+    assert_eq!(
+        node.service.work(),
+        crate::executor::RemoteWork {
+            turns: 0,
+            scripts: counted
+        }
+    );
     dialed
         .link
         .send(&LinkFrame::ScriptStop(ScriptProcessRef {

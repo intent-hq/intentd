@@ -931,7 +931,8 @@ impl ExecutorLiveness for ExecutorService {
 pub(crate) struct RemoteWork {
     /// Remote agents' turns running.
     pub(crate) turns: usize,
-    /// Machine script runs: remote agents' and their workspace homes'.
+    /// Machine command runs (never services): remote agents' and their
+    /// workspace homes'.
     pub(crate) scripts: usize,
 }
 
