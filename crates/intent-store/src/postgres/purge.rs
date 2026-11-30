@@ -362,7 +362,8 @@ pub mod probe {
     use intent_core::{Error, Result};
     use std::collections::HashMap;
     use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-    use tokio::sync::Notify;
+
+    use intentd_test_support::PausePoint;
 
     /// What one tenant's purges do differently, and what they did.
     #[derive(Default)]
@@ -371,9 +372,9 @@ pub mod probe {
         pub batch_rows: Option<i64>,
         /// Each non-empty batch's table and rows deleted, in order.
         pub batches: Mutex<Vec<(String, u64)>>,
-        /// After the first non-empty batch commits, notify `.0` and wait
-        /// for `.1`. Taken by the first batch.
-        pub pause_after_first_batch: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+        /// After the first non-empty batch commits, pause here until the
+        /// test releases it. Taken by the first batch.
+        pub pause_after_first_batch: Mutex<Option<Arc<PausePoint>>>,
         /// Fail the purge, as a crash would stop it, after this many
         /// non-empty batches.
         pub fail_after_batches: Option<usize>,
@@ -437,9 +438,8 @@ pub mod probe {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some((entered, release)) = pause {
-            entered.notify_one();
-            release.notified().await;
+        if let Some(pause) = pause {
+            pause.pause().await;
         }
         if probe.fail_after_batches.is_some_and(|n| done >= n) {
             return Err(Error::Internal("delete probe: purge stopped".into()));

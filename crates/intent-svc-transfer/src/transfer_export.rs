@@ -65,11 +65,9 @@ pub(crate) const EXPORT_MAX_CHUNK_BYTES: usize =
 /// there.
 pub(crate) type ExportBuildFailpoint = std::sync::Arc<dyn Fn(&str) -> Option<Error> + Send + Sync>;
 
+/// Test seam: holds an export start after its private-monitor preflight.
 #[cfg(test)]
-pub(crate) type MonitorExportBarrier = (
-    std::sync::Arc<tokio::sync::Notify>,
-    std::sync::Arc<tokio::sync::Notify>,
-);
+pub(crate) type MonitorExportBarrier = std::sync::Arc<intentd_test_support::PausePoint>;
 
 fn private_discussion_export_error() -> Error {
     Error::Unsupported(
@@ -296,9 +294,8 @@ impl TransferExportExt for Services {
                 .lock()
                 .unwrap()
                 .take();
-            if let Some((entered, release)) = barrier {
-                entered.notify_one();
-                release.notified().await;
+            if let Some(pause) = barrier {
+                pause.pause().await;
             }
         }
         let export_id = format!("export-{}", uuid::Uuid::new_v4());
@@ -1323,25 +1320,34 @@ mod tests {
         let svc = svc.with_event_bus(bus.clone());
         let id = WorkspaceId::new();
         seed_workspace(&svc, &assets, &workspaces.join("checkout"), &id).await;
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let pause = intentd_test_support::PausePoint::new("export monitor preflight");
         *svc.transfer_state()
             .test_export_monitor_preflight
             .lock()
-            .unwrap() = Some((entered.clone(), release.clone()));
+            .unwrap() = Some(pause.clone());
         let mut failed_events = bus.subscribe(intent_services::feature_api::SubscriptionFilter {
             event_types: vec![WORKSPACE_TRANSFER_FAILED.to_string()],
             workspace_id: Some(id.0.clone()),
             ..Default::default()
         });
         let exporting = svc.clone();
-        let start = tokio::spawn(async move { exporting.workspace_export_start_op(id).await });
-        entered.notified().await;
+        let mut start = tokio::spawn(async move { exporting.workspace_export_start_op(id).await });
+        assert!(
+            pause.reached(&mut start).await.is_none(),
+            "the export is held after its monitor preflight"
+        );
         sqlx::query("INSERT INTO agent_message(id,agent_id,seq,role,content,metadata,created_at) VALUES ('private-race','agent-exp',0,'user','[]',?,?)")
             .bind(r#"{"type":"pr_monitor_wake","resource":{}}"#).bind(now_iso())
             .execute(svc.store().write_pool()).await.unwrap();
-        release.notify_one();
-        let started = start.await.unwrap().unwrap();
+        pause.release();
+        let started = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+            start,
+        )
+        .await
+        .expect("the released export start finishes")
+        .unwrap()
+        .unwrap();
         let export_id = started["exportId"].as_str().unwrap();
         assert!(
             !wait_ready(&svc, export_id).await,
@@ -1438,12 +1444,11 @@ mod tests {
         let svc = svc.with_event_bus(bus.clone());
         let id = WorkspaceId::new();
         seed_workspace(&svc, &assets, &workspaces.join("checkout"), &id).await;
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let pause = intentd_test_support::PausePoint::new("export monitor preflight");
         *svc.transfer_state()
             .test_export_monitor_preflight
             .lock()
-            .unwrap() = Some((entered.clone(), release.clone()));
+            .unwrap() = Some(pause.clone());
         let mut failed_events = bus.subscribe(intent_services::feature_api::SubscriptionFilter {
             event_types: vec![WORKSPACE_TRANSFER_FAILED.to_string()],
             workspace_id: Some(id.0.clone()),
@@ -1451,12 +1456,22 @@ mod tests {
         });
         let id_for_insert = id.clone();
         let exporting = svc.clone();
-        let start = tokio::spawn(async move { exporting.workspace_export_start_op(id).await });
-        entered.notified().await;
+        let mut start = tokio::spawn(async move { exporting.workspace_export_start_op(id).await });
+        assert!(
+            pause.reached(&mut start).await.is_none(),
+            "the export is held after its monitor preflight"
+        );
         sqlx::query("INSERT INTO discussion_conversation(id,workspace_id,kind,participants_json,created_at) VALUES('private-race',?,'direct','[]',?)")
             .bind(&id_for_insert.0).bind(now_iso()).execute(svc.store().write_pool()).await.unwrap();
-        release.notify_one();
-        let started = start.await.unwrap().unwrap();
+        pause.release();
+        let started = tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+            start,
+        )
+        .await
+        .expect("the released export start finishes")
+        .unwrap()
+        .unwrap();
         let export_id = started["exportId"].as_str().unwrap();
         assert!(
             !wait_ready(&svc, export_id).await,
