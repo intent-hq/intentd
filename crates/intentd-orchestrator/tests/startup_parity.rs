@@ -417,8 +417,8 @@ const STEPS: &[(&str, Step)] = &[
     ("RpcLimiter::new", Wired("RpcLimiter::new")),
     ("AsyncTokenStore::new", Wired("AsyncTokenStore::new")),
     ("WsApiServer::new_startup", Wired("WsApiServer::new_with_reverse")),
-    ("local.serve", Wired("serve_uds_with_connections")),
-    ("intent_transport::listener::StartupLocalListener::bind", Wired("serve_uds_with_connections")),
+    ("local.serve", Wired("serve_bound_uds_with_connections")),
+    ("intent_transport::listener::StartupLocalListener::bind", Wired("bind_uds")),
     ("server.start", Wired("ws.start")),
     ("tenant_background.stop_loops", Wired("adopt_task")),
     // Replaced: the GitLab pair's handle goes to the tenant's encrypted

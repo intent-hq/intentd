@@ -382,6 +382,30 @@ async fn a_socket_that_cannot_bind_fails_the_start() {
     assert!(error.contains("local socket"), "{error}");
 }
 
+/// The local socket accepts a connection as soon as the start returns: the
+/// start does not announce a socket that is bound but not yet listening.
+/// Repeated, since the gap it guards was a race between two threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_local_socket_accepts_as_soon_as_the_start_returns() {
+    for attempt in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let (services, bus, reverse) = sqlite_tenant(dir.path()).await;
+        let listeners = start_client_listeners(
+            &config(dir.path(), true),
+            &services,
+            &bus,
+            reverse,
+            &ClientConnections::default(),
+        )
+        .await
+        .unwrap();
+        if let Err(error) = tokio::net::UnixStream::connect(listeners.socket_path()).await {
+            panic!("attempt {attempt}: the local socket refused a connection: {error}");
+        }
+        listeners.stop().await;
+    }
+}
+
 #[cfg(feature = "postgres")]
 mod postgres {
     use intent_store::postgres::{self, PgPool};

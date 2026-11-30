@@ -60,9 +60,6 @@ pub const PUBLIC_HOSTS_ENV: &str = "INTENTD_ORCHESTRATOR_PUBLIC_HOSTS";
 /// The default WSS port: next to `intentd`'s 5181, so both run on one host.
 pub const DEFAULT_WS_PORT: u16 = 5191;
 
-/// How long the local socket may take to bind.
-const SOCKET_BIND_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Where and how the client listeners listen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenConfig {
@@ -748,16 +745,25 @@ pub async fn start_client_listeners_with_public_hosts(
     let _ = port_slot.set(ws_port);
 
     let socket_path = config.socket_path.clone();
-    // A stale socket file would pass the bind wait below; the listener
-    // removes it before binding anyway, as `intentd` does.
-    let _ = std::fs::remove_file(&socket_path);
+    // Bound before the serve loop is spawned, so a client that connects as
+    // soon as this returns is accepted, never refused between `bind(2)` and
+    // `listen(2)`.
+    let listener = match intent_transport::bind_uds(&socket_path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            ws.stop().await;
+            let _ = reverse.shutdown_publisher().await;
+            return Err(format!("local socket {}: {error}", socket_path.display()));
+        }
+    };
     let (stop_socket, socket_stopped) = tokio::sync::oneshot::channel::<()>();
-    let mut socket = tokio::spawn({
+    let socket = tokio::spawn({
         let socket_path = socket_path.clone();
         let bus = bus.clone();
         let reverse_for_socket = reverse.clone();
         async move {
-            intent_transport::serve_uds_with_connections(
+            intent_transport::serve_bound_uds_with_connections(
+                listener,
                 api,
                 bus,
                 &socket_path,
@@ -773,11 +779,6 @@ pub async fn start_client_listeners_with_public_hosts(
             .await
         }
     });
-    if let Err(error) = wait_for_socket(&socket_path, &mut socket).await {
-        ws.stop().await;
-        let _ = reverse.shutdown_publisher().await;
-        return Err(error);
-    }
     tracing::info!(
         ws_port,
         socket = %socket_path.display(),
@@ -835,30 +836,6 @@ fn attach_tenant_surfaces(
         )
         .with_reverse_registry(reverse.clone()),
     ));
-}
-
-/// Wait until the local socket is bound, or fail with why it is not.
-async fn wait_for_socket(
-    path: &Path,
-    socket: &mut tokio::task::JoinHandle<std::io::Result<()>>,
-) -> Result<(), String> {
-    let bound = async {
-        while !path.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    };
-    tokio::select! {
-        () = bound => Ok(()),
-        ended = &mut *socket => Err(match ended {
-            Ok(Ok(())) => format!("local socket {} stopped at once", path.display()),
-            Ok(Err(e)) => format!("local socket {}: {e}", path.display()),
-            Err(e) => format!("local socket {}: {e}", path.display()),
-        }),
-        () = tokio::time::sleep(SOCKET_BIND_BUDGET) => {
-            socket.abort();
-            Err(format!("local socket {} did not bind", path.display()))
-        }
-    }
 }
 
 #[cfg(test)]
