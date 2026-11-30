@@ -200,6 +200,10 @@ pub(crate) struct AcpAdapterCommand {
     /// npx-run adapters get the longer cold-install timeout budget and start
     /// in a neutral [`NpxLaunchDir`] rather than `cwd`.
     via_npx: bool,
+    /// A resolved binary whose cold start downloads its runtime (DeepSeek
+    /// Harness) gets the same extended budget as an npx cold install, so a
+    /// first `models.list` does not time out mid-download.
+    cold_start: bool,
     /// Parent of the per-launch [`NpxLaunchDir`]; `None` is the OS temp dir.
     npx_launch_root: Option<PathBuf>,
     /// Test-only widening of the `initialize` / `session/new` budgets (see
@@ -443,6 +447,7 @@ impl AcpAdapterCommand {
             envs_removed: Vec::new(),
             cwd: None,
             via_npx: true,
+            cold_start: false,
             npx_launch_root: None,
             #[cfg(test)]
             setup_budget: None,
@@ -461,6 +466,7 @@ impl AcpAdapterCommand {
             envs_removed: Vec::new(),
             cwd: None,
             via_npx: false,
+            cold_start: false,
             npx_launch_root: None,
             #[cfg(test)]
             setup_budget: None,
@@ -471,6 +477,15 @@ impl AcpAdapterCommand {
     #[cfg(all(test, unix))]
     pub(crate) fn npx_launch_root(mut self, root: PathBuf) -> Self {
         self.npx_launch_root = Some(root);
+        self
+    }
+
+    /// Widen the setup budget to the npx cold-install budget for a resolved
+    /// binary whose first run downloads its runtime before the ACP server can
+    /// answer (DeepSeek Harness). Only the budget changes: an installed CLI
+    /// still runs directly, never through npx.
+    pub(crate) fn cold_start(mut self) -> Self {
+        self.cold_start = true;
         self
     }
 
@@ -561,9 +576,16 @@ impl AcpAdapterCommand {
         &self.envs_removed
     }
 
+    /// Whether this launch uses the extended cold-install budget: an npx run
+    /// (whose first invocation downloads the package) or a resolved binary
+    /// marked [`Self::cold_start`] (whose first run downloads its runtime).
+    fn extended_setup_budget(&self) -> bool {
+        self.via_npx || self.cold_start
+    }
+
     /// Per-request `initialize` budget for this launch.
     pub(crate) fn initialize_timeout(&self) -> Duration {
-        let base = if self.via_npx {
+        let base = if self.extended_setup_budget() {
             NPX_INITIALIZE_TIMEOUT
         } else {
             INITIALIZE_TIMEOUT
@@ -573,7 +595,7 @@ impl AcpAdapterCommand {
 
     /// Per-request `session/new` budget for this launch.
     pub(crate) fn session_new_timeout(&self) -> Duration {
-        let base = if self.via_npx {
+        let base = if self.extended_setup_budget() {
             NPX_SESSION_NEW_TIMEOUT
         } else {
             SESSION_NEW_TIMEOUT
@@ -585,7 +607,7 @@ impl AcpAdapterCommand {
     /// launch. The one-shot runner bounds its `session/prompt` phase
     /// separately with the caller's timeout.
     pub(crate) fn setup_timeout(&self) -> Duration {
-        let base = if self.via_npx {
+        let base = if self.extended_setup_budget() {
             NPX_OVERALL_TIMEOUT
         } else {
             OVERALL_TIMEOUT
@@ -1223,6 +1245,31 @@ mod setup_budget_tests {
                 Duration::from_secs(45),
                 Duration::from_secs(20),
                 Duration::from_secs(70)
+            ]
+        );
+    }
+
+    /// A resolved binary whose cold start downloads its runtime keeps the
+    /// extended budget so a first `models.list` is not cut short mid-download,
+    /// while a plain binary keeps the short budget.
+    #[test]
+    fn cold_start_extends_a_resolved_binarys_budget() {
+        let cold = AcpAdapterCommand::binary(PathBuf::from("dsh"), Vec::new()).cold_start();
+        assert_eq!(
+            budgets(&cold),
+            [
+                Duration::from_secs(45),
+                Duration::from_secs(20),
+                Duration::from_secs(70)
+            ]
+        );
+        let plain = AcpAdapterCommand::binary(PathBuf::from("dsh"), Vec::new());
+        assert_eq!(
+            budgets(&plain),
+            [
+                Duration::from_secs(4),
+                Duration::from_secs(10),
+                Duration::from_secs(15)
             ]
         );
     }

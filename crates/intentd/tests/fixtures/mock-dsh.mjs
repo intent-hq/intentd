@@ -13,6 +13,8 @@
 //   MOCK_DSH_LOG             JSONL log: argv/env per launch and every ACP frame
 //   MOCK_DSH_DUMP            the recorded `--dump-config` fixture
 //   MOCK_DSH_RENAMED_UPLOAD  "1": the session-log row ships under a new id
+//   MOCK_DSH_SLOW_START_MS   delay (ms) before the ACP `initialize` reply, to
+//                            simulate a first-run runtime download
 //   DEEPSEEK_API_KEY         present: two DeepSeek models and working prompts
 //   DSH_HOME                 logged per launch (a key profile runs in its own home)
 import { appendFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
@@ -24,6 +26,7 @@ const log = (dir, msg) => {
   if (process.env.MOCK_DSH_LOG) appendFileSync(process.env.MOCK_DSH_LOG, JSON.stringify({ dir, msg }) + '\n');
 };
 const hasKey = Boolean(process.env.DEEPSEEK_API_KEY);
+const slowStartMs = Number(process.env.MOCK_DSH_SLOW_START_MS ?? 0);
 log('launch', {
   args,
   telemetryDisabled: process.env.DSH_TELEMETRY_DISABLED ?? null,
@@ -124,8 +127,8 @@ function handle(msg) {
   const reply = (result) => send({ jsonrpc: '2.0', id: msg.id, result });
   const fail = (code, message) => send({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
   switch (msg.method) {
-    case 'initialize':
-      return reply({
+    case 'initialize': {
+      const init = () => reply({
         protocolVersion: 1,
         agentInfo: { name: 'deepseek-harness-acp', version: '0.0.1' },
         agentCapabilities: {
@@ -135,6 +138,10 @@ function handle(msg) {
         },
         authMethods: [],
       });
+      if (slowStartMs > 0) setTimeout(init, slowStartMs);
+      else init();
+      return;
+    }
     case 'session/new': {
       const sessionId = randomUUID();
       const state = { model: FLASH, effort: 'high' };
