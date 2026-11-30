@@ -27608,6 +27608,322 @@ async fn pr_monitor_waiting_idle_delivers_advisory_then_armed_watch_completes() 
     );
 }
 
+async fn subscribe_child_to_notes(svc: &Services, ws: &WorkspaceId, child: &AgentId) -> String {
+    svc.register_event_subscription(ws, Some(child.clone()), &["note:*".to_string()], None, None)
+        .await
+        .0
+}
+
+/// A child that idles while it holds a live event subscription has not
+/// completed: it runs again when a matching event arrives. Its watcher gets
+/// ONE advisory naming the subscription and the watch stays armed; the next
+/// subscription-waiting idle stays silent; removing the last subscription
+/// settles the deferred watch with the genuine completion.
+#[tokio::test]
+async fn event_subscription_waiting_idle_advises_then_unsubscribe_settles_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    let sub = subscribe_child_to_notes(&svc, &ws, &child).await;
+
+    let idle = || {
+        completion_event(
+            &ws,
+            AGENT_IDLE,
+            &child,
+            json!({ "agentId": child.0, "lastResponseSummary": "waiting for a note" }),
+        )
+    };
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "one advisory wake for the subscription wait"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("still waiting on external monitoring"),
+        "advisory wording: {text}"
+    );
+    assert!(text.contains("note:*"), "names the subscription: {text}");
+    assert!(!text.contains("completed"), "no completion wake: {text}");
+    assert_eq!(
+        svc.find_watches_for_child(&child).len(),
+        1,
+        "the advisory leaves the watch armed"
+    );
+
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "no second advisory inside the same wait"
+    );
+
+    assert!(svc.remove_event_subscription(&sub).await, "unsubscribed");
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "removing the last subscription settles the deferred watch"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(text.contains("completed"), "{text}");
+    assert!(
+        svc.find_watches_for_child(&child).is_empty(),
+        "watch retires at the real completion"
+    );
+}
+
+/// The advisory's metadata names the subscriptions machine-readably, and a
+/// subscription added inside the same wait advises once more, marked "(new)".
+#[tokio::test]
+async fn new_event_subscription_in_same_wait_advises_again() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    let first = subscribe_child_to_notes(&svc, &ws, &child).await;
+    let idle = || completion_event(&ws, AGENT_IDLE, &child, json!({ "agentId": child.0 }));
+
+    svc.handle_completion_event(&idle()).await;
+    let session = svc
+        .store()
+        .get_agent_session_with_transcript(&parent)
+        .await
+        .expect("parent session");
+    let metadata = serde_json::to_value(&session.messages[0].metadata).expect("metadata");
+    assert_eq!(
+        metadata["childExternallyWaiting"],
+        json!(true),
+        "{metadata}"
+    );
+    assert_eq!(
+        metadata["waitingOnEventSubscriptions"][0]["subscriptionId"],
+        json!(first),
+        "{metadata}"
+    );
+
+    let (second, _) = svc
+        .register_event_subscription(
+            &ws,
+            Some(child.clone()),
+            &["task:*".to_string()],
+            None,
+            None,
+        )
+        .await;
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "a new subscription advises once more"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(text.contains(&format!("{second}) (new)")), "{text}");
+
+    svc.handle_completion_event(&idle()).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "no further advisory once every subscription was named"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// A subscriber whose last subscription goes with a deleted workspace (a
+/// chief agent subscribed to another workspace) settles its deferred watch.
+#[tokio::test]
+async fn workspace_delete_sweep_settles_subscription_deferred_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    let other = WorkspaceId::from("ws-watched-elsewhere");
+    svc.register_event_subscription(
+        &other,
+        Some(child.clone()),
+        &["note:*".to_string()],
+        None,
+        None,
+    )
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1, "advisory");
+
+    assert_eq!(
+        svc.remove_event_subscriptions_for_workspace(&other).await,
+        1
+    );
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "the sweep settles the deferred watch"
+    );
+    assert!(parent_messages_text(&svc, &parent)
+        .await
+        .contains("completed"));
+    assert!(svc.find_watches_for_child(&child).is_empty());
+}
+
+/// The child's explicit report settles the watch even while it still holds
+/// subscriptions (monorepo#1945 report bypass); the subscription stays live.
+#[tokio::test]
+async fn reported_idle_with_event_subscription_settles_watch() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    subscribe_child_to_notes(&svc, &ws, &child).await;
+
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0, "completionReport": "done; still listening for notes" }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        !text.contains("still waiting on external monitoring"),
+        "a reported idle is not advised: {text}"
+    );
+    assert!(svc.find_watches_for_child(&child).is_empty());
+    assert_eq!(svc.list_event_subscriptions_for_agent(&child).len(), 1);
+}
+
+/// The deferred-completion redelivery (run by hook/monitor terminal
+/// transitions and queue mutations) keeps deferring while the child still
+/// holds a subscription.
+#[tokio::test]
+async fn redelivery_keeps_deferring_while_event_subscription_remains() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+    subscribe_child_to_notes(&svc, &ws, &child).await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1, "advisory");
+
+    svc.redeliver_completion_after_queue_mutation(&child).await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "redelivery does not settle a subscription-waiting child"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+}
+
+/// `after_all` groups: a subscription-waiting child does not count as
+/// settled; removing its last subscription settles the group with one
+/// aggregated wake.
+#[tokio::test]
+async fn after_all_group_waits_for_event_subscription_waiting_child() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    let sub = subscribe_child_to_notes(&svc, &ws, &child).await;
+
+    let gid = svc.get_or_create_delegation_group(&ws, &parent);
+    svc.enroll_child_in_group(&gid, &child);
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        Some(gid.clone()),
+    )
+    .expect("grouped watch");
+
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0 }),
+    ))
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &parent,
+        json!({ "agentId": parent.0 }),
+    ))
+    .await;
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        1,
+        "sealed group waits for the subscription-waiting child (only the grouped advisory delivered)"
+    );
+    assert_eq!(svc.find_watches_for_child(&child).len(), 1);
+
+    assert!(svc.remove_event_subscription(&sub).await, "unsubscribed");
+    assert_eq!(
+        parent_message_count(&svc, &parent).await,
+        2,
+        "group settles with exactly one aggregated wake"
+    );
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("All 1 delegated child agent(s) settled"),
+        "{text}"
+    );
+    assert!(svc.find_watches_for_child(&child).is_empty());
+}
+
 /// Unified external-wait classification in `after_all` groups: a
 /// pr-monitor-waiting child does NOT count as settled — the sealed group
 /// stays open past its idle — and settles with one aggregated wake once the
@@ -29311,6 +29627,49 @@ async fn pre_publish_group_record_skips_agent_waiting_child() {
     assert!(
         group.completed_agent_ids.contains(&b),
         "child records once the waiting reason is gone"
+    );
+}
+
+/// Event-subscription deferral in the pre-publish group record: the worker
+/// records a grouped child's settlement before publishing its idle, so a
+/// child holding a live subscription must not be recorded there either; a
+/// reported idle still records.
+#[tokio::test]
+async fn pre_publish_group_record_skips_event_subscription_waiting_child() {
+    let (_t, svc, ws) = setup().await;
+    let p = create_agent(&svc, &ws, "P").await;
+    let b = create_agent(&svc, &ws, "B").await;
+    let gid = svc.get_or_create_delegation_group(&ws, &p);
+    svc.enroll_child_in_group(&gid, &b);
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        p.clone(),
+        "P".into(),
+        b.clone(),
+        Some(gid.clone()),
+    )
+    .expect("grouped watch P→B");
+    subscribe_child_to_notes(&svc, &ws, &b).await;
+
+    svc.record_group_completion_pre_publish(&ws, &b, &json!({ "agentId": b.0 }))
+        .await;
+    let group = svc.delegation_group_for_parent(&p).expect("group exists");
+    assert!(
+        group.completed_agent_ids.is_empty(),
+        "subscription-waiting child not recorded pre-publish"
+    );
+
+    svc.record_group_completion_pre_publish(
+        &ws,
+        &b,
+        &json!({ "agentId": b.0, "completionReport": "done" }),
+    )
+    .await;
+    let group = svc.delegation_group_for_parent(&p).expect("group exists");
+    assert!(
+        group.completed_agent_ids.contains(&b),
+        "a reported idle records despite the subscription"
     );
 }
 

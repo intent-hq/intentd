@@ -192,7 +192,10 @@ impl Services {
     /// Remove a subscription: abort its delivery task and delete the
     /// persisted row (AWAITED, so the registration-time awaited upsert and
     /// this delete are strictly ordered — no resurrection on restart).
-    /// Returns `false` when the id is unknown.
+    /// Removing the subscriber's LAST subscription re-runs the
+    /// deferred-completion redelivery, so a watch deferred on its
+    /// subscription-waiting idle settles now. Returns `false` when the id is
+    /// unknown.
     pub(crate) async fn remove_event_subscription(&self, subscription_id: &str) -> bool {
         let entry = self
             .event_subscriptions
@@ -205,9 +208,15 @@ impl Services {
         if let Some(task) = entry.task {
             task.abort();
         }
-        if entry.record.subscriber_agent_id.is_some() {
+        if let Some(subscriber) = &entry.record.subscriber_agent_id {
             if let Err(e) = self.store.delete_event_subscription(&entry.record.id).await {
                 tracing::warn!("event_subscription delete failed {}: {e}", entry.record.id);
+            }
+            if self
+                .list_event_subscriptions_for_agent(subscriber)
+                .is_empty()
+            {
+                Box::pin(self.redeliver_completion_after_queue_mutation(subscriber)).await;
             }
         }
         true
@@ -295,6 +304,27 @@ impl Services {
                 workspace_id.0
             );
         }
+        // A live subscriber outside the deleted workspace (a chief agent)
+        // may just have lost its last subscription: settle a watch deferred
+        // on its subscription-waiting idle, as `remove_event_subscription`
+        // does.
+        let mut subscribers: Vec<AgentId> = Vec::new();
+        for entry in &removed {
+            if let Some(id) = &entry.record.subscriber_agent_id {
+                if !subscribers.contains(id) {
+                    subscribers.push(id.clone());
+                }
+            }
+        }
+        for subscriber in subscribers {
+            if self
+                .list_event_subscriptions_for_agent(&subscriber)
+                .is_empty()
+                && self.agent_is_live(&subscriber).await
+            {
+                Box::pin(self.redeliver_completion_after_queue_mutation(&subscriber)).await;
+            }
+        }
         removed.len()
     }
 
@@ -314,6 +344,24 @@ impl Services {
             .collect();
         records.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         records
+    }
+
+    /// The subscriber's live subscriptions as `waitingOnEventSubscriptions`
+    /// entries (`{ subscriptionId, eventTypes }`), oldest first. Non-empty
+    /// means an idle `agent_id` is still waiting on events, not complete.
+    pub(crate) fn event_subscription_wait_entries(
+        &self,
+        agent_id: &AgentId,
+    ) -> Vec<serde_json::Value> {
+        self.list_event_subscriptions_for_agent(agent_id)
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "subscriptionId": r.id,
+                    "eventTypes": r.event_types,
+                })
+            })
+            .collect()
     }
 
     /// Snapshot the live subscriptions scoped to `workspace_id`

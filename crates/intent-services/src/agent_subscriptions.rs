@@ -2655,7 +2655,9 @@ impl Services {
         // check above): an agent that owns active PR monitors has not
         // settled — its group completion must not be recorded yet. Not
         // stamped onto `event_data` (internal classification only), so
-        // probed live here, matching the agent-waiting check below.
+        // probed live here, matching the agent-waiting check below. Live
+        // event subscriptions defer the same way: a matching event wakes the
+        // agent again.
         if !completion_reported
             && (!self.active_pr_monitors_for_agent(agent_id).await.is_empty()
                 || !self
@@ -2663,7 +2665,8 @@ impl Services {
                     .runtime()
                     .active_script_monitors_for_agent(self, agent_id)
                     .await
-                    .is_empty())
+                    .is_empty()
+                || !self.list_event_subscriptions_for_agent(agent_id).is_empty())
         {
             return;
         }
