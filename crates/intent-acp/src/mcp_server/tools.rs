@@ -141,14 +141,14 @@ Parameters:
 
 Namespaces (index — full signatures in API below):
   ws.help(namespace?) — index or namespace docs
-  ws.workspace.* — info, title, status message
-  ws.app.question.* — ask the user structured questions
+  ws.workspace.* — info, title, status
+  ws.app.question.* — ask the user questions
   ws.note.* — notes; the spec is note id "spec"
   ws.discussion.* — Labs chats
   ws.comment.* — note comment threads
-  ws.task.* — task notes + checkbox statuses
+  ws.task.* — task notes + checkboxes
   ws.primitive.* — rich note blocks
-  ws.agent.* — create/delegate/message/watch agents
+  ws.agent.* — create/delegate/message/watch
   ws.git.* — commits, git roots
   ws.event.* — activity + subscriptions
   ws.script.* — build/test/service scripts
@@ -159,10 +159,10 @@ Namespaces (index — full signatures in API below):
   ws.browser.* — browser automation
   ws.terminal.* — read terminal output
   ws.mcp.* — external MCP tools
-  ws.crossWorkspace.* — read sibling workspaces
+  ws.crossWorkspace.* — sibling workspaces
   ws.search(query) — notes + agent messages
-  ws.file.* — read/write workspace project files
-  ws.appLibrary.* — Labs: install Intent App bundles (static web apps with intent-app.json) into the app library
+  ws.file.* — read/write project files
+  ws.appLibrary.* — Labs: Intent apps
   ws.pr.* — pr.monitor = daemon-run PR watch (preferred); pr.snapshot = one-shot state
   ws.mr.* — pr aliases
 
@@ -364,8 +364,8 @@ API:
   ws.file.getAttachment(attachmentId, destDir?) → { path, fileName, mimeType?, size, uploadedAt }  // Copies a user-uploaded attachment into your working directory and returns the relative `path` to read it from. The attachment is referenced by an attachment notice in a message; the default destination is `.intent/attachments/` (git-ignored). Skips the copy when an identical file is already present. If the attachment's file was deleted by the user, the error says so — continue without the file instead of retrying. Attachments over 200 MiB (209715200 bytes) fail with `attachment-exceeds-cap` and nothing is copied.
   ws.file.pull({ fromAgentId, path, to? }) → { path, kind, size, sha256, files, skipped }  // Copies another agent's file or folder into your checkout. `to` defaults to `path`; use it for a log or result bundle that agent of this workspace staged in its checkout. Works between local and remote agents. Both paths must stay inside their checkout (no `..`, absolute paths, `.git`, or links that lead outside). At most 200 MiB and 100000 entries per pull; a folder merges into an existing folder, and `skipped` counts folder entries left out (`.git`, links that lead outside). Errors start with a `file-pull-*` code. The copy is neither committed nor git-ignored.
 
-  ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new Intent app bundle into this workspace from a template bundled with Intent. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
-  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs: install an Intent app bundle from this workspace into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
+  ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new app bundle from a bundled template. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
+  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs: install an app bundle into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
     The user approves each bundle hash in the app library. Agents cannot approve or open apps, so tell the user `nextStep`. Errors start with the contract code: `invalid-manifest` (with the JSON pointer `field`), `invalid-bundle`, `path-not-found`, `app-exists`. A level 3 manifest lists `permissions.scopes` for each of `network`, `exec`, `fsRead` / `fsWrite` (`fs`) and `secrets`; the user can narrow each scope at approval, and `app.risk` shows what the approval dialog flags as critical.
   ws.appLibrary.list() → { apps }  // Labs. Installed apps as `install` summary rows, sorted by name.
   ws.appLibrary.get(appId) → { app }  // Labs. One installed app with every field (window, source, publisher, signature); an unknown id fails with `app-not-found`.
@@ -439,15 +439,15 @@ Parameters:
 
 Namespaces (index — full signatures in API below):
   ws.help(namespace?) — index or namespace docs
-  ws.workspace.* — info, title, status message
+  ws.workspace.* — info, title, status
   ws.rpc.* — any daemon JSON-RPC (preferred; changes need approval)
   ws.app.* — agents, chats, mcp, proposal, settings, specialists, ui, workspaces
-  ws.app.question.* — ask the user structured questions
+  ws.app.question.* — ask the user questions
   ws.note.* — notes; the spec is note id "spec"
   ws.comment.* — note comment threads
-  ws.task.* — task notes + checkbox statuses
+  ws.task.* — task notes + checkboxes
   ws.primitive.* — rich note blocks
-  ws.agent.* — create/delegate/message/watch agents
+  ws.agent.* — create/delegate/message/watch
   ws.git.* — commits, git roots
   ws.event.* — activity + subscriptions
   ws.script.* — build/test/service scripts
@@ -456,10 +456,10 @@ Namespaces (index — full signatures in API below):
   ws.browser.* — browser automation
   ws.terminal.* — read terminal output
   ws.mcp.* — external MCP tools
-  ws.crossWorkspace.* — read sibling workspaces
+  ws.crossWorkspace.* — sibling workspaces
   ws.search(query) — notes + agent messages
-  ws.file.* — read/write workspace project files
-  ws.appLibrary.* — Labs: install Intent App bundles (static web apps with intent-app.json) into the app library
+  ws.file.* — read/write project files
+  ws.appLibrary.* — Labs: Intent apps
   ws.pr.* — pr.monitor = daemon-run PR watch (preferred); pr.snapshot = one-shot state
   ws.mr.* — pr aliases
 
@@ -692,8 +692,8 @@ API:
   ws.file.getAttachment(attachmentId, destDir?) → { path, fileName, mimeType?, size, uploadedAt }  // Copies a user-uploaded attachment into your working directory and returns the relative `path` to read it from. The attachment is referenced by an attachment notice in a message; the default destination is `.intent/attachments/` (git-ignored). Skips the copy when an identical file is already present. If the attachment's file was deleted by the user, the error says so — continue without the file instead of retrying. Attachments over 200 MiB (209715200 bytes) fail with `attachment-exceeds-cap` and nothing is copied.
   ws.file.pull({ fromAgentId, path, to? }) → { path, kind, size, sha256, files, skipped }  // Copies another agent's file or folder into your checkout. `to` defaults to `path`; use it for a log or result bundle that agent of this workspace staged in its checkout. Works between local and remote agents. Both paths must stay inside their checkout (no `..`, absolute paths, `.git`, or links that lead outside). At most 200 MiB and 100000 entries per pull; a folder merges into an existing folder, and `skipped` counts folder entries left out (`.git`, links that lead outside). Errors start with a `file-pull-*` code. The copy is neither committed nor git-ignored.
 
-  ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new Intent app bundle into this workspace from a template bundled with Intent. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
-  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs: install an Intent app bundle from this workspace into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
+  ws.appLibrary.scaffold({ path, id, name, template? }) → { ok, path, template, files, nextStep }  // Labs: write a new app bundle from a bundled template. `template` is `quick-call` (default; level 2, model calls) or `repo-glance` (level 3, folder picker and `git`). `path` is the new bundle folder relative to the workspace root and must be missing or empty; `id` and `name` go into its `intent-app.json`. To build a bundle, read the intent-app skill. Errors: `invalid-manifest` (bad `id` or `name`), `unknown-template`, `path-not-empty`.
+  ws.appLibrary.install(path | { path, replace?, dryRun? }) → { app, replaced, approvalReset, dryRun, nextStep }  // Labs: install an app bundle into the app library. `path` is the bundle folder (it holds `intent-app.json`) relative to the workspace root; `dryRun: true` only validates. An installed id needs `replace: true`, and a new bundle hash resets the approval. `app` is `{ id, name, version, description, entry, bundleHash, fileCount, sizeBytes, permissions, risk, approval, open }`.
     The user approves each bundle hash in the app library. Agents cannot approve or open apps, so tell the user `nextStep`. Errors start with the contract code: `invalid-manifest` (with the JSON pointer `field`), `invalid-bundle`, `path-not-found`, `app-exists`. A level 3 manifest lists `permissions.scopes` for each of `network`, `exec`, `fsRead` / `fsWrite` (`fs`) and `secrets`; the user can narrow each scope at approval, and `app.risk` shows what the approval dialog flags as critical.
   ws.appLibrary.list() → { apps }  // Labs. Installed apps as `install` summary rows, sorted by name.
   ws.appLibrary.get(appId) → { app }  // Labs. One installed app with every field (window, source, publisher, signature); an unknown id fails with `app-not-found`.
@@ -2626,7 +2626,12 @@ mod tests {
     // Raised from 23_600 when secret requests turned on by default
     // (intent-hq/intent#9740): the existing opt-in `ws.secret.*` lines and
     // the `secretEnv` option joined the default description (+476 bytes).
-    const CONDENSED_DESCRIPTION_BUDGET: usize = 24_100;
+    // Raised from 24_100 for the Labs `ws.appLibrary.*` lines, which moved
+    // from `ws.help("appLibrary")` into the description so agents can find
+    // Intent apps (intentd#3949): four method lines (~420 bytes, first
+    // sentences already cut to a few words), after the PR won back ~110
+    // bytes of `Namespaces` index text.
+    const CONDENSED_DESCRIPTION_BUDGET: usize = 24_600;
 
     /// Bytes desktop-control signatures may add on top of the rest.
     const DESKTOP_SIGNATURES_ALLOWANCE: usize = 1_500;
