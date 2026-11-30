@@ -11298,8 +11298,10 @@ mod rollback_order_tests {
         }
     }
 
-    /// A database-backed key written twice in one batch holds its last
-    /// value; the hook-failure rollback must restore it from that value.
+    /// A database-backed key written twice in one batch is rolled back
+    /// after a hook failure. The batch reaches the rollback with one applied
+    /// entry per path (the last), so this also pins that the guard compares
+    /// against the value that was stored.
     #[intent_test_macros::daemon_test]
     async fn a_repeated_database_setting_is_rolled_back_after_a_hook_failure() {
         let dir = crate::test_support::test_tempdir("settings-repeated-db-rollback");
