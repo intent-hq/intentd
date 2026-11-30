@@ -3626,6 +3626,10 @@ pub async fn apply_session_model(
         return apply_cursor_session_model(conn, acp_session_id, stored_model, advertised_options)
             .await;
     }
+    if provider.id == intent_providers::dsh::PROVIDER_ID {
+        return apply_dsh_session_model(conn, acp_session_id, stored_model, advertised_options)
+            .await;
+    }
     if let Some(model_id) = AgentManager::set_model_target(provider, stored_model) {
         match intent_acp::session::set_session_model(conn, acp_session_id, model_id).await {
             Ok(()) => {
@@ -3696,6 +3700,47 @@ pub async fn apply_session_model(
         }
     }
     Ok(None)
+}
+
+/// DSH: map the stored model id (a bare name or an already-resolved opaque
+/// `[provider, model]` pair) to the session's advertised `model` option value
+/// and apply it with `session/set_config_option`. DSH's `model` values are
+/// opaque JSON pairs (`["deepseek-official","deepseek-v4-pro"]`), not bare ids,
+/// so a bare id sent verbatim is rejected (intent-hq/intent#10394). A stored
+/// model the session does not offer, or one DSH rejects, fails setup before any
+/// prompt is sent.
+async fn apply_dsh_session_model(
+    conn: &Connection,
+    acp_session_id: &str,
+    stored_model: Option<&str>,
+    advertised_options: Option<&Value>,
+) -> Result<Option<Value>> {
+    let Some(model) = stored_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(value) = advertised_options
+        .and_then(|options| intent_providers::dsh::dsh_session_model_value(options, model))
+    else {
+        return Err(Error::InvalidParams(format!(
+            "DSH does not offer model '{model}' for this account. Refresh the DSH model list and pick an available model; no prompt was sent."
+        )));
+    };
+    match intent_acp::session::set_session_config_option_response(
+        conn,
+        acp_session_id,
+        "model",
+        &value,
+    )
+    .await
+    {
+        Ok(response) => Ok(Some(response)),
+        Err(error) => Err(match &error {
+            intent_acp::AcpError::Rpc(rpc) if rpc.code == -32602 => Error::InvalidParams(format!(
+                "DSH rejected model '{model}' ({value}): {error}. Refresh the DSH model list and pick another model; no prompt was sent."
+            )),
+            _ => Error::Internal(format!("session/set_config_option failed: {error}")),
+        }),
+    }
 }
 
 /// Cursor: map the stored base model (`cursor/list_available_models`
