@@ -3718,6 +3718,12 @@ async fn apply_dsh_session_model(
     let Some(model) = stored_model.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(None);
     };
+    // `"default"` is the "use the provider default" sentinel (PROTOCOL §5.5):
+    // like the pre-DSH `provider_local_model_target` path, it must not be
+    // resolved against the advertised options.
+    if model.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
     let Some(value) = advertised_options
         .and_then(|options| intent_providers::dsh::dsh_session_model_value(options, model))
     else {
