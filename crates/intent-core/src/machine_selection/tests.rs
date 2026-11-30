@@ -1163,6 +1163,8 @@ fn stable_help_lists_identity_only_in_the_users_order() {
             // A machine line's live state; the lookup's doc line names the
             // state values, so the bare word may appear.
             ", connected",
+            ", unreachable",
+            "needs an Intent update",
             "last seen",
             "d-gone",
         ] {
