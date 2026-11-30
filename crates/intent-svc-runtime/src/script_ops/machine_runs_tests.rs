@@ -23,11 +23,10 @@ struct Recorded {
     unreachable: std::sync::atomic::AtomicBool,
     protocol: std::sync::atomic::AtomicU32,
     /// Link lookups so far; the lookup numbered `park_link` (1-based)
-    /// signals `link_parked` and waits for `link_release`.
+    /// holds at `link_pause`.
     link_calls: std::sync::atomic::AtomicU32,
     park_link: std::sync::atomic::AtomicU32,
-    link_parked: tokio::sync::Notify,
-    link_release: tokio::sync::Notify,
+    link_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 
 fn hooks(rec: &Arc<Recorded>) -> Hooks {
@@ -48,8 +47,10 @@ fn hooks(rec: &Arc<Recorded>) -> Hooks {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                     + 1;
                 if call == rec.park_link.load(std::sync::atomic::Ordering::SeqCst) {
-                    rec.link_parked.notify_one();
-                    rec.link_release.notified().await;
+                    let pause = rec.link_pause.lock().unwrap().clone();
+                    if let Some(pause) = pause {
+                        pause.pause().await;
+                    }
                 }
                 if rec.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(intent_core::Error::Internal("machine-unreachable".into()));
@@ -599,15 +600,15 @@ async fn a_restart_of_a_run_removed_during_its_start_lookup_starts_nothing() {
     runs.start(&here, &def, None).await.unwrap();
     frame(&runs, started(&last_start(&rec))).await;
     // Lookups: 1 the first start, 2 the restart's check, 3 its start.
+    let pause = intentd_test_support::PausePoint::new("restart's start link lookup");
+    *rec.link_pause.lock().unwrap() = Some(pause.clone());
     rec.park_link.store(3, SeqCst);
 
-    let remove = async {
-        rec.link_parked.notified().await;
-        runs.stop(&here).await.unwrap();
-        rec.link_release.notify_one();
-    };
-    let (restarted, ()) = tokio::join!(runs.restart(&here, &def, None), remove);
-    let error = restarted.unwrap_err();
+    let mut restart = Box::pin(runs.restart(&here, &def, None));
+    pause.reached(&mut restart).await;
+    runs.stop(&here).await.unwrap();
+    pause.release();
+    let error = restart.await.unwrap_err();
     assert!(error.to_string().contains("has no machine run"), "{error}");
     assert!(runs.entries(&ws(), "s1").is_empty());
     assert_eq!(
