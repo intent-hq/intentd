@@ -2876,15 +2876,21 @@ jobs:
   # then the orchestrator binary that serves several tenants over it.
   # GitHub-hosted for the service container. Release-metadata PRs skip it
   # like the other slow jobs; the queue always runs it.
-  # The tests run under nextest, so .config/nextest.toml's postgres_backend
-  # override terminates a hung test after 2 x 60s (plain `cargo test` has no
-  # per-test limit and held the job to its 30-minute timeout) and the default
-  # profile's single retry applies, as in the other test jobs.
+  # The tests run under nextest, so a hung test is terminated per test
+  # (.config/nextest.toml: 2 x 60s for postgres_backend, the default 2 x 90s
+  # for the other steps; the single retry can double either), instead of
+  # holding the whole job as plain `cargo test` once did.
+  # Healthy runs take about 19-29 minutes (four sequential compiles plus the
+  # backend suite), so a 30-minute limit left no room for a loaded runner: on
+  # intentd#3912 every step ran slightly slow and the job was cancelled about
+  # a minute into the orchestrator tests with nothing failing. 45 keeps that
+  # headroom and stays under the merge queue's 60-minute check response
+  # timeout (coverage-e2e 45, coverage-all 55).
   store-postgres:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:18
