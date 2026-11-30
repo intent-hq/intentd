@@ -9372,11 +9372,12 @@ impl Services {
             return;
         }
         // Idle-visibility deferral: an idle agent still owning active
-        // background hooks OR active PR monitors has not settled — leave the
-        // marker in place (like the busy guard) so the hook's own terminal
-        // transition (dispatch / eviction / expiry wake → turn-end idle, or
-        // the external-cancel call into this function) — or the PR monitor's
-        // own poll loop wake — synthesizes the completion later.
+        // background hooks, active PR monitors, or live event subscriptions
+        // has not settled — leave the marker in place (like the busy guard)
+        // so the hook's own terminal transition (dispatch / eviction / expiry
+        // wake → turn-end idle, or the external-cancel call into this
+        // function) — or the PR monitor's own poll loop wake, or the removal
+        // of the last event subscription — synthesizes the completion later.
         //
         // monorepo#1945: bypassed when the session carries a non-empty
         // persisted completionReport — the agent explicitly declared its
@@ -9412,7 +9413,8 @@ impl Services {
                         .runtime()
                         .active_script_monitors_for_agent(self, child_id)
                         .await
-                        .is_empty()))
+                        .is_empty())
+                || !self.list_event_subscriptions_for_agent(child_id).is_empty())
         {
             // monorepo#2532 Gap B provenance gate: when the marker was
             // recorded by a REGISTRATION-TIME deferral, the persisted report
@@ -9970,6 +9972,13 @@ impl Services {
     /// PR-monitor deferral is likewise scoped to the agent's settlement AS A
     /// CHILD — it does not gate the child's own `after_all` seal either.
     ///
+    /// Event-subscription deferral: an `agent:idle` for a child that holds
+    /// live `event.subscribe` subscriptions defers exactly like the PR-monitor
+    /// case (a matching event wakes the child again), including the
+    /// once-per-wait advisory, because subscriptions have no TTL either. The
+    /// removal of the child's last subscription re-runs
+    /// [`Services::redeliver_completion_after_queue_mutation`].
+    ///
     /// Every wake is delivered in the watch's `parent_workspace_id` — the
     /// parent's home workspace — which equals the child's workspace for
     /// same-workspace delegation and `__chief__` for chief parents.
@@ -10132,6 +10141,21 @@ impl Services {
         } else {
             Vec::new()
         };
+        // Idle-visibility deferral (event subscriptions): an `agent:idle` for
+        // a child that holds live `event.subscribe` subscriptions is not its
+        // real completion — a matching event wakes it again. Like PR
+        // monitors, subscriptions have no TTL, so this wait also advises.
+        // Read live from the in-memory registry.
+        let active_event_subscriptions = if event.event_type == AGENT_IDLE && !completion_reported
+        {
+            self.event_subscription_wait_entries(child_id)
+        } else {
+            Vec::new()
+        };
+        let subscription_waiting = !active_event_subscriptions.is_empty();
+        // Unbounded waits (no TTL) advise the watcher instead of parking it
+        // in silence; bounded hook/script-monitor waits never advise.
+        let advisable_wait = pr_monitor_waiting || subscription_waiting;
         // Idle-visibility deferral (issue intent-hq/monorepo#1468): an
         // `agent:idle` for a child that itself holds live outgoing completion
         // watches on other, unsettled agents is not its real completion — it
@@ -10146,15 +10170,15 @@ impl Services {
         let agent_waiting =
             event.event_type == AGENT_IDLE && self.agent_is_waiting_on_agents(child_id);
         // Two interim notions:
-        // - `seal_interim` (queue/busy/hook/pr-monitor): the child may run
-        //   ANOTHER turn that delegates more children, so its open after_all
-        //   group is not final — the caller must not seal. Agent-waiting is
-        //   excluded: the post-wait turn reopens a FRESH group, so the
-        //   current one seals now.
+        // - `seal_interim` (queue/busy/hook/pr-monitor/event-subscription):
+        //   the child may run ANOTHER turn that delegates more children, so
+        //   its open after_all group is not final — the caller must not seal.
+        //   Agent-waiting is excluded: the post-wait turn reopens a FRESH
+        //   group, so the current one seals now.
         // - `interim_idle`: seal-interim OR agent-waiting — the child has not
         //   settled, so its ungrouped watchers neither deliver nor retire and
         //   its grouped memberships skip the settlement record.
-        let seal_interim = queue_interim || hook_waiting || pr_monitor_waiting;
+        let seal_interim = queue_interim || hook_waiting || advisable_wait;
         let interim_idle = seal_interim || agent_waiting;
         // Test seam: park in the classify→mark window so a test can land a
         // concurrent watch removal between the `agent_waiting` probe above
@@ -10197,7 +10221,7 @@ impl Services {
                 }
             } else if watch_ids.is_some() {
                 self.mark_interim_skipped_idle_preserving_provenance(child_id);
-            } else if advisory_allowed && busy_interim && pr_monitor_waiting && !agent_waiting {
+            } else if advisory_allowed && busy_interim && advisable_wait && !agent_waiting {
                 self.mark_interim_skipped_idle_advisory_pending(child_id);
             } else {
                 self.mark_interim_skipped_idle(child_id);
@@ -10245,11 +10269,12 @@ impl Services {
                     );
                 }
             }
-        } else if watch_ids.is_none() && event.event_type == AGENT_IDLE && !pr_monitor_waiting {
-            // The advisory period is one PR wait, not one child turn: child
-            // turns inside a PR wait (monitor wakes, parent messages) keep
-            // the marker, so the parent hears about the wait once. An
-            // interim idle with no active PR monitor ends that wait.
+        } else if watch_ids.is_none() && event.event_type == AGENT_IDLE && !advisable_wait {
+            // The advisory period is one PR/subscription wait, not one child
+            // turn: child turns inside it (monitor or event wakes, parent
+            // messages) keep the marker, so the parent hears about the wait
+            // once. An interim idle with no active PR monitor and no live
+            // event subscription ends that wait.
             self.clear_advisory_wake_periods_in_memory_for_child(child_id);
             if clear_advisory_markers {
                 if let Err(e) = self
@@ -10506,7 +10531,7 @@ impl Services {
                 // ITS parent's group; the child's OWN after_all group seal is
                 // gated separately on `seal_interim` (which excludes
                 // agent-waiting) so an after_all coordinator never deadlocks.
-                if (hook_waiting || pr_monitor_waiting || agent_waiting)
+                if (hook_waiting || advisable_wait || agent_waiting)
                     && event.event_type == AGENT_IDLE
                 {
                     // Grouped flavor of the monitoring-idle advisory (see the
@@ -10520,7 +10545,7 @@ impl Services {
                     // once-per-period `advisory_wake_delivery` marker, so at
                     // most one advisory per (parent, child) waiting period
                     // across both shapes.
-                    if advisory_allowed && pr_monitor_waiting && !queue_interim && !agent_waiting {
+                    if advisory_allowed && advisable_wait && !queue_interim && !agent_waiting {
                         self.deliver_monitoring_idle_advisory(
                             child_id,
                             &watch,
@@ -10528,6 +10553,7 @@ impl Services {
                             event,
                             &active_hooks,
                             &active_pr_monitors,
+                            &active_event_subscriptions,
                             true,
                             child_of_recipient,
                             &mut ungrouped_delivery_failed,
@@ -10538,7 +10564,7 @@ impl Services {
                         child = %child_id.0,
                         parent = %watch.parent_agent_id.0,
                         group = %gid,
-                        "deferring grouped agent:idle settlement — child owns active background hooks, active PR monitors, or outgoing agent watches"
+                        "deferring grouped agent:idle settlement — child owns active background hooks, active PR monitors, live event subscriptions, or outgoing agent watches"
                     );
                     continue;
                 }
@@ -10686,13 +10712,15 @@ impl Services {
             // interim-skip marker was recorded up front (monorepo#1280).
             //
             // EXCEPT: an idle deferred ONLY because the child owns active
-            // hooks or PR monitors (not queue-interim/busy, not
-            // agent-waiting — the report-bypass already excluded reported
-            // idles from those flags) is an unbounded silent wait for the
-            // parent: PR monitors have no TTL, so a child merely monitoring
-            // a PR awaiting human review parks the watcher indefinitely.
+            // hooks, PR monitors, or event subscriptions (not
+            // queue-interim/busy, not agent-waiting — the report-bypass
+            // already excluded reported idles from those flags) is an
+            // unbounded silent wait for the parent: PR monitors and event
+            // subscriptions have no TTL, so a child merely monitoring a PR
+            // awaiting human review parks the watcher indefinitely.
             // Deliver ONE advisory wake per (parent, child) waiting period,
-            // plus one per PR monitor the child adds within it, instead
+            // plus one per PR monitor or subscription the child adds within
+            // it, instead
             // (intent-hq/intent#4254): it names the child's active
             // hooks/monitors and LEAVES THE WATCH ARMED — only genuine
             // terminal settlement (completion/failure/deletion/retirement)
@@ -10712,7 +10740,7 @@ impl Services {
             // which passes `advisory_allowed` to stand in for a LIVE idle
             // suppressed solely by the busy-slot race.
             if interim_idle {
-                if advisory_allowed && pr_monitor_waiting && !queue_interim && !agent_waiting {
+                if advisory_allowed && advisable_wait && !queue_interim && !agent_waiting {
                     self.deliver_monitoring_idle_advisory(
                         child_id,
                         &watch,
@@ -10720,6 +10748,7 @@ impl Services {
                         event,
                         &active_hooks,
                         &active_pr_monitors,
+                        &active_event_subscriptions,
                         false,
                         child_of_recipient,
                         &mut ungrouped_delivery_failed,
@@ -10730,7 +10759,7 @@ impl Services {
                 tracing::debug!(
                     child = %child_id.0,
                     parent = %watch.parent_agent_id.0,
-                    "skipping agent:idle wake — child has pending queued messages, a busy in-flight turn, active background hooks, active PR monitors, or outgoing agent watches (interim idle)"
+                    "skipping agent:idle wake — child has pending queued messages, a busy in-flight turn, active background hooks, active PR monitors, live event subscriptions, or outgoing agent watches (interim idle)"
                 );
                 continue;
             }
@@ -11200,6 +11229,7 @@ impl Services {
         event: &Event,
         active_hooks: &[serde_json::Value],
         active_pr_monitors: &[serde_json::Value],
+        active_event_subscriptions: &[serde_json::Value],
         grouped: bool,
         child_of_recipient: bool,
         ungrouped_delivery_failed: &mut bool,
@@ -11247,9 +11277,17 @@ impl Services {
         };
         // Keyed by PR, not monitor id: re-monitoring the same PR mints a new
         // monitor row but is not news. Only PRs the advisory can name count,
-        // so a repeat advisory always has a "(new)" line.
-        let monitored_prs: BTreeSet<String> =
-            active_pr_monitors.iter().filter_map(pr_wait_key).collect();
+        // so a repeat advisory always has a "(new)" line. Event
+        // subscriptions share the set under their own key space.
+        let monitored_prs: BTreeSet<String> = active_pr_monitors
+            .iter()
+            .filter_map(pr_wait_key)
+            .chain(
+                active_event_subscriptions
+                    .iter()
+                    .filter_map(event_subscription_wait_key),
+            )
+            .collect();
         let mut advised = self.advised_prs_in_memory(&watch.parent_agent_id, child_id);
         let mut legacy_marker = false;
         if let Some(marker) = persisted {
@@ -11290,6 +11328,7 @@ impl Services {
             event,
             active_hooks,
             active_pr_monitors,
+            active_event_subscriptions,
             &new_prs,
             grouped,
             child_of_recipient,
@@ -11322,6 +11361,10 @@ impl Services {
         }
         if !active_pr_monitors.is_empty() {
             metadata["waitingOnPrMonitors"] = serde_json::Value::Array(active_pr_monitors.to_vec());
+        }
+        if !active_event_subscriptions.is_empty() {
+            metadata["waitingOnEventSubscriptions"] =
+                serde_json::Value::Array(active_event_subscriptions.to_vec());
         }
         // Stable message id: the armed watch keeps its id across waiting
         // periods, so the triggering idle event's id is appended as a
@@ -16839,6 +16882,13 @@ type AdvisedPrPeriods = HashMap<(AgentId, AgentId), BTreeSet<String>>;
 
 /// The advisory-period key of one `waitingOnPrMonitors` entry:
 /// `owner/repo#number`, with the repo folded through [`intent_core::RepoRef`].
+/// Advised-set key of one `waitingOnEventSubscriptions` entry. The prefix
+/// keeps it apart from [`pr_wait_key`]'s `owner/name#n` keys.
+fn event_subscription_wait_key(entry: &serde_json::Value) -> Option<String> {
+    let id = entry.get("subscriptionId")?.as_str()?;
+    Some(format!("event-subscription:{id}"))
+}
+
 fn pr_wait_key(entry: &serde_json::Value) -> Option<String> {
     let (owner, name) = entry.get("repo")?.as_str()?.split_once('/')?;
     let number = entry.get("prNumber")?.as_i64()?;
@@ -17428,6 +17478,7 @@ pub(crate) fn format_monitoring_idle_advisory_wake(
     event: &Event,
     active_hooks: &[serde_json::Value],
     active_pr_monitors: &[serde_json::Value],
+    active_event_subscriptions: &[serde_json::Value],
     new_prs: &BTreeSet<String>,
     grouped: bool,
     child_of_recipient: bool,
@@ -17482,6 +17533,33 @@ pub(crate) fn format_monitoring_idle_advisory_wake(
                 let _ = write!(msg, " — {title}");
             }
         }
+    }
+    if !active_event_subscriptions.is_empty() {
+        msg.push_str("\nLive event subscriptions:");
+        for sub in active_event_subscriptions {
+            let types = sub
+                .get("eventTypes")
+                .and_then(|v| v.as_array())
+                .map(|types| {
+                    types
+                        .iter()
+                        .filter_map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let id = sub
+                .get("subscriptionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let _ = write!(msg, "\n- {types} (id {id})");
+            if event_subscription_wait_key(sub).is_some_and(|key| new_prs.contains(&key)) {
+                msg.push_str(" (new)");
+            }
+        }
+        msg.push_str(
+            "\nEvent subscriptions never expire: the child settles when it reports with ws.agent.reportToParent or removes its last subscription.",
+        );
     }
     if grouped {
         msg.push_str(

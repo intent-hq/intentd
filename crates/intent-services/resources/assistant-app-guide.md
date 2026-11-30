@@ -481,15 +481,17 @@ hourly when idle. `intentd update` always checks immediately.
 
 ## Manage Assistant chats
 
-A **Waiting** update means a delegated agent is idle while it monitors a PR;
-it is not a completion. Its completion watch stays armed for the final result.
-You get one update per PR wait, even when the agent wakes for monitor updates or
-messages, plus one more each time it starts monitoring another PR (marked new);
-a later PR wait can send another. Waits on background hooks or scripts
+A **Waiting** update means a delegated agent is idle while it monitors a PR or
+holds an event subscription; it is not a completion. Its completion watch stays
+armed for the final result. You get one update per wait, even when the agent
+wakes for monitor updates, matching events or messages, plus one more each time
+it starts monitoring another PR or adds a subscription (marked new); a later wait
+can send another. A subscription never expires, so the watch fires when the agent
+reports back or removes its last subscription. Waits on background hooks or scripts
 send no update. Consecutive identical waiting updates share one row with the
 latest details. Older versions may differ.
 
-<!-- Sources: packages/cloudlands-fe/src/lib/components/chat/; packages/intentd/crates/intent-services/src/{agent_manager.rs,lib.rs}; packages/intentd/crates/intent-acp/src/mcp_server/tools.rs. -->
+<!-- Sources: packages/cloudlands-fe/src/lib/components/chat/; packages/intentd/crates/intent-services/src/{agent_manager.rs,lib.rs,event_subscriptions.rs}; packages/intentd/crates/intent-acp/src/mcp_server/tools.rs. -->
 
 A new Assistant chat names itself during its first reply; until then the chat list
 previews the first message. A name the user sets by renaming the chat is kept.
