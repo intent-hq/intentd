@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.326] - 2026-11-30
+
+### 🐛 Bug Fixes
+
+- *(services)* Backfill a restarted tenant's repository in the same process ([#3914](https://github.com/intent-hq/intentd/pull/3914))
+- Drop forged agent fields from unattributed agent messages ([#3922](https://github.com/intent-hq/intentd/pull/3922))
+- *(transfer)* Give imported workspaces a home and their agents runners ([#3901](https://github.com/intent-hq/intentd/pull/3901))
+- *(acp)* Keep npm's PATH additions out of agent shells ([#3915](https://github.com/intent-hq/intentd/pull/3915))
+- *(providers)* Survive DSH's first-run download when listing models ([#3925](https://github.com/intent-hq/intentd/pull/3925))
+
+### 🔧 Refactor
+
+- *(test)* Bound the purge and export pauses and lint Notify pairs ([#3917](https://github.com/intent-hq/intentd/pull/3917))
+- *(test)* Bound built-in test parks with PausePoint and lint production seams ([#3912](https://github.com/intent-hq/intentd/pull/3912))
+- Attach every agent turn's sender in one step ([#3905](https://github.com/intent-hq/intentd/pull/3905))
+- *(test)* Move the remaining Notify pairs onto PausePoint ([#3923](https://github.com/intent-hq/intentd/pull/3923))
+
+### 📚 Documentation
+
+- *(guide)* DeepSeek Harness Set API key, Add profile and Environment variables ([#3903](https://github.com/intent-hq/intentd/pull/3903))
+- *(guide)* Set API key for Grok and Cursor ([#3916](https://github.com/intent-hq/intentd/pull/3916))
+
+### 🧪 Testing
+
+- *(store)* Check transfer column parity without Postgres ([#3911](https://github.com/intent-hq/intentd/pull/3911))
+
+
 ## [0.11.325] - 2026-11-30
 
 ### 🐛 Bug Fixes
