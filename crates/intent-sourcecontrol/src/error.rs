@@ -93,6 +93,11 @@ pub enum Error {
     #[error("source control conflict: {0}")]
     Conflict(String),
 
+    /// A repository create the forge refused with `422` for a name that a
+    /// follow-up read then found (§5.27 "Creating repositories").
+    #[error("repository name already exists: {0}")]
+    NameTaken(String),
+
     /// A requested entity was not found on the forge.
     #[error("not found: {0}")]
     NotFound(String),

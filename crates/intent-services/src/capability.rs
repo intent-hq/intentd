@@ -67,6 +67,9 @@ pub const UNBOUND_GATE_LOG: &str = "capability gate evaluated without a bound Ca
 /// every daemon it spawns; production binaries never see it.
 pub const ASSERT_BOUND_CALLER_ENV: &str = "INTENTD_ASSERT_BOUND_CALLER";
 
+/// `data.detail` of a Member's repository-creation refusal.
+pub(crate) const REPO_CREATE_OWNER_ONLY: &str = "repo-create-owner-only";
+
 /// The bound collaborator principal, or `None` when the caller is not
 /// constrained by the matrix (administrator, agent, daemon). An unbound
 /// request is refused: `Forbidden`, logged once per `gate` per process so a
@@ -349,6 +352,22 @@ impl Services {
                 Error::Forbidden(format!("{what} requires the workspace owner")),
             ),
             Some((_, None)) => Err(not_a_member(workspace_id)),
+        }
+    }
+
+    /// Repository creation (§5.27 "Creating repositories", §5.53 "Creating a
+    /// project") acts with the host owner's forge credential: a host Member,
+    /// an agent, or any other per-principal caller is `-32003`
+    /// `{ code: "forbidden", detail: "repo-create-owner-only" }`.
+    pub(crate) fn require_repo_create_owner(what: &str) -> Result<()> {
+        // Agents act for whoever runs them, never as the owner's own hand:
+        // creating a repository is a user action.
+        if matches!(current_caller(), Some(Caller::Agent { .. })) {
+            return Err(Error::Forbidden(REPO_CREATE_OWNER_ONLY.into()));
+        }
+        match gated_collaborator_caller(what)? {
+            None => Ok(()),
+            Some(_) => Err(Error::Forbidden(REPO_CREATE_OWNER_ONLY.into())),
         }
     }
 

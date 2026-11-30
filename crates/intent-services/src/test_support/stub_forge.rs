@@ -403,6 +403,42 @@ impl SourceControl for StubForge {
             updated_at: None,
         })
     }
+    async fn list_repo_owners(&self) -> ScResult<Vec<intent_sourcecontrol::RepoOwner>> {
+        Ok(vec![
+            intent_sourcecontrol::RepoOwner {
+                login: "octocat".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::User,
+                avatar_url: Some("https://avatars.example/octocat".into()),
+            },
+            intent_sourcecontrol::RepoOwner {
+                login: "acme".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::Organization,
+                avatar_url: None,
+            },
+        ])
+    }
+    /// `taken` → a confirmed taken name; `conflict` → another conflict; `denied` → an auth
+    /// failure (missing scope / org policy); anything else is created.
+    async fn create_repo(&self, input: intent_sourcecontrol::NewRepo) -> ScResult<Repo> {
+        match input.name.as_str() {
+            // A 422 whose repository a follow-up read found.
+            "taken" => Err(ScError::NameTaken(format!("{}/taken", input.owner))),
+            // Any other conflict (a 409, or a 422 nothing confirms).
+            "conflict" => Err(ScError::Conflict("409: conflict".into())),
+            "denied" => Err(ScError::Auth(
+                "You need admin access to the organization".into(),
+            )),
+            _ => Ok(Repo {
+                owner_avatar_url: None,
+                url: Some(format!("https://github.com/{}/{}", input.owner, input.name)),
+                owner: input.owner,
+                name: input.name,
+                default_branch: Some("main".into()),
+                created_at: None,
+                updated_at: None,
+            }),
+        }
+    }
     async fn list_remote_branches(
         &self,
         _: &str,

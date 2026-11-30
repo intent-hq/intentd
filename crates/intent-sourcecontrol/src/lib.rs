@@ -46,11 +46,11 @@ pub use model::{
     AuthStatus, Branch, BranchRules, CheckRun, CheckState, Comment, CommentAnchor, Issue,
     IssueInvolvement, IssueQuery, MergeGroupFailedCheck, MergeMethod, MergeOptions, MergeOutcome,
     MergeQueueEntry, MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest,
-    Page, PageParams, PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation, PrPatch,
-    PrQuery, PrState, PullRequest, PullRequestFile, PullRequestFilesPage, PullRequestReview,
-    RateLimitStatus, Repo, RepoRef, Review, ReviewComment, ReviewDecision, ReviewThread,
-    ReviewThreadComment, ReviewThreadTally, ReviewVerdict, RollupCheck, RollupCheckKind,
-    ScCapabilities, UserIdentity,
+    NewRepo, Page, PageParams, PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation,
+    PrPatch, PrQuery, PrState, PullRequest, PullRequestFile, PullRequestFilesPage,
+    PullRequestReview, RateLimitStatus, Repo, RepoOwner, RepoOwnerKind, RepoRef, Review,
+    ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment, ReviewThreadTally,
+    ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
 };
 pub use model::{
     ConfirmedReviewState, DiscussionNote, ProviderAvailability, ReviewAvailability,
@@ -151,6 +151,25 @@ pub trait SourceControl: Send + Sync {
 
     /// Fetch a single repository's metadata. Backs `github.repos.get`.
     async fn get_repo(&self, owner: &str, name: &str) -> Result<Repo>;
+
+    /// The accounts a new repository can be created under: the authenticated
+    /// user first, then its organizations in forge order (every page). Backs
+    /// `github.repos.owners`.
+    async fn list_repo_owners(&self) -> Result<Vec<RepoOwner>> {
+        Err(Error::Unsupported(
+            "repository creation is not supported by this provider".into(),
+        ))
+    }
+
+    /// Create a repository with one initial README commit. Backs
+    /// `github.repos.create`. A `422` for a name a follow-up read finds is
+    /// [`Error::NameTaken`]; any other rejection keeps its usual error.
+    async fn create_repo(&self, input: NewRepo) -> Result<Repo> {
+        Err(Error::Unsupported(format!(
+            "repository creation is not supported by this provider ({}/{})",
+            input.owner, input.name
+        )))
+    }
 
     /// List a repository's remote branches, one §5.5 page at a time. Backs
     /// `github.branches.list`. A non-empty `prefix` narrows the listing to

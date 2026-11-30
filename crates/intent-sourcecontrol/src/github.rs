@@ -18,11 +18,12 @@ use crate::error::{Error, Result};
 use crate::model::{
     AuthStatus, Branch, BranchRules, CheckRun, CheckState, Comment, CommentAnchor, Issue,
     IssueQuery, MergeGroupFailedCheck, MergeMethod, MergeOptions, MergeOutcome, MergeQueueEntry,
-    MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest, Page, PageParams,
-    PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation, PrPatch, PrQuery, PrState,
-    PullRequest, PullRequestFile, PullRequestFilesPage, PullRequestReview, RateLimitStatus, Repo,
-    RepoRef, Review, ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment,
-    ReviewThreadTally, ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
+    MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest, NewRepo, Page,
+    PageParams, PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation, PrPatch, PrQuery,
+    PrState, PullRequest, PullRequestFile, PullRequestFilesPage, PullRequestReview,
+    RateLimitStatus, Repo, RepoOwner, RepoOwnerKind, RepoRef, Review, ReviewComment,
+    ReviewDecision, ReviewThread, ReviewThreadComment, ReviewThreadTally, ReviewVerdict,
+    RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
 };
 use crate::SourceControl;
 
@@ -413,6 +414,12 @@ fn rest_per_page(limit: u8) -> u64 {
 /// same count heuristic the prior single-page branch listing used (a final
 /// exactly-full page costs one extra empty fetch; GitHub's `Link` header is not
 /// surfaced by octocrab's generic `get`).
+/// `GET /user/orgs` page size for `github.repos.owners`.
+const OWNER_ORG_PAGE_SIZE: usize = 100;
+/// Safety bound on `GET /user/orgs` pages (1,000 organizations), which keeps
+/// the `github.repos.owners` reply under the read payload budget.
+const OWNER_ORG_MAX_PAGES: usize = 10;
+
 fn rest_next_cursor(page: u64, fetched: usize, per_page: u64) -> Option<String> {
     if per_page > 0 && fetched as u64 == per_page {
         Some((page + 1).to_string())
@@ -2079,6 +2086,75 @@ impl SourceControl for GitHubSourceControl {
         let route = format!("/repos/{owner}/{name}");
         let v: Value = self.client().get(&route, None::<&()>).await?;
         map_repo(v)
+    }
+
+    async fn list_repo_owners(&self) -> Result<Vec<RepoOwner>> {
+        let user = self.get_user().await?;
+        let mut owners = vec![RepoOwner {
+            login: user.login,
+            kind: RepoOwnerKind::User,
+            avatar_url: user.avatar_url,
+        }];
+        for page_no in 1..=OWNER_ORG_MAX_PAGES {
+            let params: Vec<(&str, String)> = vec![
+                ("per_page", OWNER_ORG_PAGE_SIZE.to_string()),
+                ("page", page_no.to_string()),
+            ];
+            let v: Value = self.client().get("/user/orgs", Some(&params)).await?;
+            let items: Vec<Value> = serde_json::from_value(v)?;
+            let fetched = items.len();
+            for item in items {
+                let org: dto::UserFull = serde_json::from_value(item)?;
+                if let Some(login) = org.login.filter(|l| !l.is_empty()) {
+                    owners.push(RepoOwner {
+                        login,
+                        kind: RepoOwnerKind::Organization,
+                        avatar_url: org.avatar_url,
+                    });
+                }
+            }
+            if fetched < OWNER_ORG_PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(owners)
+    }
+
+    async fn create_repo(&self, input: NewRepo) -> Result<Repo> {
+        let mut body = json!({
+            "name": input.name,
+            "private": input.private,
+            "auto_init": true,
+        });
+        if let Some(description) = input
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            body["description"] = json!(description);
+        }
+        let login = self.get_user().await?.login;
+        // The authenticated account uses `POST /user/repos`; any other owner
+        // is an organization (`POST /orgs/{owner}/repos`).
+        let route = if RepoRef::new(&input.owner, &input.name) == RepoRef::new(&login, &input.name)
+        {
+            "/user/repos".to_string()
+        } else {
+            format!("/orgs/{}/repos", input.owner)
+        };
+        match self.client().post::<_, Value>(route, Some(&body)).await {
+            Ok(v) => map_repo(v),
+            // Only a `422` may mean "taken", and only when the repository
+            // can then be read; GitHub's error text is never parsed.
+            Err(octocrab::Error::GitHub { ref source, .. })
+                if source.status_code.as_u16() == 422
+                    && self.get_repo(&input.owner, &input.name).await.is_ok() =>
+            {
+                Err(Error::NameTaken(format!("{}/{}", input.owner, input.name)))
+            }
+            Err(e) => Err(Error::from(e)),
+        }
     }
 
     async fn list_remote_branches(

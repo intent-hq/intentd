@@ -10,9 +10,11 @@ use base64::Engine;
 use intent_core::caller::{with_caller, with_wire_credential, Caller, WireCredential};
 use intent_core::repository_checkout::{
     CheckoutBinding, CheckoutBranch, CheckoutBranches, CheckoutBranchesQuery, CheckoutCapture,
-    CheckoutCaptureQuery, CheckoutFrame, CheckoutMode, CheckoutProject, CheckoutProjectDetail,
-    CheckoutProjectQuery, CheckoutProjects, CheckoutProjectsQuery, CheckoutReleased,
-    CheckoutResult, CheckoutSelection, CheckoutUnavailable, CheckoutWarm,
+    CheckoutCaptureQuery, CheckoutCreateProjectQuery, CheckoutCreatedProject, CheckoutFrame,
+    CheckoutMode, CheckoutNamespace, CheckoutNamespaceKind, CheckoutNamespaces,
+    CheckoutNamespacesQuery, CheckoutProject, CheckoutProjectDetail, CheckoutProjectQuery,
+    CheckoutProjects, CheckoutProjectsQuery, CheckoutReleased, CheckoutResult, CheckoutSelection,
+    CheckoutUnavailable, CheckoutVisibility, CheckoutWarm,
 };
 use intent_core::repository_request::{RepositoryReadReplyKind, RepositoryReadRequestScope};
 use intent_core::{BoxFuture, Error, HostRole, Result};
@@ -105,6 +107,8 @@ struct Project {
 }
 #[derive(Clone, PartialEq, Eq)]
 struct PageScope {
+    /// `checkout.namespaces` pages never share cursors with project pages.
+    namespaces: bool,
     project: Option<String>,
     query: String,
     limit: u8,
@@ -395,6 +399,20 @@ impl Request {
                 self.connection.checkout.retire(&lease.id);
             }
         }
+    }
+}
+
+/// §5.53 "Creating a project": host Owner only, though capture admits a
+/// Member, because creation acts with the owner's GitLab credential.
+fn require_owner(r: &Request) -> Result<()> {
+    match r.connection.caller.caller() {
+        Caller::Wire {
+            host_role: HostRole::Owner,
+            ..
+        } => Ok(()),
+        _ => Err(Error::Forbidden(
+            crate::capability::REPO_CREATE_OWNER_ONLY.into(),
+        )),
     }
 }
 
@@ -764,6 +782,7 @@ fn page_scope(
         ));
     }
     Ok(PageScope {
+        namespaces: false,
         project,
         query,
         limit: u8::try_from(limit).map_err(denied)?,
@@ -982,6 +1001,179 @@ pub(crate) fn projects(
     })
 }
 
+pub(crate) fn namespaces(
+    services: &Services,
+    q: CheckoutNamespacesQuery,
+) -> BoxFuture<'_, Result<CheckoutResult<CheckoutNamespaces>>> {
+    entry(services, &CheckoutFrame::Namespaces(q.clone()), move |r| {
+        Box::pin(async move {
+            let (lease, connection) = r.bind(&q.checkout_id, &q.revision).await?;
+            require_owner(&r)?;
+            let scope = PageScope {
+                namespaces: true,
+                ..page_scope(None, q.query, q.limit, false)?
+            };
+            let page = lease.page(&scope, q.cursor.as_deref())?;
+            let provider = match connection.provider() {
+                Ok(provider) => provider,
+                Err(error) => return failure(&r, &error),
+            };
+            let result = tokio::time::timeout(
+                READ_LIMIT,
+                provider.list_namespaces(Some(&scope.query), page),
+            )
+            .await;
+            let page = match result {
+                Ok(Ok(page)) => page,
+                Ok(Err(e)) => return failure(&r, &e),
+                Err(_) => {
+                    r.public()?;
+                    return Ok(CheckoutResult::unavailable(
+                        CheckoutUnavailable::Unreachable,
+                    ));
+                }
+            };
+            let items = page
+                .items
+                .into_iter()
+                .map(|n| CheckoutNamespace {
+                    full_path: n.full_path,
+                    name: n.name,
+                    kind: match n.kind {
+                        intent_sourcecontrol::gitlab::GitlabNamespaceKind::User => {
+                            CheckoutNamespaceKind::User
+                        }
+                        intent_sourcecontrol::gitlab::GitlabNamespaceKind::Group => {
+                            CheckoutNamespaceKind::Group
+                        }
+                    },
+                    avatar_url: n.avatar_url.filter(|_| lease.include_owner_avatar),
+                })
+                .collect();
+            let next_cursor = lease.next_cursor(scope, page.next_cursor)?;
+            Ok(CheckoutResult::Ready {
+                value: CheckoutNamespaces { items, next_cursor },
+            })
+        })
+    })
+}
+
+/// `name` of `checkout.createProject`: one segment of letters, digits, `.`,
+/// `_` or `-`, at most 255 bytes, not `.` / `..`, not ending in `.git` /
+/// `.atom` (any case), and not starting with `-`.
+fn valid_new_project_name(name: &str) -> bool {
+    // Checked first: the suffix slices below need ASCII byte boundaries.
+    let allowed = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    allowed
+        && !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !["git", "atom"].iter().any(|ext| {
+            name.len() > ext.len()
+                && name.as_bytes()[name.len() - ext.len() - 1] == b'.'
+                && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        })
+}
+
+pub(crate) fn create_project(
+    services: &Services,
+    q: CheckoutCreateProjectQuery,
+) -> BoxFuture<'_, Result<CheckoutResult<CheckoutCreatedProject>>> {
+    entry(
+        services,
+        &CheckoutFrame::CreateProject(q.clone()),
+        move |r| {
+            Box::pin(async move {
+                // Params are `-32602` before any forge request. The namespace
+                // follows the project-path segment rules, without needing a parent.
+                if !valid_new_project_name(&q.name) {
+                    return Err(Error::InvalidParams("invalid GitLab project name".into()));
+                }
+                // The whole `namespacePath/name` must fit the projectPath rules
+                // (1,024 bytes); `name` itself was checked above.
+                split_project(&format!("{}/{}", q.namespace_path, q.name))
+                    .map_err(|_| Error::InvalidParams("invalid GitLab namespace path".into()))?;
+                let visibility = match q.visibility.unwrap_or_default() {
+                    CheckoutVisibility::Private => {
+                        intent_sourcecontrol::gitlab::GitlabProjectVisibility::Private
+                    }
+                    CheckoutVisibility::Public => {
+                        intent_sourcecontrol::gitlab::GitlabProjectVisibility::Public
+                    }
+                };
+                let (lease, connection) = r.bind(&q.checkout_id, &q.revision).await?;
+                require_owner(&r)?;
+                let provider = match connection.provider() {
+                    Ok(provider) => provider,
+                    Err(error) => return failure(&r, &error),
+                };
+                let result = tokio::time::timeout(
+                    READ_LIMIT,
+                    provider.create_project(&q.namespace_path, &q.name, visibility),
+                )
+                .await;
+                let reason = match result {
+                    Ok(Ok(repo)) => {
+                        let project = project_wire(
+                            connection.instance_base_url(),
+                            repo,
+                            lease.include_owner_avatar,
+                        )?;
+                        // The created project must be exactly the one asked for.
+                        let expected = format!("{}/{}", q.namespace_path, q.name);
+                        if project.wire.project_path != expected {
+                            r.public()?;
+                            return Ok(CheckoutResult::unavailable(
+                                CheckoutUnavailable::InvalidTarget,
+                            ));
+                        }
+                        // A name check (`checkout.project`) answered 404 for
+                        // this then-missing path; the confirmed create lifts
+                        // that one denial so the project can be selected.
+                        connection.confirm_created_project(&expected)?;
+                        // Observed on this capture: branches, warm and
+                        // workspace.create accept it as a browsed project.
+                        connection
+                            .with_project_current(&project.wire.project_path, &mut || Ok(()))?;
+                        lease.remember(project.clone())?;
+                        r.private_projects(vec![project.wire.project_path.clone()])?;
+                        return Ok(CheckoutResult::Ready {
+                            value: CheckoutCreatedProject {
+                                project: project.wire,
+                            },
+                        });
+                    }
+                    Ok(Err(e)) if e.is_project_path_taken() => CheckoutUnavailable::NameTaken,
+                    // A namespace that is missing or does not let the user create
+                    // projects, or a path GitLab refuses: `invalid-target`, never
+                    // a denial that would retire the capture.
+                    Ok(Err(
+                        intent_sourcecontrol::Error::NotFound(_)
+                        | intent_sourcecontrol::Error::Conflict(_)
+                        | intent_sourcecontrol::Error::Provider(
+                            intent_sourcecontrol::error::ProviderFailure {
+                                kind:
+                                    intent_sourcecontrol::error::ProviderFailureKind::ResourceDenied
+                                    | intent_sourcecontrol::error::ProviderFailureKind::ProjectDenied,
+                                ..
+                            },
+                        ),
+                    )) => CheckoutUnavailable::InvalidTarget,
+                    Ok(Err(e)) => return failure(&r, &e),
+                    // The write may have landed; the client re-checks the name.
+                    Err(_) => CheckoutUnavailable::Unreachable,
+                };
+                r.public()?;
+                Ok(CheckoutResult::unavailable(reason))
+            })
+        },
+    )
+}
+
 async fn load_project(
     lease: &Lease,
     connection: &Arc<GitlabCheckoutConnection>,
@@ -1037,8 +1229,25 @@ pub(crate) fn project(
                     ))
                 }
             };
+            // §5.53: a path whose only refusal was a 404 answers `not-found`
+            // again without a forge request (repeated name checks).
+            if connection.project_known_missing(&path) {
+                r.public()?;
+                return Ok(CheckoutResult::unavailable(CheckoutUnavailable::NotFound));
+            }
             let project = match load_project(&lease, &connection, &path).await? {
                 Ok(p) => p,
+                // §5.53 "Creating a project": a name check reads a 404 as
+                // `not-found` ("available"); a 403 stays `access-denied`.
+                Err(intent_sourcecontrol::Error::Provider(
+                    intent_sourcecontrol::error::ProviderFailure {
+                        kind: intent_sourcecontrol::error::ProviderFailureKind::ProjectDenied,
+                        status: Some(404),
+                    },
+                )) => {
+                    r.public()?;
+                    return Ok(CheckoutResult::unavailable(CheckoutUnavailable::NotFound));
+                }
                 Err(e) => return failure(&r, &e),
             };
             r.private_projects(vec![path])?;

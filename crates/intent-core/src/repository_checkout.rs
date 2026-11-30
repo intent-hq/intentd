@@ -52,6 +52,70 @@ pub struct CheckoutBranchesQuery {
     pub cached: Option<bool>,
 }
 
+/// `sourceControl.checkout.namespaces`: one page of namespaces a project can
+/// be created in (`repoCreate: 1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckoutNamespacesQuery {
+    pub checkout_id: String,
+    pub revision: String,
+    pub query: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+}
+
+/// Visibility of a project `sourceControl.checkout.createProject` creates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckoutVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
+/// `sourceControl.checkout.createProject`: create `namespacePath/name`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckoutCreateProjectQuery {
+    pub checkout_id: String,
+    pub revision: String,
+    pub namespace_path: String,
+    pub name: String,
+    pub visibility: Option<CheckoutVisibility>,
+}
+
+/// Kind of a namespace a project can be created in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckoutNamespaceKind {
+    User,
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutNamespace {
+    pub full_path: String,
+    pub name: String,
+    pub kind: CheckoutNamespaceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutNamespaces {
+    pub items: Vec<CheckoutNamespace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutCreatedProject {
+    pub project: CheckoutProject,
+}
+
 /// Fixed repository configuration at a previously observed branch and immutable SHA.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -98,6 +162,8 @@ pub enum CheckoutFrame {
     Projects(CheckoutProjectsQuery),
     Project(CheckoutProjectQuery),
     Branches(CheckoutBranchesQuery),
+    Namespaces(CheckoutNamespacesQuery),
+    CreateProject(CheckoutCreateProjectQuery),
     Warm(CheckoutSelection),
     Create(CheckoutSelection),
     Release(CheckoutBinding),
@@ -195,6 +261,8 @@ pub enum CheckoutUnavailable {
     InvalidTarget,
     EmptyRepository,
     BranchChanged,
+    /// `checkout.createProject` only: the path is taken in the namespace.
+    NameTaken,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

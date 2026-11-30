@@ -212,6 +212,12 @@ pub(crate) fn with_repository_frame<T>(raw: &str, construct: impl FnOnce() -> T)
                 "sourceControl.checkout.repoConfig" => {
                     serde_json::from_value(params).ok().map(Frame::RepoConfig)
                 }
+                "sourceControl.checkout.namespaces" => {
+                    serde_json::from_value(params).ok().map(Frame::Namespaces)
+                }
+                "sourceControl.checkout.createProject" => serde_json::from_value(params)
+                    .ok()
+                    .map(Frame::CreateProject),
                 "sourceControl.checkout.warm" => {
                     serde_json::from_value(params).ok().map(Frame::Warm)
                 }

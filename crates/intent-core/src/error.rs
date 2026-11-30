@@ -183,6 +183,20 @@ pub enum Error {
     #[error("not available on an orchestrator: {0}")]
     OrchestratorMode(String),
 
+    /// `workspace.create` on an orchestrator named a local folder source
+    /// (`plainFolder`, `isNewRepo`, or a new local `repositoryPath`;
+    /// workspace.md "Local folders on an orchestrator"). Surfaces as
+    /// `-32003` with this exact message and `error.data = { code:
+    /// "orchestrator-mode" }`. Raised before any side effect.
+    #[error("New workspaces on an orchestrator use a GitHub or GitLab repository")]
+    OrchestratorLocalFolder,
+
+    /// `github.repos.create` named a repository the owner already has
+    /// (§5.27 "Creating repositories"). Surfaces as `-32602` with
+    /// `error.data = { code: "repo-name-taken" }`.
+    #[error("repository name already exists: {0}")]
+    RepoNameTaken(String),
+
     /// A named provider profile request failed (PROTOCOL §5.54). `data`
     /// carries the machine-readable discriminator (`data.code`, e.g.
     /// `invalid-params` + `fieldErrors`, `provider-profile-in-use` + `inUse`,
@@ -840,6 +854,7 @@ impl Error {
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
             | Error::SecretRequest { .. }
+            | Error::RepoNameTaken(_)
             | Error::ConversationGoal(_)
             | Error::InvalidInput(_)
             | Error::BaseRefUnresolvable { .. }
@@ -882,7 +897,10 @@ impl Error {
             // Unsupported: map to internal error for now
             | Error::Unsupported(_) => -32603,
             Error::Conflict { .. } => -32005,
-            Error::Forbidden(_) | Error::NodeMode(_) | Error::OrchestratorMode(_) => -32003,
+            Error::Forbidden(_)
+            | Error::NodeMode(_)
+            | Error::OrchestratorMode(_)
+            | Error::OrchestratorLocalFolder => -32003,
             Error::App(e) => e.rpc_code,
             Error::Invite(kind) => kind.code(),
         }

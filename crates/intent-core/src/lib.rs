@@ -143,6 +143,7 @@ pub use model::harness_uses_repository_monitor_guidance;
 #[doc(hidden)]
 pub use model::harness_versions_after_current;
 pub use model::token_usage_reported;
+pub use model::GithubRepoCreate;
 pub use model::MessageOrigin;
 pub use model::CURRENT_HARNESS_VERSION;
 pub use model::DISMISSED_QUESTIONS_MESSAGE_ID_KEY;

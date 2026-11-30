@@ -309,7 +309,7 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 }
 
 /// Canonical form when the path exists, else its lexical normal form.
-fn comparable(path: &Path) -> PathBuf {
+pub(crate) fn comparable(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexically(path))
 }
 
@@ -319,7 +319,7 @@ fn comparable(path: &Path) -> PathBuf {
 /// the missing tail is appended. `None` when the resolution is uncertain: a
 /// relative path, a missing tail holding `.`/`..`, a dangling symlink, or any
 /// I/O error other than not-found. Never normalizes lexically first.
-fn resolved(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolved(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }

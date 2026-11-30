@@ -184,6 +184,32 @@ pub trait WorkspaceApi: Send + Sync {
     > {
         Box::pin(async { Err(Error::Forbidden("Repository checkout unavailable".into())) })
     }
+    fn repository_checkout_namespaces(
+        &self,
+        _query: crate::repository_checkout::CheckoutNamespacesQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            crate::repository_checkout::CheckoutResult<
+                crate::repository_checkout::CheckoutNamespaces,
+            >,
+        >,
+    > {
+        Box::pin(async { Err(Error::Forbidden("Repository checkout unavailable".into())) })
+    }
+    fn repository_checkout_create_project(
+        &self,
+        _query: crate::repository_checkout::CheckoutCreateProjectQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            crate::repository_checkout::CheckoutResult<
+                crate::repository_checkout::CheckoutCreatedProject,
+            >,
+        >,
+    > {
+        Box::pin(async { Err(Error::Forbidden("Repository checkout unavailable".into())) })
+    }
     fn repository_checkout_repo_config(
         &self,
         _query: crate::repository_checkout::CheckoutRepoConfigQuery,
@@ -5190,6 +5216,30 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::github_repos_get not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `github.repos.owners` (`repoCreate: 1`): the accounts a new
+    /// repository can be created under → `{ owners: GithubRepoOwner[] }`.
+    fn github_repos_owners(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::github_repos_owners not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `github.repos.create` (`repoCreate: 1`): create `owner/name` with an
+    /// initial README commit → `{ repo: GithubRepo }`.
+    fn github_repos_create(
+        &self,
+        input: crate::GithubRepoCreate,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = input;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::github_repos_create not implemented".to_string(),
             ))
         })
     }

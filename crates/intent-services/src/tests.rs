@@ -17709,6 +17709,103 @@ pub(crate) mod pr {
     }
 
     #[intent_test_macros::daemon_test]
+    async fn github_repos_owners_lists_user_then_orgs() {
+        let (_t, svc) = github_svc().await;
+        let v = svc.github_repos_owners().await.expect("owners");
+        assert_eq!(
+            v,
+            serde_json::json!({"owners":[
+                {"login":"octocat","kind":"user","avatarUrl":"https://avatars.example/octocat"},
+                {"login":"acme","kind":"organization"}
+            ]})
+        );
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn github_repo_creation_is_host_owner_only() {
+        let (_t, svc) = github_svc().await;
+        let member = intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::new(),
+            host_role: intent_core::HostRole::Member,
+        };
+        let owners = intent_core::with_caller(member.clone(), svc.github_repos_owners())
+            .await
+            .unwrap_err();
+        let created = intent_core::with_caller(
+            member,
+            svc.github_repos_create(intent_core::GithubRepoCreate {
+                owner: "acme".into(),
+                name: "tool".into(),
+                private: true,
+                description: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        // Agents are refused too: creating a repository is a user action.
+        let agent = intent_core::Caller::Agent {
+            agent_id: intent_core::AgentId::from("agent-1"),
+        };
+        let agent_owners = intent_core::with_caller(agent.clone(), svc.github_repos_owners())
+            .await
+            .unwrap_err();
+        let agent_created = intent_core::with_caller(
+            agent,
+            svc.github_repos_create(intent_core::GithubRepoCreate {
+                owner: "acme".into(),
+                name: "tool".into(),
+                private: true,
+                description: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        for err in [owners, created, agent_owners, agent_created] {
+            assert!(
+                matches!(err, Error::Forbidden(ref d) if d == "repo-create-owner-only"),
+                "{err:?}"
+            );
+            assert_eq!(err.code(), -32003);
+        }
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn github_repos_create_returns_repo_and_types_a_taken_name() {
+        let (_t, svc) = github_svc().await;
+        let create = |name: &str| intent_core::GithubRepoCreate {
+            owner: "acme".into(),
+            name: name.into(),
+            private: true,
+            description: None,
+        };
+        let v = svc
+            .github_repos_create(create("tool"))
+            .await
+            .expect("create");
+        assert_eq!(v["repo"]["htmlUrl"], "https://github.com/acme/tool");
+        assert_eq!(v["repo"]["defaultBranch"], "main");
+
+        let taken = svc.github_repos_create(create("taken")).await.unwrap_err();
+        assert!(
+            matches!(taken, Error::RepoNameTaken(ref s) if s == "acme/taken"),
+            "{taken:?}"
+        );
+        assert_eq!(taken.code(), -32602);
+
+        // Any other conflict is not "taken".
+        let unconfirmed = svc
+            .github_repos_create(create("conflict"))
+            .await
+            .unwrap_err();
+        assert_eq!(unconfirmed.code(), -32603, "{unconfirmed:?}");
+        assert!(!matches!(unconfirmed, Error::RepoNameTaken(_)));
+
+        let denied = svc.github_repos_create(create("denied")).await.unwrap_err();
+        assert_eq!(denied.code(), -32603, "{denied:?}");
+        assert!(denied.to_string().contains("admin access"), "{denied}");
+    }
+
+    #[intent_test_macros::daemon_test]
     async fn github_branches_list_returns_names_and_null_next_token() {
         let (_t, svc) = github_svc().await;
         let v = svc
