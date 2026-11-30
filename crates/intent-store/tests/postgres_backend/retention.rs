@@ -20,7 +20,7 @@ use intent_store::postgres::delete_probe::{self, DeleteProbe};
 use intent_store::postgres::{PgPool, PostgresOptions, TenantId, WriterLimits};
 use intent_store::{Error, Store};
 use intentd_test_support::test_timeout;
-use tokio::sync::Notify;
+use intentd_test_support::PausePoint;
 
 use crate::harness::{
     admin_write, hold_writer_lock, open_trapped, tenant_rows, test_db, trapped_db,
@@ -161,18 +161,12 @@ fn probe(tenant: &str, configure: impl FnOnce(&mut DeleteProbe)) -> Arc<DeletePr
     probe
 }
 
-fn pausing_probe(tenant: &str) -> (Arc<DeleteProbe>, Arc<Notify>, Arc<Notify>) {
-    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+fn pausing_probe(tenant: &str) -> (Arc<DeleteProbe>, Arc<PausePoint>) {
+    let pause = PausePoint::new(format!("{tenant} sweep after its first batch"));
     let probe = probe(tenant, |p| {
-        p.pause_after_first_batch = std::sync::Mutex::new(Some((entered.clone(), release.clone())));
+        p.pause_after_first_batch = std::sync::Mutex::new(Some(pause.clone()));
     });
-    (probe, entered, release)
-}
-
-async fn until_paused(entered: &Notify) {
-    tokio::time::timeout(test_timeout(Duration::from_secs(30)), entered.notified())
-        .await
-        .expect("the sweep ran a first batch");
+    (probe, pause)
 }
 
 fn batches_on(probe: &DeleteProbe, table: &str) -> Vec<u64> {
@@ -240,13 +234,16 @@ async fn a_writer_of_the_same_tenant_runs_between_sweep_batches() {
         let tenant = format!("rt-interleave-{}", sweep.table().replace('_', "-"));
         let store = open_trapped(&db, &tenant).await;
         seed(&db, &tenant).await;
-        let (probe, entered, release) = pausing_probe(&tenant);
+        let (probe, pause) = pausing_probe(&tenant);
 
-        let sweeping = {
+        let mut sweeping = {
             let store = store.clone();
             tokio::spawn(async move { sweep.run(&store).await })
         };
-        until_paused(&entered).await;
+        assert!(
+            pause.reached(&mut sweeping).await.is_none(),
+            "the sweep is held after its first batch"
+        );
         tokio::time::timeout(
             test_timeout(Duration::from_secs(5)),
             store.set_setting("userRules", "\"x\""),
@@ -255,7 +252,7 @@ async fn a_writer_of_the_same_tenant_runs_between_sweep_batches() {
         .expect("a writer ran while the sweep was between batches")
         .unwrap();
         assert_eq!(batches_on(&probe, sweep.table()).len(), 1, "{sweep:?}");
-        release.notify_one();
+        pause.release();
 
         let removed = sweeping.await.unwrap().unwrap();
         delete_probe::set(&tenant, None);
@@ -329,14 +326,17 @@ async fn a_fenced_tenant_sweeps_nothing_more() {
         let tenant = format!("rt-fenced-mid-{name}");
         let store = open_owned(&db.app, &tenant).await;
         seed(&db, &tenant).await;
-        let (_probe, entered, release) = pausing_probe(&tenant);
-        let sweeping = {
+        let (_probe, pause) = pausing_probe(&tenant);
+        let mut sweeping = {
             let store = store.clone();
             tokio::spawn(async move { sweep.run(&store).await })
         };
-        until_paused(&entered).await;
+        assert!(
+            pause.reached(&mut sweeping).await.is_none(),
+            "the sweep is held after its first batch"
+        );
         assert!(store.tenant_fence().expect("an owned store").fire("test"));
-        release.notify_one();
+        pause.release();
         let refused = sweeping.await.unwrap();
         delete_probe::set(&tenant, None);
         assert!(

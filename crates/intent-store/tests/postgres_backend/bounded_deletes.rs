@@ -16,8 +16,8 @@ use intent_core::{AgentId, AgentSession, AgentStatus, Error, Workspace, Workspac
 use intent_store::postgres::delete_probe::{self, DeleteProbe};
 use intent_store::{PendingDelete, RepositoryWorkspaceDeleteDisposition, Store};
 use intentd_test_support::test_timeout;
+use intentd_test_support::PausePoint;
 use serde_json::json;
-use tokio::sync::Notify;
 
 use crate::harness::{admin_write, open_trapped, sqlite_store, tenant_rows, trapped_db, TestDb};
 
@@ -280,19 +280,13 @@ fn probe(tenant: &str, configure: impl FnOnce(&mut DeleteProbe)) -> Arc<DeletePr
 }
 
 /// A probe that pauses the purge after its first batch: returns it and the
-/// (entered, release) pair.
-fn pausing_probe(tenant: &str) -> (Arc<DeleteProbe>, Arc<Notify>, Arc<Notify>) {
-    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+/// pause point.
+fn pausing_probe(tenant: &str) -> (Arc<DeleteProbe>, Arc<PausePoint>) {
+    let pause = PausePoint::new(format!("{tenant} purge after its first batch"));
     let probe = probe(tenant, |p| {
-        p.pause_after_first_batch = std::sync::Mutex::new(Some((entered.clone(), release.clone())));
+        p.pause_after_first_batch = std::sync::Mutex::new(Some(pause.clone()));
     });
-    (probe, entered, release)
-}
-
-async fn until_paused(entered: &Notify) {
-    tokio::time::timeout(test_timeout(Duration::from_secs(30)), entered.notified())
-        .await
-        .expect("the purge ran a first batch");
+    (probe, pause)
 }
 
 /// How many batches the probe saw on `table`.
@@ -408,10 +402,13 @@ async fn a_writer_of_the_same_tenant_runs_between_purge_batches() {
     };
     let store = open_trapped(&db, SUBJECT).await;
     seed(&db, &store, SUBJECT).await;
-    let (probe, entered, release) = pausing_probe(SUBJECT);
+    let (probe, pause) = pausing_probe(SUBJECT);
 
-    let deleting = spawn_delete(&store);
-    until_paused(&entered).await;
+    let mut deleting = spawn_delete(&store);
+    assert!(
+        pause.reached(&mut deleting).await.is_none(),
+        "the purge is held after its first batch"
+    );
     // The delete is between batches: another writer of the tenant commits.
     tokio::time::timeout(
         test_timeout(Duration::from_secs(5)),
@@ -425,7 +422,7 @@ async fn a_writer_of_the_same_tenant_runs_between_purge_batches() {
         .await
         .unwrap();
     assert_eq!(probe.batches().len(), 1);
-    release.notify_one();
+    pause.release();
 
     let outcome = deleting.await.unwrap();
     delete_probe::set(SUBJECT, None);
@@ -454,10 +451,13 @@ async fn rows_added_while_a_workspace_drains_go_with_it() {
     };
     let store = open_trapped(&db, SUBJECT).await;
     seed(&db, &store, SUBJECT).await;
-    let (probe, entered, release) = pausing_probe(SUBJECT);
+    let (probe, pause) = pausing_probe(SUBJECT);
 
-    let deleting = spawn_delete(&store);
-    until_paused(&entered).await;
+    let mut deleting = spawn_delete(&store);
+    assert!(
+        pause.reached(&mut deleting).await.is_none(),
+        "the purge is held after its first batch"
+    );
     store.insert_agent_session(&agent("a3", WS)).await.unwrap();
     admin_write(
         &db.admin,
@@ -474,7 +474,7 @@ async fn rows_added_while_a_workspace_drains_go_with_it() {
         ),
     )
     .await;
-    release.notify_one();
+    pause.release();
 
     let outcome = deleting.await.unwrap();
     delete_probe::set(SUBJECT, None);
@@ -532,10 +532,13 @@ async fn desktop_writes_of_other_workspaces_run_while_a_workspace_drains() {
                 .await
         }
     };
-    let (_probe, entered, release) = pausing_probe(SUBJECT);
+    let (_probe, pause) = pausing_probe(SUBJECT);
 
-    let deleting = spawn_delete(&store);
-    until_paused(&entered).await;
+    let mut deleting = spawn_delete(&store);
+    assert!(
+        pause.reached(&mut deleting).await.is_none(),
+        "the purge is held after its first batch"
+    );
     tokio::time::timeout(
         test_timeout(Duration::from_secs(5)),
         store.desktop_invalidate_restart(),
@@ -554,7 +557,7 @@ async fn desktop_writes_of_other_workspaces_run_while_a_workspace_drains() {
         terminal(store.clone(), WS, "a1", "s-doomed").await,
         Err(Error::Forbidden(_))
     ));
-    release.notify_one();
+    pause.release();
 
     let outcome = deleting.await.unwrap();
     delete_probe::set(SUBJECT, None);
@@ -755,16 +758,19 @@ async fn a_failed_late_session_settlement_still_reports_the_commit() {
     };
     let store = open_trapped(&db, SUBJECT).await;
     seed(&db, &store, SUBJECT).await;
-    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let pause = PausePoint::new("purge after its first batch");
     probe(SUBJECT, |p| {
-        p.pause_after_first_batch = std::sync::Mutex::new(Some((entered.clone(), release.clone())));
+        p.pause_after_first_batch = std::sync::Mutex::new(Some(pause.clone()));
         p.fail_late_settlement = true;
     });
 
-    let deleting = spawn_delete(&store);
-    until_paused(&entered).await;
+    let mut deleting = spawn_delete(&store);
+    assert!(
+        pause.reached(&mut deleting).await.is_none(),
+        "the purge is held after its first batch"
+    );
     store.insert_agent_session(&agent("a3", WS)).await.unwrap();
-    release.notify_one();
+    pause.release();
 
     let outcome = deleting.await.unwrap();
     delete_probe::set(SUBJECT, None);
