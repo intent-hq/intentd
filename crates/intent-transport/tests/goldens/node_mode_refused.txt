@@ -227,8 +227,10 @@ github.pulls.updateBranch
 github.relatedRepos.list
 github.replyReviewComment
 github.repoConfig.get
+github.repos.create
 github.repos.get
 github.repos.list
+github.repos.owners
 github.repos.search
 github.resolveThread
 github.revoke
@@ -416,6 +418,8 @@ sourceControl.authStatus
 sourceControl.cancelAuth
 sourceControl.checkout.branches
 sourceControl.checkout.capture
+sourceControl.checkout.createProject
+sourceControl.checkout.namespaces
 sourceControl.checkout.project
 sourceControl.checkout.projects
 sourceControl.checkout.release

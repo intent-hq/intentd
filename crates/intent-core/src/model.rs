@@ -1619,6 +1619,18 @@ pub struct WorkspaceCreate {
     pub origin_request: Option<WorkspaceCreateOriginRequest>,
 }
 
+/// Params of `github.repos.create` (§5.27 "Creating repositories"). The
+/// router validates `owner` / `name` as GitHub slugs before any forge request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubRepoCreate {
+    pub owner: String,
+    pub name: String,
+    /// Absent → `true`.
+    pub private: bool,
+    /// Passed through only when non-blank.
+    pub description: Option<String>,
+}
+
 /// Provenance of a `workspace.create` (see [`WorkspaceCreate::origin`]),
 /// serialized verbatim as the `workspace:created` event's `data.origin`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -403,6 +403,41 @@ impl SourceControl for StubForge {
             updated_at: None,
         })
     }
+    async fn list_repo_owners(&self) -> ScResult<Vec<intent_sourcecontrol::RepoOwner>> {
+        Ok(vec![
+            intent_sourcecontrol::RepoOwner {
+                login: "octocat".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::User,
+                avatar_url: Some("https://avatars.example/octocat".into()),
+            },
+            intent_sourcecontrol::RepoOwner {
+                login: "acme".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::Organization,
+                avatar_url: None,
+            },
+        ])
+    }
+    /// `taken` → GitHub's 422 "name already exists"; `denied` → an auth
+    /// failure (missing scope / org policy); anything else is created.
+    async fn create_repo(&self, input: intent_sourcecontrol::NewRepo) -> ScResult<Repo> {
+        match input.name.as_str() {
+            "taken" => Err(ScError::Conflict(
+                "Repository creation failed.: name already exists on this account".into(),
+            )),
+            "denied" => Err(ScError::Auth(
+                "You need admin access to the organization".into(),
+            )),
+            _ => Ok(Repo {
+                owner_avatar_url: None,
+                url: Some(format!("https://github.com/{}/{}", input.owner, input.name)),
+                owner: input.owner,
+                name: input.name,
+                default_branch: Some("main".into()),
+                created_at: None,
+                updated_at: None,
+            }),
+        }
+    }
     async fn list_remote_branches(
         &self,
         _: &str,

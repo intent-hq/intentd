@@ -147,3 +147,59 @@ fn checkout_config_golden_matches_actual_wire_serialization() {
         golden["unavailable"]
     );
 }
+
+#[test]
+fn create_project_query_defaults_private_and_rejects_unknown_visibility_or_authority() {
+    let base = json!({"checkoutId":"c","revision":"r","namespacePath":"team/sub","name":"app"});
+    let parsed: CheckoutCreateProjectQuery = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(
+        parsed.visibility.unwrap_or_default(),
+        CheckoutVisibility::Private
+    );
+    let mut public = base.clone();
+    public["visibility"] = json!("public");
+    assert_eq!(
+        serde_json::from_value::<CheckoutCreateProjectQuery>(public)
+            .unwrap()
+            .visibility,
+        Some(CheckoutVisibility::Public)
+    );
+    for (key, value) in [
+        ("visibility", json!("internal")),
+        ("workspaceId", json!("w")),
+        ("namespaceId", json!(7)),
+    ] {
+        let mut bad = base.clone();
+        bad[key] = value;
+        assert!(
+            serde_json::from_value::<CheckoutCreateProjectQuery>(bad).is_err(),
+            "{key}"
+        );
+    }
+    let mut extra = json!({"checkoutId":"c","revision":"r"});
+    extra["projectPath"] = json!("x/y");
+    assert!(serde_json::from_value::<CheckoutNamespacesQuery>(extra).is_err());
+}
+
+#[test]
+fn namespaces_and_name_taken_serialize_to_the_documented_wire() {
+    let page = CheckoutNamespaces {
+        items: vec![CheckoutNamespace {
+            full_path: "team/sub".into(),
+            name: "Sub".into(),
+            kind: CheckoutNamespaceKind::Group,
+            avatar_url: None,
+        }],
+        next_cursor: None,
+    };
+    assert_eq!(
+        serde_json::to_value(page).unwrap(),
+        json!({"items":[{"fullPath":"team/sub","name":"Sub","kind":"group"}]})
+    );
+    let taken: CheckoutResult<CheckoutCreatedProject> =
+        CheckoutResult::unavailable(CheckoutUnavailable::NameTaken);
+    assert_eq!(
+        serde_json::to_value(taken).unwrap(),
+        json!({"status":"unavailable","reason":"name-taken"})
+    );
+}

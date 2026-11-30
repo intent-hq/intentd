@@ -589,6 +589,9 @@ mod native;
 #[path = "checkout/avatars.rs"]
 mod avatars;
 
+#[path = "checkout/create.rs"]
+mod create;
+
 #[intent_test_macros::daemon_test]
 async fn checkout_public_tls_auth_settings_transition_and_cancel_preserve_full_prefix() {
     let server = Server::new().await;

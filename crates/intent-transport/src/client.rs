@@ -139,6 +139,10 @@ pub(crate) fn server_json(
     capabilities["scriptOutputCursor"] = json!(1);
     // Per-agent CoW sandboxes are retired (protocol 16).
     capabilities["agentIsolation"] = json!(2);
+    // Repository creation (§5.27 "Creating repositories", §5.53 "Creating a
+    // project"): `github.repos.owners` / `create` and, with
+    // `gitlabCheckout`, `sourceControl.checkout.namespaces` / `createProject`.
+    capabilities["repoCreate"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,

@@ -92,6 +92,7 @@ mod link_traffic_ops;
 pub mod lock_order;
 pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
 mod node_invite_ops;
+mod orchestrator_create;
 mod plain_folder;
 mod remote_machine_ops;
 pub use remote_machine_ops::homes_unsupported;
@@ -20104,6 +20105,34 @@ impl WorkspaceApi for Services {
         repository_native_wire::checkout::branches(self, query)
     }
 
+    fn repository_checkout_namespaces(
+        &self,
+        query: intent_core::repository_checkout::CheckoutNamespacesQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            intent_core::repository_checkout::CheckoutResult<
+                intent_core::repository_checkout::CheckoutNamespaces,
+            >,
+        >,
+    > {
+        repository_native_wire::checkout::namespaces(self, query)
+    }
+
+    fn repository_checkout_create_project(
+        &self,
+        query: intent_core::repository_checkout::CheckoutCreateProjectQuery,
+    ) -> BoxFuture<
+        '_,
+        Result<
+            intent_core::repository_checkout::CheckoutResult<
+                intent_core::repository_checkout::CheckoutCreatedProject,
+            >,
+        >,
+    > {
+        repository_native_wire::checkout::create_project(self, query)
+    }
+
     fn repository_checkout_repo_config(
         &self,
         query: intent_core::repository_checkout::CheckoutRepoConfigQuery,
@@ -22955,6 +22984,9 @@ impl WorkspaceApi for Services {
             };
             // Creation is host-wide and must also work before any workspace exists.
             boxed_await(|| services.require_workspace_creator("workspace.create")).await?;
+            // workspace.md "Local folders on an orchestrator": refused
+            // before any side effect.
+            boxed_await(|| services.refuse_local_folder_on_orchestrator(&input)).await?;
             // Proposal origin (PROTOCOL §5.1, intent-hq/intent#8086): shape
             // `-32602`s here, before any side effect; resolved after success.
             // Boxed like the create op below: inlining these futures grows
@@ -34936,6 +34968,53 @@ impl WorkspaceApi for Services {
                 Err(intent_sourcecontrol::Error::NotFound(_)) => {
                     Ok(serde_json::json!({ "repo": serde_json::Value::Null }))
                 }
+                Err(e) => Err(pr_ops::map_sc_err(e)),
+            }
+        })
+    }
+
+    fn github_repos_owners(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let injected = self.source_control.clone();
+        self.execution_call(async move {
+            self.require_host_execution("github.reposOwners").await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
+            let owners = sc.list_repo_owners().await.map_err(pr_ops::map_sc_err)?;
+            Ok(serde_json::json!({ "owners": owners }))
+        })
+    }
+
+    fn github_repos_create(
+        &self,
+        input: intent_core::GithubRepoCreate,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let injected = self.source_control.clone();
+        self.execution_call(async move {
+            self.require_host_execution("github.reposCreate").await?;
+            let sc = pr_ops::resolve_source_control(
+                injected,
+                self.github_api_base_uri.as_deref(),
+                &self.secret_source(),
+            )
+            .await?;
+            let slug = format!("{}/{}", input.owner, input.name);
+            let created = sc
+                .create_repo(intent_sourcecontrol::NewRepo {
+                    owner: input.owner,
+                    name: input.name,
+                    private: input.private,
+                    description: input.description,
+                })
+                .await;
+            match created {
+                Ok(r) => Ok(serde_json::json!({ "repo": github_browse_ops::repo_to_wire(&r) })),
+                // §5.27 "Creating repositories": a taken name is `-32602`
+                // `repo-name-taken`; every other forge failure stays `-32603`.
+                Err(e) if e.is_repo_name_taken() => Err(Error::RepoNameTaken(slug)),
                 Err(e) => Err(pr_ops::map_sc_err(e)),
             }
         })

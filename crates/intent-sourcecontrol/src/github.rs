@@ -416,8 +416,9 @@ fn rest_per_page(limit: u8) -> u64 {
 /// surfaced by octocrab's generic `get`).
 /// `GET /user/orgs` page size for `github.repos.owners`.
 const OWNER_ORG_PAGE_SIZE: usize = 100;
-/// Safety bound on `GET /user/orgs` pages (10,000 organizations).
-const OWNER_ORG_MAX_PAGES: usize = 100;
+/// Safety bound on `GET /user/orgs` pages (1,000 organizations), which keeps
+/// the `github.repos.owners` reply under the read payload budget.
+const OWNER_ORG_MAX_PAGES: usize = 10;
 
 fn rest_next_cursor(page: u64, fetched: usize, per_page: u64) -> Option<String> {
     if per_page > 0 && fetched as u64 == per_page {

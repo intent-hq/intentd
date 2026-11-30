@@ -263,6 +263,41 @@ impl SourceControl for RecordingForge {
             next_cursor: Some("2".into()),
         })
     }
+    async fn list_repo_owners(&self) -> ScResult<Vec<intent_sourcecontrol::RepoOwner>> {
+        self.calls.lock().unwrap().push(json!(["owners"]));
+        Ok(vec![
+            intent_sourcecontrol::RepoOwner {
+                login: "octo".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::User,
+                avatar_url: Some("https://avatars.example/octo".into()),
+            },
+            intent_sourcecontrol::RepoOwner {
+                login: "acme".into(),
+                kind: intent_sourcecontrol::RepoOwnerKind::Organization,
+                avatar_url: None,
+            },
+        ])
+    }
+    async fn create_repo(&self, input: intent_sourcecontrol::NewRepo) -> ScResult<Repo> {
+        self.calls.lock().unwrap().push(json!([
+            "createRepo",
+            input.owner,
+            input.name,
+            input.private,
+            input.description
+        ]));
+        if input.name == "taken" {
+            return Err(intent_sourcecontrol::Error::Conflict(
+                "Repository creation failed.: name already exists on this account".into(),
+            ));
+        }
+        Ok(serde_json::from_value(json!({
+            "owner": input.owner, "name": input.name,
+            "url": format!("https://github.com/{}/{}", input.owner, input.name),
+            "defaultBranch": "main"
+        }))
+        .unwrap())
+    }
     async fn get_repo(&self, owner: &str, repo: &str) -> ScResult<Repo> {
         self.calls
             .lock()
@@ -1685,4 +1720,80 @@ async fn home_pull_details_wire_contract() {
         assert!(error.get("error").is_some(), "{error}");
         assert!(error.get("result").is_none());
     }
+}
+
+/// §5.27 "Creating repositories": `github.repos.owners` / `github.repos.create`
+/// over pinned TLS WSS, byte-for-byte, including the slug validation that runs
+/// before any forge call and the typed taken-name error.
+#[intent_test_macros::daemon_test]
+async fn repos_owners_and_create_wire_contract() {
+    let fx = boot().await;
+    let mut ws = connect(fx.port, fx.cfg.clone()).await;
+    let owners = wss_rpc_envelope(&mut ws, 1, "github.repos.owners", json!({})).await;
+    assert_eq!(
+        owners,
+        json!({"jsonrpc":"2.0","id":1,"result":{"owners":[
+            {"login":"octo","kind":"user","avatarUrl":"https://avatars.example/octo"},
+            {"login":"acme","kind":"organization"}
+        ]}})
+    );
+
+    let created = wss_rpc_envelope(
+        &mut ws,
+        2,
+        "github.repos.create",
+        json!({"owner":"acme","name":"new-app","description":"An app"}),
+    )
+    .await;
+    assert_eq!(
+        created,
+        json!({"jsonrpc":"2.0","id":2,"result":{"repo":{
+            "owner":"acme","name":"new-app","htmlUrl":"https://github.com/acme/new-app","defaultBranch":"main"
+        }}})
+    );
+
+    let before = fx.forge.calls.lock().unwrap().len();
+    for (id, params, field) in [
+        (3, json!({"owner":"acme"}), "name"),
+        (4, json!({"owner":"ac/me","name":"x"}), "owner"),
+        (5, json!({"owner":"acme","name":".."}), "name"),
+        (6, json!({"owner":"acme","name":"a b"}), "name"),
+        (
+            7,
+            json!({"owner":"acme","name":"x","private":"yes"}),
+            "private",
+        ),
+    ] {
+        let v = wss_rpc_envelope(&mut ws, id, "github.repos.create", params).await;
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains(field),
+            "{field}: {v}"
+        );
+    }
+    assert_eq!(
+        fx.forge.calls.lock().unwrap().len(),
+        before,
+        "invalid params never reach the forge"
+    );
+
+    let taken = wss_rpc_envelope(
+        &mut ws,
+        8,
+        "github.repos.create",
+        json!({"owner":"acme","name":"taken","private":false}),
+    )
+    .await;
+    assert_eq!(taken["error"]["code"], -32602, "{taken}");
+    assert_eq!(taken["error"]["data"], json!({"code":"repo-name-taken"}));
+
+    let calls = fx.forge.calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&json!(["createRepo", "acme", "new-app", true, "An app"])),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&json!(["createRepo", "acme", "taken", false, null])),
+        "{calls:?}"
+    );
 }

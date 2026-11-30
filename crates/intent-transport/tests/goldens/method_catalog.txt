@@ -279,8 +279,10 @@ router github.pulls.updateBranch
 router github.relatedRepos.list
 router github.replyReviewComment
 router github.repoConfig.get
+router github.repos.create
 router github.repos.get
 router github.repos.list
+router github.repos.owners
 router github.repos.search
 router github.resolveThread
 router github.revoke
@@ -439,6 +441,8 @@ router sourceControl.authStatus
 router sourceControl.cancelAuth
 router sourceControl.checkout.branches
 router sourceControl.checkout.capture
+router sourceControl.checkout.createProject
+router sourceControl.checkout.namespaces
 router sourceControl.checkout.project
 router sourceControl.checkout.projects
 router sourceControl.checkout.release

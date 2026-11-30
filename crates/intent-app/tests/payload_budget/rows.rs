@@ -2305,6 +2305,11 @@ pub const PROXY_CANNOT_EXERCISE: &[(&str, &str, &str)] = &[
         "Native checkout lease; page size capped at 100 by `page_scope` (limit outside 1–100 is -32602).",
     ),
     (
+        "sourceControl.checkout.namespaces",
+        "-32602",
+        "Native checkout lease; page size capped at 100 by `page_scope` (limit outside 1–100 is -32602).",
+    ),
+    (
         "sourceControl.checkout.project",
         "-32602",
         "Native checkout lease; one project, no page.",
@@ -2505,6 +2510,11 @@ pub fn proxy_rows() -> Vec<Row> {
             vec![v("default", gh.clone(), Fixed(""))],
         ),
         row("github.repos.list", paged(json!({}), "/repos", json!({}))),
+        fixed(
+            "github.repos.owners",
+            single("The user and its organizations, at most 10 GitHub pages of 100."),
+            vec![v("default", json!({}), Fixed(""))],
+        ),
         row("github.repos.search", {
             let mut variants = paged(json!({ "query": "large" }), "/repos", json!({}));
             variants.retain(|v| v.name != "perPage=1000");

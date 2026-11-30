@@ -17709,6 +17709,47 @@ pub(crate) mod pr {
     }
 
     #[intent_test_macros::daemon_test]
+    async fn github_repos_owners_lists_user_then_orgs() {
+        let (_t, svc) = github_svc().await;
+        let v = svc.github_repos_owners().await.expect("owners");
+        assert_eq!(
+            v,
+            serde_json::json!({"owners":[
+                {"login":"octocat","kind":"user","avatarUrl":"https://avatars.example/octocat"},
+                {"login":"acme","kind":"organization"}
+            ]})
+        );
+    }
+
+    #[intent_test_macros::daemon_test]
+    async fn github_repos_create_returns_repo_and_types_a_taken_name() {
+        let (_t, svc) = github_svc().await;
+        let create = |name: &str| intent_core::GithubRepoCreate {
+            owner: "acme".into(),
+            name: name.into(),
+            private: true,
+            description: None,
+        };
+        let v = svc
+            .github_repos_create(create("tool"))
+            .await
+            .expect("create");
+        assert_eq!(v["repo"]["htmlUrl"], "https://github.com/acme/tool");
+        assert_eq!(v["repo"]["defaultBranch"], "main");
+
+        let taken = svc.github_repos_create(create("taken")).await.unwrap_err();
+        assert!(
+            matches!(taken, Error::RepoNameTaken(ref s) if s == "acme/taken"),
+            "{taken:?}"
+        );
+        assert_eq!(taken.code(), -32602);
+
+        let denied = svc.github_repos_create(create("denied")).await.unwrap_err();
+        assert_eq!(denied.code(), -32603, "{denied:?}");
+        assert!(denied.to_string().contains("admin access"), "{denied}");
+    }
+
+    #[intent_test_macros::daemon_test]
     async fn github_branches_list_returns_names_and_null_next_token() {
         let (_t, svc) = github_svc().await;
         let v = svc

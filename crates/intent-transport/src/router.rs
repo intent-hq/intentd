@@ -572,6 +572,20 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: format!("Not available on an orchestrator: {detail}"),
             data: Some(json!({ "code": "orchestrator-mode", "detail": detail })),
         },
+        // workspace.md "Local folders on an orchestrator": the exact
+        // documented message, `data.code: "orchestrator-mode"`.
+        ref e @ Error::OrchestratorLocalFolder => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "orchestrator-mode" })),
+        },
+        // §5.27 "Creating repositories": a taken name is `-32602`
+        // `repo-name-taken`.
+        ref e @ Error::RepoNameTaken(_) => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "repo-name-taken" })),
+        },
         // Invite / identity-only join refusal (multiplayer w4): the kind's
         // own code with the stable `data.code` so an invite client can route
         // "expired" / "pin mismatch" / "denied" without matching on prose.
@@ -2146,6 +2160,24 @@ async fn source_control_methods(
                 .map_err(|e| invalid_params(e.to_string()))?;
             let result = api
                 .repository_checkout_branches(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.namespaces" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_namespaces(query)
+                .await
+                .map_err(domain_to_rpc)?;
+            Ok(json!(result))
+        }
+        "sourceControl.checkout.createProject" => {
+            let query = serde_json::from_value(Value::Object(params.clone()))
+                .map_err(|e| invalid_params(e.to_string()))?;
+            let result = api
+                .repository_checkout_create_project(query)
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(json!(result))
@@ -4903,6 +4935,28 @@ async fn github_methods(
                 .await
                 .map_err(domain_to_rpc)?;
             Ok(r)
+        }
+        // §5.27 "Creating repositories" (`repoCreate: 1`).
+        "github.repos.owners" => api.github_repos_owners().await.map_err(domain_to_rpc),
+        "github.repos.create" => {
+            let owner = require_str_param(params, "owner")?;
+            let name = require_str_param(params, "name")?;
+            validate_repo_slug_part("owner", &owner, true)?;
+            validate_repo_slug_part("name", &name, false)?;
+            let private = opt_bool_strict(params, "private")?.unwrap_or(true);
+            let description = match params.get("description") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(d)) => Some(d.clone()),
+                Some(_) => return Err(invalid_params("description must be a string")),
+            };
+            api.github_repos_create(intent_core::GithubRepoCreate {
+                owner,
+                name,
+                private,
+                description,
+            })
+            .await
+            .map_err(domain_to_rpc)
         }
         "github.repoConfig.get" => {
             let owner = require_str_param(params, "owner")?;

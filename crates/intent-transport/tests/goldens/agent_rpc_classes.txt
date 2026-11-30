@@ -229,8 +229,10 @@ mutating github.pulls.updateBranch
 read github.relatedRepos.list
 mutating github.replyReviewComment
 read github.repoConfig.get
+mutating github.repos.create
 read github.repos.get
 read github.repos.list
+read github.repos.owners
 read github.repos.search
 mutating github.resolveThread
 forbidden-to-agent github.revoke
@@ -422,6 +424,8 @@ read sourceControl.authStatus
 forbidden-to-agent sourceControl.cancelAuth
 read sourceControl.checkout.branches
 mutating sourceControl.checkout.capture
+mutating sourceControl.checkout.createProject
+read sourceControl.checkout.namespaces
 read sourceControl.checkout.project
 read sourceControl.checkout.projects
 mutating sourceControl.checkout.release
