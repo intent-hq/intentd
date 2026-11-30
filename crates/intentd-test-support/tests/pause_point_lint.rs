@@ -23,7 +23,11 @@
 //! - **Shape** (anywhere, production code too): its named fields include one
 //!   of [`ENTERED_FIELDS`] and one of [`RELEASE_FIELDS`] (`entered` +
 //!   `release`), whatever it is called. Outside test code both fields must
-//!   also hold a signal type ([`SIGNAL_TYPES`]: `Notify`, a channel end, …). Test seams built into the library
+//!   also hold a signal type ([`SIGNAL_TYPES`]: `Notify`, a channel end, …).
+//! - **Notify pair** (anywhere): a parenthesized group with two or more
+//!   elements that each name a `Notify` — the tuple form of the same pause
+//!   (`Mutex<Option<(Arc<Notify>, Arc<Notify>)>>`, `(Notify::new(),
+//!   Notify::new())`, or `entered: &Notify, release: &Notify` parameters). Test seams built into the library
 //!   (`SupervisePark`, `CompletionClassifyPark`) used to be ungated, so a
 //!   test-code-only scan never saw their unbounded waits.
 //!
@@ -43,8 +47,8 @@
 use std::collections::BTreeMap;
 
 use intentd_test_support::source_lint::{
-    count_baseline_file, markers_by_line, read_count_baselines, statement_line, test_code_files,
-    tokenize, workspace_root, write_count_baselines, Marker, TestCodeText, Token,
+    count_baseline_file, markers_by_line, matching_close, read_count_baselines, statement_line,
+    test_code_files, tokenize, workspace_root, write_count_baselines, Marker, TestCodeText, Token,
 };
 
 const TAG: &str = "pause-point";
@@ -227,6 +231,30 @@ fn why(tokens: &[Token], at: usize, in_test: bool) -> Option<String> {
     (has(ENTERED_FIELDS) && has(RELEASE_FIELDS)).then(|| name.clone())
 }
 
+/// Name of a [`Hit`] for an `(entered, release)` Notify pair.
+const NOTIFY_PAIR: &str = "(Notify, Notify)";
+
+/// Whether the `(` at `open` groups two or more elements that each name a
+/// `Notify`: an `(entered, release)` pair as a type (`Option<(Arc<Notify>,
+/// Arc<Notify>)>`), a constructor or a parameter list.
+fn is_notify_pair(tokens: &[Token], open: usize) -> bool {
+    let Some(close) = matching_close(tokens, open) else {
+        return false;
+    };
+    let depth = tokens[open].depth + 1;
+    let mut with_notify = 0;
+    let mut current = false;
+    for t in &tokens[open + 1..close] {
+        if t.depth == depth && t.is(",") {
+            with_notify += usize::from(current);
+            current = false;
+        } else {
+            current |= t.is("Notify");
+        }
+    }
+    with_notify + usize::from(current) >= 2
+}
+
 fn scan_source(src: &str, whole: bool) -> Vec<Hit> {
     let text = TestCodeText::new(src, whole);
     let markers = markers_by_line(src, &text.lexed.line_comments, TAG);
@@ -239,11 +267,15 @@ fn scan_source(src: &str, whole: bool) -> Vec<Hit> {
     let tokens = tokenize(&text.chars);
     let mut out = Vec::new();
     for (at, token) in tokens.iter().enumerate() {
-        if !token.is("struct") || !tokens.get(at + 1).is_some_and(Token::is_ident) {
-            continue;
-        }
         let in_test = text.in_test(token.start);
-        let Some(name) = why(&tokens, at, in_test) else {
+        let name = if token.is("(") && is_notify_pair(&tokens, at) {
+            NOTIFY_PAIR.to_string()
+        } else if token.is("struct") && tokens.get(at + 1).is_some_and(Token::is_ident) {
+            let Some(name) = why(&tokens, at, in_test) else {
+                continue;
+            };
+            name
+        } else {
             continue;
         };
         let consulted = [
@@ -304,7 +336,12 @@ fn report(found: &BTreeMap<String, Vec<Hit>>, baseline: &BTreeMap<String, usize>
                     } else {
                         ""
                     };
-                    out.push(format!("  {path}:{}: struct {}{gate}", hit.line, hit.name));
+                    let kind = if hit.name == NOTIFY_PAIR {
+                        ""
+                    } else {
+                        "struct "
+                    };
+                    out.push(format!("  {path}:{}: {kind}{}{gate}", hit.line, hit.name));
                 }
                 out.push(
                     "  fix: hold an `intentd_test_support::PausePoint` instead — the fake calls \
@@ -339,9 +376,14 @@ fn test_pause_points_use_the_bounded_helper() {
     // shape (`scan_source`).
     let found: BTreeMap<String, Vec<Hit>> = test_code_files(&root)
         .into_iter()
-        // Blanking only removes text, so a file without `struct` has no hit;
+        // Blanking only removes text, so a file without `struct` or
+        // `Notify` has no hit;
         // a baselined one is kept so its entry reads "none left", not "gone".
-        .filter(|file| file.src.contains("struct") || baseline.contains_key(&file.rel))
+        .filter(|file| {
+            file.src.contains("struct")
+                || file.src.contains("Notify")
+                || baseline.contains_key(&file.rel)
+        })
         .map(|file| {
             let hits = scan_source(&file.src, file.whole);
             (file.rel, hits)
@@ -449,6 +491,23 @@ struct StoreGate(Arc<intentd_test_support::PausePoint>);
 struct Gate { entered: Notify, release: Semaphore }
 ";
     assert_eq!(names(src, true), vec![(3, "Gate".into())]);
+}
+
+#[test]
+fn notify_pairs_are_flagged_as_types_values_and_parameters() {
+    let src = "\
+struct Probe { pause: Mutex<Option<(Arc<Notify>, Arc<Notify>)>> }
+fn gate() { let g = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new())); }
+async fn hold(entered: &Notify, release: &Notify) {}
+fn one(changed: &Notify, n: usize) {}
+const S: (u8, u8) = (1, 2);
+";
+    let pair = || NOTIFY_PAIR.to_string();
+    assert_eq!(
+        names(src, true),
+        vec![(1, pair()), (2, pair()), (3, pair())]
+    );
+    assert_eq!(names(src, false).len(), 3, "production code counts too");
 }
 
 #[test]
