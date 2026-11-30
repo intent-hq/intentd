@@ -1638,10 +1638,10 @@ clear the selection.
 In **Home → Workspaces**, PR badges update as Intent observes changes.
 **Queued** (purple hourglass) means the PR is in the merge queue, including while
 queue checks are running. You do not need to open the workspace or hover over the
-PR to receive these updates. In chat, the icon on each **Monitoring PR** row shows
-the same status as the Home badge: **Queued**, **Conflict**, **CI failed**, or
-**Open**. It stays a plain PR icon while monitoring is paused or before the first
-check. Older versions may differ.
+PR to receive these updates. In chat, the icon on each **Monitoring PR** row uses
+the Home badge's icons for **Queued**, **Conflict**, **CI failed**, **Draft**, or
+**Open**. It stays a plain PR icon while monitoring is paused or unavailable, or
+before the first check. Older versions may differ.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/ui/tooltip/GitHubLinkCard.svelte; src/lib/components/chat/MonitoredPrsRow.svelte; src/lib/components/workspace/sidebar/sidebar-changes-utils.ts; src/lib/utils/merge-queue.ts. -->
 
