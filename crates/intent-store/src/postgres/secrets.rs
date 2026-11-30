@@ -379,6 +379,17 @@ impl PgStore {
     }
 }
 
+/// Record a write attempt of `nonce` in an account's candidate nonces: a
+/// committed write replaces them all; a failed one joins them, since its
+/// error may follow a commit that landed, while the row may still hold the
+/// earlier committed write.
+fn record_attempt(nonces: &mut Vec<Vec<u8>>, nonce: Vec<u8>, committed: bool) {
+    if committed {
+        nonces.clear();
+    }
+    nonces.push(nonce);
+}
+
 /// One tenant's secrets, encrypted in its Postgres rows (see the module
 /// docs). Cheap to clone. The `*_blocking` methods serve the synchronous
 /// `SecretStore` trait of `intent-services`.
@@ -387,14 +398,14 @@ pub struct TenantSecretStore {
     store: PgStore,
     keyring: Arc<SecretKeyring>,
     runtime: tokio::runtime::Handle,
-    /// The nonce of the last value this handle (and its clones) stored per
-    /// account. Each seal draws a fresh random nonce, so a row still
-    /// carrying it holds exactly that write: what
-    /// [`Self::restore_if_unchanged`] checks before it undoes the write.
-    /// Held across each write, so the map follows this handle's commit
-    /// order, and set before the commit, so a commit that lands but reports
-    /// an error is still known as this handle's write.
-    written: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    /// Per account, the nonces of this handle's (and its clones') writes the
+    /// row may hold: the last committed one, plus any later attempt whose
+    /// outcome is unknown (an error may follow a commit that landed). Each
+    /// seal draws a fresh random nonce, so a row carrying one of them holds
+    /// exactly that write: what [`Self::restore_if_unchanged`] checks before
+    /// it undoes the write. Held across each write, so the set follows this
+    /// handle's commit order.
+    written: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Vec<Vec<u8>>>>>,
 }
 
 impl fmt::Debug for TenantSecretStore {
@@ -461,8 +472,13 @@ impl TenantSecretStore {
     pub async fn store(&self, account: &str, value: &str) -> Result<()> {
         let sealed = self.keyring.seal(self.store.tenant(), account, value)?;
         let mut written = self.written.lock().await;
-        written.insert(account.to_owned(), sealed.nonce.clone());
-        self.store.put_tenant_secret(account, &sealed).await
+        let result = self.store.put_tenant_secret(account, &sealed).await;
+        record_attempt(
+            written.entry(account.to_owned()).or_default(),
+            sealed.nonce,
+            result.is_ok(),
+        );
+        result
     }
 
     /// Deletes the secret for `account`; absence is a success.
@@ -471,8 +487,11 @@ impl TenantSecretStore {
     /// As [`Self::store`].
     pub async fn delete(&self, account: &str) -> Result<()> {
         let mut written = self.written.lock().await;
-        written.remove(account);
-        self.store.delete_tenant_secret(account).await
+        let result = self.store.delete_tenant_secret(account).await;
+        if result.is_ok() {
+            written.remove(account);
+        }
+        result
     }
 
     /// Undoes this handle's writes of `guard`: writes each of `restore`
@@ -491,7 +510,7 @@ impl TenantSecretStore {
         restore: &[(&str, Option<&str>)],
     ) -> Result<bool> {
         let mut nonces = self.written.lock().await;
-        let Some(nonce) = nonces.get(guard).cloned() else {
+        let Some(ours) = nonces.get(guard).cloned() else {
             return Ok(false);
         };
         let tenant = self.store.tenant();
@@ -505,7 +524,7 @@ impl TenantSecretStore {
             })
             .collect::<Result<Vec<_>>>()?;
         let held = |row: &Sealed| {
-            row.nonce == nonce
+            ours.contains(&row.nonce)
                 && self
                     .keyring
                     .open(tenant, guard, row)
@@ -520,7 +539,7 @@ impl TenantSecretStore {
         }
         for (account, sealed) in sealed {
             match sealed {
-                Some(sealed) => nonces.insert(account, sealed.nonce),
+                Some(sealed) => nonces.insert(account, vec![sealed.nonce]),
                 None => nonces.remove(&account),
             };
         }
@@ -730,6 +749,20 @@ mod tests {
             .unwrap()
             .with_previous_key("k1", &KEY_B)
             .is_err());
+    }
+
+    /// A failed write keeps the earlier committed nonce (the write may not
+    /// have landed) and adds its own (it may have); the next committed write
+    /// supersedes both.
+    #[test]
+    fn a_failed_write_keeps_the_committed_nonce_as_a_candidate() {
+        let mut nonces = Vec::new();
+        record_attempt(&mut nonces, vec![1], true);
+        assert_eq!(nonces, vec![vec![1]]);
+        record_attempt(&mut nonces, vec![2], false);
+        assert_eq!(nonces, vec![vec![1], vec![2]]);
+        record_attempt(&mut nonces, vec![3], true);
+        assert_eq!(nonces, vec![vec![3]]);
     }
 
     #[test]
