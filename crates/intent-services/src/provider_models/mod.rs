@@ -286,7 +286,10 @@ pub(crate) async fn fetch_dsh_models_for(
     }
     let args =
         intent_providers::build_provider_args(config, &intent_providers::ArgInputs::default());
-    let mut cmd = AcpProbeCommand::binary(bin, args);
+    // DSH's first `--profile acp` run downloads its runtime before the ACP
+    // server answers, so the probe gets the extended cold-start budget rather
+    // than the short resolved-binary budget.
+    let mut cmd = AcpProbeCommand::binary(bin, args).cold_start();
     let env = crate::dsh_cli::launch_env(profile.as_ref());
     for key in env.removes() {
         cmd = cmd.env_remove(key);

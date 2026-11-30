@@ -554,6 +554,43 @@ async fn dsh_provider_discovery_models_and_turn_over_wss() {
     );
 }
 
+/// A first `models.list` survives DSH's first-run runtime download: the model
+/// probe gets the extended cold-start budget, so a slow `initialize` (which
+/// would blow the resolved-binary 15s cap) still returns the catalog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dsh_model_probe_survives_a_slow_first_run_over_wss() {
+    let Some(fx) = start(
+        "itd-wss-dsh-slow-",
+        Some("sk-e2e-placeholder"),
+        &[("MOCK_DSH_SLOW_START_MS", "20000")],
+    )
+    .await
+    else {
+        return;
+    };
+    let mut rpc = connect_ws(fx.port, fx.cfg.clone()).await;
+
+    let resp = wss_call(
+        &mut rpc,
+        1,
+        "models.list",
+        json!({ "providerId": "dsh", "forceRefresh": true }),
+    )
+    .await;
+    assert!(resp.get("error").is_none(), "{resp}");
+    let rows = resp["result"]["models"].as_array().expect("model rows");
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            r#"["deepseek-official","deepseek-v4-flash"]"#,
+            r#"["deepseek-official","deepseek-v4-pro"]"#,
+        ],
+        "{resp}"
+    );
+}
+
 /// Without a DeepSeek key DSH reports signed out; a DSH whose upload row was
 /// renamed is unavailable and refused at agent start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
