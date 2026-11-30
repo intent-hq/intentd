@@ -31546,6 +31546,63 @@ mod known_repo {
         }
     }
 
+    /// A tenant served again in the same process backfills its repository:
+    /// the first `Services` saw the workspace but stopped before its backfill
+    /// ran, so the restarted one must not treat it as already probed.
+    #[tokio::test]
+    async fn a_restarted_services_backfills_what_its_stopped_predecessor_saw() {
+        use git2::Repository;
+
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        Repository::init(repo.path())
+            .expect("init repo")
+            .remote("origin", "https://github.com/acme/restarted.git")
+            .expect("origin");
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let id = WorkspaceId::from_string("backfill-restart-test".to_string());
+        let mut ws = workspace(&id);
+        ws.repository_path = Some(repo.path().to_string_lossy().into_owned());
+        ws.repository_owner = None;
+        ws.repository_name = None;
+        store.insert_workspace(&ws).await.expect("insert workspace");
+
+        let stopped = Services::new_isolated(store.clone());
+        stopped.store_tasks.close();
+        stopped.prewarm_repository_metadata().await;
+
+        let bus = crate::events::bus::EventBus::new(store.clone());
+        let mut updates = bus.subscribe(crate::events::filter::SubscriptionFilter {
+            event_types: vec!["workspace:updated".to_string()],
+            workspace_id: Some(id.0.clone()),
+            ..Default::default()
+        });
+        let restarted = Services::new_isolated(store.clone()).with_event_bus(bus);
+        restarted.prewarm_repository_metadata().await;
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(10)),
+            async {
+                while let Some(batch) = updates.recv().await {
+                    if batch.iter().any(|event| {
+                        event
+                            .data
+                            .get("changes")
+                            .and_then(|changes| changes.get("repositoryOwner"))
+                            .is_some()
+                    }) {
+                        return;
+                    }
+                }
+                panic!("the event bus closed");
+            },
+        )
+        .await
+        .expect("the restarted services backfills the repository");
+        let ws = store.get_workspace(&id).await.expect("get workspace");
+        assert_eq!(ws.repository_owner.as_deref(), Some("acme"));
+        assert_eq!(ws.repository_name.as_deref(), Some("restarted"));
+    }
+
     /// A stale probe for repository A must not populate repository B after the
     /// workspace path changes; B's own candidate remains able to fill the row.
     #[tokio::test]

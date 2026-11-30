@@ -67,6 +67,7 @@ fn short() -> LeaseTiming {
     LeaseTiming {
         ttl: Duration::from_secs(3),
         margin: Duration::from_millis(500),
+        ..LeaseTiming::default()
     }
 }
 

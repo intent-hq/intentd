@@ -838,6 +838,10 @@ pub struct Services {
     /// generation up front and commits the fallback subject. In-memory only,
     /// shared across clones like the other registries.
     auto_commit_cooldowns: Arc<Mutex<HashMap<WorkspaceId, std::time::Instant>>>,
+    /// `workspace id \0 repository path` keys this lifecycle has queued for
+    /// the repository owner/name backfill. Per `Services`, not per process: a
+    /// tenant served again in the same orchestrator must probe again.
+    repository_backfills: Arc<Mutex<HashSet<String>>>,
     /// Workspaces last observed with a missing checkout folder
     /// (intent-hq/intent#7183). Gates auto-commit and the tracked-changes
     /// sweep and is shared with the watcher registry's presence probe.
@@ -2020,6 +2024,7 @@ impl Services {
             auto_commit_timeout_ms: None,
             auto_commit_cooldown_ms: None,
             auto_commit_cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            repository_backfills: Arc::default(),
             worktree_presence: worktree_presence::WorktreePresence::default(),
             workspace_setup_states: WorkspaceSetupStates::default(),
             home_setups: home_setup::HomeSetups::default(),
@@ -4722,17 +4727,15 @@ impl Services {
     /// Spawn a background task to backfill `repository_owner` / `repository_name`
     /// for active workspaces with a local `repositoryPath` and missing owner/name.
     /// Non-blocking for the caller; each workspace is probed at most once per
-    /// daemon lifecycle (tracked in a static dedupe set). FE
+    /// `Services` lifecycle (`repository_backfills`). FE
     /// `performBackgroundEnrichment` parity (fills only missing fields, persists
     /// once, emits `workspace:updated`).
     fn spawn_repository_owner_backfill(&self, workspaces: &[Workspace]) {
-        use std::collections::HashSet;
-        use std::sync::Mutex;
-        static BACKFILLED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-
         let candidates = {
-            let mut guard = BACKFILLED.lock().unwrap();
-            let backfilled = guard.get_or_insert_with(HashSet::new);
+            let mut backfilled = self
+                .repository_backfills
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
 
             let mut candidates = Vec::new();
             for ws in workspaces {
