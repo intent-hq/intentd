@@ -1827,7 +1827,10 @@ pub struct Services {
     /// Per-`(workspace, idempotencyKey)` in-flight guard behind
     /// [`with_idempotency`]: same-key first-use callers serialize on the
     /// key so one runs the operation and the rest replay its stored result.
-    idempotency_inflight: ProcessLocal<Arc<IdempotencyInflight>>,
+    /// Cross-process: it only queues this process's callers in front of the
+    /// store reservation (`reserve_idempotency_key`), which orders every
+    /// process.
+    idempotency_inflight: Arc<IdempotencyInflight>,
     /// Registered feature ports (see [`feature_ports`]); shared across
     /// clones.
     ports: feature_ports::FeaturePorts,
@@ -2597,10 +2600,7 @@ impl Services {
                 "attachment_idempotency_inflight",
                 Arc::new(Mutex::new(HashMap::new())),
             ),
-            idempotency_inflight: ProcessLocal::new(
-                "idempotency_inflight",
-                Arc::new(IdempotencyInflight::default()),
-            ),
+            idempotency_inflight: Arc::new(IdempotencyInflight::default()),
             ports: feature_ports::FeaturePorts::default(),
             features: feature_ports::FeatureSet::default(),
         };
@@ -12576,6 +12576,19 @@ impl Services {
         workspace_id: &WorkspaceId,
         note_id: &NoteId,
     ) {
+        // A hand-off to this process's debounced recompute: under a
+        // request-write scope it is the accepted `line_attribution_recompute`
+        // gate, and the debouncer and task registry it reaches are its own.
+        intent_core::request_scope::accepted_handoff("line_attribution_recompute", || {
+            self.schedule_line_attribution_recompute_now(workspace_id, note_id);
+        });
+    }
+
+    fn schedule_line_attribution_recompute_now(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+    ) {
         let key = (workspace_id.clone(), note_id.clone());
         let services = self.clone();
         let key_for_task = key.clone();
@@ -12943,8 +12956,15 @@ async fn ensure_spec_note(
         updated_at: now,
     };
     // Workspace-seed spec is daemon-internal; no caller agent applies.
+    // Insert-if-absent: concurrent seeders (two lists, in one process or
+    // two) race only the INSERT, and the loser writes and announces nothing.
     let author = system_version_author();
-    boxed_await(|| persist_new_note(store, &note, &author)).await?;
+    let inserted =
+        boxed_await(|| store.insert_note_with_version_if_absent(&note, &author, &note.updated_at))
+            .await?;
+    if inserted.is_none() {
+        return Ok(());
+    }
     let created = note_change_event(
         &note.workspace_id,
         &note.id,
@@ -17391,7 +17411,7 @@ impl HeldReservation {
                 claim.clone(),
             );
             // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
-            intent_core::caller::spawn_detached_on(&runtime, async move {
+            intent_core::caller::spawn_detached_on_carrying_scope(&runtime, async move {
                 loop {
                     tokio::time::sleep(IDEMPOTENCY_RENEW_EVERY).await;
                     match store.renew_idempotent(&workspace_id, &key, &claim).await {
@@ -17451,7 +17471,7 @@ impl Drop for HeldReservation {
         // which no longer waits once the in-process lock is dropped), it
         // leaves that one alone.
         // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
-        intent_core::caller::spawn_detached_on(&runtime, async move {
+        intent_core::caller::spawn_detached_on_carrying_scope(&runtime, async move {
             if let Err(e) = store.release_idempotent(&workspace_id, &key, &claim).await {
                 tracing::warn!(method, error = %e, "idempotency key release failed");
             }
@@ -23396,7 +23416,7 @@ impl WorkspaceApi for Services {
             // (stored result, op skipped) is distinguishable afterwards.
             let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let executed_op = executed.clone();
-            let inflight = (*services.idempotency_inflight).clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             let result = boxed_await(|| with_idempotency(
                 &inflight,
                 &store,
@@ -26953,9 +26973,8 @@ impl WorkspaceApi for Services {
             //
             // Every other reseed failure stays best-effort so `note.list`
             // never regresses from Ok(_) to Err on transient conditions the
-            // caller cannot act on — e.g. the check-then-insert race between
-            // concurrent list callers (whichever loses the insert would trip
-            // the unique constraint) — except when the failure was itself
+            // caller cannot act on (concurrent list callers race only the
+            // insert-if-absent, which the loser skips) — except when the failure was itself
             // caused by the workspace vanishing mid-reseed (see the re-check
             // below). Log-warn and fall through to `store.list_notes`, which
             // returns the freshly-seeded row when the winning insert already
@@ -27032,7 +27051,7 @@ impl WorkspaceApi for Services {
             }
             let ws_scope = workspace_id.0.clone();
             let op_store = store.clone();
-            let inflight = (*services.idempotency_inflight).clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             with_idempotency(
                 &inflight,
                 &store,
@@ -29131,7 +29150,7 @@ impl WorkspaceApi for Services {
             // Emission lives inside the idempotency scope so a replayed add
             // (same idempotencyKey) returns the cached result without a second
             // `comment:added` (design note TB-0 §5).
-            let inflight = (*services.idempotency_inflight).clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             let result = with_idempotency(
                 &inflight,
                 &store,

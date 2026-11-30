@@ -129,6 +129,24 @@ impl Store {
         dispatch!(self, backend => backend.insert_note_with_version(note, author, date).await)
     }
 
+    /// [`Store::insert_note_with_version`] for a note that may already
+    /// exist: when a note with the same `(id, workspace_id)` is there
+    /// (another writer, in this process or another, inserted it first), it
+    /// writes nothing and returns `None`; else the new version number. For
+    /// well-known notes several writers seed (the default `spec`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if encoding fields or a statement fails.
+    pub async fn insert_note_with_version_if_absent(
+        &self,
+        note: &Note,
+        author: &NoteVersionAuthor,
+        date: &str,
+    ) -> Result<Option<i64>> {
+        dispatch!(self, backend => backend.insert_note_with_version_if_absent(note, author, date).await)
+    }
+
     /// List a note's stored versions ascending by `v`, without content blobs
     /// (`content_length` is computed in SQL). Scoped by
     /// `(workspace_id, note_id)` (migration 0030 composite FK) so a same-id
@@ -308,6 +326,28 @@ impl crate::SqliteStore {
         let result = async {
             crate::note_repo::exec_insert_note(&mut conn, note).await?;
             insert_note_version(&mut conn, note, author, date, note.rev).await
+        }
+        .await;
+
+        conn.finish(result, "commit note insert tx failed").await
+    }
+
+    pub async fn insert_note_with_version_if_absent(
+        &self,
+        note: &Note,
+        author: &NoteVersionAuthor,
+        date: &str,
+    ) -> Result<Option<i64>> {
+        self.prepare_task_events(&note.workspace_id).await;
+        let mut conn = crate::note_write_connection::NoteWriteConnection::begin(self).await?;
+
+        let result = async {
+            if !crate::note_repo::exec_insert_note_if_absent(&mut conn, note).await? {
+                return Ok(None);
+            }
+            insert_note_version(&mut conn, note, author, date, note.rev)
+                .await
+                .map(Some)
         }
         .await;
 

@@ -70,8 +70,11 @@ impl Drop for LaneSlot {
 }
 
 impl NoteWriteLanes {
+    /// Not a request-write tripwire: on a shared (Postgres) store every
+    /// write under the lock is the note's `rev` compare-and-swap, so the lane
+    /// only queues this process's writers and another process's writer gets
+    /// a `Conflict`, never a lost update.
     pub(crate) async fn lock(self: &Arc<Self>, key: NoteKey) -> NoteWriteLock {
-        intent_core::request_scope::owner_local("lock_note_content");
         let mutex = {
             let mut lanes = self
                 .lanes

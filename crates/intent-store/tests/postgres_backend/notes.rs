@@ -362,6 +362,50 @@ parity_test!(note_versions_snapshot_and_prune, |store, tenant| {
     note_versions(&store, tenant).await;
 });
 
+/// A second insert-if-absent of a taken `(id, workspace_id)` writes
+/// nothing: no row change, no second snapshot, and no error (the default
+/// spec's concurrent seeders race only this insert).
+async fn note_insert_if_absent(store: &Store, tenant: &str) {
+    let first = note(
+        "seeded",
+        "Seeded",
+        &format!("c0-{tenant}"),
+        "2026-03-05T00:00:00Z",
+    );
+    assert_eq!(
+        store
+            .insert_note_with_version_if_absent(&first, &author(), "d0")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let second = note("seeded", "Other", "c1", "2026-03-06T00:00:00Z");
+    assert_eq!(
+        store
+            .insert_note_with_version_if_absent(&second, &author(), "d1")
+            .await
+            .unwrap(),
+        None
+    );
+    let stored = store.get_note(&ws(), &nid("seeded")).await.unwrap();
+    assert_eq!(
+        (stored.title.as_str(), stored.content),
+        ("Seeded", format!("c0-{tenant}"))
+    );
+    assert_eq!(
+        store
+            .list_note_versions(&ws(), &nid("seeded"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+parity_test!(note_insert_if_absent_skips_a_taken_id, |store, tenant| {
+    note_insert_if_absent(&store, tenant).await;
+});
+
 async fn tasks(store: &Store) {
     let empty = store.list_workspace_tasks(&ws(), None).await.unwrap();
     assert!(empty.tasks.is_empty());

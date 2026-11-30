@@ -291,7 +291,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("execution_readiness", Local),
     ("attachment_uploads", Local),
     ("attachment_idempotency_inflight", Local),
-    ("idempotency_inflight", Local),
+    ("idempotency_inflight", CrossProcess("queues this process's same-key callers only; the store reservation (reserve_idempotency_key: reserve_idempotent, complete_idempotent) orders every process and replays the stored result")),
     (
         "ports",
         Wired("feature ports the composition root registers; each feature crate owns its state"),

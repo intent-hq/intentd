@@ -142,12 +142,12 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("cloudMachines.list", ReadOnly),
     ("cloudMachines.pause", OwnerOnly),
     ("cloudMachines.remove", OwnerOnly),
-    ("comment.add", OwnerOnly),
-    ("comment.delete", OwnerOnly),
+    ("comment.add", RequestSafe),
+    ("comment.delete", RequestSafe),
     ("comment.getThread", ReadOnly),
     ("comment.list", ReadOnly),
-    ("comment.resolveThread", OwnerOnly),
-    ("comment.respond", OwnerOnly),
+    ("comment.resolveThread", RequestSafe),
+    ("comment.respond", RequestSafe),
     ("crossWorkspace.listNotes", ReadOnly),
     ("crossWorkspace.listSiblings", ReadOnly),
     ("crossWorkspace.readNote", ReadOnly),
@@ -297,26 +297,28 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("mcp.testConnection", OwnerOnly),
     ("metrics.getAgentStats", ReadOnly),
     ("models.list", OwnerOnly),
-    ("note.add", OwnerOnly),
-    ("note.create", OwnerOnly),
-    ("note.delete", OwnerOnly),
-    ("note.edit", OwnerOnly),
-    ("note.editLines", OwnerOnly),
+    ("note.add", RequestSafe),
+    ("note.create", RequestSafe),
+    ("note.delete", RequestSafe),
+    ("note.edit", RequestSafe),
+    ("note.editLines", RequestSafe),
     ("note.get", ReadOnly),
     ("note.getVersion", ReadOnly),
-    ("note.lineAttribution.computeNow", OwnerOnly),
+    ("note.lineAttribution.computeNow", RequestSafe),
     ("note.lineAttribution.load", ReadOnly),
-    // Creates the workspace's default notes on first read.
-    ("note.list", OwnerOnly),
+    // Seeds the default spec on first read (insert-if-absent, so a
+    // concurrent seeder in another process is a no-op).
+    ("note.list", RequestSafe),
     ("note.listTasks", ReadOnly),
     ("note.listVersions", ReadOnly),
     ("note.readAsset", ReadOnly),
     ("note.readAssetChunk", ReadOnly),
-    ("note.restoreVersion", OwnerOnly),
+    ("note.restoreVersion", RequestSafe),
+    // Writes the asset file under this daemon's assets root; no store write.
     ("note.saveAsset", OwnerOnly),
-    ("note.setContent", OwnerOnly),
-    ("note.update", OwnerOnly),
-    ("note.updateMetadata", OwnerOnly),
+    ("note.setContent", RequestSafe),
+    ("note.update", RequestSafe),
+    ("note.updateMetadata", RequestSafe),
     ("plugin.install", OwnerOnly),
     ("plugin.list", ReadOnly),
     ("plugin.toggle", OwnerOnly),
@@ -327,10 +329,10 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("prMonitor.flush", OwnerOnly),
     ("prMonitor.list", ReadOnly),
     ("presence.snapshot", ReadOnly),
-    ("primitive.addAgentAction", OwnerOnly),
-    ("primitive.addCli", OwnerOnly),
-    ("primitive.addPatch", OwnerOnly),
-    ("primitive.addReference", OwnerOnly),
+    ("primitive.addAgentAction", RequestSafe),
+    ("primitive.addCli", RequestSafe),
+    ("primitive.addPatch", RequestSafe),
+    ("primitive.addReference", RequestSafe),
     ("principal.list", ReadOnly),
     ("principal.me", ReadOnly),
     ("principal.revokeSelf", OwnerOnly),
@@ -441,21 +443,23 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("stats.getRateHistory", ReadOnly),
     ("stats.getUsage", ReadOnly),
     ("system.capabilities", ReadOnly),
+    // Its display-status refresh reads live agent attention (deferred
+    // surfacing, secret-request waiters): agent runtime state.
     ("task.assignAgent", OwnerOnly),
-    ("task.convertBlocks", OwnerOnly),
-    ("task.createPrerequisite", OwnerOnly),
+    ("task.convertBlocks", RequestSafe),
+    ("task.createPrerequisite", RequestSafe),
     ("task.get", ReadOnly),
     ("task.getMyTask", ReadOnly),
-    ("task.linkAgent", OwnerOnly),
+    ("task.linkAgent", RequestSafe),
     ("task.list", ReadOnly),
     ("task.listAgentLinks", ReadOnly),
-    ("task.markAsTask", OwnerOnly),
-    ("task.removeAgentFromAllTasks", OwnerOnly),
-    ("task.setRelations", OwnerOnly),
-    ("task.unlinkAgent", OwnerOnly),
-    ("task.update", OwnerOnly),
-    ("task.updateNoteStatus", OwnerOnly),
-    ("task.updateStatus", OwnerOnly),
+    ("task.markAsTask", RequestSafe),
+    ("task.removeAgentFromAllTasks", RequestSafe),
+    ("task.setRelations", RequestSafe),
+    ("task.unlinkAgent", RequestSafe),
+    ("task.update", RequestSafe),
+    ("task.updateNoteStatus", RequestSafe),
+    ("task.updateStatus", RequestSafe),
     ("terminal.create", OwnerOnly),
     ("terminal.getBuffer", ReadOnly),
     ("terminal.kill", OwnerOnly),
@@ -644,9 +648,17 @@ mod tests {
                 "{m} is a retired-gated write, so it cannot be ReadOnly"
             );
         }
+        // Request-safe reads the retired gate leaves open: each writes only
+        // to self-heal.
+        const UNGATED_SELF_HEALING_READS: &[&str] = &[
+            // Seeds the default spec when it is missing.
+            "note.list",
+        ];
         for m in methods_labelled(RequestSafe) {
             assert!(
-                RETIRED_GATED_METHODS.contains(&m) || RETIRED_EXEMPT_METHODS.contains(&m),
+                RETIRED_GATED_METHODS.contains(&m)
+                    || RETIRED_EXEMPT_METHODS.contains(&m)
+                    || UNGATED_SELF_HEALING_READS.contains(&m),
                 "{m} is RequestSafe but the retired gate does not list it as a write"
             );
         }
@@ -761,19 +773,51 @@ mod tests {
         );
     }
 
-    /// The first slice: exactly these four methods are request-safe.
+    /// Exactly the proven slices are request-safe: the workspace row writes
+    /// (slice 1) and the note, task, comment and primitive writes (slice 2).
     #[test]
-    fn the_first_slice_is_the_four_workspace_row_writes() {
+    fn the_request_safe_methods_are_the_proven_slices() {
         let safe: Vec<_> = methods_labelled(RequestSafe).collect();
         assert_eq!(
             safe,
             [
+                "comment.add",
+                "comment.delete",
+                "comment.resolveThread",
+                "comment.respond",
+                "note.add",
+                "note.create",
+                "note.delete",
+                "note.edit",
+                "note.editLines",
+                "note.lineAttribution.computeNow",
+                "note.list",
+                "note.restoreVersion",
+                "note.setContent",
+                "note.update",
+                "note.updateMetadata",
+                "primitive.addAgentAction",
+                "primitive.addCli",
+                "primitive.addPatch",
+                "primitive.addReference",
+                "task.convertBlocks",
+                "task.createPrerequisite",
+                "task.linkAgent",
+                "task.markAsTask",
+                "task.removeAgentFromAllTasks",
+                "task.setRelations",
+                "task.unlinkAgent",
+                "task.update",
+                "task.updateNoteStatus",
+                "task.updateStatus",
                 "workspace.dismissAttention",
                 "workspace.markSeen",
                 "workspace.setAutoCommit",
                 "workspace.update",
             ]
         );
+        assert_eq!(label("task.assignAgent"), Some(OwnerOnly));
+        assert_eq!(label("note.saveAsset"), Some(OwnerOnly));
         assert_eq!(label("workspace.update"), Some(RequestSafe));
         assert_eq!(label("workspace.archive"), Some(OwnerOnly));
         assert_eq!(label("workspace.get"), Some(ReadOnly));
