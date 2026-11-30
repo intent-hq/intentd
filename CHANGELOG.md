@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.329] - 2026-11-30
+
+### 🚀 Features
+
+- *(apps)* Let app.complete use web search and web fetch ([#3952](https://github.com/intent-hq/intentd/pull/3952))
+- *(acp)* Make Intent Apps discoverable through the workspace API ([#3949](https://github.com/intent-hq/intentd/pull/3949))
+- Create GitHub/GitLab repositories and refuse local folders on orchestrators ([#3933](https://github.com/intent-hq/intentd/pull/3933))
+- *(request-scope)* Tripwire every process-local Services field and detached spawn ([#3939](https://github.com/intent-hq/intentd/pull/3939))
+
+### 🐛 Bug Fixes
+
+- *(orchestrator)* Bind the tenant's local socket before announcing the listeners ([#3934](https://github.com/intent-hq/intentd/pull/3934))
+- *(scripts)* Answer a removed remote run's output with an error, not null ([#3945](https://github.com/intent-hq/intentd/pull/3945))
+- *(watch)* Stop a boot watch when a workspace opens homed on a machine ([#3941](https://github.com/intent-hq/intentd/pull/3941))
+- *(scripts)* Let agents read a remote agent's script run ([#3938](https://github.com/intent-hq/intentd/pull/3938))
+- *(providers)* Map DSH bare model names to the session's opaque value ([#3937](https://github.com/intent-hq/intentd/pull/3937))
+- *(services)* Defer completion watches while the child holds event subscriptions ([#3942](https://github.com/intent-hq/intentd/pull/3942))
+
+### 🔧 Refactor
+
+- *(principal)* Route queued edits through one sender step ([#3943](https://github.com/intent-hq/intentd/pull/3943))
+
+### 📚 Documentation
+
+- *(guide)* Describe the PR status icon on Monitoring PR rows ([#3936](https://github.com/intent-hq/intentd/pull/3936))
+- *(guide)* Describe remote agents' script runs and update waits ([#3940](https://github.com/intent-hq/intentd/pull/3940))
+- *(guide)* Describe the queued PR hourglass as blue ([#3946](https://github.com/intent-hq/intentd/pull/3946))
+- *(guide)* Full screen on Intent OS without main-process pages ([#3948](https://github.com/intent-hq/intentd/pull/3948))
+- *(guide)* Describe the Intent Apps launcher ([#3951](https://github.com/intent-hq/intentd/pull/3951))
+
+
 ## [0.11.328] - 2026-11-30
 
 ### 🚀 Features
