@@ -17472,6 +17472,7 @@ pub(crate) fn format_completion_wake(
 /// names `ws.agent.unwatch` as the opt-out.
 /// `child_of_recipient` picks the relationship label, same contract as
 /// [`format_completion_wake`] (intent-hq/monorepo#3906).
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn format_monitoring_idle_advisory_wake(
     child_id: &AgentId,
     event: &Event,
