@@ -2880,11 +2880,16 @@ jobs:
   # override terminates a hung test after 2 x 60s (plain `cargo test` has no
   # per-test limit and held the job to its 30-minute timeout) and the default
   # profile's single retry applies, as in the other test jobs.
+  # Healthy runs take 24-28 minutes (four sequential compiles plus the
+  # backend suite), so 30 left no room for a loaded runner: on intentd#3912
+  # every step ran slightly slow and the job was cancelled about a minute
+  # into the orchestrator tests with nothing failing. 45 keeps that headroom;
+  # a hung test is still stopped by nextest's per-test limit.
   store-postgres:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     needs: [route, release-fast-path]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:18
