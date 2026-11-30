@@ -22189,7 +22189,7 @@ impl WorkspaceApi for Services {
         })
     }
 
-    fn file_write_bytes(
+    fn file_create_bytes(
         &self,
         workspace_id: WorkspaceId,
         path: String,
@@ -22208,10 +22208,10 @@ impl WorkspaceApi for Services {
                 self.chief_cwd_root.as_deref(),
             )
             .await;
-            let result = file_ops::write_bytes(&root, &path, &content)?;
+            let result = file_ops::create_bytes(&root, &path, &content)?;
             // Attribution as for `file_write` (monorepo#939).
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "modified")
+                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "added")
                     .await;
             }
             Ok(result)

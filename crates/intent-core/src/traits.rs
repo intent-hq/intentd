@@ -9206,11 +9206,13 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
-    /// Like [`Self::file_write`] for bytes that need not be UTF-8 (an app
-    /// template's icon): same containment, guards and attribution, returning
-    /// `{ ok: true, path, size }` with `size` the byte length. Workspace API
+    /// Create a NEW file with bytes that need not be UTF-8 (an app
+    /// template's icon): the containment, guards and attribution of
+    /// [`Self::file_write`], returning `{ ok: true, path, size }` with `size`
+    /// the byte length. It never overwrites: an existing file or link at
+    /// `path` fails with `InvalidParams("file-exists: …")`. Workspace API
     /// only (`ws.appLibrary.scaffold`); no router method.
-    fn file_write_bytes(
+    fn file_create_bytes(
         &self,
         workspace_id: WorkspaceId,
         path: String,
@@ -9220,7 +9222,7 @@ pub trait WorkspaceApi: Send + Sync {
         let _ = (workspace_id, path, content, caller_agent_id);
         Box::pin(async {
             Err(Error::Internal(
-                "WorkspaceApi::file_write_bytes not implemented".to_string(),
+                "WorkspaceApi::file_create_bytes not implemented".to_string(),
             ))
         })
     }

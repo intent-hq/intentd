@@ -3,7 +3,7 @@
 //! An agent writes an app bundle into its workspace from a vendored template
 //! with `ws.appLibrary.scaffold` (no router call: the files come from
 //! [`crate::intent_app_kit`] and land through
-//! [`WorkspaceApi::file_write_bytes`] as the agent), installs it into the
+//! [`WorkspaceApi::file_create_bytes`] as the agent), installs it into the
 //! daemon's app library with `ws.appLibrary.install`, and reads the library
 //! with `list` / `get`. Those three run the router `app.*` method through
 //! [`WorkspaceApi::app_call`] as the calling agent (`Caller::Agent`), bound
@@ -131,8 +131,10 @@ async fn scaffold(
     let files =
         intent_app_kit::scaffold(template.as_deref(), &id, &name).map_err(|e| e.to_string())?;
     let caller = caller_agent_id.cloned();
-    // A missing folder fails to list; an existing one must be empty, so a
-    // scaffold never overwrites an app.
+    // A folder with files is refused up front with a clear message. A
+    // listing that fails (a missing folder, or one that cannot be read) is
+    // no proof of absence, so the guarantee is the write itself:
+    // `file_create_bytes` creates new files only and refuses an existing one.
     if let Ok(Value::Array(entries)) = api
         .file_list(ws.clone(), path.to_owned(), caller.clone())
         .await
@@ -146,10 +148,21 @@ async fn scaffold(
     let mut written = Vec::with_capacity(files.len());
     for (rel, bytes) in files {
         let file = format!("{path}/{rel}");
-        api.file_write_bytes(ws.clone(), file, bytes, caller.clone())
+        match api
+            .file_create_bytes(ws.clone(), file.clone(), bytes, caller.clone())
             .await
-            .map_err(map_err)?;
-        written.push(rel);
+        {
+            Ok(_) => written.push(rel),
+            Err(intent_core::Error::InvalidParams(message))
+                if message.starts_with("file-exists:") =>
+            {
+                return Err(format!(
+                    "path-not-empty: {file} already exists and was left as it was; pick a new folder. Files written before it: {}",
+                    Value::from(written)
+                ));
+            }
+            Err(e) => return Err(map_err(e)),
+        }
     }
     Ok(json!({
         "ok": true,
@@ -380,11 +393,13 @@ mod tests {
         assert_eq!(app_err(e), "invalid-bundle: invalid bundle: too many files");
     }
 
-    /// Records `file_write_bytes`; `file_list` answers `listing` (or fails
-    /// like a missing folder).
+    /// Records `file_create_bytes`; `file_list` answers `listing` (or fails
+    /// like a missing or unreadable folder); a path in `existing` fails to
+    /// create like an existing file.
     #[derive(Default)]
     struct FilesApi {
         listing: Option<Value>,
+        existing: Vec<String>,
         written: std::sync::Mutex<Vec<(String, Vec<u8>, Option<AgentId>)>>,
     }
 
@@ -401,13 +416,20 @@ mod tests {
             })
         }
 
-        fn file_write_bytes(
+        fn file_create_bytes(
             &self,
             _workspace_id: WorkspaceId,
             path: String,
             content: Vec<u8>,
             caller_agent_id: Option<AgentId>,
         ) -> intent_core::BoxFuture<'_, intent_core::Result<Value>> {
+            if self.existing.contains(&path) {
+                return Box::pin(async move {
+                    Err(intent_core::Error::InvalidParams(format!(
+                        "file-exists: {path} already exists"
+                    )))
+                });
+            }
             self.written
                 .lock()
                 .unwrap()
@@ -490,5 +512,30 @@ mod tests {
                 .unwrap_err();
             assert!(err.starts_with(want), "{args}: {err}");
         }
+    }
+
+    /// A folder that cannot be listed is not treated as empty-and-safe: the
+    /// first existing file stops the scaffold with nothing overwritten.
+    #[tokio::test]
+    async fn scaffold_never_overwrites_when_the_folder_cannot_be_listed() {
+        let fake = Arc::new(FilesApi {
+            existing: vec!["apps/x/index.html".to_owned()],
+            ..FilesApi::default()
+        });
+        let api: Arc<dyn WorkspaceApi> = fake.clone();
+        let args = json!({ "path": "apps/x", "id": "xyz", "name": "X" });
+        let err = dispatch(&api, &ws(), None, "scaffold", &args)
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("path-not-empty: apps/x/index.html already exists"),
+            "{err}"
+        );
+        assert!(fake
+            .written
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(path, _, _)| path != "apps/x/index.html"));
     }
 }
