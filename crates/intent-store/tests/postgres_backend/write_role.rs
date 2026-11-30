@@ -749,3 +749,163 @@ async fn a_sqlite_request_writer_writes_as_the_store() {
         .await
         .expect("SQLite owns its database");
 }
+
+/// Inside the router's request-write scope (`intent_core::request_scope`)
+/// an owner store writes as a request handle: owner-only work refuses it
+/// with `NotOwner` and writes nothing, ordinary writes pass, and the scope's
+/// log records both. An unclaimed store keeps its own fence but refuses
+/// owner-only work there too. Outside the scope both are back to normal.
+#[tokio::test]
+async fn request_scope_refuses_owner_only_writes() {
+    use intent_core::request_scope::{scope, ScopeLog};
+
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let tenant = "write-role-scope";
+    let (a, lease_a) = open_owned(&db.app, tenant, "a", LONG_TTL).await;
+    let mut held = a
+        .acquire_lease(SCOPE, "held", LONG_TTL)
+        .await
+        .unwrap()
+        .expect("the owner acquires");
+    let releasable = a
+        .acquire_lease(SCOPE, "releasable", LONG_TTL)
+        .await
+        .unwrap()
+        .expect("the owner acquires");
+    let record = node("node-scope");
+
+    let log = ScopeLog::default();
+    scope(log.clone(), async {
+        assert_eq!(
+            a.postgres_write_role(),
+            Some(WriteRole::Owner),
+            "the handle keeps its role; only its writes change"
+        );
+        assert_not_owner(a.acquire_lease(SCOPE, "new", LONG_TTL).await, "acquire");
+        assert_not_owner(a.renew_lease(&mut held, LONG_TTL).await, "renew");
+        assert_not_owner(a.release_lease(releasable).await, "release");
+        assert_not_owner(a.claim_tenant("a", LONG_TTL).await, "claim");
+        assert_not_owner(a.renew_tenant_lease(LONG_TTL).await, "tenant renew");
+        assert_not_owner(
+            a.release_tenant_lease(lease_a.epoch).await,
+            "tenant release",
+        );
+        assert_not_owner(
+            a.move_tenant_state(TenantState::Closing).await,
+            "state move",
+        );
+        let message = assert_not_owner(a.probe_owner_write().await, "owner write");
+        assert!(message.contains("request-write scope"), "{message}");
+        assert_not_owner(
+            a.enroll_node(&record, &node_lease(&record, "lease-scope"))
+                .await,
+            "link ownership",
+        );
+        a.insert_event_seq(&event(1))
+            .await
+            .expect("an ordinary write passes as a request write");
+    })
+    .await;
+    let counts = log.counts();
+    assert_eq!(counts.owner_writes.len(), 9, "{counts:?}");
+    assert!(counts.writes_opened >= 1, "{counts:?}");
+    assert!(counts.owner_local.is_empty(), "{counts:?}");
+
+    assert_eq!(
+        scoped_leases(&db.admin, tenant).await,
+        2,
+        "none added or released"
+    );
+    assert!(a.lease_is_held(&held).await.unwrap());
+    assert_eq!(
+        tenant_lease(&db.admin, tenant).await,
+        Some((Some("a".into()), 1))
+    );
+    assert_eq!(state_row(&db.admin, tenant).await, "open");
+    assert!(a.find_execution_node("node-scope").await.unwrap().is_none());
+    assert_eq!(event_ns(&db.admin, tenant).await, vec![1]);
+
+    // Outside the scope the owner does its owner work again.
+    a.probe_owner_write().await.expect("the owner passes");
+    a.acquire_lease(SCOPE, "after", LONG_TTL)
+        .await
+        .unwrap()
+        .expect("the owner acquires");
+
+    // An unclaimed store (never claimed: it may write) refuses owner-only
+    // work inside the scope, and keeps its write rule.
+    let other = "write-role-scope-unclaimed";
+    let tool = open_unclaimed(&db.app, other, "tool").await;
+    scope(ScopeLog::default(), async {
+        assert_not_owner(tool.probe_owner_write().await, "unclaimed owner write");
+        assert_not_owner(
+            tool.acquire_lease(SCOPE, "tool", LONG_TTL).await,
+            "unclaimed store lease",
+        );
+        tool.insert_event_seq(&event(2))
+            .await
+            .expect("an unclaimed store's ordinary write");
+    })
+    .await;
+    tool.probe_owner_write().await.expect("outside the scope");
+    assert_eq!(event_ns(&db.admin, other).await, vec![2]);
+}
+
+/// An owner store's write inside the scope takes the request fence, which
+/// in a process that holds a claim still compares the owner: once another
+/// process took the tenant over, the write refuses with `NotOwner` (and
+/// fires the claim's fence) instead of slipping through as a request write.
+/// This proves the scope does not loosen the claim fence (an unscoped owner
+/// write is refused the same way); `request_scope_refuses_owner_only_writes`
+/// proves the mapping to the request role.
+#[tokio::test]
+async fn a_scoped_owner_write_stops_at_a_takeover() {
+    use intent_core::request_scope::{scope, ScopeLog};
+
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let tenant = "write-role-scope-takeover";
+    let (a, _lease_a) = open_owned(&db.app, tenant, "a", SHORT_TTL).await;
+    scope(ScopeLog::default(), a.insert_event_seq(&event(1)))
+        .await
+        .expect("a scoped write while a owns the tenant");
+
+    wait_for_expiry(&db.admin, tenant).await;
+    let (_b, _lease_b) = open_owned(&db.app, tenant, "b", LONG_TTL).await;
+    let fence = a.tenant_fence().expect("a's claim");
+    assert_not_owner(
+        scope(ScopeLog::default(), a.insert_event_seq(&event(99))).await,
+        "a scoped write after the takeover",
+    );
+    assert!(fence.is_fenced(), "the scoped write fired a's fence");
+    assert_eq!(event_ns(&db.admin, tenant).await, vec![1]);
+}
+
+/// `SQLite` (one daemon per database): the scope only logs; owner-only
+/// work passes.
+#[tokio::test]
+async fn request_scope_only_logs_on_sqlite() {
+    use intent_core::request_scope::{scope, ScopeLog};
+
+    let (store, _dir) = sqlite_store().await;
+    let log = ScopeLog::default();
+    scope(log.clone(), async {
+        store.probe_owner_write().await.expect("owner work passes");
+        store
+            .acquire_lease(SCOPE, "sqlite", LONG_TTL)
+            .await
+            .expect("acquire")
+            .expect("a store lease (in memory on SQLite)");
+        store
+            .set_setting("userRules", "\"scoped\"")
+            .await
+            .expect("a row write");
+    })
+    .await;
+    let counts = log.counts();
+    assert!(counts.writes_opened >= 1, "{counts:?}");
+    assert!(counts.owner_writes.is_empty(), "{counts:?}");
+}

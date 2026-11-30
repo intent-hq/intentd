@@ -477,7 +477,7 @@ impl PgStore {
     }
 
     pub async fn desktop_invalidate_restart(&self) -> Result<()> {
-        let _maintenance = self.desktop_writes.maintenance.write().await;
+        let _maintenance = self.desktop_writes.maintenance_write().await;
         let mut tx = self.begin_write().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM settings s WHERE s.tenant_id = $1 AND s.key LIKE 'desktop.v1/%' \

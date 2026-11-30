@@ -31,8 +31,9 @@ use intentd_orchestrator::process::{ceiling_from_env, WORKLOAD_MEMORY_ENV};
 use intentd_orchestrator::secrets::{keyring_from_env, KEY_ENV};
 use intentd_orchestrator::serve::{try_serve_tenant, LeaseTiming, ServedTenant, Serving};
 use intentd_orchestrator::{
-    claim_wait_from_env, instance_id, is_fatal, tenants_from_env, wait_for_lease, CLAIM_WAIT_ENV,
-    DEFAULT_TENANT, FENCE_OVERRAN_EXIT, INSTANCE_ENV, POSTGRES_URL_ENV, TENANTS_ENV,
+    claim_wait_from_env, instance_id, is_fatal, request_writes_from_env, tenants_from_env,
+    wait_for_lease, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT, INSTANCE_ENV,
+    POSTGRES_URL_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
 };
 
 /// Connections the shared pool keeps; each tenant writes through it.
@@ -175,6 +176,12 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         .data_dir;
     let instance = instance_id(std::env::var(INSTANCE_ENV).ok().as_deref());
     let claim_wait = claim_wait_from_env(std::env::var(CLAIM_WAIT_ENV).ok().as_deref())?;
+    if request_writes_from_env(std::env::var(REQUEST_WRITES_ENV).ok().as_deref())? {
+        intent_transport::request_role::enable_request_write_scope();
+        tracing::info!(
+            "{REQUEST_WRITES_ENV} is on: allow-listed client RPCs write through the request role"
+        );
+    }
     // Listen before any tenant opens, and race every startup step against
     // the signal, so a hung step cannot swallow it. On a signal, the open
     // in flight gets up to OPEN_GRACE to finish; then every open tenant is

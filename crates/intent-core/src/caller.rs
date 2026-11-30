@@ -256,11 +256,16 @@ pub fn with_wire_credential<F: Future>(
 /// unbound — and therefore refused — request. Work spawned *on behalf of* a
 /// request keeps that request's caller instead: capture [`current_caller`]
 /// and re-establish it with [`with_caller`].
+///
+/// Inside a request-write scope this is a tripwire hit
+/// ([`crate::request_scope::owner_local`]): the spawned task drops the
+/// scope and writes as the owner.
 pub fn spawn_daemon<F>(f: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    crate::request_scope::owner_local("spawn_daemon");
     tokio::spawn(with_caller(Caller::Daemon, f))
 }
 

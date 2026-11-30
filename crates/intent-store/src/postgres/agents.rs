@@ -4795,6 +4795,7 @@ impl QueueVersions {
     }
 
     pub(super) async fn write_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        intent_core::request_scope::owner_local("queue_versions.write_lock");
         std::sync::Arc::clone(&self.write_lock).lock_owned().await
     }
 

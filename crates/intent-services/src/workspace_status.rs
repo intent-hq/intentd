@@ -176,6 +176,7 @@ impl<T: Copy + PartialEq> LastObservedCache<T> {
     /// a stale seed for an id with no surviving entry is dropped (eviction
     /// race, see the type docs). Best-effort — a poisoned lock is ignored.
     fn seed(&self, workspace_id: &WorkspaceId, value: T, generation: u64) {
+        intent_core::request_scope::accepted_owner_local("display_status_cache");
         if let Ok(mut inner) = self.0.lock() {
             if inner.evictions != generation && !inner.map.contains_key(workspace_id) {
                 return;
@@ -191,6 +192,9 @@ impl<T: Copy + PartialEq> LastObservedCache<T> {
     /// emission). `generation` is the pre-read snapshot from
     /// [`generation`](Self::generation).
     fn record(&self, workspace_id: &WorkspaceId, value: T, generation: u64) -> Option<bool> {
+        // A process-local baseline decides the emission: accepted
+        // owner-local state for stage C (`request_scope`).
+        intent_core::request_scope::accepted_owner_local("display_status_cache");
         match self.0.lock() {
             Ok(mut inner) => {
                 if inner.evictions != generation && !inner.map.contains_key(workspace_id) {

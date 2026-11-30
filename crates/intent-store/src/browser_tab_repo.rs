@@ -51,8 +51,14 @@ pub(crate) const COLUMNS: &str =
 #[derive(Clone, Default)]
 pub(crate) struct DisplayedOverlay(Arc<RwLock<HashMap<String, bool>>>);
 
+/// The overlay's tripwire name (`intent_core::request_scope`): it is
+/// process-local, so a request write that reads or updates it is not yet
+/// safe across processes.
+const DISPLAYED_GATE: &str = "browser_tab_displayed";
+
 impl DisplayedOverlay {
     pub(crate) fn get(&self, tab_id: &str) -> Option<bool> {
+        intent_core::request_scope::owner_local(DISPLAYED_GATE);
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -62,6 +68,7 @@ impl DisplayedOverlay {
 
     /// Remember `tab.displayed` for `tab.tab_id` (a `None` report clears it).
     pub(crate) fn record(&self, tab: &BrowserTab) {
+        intent_core::request_scope::owner_local(DISPLAYED_GATE);
         let mut map = self.0.write().unwrap_or_else(PoisonError::into_inner);
         match tab.displayed {
             Some(displayed) => {
@@ -82,6 +89,7 @@ impl DisplayedOverlay {
     /// Drop every listed id in one write lock (rows deleted in bulk, e.g. a
     /// workspace cascade).
     pub(crate) fn forget_all<'a>(&self, tab_ids: impl IntoIterator<Item = &'a str>) {
+        intent_core::request_scope::owner_local(DISPLAYED_GATE);
         let mut map = self.0.write().unwrap_or_else(PoisonError::into_inner);
         for tab_id in tab_ids {
             map.remove(tab_id);

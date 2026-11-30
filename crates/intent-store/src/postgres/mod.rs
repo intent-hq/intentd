@@ -1708,41 +1708,67 @@ impl PgStore {
     /// request handle ([`WriteRole::Request`]) takes [`Fence::Request`]
     /// instead: the same lock, state check and lease guards, with the owner
     /// comparison only in a process that holds a claim.
+    ///
+    /// **Request-write scope.** Inside the router's request-write scope
+    /// (`intent_core::request_scope`) an owner handle writes as a request
+    /// handle ([`Self::write_role`]).
     pub(crate) async fn begin_write(&self) -> Result<WriteTx> {
-        self.begin_write_as(self.role.fence()).await
+        self.begin_write_as(self.write_role().fence()).await
     }
 
     /// [`Self::begin_write`] for owner-only work (the machine link
-    /// ownership rows in `nodes.rs`): refuses a request handle with
-    /// [`Error::NotOwner`] before it takes the slot, then runs the owner
-    /// fence ([`Fence::Check`]). An unclaimed handle keeps its rule there:
-    /// it writes only while no process ever claimed the tenant.
+    /// ownership rows in `nodes.rs`): refuses a request handle, or any
+    /// handle inside a request-write scope, with [`Error::NotOwner`] before
+    /// it takes the slot, then runs the owner fence ([`Fence::Check`]). An
+    /// unclaimed handle keeps its rule there: it writes only while no
+    /// process ever claimed the tenant.
     pub(crate) async fn begin_owner_write(&self) -> Result<WriteTx> {
+        self.refuse_request_role(Fence::Check.describe())?;
         self.begin_write_as(Fence::Check).await
     }
 
-    /// Refuse owner-only work (`what`) on a request handle.
+    /// This handle's role for the current task: an owner handle inside a
+    /// request-write scope writes as [`WriteRole::Request`]. An unclaimed
+    /// handle keeps its own (stricter) fence there; owner-only work still
+    /// refuses it ([`Self::refuse_request_role`]).
+    fn write_role(&self) -> WriteRole {
+        if self.role == WriteRole::Owner && intent_core::request_scope::is_set() {
+            WriteRole::Request
+        } else {
+            self.role
+        }
+    }
+
+    /// Refuse owner-only work (`what`) on a request handle, or on any handle
+    /// inside a request-write scope (recorded in the scope's log).
     pub(crate) fn refuse_request_role(&self, what: &str) -> Result<()> {
-        if self.role == WriteRole::Request {
+        let scoped = intent_core::request_scope::is_set();
+        if self.role == WriteRole::Request || scoped {
+            intent_core::request_scope::record_owner_write(what);
+            let by = if scoped {
+                "this write runs for a request (request-write scope)"
+            } else {
+                "this store handle writes for requests"
+            };
             return Err(Error::NotOwner(format!(
-                "tenant {}: {what} is owner-only, and this store handle writes for requests; \
-                 nothing was written",
+                "tenant {}: {what} is owner-only, and {by}; nothing was written",
                 self.tenant()
             )));
         }
         Ok(())
     }
 
-    /// [`Self::begin_write`] under `fence`. Only the handle's role maps to
-    /// [`Fence::Request`] (and a request handle takes no other fence: the
-    /// others are owner-only work); a claim or a state move skips the
-    /// owner check, because they are how the fence and the state change.
+    /// [`Self::begin_write`] under `fence`. Only the handle's role for the
+    /// task ([`Self::write_role`]) maps to [`Fence::Request`] (and a request
+    /// role takes no other fence: the others are owner-only work, also
+    /// refused inside a request-write scope); a claim or a state move skips
+    /// the owner check, because they are how the fence and the state change.
+    /// Every call counts as a write opened in the scope's log.
     pub(crate) async fn begin_write_as(&self, fence: Fence) -> Result<WriteTx> {
-        match (self.role, fence) {
+        intent_core::request_scope::record_write_opened();
+        match (self.write_role(), fence) {
             (WriteRole::Request, Fence::Request) => {}
-            (WriteRole::Request, fence) => {
-                self.refuse_request_role(fence.describe())?;
-            }
+            (WriteRole::Request, fence) => self.refuse_request_role(fence.describe())?,
             (role, Fence::Request) => {
                 return Err(Error::Internal(format!(
                     "tenant {}: a {role:?} store handle took the request fence; nothing was \
@@ -1750,7 +1776,10 @@ impl PgStore {
                     self.tenant()
                 )));
             }
-            _ => {}
+            (_, Fence::Check) => {}
+            // Claims, state moves and lease writes on an unclaimed handle:
+            // owner-only work, refused inside a request-write scope.
+            (_, fence) => self.refuse_request_role(fence.describe())?,
         }
         // A fenced claim writes nothing: refuse before taking the slot. A
         // writer that passes here and the fence fires while it waits is

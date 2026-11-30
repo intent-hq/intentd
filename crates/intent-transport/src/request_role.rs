@@ -1,0 +1,804 @@
+//! Which router methods may write through the request role (stateless
+//! replicas, stage C). See `docs/ARCHITECTURE.md` (monorepo), "Owner work
+//! vs request writes".
+//!
+//! Every router method has exactly one [`RequestLabel`] in
+//! [`REQUEST_WRITE_LABELS`] (enforced by the golden test below, like the
+//! retired-workspace gate), so a new method is owner-only until someone
+//! labels it. When the switch is on ([`enable_request_write_scope`], set
+//! once at orchestrator start from `INTENTD_ORCHESTRATOR_REQUEST_WRITES`),
+//! the router dispatches a [`RequestLabel::RequestSafe`] method inside a
+//! request-write scope (`intent_core::request_scope`): its store writes
+//! take the request fence and owner-only store work refuses it. Off (the
+//! default), nothing changes.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use intent_core::request_scope::ScopeLog;
+
+/// What a router method may write, for the request role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestLabel {
+    /// Every write it makes goes through gates that hold across processes:
+    /// it opens no owner-only store write, and it neither hands work to nor
+    /// touches a process-local gate. Only with a passing fixture in the
+    /// orchestrator's `request_write_scope` test.
+    RequestSafe,
+    /// It touches processes, disk, PTYs, the agent runtime, in-memory
+    /// queues or waiters, the MCP hub or owner-only store rows; or it is not
+    /// proven yet. The default.
+    OwnerOnly,
+    /// It is expected to open no store write transaction (a first pass by
+    /// name, checked on a sample). Not "replica-safe": many replies read
+    /// live state that only the owner process has.
+    ReadOnly,
+}
+
+use RequestLabel::{OwnerOnly, ReadOnly, RequestSafe};
+
+/// Every router method's label, in [`crate::catalog::ROUTER_METHODS`] order.
+pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
+    ("accept-changes.addRemote", OwnerOnly),
+    ("accept-changes.execute", OwnerOnly),
+    ("accept-changes.getStatus", ReadOnly),
+    ("accept-changes.mergePR", OwnerOnly),
+    ("accept-changes.prepare", OwnerOnly),
+    ("accept-changes.reconcile", OwnerOnly),
+    ("accept-changes.release", OwnerOnly),
+    ("agent.appendMessage", OwnerOnly),
+    ("agent.cancelDelete", OwnerOnly),
+    ("agent.cancelSubscriptions", OwnerOnly),
+    ("agent.completeOnce", OwnerOnly),
+    ("agent.create", OwnerOnly),
+    ("agent.delegate", OwnerOnly),
+    ("agent.delete", OwnerOnly),
+    ("agent.diagnostics", ReadOnly),
+    ("agent.dismissQuestions", OwnerOnly),
+    ("agent.editAndRegenerate", OwnerOnly),
+    ("agent.editQueuedMessage", OwnerOnly),
+    ("agent.enhancePrompt", OwnerOnly),
+    ("agent.get", ReadOnly),
+    ("agent.getConversation", ReadOnly),
+    ("agent.getCreationPreferences", ReadOnly),
+    ("agent.getMessageBlock", ReadOnly),
+    ("agent.getModels", OwnerOnly),
+    ("agent.getQueue", OwnerOnly),
+    ("agent.getSession", ReadOnly),
+    ("agent.getSessionStats", ReadOnly),
+    ("agent.getSubscriptions", ReadOnly),
+    ("agent.importSession", OwnerOnly),
+    ("agent.importableSessions.list", ReadOnly),
+    ("agent.list", ReadOnly),
+    ("agent.listActive", ReadOnly),
+    ("agent.listInterrupted", ReadOnly),
+    ("agent.listUserMessages", ReadOnly),
+    ("agent.markSeen", OwnerOnly),
+    ("agent.memoryUsage", ReadOnly),
+    ("agent.pendingPermissions", ReadOnly),
+    ("agent.queueMessage", OwnerOnly),
+    ("agent.removeQueuedMessage", OwnerOnly),
+    ("agent.rename", OwnerOnly),
+    ("agent.replaceMessages", OwnerOnly),
+    ("agent.reportToParent", OwnerOnly),
+    ("agent.resolveInterrupted", OwnerOnly),
+    ("agent.resolveProposal", OwnerOnly),
+    ("agent.resolveRpcProposal", OwnerOnly),
+    ("agent.respondPermission", OwnerOnly),
+    ("agent.restore", OwnerOnly),
+    ("agent.retire", OwnerOnly),
+    ("agent.retry", OwnerOnly),
+    ("agent.retrySetup", OwnerOnly),
+    ("agent.rpcMethods", ReadOnly),
+    ("agent.sendMessage", OwnerOnly),
+    ("agent.sendQueuedMessageNow", OwnerOnly),
+    ("agent.sendQueuedMessagesNow", OwnerOnly),
+    ("agent.sendToTask", OwnerOnly),
+    ("agent.setGoal", OwnerOnly),
+    ("agent.setModel", OwnerOnly),
+    ("agent.stop", OwnerOnly),
+    ("agent.subscribe", OwnerOnly),
+    ("agent.summary", ReadOnly),
+    ("agent.unsubscribe", OwnerOnly),
+    ("agent.update", OwnerOnly),
+    ("agent.wakeOrCreate", OwnerOnly),
+    ("agent.workers.list", ReadOnly),
+    ("agent.workers.stop", OwnerOnly),
+    ("app.approve", OwnerOnly),
+    ("app.audit.list", ReadOnly),
+    ("app.complete", OwnerOnly),
+    ("app.exec.run", OwnerOnly),
+    ("app.fs.delete", OwnerOnly),
+    ("app.fs.list", ReadOnly),
+    ("app.fs.mkdir", OwnerOnly),
+    ("app.fs.read", ReadOnly),
+    ("app.fs.stat", ReadOnly),
+    ("app.fs.write", OwnerOnly),
+    ("app.get", ReadOnly),
+    ("app.install", OwnerOnly),
+    ("app.list", ReadOnly),
+    ("app.models.list", OwnerOnly),
+    ("app.network.fetch", OwnerOnly),
+    ("app.notify", OwnerOnly),
+    ("app.pendingPermissions", ReadOnly),
+    ("app.readBundle", OwnerOnly),
+    ("app.respondPermission", OwnerOnly),
+    ("app.revoke", OwnerOnly),
+    ("app.secrets.dismiss", OwnerOnly),
+    ("app.secrets.forget", OwnerOnly),
+    ("app.secrets.list", ReadOnly),
+    ("app.secrets.provide", OwnerOnly),
+    ("app.secrets.request", OwnerOnly),
+    ("app.session.close", OwnerOnly),
+    ("app.session.grantPath", OwnerOnly),
+    ("app.session.open", OwnerOnly),
+    ("app.storage.delete", OwnerOnly),
+    ("app.storage.get", ReadOnly),
+    ("app.storage.list", ReadOnly),
+    ("app.storage.set", OwnerOnly),
+    ("app.uninstall", OwnerOnly),
+    ("client.list", ReadOnly),
+    ("cloudMachines.configure", OwnerOnly),
+    ("cloudMachines.kill", OwnerOnly),
+    ("cloudMachines.list", ReadOnly),
+    ("cloudMachines.pause", OwnerOnly),
+    ("cloudMachines.remove", OwnerOnly),
+    ("comment.add", OwnerOnly),
+    ("comment.delete", OwnerOnly),
+    ("comment.getThread", ReadOnly),
+    ("comment.list", ReadOnly),
+    ("comment.resolveThread", OwnerOnly),
+    ("comment.respond", OwnerOnly),
+    ("crossWorkspace.listNotes", ReadOnly),
+    ("crossWorkspace.listSiblings", ReadOnly),
+    ("crossWorkspace.readNote", ReadOnly),
+    ("debug.sampleStacks", OwnerOnly),
+    ("desktop.getState", OwnerOnly),
+    ("desktop.respondPermission", OwnerOnly),
+    ("desktop.revoke", OwnerOnly),
+    ("desktop.setPermission", OwnerOnly),
+    ("discussion.conversations", ReadOnly),
+    ("discussion.delete", OwnerOnly),
+    ("discussion.list", ReadOnly),
+    ("discussion.react", OwnerOnly),
+    ("discussion.recipients", ReadOnly),
+    ("discussion.rename", OwnerOnly),
+    ("discussion.retryAgent", OwnerOnly),
+    ("discussion.send", OwnerOnly),
+    ("discussion.stopAgent", OwnerOnly),
+    ("event.agentActivity", ReadOnly),
+    ("event.query", ReadOnly),
+    ("event.workspaceSummary", ReadOnly),
+    ("executor.invite.create", OwnerOnly),
+    ("executor.list", ReadOnly),
+    ("executor.mint", OwnerOnly),
+    ("executor.revoke", OwnerOnly),
+    ("file-tracking.getAgentLocks", ReadOnly),
+    ("file-tracking.getChanges", ReadOnly),
+    ("file-tracking.loadCommits", ReadOnly),
+    ("file-tracking.stage", OwnerOnly),
+    ("file-tracking.unstage", OwnerOnly),
+    ("file.attachmentUpload.abort", OwnerOnly),
+    ("file.attachmentUpload.begin", OwnerOnly),
+    ("file.attachmentUpload.chunk", OwnerOnly),
+    ("file.attachmentUpload.commit", OwnerOnly),
+    ("file.delete", OwnerOnly),
+    ("file.exists", ReadOnly),
+    ("file.getAttachmentInfo", ReadOnly),
+    ("file.list", ReadOnly),
+    ("file.mkdir", OwnerOnly),
+    ("file.placeAttachment", OwnerOnly),
+    ("file.read", ReadOnly),
+    ("file.readChunk", ReadOnly),
+    ("file.rename", OwnerOnly),
+    ("file.stat", ReadOnly),
+    ("file.tree", ReadOnly),
+    ("file.write", OwnerOnly),
+    ("git.agentCommit", OwnerOnly),
+    ("git.branchDiff", ReadOnly),
+    ("git.branchStatus", ReadOnly),
+    ("git.changes", ReadOnly),
+    ("git.checkMergeConflicts", ReadOnly),
+    ("git.checkoutBranch", OwnerOnly),
+    ("git.clone", OwnerOnly),
+    ("git.commitDetails", ReadOnly),
+    ("git.commits", ReadOnly),
+    ("git.createBranch", OwnerOnly),
+    ("git.diffs", ReadOnly),
+    ("git.discard", OwnerOnly),
+    ("git.fetch", OwnerOnly),
+    ("git.getBranches", ReadOnly),
+    ("git.getConfig", ReadOnly),
+    ("git.getRemoteUrl", ReadOnly),
+    ("git.numstat", ReadOnly),
+    ("git.pull", OwnerOnly),
+    ("git.push", OwnerOnly),
+    ("git.removeLockFile", OwnerOnly),
+    ("git.renameBranch", OwnerOnly),
+    ("git.showFile", ReadOnly),
+    ("git.showFileChunk", ReadOnly),
+    ("git.stage", OwnerOnly),
+    ("git.stageHunk", OwnerOnly),
+    ("git.status", ReadOnly),
+    ("git.unstage", OwnerOnly),
+    ("git.unstageHunk", OwnerOnly),
+    ("gitRoot.list", ReadOnly),
+    ("github.authStatus", ReadOnly),
+    ("github.branches.list", OwnerOnly),
+    ("github.branches.listCached", ReadOnly),
+    ("github.cancelAuth", OwnerOnly),
+    ("github.connect", OwnerOnly),
+    ("github.getReviewThreads", ReadOnly),
+    ("github.getUser", ReadOnly),
+    ("github.identityProof.create", OwnerOnly),
+    ("github.identityProof.delete", OwnerOnly),
+    ("github.issues.get", ReadOnly),
+    ("github.issues.list", ReadOnly),
+    ("github.issues.search", ReadOnly),
+    ("github.listReviewComments", ReadOnly),
+    ("github.pulls.checks", ReadOnly),
+    ("github.pulls.create", OwnerOnly),
+    ("github.pulls.files", ReadOnly),
+    ("github.pulls.get", ReadOnly),
+    ("github.pulls.list", ReadOnly),
+    ("github.pulls.merge", OwnerOnly),
+    ("github.pulls.reviews", ReadOnly),
+    ("github.pulls.search", ReadOnly),
+    ("github.pulls.updateBranch", OwnerOnly),
+    ("github.relatedRepos.list", ReadOnly),
+    ("github.replyReviewComment", OwnerOnly),
+    ("github.repoConfig.get", ReadOnly),
+    ("github.repos.get", ReadOnly),
+    ("github.repos.list", ReadOnly),
+    ("github.repos.search", ReadOnly),
+    ("github.resolveThread", OwnerOnly),
+    ("github.revoke", OwnerOnly),
+    ("github.unresolveThread", OwnerOnly),
+    ("github.users.search", ReadOnly),
+    ("hook.cancel", OwnerOnly),
+    ("hook.list", ReadOnly),
+    ("hook.runNow", OwnerOnly),
+    ("host.executionContext", ReadOnly),
+    ("host.invite.list", ReadOnly),
+    ("host.invite.revoke", OwnerOnly),
+    ("host.invite.searchAccounts", ReadOnly),
+    ("host.members.list", ReadOnly),
+    ("host.members.remove", OwnerOnly),
+    ("identity.authStatus", ReadOnly),
+    ("identity.cancelAuth", OwnerOnly),
+    ("identity.connect", OwnerOnly),
+    ("identity.getUser", ReadOnly),
+    ("identity.revoke", OwnerOnly),
+    ("identity.select", OwnerOnly),
+    ("input.autocomplete", OwnerOnly),
+    ("linear.authStatus", ReadOnly),
+    ("linear.createIssue", OwnerOnly),
+    ("linear.getIssue", ReadOnly),
+    ("linear.listIssues", ReadOnly),
+    ("linear.listLabels", ReadOnly),
+    ("linear.listProjects", ReadOnly),
+    ("linear.listTeams", ReadOnly),
+    ("linear.listWorkflowStates", ReadOnly),
+    ("linear.searchIssues", ReadOnly),
+    ("linear.updateIssue", OwnerOnly),
+    ("linear.viewer", ReadOnly),
+    ("mcp.oauth.delete", OwnerOnly),
+    ("mcp.oauth.get", ReadOnly),
+    ("mcp.oauth.list", ReadOnly),
+    ("mcp.oauth.set", OwnerOnly),
+    ("mcp.servers.create", OwnerOnly),
+    ("mcp.servers.delete", OwnerOnly),
+    ("mcp.servers.getStatus", ReadOnly),
+    ("mcp.servers.list", ReadOnly),
+    ("mcp.servers.restart", OwnerOnly),
+    ("mcp.servers.toggle", OwnerOnly),
+    ("mcp.servers.update", OwnerOnly),
+    ("mcp.testConnection", OwnerOnly),
+    ("metrics.getAgentStats", ReadOnly),
+    ("models.list", OwnerOnly),
+    ("note.add", OwnerOnly),
+    ("note.create", OwnerOnly),
+    ("note.delete", OwnerOnly),
+    ("note.edit", OwnerOnly),
+    ("note.editLines", OwnerOnly),
+    ("note.get", ReadOnly),
+    ("note.getVersion", ReadOnly),
+    ("note.lineAttribution.computeNow", OwnerOnly),
+    ("note.lineAttribution.load", ReadOnly),
+    // Creates the workspace's default notes on first read.
+    ("note.list", OwnerOnly),
+    ("note.listTasks", ReadOnly),
+    ("note.listVersions", ReadOnly),
+    ("note.readAsset", ReadOnly),
+    ("note.readAssetChunk", ReadOnly),
+    ("note.restoreVersion", OwnerOnly),
+    ("note.saveAsset", OwnerOnly),
+    ("note.setContent", OwnerOnly),
+    ("note.update", OwnerOnly),
+    ("note.updateMetadata", OwnerOnly),
+    ("plugin.install", OwnerOnly),
+    ("plugin.list", ReadOnly),
+    ("plugin.toggle", OwnerOnly),
+    ("plugin.uninstall", OwnerOnly),
+    ("plugin.update", OwnerOnly),
+    ("pr.refresh", OwnerOnly),
+    ("prMonitor.cancel", OwnerOnly),
+    ("prMonitor.flush", OwnerOnly),
+    ("prMonitor.list", ReadOnly),
+    ("presence.snapshot", ReadOnly),
+    ("primitive.addAgentAction", OwnerOnly),
+    ("primitive.addCli", OwnerOnly),
+    ("primitive.addPatch", OwnerOnly),
+    ("primitive.addReference", OwnerOnly),
+    ("principal.list", ReadOnly),
+    ("principal.me", ReadOnly),
+    ("principal.revokeSelf", OwnerOnly),
+    ("providers.catalog", ReadOnly),
+    ("providers.profiles.create", OwnerOnly),
+    ("providers.profiles.delete", OwnerOnly),
+    ("providers.profiles.list", ReadOnly),
+    ("providers.profiles.reorder", OwnerOnly),
+    ("providers.profiles.update", OwnerOnly),
+    ("providers.profiles.updateDefault", OwnerOnly),
+    ("push.createLink", OwnerOnly),
+    ("push.revokeLink", OwnerOnly),
+    ("push.status", ReadOnly),
+    ("remoteLinkTraffic.snapshot", ReadOnly),
+    ("remoteLinkTraffic.start", OwnerOnly),
+    ("remoteLinkTraffic.stop", OwnerOnly),
+    ("remoteMachines.add", OwnerOnly),
+    ("remoteMachines.backendInfo", ReadOnly),
+    ("remoteMachines.claim", OwnerOnly),
+    ("remoteMachines.list", ReadOnly),
+    ("remoteMachines.models", OwnerOnly),
+    ("remoteMachines.order", OwnerOnly),
+    ("remoteMachines.refresh", OwnerOnly),
+    ("remoteMachines.remove", OwnerOnly),
+    ("remoteMachines.setOrder", OwnerOnly),
+    ("repo.list", ReadOnly),
+    ("repo.remove", OwnerOnly),
+    ("repo.warmCache", OwnerOnly),
+    ("repoConfig.ensureDir", OwnerOnly),
+    ("repoConfig.get", ReadOnly),
+    ("repoConfig.has", ReadOnly),
+    ("repoConfig.save", OwnerOnly),
+    ("rules.get", ReadOnly),
+    ("rules.list", ReadOnly),
+    ("rules.update", OwnerOnly),
+    ("script.archive", OwnerOnly),
+    ("script.create", OwnerOnly),
+    ("script.get", ReadOnly),
+    ("script.list", ReadOnly),
+    ("script.output", ReadOnly),
+    ("script.remove", OwnerOnly),
+    ("script.restart", OwnerOnly),
+    ("script.restore", OwnerOnly),
+    ("script.run", OwnerOnly),
+    ("script.start", OwnerOnly),
+    ("script.status", ReadOnly),
+    ("script.stop", OwnerOnly),
+    ("scriptMonitor.cancel", OwnerOnly),
+    ("scriptMonitor.cancelRun", OwnerOnly),
+    ("scriptMonitor.get", ReadOnly),
+    ("scriptMonitor.list", ReadOnly),
+    ("search.cancel", OwnerOnly),
+    ("search.codebase", OwnerOnly),
+    ("search.events", OwnerOnly),
+    ("search.fileNames", OwnerOnly),
+    ("search.inFiles", OwnerOnly),
+    ("search.messages", OwnerOnly),
+    ("search.notes", OwnerOnly),
+    ("secret.dismiss", OwnerOnly),
+    ("secret.forget", OwnerOnly),
+    ("secret.list", ReadOnly),
+    ("secret.provide", OwnerOnly),
+    ("sentry.assignIssue", OwnerOnly),
+    ("sentry.authStatus", ReadOnly),
+    ("sentry.getIssue", ReadOnly),
+    ("sentry.ignoreIssue", OwnerOnly),
+    ("sentry.listIssues", ReadOnly),
+    ("sentry.listProjects", ReadOnly),
+    ("sentry.resolveIssue", OwnerOnly),
+    ("sentry.searchIssues", ReadOnly),
+    ("settings.get", ReadOnly),
+    ("settings.list", ReadOnly),
+    ("settings.reset", OwnerOnly),
+    ("settings.update", OwnerOnly),
+    ("skill.list", ReadOnly),
+    ("sourceControl.authStatus", ReadOnly),
+    ("sourceControl.cancelAuth", OwnerOnly),
+    ("sourceControl.checkout.branches", OwnerOnly),
+    ("sourceControl.checkout.capture", OwnerOnly),
+    ("sourceControl.checkout.project", OwnerOnly),
+    ("sourceControl.checkout.projects", OwnerOnly),
+    ("sourceControl.checkout.release", OwnerOnly),
+    ("sourceControl.checkout.repoConfig", OwnerOnly),
+    ("sourceControl.checkout.warm", OwnerOnly),
+    ("sourceControl.connect", OwnerOnly),
+    ("sourceControl.getUser", ReadOnly),
+    ("sourceControl.gitlab.childGit.get", ReadOnly),
+    ("sourceControl.gitlab.childGit.set", OwnerOnly),
+    ("sourceControl.identityProof.create", OwnerOnly),
+    ("sourceControl.identityProof.delete", OwnerOnly),
+    ("sourceControl.read.capture", OwnerOnly),
+    ("sourceControl.read.captureScoped", OwnerOnly),
+    ("sourceControl.read.detail", OwnerOnly),
+    ("sourceControl.read.detailScoped", OwnerOnly),
+    ("sourceControl.read.discussions", OwnerOnly),
+    ("sourceControl.read.list", ReadOnly),
+    ("sourceControl.read.release", OwnerOnly),
+    ("sourceControl.read.releaseScoped", OwnerOnly),
+    ("sourceControl.read.resolveKnownRepository", OwnerOnly),
+    ("sourceControl.revoke", OwnerOnly),
+    ("specialist.create", OwnerOnly),
+    ("specialist.delete", OwnerOnly),
+    ("specialist.edit", OwnerOnly),
+    ("specialist.get", ReadOnly),
+    ("specialist.list", ReadOnly),
+    ("stats.getRateHistory", ReadOnly),
+    ("stats.getUsage", ReadOnly),
+    ("system.capabilities", ReadOnly),
+    ("task.assignAgent", OwnerOnly),
+    ("task.convertBlocks", OwnerOnly),
+    ("task.createPrerequisite", OwnerOnly),
+    ("task.get", ReadOnly),
+    ("task.getMyTask", ReadOnly),
+    ("task.linkAgent", OwnerOnly),
+    ("task.list", ReadOnly),
+    ("task.listAgentLinks", ReadOnly),
+    ("task.markAsTask", OwnerOnly),
+    ("task.removeAgentFromAllTasks", OwnerOnly),
+    ("task.setRelations", OwnerOnly),
+    ("task.unlinkAgent", OwnerOnly),
+    ("task.update", OwnerOnly),
+    ("task.updateNoteStatus", OwnerOnly),
+    ("task.updateStatus", OwnerOnly),
+    ("terminal.create", OwnerOnly),
+    ("terminal.getBuffer", ReadOnly),
+    ("terminal.kill", OwnerOnly),
+    ("terminal.list", ReadOnly),
+    ("terminal.readOutput", ReadOnly),
+    ("terminal.resize", OwnerOnly),
+    ("terminal.write", OwnerOnly),
+    ("unsloth.status", ReadOnly),
+    ("unsloth.stop", OwnerOnly),
+    ("voice.getWorkspaceVocabulary", ReadOnly),
+    ("voice.transcribe", OwnerOnly),
+    ("workspace.archive", OwnerOnly),
+    ("workspace.cancelDelete", OwnerOnly),
+    ("workspace.cleanup", OwnerOnly),
+    ("workspace.create", OwnerOnly),
+    ("workspace.delete", OwnerOnly),
+    ("workspace.detectProjectType", ReadOnly),
+    ("workspace.diskUsage", ReadOnly),
+    ("workspace.dismissAttention", RequestSafe),
+    ("workspace.export.abort", OwnerOnly),
+    ("workspace.export.finalize", OwnerOnly),
+    ("workspace.export.read", ReadOnly),
+    ("workspace.export.start", OwnerOnly),
+    ("workspace.findByPullRequest", ReadOnly),
+    ("workspace.findRepositories", OwnerOnly),
+    ("workspace.generateSetupScript", OwnerOnly),
+    ("workspace.get", ReadOnly),
+    ("workspace.getAutoCommit", ReadOnly),
+    ("workspace.getBrowserClient", OwnerOnly),
+    ("workspace.getContext", ReadOnly),
+    ("workspace.getSetupScript", ReadOnly),
+    ("workspace.getTokenUsage", OwnerOnly),
+    ("workspace.getUiContext", ReadOnly),
+    ("workspace.import.abort", OwnerOnly),
+    ("workspace.import.begin", OwnerOnly),
+    ("workspace.import.chunk", OwnerOnly),
+    ("workspace.import.commit", OwnerOnly),
+    ("workspace.initializeRepository", OwnerOnly),
+    ("workspace.invite.list", ReadOnly),
+    ("workspace.invite.revoke", OwnerOnly),
+    ("workspace.list", ReadOnly),
+    ("workspace.localChanges", ReadOnly),
+    ("workspace.markSeen", RequestSafe),
+    ("workspace.members.add", OwnerOnly),
+    ("workspace.members.leave", OwnerOnly),
+    ("workspace.members.list", ReadOnly),
+    ("workspace.members.remove", OwnerOnly),
+    ("workspace.members.setRole", OwnerOnly),
+    ("workspace.repositoryContext", OwnerOnly),
+    ("workspace.repositoryContext.capture", OwnerOnly),
+    ("workspace.repositoryContext.release", OwnerOnly),
+    ("workspace.repositorySelection.capture", OwnerOnly),
+    ("workspace.repositorySelection.reconcile", OwnerOnly),
+    ("workspace.repositorySelection.release", OwnerOnly),
+    ("workspace.repositorySelection.reset", OwnerOnly),
+    ("workspace.repositorySelection.save", OwnerOnly),
+    ("workspace.restore", OwnerOnly),
+    ("workspace.retire", OwnerOnly),
+    ("workspace.saveSetupScript", OwnerOnly),
+    ("workspace.setAutoCommit", RequestSafe),
+    ("workspace.setBrowserClient", OwnerOnly),
+    ("workspace.setHome", OwnerOnly),
+    ("workspace.transfer.plan", ReadOnly),
+    ("workspace.unarchive", OwnerOnly),
+    ("workspace.update", RequestSafe),
+    ("workspace.updateContext", OwnerOnly),
+    ("workspace.updateUiContext", OwnerOnly),
+];
+
+/// `method`'s label; `None` for a name the router does not serve.
+#[must_use]
+pub fn label(method: &str) -> Option<RequestLabel> {
+    REQUEST_WRITE_LABELS
+        .binary_search_by(|(name, _)| (*name).cmp(method))
+        .ok()
+        .map(|at| REQUEST_WRITE_LABELS[at].1)
+}
+
+/// The methods labelled `label`, in router order.
+pub fn methods_labelled(label: RequestLabel) -> impl Iterator<Item = &'static str> {
+    REQUEST_WRITE_LABELS
+        .iter()
+        .filter(move |(_, l)| *l == label)
+        .map(|(name, _)| *name)
+}
+
+static REQUEST_WRITE_SCOPE: AtomicBool = AtomicBool::new(false);
+
+/// Dispatch [`RequestLabel::RequestSafe`] methods inside a request-write
+/// scope from now on, in this process. The orchestrator calls it once at
+/// start when `INTENTD_ORCHESTRATOR_REQUEST_WRITES=1`; nothing turns it off.
+pub fn enable_request_write_scope() {
+    REQUEST_WRITE_SCOPE.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`enable_request_write_scope`] was called in this process.
+#[must_use]
+pub fn request_write_scope_enabled() -> bool {
+    REQUEST_WRITE_SCOPE.load(Ordering::Relaxed)
+}
+
+/// The `workspace.update` fields a request-safe call may carry (besides
+/// `workspaceId`); a call with any other field dispatches as the owner. An
+/// allow-list, so a new `WorkspaceUpdate` field is owner work until someone
+/// adds it here with a fixture (`request_write_scope.rs` runs every one).
+/// Left out on purpose: `archived` and `status` can flip the archive
+/// lifecycle (the archive script and its in-process gates),
+/// `repositoryPath` spawns the repository-owner backfill, and the path,
+/// branch, setup and pull-request fields are not proven yet.
+pub const REQUEST_SAFE_UPDATE_FIELDS: &[&str] = &[
+    "title",
+    "tags",
+    "statusMessage",
+    "statusImageAssetId",
+    "label",
+    "autoArchiveDisabled",
+    "attention",
+];
+
+/// Whether a call of `method` with `params` is request-safe: its label is
+/// [`RequestLabel::RequestSafe`] and, for `workspace.update`, it carries only
+/// [`REQUEST_SAFE_UPDATE_FIELDS`].
+#[must_use]
+pub fn request_safe_call(
+    method: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    label(method) == Some(RequestSafe)
+        && (method != "workspace.update"
+            || params.keys().all(|field| {
+                field == "workspaceId" || REQUEST_SAFE_UPDATE_FIELDS.contains(&field.as_str())
+            }))
+}
+
+/// The scope log to dispatch a call under: `Some` only when the switch is
+/// on and the call is [`request_safe_call`].
+pub(crate) fn request_write_scope(
+    method: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> Option<ScopeLog> {
+    (request_write_scope_enabled() && request_safe_call(method, params)).then(ScopeLog::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use intent_core::{Workspace, WorkspaceApi, WorkspaceId};
+
+    use super::*;
+    use crate::retired_gate::{RETIRED_EXEMPT_METHODS, RETIRED_GATED_METHODS};
+
+    /// Every router method has exactly one label, in router order, and no
+    /// label names a method the router does not serve.
+    #[test]
+    fn every_router_method_has_one_request_label() {
+        let labelled: Vec<&str> = REQUEST_WRITE_LABELS.iter().map(|(m, _)| *m).collect();
+        let mut seen = HashSet::new();
+        for m in &labelled {
+            assert!(seen.insert(*m), "{m} is labelled more than once");
+        }
+        let router: HashSet<&str> = crate::catalog::ROUTER_METHODS.iter().copied().collect();
+        let unlabelled: Vec<_> = router.difference(&seen).collect();
+        assert!(
+            unlabelled.is_empty(),
+            "label these router methods in request_role.rs (OwnerOnly unless proven): \
+             {unlabelled:?}"
+        );
+        let stale: Vec<_> = seen.difference(&router).collect();
+        assert!(stale.is_empty(), "not router methods: {stale:?}");
+        assert_eq!(
+            labelled,
+            crate::catalog::ROUTER_METHODS,
+            "keep REQUEST_WRITE_LABELS in ROUTER_METHODS order (label() binary-searches it)"
+        );
+    }
+
+    /// The labels agree with the retired-workspace gate's write list: a
+    /// gated write is never read-only, and a request-safe method is a
+    /// workspace write the gate knows (gated, or exempt bookkeeping).
+    #[test]
+    fn request_labels_agree_with_the_retired_gate() {
+        for m in methods_labelled(ReadOnly) {
+            assert!(
+                !RETIRED_GATED_METHODS.contains(&m),
+                "{m} is a retired-gated write, so it cannot be ReadOnly"
+            );
+        }
+        for m in methods_labelled(RequestSafe) {
+            assert!(
+                RETIRED_GATED_METHODS.contains(&m) || RETIRED_EXEMPT_METHODS.contains(&m),
+                "{m} is RequestSafe but the retired gate does not list it as a write"
+            );
+        }
+    }
+
+    /// Records, per call, whether it ran inside a request-write scope.
+    #[derive(Default)]
+    struct ScopeProbe(std::sync::Mutex<Vec<(&'static str, bool)>>);
+
+    impl ScopeProbe {
+        fn seen(
+            &self,
+            method: &'static str,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Workspace>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((method, intent_core::request_scope::is_set()));
+            Box::pin(async { Err(intent_core::Error::NotFound("probe".into())) })
+        }
+
+        fn take(&self) -> Vec<(&'static str, bool)> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl WorkspaceApi for ScopeProbe {
+        fn update_workspace(
+            &self,
+            _: WorkspaceId,
+            _: intent_core::WorkspaceUpdate,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Workspace>> {
+            self.seen("workspace.update")
+        }
+        fn mark_seen(
+            &self,
+            _: WorkspaceId,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Workspace>> {
+            self.seen("workspace.markSeen")
+        }
+        fn dismiss_attention(
+            &self,
+            _: WorkspaceId,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Workspace>> {
+            self.seen("workspace.dismissAttention")
+        }
+        fn set_workspace_auto_commit(
+            &self,
+            _: WorkspaceId,
+            _: bool,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<serde_json::Value>> {
+            let seen = self.seen("workspace.setAutoCommit");
+            Box::pin(async move { seen.await.map(|_| serde_json::Value::Null) })
+        }
+        fn get_workspace(
+            &self,
+            _: WorkspaceId,
+        ) -> intent_core::BoxFuture<'_, intent_core::Result<Workspace>> {
+            self.seen("workspace.get")
+        }
+    }
+
+    const CALLS: [(&str, &str); 6] = [
+        ("workspace.update", r#"{"title":"t"}"#),
+        ("workspace.update", r#"{"archived":true}"#),
+        ("workspace.markSeen", "{}"),
+        ("workspace.dismissAttention", "{}"),
+        ("workspace.setAutoCommit", r#"{"enabled":true}"#),
+        ("workspace.get", "{}"),
+    ];
+
+    async fn run_calls(probe: &ScopeProbe) -> Vec<(&'static str, bool)> {
+        for (method, extra) in CALLS {
+            let mut params: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(extra).unwrap();
+            params.insert("workspaceId".into(), "ws-1".into());
+            let msg = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+            })
+            .to_string();
+            crate::router::handle_message(probe, &msg).await;
+        }
+        probe.take()
+    }
+
+    /// The router dispatches only request-safe methods inside the scope, and
+    /// only once the switch is on. One test, in this order: the switch is
+    /// process-wide and never turns off.
+    #[tokio::test]
+    async fn the_router_scopes_request_safe_methods_only_when_switched_on() {
+        let probe = ScopeProbe::default();
+        assert!(!request_write_scope_enabled());
+        let off = run_calls(&probe).await;
+        assert_eq!(off.len(), CALLS.len(), "every call dispatched: {off:?}");
+        assert!(
+            off.iter().all(|(_, scoped)| !scoped),
+            "switched off: {off:?}"
+        );
+
+        enable_request_write_scope();
+        let on = run_calls(&probe).await;
+        assert_eq!(
+            on,
+            [
+                ("workspace.update", true),
+                ("workspace.update", false),
+                ("workspace.markSeen", true),
+                ("workspace.dismissAttention", true),
+                ("workspace.setAutoCommit", true),
+                ("workspace.get", false),
+            ]
+        );
+    }
+
+    /// The first slice: exactly these four methods are request-safe.
+    #[test]
+    fn the_first_slice_is_the_four_workspace_row_writes() {
+        let safe: Vec<_> = methods_labelled(RequestSafe).collect();
+        assert_eq!(
+            safe,
+            [
+                "workspace.dismissAttention",
+                "workspace.markSeen",
+                "workspace.setAutoCommit",
+                "workspace.update",
+            ]
+        );
+        assert_eq!(label("workspace.update"), Some(RequestSafe));
+        assert_eq!(label("workspace.archive"), Some(OwnerOnly));
+        assert_eq!(label("workspace.get"), Some(ReadOnly));
+        assert_eq!(label("no.such.method"), None);
+        let params = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert!(request_safe_call(
+            "workspace.update",
+            &params(serde_json::json!({ "workspaceId": "w", "title": "t", "tags": [] }))
+        ));
+        for field in [
+            "archived",
+            "status",
+            "repositoryPath",
+            "branch",
+            "setupScript",
+            "prNumber",
+            "aFieldAddedLater",
+        ] {
+            assert!(
+                !request_safe_call(
+                    "workspace.update",
+                    &params(serde_json::json!({ "workspaceId": "w", "title": "t", field: null }))
+                ),
+                "{field}"
+            );
+        }
+        assert!(request_safe_call(
+            "workspace.markSeen",
+            &params(serde_json::json!({ "workspaceId": "w", "status": "x" }))
+        ));
+    }
+}

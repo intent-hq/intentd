@@ -15,11 +15,21 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 /// state. A deleting workspace rejects new writes while other workspaces proceed.
 #[derive(Clone, Default)]
 pub(crate) struct DesktopWrites {
-    pub(crate) maintenance: Arc<RwLock<()>>,
+    maintenance: Arc<RwLock<()>>,
     scopes: Arc<Mutex<HashMap<WorkspaceId, Weak<RwLock<()>>>>>,
 }
 
+/// The tripwire name of these gates (`intent_core::request_scope`).
+const DESKTOP_WRITES_GATE: &str = "desktop_writes";
+
 impl DesktopWrites {
+    /// The restart recovery's exclusive gate: no desktop write runs while
+    /// it is held.
+    pub(crate) async fn maintenance_write(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        intent_core::request_scope::owner_local(DESKTOP_WRITES_GATE);
+        self.maintenance.write().await
+    }
+
     /// Whether both handles are the same gates: maintenance and every
     /// workspace scope.
     #[cfg(all(feature = "postgres", feature = "test-support"))]
@@ -46,6 +56,7 @@ impl DesktopWrites {
         &self,
         workspace: &WorkspaceId,
     ) -> Result<(OwnedRwLockReadGuard<()>, OwnedRwLockReadGuard<()>)> {
+        intent_core::request_scope::owner_local(DESKTOP_WRITES_GATE);
         let denied =
             |_| Error::Forbidden("Desktop state is unavailable during teardown or recovery".into());
         let maintenance = self.maintenance.clone().try_read_owned().map_err(denied)?;
@@ -57,6 +68,7 @@ impl DesktopWrites {
         &self,
         workspace: &WorkspaceId,
     ) -> (OwnedRwLockReadGuard<()>, OwnedRwLockWriteGuard<()>) {
+        intent_core::request_scope::owner_local(DESKTOP_WRITES_GATE);
         let maintenance = self.maintenance.clone().read_owned().await;
         let scope = self.scope(workspace).write_owned().await;
         (maintenance, scope)
@@ -75,6 +87,7 @@ impl DesktopWrites {
     /// Excludes `desktop_invalidate_restart` while held.
     #[cfg(feature = "postgres")]
     pub(crate) async fn maintenance_read(&self) -> OwnedRwLockReadGuard<()> {
+        intent_core::request_scope::owner_local(DESKTOP_WRITES_GATE);
         self.maintenance.clone().read_owned().await
     }
 }
@@ -500,7 +513,7 @@ impl crate::SqliteStore {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_message WHERE agent_id=? AND json_extract(metadata,'$.desktopWakeId')=? UNION ALL SELECT 1 FROM agent_queue WHERE agent_id=? AND json_extract(payload,'$.messageMetadata.desktopWakeId')=?)").bind(agent.as_str()).bind(id).bind(agent.as_str()).bind(id).fetch_one(self.read_pool()).await.map_err(db)
     }
     pub async fn desktop_invalidate_restart(&self) -> Result<()> {
-        let _maintenance = self.desktop_writes.maintenance.write().await;
+        let _maintenance = self.desktop_writes.maintenance_write().await;
         let mut tx = self.write_pool().begin().await.map_err(db)?;
         sqlx::query("DELETE FROM settings WHERE key GLOB 'desktop.v1/*' AND (NOT EXISTS(SELECT 1 FROM agent_session a JOIN workspace w ON w.id=a.workspace_id WHERE a.id=json_extract(value,'$.agentId') AND w.id=json_extract(value,'$.workspaceId')) OR (json_extract(value,'$.principalId') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM principal WHERE id=json_extract(value,'$.principalId'))))").execute(&mut *tx).await.map_err(db)?;
         let requests=sqlx::query("SELECT key,value FROM settings WHERE key GLOB 'desktop.v1/request/*' AND json_extract(value,'$.outcome') IS NULL").fetch_all(&mut *tx).await.map_err(db)?;

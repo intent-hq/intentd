@@ -73,6 +73,26 @@ pub const INSTANCE_ENV: &str = "INTENTD_ORCHESTRATOR_INSTANCE";
 /// unset, `0` to give up at once.
 pub const CLAIM_WAIT_ENV: &str = "INTENTD_ORCHESTRATOR_CLAIM_WAIT_SECS";
 
+/// Set to `1` (or `true`) to dispatch the allow-listed client RPCs inside a
+/// request-write scope, so their store writes take the request role
+/// (`intent_transport::request_role`). Off when unset, empty, `0` or
+/// `false`: the kill switch of stage C.
+pub const REQUEST_WRITES_ENV: &str = "INTENTD_ORCHESTRATOR_REQUEST_WRITES";
+
+/// Whether [`REQUEST_WRITES_ENV`]'s value turns request writes on.
+///
+/// # Errors
+/// When a set value is not `1`/`true`/`0`/`false`.
+pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None | Some("0" | "false") => Ok(false),
+        Some("1" | "true") => Ok(true),
+        Some(other) => Err(format!(
+            "{REQUEST_WRITES_ENV}: {other:?} is not 1/true/0/false"
+        )),
+    }
+}
+
 /// The default [`CLAIM_WAIT_ENV`]: two lease TTLs (30 s each), so a
 /// restart right after a crash outlasts the dead instance's lease.
 pub const DEFAULT_CLAIM_WAIT: Duration = Duration::from_secs(60);
@@ -277,6 +297,18 @@ mod tests {
     use intent_core::tenant_fence::FenceStep;
 
     use super::*;
+
+    #[test]
+    fn request_writes_are_off_unless_switched_on() {
+        for off in [None, Some(""), Some(" "), Some("0"), Some("false")] {
+            assert_eq!(request_writes_from_env(off), Ok(false), "{off:?}");
+        }
+        for on in [Some("1"), Some("true"), Some(" 1 ")] {
+            assert_eq!(request_writes_from_env(on), Ok(true), "{on:?}");
+        }
+        let error = request_writes_from_env(Some("yes")).unwrap_err();
+        assert!(error.contains(REQUEST_WRITES_ENV), "{error}");
+    }
 
     #[test]
     fn an_unset_tenant_list_serves_the_default_tenant_only() {
