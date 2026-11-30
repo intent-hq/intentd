@@ -12387,7 +12387,9 @@ async fn tool_call_tally_counts_each_call_once_at_first_terminal_status() {
 /// claude-agent-acp sends it — a snippet diff at `tool_call`, then the
 /// post-tool hunks (with context) that replace it, possibly after the
 /// `completed` status. Each succeeded call counts its latest diff once; a
-/// failed call and a call still open at turn end count nothing.
+/// text-only replacement (a Write over a file too large to diff) clears the
+/// optimistic creation diff; a failed call and a call still open at turn
+/// end count nothing.
 #[tokio::test]
 async fn tool_call_tally_counts_lines_from_edit_diffs() {
     let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
@@ -12404,6 +12406,11 @@ async fn tool_call_tally_counts_lines_from_edit_diffs() {
         json!({ "sessionUpdate": "tool_call", "toolCallId": "write", "title": "Write b.rs",
                 "kind": "edit", "status": "pending", "content": diff(None, "1\n2\n3") }),
         json!({ "sessionUpdate": "tool_call_update", "toolCallId": "write", "status": "completed" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "big", "title": "Write big.rs",
+                "kind": "edit", "status": "pending", "content": diff(None, "1\n2\n3\n4\n5") }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "big", "status": "completed",
+                "content": [{ "type": "content", "content": { "type": "text",
+                              "text": "Updated big.rs (previous content too large to diff)" } }] }),
         json!({ "sessionUpdate": "tool_call", "toolCallId": "denied", "title": "Edit c.rs",
                 "kind": "edit", "status": "pending", "content": diff(Some("x"), "y\nz") }),
         json!({ "sessionUpdate": "tool_call_update", "toolCallId": "denied", "status": "failed" }),
@@ -12423,7 +12430,7 @@ async fn tool_call_tally_counts_lines_from_edit_diffs() {
     assert_eq!(
         transcript.tool_tally.peek(),
         super::ToolCallTally {
-            total: 3,
+            total: 4,
             failed: 1,
             lines_added: 4 + 3,
             lines_deleted: 4,

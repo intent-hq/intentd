@@ -2029,8 +2029,8 @@ mod session_tests {
                 "sessionUpdate": "tool_call_update", "toolCallId": "e", "status": "completed",
                 "content": [{ "type": "content", "content": { "type": "text", "text": "ok" } }],
             })),
-            None,
-            "content without a diff leaves the call's lines unchanged"
+            Some((0, 0)),
+            "content without a diff replaces the call's earlier diff"
         );
         assert_eq!(
             lines(
