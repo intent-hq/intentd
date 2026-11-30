@@ -965,7 +965,12 @@ impl Services {
         // strands the workspace.
         if !signals.needs_attention {
             if let Some(first) = top_level.first() {
-                let awaiting = self.secret_vault.agents_awaiting_user(&first.workspace_id);
+                // Accepted owner-local read for stage C (`request_scope`).
+                let awaiting = intent_core::request_scope::ProcessLocal::accepted_read(
+                    &self.secret_vault,
+                    "agent_attention",
+                )
+                .agents_awaiting_user(&first.workspace_id);
                 signals.needs_attention = !awaiting.is_empty()
                     && top_level
                         .iter()

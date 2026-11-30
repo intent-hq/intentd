@@ -237,6 +237,32 @@ async fn seed_comment(api: &Services, ws: &WorkspaceId) -> (NoteId, String) {
 
 const CHECKLIST: &str = "Steps\n\n- [ ] first step\n- [ ] second step";
 
+/// Fixtures for a risky branch of a request-safe method the method's own
+/// fixture does not take, as `method#variant`.
+const VARIANTS: &[&str] = &[
+    // A checklist line linked to a task note: redirected to the task's
+    // status, which then materializes the linked checkboxes.
+    "task.updateStatus#linked",
+    "task.update#linked",
+    // A task note: ready-set recompute, dependents, displayStatus.
+    "note.delete#task",
+    // A content write holding a task block: auto-converted.
+    "note.setContent#blocks",
+];
+
+/// A note of `ws` whose checklist line links the new task note `task`.
+async fn seed_linked_checklist(api: &Services, ws: &WorkspaceId) -> (NoteId, NoteId) {
+    let task = seed_task(api, ws, "Linked task").await;
+    let parent = seed_note(
+        api,
+        ws,
+        "Parent",
+        &format!("Steps\n\n- [ ] [Linked task](intent://local/task/{task})"),
+    )
+    .await;
+    (parent, task)
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per request-safe method")]
 async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) -> Fixture {
     match method {
@@ -368,6 +394,26 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 effect: Effect::NoteGone(note),
             }
         }
+        "note.delete#task" => {
+            let note = seed_task(api, ws, "Doomed task").await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "noteId": note }),
+                events: &["note:deleted"],
+                effect: Effect::NoteGone(note),
+            }
+        }
+        "note.setContent#blocks" => {
+            let note = seed_note(api, ws, "Plan", "old body").await;
+            Fixture {
+                params: json!({
+                    "workspaceId": ws, "noteId": note,
+                    "content": "Plan\n\n@@@task\n# Block task\nDo the block.\n@@@",
+                    "confirmReplacement": true,
+                }),
+                events: &["note:updated", "note:created"],
+                effect: Effect::NoteContains(note, "intent://local/task/"),
+            }
+        }
         "note.restoreVersion" => {
             let note = seed_note(api, ws, "Versioned", "first body").await;
             let versions = call(
@@ -430,6 +476,36 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 }),
                 events: &["note:updated"],
                 effect: Effect::NoteContains(note, "- [x] first step"),
+            }
+        }
+        "task.updateStatus#linked" => {
+            let (parent, task) = seed_linked_checklist(api, ws).await;
+            Fixture {
+                params: json!({
+                    "workspaceId": ws, "noteId": parent, "taskText": "Linked task",
+                    "status": "done",
+                }),
+                events: &["task:status-changed", "note:updated"],
+                effect: Effect::TaskStatus(task, "complete"),
+            }
+        }
+        "task.update#linked" => {
+            let (parent, task) = seed_linked_checklist(api, ws).await;
+            Fixture {
+                params: json!({
+                    "workspaceId": ws, "noteId": parent, "line": 3, "status": "done",
+                }),
+                events: &["task:status-changed", "note:updated"],
+                effect: Effect::TaskStatus(task, "complete"),
+            }
+        }
+        "task.assignAgent" => {
+            let note = seed_task(api, ws, "Task").await;
+            let agent = seed_agent(store, ws).await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "noteId": note, "agentId": agent }),
+                events: &["note:updated", "task:status-changed"],
+                effect: Effect::Assigned(note, agent, true),
             }
         }
         "task.update" => {
@@ -743,9 +819,18 @@ async fn request_safe_methods_touch_only_shared_gates() {
     );
     assert!(!methods.is_empty());
     let mut failures = Vec::new();
-    for method in methods {
+    for name in methods.into_iter().chain(VARIANTS.iter().copied()) {
+        let method = name.split_once('#').map_or(name, |(method, _)| method);
+        assert_eq!(
+            request_role::label(method),
+            Some(RequestLabel::RequestSafe),
+            "{name}: a variant of a request-safe method"
+        );
         let ws = seed_workspace(&store).await;
-        let fixture = fixture(method, &api, &store, &ws).await;
+        // A top-level session, as in every real workspace: the displayStatus
+        // derivation reads agent attention only when there is one.
+        seed_agent(&store, &ws).await;
+        let fixture = fixture(name, &api, &store, &ws).await;
         assert!(
             request_role::request_safe_call(method, fixture.params.as_object().unwrap()),
             "{method}: the fixture's shape dispatches as the owner"
@@ -753,6 +838,7 @@ async fn request_safe_methods_touch_only_shared_gates() {
         let before = event_types(&store, &ws).await;
 
         let (reply, counts) = scoped_call(&api, method, fixture.params).await;
+        let method = name;
         let mut problems = Vec::new();
         if reply.get("error").is_some() {
             problems.push(format!("error reply {reply}"));

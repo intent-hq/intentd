@@ -443,9 +443,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("stats.getRateHistory", ReadOnly),
     ("stats.getUsage", ReadOnly),
     ("system.capabilities", ReadOnly),
-    // Its display-status refresh reads live agent attention (deferred
-    // surfacing, secret-request waiters): agent runtime state.
-    ("task.assignAgent", OwnerOnly),
+    ("task.assignAgent", RequestSafe),
     ("task.convertBlocks", RequestSafe),
     ("task.createPrerequisite", RequestSafe),
     ("task.get", ReadOnly),
@@ -642,18 +640,18 @@ mod tests {
     /// workspace write the gate knows (gated, or exempt bookkeeping).
     #[test]
     fn request_labels_agree_with_the_retired_gate() {
-        for m in methods_labelled(ReadOnly) {
-            assert!(
-                !RETIRED_GATED_METHODS.contains(&m),
-                "{m} is a retired-gated write, so it cannot be ReadOnly"
-            );
-        }
         // Request-safe reads the retired gate leaves open: each writes only
         // to self-heal.
         const UNGATED_SELF_HEALING_READS: &[&str] = &[
             // Seeds the default spec when it is missing.
             "note.list",
         ];
+        for m in methods_labelled(ReadOnly) {
+            assert!(
+                !RETIRED_GATED_METHODS.contains(&m),
+                "{m} is a retired-gated write, so it cannot be ReadOnly"
+            );
+        }
         for m in methods_labelled(RequestSafe) {
             assert!(
                 RETIRED_GATED_METHODS.contains(&m)
@@ -800,6 +798,7 @@ mod tests {
                 "primitive.addCli",
                 "primitive.addPatch",
                 "primitive.addReference",
+                "task.assignAgent",
                 "task.convertBlocks",
                 "task.createPrerequisite",
                 "task.linkAgent",
@@ -816,7 +815,6 @@ mod tests {
                 "workspace.update",
             ]
         );
-        assert_eq!(label("task.assignAgent"), Some(OwnerOnly));
         assert_eq!(label("note.saveAsset"), Some(OwnerOnly));
         assert_eq!(label("workspace.update"), Some(RequestSafe));
         assert_eq!(label("workspace.archive"), Some(OwnerOnly));

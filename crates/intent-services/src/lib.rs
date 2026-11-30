@@ -5893,7 +5893,9 @@ impl Services {
     /// `displayStatus` stays `in_progress` until the requests actually
     /// surface.
     pub(crate) fn attention_surfacing_deferred(&self, agent_id: &AgentId) -> bool {
-        match self.deferred_attention.lock() {
+        // A read the displayStatus derivation makes: accepted owner-local
+        // state for stage C (`request_scope`); writes still trip.
+        match ProcessLocal::accepted_read(&self.deferred_attention, "agent_attention").lock() {
             Ok(map) => map.contains_key(agent_id),
             Err(_) => false,
         }
@@ -12578,10 +12580,13 @@ impl Services {
     ) {
         // A hand-off to this process's debounced recompute: under a
         // request-write scope it is the accepted `line_attribution_recompute`
-        // gate, and the debouncer and task registry it reaches are its own.
-        intent_core::request_scope::accepted_handoff("line_attribution_recompute", || {
-            self.schedule_line_attribution_recompute_now(workspace_id, note_id);
-        });
+        // gate, and the debouncer and task registry it reaches are its own;
+        // any other gate it reached would still trip.
+        intent_core::request_scope::accepted_handoff(
+            "line_attribution_recompute",
+            &["line_attribution_debouncers", "store_tasks", "spawn_daemon"],
+            || self.schedule_line_attribution_recompute_now(workspace_id, note_id),
+        );
     }
 
     fn schedule_line_attribution_recompute_now(

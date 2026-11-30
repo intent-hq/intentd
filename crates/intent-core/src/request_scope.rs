@@ -87,6 +87,14 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          process; stage D needs the replica to schedule its own recompute, or the recompute \
          driven by `note:updated` in one process",
     ),
+    (
+        "agent_attention",
+        "the displayStatus derivation reads this process's parked attention surfacings \
+         (`deferred_attention`) and the agents waiting on a secret request \
+         (`secret_vault`), through `ProcessLocal::accepted_read`; writes to either still \
+         trip. Stage C runs every agent in the owner, so it sees them all; stage D needs \
+         both shared, or the derivation run in the process that runs the agents",
+    ),
 ];
 
 /// The log one scope writes; clones share it.
@@ -181,13 +189,19 @@ pub fn owner_local(gate: &'static str) {
 /// Run `f`, the synchronous part of handing a request's work to accepted
 /// owner-local machinery `gate` (one of [`ACCEPTED_OWNER_LOCAL`]): its
 /// bookkeeping and the task it spawns. Under a scope this records `gate`
-/// as accepted, and the process-local gates `f` itself reaches are part of
-/// that hand-off, so they are not recorded as [`owner_local`] hits; a write
-/// `f` opens is still recorded. Outside a scope it just runs `f`.
+/// as accepted. The process-local gates `f` reaches that are named in
+/// `bookkeeping` are part of that hand-off, so they are not recorded as
+/// [`owner_local`] hits; any other gate `f` reaches still is, so the
+/// hand-off cannot hide a gate it does not declare. A write `f` opens is
+/// still recorded. Outside a scope it just runs `f`.
 ///
 /// # Panics
 /// In debug builds, when `gate` is not listed in [`ACCEPTED_OWNER_LOCAL`].
-pub fn accepted_handoff<R>(gate: &'static str, f: impl FnOnce() -> R) -> R {
+pub fn accepted_handoff<R>(
+    gate: &'static str,
+    bookkeeping: &[&'static str],
+    f: impl FnOnce() -> R,
+) -> R {
     let Ok(outer) = REQUEST_WRITE.try_with(Clone::clone) else {
         return f();
     };
@@ -195,9 +209,19 @@ pub fn accepted_handoff<R>(gate: &'static str, f: impl FnOnce() -> R) -> R {
     let inner = ScopeLog::default();
     let out = REQUEST_WRITE.sync_scope(inner.clone(), f);
     let inner = inner.counts();
-    let mut outer = outer.lock();
-    outer.writes_opened += inner.writes_opened;
-    outer.owner_writes.extend(inner.owner_writes);
+    let undeclared: Vec<_> = inner
+        .owner_local
+        .into_iter()
+        .filter(|hit| !bookkeeping.contains(hit))
+        .collect();
+    {
+        let mut outer = outer.lock();
+        outer.writes_opened += inner.writes_opened;
+        outer.owner_writes.extend(inner.owner_writes);
+        outer.accepted.extend(inner.accepted);
+    }
+    // Recorded (and warned about) as the request's own hits.
+    REQUEST_WRITE.sync_scope(outer, || undeclared.into_iter().for_each(owner_local));
     out
 }
 
@@ -457,10 +481,14 @@ mod tests {
     #[tokio::test]
     async fn an_accepted_handoff_records_its_gate_not_its_bookkeeping() {
         let local = ProcessLocal::new("debouncers", 0_u32);
-        assert_eq!(accepted_handoff("line_attribution_recompute", || *local), 0);
+        let declared = &["debouncers", "spawn_daemon"];
+        assert_eq!(
+            accepted_handoff("line_attribution_recompute", declared, || *local),
+            0
+        );
         let log = ScopeLog::default();
         scope(log.clone(), async {
-            accepted_handoff("line_attribution_recompute", || {
+            accepted_handoff("line_attribution_recompute", declared, || {
                 let _ = *local;
                 drop(crate::spawn_daemon(async {}));
                 record_write_opened();
@@ -478,5 +506,22 @@ mod tests {
                 accepted: vec!["line_attribution_recompute"],
             }
         );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_handoff_still_records_an_undeclared_gate() {
+        let declared = ProcessLocal::new("debouncers", 0_u32);
+        let other = ProcessLocal::new("a_cache", 0_u32);
+        let log = ScopeLog::default();
+        scope(log.clone(), async {
+            accepted_handoff("line_attribution_recompute", &["debouncers"], || {
+                let _ = *declared;
+                let _ = *other;
+            });
+        })
+        .await;
+        let counts = log.counts();
+        assert_eq!(counts.owner_local, vec!["a_cache"], "{counts:?}");
+        assert_eq!(counts.accepted, vec!["line_attribution_recompute"]);
     }
 }
