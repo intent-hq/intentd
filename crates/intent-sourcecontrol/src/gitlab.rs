@@ -137,7 +137,8 @@ impl GitlabCredentialRequest<'_> {
                 Err(Error::AdmissionRetired)
             };
         }
-        if self.path == "projects" || self.path == "namespaces" {
+        // `user` is the personal namespace of `checkout.namespaces`.
+        if self.path == "projects" || self.path == "namespaces" || self.path == "user" {
             return Ok(None);
         }
         if let Some(namespace) = self.path.strip_prefix("namespaces/") {

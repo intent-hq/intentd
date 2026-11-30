@@ -402,6 +402,20 @@ impl Request {
     }
 }
 
+/// §5.53 "Creating a project": host Owner only, though capture admits a
+/// Member, because creation acts with the owner's GitLab credential.
+fn require_owner(r: &Request) -> Result<()> {
+    match r.connection.caller.caller() {
+        Caller::Wire {
+            host_role: HostRole::Owner,
+            ..
+        } => Ok(()),
+        _ => Err(Error::Forbidden(
+            crate::capability::REPO_CREATE_OWNER_ONLY.into(),
+        )),
+    }
+}
+
 impl Lease {
     fn check(&self) -> Result<()> {
         if Instant::now() >= self.deadline {
@@ -994,6 +1008,7 @@ pub(crate) fn namespaces(
     entry(services, &CheckoutFrame::Namespaces(q.clone()), move |r| {
         Box::pin(async move {
             let (lease, connection) = r.bind(&q.checkout_id, &q.revision).await?;
+            require_owner(&r)?;
             let scope = PageScope {
                 namespaces: true,
                 ..page_scope(None, q.query, q.limit, false)?
@@ -1045,17 +1060,23 @@ pub(crate) fn namespaces(
 
 /// `name` of `checkout.createProject`: one segment of letters, digits, `.`,
 /// `_` or `-`, at most 255 bytes, not `.` / `..`, not ending in `.git` /
-/// `.atom`.
+/// `.atom` (any case), and not starting with `-`.
 fn valid_new_project_name(name: &str) -> bool {
-    !name.is_empty()
+    // Checked first: the suffix slices below need ASCII byte boundaries.
+    let allowed = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    allowed
+        && !name.is_empty()
         && name.len() <= 255
         && name != "."
         && name != ".."
-        && !name.ends_with(".git")
-        && !name.ends_with(".atom")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !name.starts_with('-')
+        && !["git", "atom"].iter().any(|ext| {
+            name.len() > ext.len()
+                && name.as_bytes()[name.len() - ext.len() - 1] == b'.'
+                && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        })
 }
 
 pub(crate) fn create_project(
@@ -1072,7 +1093,9 @@ pub(crate) fn create_project(
                 if !valid_new_project_name(&q.name) {
                     return Err(Error::InvalidParams("invalid GitLab project name".into()));
                 }
-                split_project(&format!("{}/x", q.namespace_path))
+                // The whole `namespacePath/name` must fit the projectPath rules
+                // (1,024 bytes); `name` itself was checked above.
+                split_project(&format!("{}/{}", q.namespace_path, q.name))
                     .map_err(|_| Error::InvalidParams("invalid GitLab namespace path".into()))?;
                 let visibility = match q.visibility.unwrap_or_default() {
                     CheckoutVisibility::Private => {
@@ -1083,6 +1106,7 @@ pub(crate) fn create_project(
                     }
                 };
                 let (lease, connection) = r.bind(&q.checkout_id, &q.revision).await?;
+                require_owner(&r)?;
                 let provider = match connection.provider() {
                     Ok(provider) => provider,
                     Err(error) => return failure(&r, &error),

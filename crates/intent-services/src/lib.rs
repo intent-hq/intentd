@@ -34976,7 +34976,7 @@ impl WorkspaceApi for Services {
     fn github_repos_owners(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         let injected = self.source_control.clone();
         self.execution_call(async move {
-            self.require_host_execution("github.reposOwners").await?;
+            Self::require_repo_create_owner("github.reposOwners")?;
             let sc = pr_ops::resolve_source_control(
                 injected,
                 self.github_api_base_uri.as_deref(),
@@ -34994,14 +34994,14 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let injected = self.source_control.clone();
         self.execution_call(async move {
-            self.require_host_execution("github.reposCreate").await?;
+            Self::require_repo_create_owner("github.reposCreate")?;
             let sc = pr_ops::resolve_source_control(
                 injected,
                 self.github_api_base_uri.as_deref(),
                 &self.secret_source(),
             )
             .await?;
-            let slug = format!("{}/{}", input.owner, input.name);
+            let (owner, name) = (input.owner.clone(), input.name.clone());
             let created = sc
                 .create_repo(intent_sourcecontrol::NewRepo {
                     owner: input.owner,
@@ -35012,9 +35012,16 @@ impl WorkspaceApi for Services {
                 .await;
             match created {
                 Ok(r) => Ok(serde_json::json!({ "repo": github_browse_ops::repo_to_wire(&r) })),
-                // §5.27 "Creating repositories": a taken name is `-32602`
-                // `repo-name-taken`; every other forge failure stays `-32603`.
-                Err(e) if e.is_repo_name_taken() => Err(Error::RepoNameTaken(slug)),
+                // §5.27 "Creating repositories": a `422` is `repo-name-taken`
+                // only when a follow-up read finds the repository; GitHub's
+                // error text is never parsed. Anything else stays `-32603`.
+                Err(e @ intent_sourcecontrol::Error::Conflict(_)) => {
+                    if sc.get_repo(&owner, &name).await.is_ok() {
+                        Err(Error::RepoNameTaken(format!("{owner}/{name}")))
+                    } else {
+                        Err(pr_ops::map_sc_err(e))
+                    }
+                }
                 Err(e) => Err(pr_ops::map_sc_err(e)),
             }
         })

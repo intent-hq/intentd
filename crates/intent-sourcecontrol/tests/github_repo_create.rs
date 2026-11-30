@@ -211,23 +211,22 @@ async fn create_for_another_owner_posts_to_the_org_and_omits_a_blank_description
     );
 }
 
+/// The provider only classifies by status: a `422` is a conflict whatever its
+/// text (the service decides "taken" with a follow-up read), a `403` is auth.
 #[tokio::test]
-async fn a_taken_name_is_recognized_and_other_rejections_are_not() {
-    for (status, body, taken) in [
+async fn create_rejections_are_classified_by_status_only() {
+    for (status, body) in [
         (
             422,
-            json!({"message":"Repository creation failed.","errors":[{"resource":"Repository","code":"custom","field":"name","message":"name already exists on this account"}]}),
-            true,
-        ),
-        (
-            403,
-            json!({"message":"You need admin access to the organization before adding a repository to it."}),
-            false,
+            json!({"message":"Repository creation failed.","errors":[{"message":"name already exists on this account"}]}),
         ),
         (
             422,
             json!({"message":"Repository creation failed.","errors":[{"message":"visibility can't be private"}]}),
-            false,
+        ),
+        (
+            403,
+            json!({"message":"You need admin access to the organization."}),
         ),
     ] {
         let mock = spawn(move |seen| {
@@ -246,8 +245,9 @@ async fn a_taken_name_is_recognized_and_other_rejections_are_not() {
             })
             .await
             .unwrap_err();
-        assert_eq!(error.is_repo_name_taken(), taken, "{error:?}");
-        if status == 403 {
+        if status == 422 {
+            assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+        } else {
             assert!(matches!(error, Error::Auth(_)), "{error:?}");
         }
     }

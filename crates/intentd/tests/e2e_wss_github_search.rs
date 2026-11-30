@@ -288,7 +288,7 @@ impl SourceControl for RecordingForge {
         ]));
         if input.name == "taken" {
             return Err(intent_sourcecontrol::Error::Conflict(
-                "Repository creation failed.: name already exists on this account".into(),
+                "422: Repository creation failed.".into(),
             ));
         }
         Ok(serde_json::from_value(json!({
@@ -1794,6 +1794,11 @@ async fn repos_owners_and_create_wire_contract() {
     );
     assert!(
         calls.contains(&json!(["createRepo", "acme", "taken", false, null])),
+        "{calls:?}"
+    );
+    // "taken" is confirmed by reading the repository, not GitHub's text.
+    assert!(
+        calls.contains(&json!(["repo", "acme", "taken"])),
         "{calls:?}"
     );
 }

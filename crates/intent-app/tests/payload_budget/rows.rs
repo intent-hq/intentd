@@ -2513,7 +2513,7 @@ pub fn proxy_rows() -> Vec<Row> {
         fixed(
             "github.repos.owners",
             single("The user and its organizations, at most 10 GitHub pages of 100."),
-            vec![v("default", json!({}), Fixed(""))],
+            vec![v("default", json!({}), Bytes(64 * 1024))],
         ),
         row("github.repos.search", {
             let mut variants = paged(json!({ "query": "large" }), "/repos", json!({}));

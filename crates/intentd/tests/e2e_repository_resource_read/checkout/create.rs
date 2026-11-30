@@ -4,6 +4,9 @@ use super::*;
 
 const NEW_PATH: &str = "Team/Sub/new-app";
 const NEW_ROUTE: &str = "/api/v4/projects/Team%2FSub%2Fnew-app";
+/// 1,020 bytes: with "/abcd" the project path is 1,025 bytes, over the limit.
+static NAMESPACE_1020: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{}/{}", "a".repeat(510), "b".repeat(509)));
 
 fn created() -> Value {
     json!({"id":77,"path_with_namespace":NEW_PATH,"web_url":format!("{INSTANCE}/{NEW_PATH}"),"default_branch":"main"})
@@ -39,14 +42,17 @@ async fn checkout_namespaces_list_personal_first_with_opt_in_avatars() {
     let mut query = bound(&plain);
     query["query"] = json!("Su");
     let page = client.rpc("sourceControl.checkout.namespaces", query).await;
+    // The personal namespace (GET /user: "fixture") does not match "Su"; the
+    // user row GET /namespaces also returns is never repeated.
     assert_eq!(
         ready(&page),
-        &json!({"items":[
-            {"fullPath":"fixture","name":"Fixture","kind":"user"},
-            {"fullPath":"Team/Sub","name":"Sub","kind":"group"}
-        ]})
+        &json!({"items":[{"fullPath":"Team/Sub","name":"Sub","kind":"group"}]})
     );
-    let (method, path) = routes(server).last().unwrap().clone();
+    let (method, path) = routes(server)
+        .into_iter()
+        .rev()
+        .find(|(_, p)| p.starts_with("/api/v4/namespaces"))
+        .unwrap();
     assert_eq!(method, "GET");
     assert!(path.starts_with("/api/v4/namespaces?"), "{path}");
     assert!(path.contains("search=Su"), "{path}");
@@ -76,6 +82,30 @@ async fn checkout_namespaces_list_personal_first_with_opt_in_avatars() {
         .await;
     assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
     client.close().await;
+
+    // Host Owner only: a Member's capture works but creation methods do not.
+    let mut member = h.wss(MEMBER).await;
+    let checkout = capture(&mut member).await;
+    let before = server.count();
+    for method in [
+        "sourceControl.checkout.namespaces",
+        "sourceControl.checkout.createProject",
+    ] {
+        let mut params = bound(&checkout);
+        if method.ends_with("createProject") {
+            params["namespacePath"] = json!("Team/Sub");
+            params["name"] = json!("app");
+        }
+        let refused = member.rpc(method, params).await;
+        assert_eq!(refused["error"]["code"], -32003, "{method}: {refused}");
+        assert_eq!(
+            refused["error"]["data"],
+            json!({"code":"forbidden","detail":"repo-create-owner-only"}),
+            "{method}"
+        );
+    }
+    assert_eq!(server.count(), before, "no forge request for a Member");
+    member.close().await;
     h.finish().await;
 }
 
@@ -107,6 +137,8 @@ async fn checkout_create_project_creates_once_and_the_project_is_observed() {
         ("Team/Sub", ".."),
         ("Team//Sub", "ok"),
         ("", "ok"),
+        ("Team/Sub", "-app"),
+        (NAMESPACE_1020.as_str(), "abcd"),
     ] {
         let response = client
             .rpc(
@@ -198,6 +230,12 @@ async fn checkout_create_project_maps_taken_names_and_denied_namespaces() {
         ),
     );
     server.set("/api/v4/namespaces/Locked", 403);
+    set(
+        server,
+        "/api/v4/namespaces",
+        json!([{"id":5,"kind":"group","full_path":"Team/Sub","name":"Sub"}]),
+        None,
+    );
     let mut client = h.wss(TOKEN).await;
     let checkout = capture(&mut client).await;
 

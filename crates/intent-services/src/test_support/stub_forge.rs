@@ -417,13 +417,13 @@ impl SourceControl for StubForge {
             },
         ])
     }
-    /// `taken` → GitHub's 422 "name already exists"; `denied` → an auth
+    /// `taken` → GitHub's 422; `denied` → an auth
     /// failure (missing scope / org policy); anything else is created.
     async fn create_repo(&self, input: intent_sourcecontrol::NewRepo) -> ScResult<Repo> {
         match input.name.as_str() {
-            "taken" => Err(ScError::Conflict(
-                "Repository creation failed.: name already exists on this account".into(),
-            )),
+            // GitHub's 422; whether the name is taken is decided by a
+            // follow-up `get_repo` (`ghost` owners have no repositories).
+            "taken" => Err(ScError::Conflict("422: Repository creation failed.".into())),
             "denied" => Err(ScError::Auth(
                 "You need admin access to the organization".into(),
             )),

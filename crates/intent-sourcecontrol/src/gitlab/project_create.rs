@@ -74,8 +74,11 @@ fn to_namespace(instance: &crate::GitlabInstance, value: &Value) -> Option<Gitla
 }
 
 impl GitLabSourceControl {
-    /// One page of the namespaces the user can create projects in, personal
-    /// namespace first, then groups in forge order. `query` narrows by name.
+    /// One page of candidate namespaces: the user's personal namespace
+    /// (`GET /user`) leads the first page only (no cursor) and, with a
+    /// `query`, only when its path or name contains it (ASCII
+    /// case-insensitive); then the groups `GET /namespaces` returns, in forge
+    /// order.
     ///
     /// # Errors
     /// Preserves typed upstream and pagination failures.
@@ -84,22 +87,43 @@ impl GitLabSourceControl {
         query: Option<&str>,
         page: PageParams,
     ) -> Result<Page<GitlabNamespace>> {
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        let first = page.cursor.is_none();
         let params = query
-            .filter(|q| !q.is_empty())
             .map(|q| vec![("search".into(), q.into())])
             .unwrap_or_default();
-        let page = self.page("namespaces", params, page).await?;
+        let groups = self.page("namespaces", params, page).await?;
         let instance = self.descriptor.instance();
-        let mut items: Vec<_> = page
-            .items
-            .iter()
-            .filter_map(|v| to_namespace(instance, v))
-            .collect();
-        // Stable: the personal namespace first, groups keep forge order.
-        items.sort_by_key(|n| n.kind != GitlabNamespaceKind::User);
+        let mut items = Vec::new();
+        if first {
+            let user = self.get("user").await?;
+            let username = string(&user, "username")?;
+            let name = user["name"].as_str().unwrap_or(&username).to_owned();
+            let matches = query.is_none_or(|q| {
+                let q = q.to_ascii_lowercase();
+                username.to_ascii_lowercase().contains(&q) || name.to_ascii_lowercase().contains(&q)
+            });
+            if matches {
+                items.push(GitlabNamespace {
+                    avatar_url: user["avatar_url"]
+                        .as_str()
+                        .and_then(|raw| avatars::validated(instance, raw)),
+                    full_path: username,
+                    name,
+                    kind: GitlabNamespaceKind::User,
+                });
+            }
+        }
+        items.extend(
+            groups
+                .items
+                .iter()
+                .filter_map(|v| to_namespace(instance, v))
+                .filter(|n| n.kind == GitlabNamespaceKind::Group),
+        );
         Ok(Page {
             items,
-            next_cursor: page.next_cursor,
+            next_cursor: groups.next_cursor,
         })
     }
 

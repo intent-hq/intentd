@@ -17722,6 +17722,36 @@ pub(crate) mod pr {
     }
 
     #[intent_test_macros::daemon_test]
+    async fn github_repo_creation_is_host_owner_only() {
+        let (_t, svc) = github_svc().await;
+        let member = intent_core::Caller::Wire {
+            principal_id: intent_core::PrincipalId::new(),
+            host_role: intent_core::HostRole::Member,
+        };
+        let owners = intent_core::with_caller(member.clone(), svc.github_repos_owners())
+            .await
+            .unwrap_err();
+        let created = intent_core::with_caller(
+            member,
+            svc.github_repos_create(intent_core::GithubRepoCreate {
+                owner: "acme".into(),
+                name: "tool".into(),
+                private: true,
+                description: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        for err in [owners, created] {
+            assert!(
+                matches!(err, Error::Forbidden(ref d) if d == "repo-create-owner-only"),
+                "{err:?}"
+            );
+            assert_eq!(err.code(), -32003);
+        }
+    }
+
+    #[intent_test_macros::daemon_test]
     async fn github_repos_create_returns_repo_and_types_a_taken_name() {
         let (_t, svc) = github_svc().await;
         let create = |name: &str| intent_core::GithubRepoCreate {
@@ -17743,6 +17773,17 @@ pub(crate) mod pr {
             "{taken:?}"
         );
         assert_eq!(taken.code(), -32602);
+
+        // A 422 whose follow-up read finds nothing is not "taken".
+        let unconfirmed = svc
+            .github_repos_create(intent_core::GithubRepoCreate {
+                owner: "ghost".into(),
+                ..create("taken")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unconfirmed.code(), -32603, "{unconfirmed:?}");
+        assert!(!matches!(unconfirmed, Error::RepoNameTaken(_)));
 
         let denied = svc.github_repos_create(create("denied")).await.unwrap_err();
         assert_eq!(denied.code(), -32603, "{denied:?}");

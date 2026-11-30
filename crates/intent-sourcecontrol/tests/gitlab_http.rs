@@ -2210,7 +2210,7 @@ fn checkout_callback_classifies_only_the_exact_read_picker_endpoints() {
             .is_err());
     }
     for path in [
-        "user",
+        "users/1",
         "projects/123",
         "projects/Group%2FSub%2FProject/repository/files/x",
         "projects/Group%2FSub%2FProject/repository/branches/",
@@ -2243,7 +2243,12 @@ fn checkout_callback_classifies_only_the_exact_read_picker_endpoints() {
             .is_err()
     );
     // Namespace discovery for project creation: reads only, one encoded path.
-    for path in ["namespaces", "namespaces/Team%2FSub", "namespaces/alice"] {
+    for path in [
+        "user",
+        "namespaces",
+        "namespaces/Team%2FSub",
+        "namespaces/alice",
+    ] {
         assert_eq!(
             GitlabCredentialRequest::direct(&descriptor, path, false)
                 .checkout_project()
@@ -2263,8 +2268,10 @@ fn checkout_callback_classifies_only_the_exact_read_picker_endpoints() {
 
 /// Records each admitted request's checkout classification, as the checkout
 /// connection does before releasing a token.
+/// `(path, writing, checkout classification or None when refused)`.
+type Classified = (String, bool, Option<Option<String>>);
 struct ClassifyingCredentials {
-    classified: Mutex<Vec<(String, bool, Option<Option<String>>)>>,
+    classified: Mutex<Vec<Classified>>,
 }
 #[async_trait]
 impl GitlabRequestCredentials for ClassifyingCredentials {
@@ -2306,39 +2313,79 @@ fn classifying_provider(f: &Fixture) -> (GitLabSourceControl, Arc<ClassifyingCre
 }
 
 #[tokio::test]
-async fn namespaces_list_personal_first_and_keep_the_search() {
-    let f = Fixture::new(|_| {
-        reply(
+async fn namespaces_lead_with_the_personal_namespace_on_the_first_page_only() {
+    let f = Fixture::new(|r| {
+        if r.path == "/fixture/api/v4/user" {
+            return reply(
+                200,
+                json!({"id":2,"username":"alice","name":"Alice A","avatar_url":"uploads/alice.png"}),
+            );
+        }
+        let mut response = reply(
             200,
             json!([
                 {"id":5,"kind":"group","full_path":"team","name":"Team","avatar_url":"uploads/team.png"},
-                {"id":2,"kind":"user","full_path":"alice","name":"Alice"},
+                {"id":2,"kind":"user","full_path":"alice","name":"Alice A"},
                 {"id":9,"kind":"group","full_path":"team/sub","name":"Sub"},
                 {"id":11,"kind":"unknown","full_path":"x","name":"X"}
             ]),
-        )
+        );
+        if !r.path.contains("page=2") {
+            response.headers.push(("x-next-page".into(), "2".into()));
+        }
+        response
     })
     .await;
     let (provider, credentials) = classifying_provider(&f);
-    let page = provider
-        .list_namespaces(Some("te"), PageParams::first(20))
+    let first = provider
+        .list_namespaces(None, PageParams::first(4))
         .await
         .unwrap();
-    let paths: Vec<_> = page.items.iter().map(|n| n.full_path.as_str()).collect();
+    let paths: Vec<_> = first.items.iter().map(|n| n.full_path.as_str()).collect();
     assert_eq!(paths, ["alice", "team", "team/sub"]);
     assert_eq!(
-        page.items[1].avatar_url.as_deref(),
-        Some("https://git.example:8443/forge/uploads/team.png")
+        first.items[0].avatar_url.as_deref(),
+        Some("https://git.example:8443/forge/uploads/alice.png")
     );
-    assert!(page.next_cursor.is_none());
-    let requests = f.requests();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].path.starts_with("/fixture/api/v4/namespaces?"));
-    assert!(requests[0].path.contains("search=te"));
+    let second = provider
+        .list_namespaces(
+            None,
+            PageParams {
+                limit: 4,
+                cursor: first.next_cursor.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let paths: Vec<_> = second.items.iter().map(|n| n.full_path.as_str()).collect();
     assert_eq!(
-        credentials.classified.lock().unwrap()[0],
-        ("namespaces".into(), false, Some(None))
+        paths,
+        ["team", "team/sub"],
+        "personal namespace leads page 1 only"
     );
+    // A query keeps the personal namespace only when it matches.
+    let searched = provider
+        .list_namespaces(Some("SUB"), PageParams::first(4))
+        .await
+        .unwrap();
+    assert!(searched.items.iter().all(|n| n.full_path != "alice"));
+    let named = provider
+        .list_namespaces(Some("alice a"), PageParams::first(4))
+        .await
+        .unwrap();
+    assert_eq!(named.items[0].full_path, "alice");
+    let namespace_requests: Vec<_> = f
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.contains("/namespaces"))
+        .collect();
+    assert!(namespace_requests[2].path.contains("search=SUB"));
+    assert!(credentials
+        .classified
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, writing, classified)| !writing && classified == &Some(None)));
 }
 
 #[tokio::test]
