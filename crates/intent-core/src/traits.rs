@@ -9044,6 +9044,20 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `browser.listTabs { hosted: true }`: every open tab hosted by `host`
+    /// (the caller's hello-bound `clientId`) across the workspaces the caller
+    /// may read, oldest first (`createdAt`, then `tabId`). Rows in a
+    /// workspace the caller is not a member of are omitted, not an error.
+    /// Undecorated, like [`Self::browser_list_tabs`].
+    fn browser_list_hosted_tabs(&self, host: ClientId) -> BoxFuture<'_, Result<Vec<BrowserTab>>> {
+        let _ = host;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::browser_list_hosted_tabs not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `browser.upsertTab` (host only): `host` becomes / stays the tab's
     /// host; a tab hosted by another client is `Error::InvalidParams`. Emits
     /// `browser:tab-opened` for a new row or `browser:tab-updated { changes }`

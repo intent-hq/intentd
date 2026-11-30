@@ -590,6 +590,13 @@ pub trait RuntimePort: Send + Sync + 'static {
         workspace_id: WorkspaceId,
     ) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
 
+    /// `browser.listTabs { hosted: true }`.
+    fn browser_list_hosted_tabs<'a>(
+        &'a self,
+        svc: &'a Services,
+        host: ClientId,
+    ) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
+
     /// `browser.upsertTab`.
     fn browser_upsert_tab<'a>(
         &'a self,
@@ -2429,6 +2436,14 @@ impl RuntimePort for UnavailableRuntime {
         DEFAULT_WORKSPACE_API.browser_list_tabs(workspace_id)
     }
 
+    fn browser_list_hosted_tabs<'a>(
+        &'a self,
+        _svc: &'a Services,
+        host: ClientId,
+    ) -> BoxFuture<'a, Result<Vec<BrowserTab>>> {
+        DEFAULT_WORKSPACE_API.browser_list_hosted_tabs(host)
+    }
+
     fn browser_upsert_tab<'a>(
         &'a self,
         _svc: &'a Services,
@@ -3495,6 +3510,11 @@ mod tests {
             format!("{:?}", svc.browser_list_tabs(ws.clone()).await),
             format!("{:?}", api.browser_list_tabs(ws.clone()).await),
             "browser_list_tabs"
+        );
+        assert_eq!(
+            format!("{:?}", svc.browser_list_hosted_tabs(client.clone()).await),
+            format!("{:?}", api.browser_list_hosted_tabs(client.clone()).await),
+            "browser_list_hosted_tabs"
         );
         assert_eq!(
             format!(

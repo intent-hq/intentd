@@ -1115,6 +1115,15 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn browser_list_hosted_tabs<'a>(
+        &'a self,
+        svc: &'a Services,
+        host: ClientId,
+    ) -> BoxFuture<'a, Result<Vec<BrowserTab>>> {
+        let svc = svc.clone();
+        Box::pin(async move { svc.browser_tabs_list_hosted(host).await })
+    }
+
     fn browser_upsert_tab<'a>(
         &'a self,
         svc: &'a Services,

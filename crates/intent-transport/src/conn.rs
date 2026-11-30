@@ -906,8 +906,9 @@ async fn process_captured_frame(
             // is the identity `client.hello` bound onto the registry entry —
             // not the `client_id` slot, which `drafts.*` mints lazily without
             // a handshake and must not qualify a connection to host tabs. Only
-            // the host reports resolve it (an O(1) index lookup); `listTabs` /
-            // `exec` do not use it and skip the lock entirely.
+            // the host reports and `listTabs { hosted: true }` resolve it (an
+            // O(1) index lookup); the per-workspace `listTabs` and `exec` do
+            // not use it and skip the lock entirely.
             let Ok(slot) = out_tx.reserve_priority().await else {
                 return false;
             };
@@ -921,7 +922,6 @@ async fn process_captured_frame(
             let reverse = reverse.clone();
             let api = Arc::clone(api);
             let host_client_id = req
-                .method
                 .reports_as_host()
                 .then(|| reverse_guard.bound_client_id())
                 .flatten();

@@ -23020,6 +23020,10 @@ impl WorkspaceApi for Services {
                 &self,
                 workspace_id: WorkspaceId,
             ) -> BoxFuture<'_, Result<Vec<intent_core::BrowserTab>>> => browser_list_tabs;
+            fn browser_list_hosted_tabs(
+                &self,
+                host: ClientId,
+            ) -> BoxFuture<'_, Result<Vec<intent_core::BrowserTab>>> => browser_list_hosted_tabs;
             fn browser_upsert_tab(
                 &self,
                 host: ClientId,

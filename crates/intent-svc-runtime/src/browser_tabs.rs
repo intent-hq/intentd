@@ -612,6 +612,7 @@ fn registry_tab_entry(tab: &BrowserTab, presence: &HashMap<ClientId, Option<Stri
 /// The client-facing browser-tab registry operations, on [`Services`].
 pub(crate) trait BrowserTabOpsExt {
     async fn browser_tabs_list(&self, workspace_id: WorkspaceId) -> Result<Vec<BrowserTab>>;
+    async fn browser_tabs_list_hosted(&self, host: ClientId) -> Result<Vec<BrowserTab>>;
     async fn browser_tab_upsert(&self, host: ClientId, tab: BrowserTabInput) -> Result<BrowserTab>;
     async fn browser_tab_remove(&self, host: ClientId, tab_id: String) -> Result<()>;
     async fn browser_tabs_sync(
@@ -625,6 +626,31 @@ impl BrowserTabOpsExt for Services {
     /// `browser.listTabs`: open tabs of the workspace, oldest first.
     async fn browser_tabs_list(&self, workspace_id: WorkspaceId) -> Result<Vec<BrowserTab>> {
         self.store().list_browser_tabs(&workspace_id).await
+    }
+
+    /// `browser.listTabs { hosted: true }`: the host's open rows across
+    /// workspaces, oldest first (the store's order), keeping only the
+    /// workspaces the caller passes `require_member` for. The gate runs once
+    /// per distinct workspace; a refused (`NotFound`) workspace's rows are
+    /// omitted, any other failure aborts the read.
+    async fn browser_tabs_list_hosted(&self, host: ClientId) -> Result<Vec<BrowserTab>> {
+        let rows = self.store().list_browser_tabs_by_host(&host).await?;
+        let mut readable: HashMap<WorkspaceId, bool> = HashMap::new();
+        for tab in &rows {
+            if readable.contains_key(&tab.workspace_id) {
+                continue;
+            }
+            let allowed = match self.require_member(&tab.workspace_id).await {
+                Ok(()) => true,
+                Err(Error::NotFound(_)) => false,
+                Err(e) => return Err(e),
+            };
+            readable.insert(tab.workspace_id.clone(), allowed);
+        }
+        Ok(rows
+            .into_iter()
+            .filter(|tab| readable.get(&tab.workspace_id).copied().unwrap_or(false))
+            .collect())
     }
 
     /// `browser.upsertTab`: host-reported open / navigation / state change.
