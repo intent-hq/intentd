@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.328] - 2026-11-30
+
+### 🚀 Features
+
+- *(services)* Advise again when a child adds a PR monitor ([#3927](https://github.com/intent-hq/intentd/pull/3927))
+
+### 🐛 Bug Fixes
+
+- *(remote)* Explain machine state in the machineModels help ([#3928](https://github.com/intent-hq/intentd/pull/3928))
+- Make settings rollbacks guarded restores ([#3929](https://github.com/intent-hq/intentd/pull/3929))
+- *(node)* Keep remote agents alive across idle updates and link drops ([#3932](https://github.com/intent-hq/intentd/pull/3932))
+
+### 📚 Documentation
+
+- *(guide)* Default profile row and provider menu in Settings → Providers ([#3931](https://github.com/intent-hq/intentd/pull/3931))
+
+
 ## [0.11.327] - 2026-11-30
 
 ### 🚀 Features
