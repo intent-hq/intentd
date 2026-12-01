@@ -555,11 +555,24 @@ async fn antigravity_runs_agy_acp_and_applies_the_stored_model_over_wss() {
                 }),
             "probes run in an isolated ephemeral --gemini-dir: {calls:?}"
         );
+        let agent_session = calls
+            .iter()
+            .find(|call| {
+                call["method"] == "session/new"
+                    && matches!(call["argv"].as_array().map(Vec::as_slice), Some([a]) if a == "acp")
+            })
+            .expect("the agent opens a session/new");
         assert!(
-            prompts[0]["params"]["prompt"]
+            agent_session["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+                .as_str()
+                .is_some_and(|append| !append.trim().is_empty()),
+            "instructions ride agy's systemPrompt.append: {agent_session}"
+        );
+        assert!(
+            !prompts[0]["params"]["prompt"]
                 .to_string()
                 .contains("<system>"),
-            "first-turn instructions delivered"
+            "no first-turn <system> copy"
         );
         assert_eq!(
             calls.iter().any(|call| call["method"] == "session/load"),
