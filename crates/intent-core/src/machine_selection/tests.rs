@@ -1777,7 +1777,7 @@ fn load_aware_help_points_at_each_machines_load() {
     )));
     for doc in [
         "→ { machines, local? }  // Experimental.",
-        "`load: { runningAgents, agentCap, cpuPercent?, memoryUsedBytes?, memoryTotalBytes? }`",
+        "`load: { runningAgents, agentCap, cpuPercent?, memoryUsedBytes?, memoryTotalBytes?, loadAveragePercent? }`",
         "`runningAgents` (this backend's agents there)",
         "`local` is this backend's host in the same shape, counting every agent it runs",
         "the whole host's CPU use",

@@ -901,8 +901,15 @@ run on it in total (**3 agents running**), counting other backends' agents and t
 own; hover the machine's name for the agent limit and the whole computer's CPU and memory use. The count
 updates within seconds of an agent starting or stopping; CPU and memory refresh when they
 move noticeably. Older machines show no CPU or memory. Newer agent sessions see the same figures when they choose a machine, so a coordinator can spread
-sub-agents onto the least busy one; nothing balances the load automatically. An agent started without a **Start on** choice runs on the first row that can run
-it; a sub-agent started by an agent on this computer stays here. A backend started as an
+sub-agents onto the least busy one. An agent started without a **Start on** choice runs on the first row that can run
+it; a sub-agent started by an agent on this computer stays here. Pending frontend release (not in
+current builds): above the list, the owner can set **Start new agents on** to **First available in
+order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
+choice tries the rows from the least loaded: connected machines and the host itself are compared by
+the busiest of their agent slots, memory and CPU load (load average where the system has one), rows
+that are nearly full or short of memory go after machines whose load is unknown (not connected),
+and cloud entries always go last; rows with similar load keep the list's order. Each row is still
+checked as before, so a row that can't take the agent is skipped. Older versions may differ. A backend started as an
 orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on those
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
 the enable switches and profiles, with no **Test** button and no sign-in status. On an

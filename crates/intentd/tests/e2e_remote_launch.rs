@@ -52,6 +52,7 @@ mod home_stops;
 mod homes;
 mod interrupt;
 mod machine_order;
+mod machine_strategy;
 mod node_invite;
 mod orchestrator;
 mod orchestrator_switch;

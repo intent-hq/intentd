@@ -356,6 +356,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("remoteMachines.refresh", OwnerOnly),
     ("remoteMachines.remove", OwnerOnly),
     ("remoteMachines.setOrder", OwnerOnly),
+    ("remoteMachines.setStrategy", OwnerOnly),
     ("repo.list", ReadOnly),
     ("repo.remove", OwnerOnly),
     ("repo.warmCache", OwnerOnly),

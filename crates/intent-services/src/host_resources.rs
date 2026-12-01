@@ -68,12 +68,47 @@ impl HostSampler {
         }
         system.refresh_memory();
         let total = system.total_memory();
+        let cpus = system.cpus().len();
         (total > 0).then(|| HostResources {
             cpu_percent: self.cpu_average.map(percent),
             memory_used_bytes: system.used_memory().min(total),
             memory_total_bytes: total,
+            load_average_percent: load_average_percent(cpus),
         })
     }
+}
+
+/// The 1-minute load average per logical CPU, × 100; `None` on Windows,
+/// which has no load average.
+fn load_average_percent(cpus: usize) -> Option<u16> {
+    if cfg!(windows) {
+        return None;
+    }
+    let one = sysinfo::System::load_average().ok()?.one;
+    let cpus = if cpus == 0 {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    } else {
+        cpus
+    };
+    per_cpu_percent(one, cpus)
+}
+
+/// `load` (runnable tasks) per CPU as a whole percentage, saturating.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "clamped to u16's range before the cast; a CPU count fits f64"
+)]
+fn per_cpu_percent(load: f64, cpus: usize) -> Option<u16> {
+    if !load.is_finite() || load < 0.0 || cpus == 0 {
+        return None;
+    }
+    Some(
+        (load * 100.0 / cpus as f64)
+            .round()
+            .min(f64::from(u16::MAX)) as u16,
+    )
 }
 
 /// The daemon's host sample, from its one shared sampler.
@@ -185,6 +220,16 @@ mod tests {
         assert_eq!(percent(99.6), 100);
         assert_eq!(percent(-3.0), 0);
         assert_eq!(percent(34.4), 34);
+    }
+
+    #[test]
+    fn the_load_average_is_per_cpu_and_saturates() {
+        assert_eq!(per_cpu_percent(3.0, 4), Some(75));
+        assert_eq!(per_cpu_percent(12.5, 4), Some(313));
+        assert_eq!(per_cpu_percent(1e9, 1), Some(u16::MAX));
+        assert_eq!(per_cpu_percent(f64::NAN, 4), None);
+        assert_eq!(per_cpu_percent(-1.0, 4), None);
+        assert_eq!(per_cpu_percent(1.0, 0), None);
     }
 
     /// A refresh long ago would average CPU over the whole idle gap, so the

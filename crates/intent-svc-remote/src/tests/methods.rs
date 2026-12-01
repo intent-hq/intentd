@@ -1981,6 +1981,7 @@ async fn models_reports_a_connected_machines_load_as_it_pushes_it() {
             cpu_percent: Some(35),
             memory_used_bytes: 12 << 30,
             memory_total_bytes: 32 << 30,
+            load_average_percent: Some(40),
         });
         report
     }
@@ -1991,6 +1992,7 @@ async fn models_reports_a_connected_machines_load_as_it_pushes_it() {
             "cpuPercent": 35,
             "memoryUsedBytes": 12_u64 << 30,
             "memoryTotalBytes": 32_u64 << 30,
+            "loadAveragePercent": 40,
         })
     };
     let backend = Backend::new().await;
