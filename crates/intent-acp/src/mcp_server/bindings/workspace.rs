@@ -346,6 +346,12 @@ async fn propose_sibling(
         create_params.insert("repositoryName".to_string(), json!(name));
     }
     create_params.insert("baseRef".to_string(), json!(resolved_base_ref));
+    // Workspace lineage (§5.1): applying the card records the proposer as
+    // the new workspace's parent.
+    create_params.insert(
+        "parentWorkspaceId".to_string(),
+        json!(workspace_id.as_str()),
+    );
     let mut initial_agent = serde_json::Map::new();
     initial_agent.insert("name".to_string(), json!("Coordinator"));
     initial_agent.insert("prompt".to_string(), json!(initial_prompt));
@@ -933,6 +939,24 @@ async fn details(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value,
             if w.plain_folder {
                 if let Some(obj) = out.as_object_mut() {
                     obj.remove("branch");
+                }
+            }
+            // Workspace lineage (§5.1): `parent` and `children`, each row with
+            // agent-facing links. Fail-soft: a daemon that cannot answer
+            // leaves both keys out.
+            if let Ok(mut lineage) = api.workspace_lineage(ws.clone()).await {
+                if let Some(parent) = lineage.get_mut("parent") {
+                    super::insert_workspace_links(parent);
+                }
+                if let Some(children) = lineage.get_mut("children").and_then(Value::as_array_mut) {
+                    children.iter_mut().for_each(super::insert_workspace_links);
+                }
+                if let (Some(obj), Some(lineage)) = (out.as_object_mut(), lineage.as_object()) {
+                    for key in ["parent", "children"] {
+                        if let Some(value) = lineage.get(key) {
+                            obj.insert(key.to_string(), value.clone());
+                        }
+                    }
                 }
             }
             Ok(out)

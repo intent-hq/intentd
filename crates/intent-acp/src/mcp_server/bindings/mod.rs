@@ -282,8 +282,10 @@ pub(crate) const RETIRED_ALLOWED_METHODS: &[&str] = &[
     "browser.listTabs",
     "comment.getThread",
     "comment.list",
+    "crossWorkspace.listAgents",
     "crossWorkspace.listNotes",
     "crossWorkspace.listSiblings",
+    "crossWorkspace.readConversation",
     "crossWorkspace.readNote",
     "crossWorkspace.search",
     "discussion.conversations",
@@ -478,7 +480,7 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("crossWorkspace.") {
-        return cross_workspace::dispatch(api, workspace_id, rest, args)
+        return cross_workspace::dispatch(api, workspace_id, caller_agent_id, rest, args)
             .await
             .map(Some);
     }

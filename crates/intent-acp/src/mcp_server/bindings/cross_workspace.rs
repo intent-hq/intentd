@@ -1,8 +1,10 @@
 //! `ws.crossWorkspace.*` bindings (WSAPI-6).
 //!
 //! Thin wrappers over the [`WorkspaceApi`] cross-workspace surface: sibling
-//! discovery, sibling search (`search`, binding-only — no wire method), and
-//! cross-workspace note reads. The daemon already enforces the
+//! discovery, sibling search (`search`, binding-only — no wire method),
+//! cross-workspace note reads, and the binding-only lineage methods
+//! `listAgents` / `readConversation` / `send` (§5.11 "Lineage access"),
+//! which accept only a direct parent or child workspace. The daemon already enforces the
 //! "same repositoryPath" access rule and shapes the returned payload — the
 //! binding peels arguments and echoes the trait's `serde_json::Value`
 //! result, adding only agent-facing workspace links to sibling rows (reference parity with `buildCrossWorkspaceApi` in
@@ -11,10 +13,13 @@
 use std::sync::Arc;
 
 use intent_core::note_read_bounds::LineWindow;
-use intent_core::{CrossWorkspaceSearch, NoteId, PullRequestSelector, WorkspaceApi, WorkspaceId};
-use serde_json::Value;
+use intent_core::{
+    AgentId, AgentStatus, CrossWorkspaceSearch, NoteId, PullRequestSelector, WorkspaceApi,
+    WorkspaceId,
+};
+use serde_json::{json, Value};
 
-use super::{map_err, req_str};
+use super::{map_err, opt_bool, req_str};
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -30,12 +35,25 @@ pub(crate) const PRELUDE: &str = r"
             method: 'crossWorkspace.search',
             args: typeof options === 'string' ? { query: options } : (options || {}),
         }),
+        listAgents: (targetWorkspaceId, options) => host({
+            method: 'crossWorkspace.listAgents',
+            args: { ...(options || {}), targetWorkspaceId },
+        }),
+        readConversation: (targetWorkspaceId, agentId, options) => host({
+            method: 'crossWorkspace.readConversation',
+            args: { ...(options || {}), targetWorkspaceId, agentId },
+        }),
+        send: (targetWorkspaceId, agentId, message, priority) => host({
+            method: 'crossWorkspace.send',
+            args: { targetWorkspaceId, agentId, message, priority },
+        }),
     };
 ";
 
 pub(crate) async fn dispatch(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -44,6 +62,9 @@ pub(crate) async fn dispatch(
         "readNote" => read_note(api, ws, args).await,
         "listNotes" => list_notes(api, ws, args).await,
         "search" => search(api, ws, args).await,
+        "listAgents" => list_agents(api, ws, args).await.map(strip_hidden),
+        "readConversation" => read_conversation(api, ws, args).await.map(strip_hidden),
+        "send" => send(api, ws, caller_agent_id, args).await,
         other => Err(format!("host: unknown method `crossWorkspace.{other}`")),
     }
 }
@@ -102,6 +123,132 @@ async fn list_notes(
     api.cross_workspace_list_notes(ws.clone(), WorkspaceId::from_string(target))
         .await
         .map_err(map_err)
+}
+
+fn strip_hidden(mut value: Value) -> Value {
+    super::strip_agent_hidden_fields(&mut value);
+    value
+}
+
+fn target_workspace(args: &Value) -> Result<WorkspaceId, String> {
+    req_str(args, "targetWorkspaceId")
+        .map(WorkspaceId::from_string)
+        .map_err(|_| "targetWorkspaceId is required".to_string())
+}
+
+/// `ws.crossWorkspace.listAgents(targetWorkspaceId, { includeCompleted? })`:
+/// the agents of a direct lineage relative, newest activity first.
+async fn list_agents(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    args: &Value,
+) -> Result<Value, String> {
+    let target_id = target_workspace(args)?;
+    let include_completed = opt_bool(args, "includeCompleted").unwrap_or(false);
+    let target = api
+        .cross_workspace_lineage_target(ws.clone(), target_id)
+        .await
+        .map_err(map_err)?;
+    let mut agents = api.agent_list(target.id.clone()).await.map_err(map_err)?;
+    agents.retain(|agent| {
+        agent.status != AgentStatus::Deleted
+            && (include_completed
+                || !matches!(agent.status, AgentStatus::Completed | AgentStatus::Error))
+    });
+    agents.sort_by(|a, b| {
+        let at = a.last_activity.as_deref().unwrap_or(&a.updated_at);
+        let bt = b.last_activity.as_deref().unwrap_or(&b.updated_at);
+        bt.cmp(at)
+    });
+    let rows: Vec<Value> = agents
+        .iter()
+        .map(|agent| {
+            let mut row = json!({
+                "id": agent.id.0,
+                "name": agent.name,
+                "status": agent.status,
+                "lastActivity": agent.last_activity.as_deref().unwrap_or(&agent.updated_at),
+            });
+            if let Some(parent) = &agent.parent_agent_id {
+                row["parentAgentId"] = json!(parent.0);
+            }
+            if let Some(task) = &agent.metadata.task_note_id {
+                row["taskNoteId"] = json!(task.0);
+            }
+            row
+        })
+        .collect();
+    let title = match target.title.trim() {
+        "" => "Untitled",
+        title => title,
+    };
+    Ok(json!({
+        "workspaceId": target.id.0,
+        "workspaceTitle": title,
+        "agents": rows,
+    }))
+}
+
+/// `ws.crossWorkspace.readConversation(targetWorkspaceId, agentId, opts)`:
+/// the `ws.app.agents.readConversation` result for an agent of a direct
+/// lineage relative.
+async fn read_conversation(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    args: &Value,
+) -> Result<Value, String> {
+    let target_id = target_workspace(args)?;
+    let agent_id = req_str(args, "agentId").map_err(|_| "agentId is required".to_string())?;
+    let target = api
+        .cross_workspace_lineage_target(ws.clone(), target_id)
+        .await
+        .map_err(map_err)?;
+    let agent = api
+        .agent_get(AgentId::from(agent_id.as_str()), Some(target.id.clone()))
+        .await
+        .map_err(map_err)?;
+    if agent.workspace_id != target.id {
+        return Err(format!(
+            "agent {agent_id} not found in workspace {}",
+            target.id.0
+        ));
+    }
+    super::app::agents::read_conversation_for_agent(api, &target, &agent, args).await
+}
+
+/// `ws.crossWorkspace.send(targetWorkspaceId, agentId, message, priority?)`:
+/// queue (default) or interrupt an agent of a direct lineage relative.
+async fn send(
+    api: &Arc<dyn WorkspaceApi>,
+    ws: &WorkspaceId,
+    caller_agent_id: Option<&AgentId>,
+    args: &Value,
+) -> Result<Value, String> {
+    let caller = caller_agent_id.cloned().ok_or_else(|| {
+        "No agent context available. This tool must be called by an agent.".to_string()
+    })?;
+    let target_id = target_workspace(args)?;
+    let agent_id = req_str(args, "agentId").map_err(|_| "agentId is required".to_string())?;
+    let message = match args.get("message") {
+        Some(Value::String(m)) if !m.trim().is_empty() => m.clone(),
+        _ => return Err("message must be a non-empty string".to_string()),
+    };
+    let priority = match args.get("priority") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value == "queue" => None,
+        Some(Value::String(value)) if value == "interrupt" => Some(value.clone()),
+        Some(_) => return Err("priority must be \"queue\" or \"interrupt\"".to_string()),
+    };
+    api.cross_workspace_send(
+        ws.clone(),
+        caller,
+        target_id,
+        AgentId::from(agent_id.as_str()),
+        message,
+        priority,
+    )
+    .await
+    .map_err(map_err)
 }
 
 /// Default and maximum `limit` for `ws.crossWorkspace.search`.

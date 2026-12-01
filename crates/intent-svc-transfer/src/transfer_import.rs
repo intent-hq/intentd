@@ -1317,7 +1317,9 @@ const IN_FLIGHT_STATUSES: &[&str] = &["active", "Processing", "Waiting"];
 ///   the imported workspace starts unpinned; `owner_principal_id` /
 ///   `legacy_author_principal_id` are nulled — they name source-daemon
 ///   principals (the `principal` table never transfers), and the target's
-///   workspace insert trigger re-derives the owner from its own primary.
+///   workspace insert trigger re-derives the owner from its own primary;
+///   `parent_workspace_id` is nulled — lineage does not transfer (§5.1
+///   "Workspace lineage").
 /// - **`agent_session`**: `acp_session_id` / `backend_session_id` nulled (no
 ///   stale resume, ACP sessions are process-local), `is_active` forced 0;
 ///   in-flight statuses (`active`/`Processing`/`Waiting`) become `idle` with
@@ -1419,6 +1421,7 @@ fn transform_rows(
                         "browser_client_id",
                         "owner_principal_id",
                         "legacy_author_principal_id",
+                        "parent_workspace_id",
                     ] {
                         if map.contains_key(key) {
                             map.insert(key.into(), serde_json::Value::Null);
