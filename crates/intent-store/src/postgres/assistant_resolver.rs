@@ -1,4 +1,4 @@
-//! Tenant-bound counterpart of the bounded SQLite Assistant identity read.
+//! Tenant-bound counterpart of the bounded `SQLite` Assistant identity read.
 use super::{db, PgStore};
 use intent_core::{AgentId, Result, WorkspaceId};
 use sqlx::Row;
