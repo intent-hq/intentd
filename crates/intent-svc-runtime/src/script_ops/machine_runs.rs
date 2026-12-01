@@ -397,6 +397,18 @@ impl MachineRuns {
         def: &Script,
         started_by: Option<ScriptStartedBy>,
     ) -> Result<ScriptRuntimeState> {
+        self.start_run(place, def, started_by, false).await
+    }
+
+    /// [`Self::start`]; with `existing`, a run removed meanwhile is
+    /// `no_run`, not created afresh.
+    async fn start_run(
+        &self,
+        place: &RunPlace,
+        def: &Script,
+        started_by: Option<ScriptStartedBy>,
+        existing: bool,
+    ) -> Result<ScriptRuntimeState> {
         self.refuse_if_ending(place)?;
         if let Some(state) = self.state(place).filter(is_live) {
             return Ok(state);
@@ -408,6 +420,9 @@ impl MachineRuns {
             // A final stop may have begun while the link was looked up.
             if lock(&self.inner.ending).contains(&place.agent_id) {
                 return Err(agent_ending(place));
+            }
+            if existing && !runs.contains_key(place) {
+                return Err(no_run(place));
             }
             // Another start may have won while the link was looked up: it
             // owns the process, so report its run instead of a second one.
@@ -581,7 +596,8 @@ impl MachineRuns {
     ///
     /// # Errors
     ///
-    /// As [`Self::start`]; `InvalidParams` when `place` has no machine run.
+    /// As [`Self::start`]; `InvalidParams` when `place` has no machine run,
+    /// or it is removed during the restart.
     pub(crate) async fn restart(
         &self,
         place: &RunPlace,
@@ -595,11 +611,13 @@ impl MachineRuns {
             return Err(no_run(place));
         }
         self.link(place).await?;
-        if self.state(place).as_ref().is_some_and(is_live) {
+        // The run may be removed during any await below; it stays removed.
+        let state = self.state(place).ok_or_else(|| no_run(place))?;
+        if is_live(&state) {
             self.stop_because(place, "the run was restarted", StopWhen::Always)
                 .await?;
         }
-        self.start(place, def, started_by).await
+        self.start_run(place, def, started_by, true).await
     }
 
     /// Start a command run and wait for it to end (or `timeout`).

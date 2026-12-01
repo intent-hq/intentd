@@ -22,6 +22,11 @@ struct Recorded {
     order: Mutex<Vec<&'static str>>,
     unreachable: std::sync::atomic::AtomicBool,
     protocol: std::sync::atomic::AtomicU32,
+    /// Link lookups so far; the lookup numbered `park_link` (1-based)
+    /// holds at `link_pause`.
+    link_calls: std::sync::atomic::AtomicU32,
+    park_link: std::sync::atomic::AtomicU32,
+    link_pause: Mutex<Option<Arc<intentd_test_support::PausePoint>>>,
 }
 
 fn hooks(rec: &Arc<Recorded>) -> Hooks {
@@ -37,6 +42,16 @@ fn hooks(rec: &Arc<Recorded>) -> Hooks {
                 // A real link lookup awaits the connector: let racing
                 // callers interleave here.
                 tokio::task::yield_now().await;
+                let call = rec
+                    .link_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if call == rec.park_link.load(std::sync::atomic::Ordering::SeqCst) {
+                    let pause = rec.link_pause.lock().unwrap().clone();
+                    if let Some(pause) = pause {
+                        pause.pause().await;
+                    }
+                }
                 if rec.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(intent_core::Error::Internal("machine-unreachable".into()));
                 }
@@ -542,6 +557,65 @@ async fn start_fails_when_the_machine_is_unreachable_or_too_old_for_a_restart() 
     runs.restart(&place(&agent), &script(ScriptMode::Command, "make"), None)
         .await
         .unwrap();
+}
+
+/// Review of intentd#3945: a run removed while a restart awaits the link
+/// (here a stop of the ended run) is gone; the restart must not start a
+/// fresh one on the machine.
+#[tokio::test]
+async fn a_restart_of_a_run_removed_during_the_link_lookup_starts_nothing() {
+    let rec = Arc::new(Recorded::default());
+    let runs = MachineRuns::new(hooks(&rec));
+    let agent = AgentId::new();
+    let here = place(&agent);
+    let def = script(ScriptMode::Command, "make");
+    runs.start(&here, &def, None).await.unwrap();
+    frame(&runs, exited(&last_start(&rec), Some(0), None)).await;
+
+    // join! polls the restart first: it parks in the link lookup, then the
+    // stop removes the ended run before the restart resumes.
+    let (restarted, stopped) = tokio::join!(runs.restart(&here, &def, None), runs.stop(&here));
+    stopped.unwrap();
+    let error = restarted.unwrap_err();
+    assert!(error.to_string().contains("has no machine run"), "{error}");
+    assert!(runs.entries(&ws(), "s1").is_empty());
+    assert_eq!(
+        script_starts(&rec),
+        1,
+        "no new scriptStart after the removal"
+    );
+}
+
+/// Review of intentd#3947: the restart's own start looks the link up again
+/// (here after stopping the live run); a removal during that lookup must
+/// not be undone by a fresh run either.
+#[tokio::test]
+async fn a_restart_of_a_run_removed_during_its_start_lookup_starts_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rec = Arc::new(Recorded::default());
+    let runs = MachineRuns::new(hooks(&rec));
+    let agent = AgentId::new();
+    let here = place(&agent);
+    let def = script(ScriptMode::Command, "make");
+    runs.start(&here, &def, None).await.unwrap();
+    frame(&runs, started(&last_start(&rec))).await;
+    // Lookups: 1 the first start, 2 the restart's check, 3 its start.
+    let pause = intentd_test_support::PausePoint::new("restart's start link lookup");
+    *rec.link_pause.lock().unwrap() = Some(pause.clone());
+    rec.park_link.store(3, SeqCst);
+
+    let mut restart = Box::pin(runs.restart(&here, &def, None));
+    pause.reached(&mut restart).await;
+    runs.stop(&here).await.unwrap();
+    pause.release();
+    let error = restart.await.unwrap_err();
+    assert!(error.to_string().contains("has no machine run"), "{error}");
+    assert!(runs.entries(&ws(), "s1").is_empty());
+    assert_eq!(
+        script_starts(&rec),
+        1,
+        "no new scriptStart after the removal"
+    );
 }
 
 /// Review of intentd#3005: two starts of the same place racing across the
