@@ -145,7 +145,7 @@ fn on_a_shared_host_figure_fewer_agents_go_first() {
 }
 
 #[test]
-fn unknown_load_goes_between_idle_and_busy_rows_and_cloud_entries_go_last() {
+fn cloud_entries_go_after_unknown_load_and_before_busy_rows() {
     let order = [
         cloud("e2b"),
         machine("busy-hot"),
@@ -167,9 +167,9 @@ fn unknown_load_goes_between_idle_and_busy_rows_and_cloud_entries_go_last() {
         [
             machine("idle"),
             machine("offline"),
+            cloud("e2b"),
             machine("busy-warm"),
             machine("busy-hot"),
-            cloud("e2b"),
         ]
     );
 }

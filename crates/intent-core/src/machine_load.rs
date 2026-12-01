@@ -124,8 +124,9 @@ impl RowLoad {
 
 /// `order` ranked for [`MachineStrategy::LeastBusy`]: rows with known load
 /// that are not busy (by pressure, in steps of 10 points, then by slots in
-/// use), then rows whose load is unknown, then busy rows (by pressure, then
-/// slots), then cloud entries. Each group keeps the user's order on ties. `load` gives a row's load, `None`
+/// use), then rows whose load is unknown, then cloud entries (a fresh
+/// sandbox each), then busy rows (by pressure, then slots). Each group keeps
+/// the user's order on ties. `load` gives a row's load, `None`
 /// when it is unknown; it is not asked for cloud entries.
 #[must_use]
 pub fn rank_by_load<F>(order: &[MachineOrderKey], load: F) -> Vec<MachineOrderKey>
@@ -136,9 +137,9 @@ where
         .iter()
         .map(|key| {
             let rank = match key {
-                MachineOrderKey::Cloud { .. } => (3, 0, 0),
+                MachineOrderKey::Cloud { .. } => (2, 0, 0),
                 _ => match load(key) {
-                    Some(row) if row.is_busy() => (2, row.pressure(), row.slots_percent()),
+                    Some(row) if row.is_busy() => (3, row.pressure(), row.slots_percent()),
                     Some(row) => (0, row.pressure() / PRESSURE_STEP, row.slots_percent()),
                     None => (1, 0, 0),
                 },

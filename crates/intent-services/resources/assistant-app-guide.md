@@ -906,9 +906,10 @@ it; a sub-agent started by an agent on this computer stays here. Pending fronten
 current builds): above the list, the owner can set **Start new agents on** to **First available in
 order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
-the busiest of their agent slots, memory and CPU load (load average where the system has one), rows
-that are nearly full or short of memory go after machines whose load is unknown (not connected),
-and cloud entries always go last; rows with similar load keep the list's order. Each row is still
+the busiest of their agent slots, memory and CPU load (load average where the system has one).
+Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
+starts a new sandbox), and last the rows that are nearly full or short of memory; rows with
+similar load keep the list's order. Each row is still
 checked as before, so a row that can't take the agent is skipped. Older versions may differ. A backend started as an
 orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on those
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
