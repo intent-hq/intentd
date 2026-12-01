@@ -1884,6 +1884,29 @@ fn probe_ok_but_zero_models_degrades_with_warning() {
 }
 
 #[test]
+fn only_a_probe_timeout_carries_the_timeout_kind() {
+    use crate::model_catalog::ModelWarningKind;
+    for error in [
+        ProbeError::Timeout,
+        ProbeError::QueueTimeout {
+            waited_ms: 30_000,
+            limit: 4,
+        },
+    ] {
+        let fetch = finish("claude-code", Err(error));
+        assert!(fetch.models.is_none());
+        assert_eq!(fetch.warning_kind, Some(ModelWarningKind::Timeout));
+    }
+    for error in [
+        ProbeError::Empty,
+        ProbeError::Exited("exit status: 1".into()),
+        ProbeError::Spawn("missing executable".into()),
+    ] {
+        assert_eq!(finish("claude-code", Err(error)).warning_kind, None);
+    }
+}
+
+#[test]
 fn early_adapter_exit_is_surfaced_in_warning() {
     // A dead adapter (e.g. corrupt npx cache → ENOENT) must be attributed in
     // the warning text instead of a generic "no models reported".

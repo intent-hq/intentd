@@ -168,7 +168,13 @@ impl ProviderModelsFetch {
 fn finish(provider_id: &str, outcome: Result<Vec<Value>, ProbeError>) -> ProviderModelsFetch {
     match outcome {
         Ok(models) => ProviderModelsFetch::ok(models),
-        Err(err) => ProviderModelsFetch::unavailable(provider_id, err),
+        Err(err) => {
+            let timed_out = matches!(err, ProbeError::Timeout | ProbeError::QueueTimeout { .. });
+            ProviderModelsFetch {
+                warning_kind: timed_out.then_some(crate::model_catalog::ModelWarningKind::Timeout),
+                ..ProviderModelsFetch::unavailable(provider_id, err)
+            }
+        }
     }
 }
 

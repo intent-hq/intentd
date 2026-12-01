@@ -92,6 +92,26 @@ pub(crate) fn model_ids(response: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The models, labels and `modelsStale` a report sends from a `models.list`
+/// response. An empty list from a listing that timed out (`warningKind:
+/// "timeout"`) is not final: it is sent stale, so the backend shows the
+/// provider as not listed yet instead of dropping it, and the background
+/// refresh lists it again. Every other failure is final until it changes.
+pub(crate) fn reported_models(
+    response: &Value,
+) -> (
+    Vec<String>,
+    std::collections::BTreeMap<String, String>,
+    bool,
+) {
+    let models = model_ids(response);
+    let timed_out = models.is_empty()
+        && response.get("warningKind").and_then(Value::as_str)
+            == Some(crate::model_catalog::ModelWarningKind::Timeout.as_wire());
+    let stale = timed_out || response.get("stale").and_then(Value::as_bool) == Some(true);
+    (models, model_labels(response), stale)
+}
+
 impl Services {
     /// Every enabled provider this build knows with its status from launch
     /// resolution alone: no sign-in probe and no model listing, so it is
@@ -203,11 +223,7 @@ impl Services {
                     .models_list_op(Some(provider.id.to_owned()), false)
                     .await
                 {
-                    Ok(response) => (
-                        model_ids(&response),
-                        model_labels(&response),
-                        response.get("stale").and_then(Value::as_bool) == Some(true),
-                    ),
+                    Ok(response) => reported_models(&response),
                     Err(_) => (Vec::new(), std::collections::BTreeMap::new(), true),
                 }
             } else {
@@ -242,6 +258,42 @@ mod tests {
             npx_fallback_package: npx.then_some("pkg"),
             extra_env: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn only_a_timed_out_model_listing_is_reported_as_not_ready() {
+        let failed = |kind: Option<&str>| {
+            let mut response = json!({
+                "providerId": "claude-code",
+                "models": [],
+                "source": "static",
+                "warning": "claude-code: model probe timed out",
+            });
+            if let Some(kind) = kind {
+                response["warningKind"] = json!(kind);
+            }
+            response
+        };
+        let (models, _, stale) = reported_models(&failed(Some("timeout")));
+        assert!(models.is_empty());
+        assert!(stale, "a timed-out listing is not final");
+
+        // Failures a retry does not fix stay final: an empty catalog or an
+        // auth error (no kind), a missing CLI or runtime.
+        for kind in [None, Some("cli-missing"), Some("prerequisite-missing")] {
+            assert!(!reported_models(&failed(kind)).2, "{kind:?}");
+        }
+
+        let listed =
+            json!({ "models": [{ "id": "opus", "name": "Opus" }], "source": "claude-code" });
+        let (models, labels, stale) = reported_models(&listed);
+        assert_eq!(models, ["opus"]);
+        assert_eq!(labels["opus"], "Opus");
+        assert!(!stale);
+
+        let cached =
+            json!({ "models": [{ "id": "opus" }], "source": "claude-code", "stale": true });
+        assert!(reported_models(&cached).2);
     }
 
     #[test]
