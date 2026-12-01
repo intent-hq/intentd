@@ -90,7 +90,14 @@ async fn resolver_rejects_invalid_ids_and_other_people_without_leaking_threads()
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
         assert!(reply.get("result").is_none());
     }
-    let mut guest = Guest::connect(&srv, &"ab".repeat(32)).await;
+    let guest_token = "b2".repeat(32);
+    assert_ne!(
+        guest_token, TOKEN,
+        "guest fixture must not authenticate as administrator"
+    );
+    let mut guest = Guest::connect(&srv, &guest_token).await;
+    let identity = guest.call("principal.me", json!({})).await;
+    assert_eq!(identity["result"]["hostRole"], "guest", "{identity}");
     for params in [
         json!({}),
         json!({"agentId":"assistant-owner"}),
@@ -100,4 +107,47 @@ async fn resolver_rejects_invalid_ids_and_other_people_without_leaking_threads()
         assert_eq!(reply["error"]["code"], -32003, "{reply}");
         assert!(reply.get("result").is_none());
     }
+}
+
+#[tokio::test]
+async fn resolver_uses_persisted_identity_and_ignores_unavailable_scopes() {
+    let srv = start(WsOptions::default()).await;
+    for (id, background, retired, specialist, metadata) in [
+        ("background", true, false, Some("chief-of-staff"), json!({})),
+        ("retired", false, true, Some("chief-of-staff"), json!({})),
+        ("impostor", false, false, Some("implementor"), json!({})),
+    ] {
+        let mut session = intent_services::test_support::fixtures::session(
+            &AgentId::from(id),
+            &WorkspaceId::chief(),
+        );
+        session.name = "Assistant".into();
+        session.specialist = specialist.map(str::to_owned);
+        session.is_background = background;
+        session.retired_at = retired.then(now_iso);
+        session.metadata = metadata;
+        srv.store.insert_agent_session(&session).await.unwrap();
+    }
+    assert_eq!(
+        resolve(&srv, 1, json!({})).await["result"]["state"],
+        "unconfigured"
+    );
+    let agent = AgentId::from("persisted-assistant");
+    let mut session =
+        intent_services::test_support::fixtures::session(&agent, &WorkspaceId::chief());
+    session.name = "Renamed conversation".into();
+    session.metadata = json!({"specialist":"chief-of-staff"});
+    srv.store.insert_agent_session(&session).await.unwrap();
+    assert_eq!(
+        resolve(&srv, 2, json!({})).await["result"],
+        json!({"state":"ready","workspaceId":"__chief__","agentId":agent})
+    );
+    srv.store
+        .delete_agent_session(&WorkspaceId::chief(), &agent)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve(&srv, 3, json!({"agentId":agent})).await["result"]["state"],
+        "unavailable"
+    );
 }

@@ -103,6 +103,7 @@ read app.storage.get
 read app.storage.list
 mutating app.storage.set
 mutating app.uninstall
+forbidden-to-agent assistant.resolve
 forbidden-to-agent backends.report
 forbidden-to-agent browser.closeTab
 forbidden-to-agent browser.exec
