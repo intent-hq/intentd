@@ -1,5 +1,5 @@
 //! Google Antigravity runs the user's `agy` CLI as an ACP server: `agy acp`
-//! (agy 1.5.0 or later).
+//! (agy `MIN_VERSION` or later).
 
 pub const COMMAND: &str = "agy";
 
@@ -22,7 +22,8 @@ pub const OAUTH_TOKEN_FILE: &str = "antigravity-oauth-token";
 /// Saved ACP auth-method state under `<gemini-dir>/<app-data-dir>`.
 pub const ACP_AUTH_STATE_REL_PATH: &str = "cache/acp-auth-state.json";
 
-/// First agy release with the `acp` subcommand. A launch updates an older
-/// agy (intent-services `agy_cli`).
-pub const MIN_VERSION: &str = "1.5.0";
-pub const MIN_VERSION_TRIPLE: (u64, u64, u64) = (1, 5, 0);
+/// Oldest agy verified to advertise and honor
+/// `_meta.antigravity.systemPrompt.append` (the `acp` subcommand itself
+/// landed in 1.5.0). A launch updates an older agy (intent-services `agy_cli`).
+pub const MIN_VERSION: &str = "1.5.6";
+pub const MIN_VERSION_TRIPLE: (u64, u64, u64) = (1, 5, 6);

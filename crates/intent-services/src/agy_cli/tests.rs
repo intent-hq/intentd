@@ -36,7 +36,7 @@ fn updates(dir: &Path) -> usize {
 
 #[tokio::test]
 async fn current_or_unknown_versions_never_update() {
-    for version in ["1.5.5", "agy dev build"] {
+    for version in ["1.5.6", "agy dev build"] {
         let dir = tempfile::tempdir().unwrap();
         let bin = fake_agy(dir.path(), version, Some("9.9.9"), 0);
         ensure_current_with(&bin, Duration::from_secs(10))
@@ -49,7 +49,7 @@ async fn current_or_unknown_versions_never_update() {
 #[tokio::test]
 async fn old_agy_updates_once_for_concurrent_callers() {
     let dir = tempfile::tempdir().unwrap();
-    let bin = fake_agy(dir.path(), "1.3.4", Some("1.5.5"), 0);
+    let bin = fake_agy(dir.path(), "1.3.4", Some("1.5.6"), 0);
     let (a, b) = tokio::join!(
         ensure_current_with(&bin, Duration::from_secs(10)),
         ensure_current_with(&bin, Duration::from_secs(10)),
@@ -67,7 +67,7 @@ async fn failed_or_ineffective_updates_are_actionable_and_not_retried_at_once() 
         let error = ensure_current_with(&bin, Duration::from_secs(10))
             .await
             .unwrap_err();
-        assert!(error.contains("agy 1.5.0 or newer"), "{error}");
+        assert!(error.contains("agy 1.5.6 or newer"), "{error}");
         assert!(error.contains(detail), "{error}");
         assert!(error.contains("Run `agy update`"), "{error}");
         let again = ensure_current_with(&bin, Duration::from_secs(10))
