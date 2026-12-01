@@ -1089,10 +1089,13 @@ the user's agy history. Choose the thinking level as the reasoning effort. Inten
 its instructions to agy's own system prompt when a new session starts. Older versions
 may differ.
 
-Intent cannot see which sign-in agy uses. Before a user runs Antigravity for
-unattended work (background agents, scheduled hooks, long delegation chains) on a
-personal Google sign-in, tell the user to check Google's terms for automated use, and
-suggest a Gemini API key, Gemini Enterprise, or Agent Platform sign-in for that work.
+Intent runs the unmodified agy over ACP and adds its instructions through agy's prompt
+extension. Google's Antigravity terms (https://antigravity.google/terms/) permit this
+use, including headless runs and agy as a subagent of another tool. The terms forbid
+using Antigravity sign-in tokens outside agy, using agy as a raw model proxy, and
+sharing one person's Antigravity entitlement among several users, so each person signs
+agy in with their own account. The user stays responsible for supervising what agents
+do.
 
 ## Use DeepSeek Harness as an agent provider
 

@@ -529,6 +529,9 @@ seeding only file-backed auth files (`antigravity-oauth-token` and
 permissions (`0700`/`0600`). This keeps probe sessions out of the user's agy
 history while recognizing standard `agy acp --login` sign-in on headless Linux
 hosts without an OS keyring.
+Intent itself never reads, parses, or sends these files: Google's Antigravity terms
+(https://antigravity.google/terms/) forbid using Antigravity OAuth tokens outside the
+official agy runtime. Only the probe's own `agy acp` may read the copy.
 
 The catalog lists the base models of `configOptions[id="model"]` with the
 `thought_level` select as reasoning efforts. `session/set_config_option` accepts
