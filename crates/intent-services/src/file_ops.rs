@@ -1511,9 +1511,15 @@ mod tests {
         let root = r"C:\Users\me\Developer/anticheat";
         assert!(is_within(root, &node_resolve(root, "README.md")));
         assert!(is_within(root, &node_resolve(root, "src/main.rs")));
-        assert!(is_within(root, Path::new(r"c:\users\me\developer\anticheat")));
+        assert!(is_within(
+            root,
+            Path::new(r"c:\users\me\developer\anticheat")
+        ));
         assert!(!is_within(root, &node_resolve(root, "../other/x")));
-        assert!(!is_within(root, Path::new(r"C:\Users\me\Developer\anticheat-escape\x")));
+        assert!(!is_within(
+            root,
+            Path::new(r"C:\Users\me\Developer\anticheat-escape\x")
+        ));
     }
 
     #[cfg(unix)]
