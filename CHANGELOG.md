@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.333] - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(providers)* Fall back to the catalog default for a foreign default model ([#3962](https://github.com/intent-hq/intentd/pull/3962))
+
+
 ## [0.11.332] - 2026-12-01
 
 ### 🚀 Features
