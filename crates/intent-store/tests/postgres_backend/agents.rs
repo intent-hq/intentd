@@ -46,6 +46,53 @@ fn session(id: &str, tenant: &str, created_at: &str) -> AgentSession {
     }
 }
 
+parity_test!(
+    assistant_resolver_candidates_are_bounded_and_tenant_scoped,
+    |store, tenant| {
+        assert!(store.assistant_candidates(None).await.unwrap().is_empty());
+        for (id, parent, background, retired, metadata_identity) in [
+            ("assistant-a", false, false, false, false),
+            ("assistant-b", false, false, false, true),
+            ("assistant-child", true, false, false, false),
+            ("assistant-background", false, true, false, false),
+            ("assistant-retired", false, false, true, false),
+        ] {
+            let mut row = session(id, tenant, "2026-01-01T00:00:00Z");
+            row.specialist = (!metadata_identity).then(|| "chief-of-staff".into());
+            row.metadata = metadata_identity.then(|| json!({"specialist":"chief-of-staff"}));
+            row.parent_agent_id = parent.then(|| aid("assistant-a"));
+            row.is_background = background;
+            row.retired_at = retired.then(|| "2026-01-02T00:00:00Z".into());
+            store.insert_agent_session(&row).await.unwrap();
+        }
+        let mut candidates = store.assistant_candidates(None).await.unwrap();
+        candidates.sort();
+        assert_eq!(candidates, vec![aid("assistant-a"), aid("assistant-b")]);
+        for id in ["assistant-a", "assistant-b"] {
+            assert_eq!(
+                store.assistant_candidates(Some(&aid(id))).await.unwrap(),
+                vec![aid(id)]
+            );
+        }
+        for id in [
+            "assistant-child",
+            "assistant-background",
+            "assistant-retired",
+            "unknown",
+        ] {
+            assert!(store
+                .assistant_candidates(Some(&aid(id)))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let mut extra = session("assistant-c", tenant, "2026-01-01T00:00:00Z");
+        extra.specialist = Some("chief-of-staff".into());
+        store.insert_agent_session(&extra).await.unwrap();
+        assert_eq!(store.assistant_candidates(None).await.unwrap().len(), 2);
+    }
+);
+
 fn names<T: std::ops::Deref<Target = AgentSession>>(rows: &[T]) -> Vec<&str> {
     rows.iter().map(|s| s.id.as_str()).collect()
 }

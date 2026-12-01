@@ -110,6 +110,44 @@ async fn resolver_rejects_invalid_ids_and_other_people_without_leaking_threads()
 }
 
 #[tokio::test]
+async fn resolver_refuses_agent_rpc_surface_and_bound_service_callers() {
+    use intent_core::agent_rpc::AgentRpcSurface;
+
+    let srv = start(WsOptions::default()).await;
+    seed(&srv, "assistant-owner", "chief-of-staff", None).await;
+    let surface = intent_transport::agent_rpc::LoopbackAgentRpc::new(
+        &srv.api,
+        srv.bus.clone(),
+        None,
+        None,
+        intent_transport::RpcLimiter::unlimited(),
+        "test",
+    );
+    for selected in [None, Some(AgentId::from("assistant-owner"))] {
+        let params = selected
+            .as_ref()
+            .map_or_else(|| json!({}), |id| json!({"agentId":id}));
+        let refusal = surface
+            .call("assistant.resolve".into(), params)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, -32003);
+        assert_eq!(refusal.data.unwrap()["code"], "forbidden-to-agent");
+        let bound = intent_core::with_caller(
+            intent_core::Caller::Agent {
+                agent_id: AgentId::from("assistant-owner"),
+            },
+            srv.api.assistant_resolve(selected),
+        )
+        .await;
+        assert!(
+            matches!(bound, Err(intent_core::Error::Forbidden(_))),
+            "{bound:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn resolver_uses_persisted_identity_and_ignores_unavailable_scopes() {
     let srv = start(WsOptions::default()).await;
     for (id, background, retired, specialist, metadata) in [
