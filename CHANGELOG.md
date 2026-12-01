@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.334] - 2026-12-01
+
+### 🚀 Features
+
+- *(status)* Declared workDone flag and optional Developer tasks (harness 3.19) ([#3966](https://github.com/intent-hq/intentd/pull/3966))
+
+### 🐛 Bug Fixes
+
+- *(executor)* Report a timed-out model listing as not listed yet ([#3968](https://github.com/intent-hq/intentd/pull/3968))
+
+
 ## [0.11.333] - 2026-12-01
 
 ### 🐛 Bug Fixes
