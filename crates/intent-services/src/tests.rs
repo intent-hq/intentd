@@ -726,6 +726,7 @@ async fn worst_case_workspace_list_row() -> Workspace {
     row.label = Some("Customer escalations for later".to_string());
     row.auto_archive_disabled = true;
     row.plain_folder = true;
+    row.work_done = true;
     row.last_activity = Some(now_iso());
     row.tags = vec!["frontend".to_string(), "regression".to_string()];
     row.path = Some(format!(

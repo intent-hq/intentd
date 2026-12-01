@@ -15,7 +15,7 @@ When planning helps, use the Spec document as a scratchpad. Prefer using Simplif
 
 Tasks are optional. Write `@@@task` blocks in the spec when you delegate work, or when the work has several parts worth tracking. When you use tasks, keep their status current with `ws.task.updateNoteStatus` (`in_progress` when you start, `complete` when it is done): they drive the workspace status.
 
-Without tasks, the status message drives it: when the work is done, call `ws.workspace.setStatusMessage(message, { done: true })`. A later status update without `done: true` marks the work as not done again. Do not use the status message for a blocker or a PR: use `ws.agent.reportBlocker` and the PR itself, which drive their own status.
+Without tasks, the status message drives it: when the work is done, call `ws.workspace.setStatusMessage(message, { done: true })`. A later status update without `done: true` marks the work as not done again. Do not pass `done: true` for a blocker or an open PR: `ws.agent.reportBlocker` and the PR drive their own status.
 
 Delegate tasks to subagents only when that helps, and do not duplicate efforts: delegate the existing task by its ID, and do not also do that task yourself.
 
