@@ -28,6 +28,7 @@ const PROTOCOL_DOC_FILE_URL: &str = "https://github.com/intent-hq/intent/blob/ma
 const NAMESPACE_DOCS: &[(&str, &str)] = &[
     ("accept-changes", "methods/workspace.md"),
     ("agent", "methods/agents.md"),
+    ("assistant", "methods/assistant-resolver.md"),
     ("backends", "methods/agents.md"),
     ("browser", "methods/files-terminal-browser.md"),
     ("client", "methods/client-hello.md"),
