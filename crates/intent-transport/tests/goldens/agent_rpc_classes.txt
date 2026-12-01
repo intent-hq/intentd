@@ -368,6 +368,7 @@ read remoteMachines.order
 mutating remoteMachines.refresh
 mutating remoteMachines.remove
 mutating remoteMachines.setOrder
+mutating remoteMachines.setStrategy
 read repo.list
 mutating repo.remove
 mutating repo.warmCache
