@@ -2303,7 +2303,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "fal.ai dictation model",
             "Transcription model used by fal.ai",
             "voice",
-            &[intent_voice::providers::fal::SCRIBE_V2, intent_voice::providers::fal::COHERE_TRANSCRIBE],
+            intent_voice::providers::fal::MODELS,
             intent_voice::providers::fal::SCRIBE_V2,
         ),
         number(
