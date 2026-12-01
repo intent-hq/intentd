@@ -1197,6 +1197,24 @@ fn default_model_belongs_to_provider(
     let Some(effective_provider) = effective_provider else {
         return false;
     };
+    // `"default"` is the provider-local CLI-default sentinel, not an ownership
+    // claim; it belongs to every provider.
+    if model.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    // DSH's model select values are opaque `[provider, model]` JSON pairs, so a
+    // bare model id a warm DSH catalog lacks is never a DSH model — a stale
+    // claude-code "sonnet" default must not leak through once the default
+    // provider is dsh (intent-hq/intent#10394). Every other provider keeps the
+    // asymmetric cross-provider rule.
+    if effective_provider == intent_providers::dsh::PROVIDER_ID
+        && services
+            .cached_models()
+            .cached_catalog_claims(effective_provider, model)
+            == Some(false)
+    {
+        return false;
+    }
     ensure_bare_model_matches_provider(
         "agent.create",
         &services.cached_models(),

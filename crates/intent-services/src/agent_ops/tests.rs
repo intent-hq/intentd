@@ -9969,6 +9969,61 @@ async fn create_accepts_bare_dynamic_model_without_disproof() {
     .expect("version-key-mismatched entries are not ownership evidence");
 }
 
+/// A stale foreign default ("sonnet") against a warm dsh catalog falls through
+/// to dsh's `isDefault` row, while a valid non-exact claude-code preference
+/// ("opusplan") is retained under the asymmetric rule (intent-hq/intent#10394).
+#[tokio::test]
+async fn default_model_resolution_uses_provider_preferences() {
+    let (_t, svc, _ws) = setup().await;
+    let now = crate::model_catalog::ModelCatalogCache::now_ms();
+    let key = |provider: &str| {
+        (crate::model_catalog::source_for(provider)
+            .unwrap()
+            .version_key)()
+    };
+    svc.models_catalog.test_store(
+        "claude-code",
+        &key("claude-code"),
+        vec![
+            json!({ "id": "opus[1m]", "name": "Opus", "provider": "claude-code" }),
+            json!({ "id": "sonnet", "name": "Sonnet", "provider": "claude-code" }),
+        ],
+        now,
+    );
+    svc.models_catalog.test_store(
+        "dsh",
+        &key("dsh"),
+        vec![json!({
+            "id": r#"["deepseek-official","deepseek-v4-flash"]"#,
+            "name": "deepseek-v4-flash",
+            "provider": "dsh",
+            "isDefault": true
+        })],
+        now,
+    );
+    let apply = |provider: &str, model: &str| {
+        svc.settings_registry()
+            .expect("registry")
+            .apply(&[
+                ("model.defaultProvider".into(), json!(provider)),
+                ("model.default".into(), json!(model)),
+            ])
+            .expect("apply default");
+    };
+    // A valid non-exact claude preference is retained, not declared foreign.
+    apply("claude-code", "opusplan");
+    assert_eq!(
+        crate::agent_ops::resolve_agent_default_model(&svc, None, None, None).as_deref(),
+        Some("opusplan"),
+    );
+    // A stale claude default against dsh falls through to dsh's catalog default.
+    apply("dsh", "sonnet");
+    assert_eq!(
+        crate::agent_ops::resolve_agent_default_model(&svc, None, None, None).as_deref(),
+        Some(r#"["deepseek-official","deepseek-v4-flash"]"#),
+    );
+}
+
 /// `agent.setModel` applies the cached-catalog evidence too (monorepo#607):
 /// a bare dynamic-only model owned by another provider's cached catalog is
 /// rejected against the session's effective provider when that provider's
