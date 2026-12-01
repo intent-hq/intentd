@@ -449,6 +449,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         ("remoteMachines.refresh", json!({ "machineId": "m-1" })),
         ("remoteMachines.remove", json!({ "machineId": "m-1" })),
         ("remoteMachines.setOrder", json!({ "order": [] })),
+        (
+            "remoteMachines.setStrategy",
+            json!({ "strategy": "leastBusy" }),
+        ),
         ("repo.list", json!({})),
         ("repo.remove", json!({ "path": dir })),
         (
