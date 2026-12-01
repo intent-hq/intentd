@@ -27614,6 +27614,82 @@ async fn subscribe_child_to_notes(svc: &Services, ws: &WorkspaceId, child: &Agen
         .0
 }
 
+/// intentd#3942: every caller asks the one shared probe, so an idle agent
+/// holding a hook, a PR monitor, an event subscription and an outgoing watch
+/// is reported waiting on each of them by exactly the caller policies that
+/// count that kind. A completion report settles only the external waits, and
+/// only for the policies that honour it.
+#[tokio::test]
+async fn waiting_reasons_report_each_live_wait_per_caller_policy() {
+    use crate::waiting_reasons::{WaitPolicy, WaitingKind, WaitingProbe};
+
+    let (_t, svc, ws) = setup().await;
+    let svc = FakeRuntime::install(svc);
+    let agent = create_agent(&svc, &ws, "Waiter").await;
+    let target = create_agent(&svc, &ws, "Target").await;
+    seed_active_hook(&svc, &ws, &agent, "poll").await;
+    seed_active_pr_monitor(&svc, &ws, &agent, 7).await;
+    subscribe_child_to_notes(&svc, &ws, &agent).await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        agent.clone(),
+        "Waiter".into(),
+        target.clone(),
+        None,
+    )
+    .expect("register outgoing watch");
+    let session = svc
+        .store()
+        .get_agent_session_summary(&agent)
+        .await
+        .expect("session");
+    // The group record reads hooks from the idle emit's stamp.
+    let idle_data = json!({ "waitingOnHooks": [{ "hookId": "h", "name": "poll" }] });
+
+    let live = [
+        WaitingKind::Hooks,
+        WaitingKind::PrMonitors,
+        WaitingKind::EventSubscriptions,
+        WaitingKind::OutgoingWatches,
+    ];
+    for &policy in WaitPolicy::ALL {
+        let probe = WaitingProbe::session(&session).idle_event_data(&idle_data);
+        let reasons = svc.agent_waiting_reasons(probe, policy).await;
+        for &kind in WaitingKind::ALL {
+            assert_eq!(
+                reasons.has(kind),
+                policy.counts(kind) && live.contains(&kind),
+                "{policy:?} reports {kind:?} wrongly: {reasons:?}"
+            );
+        }
+
+        let reported = WaitingProbe::session(&session)
+            .idle_event_data(&idle_data)
+            .completion_reported(true);
+        let reasons = svc.agent_waiting_reasons(reported, policy).await;
+        for &kind in WaitingKind::ALL {
+            let settled_by_report = policy.report_settles(kind);
+            assert_eq!(
+                reasons.has(kind),
+                policy.counts(kind) && live.contains(&kind) && !settled_by_report,
+                "{policy:?} with a report reports {kind:?} wrongly: {reasons:?}"
+            );
+        }
+    }
+    let delivery = svc
+        .agent_waiting_reasons(
+            WaitingProbe::session(&session).completion_reported(true),
+            WaitPolicy::CompletionDelivery,
+        )
+        .await;
+    assert_eq!(
+        delivery.kinds(),
+        [WaitingKind::OutgoingWatches],
+        "a report settles external waits, never the wait on other agents"
+    );
+}
+
 /// A child that idles while it holds a live event subscription has not
 /// completed: it runs again when a matching event arrives. Its watcher gets
 /// ONE advisory naming the subscription and the watch stays armed; the next

@@ -171,6 +171,7 @@ const WAKE_OR_CREATE_SOURCE: &str = "wake_or_create_task_agent";
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::waiting_reasons::{WaitPolicy, WaitingProbe};
 use crate::Services;
 
 /// Row scope selecting which sessions an `agent.list` read serves (§5.5).
@@ -15854,24 +15855,13 @@ impl Services {
             return Ok(());
         }
         let target_id = &target_session.id;
-        match self
-            .agent_has_non_monitor_waiting_reason(target_session)
+        if self
+            .agent_waiting_reasons(
+                WaitingProbe::session(target_session),
+                WaitPolicy::IdleTargetWatch,
+            )
             .await
-        {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(
-                    "idle-target watch guard: waiting-reason probe failed for {}: {e}",
-                    target_id.0
-                );
-                return Ok(());
-            }
-        }
-        if !self
-            .active_pr_monitors_for_agent(target_id)
-            .await
-            .is_empty()
+            .is_waiting()
         {
             return Ok(());
         }
@@ -15886,55 +15876,20 @@ impl Services {
         )))
     }
 
-    /// Every waiting reason [`Services::check_idle_target_watchable`] counts
-    /// EXCEPT active PR monitors: a ready-to-send queue entry, a busy
-    /// worker, an unresolved attention request, live outgoing completion
-    /// watches, live event subscriptions, pending structured questions, an
-    /// interrupted row, or active hooks. Shared with the PR-monitor
-    /// parent-takeover predicate (`pr_monitor.rs`), whose "the child has
-    /// nothing left to do but hold the monitor" test is exactly this set
-    /// being empty. The interrupted-row and hook probe failures are
-    /// propagated so each caller picks its own fail-open/fail-closed policy;
-    /// the pending-question probe keeps the convenience API's fail-open
-    /// `0`, so a fail-closed caller pre-checks with
-    /// [`Services::try_pending_question_count`].
+    /// Whether the PR-monitor parent takeover (`pr_monitor.rs`) finds the
+    /// child holding anything besides the PR monitor being taken over — the
+    /// [`WaitPolicy::PrMonitorTakeover`] set. A failed store probe counts as
+    /// waiting, so the takeover refuses on uncertainty.
     pub(crate) async fn agent_has_non_monitor_waiting_reason(
         &self,
         session: &AgentSession,
-    ) -> Result<bool> {
-        let agent_id = &session.id;
-        if self
-            .store
-            .script_monitor_pending_for_agent(agent_id)
-            .await?
-        {
-            return Ok(true);
-        }
-        if !self
-            .ports
-            .runtime()
-            .active_script_monitors_for_agent(self, agent_id)
-            .await
-            .is_empty()
-        {
-            return Ok(true);
-        }
-        if self.has_ready_to_send(agent_id)
-            || self.agent_is_busy(agent_id.clone())
-            || session.attention_request_kind.is_some()
-            || self.agent_is_waiting_on_agents(agent_id)
-            || !self.list_event_subscriptions_for_agent(agent_id).is_empty()
-            || self.pending_question_count(agent_id).await > 0
-            || self
-                .secret_vault
-                .has_pending(&session.workspace_id, agent_id)
-        {
-            return Ok(true);
-        }
-        if self.store.get_interrupted_agent(agent_id).await?.is_some() {
-            return Ok(true);
-        }
-        Ok(self.store.count_active_hooks_by_agent(agent_id).await? > 0)
+    ) -> bool {
+        self.agent_waiting_reasons(
+            WaitingProbe::session(session),
+            WaitPolicy::PrMonitorTakeover,
+        )
+        .await
+        .is_waiting()
     }
 
     /// The registration-time mutual-wait guard: rejects an explicit watch

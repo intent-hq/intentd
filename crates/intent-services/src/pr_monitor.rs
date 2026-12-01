@@ -3463,10 +3463,8 @@ impl Services {
     /// questions, live watches/subscriptions, or active hooks keeps its
     /// monitor. Every store probe fails CLOSED (not settled → the ordinary
     /// refusal): a takeover is a re-parenting write on a live agent's row,
-    /// so uncertainty must never adopt — including the pending-question
-    /// read, which the shared helper's convenience API collapses to "none
-    /// pending" and is therefore probed here first in its propagating form
-    /// ([`Services::try_pending_question_count`]). Registration evaluates
+    /// so uncertainty must never adopt — the shared probe counts a failed
+    /// read (the pending-question read included) as waiting. Registration evaluates
     /// it twice: at the pre-fetch precheck (so a still-working child's
     /// refusal costs no forge request) and again immediately before the
     /// adoption write, since none of those waiting reasons touch the
@@ -3498,29 +3496,7 @@ impl Services {
         if !matches!(child.status, AgentStatus::RuntimeIdle) {
             return false;
         }
-        match self.try_pending_question_count(&child.id).await {
-            Ok(0) => {}
-            Ok(_) => return false,
-            Err(e) => {
-                tracing::warn!(
-                    agent = %child.id.0,
-                    error = %e,
-                    "pr monitor takeover: pending-question probe failed; refusing"
-                );
-                return false;
-            }
-        }
-        match self.agent_has_non_monitor_waiting_reason(child).await {
-            Ok(waiting) => !waiting,
-            Err(e) => {
-                tracing::warn!(
-                    agent = %child.id.0,
-                    error = %e,
-                    "pr monitor takeover: waiting-reason probe failed; refusing"
-                );
-                false
-            }
-        }
+        !self.agent_has_non_monitor_waiting_reason(child).await
     }
 
     /// Adopt an ORPHANED monitor for `agent_id` (intent-hq/intent#5079): the
