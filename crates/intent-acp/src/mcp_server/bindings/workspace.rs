@@ -27,8 +27,11 @@ pub(crate) const PRELUDE: &str = r"
         details: () => host({ method: 'workspace.details' }),
         setTitle: (title, opts) =>
             host({ method: 'workspace.setTitle', args: { ...(opts || {}), title } }),
-        setStatusMessage: (statusMessage) =>
-            host({ method: 'workspace.setStatusMessage', args: { statusMessage } }),
+        setStatusMessage: (statusMessage, opts) =>
+            host({
+                method: 'workspace.setStatusMessage',
+                args: { ...(opts || {}), statusMessage },
+            }),
         setStatusImage: (image) =>
             host({ method: 'workspace.setStatusImage', args: { image } }),
         setAgentName: (name) => host({ method: 'workspace.setAgentName', args: { name } }),
@@ -1022,8 +1025,13 @@ async fn set_status_message(
             "statusMessage must be {WORKSPACE_STATUS_MESSAGE_MAX_LENGTH} characters or fewer"
         ));
     }
+    // Every agent status update writes the declared `workDone` flag (§5.1):
+    // `true` only when it says `done: true`, so a later update that does not
+    // say done clears it.
+    let done = opt_strict_bool(args, "done")?.unwrap_or(false);
     let update = WorkspaceUpdate {
         status_message: Some(trimmed.clone()),
+        work_done: Some(done && !trimmed.is_empty()),
         ..Default::default()
     };
     let updated = api
@@ -1036,7 +1044,7 @@ async fn set_status_message(
     // an explicitly empty string and reintroduce the exact empty-vs-null
     // mismatch the services-side clear normalization is fixing.
     let out = updated.status_message.map_or(Value::Null, Value::String);
-    Ok(json!({ "ok": true, "statusMessage": out }))
+    Ok(json!({ "ok": true, "statusMessage": out, "workDone": updated.work_done }))
 }
 
 /// `ws.workspace.setStatusImage({ data, mimeType, originalName? } | null)`

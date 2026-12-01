@@ -398,6 +398,14 @@ pub struct Workspace {
     /// `skipWorktree`. Omitted (not `false`) on every other workspace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_folder: bool,
+    /// Declared "work is done" flag (§5.1 `Workspace.workDone`): stands in
+    /// for the all-tasks-complete `complete` rung of `displayStatus` while
+    /// the workspace has no counted tasks. Written by `workspace.update
+    /// { workDone }` and by every agent `setStatusMessage` (`true` only with
+    /// `done: true`); clearing `statusMessage` clears it. Omitted (not
+    /// `false`) while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_done: bool,
     /// Derived, read-only; never persisted (§9.9).
     pub activity: WorkspaceActivity,
     pub attention: WorkspaceAttention,
@@ -764,6 +772,7 @@ pub const WORKSPACE_LIST_ROW_KEYS: &[&str] = &[
     "label",
     "autoArchiveDisabled",
     "plainFolder",
+    "workDone",
     "activity",
     "attention",
     "createdAt",
@@ -1822,6 +1831,17 @@ pub struct WorkspaceUpdate {
         deserialize_with = "deserialize_present_field"
     )]
     pub auto_archive_disabled: Option<bool>,
+    /// Declared "work is done" flag (§5.1 `Workspace.workDone`): `true` /
+    /// `false` set it, missing leaves it untouched; an explicit `null` is a
+    /// deserialize error (`-32602`). A call that clears `statusMessage`
+    /// also clears it unless it sets `workDone: true`. Collaborator-editable
+    /// with the rest of the card metadata.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_field"
+    )]
+    pub work_done: Option<bool>,
     /// `Workspace.plainFolder` is create-only (§5.1 "Plain-folder
     /// workspaces"): any `plainFolder` key on an update fails
     /// deserialization (`-32602`, `error.data.code = "invalid-params"`), so
@@ -4223,7 +4243,7 @@ pub fn lift_from_principal_id(metadata: Option<&serde_json::Value>) -> Option<Pr
 /// doctrine text or feature defaults change materially; existing sessions keep their stamped version
 /// for life (no upgrade/migration path). Pre-feature rows backfill to "1.0"
 /// (migration 0096).
-pub const CURRENT_HARNESS_VERSION: &str = "3.18";
+pub const CURRENT_HARNESS_VERSION: &str = "3.19";
 
 /// A harness experiment while it is built: registered and admitted
 /// like a released one, but stamped only through the eval-only override
@@ -4268,7 +4288,7 @@ const fn version_is_newer(a: &str, b: &str) -> bool {
 /// malformed or unknown stamps are never admitted.
 pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.0", "3.1", "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12",
-    "3.13", "3.14", "3.15", "3.16", "3.17", "3.18",
+    "3.13", "3.14", "3.15", "3.16", "3.17", "3.18", "3.19",
 ];
 
 /// Harness versions that receive monitor-style repository guidance and the
@@ -4276,7 +4296,7 @@ pub const REPOSITORY_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
 /// of [`REPOSITORY_GUIDANCE_HARNESS_VERSIONS`] (checked at compile time).
 pub const REPOSITORY_MONITOR_GUIDANCE_HARNESS_VERSIONS: &[&str] = &[
     "3.2", "3.3", "3.4", "3.5", "3.6", "3.7", "3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14",
-    "3.15", "3.16", "3.17", "3.18",
+    "3.15", "3.16", "3.17", "3.18", "3.19",
 ];
 
 const fn const_str_eq(a: &str, b: &str) -> bool {

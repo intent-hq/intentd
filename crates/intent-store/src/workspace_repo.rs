@@ -29,7 +29,8 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "id, title, branch, base_ref, base_co
     repository_name, worktree_path, scope, skip_worktree, is_remote, default_model, pr_number, \
     pr_url, pr_status, active_pull_request, pull_requests, context_links, archived, archived_at, \
     tags, created_at, updated_at, last_activity, token_usage, setup_script, checkout_mode, \
-    browser_client_id, last_content_activity, retired_at, label, auto_archive_disabled, plain_folder";
+    browser_client_id, last_content_activity, retired_at, label, auto_archive_disabled, plain_folder, \
+    work_done";
 
 // Shared with deletion query-cost regressions so they exercise the exact
 // production statements, including their candidate-selection work.
@@ -1070,7 +1071,7 @@ impl crate::SqliteStore {
         }
         let sql = format!(
             "INSERT INTO workspace ({WORKSPACE_COLUMNS}, auto_commit_enabled) VALUES \
-             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         );
         let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&ws.id.0)
@@ -1112,6 +1113,7 @@ impl crate::SqliteStore {
             .bind(&ws.label)
             .bind(i64::from(ws.auto_archive_disabled))
             .bind(i64::from(ws.plain_folder))
+            .bind(i64::from(ws.work_done))
             .bind(auto_commit.map(i64::from));
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Workspace(ws.id.clone())])?;
         if let Some(admission) = admission {
@@ -1180,7 +1182,7 @@ impl crate::SqliteStore {
              last_activity=CASE WHEN julianday(?) IS NOT NULL \
                AND (last_activity IS NULL OR julianday(last_activity) IS NULL \
                OR julianday(last_activity) < julianday(?)) THEN ? ELSE last_activity END, \
-             token_usage=?, setup_script=?, checkout_mode=? WHERE id=? RETURNING branch",
+             token_usage=?, setup_script=?, checkout_mode=?, work_done=? WHERE id=? RETURNING branch",
         )
         .bind(&ws.title)
         .bind(branch)
@@ -1216,6 +1218,7 @@ impl crate::SqliteStore {
         .bind(token_usage_to_db(ws)?)
         .bind(setup_script_to_db(ws)?)
         .bind(checkout_mode_to_db(ws)?)
+        .bind(i64::from(ws.work_done))
         .bind(&ws.id.0)
         .fetch_optional(self.write_pool())
         .await
@@ -2613,6 +2616,7 @@ fn map_workspace_row(row: &SqliteRow) -> Result<Workspace> {
         label: col(row, "label")?,
         auto_archive_disabled: col::<i64>(row, "auto_archive_disabled")? != 0,
         plain_folder: col::<i64>(row, "plain_folder")? != 0,
+        work_done: col::<i64>(row, "work_done")? != 0,
         // The remaining fields are never persisted: `activity` is derived
         // (§9.9), the emit-only fields (card aggregates, `displayStatus`, the
         // wait/script/background flags, `diskUsage`,

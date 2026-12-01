@@ -138,7 +138,13 @@ pub(crate) fn search_owner() -> Result<Option<String>> {
 /// owner-only. `changes` is the serialised (camelCase) `WorkspaceUpdate`
 /// delta, so a field is "touched" iff its key is present.
 pub(crate) fn collaborator_editable_update(changes: &Value) -> bool {
-    const EDITABLE: [&str; 4] = ["title", "tags", "statusMessage", "statusImageAssetId"];
+    const EDITABLE: [&str; 5] = [
+        "title",
+        "tags",
+        "statusMessage",
+        "statusImageAssetId",
+        "workDone",
+    ];
     match changes.as_object() {
         Some(fields) => fields.keys().all(|k| EDITABLE.contains(&k.as_str())),
         None => false,

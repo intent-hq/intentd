@@ -446,7 +446,10 @@ impl Services {
             ws.pr_url.as_deref(),
             ws.pr_status,
             monitor_prs,
-            ws.task_stats.as_ref(),
+            ws.task_stats
+                .as_ref()
+                .map(|stats| derivation_task_stats(stats, ws.work_done))
+                .as_ref(),
         );
         self.last_display_statuses
             .seed(&ws.id, display_status, generation);
@@ -594,7 +597,7 @@ impl Services {
             ws.pr_url.as_deref(),
             ws.pr_status,
             monitor_prs,
-            Some(&task_stats),
+            Some(&derivation_task_stats(&task_stats, ws.work_done)),
         );
         let Some(transitioned) =
             self.last_display_statuses
@@ -1158,7 +1161,9 @@ pub(crate) struct MonitorPrSignals {
 /// 6. Latest PR (linked, else most recently updated entry of the same pool)
 ///    merged — or `prStatus == Merged`, or a COMPLETED monitor whose final
 ///    snapshot shows the PR merged — → `pr_merged`.
-/// 7. All tasks complete → `complete`; else `not_started`.
+/// 7. All tasks complete → `complete`; with no counted tasks the declared
+///    `workDone` flag stands in ([`derivation_task_stats`]); else
+///    `not_started`.
 /// 8. Without a running agent, a task-stage rollup (`in_progress` /
 ///    `not_started` from steps 5/7) demotes to `idle`; the PR stages and
 ///    `complete` pass through unchanged.
@@ -1210,6 +1215,27 @@ fn compute_display_status(
             WorkspaceDisplayStatus::Idle
         }
         other => other,
+    }
+}
+
+/// The task rollup the [`compute_display_status`] rungs read: the counted
+/// tasks when there are any, else the declared `workDone` flag (§5.1
+/// `Workspace.workDone`) as one completed unit. A completed unit can only
+/// reach step 7 (`complete`): it never opens step 5, so it never hides
+/// `pr_merged`, and every rung above step 5 still wins. Never served — the
+/// wire `taskStats` stays the counted tasks.
+pub(crate) fn derivation_task_stats(
+    task_stats: &WorkspaceTaskStats,
+    work_done: bool,
+) -> WorkspaceTaskStats {
+    if task_stats.total == 0 && work_done {
+        WorkspaceTaskStats {
+            total: 1,
+            completed: 1,
+            in_progress: 0,
+        }
+    } else {
+        task_stats.clone()
     }
 }
 
@@ -1847,6 +1873,111 @@ mod display_status {
             completed,
             in_progress,
         }
+    }
+
+    /// The derivation's task input with the declared `workDone` flag folded
+    /// in (§5.1 `Workspace.workDone`).
+    fn declared(task_stats: &WorkspaceTaskStats, work_done: bool) -> WorkspaceTaskStats {
+        super::derivation_task_stats(task_stats, work_done)
+    }
+
+    #[test]
+    fn work_done_without_tasks_is_complete() {
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(0, 0, 0), true))
+            ),
+            WorkspaceDisplayStatus::Complete
+        );
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(0, 0, 0), false))
+            ),
+            WorkspaceDisplayStatus::Idle
+        );
+    }
+
+    #[test]
+    fn tasks_win_over_work_done() {
+        // Open tasks keep the rollup off `complete` whatever the flag says.
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(3, 1, 1), true))
+            ),
+            WorkspaceDisplayStatus::Idle
+        );
+        // All tasks done reads complete even with the flag off.
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                None,
+                &[],
+                None,
+                Some(&declared(&stats(2, 2, 0), false))
+            ),
+            WorkspaceDisplayStatus::Complete
+        );
+    }
+
+    #[test]
+    fn work_done_never_outranks_pr_attention_or_agent_rungs() {
+        let done = declared(&stats(0, 0, 0), true);
+        let open = pr(PullRequestStatus::Open, "2026-01-02T00:00:00Z");
+        let merged = pr(PullRequestStatus::Merged, "2026-01-02T00:00:00Z");
+        assert_eq!(
+            compute_display_status(sig(false), false, Some(&open), &[], None, Some(&done)),
+            WorkspaceDisplayStatus::PrOpen
+        );
+        assert_eq!(
+            compute_display_status(sig(false), false, Some(&merged), &[], None, Some(&done)),
+            WorkspaceDisplayStatus::PrMerged
+        );
+        assert_eq!(
+            compute_display_status(sig(false), true, None, &[], None, Some(&done)),
+            WorkspaceDisplayStatus::InProgress
+        );
+        assert_eq!(
+            compute_display_status(sig(true), false, None, &[], None, Some(&done)),
+            WorkspaceDisplayStatus::NeedsAttention
+        );
+        assert_eq!(
+            compute_display_status(blocked(), false, None, &[], None, Some(&done)),
+            WorkspaceDisplayStatus::Blocked
+        );
+    }
+
+    #[test]
+    fn work_done_off_never_hides_a_merged_pr() {
+        // Unlike open tasks, a status update that does not say done leaves a
+        // merged PR reading merged.
+        let merged = pr(PullRequestStatus::Merged, "2026-01-02T00:00:00Z");
+        assert_eq!(
+            compute_display_status(
+                sig(false),
+                false,
+                Some(&merged),
+                &[],
+                None,
+                Some(&declared(&stats(0, 0, 0), false))
+            ),
+            WorkspaceDisplayStatus::PrMerged
+        );
     }
 
     #[test]
