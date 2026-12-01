@@ -547,9 +547,10 @@ shared quick action model or effort: Intent copies one saved by an older version
 each action at startup.
 
 **Built-in coding specialists.** Developer implements directly, plans as needed,
-and delegates focused work to general agents. It writes each unit of work as a task in
-the **Spec** note, also when it does the work itself, and keeps those tasks' status
-current (older versions may write tasks only for delegated work). Lead, Coordinator, Implementor, and
+and delegates focused work to general agents. Tasks in the **Spec** note are optional:
+it writes them for delegated or multi-part work and keeps their status current. Without
+tasks, it marks finished work done when it updates the workspace status message (older
+versions may write a task for every unit of work). Lead, Coordinator, Implementor, and
 Verifier are no longer built-in choices for new sessions. Developer defers verification
 until work is complete, minimizes runs, and prefers end-to-end tests with repeatable
 artifacts for complex features. For isolated testing, it identifies failure modes first.
@@ -1886,7 +1887,7 @@ the cache is gone, create a new workspace instead.
 
 ## Home workspace status icons
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{HomeWorkspaceStatus.svelte,home-attention.ts,home-model.ts}; src/lib/components/workspace/utils/workspace-status-presentation.ts; messages/en.json. Backend source: packages/intentd/crates/intent-services/src/workspace_status.rs (workspace_is_waiting). -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{HomeWorkspaceStatus.svelte,home-attention.ts,home-model.ts}; src/lib/components/workspace/utils/workspace-status-presentation.ts; messages/en.json. Backend source: packages/intentd/crates/intent-services/src/workspace_status.rs (workspace_is_waiting, derivation_task_stats). -->
 
 In **Home → Workspaces**, the status icon in list and board views describes the
 workspace's current status. Hover over it for an explanation:
@@ -1898,6 +1899,11 @@ workspace's current status. Hover over it for an explanation:
 Colors follow the current theme: Open uses its informational color and Mergeable
 its success color; Queued uses a blue that stays distinct from merged purple. Use
 the label and tooltip to identify the state.
+
+A green check (**Complete**) means the work is done: every task in the **Spec** is
+complete or, in a workspace without tasks, an agent marked the work done in its last
+status update. A later status update that does not say done removes it. Tasks win when
+the spec has any, and an open or merged pull request shows its PR icon instead.
 
 Questions, review requests, failures, and blockers can take precedence over PR
 icons. **PR Mergeable** does not grant permission to merge: agents still need the

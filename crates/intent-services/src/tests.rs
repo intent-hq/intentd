@@ -28,6 +28,7 @@ mod skill_list;
 mod task_list_latency;
 mod task_push;
 mod workspace_auto_archive_disabled;
+mod workspace_work_done;
 // Budgets are debug-profile future sizes measured on x86_64 Linux (CI).
 #[cfg(all(debug_assertions, target_os = "linux", target_arch = "x86_64"))]
 mod workspace_create_future_size;
@@ -725,6 +726,7 @@ async fn worst_case_workspace_list_row() -> Workspace {
     row.label = Some("Customer escalations for later".to_string());
     row.auto_archive_disabled = true;
     row.plain_folder = true;
+    row.work_done = true;
     row.last_activity = Some(now_iso());
     row.tags = vec!["frontend".to_string(), "regression".to_string()];
     row.path = Some(format!(

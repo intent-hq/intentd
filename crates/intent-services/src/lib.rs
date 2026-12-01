@@ -25804,6 +25804,11 @@ impl WorkspaceApi for Services {
         if let Some(raw) = normalised.status_message.as_deref() {
             if raw.trim().is_empty() {
                 normalised.status_message = Some(String::new());
+                // A cleared status message also clears the declared
+                // `workDone` flag (§5.1), unless this call sets it.
+                if normalised.work_done != Some(true) {
+                    normalised.work_done = Some(false);
+                }
             }
         }
         // A whitespace/empty `statusImageAssetId` persists as a clear (the
@@ -25865,6 +25870,7 @@ impl WorkspaceApi for Services {
                 || update.active_pull_request.is_some()
                 || update.pull_requests.is_some();
             let attention_changed = update.attention.is_some();
+            let work_done_update = normalised.work_done;
             let repository_path_changed = update.repository_path.is_some();
             let mut ws = if id.is_chief() {
                 chief_workspace()
@@ -25921,6 +25927,10 @@ impl WorkspaceApi for Services {
             // Auto-archive opt-out (§5.1): missing leaves it untouched.
             if let Some(v) = update.auto_archive_disabled {
                 ws.auto_archive_disabled = v;
+            }
+            let work_done_changed = work_done_update.is_some_and(|v| v != ws.work_done);
+            if let Some(v) = work_done_update {
+                ws.work_done = v;
             }
             if let Some(v) = update.branch {
                 ws.branch = v;
@@ -26078,7 +26088,7 @@ impl WorkspaceApi for Services {
             // recompute-and-compare after the persist so the transition
             // emits (§6.5). Chief is skipped — virtual, never listed,
             // nothing derives.
-            if !ws.id.is_chief() && (pr_fields_changed || attention_changed) {
+            if !ws.id.is_chief() && (pr_fields_changed || attention_changed || work_done_changed) {
                 this.maybe_emit_display_status_changed(&ws.id).await;
             }
             this.attach_workspace_membership(&mut ws).await;

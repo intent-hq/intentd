@@ -920,6 +920,7 @@ pub const EVENT_DISCRIMINATORS: &[EventDiscriminator] = &[
             "statusMessage",
             "tags",
             "title",
+            "workDone",
             "worktreePath",
         ],
         absent: None,

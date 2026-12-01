@@ -192,6 +192,9 @@ impl WorkspaceApi for FakeApi {
             if let Some(sm) = override_sm {
                 w.status_message = sm;
             }
+            if let Some(done) = update.work_done {
+                w.work_done = done;
+            }
             Ok(w)
         })
     }
@@ -811,6 +814,56 @@ async fn workspace_set_status_message_clears_on_empty() {
     let after = call(&srv, "return await ws.workspace.details();").await;
     let d = body(&after);
     assert_eq!(d["statusMessage"], Value::Null);
+}
+
+#[tokio::test]
+async fn workspace_set_status_message_writes_work_done() {
+    // Each agent status update writes the declared `workDone` flag: `true`
+    // only with `done: true`, `false` otherwise, so a later update that does
+    // not say done clears it (§5.1 `Workspace.workDone`).
+    let (srv, api) = server();
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('Audit is done.', { done: true });",
+    )
+    .await;
+    let v = body(&resp);
+    assert_eq!(v["workDone"], json!(true));
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('Fixing a bug.');",
+    )
+    .await;
+    let v = body(&resp);
+    assert_eq!(v["workDone"], json!(false));
+    let calls = api.update_calls.lock().unwrap();
+    assert_eq!(calls[0].work_done, Some(true));
+    assert_eq!(calls[1].work_done, Some(false));
+}
+
+#[tokio::test]
+async fn workspace_set_status_message_done_needs_a_message() {
+    let (srv, api) = server();
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('', { done: true });",
+    )
+    .await;
+    assert_eq!(body(&resp)["workDone"], json!(false));
+    assert_eq!(api.update_calls.lock().unwrap()[0].work_done, Some(false));
+}
+
+#[tokio::test]
+async fn workspace_set_status_message_rejects_non_boolean_done() {
+    let (srv, api) = server();
+    let resp = call(
+        &srv,
+        "return await ws.workspace.setStatusMessage('Done.', { done: 'yes' });",
+    )
+    .await;
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(text(&resp).contains("`done` must be a boolean"));
+    assert!(api.update_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

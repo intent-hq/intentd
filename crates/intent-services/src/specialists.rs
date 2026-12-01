@@ -312,6 +312,23 @@ pub(crate) const EMBEDDED_BUNDLED_V3_18: &[(&str, &str)] = &[
     EMBEDDED_BUNDLED_V3_15[7],
 ];
 
+/// The v3.19 embedded specialist bundle: the v3.18 set with a Developer for
+/// which tasks are optional; without tasks it marks finished work with
+/// `setStatusMessage(message, { done: true })`.
+pub(crate) const EMBEDDED_BUNDLED_V3_19: &[(&str, &str)] = &[
+    EMBEDDED_BUNDLED_V3_18[0],
+    (
+        "developer",
+        include_str!("../resources/specialists/v3.19/developer.md"),
+    ),
+    EMBEDDED_BUNDLED_V3_18[2],
+    EMBEDDED_BUNDLED_V3_18[3],
+    EMBEDDED_BUNDLED_V3_18[4],
+    EMBEDDED_BUNDLED_V3_18[5],
+    EMBEDDED_BUNDLED_V3_18[6],
+    EMBEDDED_BUNDLED_V3_18[7],
+];
+
 /// The empty embedded floor used when [`REPLACEMENT_DIR_ENV`] replaces the
 /// base tier: no shipped specialist survives the replacement.
 const EMPTY_BUNDLE: &[(&str, &str)] = &[];
@@ -2024,8 +2041,8 @@ impl SpecialistsService {
     }
 
     /// Apply plain-folder doctrine only to the shipped v3.8 prompts and the
-    /// v3.18 Developer. File overrides and older session-pinned bundles retain
-    /// their authored text.
+    /// v3.18 and v3.19 Developers. File overrides and older session-pinned
+    /// bundles retain their authored text.
     pub(crate) fn resolve_prompt_injection_in(
         &self,
         id: &str,
@@ -2037,6 +2054,7 @@ impl SpecialistsService {
             for (candidate, source) in EMBEDDED_BUNDLED_V3_8
                 .iter()
                 .chain(&EMBEDDED_BUNDLED_V3_18[1..2])
+                .chain(&EMBEDDED_BUNDLED_V3_19[1..2])
             {
                 if !matches!(*candidate, "developer" | "pr-reviewer") {
                     continue;

@@ -1802,6 +1802,8 @@ CREATE TABLE IF NOT EXISTS workspace (
     label text,
     auto_archive_disabled bigint NOT NULL DEFAULT 0,
     plain_folder bigint NOT NULL DEFAULT 0,
+    -- sqlite: 0208_workspace_work_done.sql
+    work_done bigint NOT NULL DEFAULT 0,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, id)
 );
