@@ -96,6 +96,8 @@ pub enum ModelWarningKind {
     CliMissing,
     /// A runtime the pinned adapter needs (Node.js with `npx`) is missing.
     PrerequisiteMissing,
+    /// The probe, or its wait for a free adapter slot, timed out.
+    Timeout,
 }
 
 impl ModelWarningKind {
@@ -105,6 +107,7 @@ impl ModelWarningKind {
         match self {
             Self::CliMissing => "cli-missing",
             Self::PrerequisiteMissing => "prerequisite-missing",
+            Self::Timeout => "timeout",
         }
     }
 }

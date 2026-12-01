@@ -995,7 +995,7 @@ models then appear. **Check again** is not offered for a cloud machine.
 When the backend uses a self-hosted relay (`server.tunnel.derpUrl`), its cloud machines
 use that relay too, from their next start or resume; if a machine cannot reach it, the
 start or resume fails and says so, and it never falls back to the default relay.
-Right after a machine joins a backend, or when listing a provider's models failed there,
+Right after a machine joins a backend, or when listing a provider's models timed out there,
 it may not have listed that provider's models yet (older versions may differ):
 that provider's tab says **<machine> hasn't listed these models yet**, and the refresh
 button in the picker header asks again (the machine also sends its list once ready).
