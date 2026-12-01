@@ -2092,6 +2092,15 @@ In test builds, page-load failures also show the same message and **Retry** dire
 in the preview. Test-build behavior pending its frontend release.
 If the page closed itself, its empty page shows the message and **Retry** directly.
 
+## View images in desktop browser popups
+
+<!-- Sources: packages/cloudlands-fe/src/main/webview-security.ts; packages/cloudlands-fe/src/features/browser/main/popup-image-preview.ts. -->
+
+When the workspace browser opens a direct image link in a separate window, the
+image starts centered at its original size or shrinks to fit the window. Pinch
+on your trackpad to zoom in or back out to the starting view. Older versions may
+differ.
+
 ## Darken websites in the desktop workspace browser
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/browser/main/website-dark-mode.ts; src/main/browser-website-dark-mode.ts; src/main/native-menu-model.ts; messages/en.json. -->
