@@ -10,6 +10,11 @@
 use super::orchestrator::orchestrator_config;
 use super::*;
 
+/// One step's budget, below the test's own limit so a stuck step reports.
+fn step_wait() -> Duration {
+    common::test_timeout(Duration::from_secs(40))
+}
+
 /// Create an agent, retrying while a machine's first report is not in yet
 /// (its refusal is retryable until then).
 async fn create_until_placed(
@@ -19,7 +24,7 @@ async fn create_until_placed(
     placement: Option<Value>,
     first_id: i64,
 ) -> Value {
-    let deadline = tokio::time::Instant::now() + wait();
+    let deadline = tokio::time::Instant::now() + step_wait();
     let mut id = first_id;
     loop {
         id += 1;
@@ -46,7 +51,7 @@ async fn create_until_placed(
 /// `load.runningAgents` as `want` (`(nodeId, count)` pairs).
 async fn loads_become(rpc_ws: &mut common::TlsWs, id: &mut i64, want: &[(&str, u64)]) {
     let mut last = Value::Null;
-    let reached = timeout(wait(), async {
+    let reached = timeout(step_wait(), async {
         loop {
             *id += 1;
             last = ok(rpc_ws, *id, "remoteMachines.models", json!({})).await;
@@ -67,12 +72,13 @@ async fn loads_become(rpc_ws: &mut common::TlsWs, id: &mut i64, want: &[(&str, u
     assert!(reached.is_ok(), "loads never became {want:?}: {last}");
 }
 
-/// The `strategy` of the next `remoteMachine:changed { order }`.
-async fn strategy_event(events: &mut common::TlsWs) -> Value {
+/// Wait for a `remoteMachine:changed { order }` carrying `want` as its
+/// `strategy`, skipping older list events.
+async fn strategy_event(events: &mut common::TlsWs, want: &str) {
     loop {
         let changed = event(events, "remoteMachine:changed").await;
-        if changed["data"].get("order").is_some() {
-            return changed["data"]["strategy"].clone();
+        if changed["data"].get("order").is_some() && changed["data"]["strategy"] == want {
+            return;
         }
     }
 }
@@ -167,6 +173,26 @@ async fn least_busy_places_unplaced_agents_on_the_machine_with_free_slots() {
     )
     .await;
     assert_eq!(on_a["nodeId"], a_id.as_str(), "{on_a}");
+    // The agent's process starts with its first turn: only then does A
+    // count it.
+    let mut agent_events = connect(port, cfg.clone()).await;
+    ok(
+        &mut agent_events,
+        60,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    let on_a_id = on_a["id"].as_str().unwrap().to_owned();
+    let reply = turn(
+        &mut rpc_ws,
+        &mut agent_events,
+        (&ws_id, &on_a_id),
+        "hello",
+        61,
+    )
+    .await;
+    assert!(reply.contains("echo:"), "{reply}");
     let mut id = 100;
     loads_become(&mut rpc_ws, &mut id, &[(&a_id, 1), (&b_id, 0)]).await;
 
@@ -196,7 +222,7 @@ async fn least_busy_places_unplaced_agents_on_the_machine_with_free_slots() {
         a_id.as_str(),
         "the order stays: {set}"
     );
-    assert_eq!(strategy_event(&mut events).await, "leastBusy");
+    strategy_event(&mut events, "leastBusy").await;
     let order = ok(&mut rpc_ws, 302, "remoteMachines.order", json!({})).await;
     assert_eq!(order["strategy"], "leastBusy", "{order}");
 
@@ -222,7 +248,7 @@ async fn least_busy_places_unplaced_agents_on_the_machine_with_free_slots() {
         json!({ "strategy": "order" }),
     )
     .await;
-    assert_eq!(strategy_event(&mut events).await, "order");
+    strategy_event(&mut events, "order").await;
     let again = create_until_placed(&mut rpc_ws, &ws_id, "Again", None, 700).await;
     assert_eq!(again["nodeId"], a_id.as_str(), "{again}");
 }
