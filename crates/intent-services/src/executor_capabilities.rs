@@ -92,6 +92,35 @@ pub(crate) fn model_ids(response: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The models, labels and `modelsStale` a report sends from a `models.list`
+/// response. A provider that lists its models (`has_discovery`) but answered
+/// with the empty static fallback failed to list them: that list is not final,
+/// so it is sent stale and the backend shows it as not listed yet instead of
+/// dropping the provider.
+pub(crate) fn reported_models(
+    has_discovery: bool,
+    response: &Value,
+) -> (
+    Vec<String>,
+    std::collections::BTreeMap<String, String>,
+    bool,
+) {
+    let models = model_ids(response);
+    let failed = has_discovery
+        && models.is_empty()
+        && response.get("source").and_then(Value::as_str) == Some("static");
+    let stale = failed || response.get("stale").and_then(Value::as_bool) == Some(true);
+    (models, model_labels(response), stale)
+}
+
+/// Whether `models.list` discovers this provider's models (instead of
+/// answering with the static fallback by design).
+fn has_model_discovery(provider_id: &str) -> bool {
+    provider_id == "auggie"
+        || intent_providers::installed_cli::InstalledCli::for_provider(provider_id).is_some()
+        || crate::model_catalog::source_for(provider_id).is_some()
+}
+
 impl Services {
     /// Every enabled provider this build knows with its status from launch
     /// resolution alone: no sign-in probe and no model listing, so it is
@@ -203,11 +232,7 @@ impl Services {
                     .models_list_op(Some(provider.id.to_owned()), false)
                     .await
                 {
-                    Ok(response) => (
-                        model_ids(&response),
-                        model_labels(&response),
-                        response.get("stale").and_then(Value::as_bool) == Some(true),
-                    ),
+                    Ok(response) => reported_models(has_model_discovery(provider.id), &response),
                     Err(_) => (Vec::new(), std::collections::BTreeMap::new(), true),
                 }
             } else {
@@ -242,6 +267,39 @@ mod tests {
             npx_fallback_package: npx.then_some("pkg"),
             extra_env: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_failed_model_listing_is_reported_as_not_ready() {
+        // models.list answers a failed discovery with the static fallback.
+        let failed = json!({
+            "providerId": "claude-code",
+            "models": [],
+            "source": "static",
+            "warning": "model discovery for 'claude-code' failed",
+        });
+        let (models, _, stale) = reported_models(true, &failed);
+        assert!(models.is_empty());
+        assert!(
+            stale,
+            "a provider that lists models but failed is not final"
+        );
+
+        // A provider with no model discovery has nothing more to send.
+        let (models, _, stale) = reported_models(false, &failed);
+        assert!(models.is_empty());
+        assert!(!stale);
+
+        let listed =
+            json!({ "models": [{ "id": "opus", "name": "Opus" }], "source": "claude-code" });
+        let (models, labels, stale) = reported_models(true, &listed);
+        assert_eq!(models, ["opus"]);
+        assert_eq!(labels["opus"], "Opus");
+        assert!(!stale);
+
+        let cached =
+            json!({ "models": [{ "id": "opus" }], "source": "claude-code", "stale": true });
+        assert!(reported_models(true, &cached).2);
     }
 
     #[test]
