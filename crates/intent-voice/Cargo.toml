@@ -8,6 +8,7 @@ license.workspace = true
 description = "VoiceEngine + providers for the voice.* surface (speech-to-text over reqwest)"
 
 [dependencies]
+base64 = { workspace = true }
 intent-core = { workspace = true }
 reqwest = { workspace = true, features = ["multipart"] }
 serde = { workspace = true }

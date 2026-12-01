@@ -738,6 +738,8 @@ pub struct VoiceSettings {
     pub language: Option<String>,
     /// `[voice.openai]` — `OpenAI` provider tuning.
     pub openai: VoiceOpenAiSettings,
+    /// Hosted fal.ai model settings.
+    pub fal: VoiceFalSettings,
     /// `[voice.workspaceVocabulary]` — auto-derived workspace vocabulary.
     pub workspace_vocabulary: VoiceWorkspaceVocabularySettings,
 }
@@ -749,6 +751,15 @@ pub enum VoiceProvider {
     #[default]
     Elevenlabs,
     Openai,
+    Fal,
+}
+
+/// Hosted fal.ai dictation settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct VoiceFalSettings {
+    /// Transcription model identifier.
+    pub model: Option<String>,
 }
 
 /// `[voice.openai]` — `OpenAI` speech-to-text tuning (`voice.openai.*`,
@@ -2175,7 +2186,7 @@ oauthClientId = ""
 # organization = "my-org"
 
 [voice]
-# Voice provider -- active speech-to-text provider: "elevenlabs" or "openai".
+# Voice provider -- active speech-to-text provider: "elevenlabs", "openai", or "fal".
 # The API keys are secrets and live in .secrets.json (voice.elevenlabs.apiKey /
 # voice.openai.apiKey).
 provider = "elevenlabs"

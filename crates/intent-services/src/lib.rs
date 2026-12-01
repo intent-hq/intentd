@@ -37296,14 +37296,20 @@ impl WorkspaceApi for Services {
                 .ok()
                 .and_then(|v| v.get("value").cloned());
             let vocabulary = voice_ops::parse_vocabulary_setting(vocabulary_value.as_ref());
-            // OpenAI model: the `voice.openai.model` setting (catalog default
-            // applies when unset). Ignored by other providers.
-            let openai_model = self
-                .settings_service()
-                .get("voice.openai.model")
-                .await
-                .ok()
-                .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string));
+            let model_path = match provider {
+                intent_voice::VoiceProvider::OpenAi => Some("voice.openai.model"),
+                intent_voice::VoiceProvider::Fal => Some("voice.fal.model"),
+                intent_voice::VoiceProvider::ElevenLabs => None,
+            };
+            let model = match model_path {
+                Some(path) => self
+                    .settings_service()
+                    .get(path)
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string)),
+                None => None,
+            };
             // Language: per-call hint, else the `voice.language` setting,
             // else none (provider auto-detection).
             let language_setting = self
@@ -37334,8 +37340,7 @@ impl WorkspaceApi for Services {
                 None => Vec::new(),
             };
             let engine =
-                voice_ops::resolve_engine(injected, provider, openai_model, &self.secret_source())
-                    .await?;
+                voice_ops::resolve_engine(injected, provider, model, &self.secret_source()).await?;
             let request =
                 voice_ops::build_engine_request(&parsed, &vocabulary, &workspace_terms, language);
             let transcript = engine

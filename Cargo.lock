@@ -2888,6 +2888,7 @@ name = "intent-voice"
 version = "0.4.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "intent-core",
  "reqwest 0.12.28",
  "serde",
