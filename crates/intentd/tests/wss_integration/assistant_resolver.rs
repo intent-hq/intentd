@@ -125,7 +125,7 @@ async fn resolver_uses_persisted_identity_and_ignores_unavailable_scopes() {
         session.specialist = specialist.map(str::to_owned);
         session.is_background = background;
         session.retired_at = retired.then(now_iso);
-        session.metadata = metadata;
+        session.metadata = Some(metadata);
         srv.store.insert_agent_session(&session).await.unwrap();
     }
     assert_eq!(
@@ -136,7 +136,7 @@ async fn resolver_uses_persisted_identity_and_ignores_unavailable_scopes() {
     let mut session =
         intent_services::test_support::fixtures::session(&agent, &WorkspaceId::chief());
     session.name = "Renamed conversation".into();
-    session.metadata = json!({"specialist":"chief-of-staff"});
+    session.metadata = Some(json!({"specialist":"chief-of-staff"}));
     srv.store.insert_agent_session(&session).await.unwrap();
     assert_eq!(
         resolve(&srv, 2, json!({})).await["result"],
