@@ -559,6 +559,7 @@ pub(crate) fn canonical_method(method: &str) -> &str {
 pub(crate) const FASTPATH_METHODS: &[&str] = &[
     "agent.workers.subscribe",
     "app.session.attach",
+    "assistant.resolve",
     "backends.report",
     "browser.closeTab",
     "browser.exec",
@@ -1191,6 +1192,10 @@ pub const AGENT_FORBIDDEN_METHODS: &[(&str, &str)] = &[
         "The conversation goal is the user's; one agent cannot set another agent's goal.",
     ),
     (
+        "assistant.resolve",
+        "Person-only Assistant identity lookup.",
+    ),
+    (
         "backends.report",
         "Only owner apps report their own backends.",
     ),
@@ -1744,6 +1749,10 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     bounded("app.storage.list", "One page of app storage keys (at most 1000 of 256 bytes)."),
     mutation("app.storage.set", "Writes one app storage key."),
     mutation("app.uninstall", "Removes an app, its files and its storage."),
+    bounded(
+        "assistant.resolve",
+        "One optional Assistant identity and a fixed resolution state.",
+    ),
     mutation("backends.report", "An owner app reports the backends it holds credentials for (no tokens)."),
     mutation("browser.closeTab", "Closes a tab."),
     mutation("browser.exec", "Reverse RPC that drives the client browser."),

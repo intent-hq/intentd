@@ -1390,6 +1390,16 @@ async fn dispatch(
         "task" => crate::stack_frame::boxed_await(|| task_methods(api, method, params)).await,
         "comment" => crate::stack_frame::boxed_await(|| comment_methods(api, method, params)).await,
         "event" => crate::stack_frame::boxed_await(|| event_methods(api, method, params)).await,
+        "assistant" if method == "assistant.resolve" => {
+            let selected = match params.get("agentId") {
+                None => None,
+                Some(Value::String(id)) if !id.is_empty() && !id.contains('\0') => {
+                    Some(AgentId::from(id.as_str()))
+                }
+                Some(_) => return Err(invalid_params("agentId must be a nonempty string")),
+            };
+            api.assistant_resolve(selected).await.map_err(domain_to_rpc)
+        }
         "agent" => crate::stack_frame::boxed_await(|| agent_methods(api, method, params)).await,
         "secret" => crate::stack_frame::boxed_await(|| secret_methods(api, method, params)).await,
         "models" => crate::stack_frame::boxed_await(|| models_methods(api, method, params)).await,

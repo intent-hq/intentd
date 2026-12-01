@@ -463,6 +463,12 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             ],
         ),
         fixed(
+            "assistant.resolve",
+            "Fixed state plus at most one conversation identity; no transcript or list.",
+            vec![v("default", json!({}), Fixed("/state")),
+                 v("selection", json!({"agentId":agent}), Fixed("/state"))],
+        ),
+        fixed(
             "agent.getCreationPreferences",
             "One workspace's specialist preference.",
             vec![v("default", w.clone(), Fixed("/specialistId"))],

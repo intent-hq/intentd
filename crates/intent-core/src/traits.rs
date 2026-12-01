@@ -7466,6 +7466,19 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async { Ok(serde_json::json!({ "healed": false })) })
     }
 
+    /// Read-only resolution of an eligible Assistant conversation (prepared contract).
+    fn assistant_resolve(
+        &self,
+        agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = agent_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::assistant_resolve not implemented".into(),
+            ))
+        })
+    }
+
     /// `system.capabilities`: machine-level capabilities independent of any
     /// workspace — a map of feature flags (PROTOCOL §5.7). Unlike the
     /// `system.status`/`system.shutdown` control fast-path, this is a router

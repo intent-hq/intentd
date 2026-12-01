@@ -91,6 +91,7 @@ mod agent_queue_merge;
 mod agent_queue_repo;
 mod agent_repo;
 mod agent_session_summary;
+mod assistant_resolver;
 /// Multi-tenant Postgres backend. Never enabled in release builds.
 #[cfg(feature = "postgres")]
 pub mod postgres;

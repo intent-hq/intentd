@@ -70,6 +70,7 @@ mod agent_locks;
 mod agent_rpc;
 mod agent_rpc_backends;
 pub(crate) mod app_ops;
+mod assistant_resolver;
 #[cfg(windows)]
 mod win_thread;
 pub use agent_rpc::RPC_CALL_PROPOSAL_KIND;
@@ -20717,6 +20718,13 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn assistant_resolve(
+        &self,
+        agent_id: Option<AgentId>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move { self.assistant_resolve_op(agent_id).await })
+    }
+
     fn system_capabilities(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             // Machine-level capabilities (PROTOCOL §5.7).
@@ -20745,6 +20753,7 @@ impl WorkspaceApi for Services {
             // Conversation goal (§5.5): `/goal`, `agent.setGoal` and the
             // per-turn goal block.
             caps.insert("conversationGoal".into(), serde_json::json!(1));
+            caps.insert("assistantResolver".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
