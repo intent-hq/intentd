@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.331] - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- Accept Windows workspace roots with mixed path separators ([#3954](https://github.com/intent-hq/intentd/pull/3954))
+
+### 📚 Documentation
+
+- *(guide)* Describe image popup zoom ([#3956](https://github.com/intent-hq/intentd/pull/3956))
+
+
 ## [0.11.330] - 2026-12-01
 
 ### 🐛 Bug Fixes
