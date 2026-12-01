@@ -1201,42 +1201,26 @@ fn default_model_belongs_to_provider(
     if model.eq_ignore_ascii_case("default") {
         return true;
     }
-    let cache = services.cached_models();
-    // Claude Code resolves aliases, family names and display names, not just
-    // exact row ids, so a valid non-exact preference ("opusplan" → opus) is
-    // retained. Every other provider's ownership is an exact row-id match: a
-    // warm catalog that lacks the id disproves ownership and falls through to
-    // the catalog default — a stale claude-code "sonnet" default must not leak
-    // through once the default provider is dsh (intent-hq/intent#10394). With
-    // no warm catalog, keep the asymmetric cross-provider rule.
-    if effective_provider == "claude-code" {
-        let Some(rows) = cache.cached_catalog_rows(effective_provider) else {
-            return ensure_bare_model_matches_provider(
-                "agent.create",
-                &cache,
-                effective_provider,
-                model,
-            )
-            .is_ok();
-        };
-        let options: Vec<crate::model_preference::ModelOption<'_>> = rows
-            .iter()
-            .map(|row| crate::model_preference::ModelOption {
-                value: &row.id,
-                display_name: &row.name,
-                description: &row.description,
-            })
-            .collect();
-        return crate::model_preference::resolve_model_preference(&options, model).is_some();
+    // DSH's model select values are opaque `[provider, model]` JSON pairs, so a
+    // bare model id a warm DSH catalog lacks is never a DSH model — a stale
+    // claude-code "sonnet" default must not leak through once the default
+    // provider is dsh (intent-hq/intent#10394). Every other provider keeps the
+    // asymmetric cross-provider rule.
+    if effective_provider == intent_providers::dsh::PROVIDER_ID
+        && services
+            .cached_models()
+            .cached_catalog_claims(effective_provider, model)
+            == Some(false)
+    {
+        return false;
     }
-    match cache.cached_catalog_claims(effective_provider, model) {
-        Some(true) => true,
-        Some(false) => false,
-        None => {
-            ensure_bare_model_matches_provider("agent.create", &cache, effective_provider, model)
-                .is_ok()
-        }
-    }
+    ensure_bare_model_matches_provider(
+        "agent.create",
+        &services.cached_models(),
+        effective_provider,
+        model,
+    )
+    .is_ok()
 }
 
 /// Reject a provider id that is not in the ACP registry with `-32602`

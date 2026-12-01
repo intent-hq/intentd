@@ -9969,10 +9969,9 @@ async fn create_accepts_bare_dynamic_model_without_disproof() {
     .expect("version-key-mismatched entries are not ownership evidence");
 }
 
-/// A resolver-derived default resolves the way the provider does: a valid
-/// non-exact claude-code preference ("opusplan" → opus) is retained, while a
-/// stale foreign default ("sonnet") against a warm dsh catalog falls through
-/// to dsh's `isDefault` row (intent-hq/intent#10394).
+/// A stale foreign default ("sonnet") against a warm dsh catalog falls through
+/// to dsh's `isDefault` row, while a valid non-exact claude-code preference
+/// ("opusplan") is retained under the asymmetric rule (intent-hq/intent#10394).
 #[tokio::test]
 async fn default_model_resolution_uses_provider_preferences() {
     let (_t, svc, _ws) = setup().await;
