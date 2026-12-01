@@ -572,7 +572,7 @@ fn is_owner_repo_shorthand(s: &str) -> bool {
 
 /// Convert a `repository` param (owner/repo shorthand, https URL, or git@
 /// SSH form) to a canonical GitHub https URL (TS `repositoryToGithubUrl`).
-fn repository_to_github_url(repository: &str) -> Option<String> {
+pub(crate) fn repository_to_github_url(repository: &str) -> Option<String> {
     let trimmed = strip_git_suffix(repository.trim());
     if is_owner_repo_shorthand(trimmed) {
         return Some(format!("https://github.com/{trimmed}"));

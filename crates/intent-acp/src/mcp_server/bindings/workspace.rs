@@ -109,7 +109,13 @@ pub(crate) async fn dispatch(
     }
 }
 
-const SIBLING_PROPOSAL_ALLOWED_KEYS: &[&str] = &["title", "initialPrompt", "specialist", "baseRef"];
+const SIBLING_PROPOSAL_ALLOWED_KEYS: &[&str] = &[
+    "title",
+    "initialPrompt",
+    "specialist",
+    "baseRef",
+    "repository",
+];
 
 fn strict_non_empty_string(
     args: &serde_json::Map<String, Value>,
@@ -245,19 +251,35 @@ async fn propose_sibling(
         .find(|key| !SIBLING_PROPOSAL_ALLOWED_KEYS.contains(&key.as_str()))
     {
         return Err(format!(
-            "unknown proposeSibling field `{key}`; allowed fields are title, initialPrompt, specialist, baseRef"
+            "unknown proposeSibling field `{key}`; allowed fields are title, initialPrompt, specialist, baseRef, repository"
         ));
     }
     let title = strict_non_empty_string(params, "title")?;
     let initial_prompt = strict_non_empty_string(params, "initialPrompt")?;
     let specialist = strict_optional_string(params, "specialist")?;
     let base_ref = strict_optional_string(params, "baseRef")?;
+    let repository = strict_optional_string(params, "repository")?;
+    let target_url = repository
+        .as_deref()
+        .map(|repository| {
+            super::app::workspaces::repository_to_github_url(repository).ok_or_else(|| {
+                "repository must be a GitHub repository URL or owner/name".to_string()
+            })
+        })
+        .transpose()?;
+    let mut warnings = Vec::new();
 
-    let workspace = api
-        .get_workspace(workspace_id.clone())
-        .await
-        .map_err(map_err)?;
-    let repository_path = workspace
+    let (repository_path, github_url, clone_url, resolved_base_ref, owner, name) = if let Some(
+        url,
+    ) = target_url
+    {
+        (None, Some(url.clone()), Some(url), base_ref, None, None)
+    } else {
+        let workspace = api
+            .get_workspace(workspace_id.clone())
+            .await
+            .map_err(map_err)?;
+        let repository_path = workspace
         .repository_path
         .as_deref()
         .map(str::trim)
@@ -269,8 +291,8 @@ async fn propose_sibling(
         })?
         .to_string();
 
-    let repo_path = repository_path.clone();
-    let default_branch = tokio::task::spawn_blocking(move || {
+        let repo_path = repository_path.clone();
+        let default_branch = tokio::task::spawn_blocking(move || {
         intent_git::branches::repo_default_branch(std::path::Path::new(&repo_path))
     })
     .await
@@ -279,53 +301,62 @@ async fn propose_sibling(
         "The current workspace has no usable Git repository; a sibling workspace cannot be proposed"
             .to_string()
     })?;
-    let resolved_base_ref = base_ref.as_deref().unwrap_or(&default_branch);
+        let resolved_base_ref = base_ref.as_deref().unwrap_or(&default_branch);
 
-    let mut warnings = Vec::new();
-    let mut base_ref_resolves_locally = true;
-    if let Some(named_ref) = base_ref.as_deref() {
+        let mut base_ref_resolves_locally = true;
+        if let Some(named_ref) = base_ref.as_deref() {
+            let repo_path = repository_path.clone();
+            let canonical = intent_git::refs::canonicalise_base_ref(named_ref);
+            let resolves = tokio::task::spawn_blocking(move || {
+                intent_git::worktree::base_ref_resolves(
+                    std::path::Path::new(&repo_path),
+                    &canonical,
+                    "origin",
+                )
+            })
+            .await
+            .map_err(|error| format!("Could not validate baseRef: {error}"))?
+            .unwrap_or(false);
+            if !resolves {
+                warnings.push(format!(
+                "Base ref '{named_ref}' does not exist in the current repository; applying this proposal will fail until the ref exists"
+            ));
+            }
+            base_ref_resolves_locally = resolves;
+        }
+
+        let row_repo = workspace.repo();
         let repo_path = repository_path.clone();
-        let canonical = intent_git::refs::canonicalise_base_ref(named_ref);
-        let resolves = tokio::task::spawn_blocking(move || {
-            intent_git::worktree::base_ref_resolves(
+        let probe_row_repo = row_repo.clone();
+        let probe_base_ref = resolved_base_ref.to_string();
+        let checkout = tokio::task::spawn_blocking(move || {
+            sibling_checkout(
                 std::path::Path::new(&repo_path),
-                &canonical,
-                "origin",
+                probe_row_repo.as_ref(),
+                &probe_base_ref,
+                base_ref_resolves_locally,
             )
         })
         .await
-        .map_err(|error| format!("Could not validate baseRef: {error}"))?
-        .unwrap_or(false);
-        if !resolves {
+        .map_err(|error| format!("Could not inspect the current workspace repository: {error}"))?;
+        if checkout == SiblingCheckout::WorktreeForLocalBaseRef {
             warnings.push(format!(
-                "Base ref '{named_ref}' does not exist in the current repository; applying this proposal will fail until the ref exists"
-            ));
-        }
-        base_ref_resolves_locally = resolves;
-    }
-
-    let row_repo = workspace.repo();
-    let repo_path = repository_path.clone();
-    let probe_row_repo = row_repo.clone();
-    let probe_base_ref = resolved_base_ref.to_string();
-    let checkout = tokio::task::spawn_blocking(move || {
-        sibling_checkout(
-            std::path::Path::new(&repo_path),
-            probe_row_repo.as_ref(),
-            &probe_base_ref,
-            base_ref_resolves_locally,
-        )
-    })
-    .await
-    .map_err(|error| format!("Could not inspect the current workspace repository: {error}"))?;
-    if checkout == SiblingCheckout::WorktreeForLocalBaseRef {
-        warnings.push(format!(
             "Base ref '{resolved_base_ref}' has no branch on origin, so this workspace will be a linked worktree of the current repository instead of a fresh clone"
         ));
-    }
-    let clone_repo = match checkout {
-        SiblingCheckout::GithubClone => row_repo.as_ref(),
-        SiblingCheckout::Worktree | SiblingCheckout::WorktreeForLocalBaseRef => None,
+        }
+        let github_url = row_repo.as_ref().map(github_https_url);
+        let clone_url = match checkout {
+            SiblingCheckout::GithubClone => github_url.clone(),
+            SiblingCheckout::Worktree | SiblingCheckout::WorktreeForLocalBaseRef => None,
+        };
+        (
+            Some(repository_path),
+            github_url,
+            clone_url,
+            Some(resolved_base_ref.to_string()),
+            workspace.repository_owner,
+            workspace.repository_name,
+        )
     };
 
     let idempotency_key = new_sibling_idempotency_key();
@@ -334,18 +365,20 @@ async fn propose_sibling(
     // GitHub origin: a `githubUrl` with no `repositoryPath` / `clonePath`
     // hydrates a standalone checkout from the repo cache (PROTOCOL §5.1) —
     // the FE's GitHub-pick request shape. Otherwise a linked worktree.
-    if let Some(repo) = clone_repo {
-        create_params.insert("githubUrl".to_string(), json!(github_https_url(repo)));
-    } else {
+    if let Some(url) = clone_url.as_ref() {
+        create_params.insert("githubUrl".to_string(), json!(url));
+    } else if let Some(repository_path) = repository_path.as_ref() {
         create_params.insert("repositoryPath".to_string(), json!(repository_path));
     }
-    if let Some(owner) = workspace.repository_owner.as_deref() {
+    if let Some(owner) = owner {
         create_params.insert("repositoryOwner".to_string(), json!(owner));
     }
-    if let Some(name) = workspace.repository_name.as_deref() {
+    if let Some(name) = name {
         create_params.insert("repositoryName".to_string(), json!(name));
     }
-    create_params.insert("baseRef".to_string(), json!(resolved_base_ref));
+    if let Some(base_ref) = resolved_base_ref.as_ref() {
+        create_params.insert("baseRef".to_string(), json!(base_ref));
+    }
     let mut initial_agent = serde_json::Map::new();
     initial_agent.insert("name".to_string(), json!("Coordinator"));
     initial_agent.insert("prompt".to_string(), json!(initial_prompt));
@@ -360,21 +393,24 @@ async fn propose_sibling(
     create_params.insert("initialAgent".to_string(), Value::Object(initial_agent));
     create_params.insert("idempotencyKey".to_string(), json!(idempotency_key));
 
-    let github_url = row_repo.as_ref().map(github_https_url);
     let mut workspace_create = serde_json::Map::new();
     workspace_create.insert("mode".to_string(), json!("sibling"));
     workspace_create.insert("title".to_string(), json!(title));
     workspace_create.insert("initialPrompt".to_string(), json!(initial_prompt));
-    workspace_create.insert("repoPath".to_string(), json!(repository_path));
+    if let Some(repository_path) = repository_path {
+        workspace_create.insert("repoPath".to_string(), json!(repository_path));
+    }
     workspace_create.insert(
         "repoType".to_string(),
-        json!(if clone_repo.is_some() {
+        json!(if clone_url.is_some() {
             "github"
         } else {
             "local"
         }),
     );
-    workspace_create.insert("branch".to_string(), json!(resolved_base_ref));
+    if let Some(base_ref) = resolved_base_ref {
+        workspace_create.insert("branch".to_string(), json!(base_ref));
+    }
     workspace_create.insert("isNewRepo".to_string(), json!(false));
     if let Some(url) = github_url {
         workspace_create.insert("githubUrl".to_string(), json!(url));
