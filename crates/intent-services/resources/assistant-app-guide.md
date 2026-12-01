@@ -1089,6 +1089,11 @@ the user's agy history. Choose the thinking level as the reasoning effort. Inten
 its instructions to agy's own system prompt when a new session starts. Older versions
 may differ.
 
+Intent cannot see which sign-in agy uses. Before a user runs Antigravity for
+unattended work (background agents, scheduled hooks, long delegation chains) on a
+personal Google sign-in, tell the user to check Google's terms for automated use, and
+suggest a Gemini API key, Gemini Enterprise, or Agent Platform sign-in for that work.
+
 ## Use DeepSeek Harness as an agent provider
 
 <!-- Sources: packages/intentd/crates/intent-providers/src/{config,dsh}.rs; packages/intentd/crates/intent-services/src/{dsh_cli.rs,provider_auth.rs,provider_models/mod.rs,agent_session.rs}; packages/intentd/crates/intent-acp/src/session.rs; packages/cloudlands-fe/src/lib/provider-profile-kinds.ts. -->
