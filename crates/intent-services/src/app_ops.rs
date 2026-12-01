@@ -22,7 +22,6 @@
 
 pub(crate) mod bundle;
 pub(crate) mod exec;
-#[cfg(unix)]
 pub(crate) mod fs;
 pub(crate) mod network;
 pub(crate) mod package;

@@ -22,7 +22,6 @@ use intent_core::{now_iso, Error, Result, WorkspaceId};
 use intent_store::NewEvent;
 use serde_json::{json, Map, Value};
 
-#[cfg(unix)]
 use super::fs;
 use super::paths::{Access, Root};
 use super::scopes::{effective_binding, ExecutionPolicy, Scopes, USER_PICK};
@@ -34,7 +33,6 @@ use crate::Services;
 const FETCH_MAX_IN_FLIGHT: usize = 4;
 const FETCH_PER_MINUTE: usize = 60;
 const EXEC_MAX_IN_FLIGHT: usize = 2;
-#[cfg(unix)]
 const FS_MAX_IN_FLIGHT: usize = 8;
 const MAX_PATH_GRANTS: usize = 64;
 const MAX_SECRET_REQUESTS: usize = 4;
@@ -201,7 +199,10 @@ pub(crate) fn grant_flags(
     if policy.is_sensitive(canon) {
         flags.push("fs-sensitive");
     }
-    let broad = canon.parent().is_none() || policy.home().is_some_and(|h| h.starts_with(canon));
+    let broad = canon.parent().is_none()
+        || policy
+            .home()
+            .is_some_and(|h| super::paths::within(h, canon));
     if access == Access::Write && broad {
         flags.push("fs-write-broad");
     }
@@ -819,7 +820,7 @@ impl Services {
         let prepared = exec::prepare(&req, run_dir.clone(), secret_env)?;
         if view.policy.as_ref().is_some_and(ExecutionPolicy::prompts) {
             let mut description = if req.shell {
-                format!("sh -c {}", req.command)
+                format!("{} {}", exec::SHELL_PREFIX, req.command)
             } else {
                 command_line(&req.command, &req.args)
             };
@@ -840,26 +841,6 @@ impl Services {
         out
     }
 
-    #[cfg(not(unix))]
-    #[expect(
-        clippy::unused_async,
-        reason = "the unix version awaits its blocking task"
-    )]
-    async fn app_fs(
-        &self,
-        app: &AppPrincipal,
-        _method: &str,
-        _params: &Map<String, Value>,
-    ) -> Result<Value> {
-        // No M3 on this platform: `intentAppsPrivileged` is not announced and
-        // level 3 is never approved.
-        let _view = self.session_view(app)?;
-        Err(Error::Internal(
-            "app.fs is not available on this platform".into(),
-        ))
-    }
-
-    #[cfg(unix)]
     async fn app_fs(
         &self,
         app: &AppPrincipal,
@@ -1329,7 +1310,7 @@ impl Services {
                             if !entry.path_grants.contains(&root) {
                                 entry.path_grants.push(root);
                             }
-                            Ok(json!({ "path": canon.to_string_lossy() }))
+                            Ok(json!({ "path": super::paths::shown(&canon) }))
                         }
                     }
                 }

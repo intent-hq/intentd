@@ -2634,6 +2634,7 @@ dependencies = [
  "core-foundation",
  "ctor",
  "directories",
+ "dunce",
  "flate2",
  "getrandom 0.4.3",
  "git2",

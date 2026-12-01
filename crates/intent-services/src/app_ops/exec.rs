@@ -4,9 +4,10 @@
 //! No shell unless `allowShell` is granted and `shell: true` is asked: the
 //! program is spawned directly with its args (like `execFile`). The child
 //! gets a sanitized environment, never the daemon's, runs in its own
-//! process group, and the whole group is killed on timeout, on session end,
-//! and when the call is dropped (the daemon stops). Output is capped per
-//! stream, and every provided secret value of the app is redacted from it.
+//! process group (on Windows a Job Object, [`job`]), and the whole group is
+//! killed on timeout, on session end, and when the call is dropped (the
+//! daemon stops). Output is capped per stream, and every provided secret
+//! value of the app is redacted from it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,16 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::scopes::{effective_binding, is_command_entry, is_program_name, Scopes, SHELL_BINDING};
+
+#[cfg(windows)]
+#[path = "exec/job_windows.rs"]
+mod job;
+
+/// How a prompt shows a shell call.
+#[cfg(unix)]
+pub(crate) const SHELL_PREFIX: &str = "sh -c";
+#[cfg(windows)]
+pub(crate) const SHELL_PREFIX: &str = "cmd.exe /d /s /c";
 
 pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_ARGS: usize = 1024;
@@ -37,7 +48,7 @@ const REDACT_SLACK: usize = 8192;
 const INHERITED: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TMPDIR",
 ];
-#[cfg(not(unix))]
+#[cfg(windows)]
 const INHERITED: &[&str] = &[
     "PATH",
     "HOME",
@@ -82,13 +93,25 @@ pub(crate) fn base_env(
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in daemon {
-        let inherit = INHERITED.contains(&k.as_str()) || k.starts_with("LC_");
+        let k = env_key(&k);
+        let inherit = INHERITED.iter().any(|i| env_key(i) == k) || k.starts_with("LC_");
         if inherit && !is_forbidden_env(&k) {
             out.insert(k, v);
         }
     }
     out.insert("TERM".into(), "dumb".into());
     out
+}
+
+/// The key an environment name is stored under. Windows names are
+/// case-insensitive (`Path` is `PATH`), so they are kept in upper case and
+/// a later `env` entry replaces the inherited one; Unix names are exact.
+pub(crate) fn env_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_owned()
+    }
 }
 
 fn command_not_found(command: &str) -> Error {
@@ -298,10 +321,24 @@ fn is_executable_file(p: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt as _;
         meta.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        true
+        // Windows runs a file by its extension.
+        p.extension().is_some_and(|e| {
+            ["exe", "com", "cmd", "bat"]
+                .iter()
+                .any(|x| e.eq_ignore_ascii_case(x))
+        })
     }
+}
+
+/// A spawn failure: `invalid-params` for an argument Windows cannot pass
+/// to a `.cmd` / `.bat` program unchanged, else `command-not-found`.
+fn spawn_error(e: &std::io::Error, command: &str) -> Error {
+    if cfg!(windows) && e.kind() == std::io::ErrorKind::InvalidInput {
+        return app_invalid_params("an argument cannot be passed to a batch file unchanged");
+    }
+    command_not_found(command)
 }
 
 /// Resolve the program: a name on the sanitized `PATH`, or an absolute path
@@ -386,17 +423,14 @@ async fn read_capped(mut r: impl AsyncRead + Unpin, keep: usize) -> (Vec<u8>, bo
 
 /// Kills the child's process group when dropped before the child was
 /// reaped (the call was cancelled or the daemon stops).
+#[cfg(unix)]
 struct GroupGuard {
     pid: Option<u32>,
 }
 
+#[cfg(unix)]
 impl GroupGuard {
-    #[cfg_attr(
-        not(unix),
-        expect(unused_variables, clippy::unused_self, reason = "no process groups")
-    )]
     fn signal(&self, kill: bool) {
-        #[cfg(unix)]
         if let Some(pid) = self.pid.and_then(|p| i32::try_from(p).ok()) {
             let sig = if kill {
                 nix::sys::signal::Signal::SIGKILL
@@ -406,13 +440,40 @@ impl GroupGuard {
             let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), sig);
         }
     }
+
+    /// The group is gone (or about to be): a later drop does nothing.
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
 }
 
+#[cfg(unix)]
 impl Drop for GroupGuard {
     fn drop(&mut self) {
         if self.pid.is_some() {
             self.signal(true);
         }
+    }
+}
+
+/// The call's Job Object. Windows has no `SIGTERM`: every signal
+/// terminates the job at once. Dropping the guard closes the job handle,
+/// and `KILL_ON_JOB_CLOSE` kills what is left.
+#[cfg(windows)]
+struct GroupGuard {
+    job: Option<job::Job>,
+}
+
+#[cfg(windows)]
+impl GroupGuard {
+    fn signal(&self, _kill: bool) {
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.job = None;
     }
 }
 
@@ -425,7 +486,7 @@ fn signal_name(status: std::process::ExitStatus) -> Option<String> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn signal_name(_status: std::process::ExitStatus) -> Option<String> {
     None
 }
@@ -434,6 +495,11 @@ fn signal_name(_status: std::process::ExitStatus) -> Option<String> {
 pub(crate) struct Prepared {
     pub(crate) program: PathBuf,
     pub(crate) argv: Vec<String>,
+    /// Appended to the command line as is, after `argv` (the quoted
+    /// script of a Windows shell call; `cmd.exe` does not parse MSVC
+    /// escapes).
+    #[cfg(windows)]
+    pub(crate) raw_arg: Option<String>,
     pub(crate) cwd: PathBuf,
     pub(crate) env: BTreeMap<String, String>,
 }
@@ -446,38 +512,55 @@ pub(crate) fn prepare(
 ) -> Result<Prepared, Error> {
     let mut env = base_env(std::env::vars());
     for (k, v) in &req.env {
-        env.insert(k.clone(), v.clone());
+        env.insert(env_key(k), v.clone());
     }
     for (k, v) in secret_env {
-        env.insert(k, v);
+        env.insert(env_key(&k), v);
     }
-    let (program, argv) = if req.shell {
+    let (program, argv, raw_arg) = if req.shell {
         #[cfg(unix)]
         {
             (
                 PathBuf::from("/bin/sh"),
                 vec!["-c".to_owned(), req.command.clone()],
+                None,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
+            // `/s` strips the outer quotes and runs the rest verbatim.
             (
-                PathBuf::from("cmd.exe"),
-                vec!["/d".into(), "/s".into(), "/c".into(), req.command.clone()],
+                windows_cmd(),
+                vec!["/d".into(), "/s".into(), "/c".into()],
+                Some(format!("\"{}\"", req.command)),
             )
         }
     } else {
         (
             resolve_program(&req.command, env.get("PATH").map(String::as_str))?,
             req.args.clone(),
+            None,
         )
     };
+    #[cfg(unix)]
+    let _: Option<String> = raw_arg;
     Ok(Prepared {
         program,
         argv,
+        #[cfg(windows)]
+        raw_arg,
         cwd,
         env,
     })
+}
+
+/// The absolute `cmd.exe` of the system (never one found on `PATH` or in
+/// the daemon's directory).
+#[cfg(windows)]
+fn windows_cmd() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join(r"System32\cmd.exe")
 }
 
 /// Spawn and wait. `ended` resolves when the session ends.
@@ -498,6 +581,13 @@ pub(crate) async fn run(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    {
+        if let Some(raw) = &prepared.raw_arg {
+            cmd.raw_arg(raw);
+        }
+        cmd.creation_flags(job::CREATION_FLAGS);
+    }
     // App commands run user code: a workload, contained like `host.exec`
     // (intent-hq/intent#9809). The label carries no argv (it may hold
     // secrets).
@@ -506,9 +596,22 @@ pub(crate) async fn run(
         "app.exec.run",
     )
     .apply_pinned(&mut cmd);
+    #[cfg(windows)]
+    let job = job::Job::new()
+        .map_err(|e| Error::Internal(format!("app.exec.run job object failed: {e}")))?;
     let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|_| command_not_found(&req.command))?;
+    let mut child = cmd.spawn().map_err(|e| spawn_error(&e, &req.command))?;
+    #[cfg(unix)]
     let mut guard = GroupGuard { pid: child.id() };
+    #[cfg(windows)]
+    let mut guard = {
+        // The child is suspended until it is in the job; on an error it has
+        // run no code and `kill_on_drop` removes it.
+        job.adopt(&child).map_err(|e| {
+            Error::Internal(format!("app.exec.run could not contain the process: {e}"))
+        })?;
+        GroupGuard { job: Some(job) }
+    };
     let stdin_bytes = req.stdin.clone().unwrap_or_default();
     if let Some(mut stdin) = child.stdin.take() {
         // caller-binding: allow — child pipe I/O only; never reaches a capability gate
@@ -546,7 +649,7 @@ pub(crate) async fn run(
             }
             // The direct child is gone; the rest of its group goes too.
             guard.signal(true);
-            guard.pid = None;
+            guard.disarm();
             return Err(process_killed());
         }
     };
@@ -564,7 +667,7 @@ pub(crate) async fn run(
     // Reap the rest of the group too: a backgrounded grandchild must not
     // outlive the call.
     guard.signal(true);
-    guard.pid = None;
+    guard.disarm();
     let collect = |h: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>| async move {
         match h {
             Some(h) => h.await.unwrap_or_default(),
@@ -582,8 +685,15 @@ pub(crate) async fn run(
     let (stdout, t1) = finish(out, out_more);
     let (stderr, t2) = finish(err, err_more);
     let signal = status.and_then(signal_name);
+    // Windows: a process the daemon terminated has the job's exit code, not
+    // its own; like a signal, it has none (§5.60 "Limits").
+    let exit_code = if cfg!(windows) && timed_out {
+        None
+    } else {
+        status.and_then(|s| s.code())
+    };
     Ok(json!({
-        "exitCode": status.and_then(|s| s.code()),
+        "exitCode": exit_code,
         "signal": signal,
         "stdout": stdout,
         "stderr": stderr,
@@ -748,6 +858,121 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.to_string().contains("killed"), "{e}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_shell_output_and_the_job_dies_on_timeout() {
+        let s = secrets(&[("TOKEN", "hunter2")]);
+        // The script reaches cmd.exe verbatim, quotes included.
+        let req = parse_request(
+            json!({ "command": "echo pw=hunter2& echo \"q a\">&2", "shell": true })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
+        let out = run(&req, prepared, &s, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!(out["stdout"], "pw=[REDACTED:TOKEN]\r\n", "{out}");
+        assert_eq!(out["stderr"], "\"q a\"\r\n", "{out}");
+        assert_eq!(out["exitCode"], 0);
+        assert!(out["signal"].is_null());
+
+        // A grandchild started in the background is in the job and dies
+        // with it.
+        let marker = dir.path().join("grandchild-alive");
+        let script = format!(
+            "start /b cmd.exe /d /c \"ping -n 4 127.0.0.1 >nul & type nul > {}\" & ping -n 30 127.0.0.1 >nul",
+            marker.display()
+        );
+        let req = parse_request(
+            json!({ "command": script, "shell": true, "timeoutMs": 1000 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
+        let out = run(&req, prepared, &s, std::future::pending())
+            .await
+            .unwrap();
+        assert_eq!(out["timedOut"], true);
+        assert!(out["exitCode"].is_null(), "{out}");
+        assert!(out["signal"].is_null(), "{out}");
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        assert!(!marker.exists(), "the job must be terminated");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_environment_names_ignore_case() {
+        let daemon = [
+            ("Path", r"C:\Windows\System32"),
+            ("SystemRoot", r"C:\Windows"),
+            ("windir", r"C:\Windows"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let env = base_env(daemon);
+        assert_eq!(env["PATH"], r"C:\Windows\System32");
+        assert_eq!(env["SYSTEMROOT"], r"C:\Windows");
+        assert!(!env.contains_key("WINDIR"));
+        let req = parse_request(
+            json!({ "command": "cmd", "env": { "path": r"C:\Windows\System32" } })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
+        assert_eq!(prepared.env.keys().filter(|k| *k == "PATH").count(), 1);
+        assert!(!prepared.env.contains_key("path"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_session_end_kills_the_call() {
+        let req = parse_request(
+            json!({ "command": "ping -n 30 127.0.0.1 >nul", "shell": true })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare(&req, dir.path().to_path_buf(), Vec::new()).unwrap();
+        let e = run(
+            &req,
+            prepared,
+            &BTreeMap::new(),
+            tokio::time::sleep(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("killed"), "{e}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_program_names_resolve_by_extension() {
+        let system32 = windows_cmd().parent().unwrap().to_path_buf();
+        let path = system32.to_string_lossy().into_owned();
+        let cmd = resolve_program("cmd", Some(&path)).unwrap();
+        assert!(cmd
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("cmd.exe"));
+        assert!(resolve_program("cmd", Some("")).is_err());
+        assert!(resolve_program(&windows_cmd().to_string_lossy(), None).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, b"x").unwrap();
+        assert!(resolve_program(&text.to_string_lossy(), None).is_err());
+        let e = spawn_error(
+            &std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            "x.cmd",
+        );
+        assert!(e.to_string().contains("batch"), "{e}");
     }
 
     #[cfg(unix)]

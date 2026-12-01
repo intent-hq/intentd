@@ -593,9 +593,9 @@ pub(crate) fn critical_flags(scopes: &Scopes, policy: &PathPolicy) -> Vec<&'stat
                 .collect()
         };
         let (read, write) = (expanded(&f.read), expanded(&f.write));
-        let broad = write
-            .iter()
-            .any(|p| p.parent().is_none() || policy.home().is_some_and(|h| h.starts_with(p)));
+        let broad = write.iter().any(|p| {
+            p.parent().is_none() || policy.home().is_some_and(|h| super::paths::within(h, p))
+        });
         if broad {
             flags.push("fs-write-broad");
         }
