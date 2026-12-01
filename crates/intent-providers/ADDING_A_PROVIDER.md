@@ -501,7 +501,7 @@ and `provider_models`.
 
 ## Antigravity
 
-Antigravity runs the user's `agy` CLI as an ACP server: `agy acp` (agy 1.5.0 or
+Antigravity runs the user's `agy` CLI as an ACP server: `agy acp` (agy 1.5.6 or
 later). Intent does not install, update, or isolate it. `providers.paths.antigravity`
 overrides the `agy` executable.
 
@@ -514,6 +514,14 @@ overrides the `agy` executable.
 The daemon never sends `authenticate`, because it opens a browser. A signed-out
 `session/new` returns "Authentication required".
 
+Intent's instructions ride `session/new` as
+`_meta.antigravity.systemPrompt.append` (advertised in `initialize` as
+`agentCapabilities._meta.antigravity.systemPrompt.append`). agy adds them to its own
+system prompt and keeps them across `session/load`, so a resume does not resend them.
+Ambient `GEMINI_API_KEY` / `GOOGLE_*` variables do not override a saved `agy acp
+--login` sign-in (checked on agy 1.5.6), so the launch keeps them for API key and
+Agent Platform users.
+
 Catalog and auth probes start `agy acp --gemini-dir <tempdir>` with a fresh
 ephemeral directory (keeping the default `--app-data-dir antigravity-cli`),
 seeding only file-backed auth files (`antigravity-oauth-token` and
@@ -521,6 +529,9 @@ seeding only file-backed auth files (`antigravity-oauth-token` and
 permissions (`0700`/`0600`). This keeps probe sessions out of the user's agy
 history while recognizing standard `agy acp --login` sign-in on headless Linux
 hosts without an OS keyring.
+Intent itself never reads, parses, or sends these files: Google's Antigravity terms
+(https://antigravity.google/terms/) forbid using Antigravity OAuth tokens outside the
+official agy runtime. Only the probe's own `agy acp` may read the copy.
 
 The catalog lists the base models of `configOptions[id="model"]` with the
 `thought_level` select as reasoning efforts. `session/set_config_option` accepts

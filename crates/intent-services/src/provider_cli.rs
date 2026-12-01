@@ -169,7 +169,8 @@ mod tests {
     fn agy_row_reports_minimum_verdict_and_only_a_relevant_update_error() {
         let error = Some("agy update exited with 3".to_owned());
         for (installed, version, ok, shows_error) in [
-            (true, Some("1.5.5"), Some(true), false),
+            (true, Some("1.5.6"), Some(true), false),
+            (true, Some("1.5.5"), Some(false), true),
             (true, Some("1.3.4"), Some(false), true),
             (true, Some("agy dev build"), None, false),
             (true, None, None, false),
@@ -181,7 +182,7 @@ mod tests {
                 row.insert("cliVersion".into(), json!(version));
             }
             apply_agy_fields(&mut row, error.clone());
-            assert_eq!(row["cliMinimumVersion"], "1.5.0");
+            assert_eq!(row["cliMinimumVersion"], "1.5.6");
             assert_eq!(row["cliResolved"], installed);
             assert_eq!(
                 row.get("cliVersionOk").and_then(Value::as_bool),

@@ -1077,7 +1077,7 @@ in the timeline. Cursor also loads your own `~/.cursor/mcp.json` and the project
 
 <!-- Sources: packages/intentd/crates/intent-providers/src/{antigravity,config}.rs; packages/intentd/crates/intent-services/src/{agy_cli.rs,provider_models/mod.rs}. -->
 Antigravity is an opt-in provider: enable it in **Settings → Providers**
-(`/settings?tab=providers#providers`). It needs Google's `agy` CLI, version 1.5.0 or
+(`/settings?tab=providers#providers`). It needs Google's `agy` CLI, version 1.5.6 or
 later, on the daemon host. When agy is older, Intent runs `agy update` before it
 starts an agent or refreshes models. Sign in once on that host with
 `agy acp --login`. Intent runs `agy acp`; a custom path in **Providers** must point to
@@ -1085,7 +1085,17 @@ the `agy` executable.
 
 Antigravity agents use the user's own agy settings, hooks, and MCP servers. Model
 lists and sign-in checks run in a separate agy data folder, so they do not appear in
-the user's agy history. Choose the thinking level as the reasoning effort.
+the user's agy history. Choose the thinking level as the reasoning effort. Intent adds
+its instructions to agy's own system prompt when a new session starts. Older versions
+may differ.
+
+Intent runs the unmodified agy over ACP and adds its instructions through agy's prompt
+extension. Google's Antigravity terms (https://antigravity.google/terms/) permit this
+use, including headless runs and agy as a subagent of another tool. The terms forbid
+using Antigravity sign-in tokens outside agy, using agy as a raw model proxy, and
+sharing one person's Antigravity entitlement among several users, so each person signs
+agy in with their own account. The user stays responsible for supervising what agents
+do.
 
 ## Use DeepSeek Harness as an agent provider
 

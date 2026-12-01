@@ -6506,6 +6506,9 @@ impl AgentManager {
             .filter(|_| {
                 prepend.is_some()
                     || provider.injection_mechanism == InjectionMechanism::FirstTurnPrepend
+                    // agy's `_meta` append rides `session/new` only, and an
+                    // imported session is opened with `session/load`.
+                    || provider.id == "antigravity"
             });
         let body = match system_prompt {
             Some(prompt) => format!("{prompt}\n\n{note}"),

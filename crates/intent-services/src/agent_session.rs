@@ -2286,6 +2286,13 @@ fn select_entry<'a>(
 ///   unknown field). The system prompt stays on the first-turn prepend fallback
 ///   because the pinned codex-acp adapter (1.9.0) ignores
 ///   `_meta.developerInstructions` (#479) — it is never moved into `_meta`.
+/// - antigravity: `{ "antigravity": { "systemPrompt": { "append": "<prompt>" } } }`
+///   on `session/new` only (non-blank prompt). agy 1.5.6 advertises
+///   `agentCapabilities._meta.antigravity.systemPrompt.append`, adds the text
+///   to its own system prompt, and keeps it on `session/load`, so a resume
+///   does not resend it.
+///
+/// `session_title` is `Some` exactly on `session/new`.
 fn build_session_meta(
     provider_id: &str,
     system_prompt: Option<&str>,
@@ -2335,6 +2342,16 @@ fn build_session_meta(
             let title = session_title.map(str::trim).filter(|t| !t.is_empty())?;
             let mut meta = Meta::new();
             meta.insert("sessionTitle".to_string(), Value::String(title.to_string()));
+            Some(meta)
+        }
+        "antigravity" => {
+            session_title?;
+            let prompt = system_prompt.map(str::trim).filter(|p| !p.is_empty())?;
+            let mut meta = Meta::new();
+            meta.insert(
+                "antigravity".to_string(),
+                serde_json::json!({ "systemPrompt": { "append": prompt } }),
+            );
             Some(meta)
         }
         _ => None,

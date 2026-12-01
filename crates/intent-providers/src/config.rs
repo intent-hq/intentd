@@ -959,11 +959,13 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
     },
     ProviderConfig {
         short_name: "Antigravity",
-        // `agy acp` (agy >= 1.5.0) is the official ACP server.
+        // `agy acp` is the official ACP server.
         base_args: &["acp"],
         can_be_disabled: true,
         supports_session_mcp_servers: true,
-        injection_mechanism: InjectionMechanism::FirstTurnPrepend,
+        // `session/new` `_meta.antigravity.systemPrompt.append` (agy
+        // >= `antigravity::MIN_VERSION`) adds to agy's own system prompt.
+        injection_mechanism: InjectionMechanism::SessionMeta,
         // `configOptions[id="model"]` takes the base id ("gemini-3.8-flash")
         // or an effort variant ("gemini-3.8-flash-low"); `thought_level`
         // carries the effort. A saved model agy no longer offers fails setup
