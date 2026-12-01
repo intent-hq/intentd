@@ -1196,13 +1196,27 @@ fn default_model_belongs_to_provider(
     let Some(effective_provider) = effective_provider else {
         return false;
     };
-    ensure_bare_model_matches_provider(
-        "agent.create",
-        &services.cached_models(),
-        effective_provider,
-        model,
-    )
-    .is_ok()
+    // A resolver-derived default must be a model the effective provider's
+    // catalog actually offers. A warm catalog that lacks the id disproves
+    // ownership outright: a stale settings default (claude-code's "sonnet"
+    // after the default provider moved to dsh) must fall through to the
+    // catalog default even when no other provider's cold catalog claims it
+    // (intent-hq/intent#10394). With no catalog entry for the effective
+    // provider, keep the asymmetric cross-provider rule.
+    match services
+        .cached_models()
+        .cached_catalog_claims(effective_provider, model)
+    {
+        Some(true) => true,
+        Some(false) => false,
+        None => ensure_bare_model_matches_provider(
+            "agent.create",
+            &services.cached_models(),
+            effective_provider,
+            model,
+        )
+        .is_ok(),
+    }
 }
 
 /// Reject a provider id that is not in the ACP registry with `-32602`
