@@ -2109,6 +2109,18 @@ In test builds, page-load failures also show the same message and **Retry** dire
 in the preview. Test-build behavior pending its frontend release.
 If the page closed itself, its empty page shows the message and **Retry** directly.
 
+## Open daemon links in the workspace browser
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/link-handler.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; src/lib/components/ui/tooltip/LinkTooltip.svelte; src/shared/utils/link-helpers.ts; messages/en.json. -->
+
+In a workspace, clicking a `daemon.localhost` or `client.localhost` link in a chat,
+a note or script output opens it in the workspace browser, not the system browser:
+only Intent resolves these names, `daemon.localhost` to the daemon's machine and
+`client.localhost` to yours. Hovering one shows **Click to open in app**. Most
+other web links open in the system browser unless you hold **⌘** (**Ctrl** on
+Windows and Linux) while clicking. Outside a workspace, such as in Settings, these
+links open in the system browser. Older versions may differ.
+
 ## View images in desktop browser popups
 
 <!-- Sources: packages/cloudlands-fe/src/main/webview-security.ts; packages/cloudlands-fe/src/features/browser/main/popup-image-preview.ts. -->
