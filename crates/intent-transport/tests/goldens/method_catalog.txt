@@ -168,6 +168,7 @@ router app.storage.get
 router app.storage.list
 router app.storage.set
 router app.uninstall
+router assistant.resolve
 router client.list
 router cloudMachines.configure
 router cloudMachines.kill
