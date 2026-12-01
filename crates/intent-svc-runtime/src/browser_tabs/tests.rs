@@ -837,3 +837,132 @@ async fn hello_rehome_never_writes_rows_of_an_old_host_that_binds_mid_rehome() {
         "no rehome event"
     );
 }
+
+async fn add_host_member(store: &Store, id: &str) -> intent_core::PrincipalId {
+    let member = intent_core::Principal {
+        id: intent_core::PrincipalId::from_string(id),
+        identity: None,
+        github_user_id: None,
+        login: None,
+        display_name: None,
+        avatar_url: None,
+        is_primary: false,
+        created_at: intent_core::now_iso(),
+        updated_at: intent_core::now_iso(),
+    };
+    store.upsert_principal(&member).await.expect("principal");
+    sqlx::query("INSERT INTO host_member (principal_id, added_at) VALUES (?, ?)")
+        .bind(&member.id.0)
+        .bind(intent_core::now_iso())
+        .execute(store.write_pool())
+        .await
+        .expect("host member");
+    member.id
+}
+
+async fn ensure_chief(store: &Store) -> WorkspaceId {
+    let chief = WorkspaceId::from(intent_core::CHIEF_WORKSPACE_ID);
+    if store.get_workspace(&chief).await.is_err() {
+        store
+            .insert_workspace(&workspace(&chief))
+            .await
+            .expect("chief");
+    }
+    chief
+}
+
+/// `browser.listTabs { hosted: true }`: every open row of the host across
+/// workspaces, oldest first; other hosts' rows and closed rows are absent.
+#[tokio::test]
+async fn hosted_list_returns_the_hosts_open_rows_across_workspaces() {
+    use intent_core::WorkspaceApi;
+
+    let (_tmp, store, services, _live, ws) = rehome_fixture(&["dev-1", "dev-2"]).await;
+    let ws2 = WorkspaceId::new();
+    store.insert_workspace(&workspace(&ws2)).await.expect("ws2");
+    let dev1 = ClientId::from_string("dev-1");
+    let dev2 = ClientId::from_string("dev-2");
+    for (host, ws, tab) in [
+        (&dev1, &ws, "first"),
+        (&dev2, &ws, "foreign"),
+        (&dev1, &ws2, "second"),
+        (&dev1, &ws2, "closed"),
+    ] {
+        services
+            .browser_tab_upsert(host.clone(), input(ws, tab))
+            .await
+            .expect("seed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    services
+        .browser_tab_remove(dev1.clone(), "closed".to_string())
+        .await
+        .expect("close");
+
+    let tabs = intent_core::with_caller(
+        intent_core::Caller::Daemon,
+        services.browser_list_hosted_tabs(dev1.clone()),
+    )
+    .await
+    .expect("hosted list");
+    let rows: Vec<(&str, &WorkspaceId)> = tabs
+        .iter()
+        .map(|t| (t.tab_id.as_str(), &t.workspace_id))
+        .collect();
+    assert_eq!(rows, [("first", &ws), ("second", &ws2)]);
+    assert!(tabs.iter().all(|t| t.host_client_id == dev1));
+
+    let none = intent_core::with_caller(
+        intent_core::Caller::Daemon,
+        services.browser_list_hosted_tabs(ClientId::from_string("nobody")),
+    )
+    .await
+    .expect("empty host");
+    assert!(none.is_empty());
+}
+
+/// Rows in a workspace the caller may not read are omitted from the hosted
+/// list (the per-workspace form's `require_member` gate), not an error: a
+/// host member never sees the host's Chief tab, while the per-workspace form
+/// still refuses Chief outright.
+#[tokio::test]
+async fn hosted_list_omits_rows_in_workspaces_the_caller_cannot_read() {
+    use intent_core::{Caller, HostRole, WorkspaceApi};
+
+    let (_tmp, store, services, _live, ws) = rehome_fixture(&["p-mem:dev"]).await;
+    let member = add_host_member(&store, "p-mem").await;
+    let chief = ensure_chief(&store).await;
+    let host = ClientId::from_string("p-mem:dev");
+    services
+        .browser_tab_upsert(host.clone(), input(&ws, "managed"))
+        .await
+        .expect("seed managed");
+    services
+        .browser_tab_upsert(host.clone(), input(&chief, "chief-tab"))
+        .await
+        .expect("seed chief");
+
+    let as_member = || Caller::Wire {
+        principal_id: member.clone(),
+        host_role: HostRole::Member,
+    };
+    let tabs =
+        intent_core::with_caller(as_member(), services.browser_list_hosted_tabs(host.clone()))
+            .await
+            .expect("hosted list");
+    let ids: Vec<&str> = tabs.iter().map(|t| t.tab_id.as_str()).collect();
+    assert_eq!(ids, ["managed"], "the Chief row is omitted");
+
+    let err = intent_core::with_caller(as_member(), services.browser_list_tabs(chief.clone()))
+        .await
+        .expect_err("per-workspace Chief read is refused");
+    assert!(matches!(err, intent_core::Error::NotFound(_)), "{err:?}");
+
+    let all = intent_core::with_caller(
+        Caller::Daemon,
+        services.browser_list_hosted_tabs(host.clone()),
+    )
+    .await
+    .expect("unconstrained hosted list");
+    assert_eq!(all.len(), 2, "an unconstrained caller sees every row");
+}

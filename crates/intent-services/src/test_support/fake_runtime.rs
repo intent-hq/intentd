@@ -733,6 +733,7 @@ impl RuntimePort for FakeRuntime {
         fn terminal_list<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn terminal_read_output<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId, terminal_id: String, max_lines: Option<i64>, paginate: Option<bool>, page_token: Option<String>) -> BoxFuture<'a, Result<serde_json::Value>>;
         fn browser_list_tabs<'a>(&'a self, svc: &'a Services, workspace_id: WorkspaceId) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
+        fn browser_list_hosted_tabs<'a>(&'a self, svc: &'a Services, host: ClientId) -> BoxFuture<'a, Result<Vec<BrowserTab>>>;
         fn browser_upsert_tab<'a>(&'a self, svc: &'a Services, host: ClientId, tab: BrowserTabInput) -> BoxFuture<'a, Result<BrowserTab>>;
         fn browser_remove_tab<'a>(&'a self, svc: &'a Services, host: ClientId, tab_id: String) -> BoxFuture<'a, Result<()>>;
         fn browser_sync_tabs<'a>(&'a self, svc: &'a Services, host: ClientId, tabs: Vec<BrowserTabInput>) -> BoxFuture<'a, Result<Vec<String>>>;

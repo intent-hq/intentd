@@ -61,14 +61,19 @@ pub(crate) enum BrowserMethod {
     CloseTab,
 }
 
-impl BrowserMethod {
-    /// Whether the method reports as a tab host and therefore needs the
-    /// connection's hello-bound identity. Only these three resolve it: the
-    /// lookup is an indexed read under the reverse registry lock, and
-    /// `browser.listTabs` / `browser.exec` never consume the identity, so
-    /// they skip it entirely and the list fast path stays free of it.
+impl BrowserRequest {
+    /// Whether the request acts as a tab host and therefore needs the
+    /// connection's hello-bound identity: the three host reports, plus
+    /// `browser.listTabs { hosted: true }` ("rows hosted by me"). The lookup
+    /// is an indexed read under the reverse registry lock; the per-workspace
+    /// `browser.listTabs`, `browser.exec` and the routed methods never
+    /// consume the identity, so they skip it and stay free of it.
     pub(crate) fn reports_as_host(&self) -> bool {
-        matches!(self, Self::UpsertTab | Self::RemoveTab | Self::SyncTabs)
+        match self.method {
+            BrowserMethod::UpsertTab | BrowserMethod::RemoveTab | BrowserMethod::SyncTabs => true,
+            BrowserMethod::ListTabs => self.params.get("hosted") == Some(&Value::Bool(true)),
+            _ => false,
+        }
     }
 }
 
@@ -273,7 +278,10 @@ fn parse_tab_input(
 }
 
 /// `browser.listTabs { workspaceId }` → `{ tabs: [Tab & { hostName?,
-/// hostConnected }] }`. Presence comes from the reverse registry's
+/// hostConnected }] }`; `browser.listTabs { hosted: true }` → the same shape
+/// for every open row this connection's hello'd `clientId` hosts, across the
+/// workspaces the caller may read (oldest first). `hosted` must be a boolean
+/// and excludes `workspaceId`; `hosted: false` is the per-workspace form. Presence comes from the reverse registry's
 /// mutation-maintained presence index
 /// ([`crate::reverse::PrimaryReverseRegistry::host_presence`]): a host with
 /// any live hello'd connection is `hostConnected` and carries its hello
@@ -284,12 +292,26 @@ async fn list_tabs(
     params: &Map<String, Value>,
     tabs: &TabContext<'_>,
 ) -> Result<Value, (i32, String, Option<Value>)> {
-    let workspace_id = required_str(params, "workspaceId")?;
-    let rows = tabs
-        .api
-        .browser_list_tabs(WorkspaceId(workspace_id.to_string()))
-        .await
-        .map_err(|e| domain_err(&e))?;
+    let hosted = match params.get("hosted") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(invalid("Invalid parameter: hosted must be a boolean")),
+    };
+    let rows = if hosted {
+        if params.contains_key("workspaceId") {
+            return Err(invalid(
+                "Invalid parameter: workspaceId and hosted are exclusive",
+            ));
+        }
+        let host = require_host("browser.listTabs", tabs)?;
+        tabs.api.browser_list_hosted_tabs(host).await
+    } else {
+        let workspace_id = required_str(params, "workspaceId")?;
+        tabs.api
+            .browser_list_tabs(WorkspaceId(workspace_id.to_string()))
+            .await
+    }
+    .map_err(|e| domain_err(&e))?;
     let hosts: HashSet<&ClientId> = rows.iter().map(|tab| &tab.host_client_id).collect();
     let presence = tabs
         .registry
