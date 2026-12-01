@@ -1390,15 +1390,8 @@ async fn dispatch(
         "task" => crate::stack_frame::boxed_await(|| task_methods(api, method, params)).await,
         "comment" => crate::stack_frame::boxed_await(|| comment_methods(api, method, params)).await,
         "event" => crate::stack_frame::boxed_await(|| event_methods(api, method, params)).await,
-        "assistant" if method == "assistant.resolve" => {
-            let selected = match params.get("agentId") {
-                None => None,
-                Some(Value::String(id)) if !id.is_empty() && !id.contains('\0') => {
-                    Some(AgentId::from(id.as_str()))
-                }
-                Some(_) => return Err(invalid_params("agentId must be a nonempty string")),
-            };
-            api.assistant_resolve(selected).await.map_err(domain_to_rpc)
+        "assistant" => {
+            crate::stack_frame::boxed_await(|| assistant_methods(api, method, params)).await
         }
         "agent" => crate::stack_frame::boxed_await(|| agent_methods(api, method, params)).await,
         "secret" => crate::stack_frame::boxed_await(|| secret_methods(api, method, params)).await,
@@ -3207,6 +3200,26 @@ async fn event_methods(
                 page_token: opt_str(params, "nextToken"),
             };
             api.event_query(ws, query).await.map_err(domain_to_rpc)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn assistant_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "assistant.resolve" => {
+            let selected = match params.get("agentId") {
+                None => None,
+                Some(Value::String(id)) if !id.is_empty() && !id.contains('\0') => {
+                    Some(AgentId::from(id.as_str()))
+                }
+                Some(_) => return Err(invalid_params("agentId must be a nonempty string")),
+            };
+            api.assistant_resolve(selected).await.map_err(domain_to_rpc)
         }
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }
