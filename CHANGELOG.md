@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.330] - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(scripts)* Refuse a restart of a remote run removed during the link lookup ([#3947](https://github.com/intent-hq/intentd/pull/3947))
+
+
 ## [0.11.329] - 2026-11-30
 
 ### 🚀 Features
