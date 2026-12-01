@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.332] - 2026-12-01
+
+### 🚀 Features
+
+- *(apps)* Enable M3 privileged capabilities on Windows ([#3909](https://github.com/intent-hq/intentd/pull/3909))
+- *(browser)* List a host's tabs across workspaces with listTabs hosted ([#3961](https://github.com/intent-hq/intentd/pull/3961))
+- *(antigravity)* Send instructions through agy's native system prompt ([#3963](https://github.com/intent-hq/intentd/pull/3963))
+
+### 🔧 Refactor
+
+- *(services)* One shared probe for whether an idle agent is still waiting ([#3960](https://github.com/intent-hq/intentd/pull/3960))
+
+
 ## [0.11.331] - 2026-12-01
 
 ### 🐛 Bug Fixes
