@@ -89,11 +89,14 @@ impl Services {
     }
 
     /// The target workspace when it is a direct relative of `workspace_id`
-    /// that the caller can see; otherwise a not-found naming the rule.
+    /// that the caller can see (or, with `allow_self`, `workspace_id`
+    /// itself); otherwise a not-found naming the rule. The reads allow self:
+    /// an agent can already read its own workspace's agents.
     pub(crate) async fn lineage_relative_op(
         &self,
         workspace_id: WorkspaceId,
         target_workspace_id: WorkspaceId,
+        allow_self: bool,
     ) -> Result<Workspace> {
         self.require_member(&workspace_id).await?;
         let current = self.store.get_workspace(&workspace_id).await?;
@@ -101,7 +104,7 @@ impl Services {
             .visible_workspace(&target_workspace_id)
             .await?
             .ok_or_else(|| not_relative(&target_workspace_id))?;
-        if !are_relatives(&current, &target) {
+        if !(allow_self && current.id == target.id) && !are_relatives(&current, &target) {
             return Err(not_relative(&target_workspace_id));
         }
         Ok(target)
@@ -120,7 +123,7 @@ impl Services {
         priority: Option<String>,
     ) -> Result<Value> {
         let source = self
-            .lineage_relative_op(workspace_id.clone(), target_workspace_id.clone())
+            .lineage_relative_op(workspace_id.clone(), target_workspace_id.clone(), false)
             .await?;
         let caller = self.require_agent_session(&caller_agent_id).await?;
         if caller.workspace_id != workspace_id || caller.status == AgentStatus::Deleted {

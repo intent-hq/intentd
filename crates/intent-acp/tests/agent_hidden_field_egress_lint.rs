@@ -101,6 +101,10 @@ const ALLOWLIST: Allowlist<'static> = Allowlist {
         ("crates/intent-acp/src/mcp_server/bindings/agent.rs", "ws.agent."),
         ("crates/intent-acp/src/mcp_server/bindings/event.rs", "ws.event."),
         (
+            "crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs",
+            "ws.crossWorkspace.",
+        ),
+        (
             "crates/intent-acp/src/mcp_server/bindings/app/agents.rs",
             "ws.app.agents.",
         ),

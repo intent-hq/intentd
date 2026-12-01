@@ -240,6 +240,7 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
     let js = format!(
         r"
         const fail = (what, value) => {{ throw new Error(what + ': ' + JSON.stringify(value)); }};
+        try {{
         const me = await ws.workspace.details();
         if (me.parent?.id !== '{parent}' || me.parent.title !== 'Parent plan'
             || me.parent.markdownLink !== '[Parent plan](intent://local/workspace/{parent})'
@@ -255,16 +256,22 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
         if (!JSON.stringify(convo.messages).includes('parent finished the schema')) fail('parent conversation', convo);
         const sent = await ws.crossWorkspace.send('{parent}', '{parent_agent}', 'hello from the child');
         if (!sent.ok || sent.workspaceId !== '{parent}') fail('send', sent);
-        const denied = async (label, call) => {{
-            try {{ await call(); }} catch (e) {{ if (String(e).includes('lineage') || String(e).includes('same repository')) return; fail(label + ' wrong error', String(e)); }}
-            fail(label + ' was not denied', null);
+        const denied = async (label, expected, call) => {{
+            let error = null;
+            try {{ await call(); }} catch (e) {{ error = String(e); }}
+            if (error === null) fail(label + ' was not denied', null);
+            if (!error.includes(expected)) fail(label + ' wrong error', error);
         }};
-        await denied('foreign note', () => ws.crossWorkspace.readNote('{other}', '{parent_note}'));
-        await denied('foreign agents', () => ws.crossWorkspace.listAgents('{other}'));
-        await denied('foreign conversation', () => ws.crossWorkspace.readConversation('{other}', '{other_agent}'));
-        await denied('foreign send', () => ws.crossWorkspace.send('{other}', '{other_agent}', 'nope'));
-        await denied('agent outside target', () => ws.crossWorkspace.readConversation('{parent}', '{other_agent}'));
+        await denied('foreign note', 'same repository', () => ws.crossWorkspace.readNote('{other}', '{parent_note}'));
+        await denied('foreign agents', 'lineage', () => ws.crossWorkspace.listAgents('{other}'));
+        await denied('foreign conversation', 'lineage', () => ws.crossWorkspace.readConversation('{other}', '{other_agent}'));
+        await denied('foreign send', 'lineage', () => ws.crossWorkspace.send('{other}', '{other_agent}', 'nope'));
+        await denied('agent outside target', 'not found', () => ws.crossWorkspace.readConversation('{parent}', '{other_agent}'));
+        await denied('send to own workspace', 'lineage', () => ws.crossWorkspace.send('{child}', '{child_agent}', 'nope'));
         await ws.note.add('{child_note}', {{ content: 'lineage checks passed' }});
+        }} catch (e) {{
+            await ws.note.add('{child_note}', {{ content: 'FAILED ' + String(e) }});
+        }}
         return 'ok';
         ",
         parent = parent_id.0,
@@ -273,6 +280,8 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
         other = other_id.0,
         other_agent = other_agent.0,
         child_note = child_note.id.0,
+        child = child_id.0,
+        child_agent = child_agent.0,
     );
     let behavior = serde_json::json!({
         "toolCall": {

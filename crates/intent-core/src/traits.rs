@@ -9770,9 +9770,9 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
-    /// The `ws.crossWorkspace` lineage gate (§5.11 "Lineage access"): the
-    /// target workspace when it is a direct parent or child of
-    /// `workspace_id` that the caller can see, else `NotFound`.
+    /// The `ws.crossWorkspace` lineage read gate (§5.11 "Lineage access"):
+    /// the target workspace when it is `workspace_id` itself or a direct
+    /// parent or child the caller can see, else `NotFound`.
     fn cross_workspace_lineage_target(
         &self,
         workspace_id: WorkspaceId,

@@ -22854,7 +22854,7 @@ impl WorkspaceApi for Services {
         workspace_id: WorkspaceId,
         target_workspace_id: WorkspaceId,
     ) -> BoxFuture<'_, Result<Workspace>> {
-        Box::pin(self.lineage_relative_op(workspace_id, target_workspace_id))
+        Box::pin(self.lineage_relative_op(workspace_id, target_workspace_id, true))
     }
 
     fn cross_workspace_send(
