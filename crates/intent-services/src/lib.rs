@@ -53,6 +53,7 @@ use intent_store::{EventQuery, IdempotencyReservation, NewEvent, Store};
 use stack_frame::boxed_await;
 
 use crate::principal_ops::{TurnSender, TurnTarget, TurnText};
+use crate::waiting_reasons::{WaitPolicy, WaitingClass, WaitingKind, WaitingProbe, WaitingReasons};
 
 pub use intent_core::{Error, Result, WorkspaceApi};
 
@@ -336,6 +337,7 @@ mod truncated_read_guard_tests;
 mod unsloth_server;
 mod unsloth_switch;
 mod voice_ops;
+mod waiting_reasons;
 mod workspace_branch;
 mod workspace_check_cadence;
 mod workspace_status;
@@ -9708,7 +9710,13 @@ impl Services {
         if !self.has_interim_skipped_idle(child_id) {
             return;
         }
-        if self.has_ready_to_send(child_id) || self.agent_is_busy(child_id.clone()) {
+        let waiting = self
+            .agent_waiting_reasons(
+                WaitingProbe::agent(child_id),
+                WaitPolicy::CompletionRedelivery,
+            )
+            .await;
+        if waiting.has(WaitingKind::ReadyToSend) || waiting.has(WaitingKind::Busy) {
             return;
         }
         // Soft-retire inertness: a retired session's watches settle via its
@@ -9729,12 +9737,7 @@ impl Services {
         // though it no longer appears in the active-monitor query below.
         // Check before consuming provenance OR sealing a delegating group.
         // Errors also defer: no row/event need exist to trigger recovery.
-        if self
-            .store
-            .script_monitor_pending_for_agent(child_id)
-            .await
-            .unwrap_or(true)
-        {
+        if waiting.has(WaitingKind::PendingScriptWake) {
             self.schedule_pending_completion_retry(child_id);
             return;
         }
@@ -9767,22 +9770,7 @@ impl Services {
         // the owed advisory is exactly what the deferral would starve; fall
         // through and run the advisory-ALLOWED delivery variant instead.
         let advisory_pending = self.has_advisory_pending_interim_skip(child_id);
-        if !advisory_pending
-            && (!self
-                .ports
-                .runtime()
-                .active_hooks_for_agent(self, child_id)
-                .await
-                .is_empty()
-                || (!self.active_pr_monitors_for_agent(child_id).await.is_empty()
-                    || !self
-                        .ports
-                        .runtime()
-                        .active_script_monitors_for_agent(self, child_id)
-                        .await
-                        .is_empty())
-                || !self.list_event_subscriptions_for_agent(child_id).is_empty())
-        {
+        if !advisory_pending && waiting.any_external() {
             // monorepo#2532 Gap B provenance gate: when the marker was
             // recorded by a REGISTRATION-TIME deferral, the persisted report
             // predates the watcher — the #1945 bypass would deliver that
@@ -10437,104 +10425,76 @@ impl Services {
         // running turn is caught by the busy probe. (A snapshot, not a lock:
         // an enqueue landing after both probes can still race a premature
         // wake, but the window shrinks from emit→delivery to check→wake.)
-        // The two probes are split (queue first, busy only when the queue is
-        // empty, preserving the combined probe's short-circuit order) because
-        // the advisory-pending marker below needs to know when the interim
-        // classification came SOLELY from the busy probe (monorepo#1297).
-        let queue_ready = event.event_type == AGENT_IDLE && self.has_ready_to_send(child_id);
-        let busy_interim =
-            event.event_type == AGENT_IDLE && !queue_ready && self.agent_is_busy(child_id.clone());
-        let pending_script_wake = event.event_type == AGENT_IDLE
-            && self
-                .store
-                .script_monitor_pending_for_agent(child_id)
-                .await
-                .unwrap_or(true);
-        let queue_interim = queue_ready || busy_interim || pending_script_wake;
+        //
         // monorepo#1945: an `agent:idle` carrying a non-empty
         // completionReport (stamped by every idle emit site from the
         // session's persisted report, set exclusively by
         // `agent.reportToParent`) is the child's EXPLICIT completion signal —
-        // it settles like a regular idle, bypassing the hook- and
-        // pr-monitor-waiting deferrals below. The still-armed monitor/hook is
-        // a courtesy watch, not pending work (the motivating case: "PR ready
+        // it settles like a regular idle, bypassing the external-wait
+        // deferrals below. The still-armed monitor/hook/subscription is a
+        // courtesy watch, not pending work (the motivating case: "PR ready
         // to merge — monitor stays armed for late comments", where the merge
         // decision belongs to the parent the withheld wake was supposed to
-        // inform). Settlement never cancels the monitor/hook: a later fire
-        // still wakes the (settled) child normally. Aligns the live path
-        // with the rehydration `is_idle_and_genuinely_complete` predicate,
-        // which always required the report. Reports are cleared at each
-        // turn's start, so a stamp always reflects the turn that just ended.
+        // inform). Settlement never cancels them: a later fire still wakes
+        // the (settled) child normally. Aligns the live path with the
+        // rehydration `is_idle_and_genuinely_complete` predicate, which
+        // always required the report. Reports are cleared at each turn's
+        // start, so a stamp always reflects the turn that just ended.
         let completion_reported =
             event.event_type == AGENT_IDLE && event_completion_report(&event.data).is_some();
-        // Idle-visibility deferral: probe the hook store LIVE (not the
-        // emit-time `waitingOnHooks` stamp — a hook that settled between
-        // emit and delivery must not defer). Probed even when the idle is
-        // already queue-interim, because the GROUPED branch below needs the
-        // hook classification independently (an interim idle still records
-        // for groups; a hook-waiting one must not). The probed entries are
-        // kept: the advisory wake below names them.
-        let active_hooks: Vec<serde_json::Value> =
-            if event.event_type == AGENT_IDLE && !completion_reported {
-                self.ports
-                    .runtime()
-                    .active_hooks_for_agent(self, child_id)
-                    .await
-            } else {
-                Vec::new()
-            };
-        let active_script_monitors = if event.event_type == AGENT_IDLE && !completion_reported {
-            self.ports
-                .runtime()
-                .active_script_monitors_for_agent(self, child_id)
-                .await
+        // Every probe is LIVE (not the emit-time stamps — a hook that settled
+        // between emit and delivery must not defer) and independent, because
+        // the GROUPED branch below needs each classification on its own (an
+        // interim idle still records for groups; a hook-waiting one must
+        // not). The hook and subscription entries are kept: the advisory
+        // wake below names them.
+        let mut waiting = if event.event_type == AGENT_IDLE {
+            self.agent_waiting_reasons(
+                WaitingProbe::agent(child_id).completion_reported(completion_reported),
+                WaitPolicy::CompletionDelivery,
+            )
+            .await
         } else {
-            Vec::new()
+            WaitingReasons::default()
         };
-        let hook_waiting = !active_hooks.is_empty() || !active_script_monitors.is_empty();
-        // Idle-visibility deferral (unified external-wait, mirrors
-        // `hook_waiting` exactly): an `agent:idle` for a child that owns
-        // active PR monitors is not its real completion — a monitored PR's
-        // own poll loop will wake the agent when it changes or settles.
-        // Probed live, same as the hook probe, and independently of
-        // `hook_waiting` so the GROUPED branch below can defer on either.
-        let pr_monitor_waiting = if event.event_type == AGENT_IDLE && !completion_reported {
-            !self.active_pr_monitors_for_agent(child_id).await.is_empty()
-        } else {
-            false
-        };
+        let queue_ready = waiting.has(WaitingKind::ReadyToSend);
+        // Busy alone (queue empty): the advisory-pending marker below needs
+        // to know when the interim classification came SOLELY from the busy
+        // probe (monorepo#1297).
+        let busy_interim = !queue_ready && waiting.has(WaitingKind::Busy);
+        let pending_script_wake = waiting.has(WaitingKind::PendingScriptWake);
+        let queue_interim = waiting.any(WaitingClass::Redrive);
+        // Bounded external waits (hooks, script monitors) wake the child on
+        // their own and never advise.
+        let hook_waiting = waiting.any(WaitingClass::BoundedExternal);
+        let active_hooks = std::mem::take(&mut waiting.hooks);
+        // An `agent:idle` for a child that owns active PR monitors is not its
+        // real completion — a monitored PR's own poll loop will wake the
+        // agent when it changes or settles.
+        let pr_monitor_waiting = waiting.has(WaitingKind::PrMonitors);
         let active_pr_monitors = if pr_monitor_waiting {
             self.legacy_pr_monitor_wait_entries(child_id).await
         } else {
             Vec::new()
         };
-        // Idle-visibility deferral (event subscriptions): an `agent:idle` for
-        // a child that holds live `event.subscribe` subscriptions is not its
-        // real completion — a matching event wakes it again. Like PR
-        // monitors, subscriptions have no TTL, so this wait also advises.
-        // Read live from the in-memory registry.
-        let active_event_subscriptions = if event.event_type == AGENT_IDLE && !completion_reported {
-            self.event_subscription_wait_entries(child_id)
-        } else {
-            Vec::new()
-        };
-        let subscription_waiting = !active_event_subscriptions.is_empty();
+        // Live `event.subscribe` subscriptions: a matching event wakes the
+        // child again. Like PR monitors, subscriptions have no TTL.
+        let active_event_subscriptions = std::mem::take(&mut waiting.event_subscriptions);
         // Unbounded waits (no TTL) advise the watcher instead of parking it
         // in silence; bounded hook/script-monitor waits never advise.
-        let advisable_wait = pr_monitor_waiting || subscription_waiting;
+        let advisable_wait = waiting.any(WaitingClass::UnboundedExternal);
         // Idle-visibility deferral (issue intent-hq/monorepo#1468): an
         // `agent:idle` for a child that itself holds live outgoing completion
         // watches on other, unsettled agents is not its real completion — it
-        // will run again when a watched target completes. Classified LIVE at
-        // delivery time (like the hook probe) and with the idle-cycle deadlock
-        // guard baked into the predicate. This defers WATCH delivery only; it
-        // must NOT defer the child's own after_all group seal (see the
-        // `interim_idle` vs. `seal_interim` split below): a coordinator that
-        // delegated with `after_all` always holds grouped outgoing watches on
-        // its own children, so gating the seal on agent-waiting would deadlock
-        // the group (the seal is what ends the coordinator's delegating turn).
-        let agent_waiting =
-            event.event_type == AGENT_IDLE && self.agent_is_waiting_on_agents(child_id);
+        // will run again when a watched target completes. The idle-cycle
+        // deadlock guard is baked into the predicate. This defers WATCH
+        // delivery only; it must NOT defer the child's own after_all group
+        // seal (see the `interim_idle` vs. `seal_interim` split below): a
+        // coordinator that delegated with `after_all` always holds grouped
+        // outgoing watches on its own children, so gating the seal on
+        // agent-waiting would deadlock the group (the seal is what ends the
+        // coordinator's delegating turn).
+        let agent_waiting = waiting.any(WaitingClass::OtherAgents);
         // Two interim notions:
         // - `seal_interim` (queue/busy/hook/pr-monitor/event-subscription):
         //   the child may run ANOTHER turn that delegates more children, so

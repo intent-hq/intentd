@@ -41,6 +41,7 @@ use intent_core::{now_iso, AgentId, Error, Event, Result, WorkspaceId};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::waiting_reasons::{WaitPolicy, WaitingKind, WaitingProbe};
 use crate::Services;
 
 /// The lease scope that orders strict ask registrations of one (parent,
@@ -2023,78 +2024,68 @@ impl Services {
                     // not leave a watch armed on an inert session.
                     let is_idle_complete = if !is_retired
                         && matches!(session.status, AgentStatus::RuntimeIdle)
+                        && session.completion_report.is_some()
                     {
-                        let has_report = session.completion_report.is_some();
-                        let settled = match self.store.get_interrupted_agent(child_id).await {
-                            Ok(opt) => has_report && opt.is_none(),
-                            Err(e) => {
-                                tracing::warn!(
-                                    "completion-watch reconciliation: interrupted_agent check \
-                                     failed for {}: {e}",
-                                    child_id.0
-                                );
-                                false
-                            }
+                        // RuntimeIdle: genuinely complete only with a
+                        // completion report and nothing still waiting (same
+                        // conservative predicate as
+                        // reconcile_group_on_rehydration). A retired child
+                        // skips this block entirely — its idle deferrals
+                        // must not leave a watch armed on an inert session.
+                        let policy = match call_site {
+                            WatchReconcileCallSite::Registration => WaitPolicy::WatchRegistration,
+                            WatchReconcileCallSite::Rehydration => WaitPolicy::WatchRehydration,
                         };
-                        // Agent-waiting deferral (issue intent-hq/monorepo#1468):
-                        // an idle child that itself holds live outgoing
-                        // completion watches on other agents has not settled —
-                        // it will run again when a watched target completes.
-                        // Record the interim-skip marker (like the live
-                        // delivery path) so the backstops (`agent.unwatch`,
-                        // `agent.cancelSubscriptions`) can synthesize the real
-                        // completion if the last outgoing watch disappears
-                        // without a wake, then leave the watch armed.
-                        if settled && self.agent_is_waiting_on_agents(child_id) {
+                        let reasons = self
+                            .agent_waiting_reasons(WaitingProbe::agent(child_id), policy)
+                            .await;
+                        if reasons.has(WaitingKind::Interrupted) {
+                            // Interrupted (or unreadable): the resume sweep
+                            // re-runs it, and the live pipeline delivers.
+                            false
+                        } else if reasons.has(WaitingKind::OutgoingWatches) {
+                            // Agent-waiting deferral (issue
+                            // intent-hq/monorepo#1468): the child runs again
+                            // when a watched target completes. Record the
+                            // interim-skip marker (like the live delivery
+                            // path) so the backstops (`agent.unwatch`,
+                            // `agent.cancelSubscriptions`) can synthesize the
+                            // real completion if the last outgoing watch
+                            // disappears without a wake, then leave the watch
+                            // armed.
                             if watch_ids.is_some() {
                                 self.mark_interim_skipped_idle_preserving_provenance(child_id);
                             } else {
                                 self.mark_interim_skipped_idle(child_id);
                             }
                             return;
-                        }
-                        // Registration-time hook/PR-monitor/event-subscription
-                        // deferral (monorepo#2532 Gap B; subscriptions added
-                        // with monorepo#2972): a NEW explicit watch on a
-                        // reported idle child that still owns active hooks,
-                        // PR monitors, or live event subscriptions asks for
-                        // the child's NEXT completion —
-                        // the caller already has the report, so an instant
-                        // synthetic idle (whose #1945 report bypass would
-                        // skip the live path's deferrals) fires the fresh
-                        // watch with the STALE report. Defer like the
-                        // agent-waiting branch above: record the interim-skip
-                        // marker WITH stale-report provenance — so the
-                        // redelivery backstop's own #1945 bypass also keeps
-                        // deferring while hooks/monitors remain — and leave
-                        // the watch armed; the LAST hook/monitor
-                        // terminal-transition backstop
-                        // (`redeliver_completion_after_queue_mutation`)
-                        // synthesizes the real completion. Boot REHYDRATION
-                        // keeps current semantics (report = settlement; a
-                        // missed wake must deliver at boot — e.g. SUB-1
-                        // sender-watches that get no report-time wake).
-                        if settled
-                            && matches!(call_site, WatchReconcileCallSite::Registration)
-                            && (!self
-                                .ports
-                                .runtime()
-                                .active_hooks_for_agent(self, child_id)
-                                .await
-                                .is_empty()
-                                || (!self.active_pr_monitors_for_agent(child_id).await.is_empty()
-                                    || !self
-                                        .ports
-                                        .runtime()
-                                        .active_script_monitors_for_agent(self, child_id)
-                                        .await
-                                        .is_empty())
-                                || !self.list_event_subscriptions_for_agent(child_id).is_empty())
-                        {
+                        } else if reasons.any_external() {
+                            // Registration-time external-wait deferral
+                            // (monorepo#2532 Gap B; subscriptions added with
+                            // monorepo#2972): a NEW explicit watch on a
+                            // reported idle child that still owns hooks,
+                            // script or PR monitors, or event subscriptions
+                            // asks for the child's NEXT completion — the
+                            // caller already has the report, so an instant
+                            // synthetic idle (whose #1945 report bypass would
+                            // skip the live path's deferrals) fires the fresh
+                            // watch with the STALE report. Record the
+                            // interim-skip marker WITH stale-report
+                            // provenance — so the redelivery backstop's own
+                            // #1945 bypass also keeps deferring while the
+                            // waits remain — and leave the watch armed; the
+                            // LAST terminal-transition backstop
+                            // (`redeliver_completion_after_queue_mutation`)
+                            // synthesizes the real completion. Boot
+                            // REHYDRATION does not count external waits
+                            // (report = settlement; a missed wake must
+                            // deliver at boot — e.g. SUB-1 sender-watches
+                            // that get no report-time wake).
                             self.mark_interim_skipped_idle_stale_report(child_id);
                             return;
+                        } else {
+                            true
                         }
-                        settled
                     } else {
                         false
                     };
@@ -2625,69 +2616,31 @@ impl Services {
         agent_id: &AgentId,
         event_data: &serde_json::Value,
     ) {
-        // monorepo#1945: an idle whose event data carries a non-empty
-        // completionReport (stamped by the emit sites from the session's
-        // persisted report, set exclusively by `agent.reportToParent`) is
+        // An idle that is not the agent's settlement must not record yet: it
+        // runs again when a hook (stamped `waitingOnHooks` by the emit
+        // site), script or PR monitor, or matching event wakes it, when a
+        // finished script monitor delivers its pending wake, or when a
+        // watched agent settles (monorepo#1468; the idle-cycle guard is in
+        // the predicate). The genuine completion records through this path
+        // or the watch-delivery grouped branch later.
+        //
+        // monorepo#1945: an idle carrying a non-empty completionReport is
         // the child's EXPLICIT completion signal — it records regardless of
-        // active hooks or PR monitors, which stay armed (a later fire still
-        // wakes the settled child normally). Without this bypass a child
-        // that reported and idled while holding a TTL-less PR monitor would
-        // starve its group forever (the monitor only terminates on the
-        // merge decision the withheld aggregated wake was meant to inform).
-        // The agent-waiting deferral below is NOT bypassed (monorepo#1468).
+        // the external waits, which stay armed (a later fire still wakes the
+        // settled child). Without this a child that reported while holding a
+        // TTL-less PR monitor would starve its group forever. The
+        // agent-waiting deferral is NOT bypassed.
         let completion_reported = crate::event_completion_report(event_data).is_some();
-        // Idle-visibility deferral: a hook-waiting idle (the emit sites stamp
-        // `waitingOnHooks` onto the data before calling here) is NOT the
-        // child's settlement — it will run again when a hook dispatches,
-        // fails, or expires (TTL-bounded, §5.40) — so its group completion
-        // must not be recorded yet. The genuine completion (post-hook idle,
-        // failure, deletion, or the external-cancel redelivery) records
-        // through this path or the watch-delivery grouped branch later.
-        if !completion_reported
-            && event_data
-                .get("waitingOnHooks")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|hooks| !hooks.is_empty())
-        {
-            return;
-        }
-        // Idle-visibility deferral (unified external-wait, mirrors the hook
-        // check above): an agent that owns active PR monitors has not
-        // settled — its group completion must not be recorded yet. Not
-        // stamped onto `event_data` (internal classification only), so
-        // probed live here, matching the agent-waiting check below. Live
-        // event subscriptions defer the same way: a matching event wakes the
-        // agent again.
-        if !completion_reported
-            && (!self.active_pr_monitors_for_agent(agent_id).await.is_empty()
-                || !self
-                    .ports
-                    .runtime()
-                    .active_script_monitors_for_agent(self, agent_id)
-                    .await
-                    .is_empty()
-                || !self.list_event_subscriptions_for_agent(agent_id).is_empty())
-        {
-            return;
-        }
         if self
-            .store
-            .script_monitor_pending_for_agent(agent_id)
+            .agent_waiting_reasons(
+                WaitingProbe::agent(agent_id)
+                    .idle_event_data(event_data)
+                    .completion_reported(completion_reported),
+                WaitPolicy::GroupRecord,
+            )
             .await
-            .unwrap_or(true)
+            .is_waiting()
         {
-            return;
-        }
-        // Agent-waiting deferral (issue intent-hq/monorepo#1468): an idle
-        // agent that itself holds live outgoing completion watches on other
-        // agents has not settled — it will run again when a watched target
-        // completes, so its group completion must not be recorded yet.
-        // Classified live (with the idle-cycle deadlock guard) rather than from
-        // the emit-time `isWaitingForOtherAgents` stamp, matching the grouped
-        // branch of `deliver_completion_to_watches`; the genuine completion
-        // (post-wait idle, failure, deletion, or the watch-removal backstop
-        // redelivery) records through this path or that branch later.
-        if self.agent_is_waiting_on_agents(agent_id) {
             return;
         }
         // Find which group (if any) this agent belongs to — global lookup,
