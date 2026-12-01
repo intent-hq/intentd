@@ -132,21 +132,39 @@ fn node_resolve(base: &str, rel: &str) -> PathBuf {
 /// path escape workspace containment (intent-hq/intent#3839). A root that is
 /// itself the filesystem root (all separators, e.g. `/`) is distinguished from
 /// the empty root: it legitimately contains every absolute path.
+///
+/// The comparison is per path component after lexical normalization of the
+/// root, so a Windows root stored with mixed separators
+/// (`C:\Users\me\Developer/repo`) still contains the `\`-joined resolved path;
+/// a raw string prefix rejected every path in such a workspace. Windows
+/// components compare ASCII case-insensitively, like the filesystem.
 fn is_within(root: &str, full: &Path) -> bool {
     if root.is_empty() {
         return false;
     }
-    let root = root.trim_end_matches(['/', '\\']);
-    if root.is_empty() {
+    if root.trim_end_matches(['/', '\\']).is_empty() {
         // Non-empty root that was all separators: the workspace is rooted at
         // the filesystem root, which contains any absolute resolved path.
         return full.is_absolute();
     }
-    let full = full.to_string_lossy();
-    match full.strip_prefix(root) {
-        Some(rest) => rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'),
-        None => false,
-    }
+    let root = normalize_lexical(Path::new(root));
+    let mut full_comps = full.components();
+    root.components().all(|r| {
+        full_comps
+            .next()
+            .is_some_and(|f| component_eq(r.as_os_str(), f.as_os_str()))
+    })
+}
+
+#[cfg(windows)]
+fn component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn component_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a == b
 }
 
 /// Workspace-relative, forward-slash form of `path` for attribution rows:
@@ -1485,6 +1503,23 @@ mod tests {
         // The bogus write/mkdir targets must not have been created.
         assert!(!escape_file.exists());
         assert!(!escape_dir.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mixed_separator_root_contains_its_files() {
+        let root = r"C:\Users\me\Developer/anticheat";
+        assert!(is_within(root, &node_resolve(root, "README.md")));
+        assert!(is_within(root, &node_resolve(root, "src/main.rs")));
+        assert!(is_within(
+            root,
+            Path::new(r"c:\users\me\developer\anticheat")
+        ));
+        assert!(!is_within(root, &node_resolve(root, "../other/x")));
+        assert!(!is_within(
+            root,
+            Path::new(r"C:\Users\me\Developer\anticheat-escape\x")
+        ));
     }
 
     #[cfg(unix)]

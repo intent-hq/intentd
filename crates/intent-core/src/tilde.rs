@@ -7,9 +7,9 @@
 //! boundary with these helpers: a leading `~` / `~/` resolves to the user's
 //! home directory; `~user` forms and non-tilde paths pass through unchanged.
 //!
-//! Expansion is `/`-separated only: a Windows-style `~\` prefix is not
-//! recognized and passes through verbatim (the daemon's supported targets are
-//! unix-first). When no home directory can be resolved from the environment,
+//! Only a `/`-separated `~/` prefix is recognized: a Windows-style `~\` prefix
+//! passes through verbatim. The segments after `~/` are joined with the
+//! platform separator. When no home directory can be resolved from the environment,
 //! inputs also pass through unchanged.
 
 use std::path::{Path, PathBuf};
@@ -22,14 +22,14 @@ pub fn expand_tilde_with(input: &str, home: &Path) -> PathBuf {
         return home.to_path_buf();
     }
     if let Some(rest) = input.strip_prefix("~/") {
-        // Trim any extra leading separators (`~//repo`): `Path::join` with an
-        // absolute right-hand side would replace `home` entirely, silently
-        // escaping it.
-        let rest = rest.trim_start_matches('/');
-        if rest.is_empty() {
-            return home.to_path_buf();
-        }
-        return home.join(rest);
+        // Push one segment at a time so the result uses the platform
+        // separator: a single `join("Developer/repo")` keeps the `/` verbatim
+        // on Windows, and a mixed-separator root fails string-based path
+        // checks. Empty segments are skipped, so `~//repo` cannot become an
+        // absolute right-hand side that replaces `home`.
+        let mut out = home.to_path_buf();
+        out.extend(rest.split('/').filter(|s| !s.is_empty()));
+        return out;
     }
     PathBuf::from(input)
 }
@@ -135,6 +135,13 @@ mod tests {
             expand_tilde_with("~//", Path::new("/home/u")),
             PathBuf::from("/home/u")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_expansion_uses_backslash_separators() {
+        let expanded = expand_tilde_with("~/Developer/anticheat", Path::new(r"C:\Users\u"));
+        assert_eq!(expanded.to_str(), Some(r"C:\Users\u\Developer\anticheat"));
     }
 
     #[test]
