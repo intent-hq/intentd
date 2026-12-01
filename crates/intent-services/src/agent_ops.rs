@@ -1201,32 +1201,42 @@ fn default_model_belongs_to_provider(
     if model.eq_ignore_ascii_case("default") {
         return true;
     }
-    // Resolve the preference the way the provider does (aliases, family names
-    // and display names, not exact row ids), so a valid non-exact preference
-    // (claude-code's "opusplan") is not declared foreign. A warm catalog that
-    // cannot resolve the value disproves ownership and falls through to the
-    // catalog default — a stale claude-code "sonnet" default must not leak
+    let cache = services.cached_models();
+    // Claude Code resolves aliases, family names and display names, not just
+    // exact row ids, so a valid non-exact preference ("opusplan" → opus) is
+    // retained. Every other provider's ownership is an exact row-id match: a
+    // warm catalog that lacks the id disproves ownership and falls through to
+    // the catalog default — a stale claude-code "sonnet" default must not leak
     // through once the default provider is dsh (intent-hq/intent#10394). With
     // no warm catalog, keep the asymmetric cross-provider rule.
-    let cache = services.cached_models();
-    let Some(rows) = cache.cached_catalog_rows(effective_provider) else {
-        return ensure_bare_model_matches_provider(
-            "agent.create",
-            &cache,
-            effective_provider,
-            model,
-        )
-        .is_ok();
-    };
-    let options: Vec<crate::model_preference::ModelOption<'_>> = rows
-        .iter()
-        .map(|row| crate::model_preference::ModelOption {
-            value: &row.id,
-            display_name: &row.name,
-            description: &row.description,
-        })
-        .collect();
-    crate::model_preference::resolve_model_preference(&options, model).is_some()
+    if effective_provider == "claude-code" {
+        let Some(rows) = cache.cached_catalog_rows(effective_provider) else {
+            return ensure_bare_model_matches_provider(
+                "agent.create",
+                &cache,
+                effective_provider,
+                model,
+            )
+            .is_ok();
+        };
+        let options: Vec<crate::model_preference::ModelOption<'_>> = rows
+            .iter()
+            .map(|row| crate::model_preference::ModelOption {
+                value: &row.id,
+                display_name: &row.name,
+                description: &row.description,
+            })
+            .collect();
+        return crate::model_preference::resolve_model_preference(&options, model).is_some();
+    }
+    match cache.cached_catalog_claims(effective_provider, model) {
+        Some(true) => true,
+        Some(false) => false,
+        None => {
+            ensure_bare_model_matches_provider("agent.create", &cache, effective_provider, model)
+                .is_ok()
+        }
+    }
 }
 
 /// Reject a provider id that is not in the ACP registry with `-32602`
