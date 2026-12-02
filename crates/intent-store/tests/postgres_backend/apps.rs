@@ -21,19 +21,31 @@ parity_test!(app_records_and_storage_round_trip, |store, tenant| {
     assert_eq!(store.get_app_record("a").await.unwrap(), Some(rec("a")));
 
     assert_eq!(
-        store.app_storage_set("a", "k1", "1", 3, 6).await.unwrap(),
+        store
+            .app_storage_set("a", "k1", "1", 3, 6, &|_| true)
+            .await
+            .unwrap(),
         AppStorageWrite::Written { used_bytes: 3 }
     );
     assert_eq!(
-        store.app_storage_set("a", "k2", "22", 4, 6).await.unwrap(),
+        store
+            .app_storage_set("a", "k2", "22", 4, 6, &|_| true)
+            .await
+            .unwrap(),
         AppStorageWrite::OverQuota { used_bytes: 3 }
     );
     assert_eq!(
-        store.app_storage_set("a", "k1", "333", 6, 6).await.unwrap(),
+        store
+            .app_storage_set("a", "k1", "333", 6, 6, &|_| true)
+            .await
+            .unwrap(),
         AppStorageWrite::Written { used_bytes: 6 }
     );
     for key in ["p_", "pB", "pb", "q"] {
-        store.app_storage_set("b", key, "0", 1, 100).await.unwrap();
+        store
+            .app_storage_set("b", key, "0", 1, 100, &|_| true)
+            .await
+            .unwrap();
     }
     assert_eq!(
         store.app_storage_list("b", "p", None, 2).await.unwrap(),
@@ -50,8 +62,14 @@ parity_test!(app_records_and_storage_round_trip, |store, tenant| {
         store.app_storage_get("a", "k1").await.unwrap().as_deref(),
         Some("333")
     );
-    assert!(store.app_storage_delete("b", "q").await.unwrap());
-    assert!(!store.app_storage_delete("b", "q").await.unwrap());
+    assert_eq!(
+        store.app_storage_delete("b", "q", &|_| true).await.unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        store.app_storage_delete("b", "q", &|_| true).await.unwrap(),
+        Some(false)
+    );
 
     assert!(store.delete_app("a").await.unwrap());
     assert_eq!(store.app_storage_get("a", "k1").await.unwrap(), None);
@@ -147,34 +165,68 @@ parity_test!(
     }
 );
 
-// A storage write checks, inside its own write, that the app is still
-// installed: an uninstall that committed first (in this process or another)
-// leaves no row behind it. The services' storage gate orders this inside
-// one process only. (Written against the `Written` outcome, so it compiles
-// and fails without the check.)
-parity_test!(app_storage_writes_refuse_an_app_that_is_not_installed, |store| {
-    let written = AppStorageWrite::Written { used_bytes: 1 };
-    assert_ne!(
-        store.app_storage_set("gone", "k", "1", 1, 100).await.unwrap(),
-        written,
-        "never installed"
-    );
-    assert_eq!(store.app_storage_get("gone", "k").await.unwrap(), None);
-    store.put_app_record("gone", "{}", "t0").await.unwrap();
-    assert_eq!(
-        store.app_storage_set("gone", "k", "1", 1, 100).await.unwrap(),
-        written
-    );
-    assert!(store.delete_app("gone").await.unwrap());
-    assert_ne!(
-        store.app_storage_set("gone", "k", "2", 1, 100).await.unwrap(),
-        written,
-        "uninstalled"
-    );
-    assert_eq!(store.app_storage_get("gone", "k").await.unwrap(), None);
-    assert!(store
-        .app_storage_list("gone", "", None, 10)
-        .await
-        .unwrap()
-        .is_empty());
-});
+// A storage write checks, inside its own write, that the app is installed
+// and that `admit` accepts its record (the services' grant check): an
+// uninstall, revoke or update committed first, in this process or another,
+// leaves the rows as they were.
+parity_test!(
+    app_storage_writes_refuse_an_app_that_is_not_granted,
+    |store| {
+        let written = AppStorageWrite::Written { used_bytes: 1 };
+        let grant = |want: &'static str| move |record: &str| record == want;
+        assert_eq!(
+            store
+                .app_storage_set("gone", "k", "1", 1, 100, &|_| true)
+                .await
+                .unwrap(),
+            AppStorageWrite::NotGranted,
+            "never installed"
+        );
+        assert_eq!(
+            store
+                .app_storage_delete("gone", "k", &|_| true)
+                .await
+                .unwrap(),
+            None
+        );
+        store.put_app_record("gone", "v1", "t0").await.unwrap();
+        assert_eq!(
+            store
+                .app_storage_set("gone", "k", "1", 1, 100, &grant("v1"))
+                .await
+                .unwrap(),
+            written
+        );
+        // The record changed (a revoke or an update): a grant of v1 is refused.
+        store.put_app_record("gone", "v2", "t1").await.unwrap();
+        assert_eq!(
+            store
+                .app_storage_set("gone", "k", "2", 1, 100, &grant("v1"))
+                .await
+                .unwrap(),
+            AppStorageWrite::NotGranted
+        );
+        assert_eq!(
+            store
+                .app_storage_delete("gone", "k", &grant("v1"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.app_storage_get("gone", "k").await.unwrap().as_deref(),
+            Some("1"),
+            "a refused write changes nothing"
+        );
+        assert!(store.delete_app("gone").await.unwrap());
+        assert_eq!(
+            store
+                .app_storage_set("gone", "k", "2", 1, 100, &|_| true)
+                .await
+                .unwrap(),
+            AppStorageWrite::NotGranted,
+            "uninstalled"
+        );
+        assert_eq!(store.app_storage_get("gone", "k").await.unwrap(), None);
+    }
+);

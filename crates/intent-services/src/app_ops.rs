@@ -302,9 +302,10 @@ pub(crate) struct AppsState {
     /// Storage writes hold it shared and recheck their session under it;
     /// uninstall holds it exclusively while it ends the session and deletes
     /// the storage, so a write admitted before an uninstall can never land
-    /// after it. In this process only: the store's storage write checks
-    /// that the app is still installed inside its own write, which covers
-    /// an uninstall committed by another process.
+    /// after it. In this process only: the store's storage write checks,
+    /// inside its own write, that the app's record still grants the session
+    /// ([`session_still_granted`]), which covers an uninstall, revoke or
+    /// update committed by another process.
     storage_gate: tokio::sync::RwLock<()>,
     /// Test seam: parks a storage write after admission, before the gate.
     #[cfg(test)]
@@ -512,6 +513,17 @@ fn live_app_in(apps: &AppsState) -> Result<Arc<AppPrincipal>> {
     } else {
         Err(Error::Forbidden("app session ended".into()))
     }
+}
+
+/// Whether the stored app record (`record`, read inside a storage write)
+/// still grants `app`'s session: the installed bundle is the one the
+/// session opened, and it is approved for that bundle. An uninstall, revoke
+/// or bundle update ends the session in the process that made it; this is
+/// what refuses a session of another process that outlived it.
+fn session_still_granted(app: &AppPrincipal, record: &str) -> bool {
+    serde_json::from_str::<AppRecord>(record).is_ok_and(|record| {
+        record.bundle_hash == app.bundle_hash && record.approved_for_installed_hash()
+    })
 }
 
 fn require_feature(app: &AppPrincipal, feature: &str) -> Result<()> {
@@ -1639,7 +1651,14 @@ impl Services {
         let _storage = Self::storage_write_guard(apps, &app).await?;
         match self
             .store
-            .app_storage_set(&app.app_id, &key, &encoded, size, STORAGE_QUOTA_BYTES)
+            .app_storage_set(
+                &app.app_id,
+                &key,
+                &encoded,
+                size,
+                STORAGE_QUOTA_BYTES,
+                &|record| session_still_granted(&app, record),
+            )
             .await?
         {
             AppStorageWrite::Written { used_bytes } => Ok(json!({ "usedBytes": used_bytes })),
@@ -1649,9 +1668,9 @@ impl Services {
                 json!({ "limitBytes": STORAGE_QUOTA_BYTES, "usedBytes": used_bytes }),
             )
             .into_error()),
-            // An uninstall (in any process) committed first: it ended the
-            // session, as the session check would have said.
-            AppStorageWrite::NotInstalled => Err(Error::Forbidden("app session ended".into())),
+            // An uninstall, revoke or update (in any process) committed
+            // first: it ended the session, as the session check would say.
+            AppStorageWrite::NotGranted => Err(Error::Forbidden("app session ended".into())),
         }
     }
 
@@ -1660,7 +1679,13 @@ impl Services {
         let app = live_app_in(apps)?;
         let key = storage_key(params)?;
         let _storage = Self::storage_write_guard(apps, &app).await?;
-        let deleted = self.store.app_storage_delete(&app.app_id, &key).await?;
+        let deleted = self
+            .store
+            .app_storage_delete(&app.app_id, &key, &|record| {
+                session_still_granted(&app, record)
+            })
+            .await?
+            .ok_or_else(|| Error::Forbidden("app session ended".into()))?;
         Ok(json!({ "deleted": deleted }))
     }
 

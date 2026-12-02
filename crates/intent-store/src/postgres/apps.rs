@@ -2,8 +2,8 @@
 
 use intent_core::Result;
 
-use super::{db, PgStore};
-use crate::app_repo::{prefix_upper_bound, AppStorageWrite};
+use super::{db, PgStore, WriteTx};
+use crate::app_repo::{prefix_upper_bound, AppStorageAdmit, AppStorageWrite};
 
 fn to_u64(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
@@ -99,6 +99,25 @@ impl PgStore {
         Ok(removed > 0)
     }
 
+    /// Whether `app_id` is installed and `admit` accepts its record, read in
+    /// the write `tx` (under the tenant writer lock).
+    async fn app_admits(
+        &self,
+        tx: &mut WriteTx,
+        app_id: &str,
+        admit: AppStorageAdmit<'_>,
+    ) -> Result<bool> {
+        let record: Option<String> = sqlx::query_scalar(
+            "SELECT record_json FROM intent_app WHERE tenant_id = $1 AND app_id = $2",
+        )
+        .bind(self.tenant())
+        .bind(app_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(record.as_deref().is_some_and(admit))
+    }
+
     pub async fn app_storage_get(&self, app_id: &str, key: &str) -> Result<Option<String>> {
         let mut tx = self.begin().await?;
         let value = sqlx::query_scalar(
@@ -122,20 +141,14 @@ impl PgStore {
         value_json: &str,
         size_bytes: u64,
         limit_bytes: u64,
+        admit: AppStorageAdmit<'_>,
     ) -> Result<AppStorageWrite> {
         // The tenant writer lock serializes this read-check-write, and the
-        // installed check with an uninstall (`delete_app`) in any process.
+        // grant check with an uninstall, revoke or update in any process.
         let mut tx = self.begin_write().await?;
-        let installed: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM intent_app WHERE tenant_id = $1 AND app_id = $2")
-                .bind(self.tenant())
-                .bind(app_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?;
-        if installed.is_none() {
-            tx.commit().await.map_err(db)?;
-            return Ok(AppStorageWrite::NotInstalled);
+        if !self.app_admits(&mut tx, app_id, admit).await? {
+            tx.rollback().await.map_err(db)?;
+            return Ok(AppStorageWrite::NotGranted);
         }
         let used: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM intent_app_storage \
@@ -182,8 +195,17 @@ impl PgStore {
         Ok(AppStorageWrite::Written { used_bytes: after })
     }
 
-    pub async fn app_storage_delete(&self, app_id: &str, key: &str) -> Result<bool> {
+    pub async fn app_storage_delete(
+        &self,
+        app_id: &str,
+        key: &str,
+        admit: AppStorageAdmit<'_>,
+    ) -> Result<Option<bool>> {
         let mut tx = self.begin_write().await?;
+        if !self.app_admits(&mut tx, app_id, admit).await? {
+            tx.rollback().await.map_err(db)?;
+            return Ok(None);
+        }
         let removed = sqlx::query(
             "DELETE FROM intent_app_storage WHERE tenant_id = $1 AND app_id = $2 AND key = $3",
         )
@@ -195,7 +217,7 @@ impl PgStore {
         .map_err(db)?
         .rows_affected();
         tx.commit().await.map_err(db)?;
-        Ok(removed > 0)
+        Ok(Some(removed > 0))
     }
 
     pub async fn app_storage_list(

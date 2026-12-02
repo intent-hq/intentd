@@ -73,8 +73,11 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("agent.listInterrupted", ReadOnly),
     ("agent.listUserMessages", ReadOnly),
     // A guarded single-key write of the seen marker (compare-and-set on the
-    // marker it read), then the workspace unread settle `workspace.markSeen`
-    // runs.
+    // marker it read), then the guarded workspace unread settle
+    // (`settle_workspace_unread_after_seen`). Its `agent:updated` goes
+    // through the accepted event writer after the commit, so two processes'
+    // markers may reach the log out of commit order (stage D: append it in
+    // the write, as `edit_agent_session_metadata` does).
     ("agent.markSeen", RequestSafe),
     ("agent.memoryUsage", ReadOnly),
     ("agent.pendingPermissions", ReadOnly),
@@ -683,8 +686,11 @@ mod tests {
         ];
         // Request-safe writes of rows no workspace owns, which the retired
         // gate therefore leaves open: a host invite, an app's own storage.
-        const DAEMON_GLOBAL_WRITES: &[&str] =
-            &["app.storage.delete", "app.storage.set", "host.invite.revoke"];
+        const DAEMON_GLOBAL_WRITES: &[&str] = &[
+            "app.storage.delete",
+            "app.storage.set",
+            "host.invite.revoke",
+        ];
         for m in DAEMON_GLOBAL_WRITES {
             assert!(
                 crate::retired_gate::RETIRED_UNGATED_METHODS.contains(m),

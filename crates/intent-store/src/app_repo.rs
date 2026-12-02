@@ -18,10 +18,16 @@ pub enum AppStorageWrite {
     /// The write would exceed the limit; nothing changed. `used_bytes` is the
     /// app's current total.
     OverQuota { used_bytes: u64 },
-    /// The app is not installed (an uninstall committed first); nothing
-    /// changed. Checked inside the write, so it holds across processes.
-    NotInstalled,
+    /// The app is not installed, or `admit` refused its record (the
+    /// caller's grant was revoked or replaced); nothing changed. Checked
+    /// inside the write, so it holds across processes.
+    NotGranted,
 }
+
+/// What a storage write requires of the app's stored record (its JSON,
+/// whose shape the service layer owns), checked inside the write: `true`
+/// admits it.
+pub type AppStorageAdmit<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 
 impl Store {
     /// The record JSON for `app_id`, or `None`.
@@ -89,17 +95,25 @@ impl Store {
         value_json: &str,
         size_bytes: u64,
         limit_bytes: u64,
+        admit: AppStorageAdmit<'_>,
     ) -> Result<AppStorageWrite> {
-        dispatch!(self, backend => backend.app_storage_set(app_id, key, value_json, size_bytes, limit_bytes).await)
+        dispatch!(self, backend => backend.app_storage_set(app_id, key, value_json, size_bytes, limit_bytes, admit).await)
     }
 
-    /// Delete `(app_id, key)`; `true` when a row was removed.
+    /// Delete `(app_id, key)`: `Some(true)` when a row was removed, `None`
+    /// when the app is not installed or `admit` refused its record (nothing
+    /// changed; checked inside the write).
     ///
     /// # Errors
     ///
     /// Returns `Error::Internal` if the database operation fails.
-    pub async fn app_storage_delete(&self, app_id: &str, key: &str) -> Result<bool> {
-        dispatch!(self, backend => backend.app_storage_delete(app_id, key).await)
+    pub async fn app_storage_delete(
+        &self,
+        app_id: &str,
+        key: &str,
+        admit: AppStorageAdmit<'_>,
+    ) -> Result<Option<bool>> {
+        dispatch!(self, backend => backend.app_storage_delete(app_id, key, admit).await)
     }
 
     /// Up to `limit` keys of `app_id` that start with `prefix` and sort
@@ -329,20 +343,22 @@ impl crate::SqliteStore {
         value_json: &str,
         size_bytes: u64,
         limit_bytes: u64,
+        admit: AppStorageAdmit<'_>,
     ) -> Result<AppStorageWrite> {
         let mut tx = self
             .write_pool()
             .begin()
             .await
             .map_err(db("app storage set failed"))?;
-        let installed: Option<i64> = sqlx::query_scalar("SELECT 1 FROM intent_app WHERE app_id = ?")
-            .bind(app_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db("app storage set failed"))?;
-        if installed.is_none() {
+        let record: Option<String> =
+            sqlx::query_scalar("SELECT record_json FROM intent_app WHERE app_id = ?")
+                .bind(app_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db("app storage set failed"))?;
+        if !record.as_deref().is_some_and(admit) {
             tx.rollback().await.map_err(db("app storage set failed"))?;
-            return Ok(AppStorageWrite::NotInstalled);
+            return Ok(AppStorageWrite::NotGranted);
         }
         let used: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM intent_app_storage WHERE app_id = ?",
@@ -383,15 +399,38 @@ impl crate::SqliteStore {
         Ok(AppStorageWrite::Written { used_bytes: after })
     }
 
-    pub async fn app_storage_delete(&self, app_id: &str, key: &str) -> Result<bool> {
+    pub async fn app_storage_delete(
+        &self,
+        app_id: &str,
+        key: &str,
+        admit: AppStorageAdmit<'_>,
+    ) -> Result<Option<bool>> {
+        let mut tx = self
+            .write_pool()
+            .begin()
+            .await
+            .map_err(db("app storage delete failed"))?;
+        let record: Option<String> =
+            sqlx::query_scalar("SELECT record_json FROM intent_app WHERE app_id = ?")
+                .bind(app_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db("app storage delete failed"))?;
+        if !record.as_deref().is_some_and(admit) {
+            tx.rollback()
+                .await
+                .map_err(db("app storage delete failed"))?;
+            return Ok(None);
+        }
         let removed = sqlx::query("DELETE FROM intent_app_storage WHERE app_id = ? AND key = ?")
             .bind(app_id)
             .bind(key)
-            .execute(self.write_pool())
+            .execute(&mut *tx)
             .await
             .map_err(db("app storage delete failed"))?
             .rows_affected();
-        Ok(removed > 0)
+        tx.commit().await.map_err(db("app storage delete failed"))?;
+        Ok(Some(removed > 0))
     }
 
     pub async fn app_storage_list(
@@ -585,8 +624,14 @@ mod tests {
             store.list_app_records().await.unwrap(),
             ["{\"id\":\"a2\"}", "{\"id\":\"b\"}"]
         );
-        store.app_storage_set("a", "k", "1", 2, 100).await.unwrap();
-        store.app_storage_set("b", "k", "2", 2, 100).await.unwrap();
+        store
+            .app_storage_set("a", "k", "1", 2, 100, &|_| true)
+            .await
+            .unwrap();
+        store
+            .app_storage_set("b", "k", "2", 2, 100, &|_| true)
+            .await
+            .unwrap();
         assert!(store.delete_app("a").await.unwrap());
         assert!(!store.delete_app("a").await.unwrap());
         assert_eq!(store.get_app_record("a").await.unwrap(), None);
@@ -603,14 +648,14 @@ mod tests {
         store.put_app_record("a", "{}", "t0").await.unwrap();
         assert_eq!(
             store
-                .app_storage_set("a", "k1", "\"x\"", 6, 10)
+                .app_storage_set("a", "k1", "\"x\"", 6, 10, &|_| true)
                 .await
                 .unwrap(),
             AppStorageWrite::Written { used_bytes: 6 }
         );
         assert_eq!(
             store
-                .app_storage_set("a", "k2", "\"y\"", 6, 10)
+                .app_storage_set("a", "k2", "\"y\"", 6, 10, &|_| true)
                 .await
                 .unwrap(),
             AppStorageWrite::OverQuota { used_bytes: 6 }
@@ -619,13 +664,25 @@ mod tests {
         // Replacing k1 frees its old size first.
         assert_eq!(
             store
-                .app_storage_set("a", "k1", "\"zz\"", 10, 10)
+                .app_storage_set("a", "k1", "\"zz\"", 10, 10, &|_| true)
                 .await
                 .unwrap(),
             AppStorageWrite::Written { used_bytes: 10 }
         );
-        assert!(store.app_storage_delete("a", "k1").await.unwrap());
-        assert!(!store.app_storage_delete("a", "k1").await.unwrap());
+        assert_eq!(
+            store
+                .app_storage_delete("a", "k1", &|_| true)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store
+                .app_storage_delete("a", "k1", &|_| true)
+                .await
+                .unwrap(),
+            Some(false)
+        );
     }
 
     #[tokio::test]
@@ -636,12 +693,12 @@ mod tests {
         }
         for key in ["b", "a%", "a_", "aB", "ab", "a", "ab\u{e9}", "c"] {
             store
-                .app_storage_set("app", key, "0", 1, 1000)
+                .app_storage_set("app", key, "0", 1, 1000, &|_| true)
                 .await
                 .unwrap();
         }
         store
-            .app_storage_set("other", "a1", "0", 1, 1000)
+            .app_storage_set("other", "a1", "0", 1, 1000, &|_| true)
             .await
             .unwrap();
         let all = store.app_storage_list("app", "", None, 100).await.unwrap();

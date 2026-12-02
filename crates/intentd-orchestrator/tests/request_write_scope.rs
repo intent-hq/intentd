@@ -406,6 +406,7 @@ async fn seed_host_invite(store: &Store) -> String {
 }
 
 /// The app the app storage fixtures run as, one per method.
+#[track_caller]
 fn fixture_app(method: &str) -> &'static str {
     match method {
         "app.storage.set" => "scoped-set-app",
@@ -432,7 +433,10 @@ async fn seed_app(api: &Services, store: &Store, app_id: &str) {
     let ws = WorkspaceId::new();
     let mut row = fixtures::workspace(&ws);
     row.worktree_path = Some(checkout.path().to_string_lossy().into_owned());
-    store.insert_workspace(&row).await.expect("seed the checkout workspace");
+    store
+        .insert_workspace(&row)
+        .await
+        .expect("seed the checkout workspace");
     let installed = call(
         api,
         "app.install",
@@ -503,6 +507,9 @@ const VARIANTS: &[&str] = &[
     "workspace.members.add#existing",
     // Removing a reaction.
     "discussion.react#remove",
+    // The last unread session of a workspace whose stored flag is unread:
+    // the settle clears the flag and announces it.
+    "agent.markSeen#unread",
 ];
 
 /// The primary as a human wire caller (the discussion methods need one).
@@ -1128,6 +1135,29 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 params: json!({ "workspaceId": ws, "agentId": agent, "messageId": last }),
                 events: &["agent:updated"],
                 effect: Effect::SeenMarker(agent, last),
+            }
+        }
+        "agent.markSeen#unread" => {
+            let agent = seed_unseen_session(store, ws).await;
+            result(
+                &call(
+                    api,
+                    "workspace.update",
+                    json!({ "workspaceId": ws, "attention": "unread" }),
+                )
+                .await,
+            );
+            let last = store
+                .get_agent_messages(&agent, Some(1))
+                .await
+                .expect("read the messages")
+                .pop()
+                .expect("the last message")
+                .id;
+            Fixture {
+                params: json!({ "workspaceId": ws, "agentId": agent, "messageId": last }),
+                events: &["agent:updated", "workspace:attention-changed"],
+                effect: Effect::AttentionCleared,
             }
         }
         "host.invite.revoke" => {
@@ -2072,11 +2102,16 @@ async fn only_the_row_attach_accepts_the_home_setup_read() {
 /// The writes of slice 5, each held right after its scope opens in process
 /// 1 while process 2 takes the tenant over: on release the write is refused
 /// with `NotOwner` from process 1's fence, and process 2 reads the host
-/// invite still open, the seen marker unmoved, or no storage row.
+/// invite still open, the seen marker unmoved, or the storage unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scoped_slice_5_writes_are_refused_after_a_takeover() {
     let Some(pool) = pool().await else { return };
-    for method in ["host.invite.revoke", "agent.markSeen", "app.storage.set"] {
+    for method in [
+        "host.invite.revoke",
+        "agent.markSeen",
+        "app.storage.set",
+        "app.storage.delete",
+    ] {
         let tenant = tenant("slice5-takeover");
         let (store_1, _lease_1) = open_owned(&pool, &tenant, "process-1", SHORT_TTL).await;
         let ws = seed_workspace(&store_1).await;
@@ -2106,6 +2141,12 @@ async fn scoped_slice_5_writes_are_refused_after_a_takeover() {
             "{method}: refused as NotOwner: {reply}"
         );
         assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("not the tenant owner")),
+            "{method}: the refusal is NotOwner, not another internal error: {reply}"
+        );
+        assert!(
             store_1
                 .tenant_fence()
                 .expect("process 1's claim")
@@ -2129,10 +2170,12 @@ async fn scoped_slice_5_writes_are_refused_after_a_takeover() {
                 );
             }
             Effect::AppStorage(app, key, _) => {
+                // The set wrote no row; the delete left the seeded one.
+                let want = (method == "app.storage.delete").then(|| "1".to_owned());
                 assert_eq!(
                     store_2.app_storage_get(app, key).await.unwrap(),
-                    None,
-                    "{method}: no storage row"
+                    want,
+                    "{method}: the storage is unchanged"
                 );
             }
             _ => unreachable!("{method}"),
@@ -2152,8 +2195,13 @@ async fn only_app_storage_writes_accept_the_session_read() {
     let app = fixture_app("app.storage.set");
     seed_app(&api, &store, app).await;
     let caller = app_caller(&api, app).await;
-    let (reply, counts) =
-        scoped_call_as(&api, caller.clone(), "app.storage.get", json!({ "key": "k" })).await;
+    let (reply, counts) = scoped_call_as(
+        &api,
+        caller.clone(),
+        "app.storage.get",
+        json!({ "key": "k" }),
+    )
+    .await;
     result(&reply);
     assert!(counts.owner_local.contains(&"apps"), "{counts:?}");
     assert!(!counts.accepted.contains(&"app_session"), "{counts:?}");
@@ -2183,8 +2231,13 @@ async fn app_storage_write_after_an_uninstall_elsewhere_is_refused() {
     let caller = app_caller(&api, app).await;
     // The uninstall's store write, as another process commits it.
     assert!(store.delete_app(app).await.unwrap());
-    let (reply, _) =
-        scoped_call_as(&api, caller, "app.storage.set", json!({ "key": "k", "value": 1 })).await;
+    let (reply, _) = scoped_call_as(
+        &api,
+        caller,
+        "app.storage.set",
+        json!({ "key": "k", "value": 1 }),
+    )
+    .await;
     assert!(
         reply["error"]["message"]
             .as_str()

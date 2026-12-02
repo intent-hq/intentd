@@ -121,10 +121,11 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          process's session table and hold this process's storage gate (`storage_apps`, a \
          `ProcessLocal::accepted_read` on `apps`); every other access to the apps state \
          still trips. The session is bound to the connection the call arrives on, so it is \
-         in this process; an uninstall in any process is caught by the write's own \
-         installed check under the tenant writer lock. Stage D needs an uninstall, revoke \
-         or bundle update in one process to end the app's sessions in every process (a \
-         revoked app's session on a replica would keep writing its storage until then)",
+         in this process. An uninstall, revoke or bundle update in any process is caught \
+         by the write's own grant check (the stored record must still approve the \
+         session's bundle), under the tenant writer lock. Stage D needs those changes \
+         to end the app's sessions in every process, so a replica's session stops \
+         reading and running too, not only writing",
     ),
 ];
 
