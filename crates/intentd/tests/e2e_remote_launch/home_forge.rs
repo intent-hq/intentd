@@ -91,7 +91,14 @@ async fn a_top_level_agent_in_a_home_pushes_the_workspace_branch_and_its_submodu
     let backend_id = backend["backendId"].as_str().unwrap().to_owned();
     let node_dir = scratch.path().join("node-0");
     std::fs::create_dir_all(&node_dir).unwrap();
-    let machine = start_machine_with(&node_dir, &backend_id, &[]).await;
+    // The machine's own git configuration has a `store` helper (and none
+    // from the test's environment), as in `forge_push`.
+    let store = format!(
+        "'credential.helper=store --file={}'",
+        node_dir.join("git-credentials").display()
+    );
+    let machine =
+        start_machine_with(&node_dir, &backend_id, &[("GIT_CONFIG_PARAMETERS", &store)]).await;
     ok(
         &mut rpc_ws,
         2,
