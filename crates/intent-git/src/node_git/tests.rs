@@ -1120,11 +1120,14 @@ async fn a_home_forge_moves_only_a_fresh_detached_checkout_to_the_home_branch() 
     let home = fixture.checkout("home").await;
     let other = fixture.checkout("other").await;
     std::fs::write(home.join("wip.txt"), "wip\n").unwrap();
-    fixture
-        .cache
-        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
-        .await
-        .unwrap();
+    assert!(
+        fixture
+            .cache
+            .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+            .await
+            .unwrap(),
+        "on the home branch"
+    );
     assert_eq!(
         git(&home, &["symbolic-ref", "HEAD"]),
         "refs/heads/intent/home/h"
@@ -1150,11 +1153,14 @@ async fn a_home_forge_moves_only_a_fresh_detached_checkout_to_the_home_branch() 
 
     // An agent's own branch in the home stays checked out.
     git(&home, &["switch", "-q", "-c", "bugfix/x"]);
-    fixture
-        .cache
-        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
-        .await
-        .unwrap();
+    assert!(
+        !fixture
+            .cache
+            .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+            .await
+            .unwrap(),
+        "not on the home branch"
+    );
     assert_eq!(git(&home, &["symbolic-ref", "HEAD"]), "refs/heads/bugfix/x");
     assert_eq!(
         try_config(&home, "branch.intent/home/h.merge").as_deref(),
@@ -1177,11 +1183,14 @@ async fn a_home_forge_moves_only_a_fresh_detached_checkout_to_the_home_branch() 
         ],
     );
     git(&home, &["checkout", "-q", "--detach"]);
-    fixture
-        .cache
-        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
-        .await
-        .unwrap();
+    assert!(
+        !fixture
+            .cache
+            .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+            .await
+            .unwrap(),
+        "not on the home branch"
+    );
     assert_eq!(git(&home, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
     assert_eq!(git(&home, &["rev-parse", "intent/home/h"]), fixture.base);
 
@@ -1197,11 +1206,14 @@ async fn a_home_forge_moves_only_a_fresh_detached_checkout_to_the_home_branch() 
         ],
     );
     std::fs::create_dir_all(&rebase).unwrap();
-    fixture
-        .cache
-        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
-        .await
-        .unwrap();
+    assert!(
+        !fixture
+            .cache
+            .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+            .await
+            .unwrap(),
+        "not on the home branch"
+    );
     assert_eq!(git(&home, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
     assert_eq!(try_ref(&home, "refs/heads/intent/home/h"), None);
     std::fs::remove_dir_all(&rebase).unwrap();

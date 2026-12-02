@@ -1623,7 +1623,8 @@ impl CheckoutCache {
     /// with no rebase or merge in progress and no `local` branch yet, is
     /// put on a new `local` at its commit; a checkout on another branch
     /// stays on it, and an existing `local` is never reset. `local` tracks
-    /// `branch` on `remote_url` either way.
+    /// `branch` on `remote_url` either way. Whether the checkout is on
+    /// `local` after.
     ///
     /// # Errors
     ///
@@ -1634,7 +1635,7 @@ impl CheckoutCache {
         local: &str,
         remote_url: &str,
         branch: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let _serial = self.lock.lock().await;
         self.enable_worktree_config(worktree).await?;
         let detached = self
@@ -1654,7 +1655,12 @@ impl CheckoutCache {
                 .await?;
         }
         self.write_forge_config(worktree, local, remote_url, branch)
+            .await?;
+        Ok(self
+            .git
+            .git(worktree, &["symbolic-ref", "--quiet", "HEAD"])
             .await
+            .is_ok_and(|head| head == local_ref))
     }
 
     /// The worktree-scoped `origin` and upstream of [`Self::set_forge`].

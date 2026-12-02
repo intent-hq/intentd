@@ -125,15 +125,16 @@ pub(super) trait Checkouts: Send + Sync {
     }
 
     /// Give the home checkout `worktree` of `home` its branch and
-    /// `origin` for a top-level agent's `forge` (nodeProtocol 23).
+    /// `origin` for a top-level agent's `forge` (nodeProtocol 23); whether
+    /// the checkout is on that branch.
     fn forge_home<'a>(
         &'a self,
         home: &'a HomeRef,
         worktree: &'a Path,
         forge: &'a ForgeLaunch,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         let _ = (home, worktree, forge);
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(true) })
     }
 
     /// Give `worktree` an `origin` at `remote_url` when it has none, for a
@@ -148,15 +149,16 @@ pub(super) trait Checkouts: Send + Sync {
     }
 
     /// Give the submodule `module` of `checkout` its `origin` when it is
-    /// populated there, is no symlink, and is that module's repository.
+    /// populated there, is no symlink, and is that module's repository;
+    /// whether it has one now (set, or kept).
     fn forge_module_origin<'a>(
         &'a self,
         checkout: &'a Path,
         repo_key: &'a str,
         module: &'a ForgeFetchModule,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         let _ = (checkout, repo_key, module);
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(false) })
     }
 
     /// The checkout of the workspace home `home` (nodeProtocol 19), made
@@ -409,7 +411,7 @@ impl Checkouts for GitCheckouts {
         home: &'a HomeRef,
         worktree: &'a Path,
         forge: &'a ForgeLaunch,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         Box::pin(async move {
             self.cache
                 .set_home_forge(
@@ -441,7 +443,7 @@ impl Checkouts for GitCheckouts {
         checkout: &'a Path,
         repo_key: &'a str,
         module: &'a ForgeFetchModule,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         Box::pin(async move {
             self.cache
                 .ensure_module_origin(
@@ -452,7 +454,6 @@ impl Checkouts for GitCheckouts {
                     &module.remote_url,
                 )
                 .await
-                .map(|_| ())
                 .map_err(|e| anyhow::anyhow!("set up the submodule's origin: {e}"))
         })
     }

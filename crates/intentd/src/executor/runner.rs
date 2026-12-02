@@ -599,6 +599,16 @@ async fn unsent_submodules(settled: &mut Settled, cwd: &Path) {
     }
 }
 
+/// What a launch set up of an agent's `forge`.
+#[derive(Debug, Default)]
+struct ForgeSetup {
+    /// In a home checkout: whether its branch was set up, and if so
+    /// whether the checkout is on it; `None` when it could not be.
+    home_branch: Option<bool>,
+    /// The submodules with an `origin` (set now, or kept).
+    modules: Vec<String>,
+}
+
 struct Agent {
     id: AgentId,
     workspace_id: WorkspaceId,
@@ -668,6 +678,9 @@ struct Agent {
     /// The submodules whose GitHub `origin` it gets, with [`Self::forge`]
     /// only.
     forge_modules: Vec<intent_core::node_link::ForgeFetchModule>,
+    /// What its launch set up of [`Self::forge`], for its first turn's
+    /// notice.
+    forge_setup: Mutex<ForgeSetup>,
     /// The backend's commit identity for the workspace, set as the
     /// provider's `GIT_AUTHOR_*` / `GIT_COMMITTER_*`.
     git_identity: Option<intent_core::node_link::GitIdentity>,
@@ -1683,7 +1696,7 @@ impl Runner {
         // A top-level agent in the home checkout pushes too (nodeProtocol
         // 23); an agent in another agent's checkout never does.
         if let Some(forge) = &forge {
-            if checkout_of.is_some() || is_sub_agent || !forge.is_valid() || !forge_modules_valid {
+            if checkout_of.is_some() || is_sub_agent || !forge.is_valid() {
                 drop(state);
                 return Some(exited(format!(
                     "{}: the launch's forge branch or remote is not usable",
@@ -1701,6 +1714,16 @@ impl Runner {
                 )));
             }
         }
+        // Submodule origins are a convenience: entries that are not usable,
+        // or that come without `forge`, are dropped, never fail the launch.
+        let forge_modules = if forge.is_some() && forge_modules_valid {
+            forge_modules
+        } else {
+            if !forge_modules.is_empty() {
+                tracing::warn!(agent = %agent_id, "node: the launch's submodule origins are not usable; ignored");
+            }
+            Vec::new()
+        };
         if !forge_fetch_modules_valid {
             drop(state);
             return Some(exited(format!(
@@ -1804,6 +1827,7 @@ impl Runner {
                 Some(self.inner.head.forge().clone()),
             )),
             forge_lease: Mutex::new(None),
+            forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
             forge_fetch_modules,
@@ -2025,12 +2049,22 @@ impl Runner {
         let prepared = match prepared {
             Some(Ok(ready)) => {
                 let configured = async {
+                    let mut setup = ForgeSetup::default();
                     match (&agent.home, &agent.forge) {
+                        // The home checkout is shared: another agent's git
+                        // may hold it busy, which must not fail this launch.
                         (Some(home), Some(forge)) => {
-                            self.inner
+                            match self
+                                .inner
                                 .checkouts
                                 .forge_home(home, &ready.worktree, forge)
-                                .await?;
+                                .await
+                            {
+                                Ok(on_branch) => setup.home_branch = Some(on_branch),
+                                Err(error) => {
+                                    tracing::warn!(agent = %agent.id, %error, "node: no branch or origin for the home checkout");
+                                }
+                            }
                         }
                         (Some(_), None) => {}
                         (None, forge) => {
@@ -2051,15 +2085,20 @@ impl Runner {
                     // A submodule's `origin` is a convenience: a failure
                     // there leaves only that submodule without one.
                     for module in agent.forge_fetch_modules.iter().chain(&agent.forge_modules) {
-                        if let Err(error) = self
+                        match self
                             .inner
                             .checkouts
                             .forge_module_origin(&ready.worktree, &agent.repo_key, module)
                             .await
                         {
-                            tracing::warn!(agent = %agent.id, path = %module.path, %error, "node: no origin for the submodule");
+                            Ok(true) => setup.modules.push(module.path.clone()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(agent = %agent.id, path = %module.path, %error, "node: no origin for the submodule");
+                            }
                         }
                     }
+                    *lock(&agent.forge_setup) = setup;
                     Ok::<(), anyhow::Error>(())
                 };
                 Some(configured.await.map(|()| ready))
@@ -2245,23 +2284,36 @@ impl Runner {
         if let Some(forge) = &agent.forge {
             let branch = &forge.branch;
             let url = &forge.remote_url;
+            let setup = lock(&agent.forge_setup);
             let checkout = if let Some(home) = &agent.home {
                 let local = intent_core::node_link::forge_home_branch(&home.home_id);
-                format!("Your checkout is the workspace's home checkout, which its other agents share. Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it. On a branch of your own, push it with `git push -u origin <branch>`.")
+                let intro =
+                    "Your checkout is the workspace's home checkout, which its other agents share.";
+                match setup.home_branch {
+                    Some(on_branch) => {
+                        let elsewhere = if on_branch {
+                            String::new()
+                        } else {
+                            format!(" The checkout is not on that branch now: `git switch {local}` moves to it.")
+                        };
+                        format!("{intro} Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.{elsewhere} On a branch of your own, push it with `git push -u origin <branch>`.")
+                    }
+                    None => format!("{intro} Intent could not set up its branch and `origin` this time: `git push {url} HEAD:{branch}` updates `{branch}` on GitHub with your credentials."),
+                }
             } else {
                 let local = intent_core::node_link::forge_agent_branch(&agent.id);
                 format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.")
             };
-            let modules = if agent.forge_modules.is_empty() {
+            let modules = if setup.modules.is_empty() {
                 String::new()
             } else {
-                let paths = agent
-                    .forge_modules
+                let paths = setup
+                    .modules
                     .iter()
-                    .map(|module| format!("`{}`", module.path))
+                    .map(|path| format!("`{path}`"))
                     .collect::<Vec<_>>();
                 format!(
-                    " The submodules {} have their GitHub repository as `origin` too, and pushes there use the same credentials.",
+                    " The submodules {} have an `origin` too, and pushes there use the same credentials.",
                     paths.join(", ")
                 )
             };
