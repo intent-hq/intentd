@@ -767,7 +767,8 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
 /// `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`. Inside an Intent agent these
 /// carry Intent's own GitHub credential helpers, which CI never has
 /// (intentd#3992). A value the command already sets is the test's and stays,
-/// so call order does not matter.
+/// so call order does not matter. A test that sets `GIT_CONFIG_COUNT` sets
+/// its `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` pairs too.
 pub fn clear_inherited_git_config(cmd: &mut std::process::Command) {
     let inherited = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())

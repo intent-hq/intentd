@@ -7,7 +7,7 @@
 //! home gets no credential helper. "GitHub" is local bare repositories that
 //! the GitHub URLs are redirected to.
 
-use super::forge_push::{child_named, sh, sh_ok};
+use super::forge_push::{child_named, sh, sh_ok, CREDENTIAL_DIGEST};
 use super::forge_token::{sha_hex, TOKEN, TOKEN_ACCOUNT};
 use super::homes::until;
 use super::secrets::agent_turn;
@@ -16,10 +16,6 @@ use super::*;
 const ORIGIN: &str = "https://github.com/acme/widget.git";
 
 const GADGET: &str = "https://github.com/acme/gadget.git";
-
-/// As in `forge_push`: the SHA-256 of the github.com password the agent's
-/// git gets, with the host's own git configuration left out.
-const CREDENTIAL_DIGEST: &str = "printf 'protocol=https\\nhost=github.com\\n\\n' | env -u XDG_CONFIG_HOME HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 git credential fill 2>/dev/null | sed -n 's/^password=//p' | tr -d '\\n' | sha256sum | cut -c1-64";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_top_level_agent_in_a_home_pushes_the_workspace_branch_and_its_submodule() {

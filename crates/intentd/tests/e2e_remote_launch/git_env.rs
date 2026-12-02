@@ -20,9 +20,9 @@ fn a_credential_helper_in_the_runners_environment_never_reaches_a_machines_agent
         eprintln!("skipping git env e2e: node, git or sha256sum not on PATH");
         return;
     }
-    // Both command-scope forms, set before the runtime starts its threads.
-    // A helper answers only HTTPS credential prompts, so another test
-    // sharing this process (plain `cargo test`) is unaffected.
+    // Both command-scope forms. nextest runs each test in its own process;
+    // under plain `cargo test` the helper reaches only subprocesses that do
+    // not clear it, and only for HTTP(S) credential prompts.
     let helper = format!("!f() {{ echo username=e2e; echo password={LEAKED}; }}; f");
     std::env::set_var(
         "GIT_CONFIG_PARAMETERS",
@@ -92,5 +92,6 @@ async fn scenario() {
         "the runner's git config reached the agent"
     );
     let digest = sh_ok(&mut rpc_ws, &mut events, agent, CREDENTIAL_DIGEST, 200).await;
-    assert_ne!(digest, sha_hex(LEAKED), "the runner's helper answered");
+    // No backend token, so no helper answers.
+    assert_eq!(digest, sha_hex(""), "a helper answered");
 }
