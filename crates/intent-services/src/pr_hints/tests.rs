@@ -271,14 +271,14 @@ fn local_branch_ahead_of_pr_head_reports_unpushed_commits() {
 fn a_branch_its_remote_tracking_ref_already_contains_is_pushed() {
     // Just pushed: the saved PR head still names the old tip, but the
     // remote-tracking ref has the new one.
-    let (dir, repo) = repo();
-    let old_head = commit(&repo, "refs/heads/feat", &[], "base");
-    let fix = commit(&repo, "refs/heads/feat", &[old_head], "fix");
-    repo.reference("refs/remotes/origin/feat", fix, true, "push")
+    let (dir, git) = repo();
+    let old_head = commit(&git, "refs/heads/feat", &[], "base");
+    let fix = commit(&git, "refs/heads/feat", &[old_head], "fix");
+    git.reference("refs/remotes/origin/feat", fix, true, "push")
         .unwrap();
     assert_eq!(lead(dir.path(), "feat", old_head), None);
     // A newer local commit on top of the pushed one is unpushed again.
-    commit(&repo, "refs/heads/feat", &[fix], "fix 2");
+    commit(&git, "refs/heads/feat", &[fix], "fix 2");
     assert_eq!(
         lead(dir.path(), "feat", old_head),
         Some(LocalBranchLead {
@@ -287,13 +287,13 @@ fn a_branch_its_remote_tracking_ref_already_contains_is_pushed() {
         })
     );
     // A rebase not yet force-pushed still reads diverged.
-    let (dir, repo) = repo();
-    let base = commit(&repo, "refs/heads/main", &[], "base");
-    let pushed = commit(&repo, "refs/heads/feat", &[base], "pr commit");
-    repo.reference("refs/remotes/origin/feat", pushed, true, "push")
+    let (dir, git) = repo();
+    let base = commit(&git, "refs/heads/main", &[], "base");
+    let pushed = commit(&git, "refs/heads/feat", &[base], "pr commit");
+    git.reference("refs/remotes/origin/feat", pushed, true, "push")
         .unwrap();
-    let main = commit(&repo, "refs/heads/main", &[base], "main moved");
-    commit(&repo, "refs/heads/feat", &[main], "pr commit rebased");
+    let main = commit(&git, "refs/heads/main", &[base], "main moved");
+    commit(&git, "refs/heads/feat", &[main], "pr commit rebased");
     assert_eq!(
         lead(dir.path(), "feat", pushed),
         Some(LocalBranchLead {
