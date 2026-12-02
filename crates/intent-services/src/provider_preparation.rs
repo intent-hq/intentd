@@ -178,7 +178,7 @@ fn eligible(provider: &ProviderConfig, settings: &SettingsFile) -> bool {
         && provider.npx_only_package.is_some()
         && !crate::agent_ops::provider_is_disabled(
             provider.id,
-            crate::provider_enablement::ProviderEnablement::of(&settings),
+            crate::provider_enablement::ProviderEnablement::of(settings),
         )
         && intent_providers::gated_reason(provider).is_none()
         && !(provider.npx_only_honors_path_override

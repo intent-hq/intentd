@@ -115,9 +115,10 @@ mod tests {
     use intent_core::settings_file::ProvidersSettings;
 
     fn settings_of(providers: &ProvidersSettings) -> intent_core::settings_file::SettingsFile {
-        let mut settings = intent_core::settings_file::SettingsFile::default();
-        settings.providers = providers.clone();
-        settings
+        intent_core::settings_file::SettingsFile {
+            providers: providers.clone(),
+            ..Default::default()
+        }
     }
 
     fn marked(bases: &[&str]) -> ProvidersSettings {

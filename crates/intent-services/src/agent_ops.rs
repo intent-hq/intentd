@@ -1702,7 +1702,7 @@ pub(crate) fn resolve_disabled_provider_rehome(
 ) -> Option<DisabledProviderRehome> {
     let provider = crate::agent_session::derived_default_provider(settings)?;
     services
-        .ensure_provider_available_for(method, &provider, &settings)
+        .ensure_provider_available_for(method, &provider, settings)
         .ok()?;
     // Create-seam parity: a settings-chain model that provably belongs to
     // another provider is dropped to the CLI default, never an error the

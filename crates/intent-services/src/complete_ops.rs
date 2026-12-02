@@ -523,11 +523,11 @@ impl Services {
         // Keep named-profile replacement errors intact; a bare selection uses
         // the existing one-shot unavailable result. Check the resolved route,
         // since a legacy quick-action override can name a different provider.
-        self.ensure_provider_ref_selectable_in(&run_provider, &settings)?;
+        self.ensure_provider_ref_selectable_in(&run_provider, settings)?;
         if let Err(error) = crate::agent_ops::ensure_provider_enabled(
             "agent.completeOnce",
             &run_provider,
-            crate::provider_enablement::ProviderEnablement::of(&settings),
+            crate::provider_enablement::ProviderEnablement::of(settings),
         ) {
             return Ok(unavailable(error));
         }

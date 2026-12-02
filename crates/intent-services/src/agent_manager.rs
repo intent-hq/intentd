@@ -13047,13 +13047,13 @@ impl AgentManager {
         // Default account (PROTOCOL §5.54). Bare selections keep the re-home.
         if crate::provider_profiles::is_qualified_ref(&raw) {
             self.services
-                .ensure_provider_ref_selectable_in(&raw, &settings)?;
+                .ensure_provider_ref_selectable_in(&raw, settings)?;
             return Ok((session, false));
         }
         let current = intent_providers::provider_config(&raw).id;
         if !crate::agent_ops::provider_is_disabled(
             current,
-            crate::provider_enablement::ProviderEnablement::of(&settings),
+            crate::provider_enablement::ProviderEnablement::of(settings),
         ) {
             return Ok((session, false));
         }
@@ -13068,7 +13068,7 @@ impl AgentManager {
             return crate::agent_ops::ensure_provider_enabled(
                 METHOD,
                 current,
-                crate::provider_enablement::ProviderEnablement::of(&settings),
+                crate::provider_enablement::ProviderEnablement::of(settings),
             )
             .map(|()| (session, false));
         };
@@ -16465,7 +16465,7 @@ pub fn resolve_provider_launch(
         .filter(|p| {
             !crate::agent_ops::provider_is_disabled(
                 p.id,
-                crate::provider_enablement::ProviderEnablement::of(&settings),
+                crate::provider_enablement::ProviderEnablement::of(settings),
             )
         })
         .ok_or_else(|| Error::NotFound(format!("provider {provider_id:?}")))?;
