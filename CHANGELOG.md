@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.342] - 2026-12-02
+
+### 🚀 Features
+
+- *(request-scope)* Request-safe host invite revoke, agent markSeen and app storage writes ([#4013](https://github.com/intent-hq/intentd/pull/4013))
+
+### 🐛 Bug Fixes
+
+- *(agent)* Keep a steered message where it was sent ([#4012](https://github.com/intent-hq/intentd/pull/4012))
+
+
 ## [0.11.341] - 2026-12-02
 
 ### 🚀 Features
