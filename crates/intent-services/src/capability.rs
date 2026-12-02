@@ -921,6 +921,9 @@ impl Services {
 }
 
 #[cfg(test)]
+mod removal_fence_tests;
+
+#[cfg(test)]
 mod sharing_tests;
 
 #[cfg(test)]

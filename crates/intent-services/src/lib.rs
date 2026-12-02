@@ -1549,6 +1549,10 @@ pub struct Services {
     member_removal_publication_pause: Arc<member_removal::MutationBarrier>,
     #[cfg(test)]
     queue_drain_commit_pause: Arc<member_removal::MutationBarrier>,
+    /// Parks `agent.queueMessage` after its member check, still under the
+    /// read admission.
+    #[cfg(test)]
+    instruction_admitted_pause: Arc<member_removal::MutationBarrier>,
     /// Ephemeral workspace / note presence table (multiplayer w5), shared
     /// with the caret coalescer's trailing-flush tasks.
     presence: ProcessLocal<Arc<presence::PresenceRegistry>>,
@@ -2461,6 +2465,8 @@ impl Services {
             member_removal_publication_pause: Arc::new(member_removal::MutationBarrier::default()),
             #[cfg(test)]
             queue_drain_commit_pause: Arc::new(member_removal::MutationBarrier::default()),
+            #[cfg(test)]
+            instruction_admitted_pause: Arc::new(member_removal::MutationBarrier::default()),
             principal_revocations: ProcessLocal::new(
                 "principal_revocations",
                 tokio::sync::broadcast::channel(invite_ops::REVOCATION_CHANNEL_CAPACITY).0,
@@ -33487,6 +33493,8 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.instruction_admission(async move {
             self.require_agent_member(&agent_id).await?;
+            #[cfg(test)]
+            self.instruction_admitted_pause.pause().await;
             // Captured on the queue entry, so the drain persists what the
             // model sees and every `agent:queue:*` payload names the sender.
             let message_metadata = self
