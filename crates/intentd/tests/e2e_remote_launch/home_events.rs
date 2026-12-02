@@ -144,7 +144,7 @@ async fn file_and_git_events_of_a_home_reach_the_orchestrators_clients() {
             )
             .await;
             let got = timeout(
-                common::test_timeout(Duration::from_secs(5)),
+                step(Duration::from_secs(5)),
                 event_where(&mut events, &mut seen, "a file event", |event| {
                     event["type"]
                         .as_str()

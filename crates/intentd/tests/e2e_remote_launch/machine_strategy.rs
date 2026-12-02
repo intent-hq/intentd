@@ -10,11 +10,6 @@
 use super::orchestrator::orchestrator_config;
 use super::*;
 
-/// One step's budget, below the test's own limit so a stuck step reports.
-fn step_wait() -> Duration {
-    common::test_timeout(Duration::from_secs(40))
-}
-
 /// Create an agent, retrying while a machine's first report is not in yet
 /// (its refusal is retryable until then).
 async fn create_until_placed(
@@ -24,7 +19,7 @@ async fn create_until_placed(
     placement: Option<Value>,
     first_id: i64,
 ) -> Value {
-    let deadline = tokio::time::Instant::now() + step_wait();
+    let deadline = tokio::time::Instant::now() + wait();
     let mut id = first_id;
     loop {
         id += 1;
@@ -51,7 +46,7 @@ async fn create_until_placed(
 /// `load.runningAgents` as `want` (`(nodeId, count)` pairs).
 async fn loads_become(rpc_ws: &mut common::TlsWs, id: &mut i64, want: &[(&str, u64)]) {
     let mut last = Value::Null;
-    let reached = timeout(step_wait(), async {
+    let reached = timeout(wait(), async {
         loop {
             *id += 1;
             last = ok(rpc_ws, *id, "remoteMachines.models", json!({})).await;

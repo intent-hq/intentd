@@ -14,7 +14,7 @@ async fn reply_becomes(
     want: &str,
 ) -> String {
     let mut last = String::new();
-    let reached = timeout(common::test_timeout(Duration::from_secs(10)), async {
+    let reached = timeout(step(Duration::from_secs(10)), async {
         loop {
             *id += 1;
             let got = ok(
@@ -175,7 +175,7 @@ async fn interrupt_and_stop_reach_a_remote_agent_mid_turn() {
         json!({ "workspaceId": ws_id, "agentId": agent_id }),
     )
     .await;
-    let stopped = timeout(common::test_timeout(Duration::from_secs(10)), async {
+    let stopped = timeout(step(Duration::from_secs(10)), async {
         loop {
             let end = stream_end(&mut events, &agent_id).await;
             if end["data"]["stopReason"] == "interrupted" {

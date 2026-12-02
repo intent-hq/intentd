@@ -579,7 +579,7 @@ async fn an_agent_on_a_vercel_sandbox_stops_resumes_from_disk_and_is_removed() {
 
     // While it runs, the session is extended before it ends.
     fake.api().sandbox_mut(&name).unwrap().session.timeout = 60_000;
-    timeout(common::test_timeout(Duration::from_secs(30)), async {
+    timeout(step(Duration::from_secs(30)), async {
         while fake.count("/extend-timeout") == 0 {
             keep_alive(rpc_ws).await;
             // timing-guard: poll interval for the renewal (every 10 minutes = 1 s)
@@ -598,7 +598,7 @@ async fn an_agent_on_a_vercel_sandbox_stops_resumes_from_disk_and_is_removed() {
         sandbox.session.timeout = 60_000;
         api.max_session_ms = 60_000;
     }
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         while fake.session_of(&name) == before
             || fake.api().sandbox(&name).unwrap().session.status != "running"
         {
@@ -863,7 +863,7 @@ async fn the_reaper_deletes_this_backends_leftover_vercel_sandboxes() {
     };
     seed(&backend_id, "intent-leftover0001");
     seed("another-backend", "intent-theirs00001");
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         while fake.api().sandbox("intent-leftover0001").is_some() {
             keep_alive(rpc_ws).await;
             // timing-guard: poll interval for the reaper (every 10 minutes = 1 s)
