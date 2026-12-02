@@ -136,18 +136,22 @@ pub fn test_timeout(base: Duration) -> Duration {
 }
 
 /// Shared budget for waiting on daemon startup (UDS/socket ready): 60s base,
-/// scaled by `INTENTD_TEST_TIMEOUT_MULTIPLIER`. The generous budget absorbs
-/// coverage-instrumented startup on oversubscribed CI runners.
+/// scaled by `INTENTD_TEST_TIMEOUT_MULTIPLIER` and capped below nextest's
+/// kill ([`intentd_test_support::capped_test_timeout`]). The generous budget
+/// absorbs coverage-instrumented startup on oversubscribed CI runners; the
+/// cap makes a daemon that never comes up fail with this helper's message
+/// instead of a bare nextest "timed out" (intentd#3972). Every scaled budget
+/// in `common` is capped the same way (`shared_budget_lint`).
 pub fn daemon_startup_timeout() -> Duration {
-    test_timeout(Duration::from_secs(60))
+    intentd_test_support::capped_test_timeout(Duration::from_secs(60))
 }
 
 /// Shared budget for one RPC/frame read against a live daemon — UDS
 /// `read_line` responses, WSS `ws.next()` responses/events. Delegates to
-/// [`daemon_startup_timeout`] (60s base, scaled by
-/// `INTENTD_TEST_TIMEOUT_MULTIPLIER`): the bound only guards against hangs —
-/// a healthy daemon answers in milliseconds — while absorbing CPU contention
-/// when the parallel suite saturates the machine (intent-hq/monorepo#615).
+/// [`daemon_startup_timeout`] (60s base, scaled and capped): the bound only
+/// guards against hangs — a healthy daemon answers in milliseconds — while
+/// absorbing CPU contention when the parallel suite saturates the machine
+/// (intent-hq/monorepo#615).
 pub fn rpc_read_timeout() -> Duration {
     daemon_startup_timeout()
 }
@@ -561,14 +565,6 @@ pub async fn await_wss_status_logged(socket: &Path, log_path: &Path) -> serde_js
     await_wss_status_impl(socket, Some(log_path), daemon_startup_timeout()).await
 }
 
-/// [`await_wss_status`] bounded by `budget` instead of
-/// [`daemon_startup_timeout`], for a suite that caps every wait below
-/// nextest's kill (180 s at the 3x coverage multiplier, as that timeout is).
-#[cfg(unix)]
-pub async fn await_wss_status_within(socket: &Path, budget: Duration) -> serde_json::Value {
-    await_wss_status_impl(socket, None, budget).await
-}
-
 #[cfg(unix)]
 async fn await_wss_status_impl(
     socket: &Path,
@@ -576,7 +572,7 @@ async fn await_wss_status_impl(
     budget: Duration,
 ) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + budget;
-    let rpc_budget = test_timeout(Duration::from_secs(5));
+    let rpc_budget = intentd_test_support::capped_test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);
     let mut attempts: u32 = 0;
     let mut last: String;
@@ -637,7 +633,7 @@ pub async fn await_wss_stopped_logged(socket: &Path, log_path: &Path) {
 async fn await_wss_stopped_impl(socket: &Path, log_path: Option<&Path>) {
     let budget = daemon_startup_timeout();
     let deadline = tokio::time::Instant::now() + budget;
-    let rpc_budget = test_timeout(Duration::from_secs(5));
+    let rpc_budget = intentd_test_support::capped_test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);
     let mut attempts: u32 = 0;
     let mut last: String;
@@ -994,9 +990,9 @@ const CONNECT_ATTEMPTS: u32 = 5;
 const CONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Per-phase budget for one connection attempt, scaled by
-/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` like every other test budget.
+/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` and capped like every shared budget.
 fn connect_phase_timeout() -> Duration {
-    test_timeout(Duration::from_secs(5))
+    intentd_test_support::capped_test_timeout(Duration::from_secs(5))
 }
 
 /// One failed connection-establishment phase. `transient` marks the
@@ -1460,11 +1456,15 @@ mod tests {
                     caught_panic();
                     ready_tx.send((original, retained, owner)).expect("ready");
                     release_rx
-                        .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+                        .recv_timeout(intentd_test_support::capped_test_timeout(
+                            Duration::from_secs(5),
+                        ))
                         .expect("release");
                 });
                 let (failed_original, failed_retained, failed_owner) = ready_rx
-                    .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
+                    .recv_timeout(intentd_test_support::capped_test_timeout(
+                        Duration::from_secs(5),
+                    ))
                     .expect("retained");
                 // KEEP_TMP intentionally leaves the original occupied, so name
                 // reuse only applies to the ordinary rename-on-panic policy.

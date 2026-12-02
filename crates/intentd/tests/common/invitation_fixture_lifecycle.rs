@@ -30,7 +30,7 @@ async fn assert_fixture_teardown(teardown: impl FnOnce(Daemon)) {
     let daemon = Daemon { child };
     let mut ready = [0; 5];
     tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(3)),
+        intentd_test_support::capped_test_timeout(Duration::from_secs(3)),
         reader.read_exact(&mut ready),
     )
     .await
@@ -41,7 +41,7 @@ async fn assert_fixture_teardown(teardown: impl FnOnce(Daemon)) {
     reader.shutdown().await.expect("close unused write half");
     let mut remaining = Vec::new();
     tokio::time::timeout(
-        intentd_test_support::test_timeout(Duration::from_secs(3)),
+        intentd_test_support::capped_test_timeout(Duration::from_secs(3)),
         reader.read_to_end(&mut remaining),
     )
     .await

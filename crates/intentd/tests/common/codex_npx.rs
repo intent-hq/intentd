@@ -42,7 +42,6 @@ pub fn install(data_dir: &Path, script: &str) -> Vec<(String, String)> {
 pub fn in_subprocess(test_name: &str) -> bool {
     use intentd_test_support::GuardedChild;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     if std::env::var("INTENTD_CODEX_NPX_TEST").as_deref() == Ok(test_name) {
         return false;
@@ -69,7 +68,9 @@ pub fn in_subprocess(test_name: &str) -> bool {
         .stderr(Stdio::from(log));
     let mut child = GuardedChild::spawn(&mut cmd).expect("spawn isolated WSS test");
     let status = child
-        .wait_with_timeout(intentd_test_support::test_timeout(Duration::from_secs(180)))
+        // The nested run's own waits are capped at STEP_CEILING, so its panic
+        // lands in the log before this whole-test bound (and nextest's kill).
+        .wait_with_timeout(intentd_test_support::TEST_BUDGET)
         .expect("wait for isolated WSS test")
         .expect("isolated WSS test timed out");
     assert!(

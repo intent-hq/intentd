@@ -114,6 +114,9 @@ name = "repo_cache_path_lint"
 name = "serve_spawn_lint"
 
 [[test]]
+name = "shared_budget_lint"
+
+[[test]]
 name = "tmp_hygiene_lint"
 
 [[test]]

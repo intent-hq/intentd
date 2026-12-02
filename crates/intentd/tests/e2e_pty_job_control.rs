@@ -52,16 +52,14 @@ const TOKEN: &str = "abababababababababababababababababababababababababababababa
 /// `INTENTD_TEST_TIMEOUT_MULTIPLIER` through `common::test_timeout`.
 const INVARIANT_WINDOW: Duration = Duration::from_secs(8);
 
-/// Whole-test ceiling, kept below nextest's kill (`slow-timeout` period 90 s
-/// × `terminate-after` 2 = 180 s, `.config/nextest.toml`) so a stall reports
-/// the step that stalled instead of a bare "test timed out". Deliberately
-/// unscaled, and every wait in the test is clamped to it: the setup waits
-/// (`min(daemon_startup_timeout, budget)` — 180 s at multiplier 3 on its own,
-/// so the clamp matters), the scan loop, and the capture barrier all end at
-/// `started + 150 s` at the latest, after which only the fixture ping (5 s
-/// connect + 5 s read) and the teardown sweep in `Drop` (`REAP_TIMEOUT`, 5 s)
-/// remain. Worst case 150 + 10 + 5 = 165 s < 180 s.
-const TEST_BUDGET: Duration = Duration::from_secs(150);
+/// Whole-test ceiling, the shared [`intentd_test_support::TEST_BUDGET`]
+/// (150 s, below nextest's 180 s kill) so a stall reports the step that
+/// stalled instead of a bare "test timed out". Every wait in the test is
+/// clamped to it: the setup waits, the scan loop, and the capture barrier all
+/// end at `started + 150 s` at the latest, after which only the fixture ping
+/// (5 s connect + 5 s read) and the teardown sweep in `Drop` (`REAP_TIMEOUT`,
+/// 5 s) remain. Worst case 150 + 10 + 5 = 165 s < 180 s.
+const TEST_BUDGET: Duration = intentd_test_support::TEST_BUDGET;
 
 /// Connect/read bound for the post-window fixture ping; part of the
 /// `TEST_BUDGET` arithmetic above.
@@ -615,7 +613,6 @@ async fn daemon_in_background_pty_process_group_never_stops_the_session() {
     let started = Instant::now();
     let budget_end = started + TEST_BUDGET;
     let window_end = (started + common::test_timeout(INVARIANT_WINDOW)).min(budget_end);
-    // Clamped: `daemon_startup_timeout()` alone is 180 s at multiplier 3.
     let setup_deadline = (started + common::daemon_startup_timeout()).min(budget_end);
 
     let mut h = spawn_driver(common::test_tempdir_in("/tmp", "itd-pty-jc-"), fixture);

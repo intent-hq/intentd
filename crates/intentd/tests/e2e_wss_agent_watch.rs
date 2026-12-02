@@ -37,14 +37,14 @@
 //! Gated on `node` + the mock script; skips cleanly otherwise.
 //!
 //! The `ws.agent.watch` lifecycle is covered by one test per wake arm, and every
-//! wait is clamped to a per-test [`TEST_BUDGET`] so a stall panics naming its
-//! own step before nextest's 180s kill (monorepo#1562).
+//! wait is clamped to a per-test [`TestBudget`] so a stall panics naming its
+//! own step before nextest's kill (monorepo#1562).
 
 #![cfg(unix)]
 
 use crate::common;
 
-use intentd_test_support::GuardedChild;
+use intentd_test_support::{GuardedChild, TestBudget};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -195,41 +195,8 @@ async fn connect_ws(port: u16, cfg: Arc<ClientConfig>) -> TlsWs {
     common::wss_connect_with_retry(port, cfg, &url).await
 }
 
-/// Whole-test wall-clock budget (monorepo#1562). nextest terminates these
-/// binaries after `slow-timeout` 90s × `terminate-after` 2 = 180s, which masks
-/// any in-test deadline that `INTENTD_TEST_TIMEOUT_MULTIPLIER` scales past it:
-/// the run reports a bare "test timed out" instead of the step that stalled.
-/// Daemon startup and every poll/event wait below is clamped to this deadline,
-/// and each RPC round-trip is separately capped by [`rpc_read_budget`], so a
-/// stall always panics naming its own step with headroom before the kill.
-// fixed-deadline: allow — stays under nextest's unscaled 180 s slow-timeout kill (.config/nextest.toml) so a stall panics naming its step
-const TEST_BUDGET: Duration = Duration::from_secs(150);
-
-/// Per-test deadline clamp, started at the top of each test — before the daemon
-/// boots, so startup time counts against it.
-#[derive(Clone, Copy)]
-struct Budget {
-    end: tokio::time::Instant,
-}
-
-impl Budget {
-    fn start() -> Self {
-        Self {
-            end: tokio::time::Instant::now() + TEST_BUDGET,
-        }
-    }
-
-    /// Deadline for one step: `secs` scaled by the multiplier, clamped to the
-    /// whole-test budget.
-    fn step(&self, secs: u64) -> tokio::time::Instant {
-        let scaled = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(secs));
-        scaled.min(self.end)
-    }
-}
-
-/// Bound for one RPC round-trip. The shared `common::rpc_read_timeout` (60s
-/// base) scales to the entire 180s kill window at multiplier 3, so clamp it
-/// here — a live daemon answers in milliseconds.
+/// Bound for one RPC round-trip, stricter than the shared
+/// `common::rpc_read_timeout`: a live daemon answers in milliseconds.
 fn rpc_read_budget() -> Duration {
     common::rpc_read_timeout().min(Duration::from_secs(45))
 }
@@ -341,7 +308,7 @@ async fn boot_daemon(
     script: &str,
     behavior: &str,
     sub_event_types: Value,
-    budget: Budget,
+    budget: TestBudget,
 ) -> Setup {
     let data_dir_guard = temp_data_dir();
     let data_dir = data_dir_guard.path().to_path_buf();
@@ -362,12 +329,15 @@ async fn boot_daemon(
     // scale with the multiplier, so unclamped they can span the whole nextest
     // kill window on their own (monorepo#1562).
     assert!(
-        await_uds(&socket, budget.step(60)).await,
+        await_uds(&socket, budget.step(Duration::from_secs(60))).await,
         "daemon did not start"
     );
-    let status = tokio::time::timeout_at(budget.step(60), common::await_wss_status(&socket))
-        .await
-        .expect("daemon wss status not ready within budget");
+    let status = tokio::time::timeout_at(
+        budget.step(Duration::from_secs(60)),
+        common::await_wss_status(&socket),
+    )
+    .await
+    .expect("daemon wss status not ready within budget");
     let port =
         u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
     let fingerprint = status["result"]["fingerprint"]
@@ -587,7 +557,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
     let Some(script) = gate("WSS agent-subscribe policy E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let subs_js = r"
         const out = [];
@@ -639,7 +609,12 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "watcher setup send ok: {sent}");
-    await_idle(&mut setup.sub, &watcher, budget.step(60)).await;
+    await_idle(
+        &mut setup.sub,
+        &watcher,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
 
     // The probe's tool result (persisted via emitToolBlocks) carries the
     // policy flags: both exact agent types rejected pointing at
@@ -651,7 +626,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
         &ws_id,
         &watcher,
         "msgGuard=",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     for flag in [
@@ -677,7 +652,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "target send ok: {sent}");
-    let deadline = budget.step(60);
+    let deadline = budget.step(Duration::from_secs(60));
     let mut saw_message = false;
     let mut saw_tool_call = false;
     let mut saw_idle = false;
@@ -720,7 +695,7 @@ async fn agent_subscribe_policy_and_bare_star_narrowing_via_mcp_over_wss() {
         &ws_id,
         &watcher,
         "note:created",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
@@ -848,7 +823,7 @@ struct WatchLifecycle {
     req_id: i64,
 }
 
-async fn boot_watch_lifecycle(script: &str, budget: Budget) -> WatchLifecycle {
+async fn boot_watch_lifecycle(script: &str, budget: TestBudget) -> WatchLifecycle {
     let mut setup = boot_daemon(
         script,
         &watch_lifecycle_behavior(),
@@ -870,7 +845,12 @@ async fn boot_watch_lifecycle(script: &str, budget: Budget) -> WatchLifecycle {
     )
     .await;
     assert_eq!(sent["success"], true, "watch send ok: {sent}");
-    await_idle(&mut setup.sub, &watcher, budget.step(60)).await;
+    await_idle(
+        &mut setup.sub,
+        &watcher,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     let mut req_id = 20i64;
     let text = await_conversation_contains(
         &mut setup.rpc,
@@ -878,7 +858,7 @@ async fn boot_watch_lifecycle(script: &str, budget: Budget) -> WatchLifecycle {
         &ws_id,
         &watcher,
         "watched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     assert!(
@@ -902,7 +882,7 @@ async fn agent_watch_wakes_on_target_idle_completion_over_wss() {
     let Some(script) = gate("WSS agent.watch idle-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     let sent = wss_rpc(
@@ -919,7 +899,7 @@ async fn agent_watch_wakes_on_target_idle_completion_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "Watched agent WatchTarget",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -949,7 +929,7 @@ async fn agent_watch_wakes_on_target_idle_completion_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 }
@@ -963,7 +943,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
     let Some(script) = gate("WSS agent.watch attention-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     let sent = wss_rpc(
@@ -980,7 +960,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "reports a blocker",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -1009,7 +989,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let sent = wss_rpc(
@@ -1027,7 +1007,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.watcher,
         &fx.target,
         1,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let sent = wss_rpc(
@@ -1044,7 +1024,7 @@ async fn agent_watch_wakes_on_blocker_and_discussion_attention_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "requests a discussion",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -1060,7 +1040,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
     let Some(script) = gate("WSS agent.unwatch E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     // The fixture's watch must still be live going in, so a regression that
@@ -1072,7 +1052,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.watcher,
         &fx.target,
         1,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let sent = wss_rpc(
@@ -1089,7 +1069,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "unwatched=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     // The registry no longer holds a watcher→target watch.
@@ -1100,7 +1080,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     // Drain any wake turns still in flight before taking the baseline. The
@@ -1113,7 +1093,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
             &mut fx.req_id,
             &fx.ws_id,
             &fx.watcher,
-            budget.step(60),
+            budget.step(Duration::from_secs(60)),
         )
         .await,
     );
@@ -1133,7 +1113,7 @@ async fn agent_unwatch_stops_further_wakes_over_wss() {
         &fx.ws_id,
         &fx.target,
         "target plain turn two",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -1156,7 +1136,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
     let Some(script) = gate("WSS agent.watch failure-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     let sent = wss_rpc(
@@ -1179,7 +1159,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "failed.",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1211,7 +1191,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -1219,7 +1199,7 @@ async fn agent_watch_wakes_on_target_terminal_failure_over_wss() {
         &mut fx.req_id,
         &fx.ws_id,
         &fx.watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -1245,7 +1225,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
     let Some(script) = gate("WSS agent.watch deletion-wake E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
     let mut fx = boot_watch_lifecycle(&script, budget).await;
 
     // The fixture's watch must still be live going in.
@@ -1256,7 +1236,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &fx.watcher,
         &fx.target,
         1,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let deleted = wss_rpc(
@@ -1273,7 +1253,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &fx.ws_id,
         &fx.watcher,
         "was deleted",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1299,7 +1279,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &fx.watcher,
         &fx.target,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -1307,7 +1287,7 @@ async fn agent_watch_wakes_on_target_deletion_over_wss() {
         &mut fx.req_id,
         &fx.ws_id,
         &fx.watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -1362,7 +1342,7 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
     let Some(script) = gate("WSS agent-waiting deferral E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let coord_watch_js = r"
         const agents = await ws.agent.list();
@@ -1419,7 +1399,8 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "coord watch send ok: {sent}");
-    let coord_idle = await_idle_event(&mut setup.sub, &coord, budget.step(60)).await;
+    let coord_idle =
+        await_idle_event(&mut setup.sub, &coord, budget.step(Duration::from_secs(60))).await;
     assert_eq!(
         coord_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1432,7 +1413,7 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &ws_id,
         &coord,
         "coordWatched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
@@ -1447,7 +1428,12 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "middle send ok: {sent}");
-    let middle_idle = await_idle_event(&mut setup.sub, &middle, budget.step(60)).await;
+    let middle_idle = await_idle_event(
+        &mut setup.sub,
+        &middle,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     assert_eq!(
         middle_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1459,16 +1445,21 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &ws_id,
         &middle,
         "midWatched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
     // Deferred: no wake reached Coord and its watch on Middle stays armed.
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let text =
-        await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &coord, budget.step(60))
-            .await
-            .to_string();
+    let text = await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &coord,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await
+    .to_string();
     assert!(
         !text.contains("Watched agent") && !text.contains("Child agent"),
         "no completion wake may be delivered on the interim idle: {text}"
@@ -1494,7 +1485,7 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &ws_id,
         &coord,
         "Watched agent DeferMiddle",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1508,12 +1499,19 @@ async fn agent_waiting_defers_completion_watch_until_chain_settles_over_wss() {
         &coord,
         &middle,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     // Exactly-one wake: drain Coord's wake turns, then count the persisted
     // wake rows naming Middle.
-    await_conversation_settled(&mut setup.rpc, &mut req_id, &ws_id, &coord, budget.step(60)).await;
+    await_conversation_settled(
+        &mut setup.rpc,
+        &mut req_id,
+        &ws_id,
+        &coord,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     let wakes = wake_row_count(
         &mut setup.rpc,
         req_id,
@@ -1538,7 +1536,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
     let Some(script) = gate("WSS agent-waiting re-arm deferral E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let middle_watch_js = r"
         const agents = await ws.agent.list();
@@ -1594,7 +1592,12 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "middle send ok: {sent}");
-    let middle_idle = await_idle_event(&mut setup.sub, &middle, budget.step(60)).await;
+    let middle_idle = await_idle_event(
+        &mut setup.sub,
+        &middle,
+        budget.step(Duration::from_secs(60)),
+    )
+    .await;
     assert_eq!(
         middle_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1607,7 +1610,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &ws_id,
         &middle,
         "midWatched=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
@@ -1628,7 +1631,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &ws_id,
         &watcher,
         "rearmed=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -1640,7 +1643,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -1668,7 +1671,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &ws_id,
         &watcher,
         "Watched agent RearmMiddle",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1682,7 +1685,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &watcher,
         &middle,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -1690,7 +1693,7 @@ async fn agent_watch_rearm_on_idle_but_waiting_target_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -1746,7 +1749,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
     let Some(script) = gate("WSS progress then terminal watch E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('AdoptChild', '{CHILD_GO} do your work', \
@@ -1814,12 +1817,13 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &mut req_id,
         &ws_id,
         "AdoptChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
     // Child watches the leaf, reports progress, then idles agent-waiting.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert_eq!(
         child_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -1831,7 +1835,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &ws_id,
         &parent,
         "reported. Report:",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -1849,7 +1853,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &mut req_id,
         &ws_id,
         "AdoptLeaf",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let sent = wss_rpc(
@@ -1866,7 +1870,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &ws_id,
         &parent,
         "completed.",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -1878,7 +1882,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(&mut setup.rpc, req_id, &ws_id, &parent, "completed.").await;
@@ -1893,7 +1897,7 @@ async fn report_progress_keeps_original_watch_for_terminal_completion_over_wss()
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 }
@@ -1909,7 +1913,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
     let Some(script) = gate("WSS in-turn progress then terminal E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('DedupChild', '{CHILD_GO} do your work', \
@@ -1983,7 +1987,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &mut req_id,
         &ws_id,
         "DedupChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -1994,7 +1998,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &ws_id,
         &parent,
         "reported. Report:",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -2006,7 +2010,8 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
     assert_eq!(n, 1, "progress leaves the original watch armed");
 
     // The silent tail expires and genuine idle emits the terminal wake.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert_ne!(
         child_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -2017,7 +2022,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -2037,7 +2042,7 @@ async fn in_turn_progress_is_followed_by_terminal_wake_over_wss() {
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 }
@@ -2056,7 +2061,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
     let Some(script) = gate("WSS hook-waiting registration deferral E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('HookChild', '{CHILD_GO} do your work', \
@@ -2158,7 +2163,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &mut req_id,
         &ws_id,
         "HookChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2166,7 +2171,8 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
     // despite the active hook (#1945). The spawner's auto watch then retires
     // on the terminal idle, leaving the child RuntimeIdle with a persisted
     // report and an active hook.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert!(
         child_idle["data"]["waitingOnHooks"].is_array(),
         "child idle is stamped hook-waiting: {child_idle}"
@@ -2177,7 +2183,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &ws_id,
         &spawner,
         "reported. Report:",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -2187,7 +2193,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &spawner,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2209,7 +2215,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &ws_id,
         &watcher,
         "armed=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2218,7 +2224,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -2263,7 +2269,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &ws_id,
         &watcher,
         &format!("Watched agent HookChild ({child})"),
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     assert!(
@@ -2281,7 +2287,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &watcher,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -2289,7 +2295,7 @@ async fn agent_watch_on_reported_hook_waiting_child_defers_over_wss() {
         &mut req_id,
         &ws_id,
         &watcher,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(
@@ -2354,7 +2360,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
     let Some(script) = gate("WSS report-wake disclosure E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('DiscloseChild', '{CHILD_GO} do your work', \
@@ -2443,13 +2449,14 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &mut req_id,
         &ws_id,
         "DiscloseChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
     // The child's kickoff turn reports twice and ends holding nothing — its
     // idle is GENUINE (no outgoing watches, no hooks).
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert_ne!(
         child_idle["data"]["isWaitingForOtherAgents"],
         json!(true),
@@ -2461,7 +2468,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &ws_id,
         &parent,
         REPORT2,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2511,7 +2518,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2520,7 +2527,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -2565,7 +2572,7 @@ async fn report_wake_disclosure_tracks_progress_and_terminal_watch_over_wss() {
         &ws_id,
         &parent,
         REPORT3,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -2619,7 +2626,7 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
     let Some(script) = gate("WSS monitoring-idle advisory E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('AdvisoryChild', '{CHILD_GO} do your work', \
@@ -2705,13 +2712,14 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         &mut req_id,
         &ws_id,
         "AdvisoryChild",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
     // The child schedules its hook and idles WITHOUT reporting: the idle is
     // stamped hook-waiting — a monitoring idle, not its completion.
-    let child_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let child_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert!(
         child_idle["data"]["waitingOnHooks"].is_array(),
         "child idle is stamped hook-waiting: {child_idle}"
@@ -2740,7 +2748,7 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         &ws_id,
         &parent,
         "rearmed=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -2750,7 +2758,7 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         &parent,
         &child,
         1,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2764,7 +2772,8 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "poke send ok: {sent}");
-    let poke_idle = await_idle_event(&mut setup.sub, &child, budget.step(90)).await;
+    let poke_idle =
+        await_idle_event(&mut setup.sub, &child, budget.step(Duration::from_secs(90))).await;
     assert!(
         poke_idle["data"]["waitingOnHooks"].is_array(),
         "child's second idle is still hook-waiting: {poke_idle}"
@@ -2774,7 +2783,7 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -2821,7 +2830,7 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         &ws_id,
         &parent,
         "completed.",
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     await_watch_count(
@@ -2831,7 +2840,7 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         &parent,
         &child,
         0,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -2839,7 +2848,7 @@ async fn hook_waiting_idles_defer_silently_until_genuine_completion_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
 
@@ -2955,7 +2964,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
     let Some(script) = gate("WSS PR-wait advisory E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let watch_js = r"
         const agents = await ws.agent.list(true);
@@ -3006,7 +3015,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         &ws_id,
         &parent,
         "watched=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -3016,12 +3025,13 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         &parent,
         &child,
         1,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
     // First idle inside the PR wait: one advisory naming #42.
-    let idle = poke_child_until_idle(&mut setup, 20, &child, budget.step(60)).await;
+    let idle =
+        poke_child_until_idle(&mut setup, 20, &child, budget.step(Duration::from_secs(60))).await;
     assert!(
         idle["data"]["waitingOnPrMonitors"].is_array(),
         "child idle is stamped PR-monitor-waiting: {idle}"
@@ -3032,7 +3042,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         &ws_id,
         &parent,
         "idle but still waiting on external monitoring",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -3040,7 +3050,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -3061,7 +3071,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         .send(Message::Text(check.to_string().into()))
         .await
         .expect("send flush");
-    let deadline = budget.step(45);
+    let deadline = budget.step(Duration::from_secs(45));
     let flushed = loop {
         let next = tokio::time::timeout_at(deadline, setup.rpc.next())
             .await
@@ -3084,7 +3094,13 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
 
     // More child turns inside the same PR wait stay silent.
     for i in 0..2 {
-        let idle = poke_child_until_idle(&mut setup, 40 + i, &child, budget.step(60)).await;
+        let idle = poke_child_until_idle(
+            &mut setup,
+            40 + i,
+            &child,
+            budget.step(Duration::from_secs(60)),
+        )
+        .await;
         assert!(idle["data"]["waitingOnPrMonitors"].is_array(), "{idle}");
     }
     await_conversation_settled(
@@ -3092,7 +3108,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -3106,23 +3122,23 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
     // A second PR monitor: exactly one more advisory, naming #43.
     // live-store-write: allow — a PR monitor row needs a forge no RPC reaches here; the insert is one BEGIN IMMEDIATE transaction, so it waits instead of upgrading
     let pr43 = seed_pr_monitor(&store, &ws_id, &child, 43).await;
-    poke_child_until_idle(&mut setup, 50, &child, budget.step(60)).await;
+    poke_child_until_idle(&mut setup, 50, &child, budget.step(Duration::from_secs(60))).await;
     await_conversation_contains(
         &mut setup.rpc,
         &mut req_id,
         &ws_id,
         &parent,
         "acme/widgets#43 (new)",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
-    poke_child_until_idle(&mut setup, 51, &child, budget.step(60)).await;
+    poke_child_until_idle(&mut setup, 51, &child, budget.step(Duration::from_secs(60))).await;
     await_conversation_settled(
         &mut setup.rpc,
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -3139,13 +3155,13 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         )
         .await
         .expect("complete #42"));
-    poke_child_until_idle(&mut setup, 60, &child, budget.step(60)).await;
+    poke_child_until_idle(&mut setup, 60, &child, budget.step(Duration::from_secs(60))).await;
     await_conversation_settled(
         &mut setup.rpc,
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -3165,14 +3181,14 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         )
         .await
         .expect("complete #43"));
-    poke_child_until_idle(&mut setup, 70, &child, budget.step(60)).await;
+    poke_child_until_idle(&mut setup, 70, &child, budget.step(Duration::from_secs(60))).await;
     await_conversation_contains(
         &mut setup.rpc,
         &mut req_id,
         &ws_id,
         &parent,
         "completed.",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -3182,7 +3198,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         &parent,
         &child,
         0,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     await_conversation_settled(
@@ -3190,7 +3206,7 @@ async fn pr_wait_advises_once_per_new_pr_monitor_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -3223,7 +3239,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
     let Some(script) = gate("WSS event-subscription wait E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let watch_js = r"
         const agents = await ws.agent.list(true);
@@ -3283,7 +3299,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &ws_id,
         &parent,
         "watched=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -3293,7 +3309,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &parent,
         &child,
         1,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
 
@@ -3307,14 +3323,14 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
     )
     .await;
     assert_eq!(sent["success"], true, "subscribe send ok: {sent}");
-    await_idle(&mut setup.sub, &child, budget.step(60)).await;
+    await_idle(&mut setup.sub, &child, budget.step(Duration::from_secs(60))).await;
     await_conversation_contains(
         &mut setup.rpc,
         &mut req_id,
         &ws_id,
         &child,
         "subscribed=true",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     await_conversation_contains(
@@ -3323,7 +3339,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &ws_id,
         &parent,
         ADVISORY_NEEDLE,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_conversation_settled(
@@ -3331,7 +3347,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = advisory_rows(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -3372,16 +3388,16 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &ws_id,
         &child,
         "note:created",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
-    await_idle(&mut setup.sub, &child, budget.step(60)).await;
+    await_idle(&mut setup.sub, &child, budget.step(Duration::from_secs(60))).await;
     await_conversation_settled(
         &mut setup.rpc,
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;
@@ -3428,7 +3444,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &ws_id,
         &parent,
         "completed.",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     await_watch_count(
@@ -3438,7 +3454,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &parent,
         &child,
         0,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     await_conversation_settled(
@@ -3446,7 +3462,7 @@ async fn event_subscription_wait_keeps_watch_armed_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
     )
     .await;
     let rows = wake_rows_serialized(&mut setup.rpc, req_id, &ws_id, &parent).await;

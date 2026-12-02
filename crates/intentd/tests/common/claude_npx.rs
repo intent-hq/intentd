@@ -6,7 +6,6 @@ pub fn in_subprocess(test_name: &str) -> bool {
     use intentd_test_support::GuardedChild;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     if std::env::var("INTENTD_CLAUDE_NPX_TEST").as_deref() == Ok(test_name) {
         return false;
@@ -66,7 +65,9 @@ pub fn in_subprocess(test_name: &str) -> bool {
     }
     let mut child = GuardedChild::spawn(&mut cmd).unwrap();
     let status = child
-        .wait_with_timeout(super::test_timeout(Duration::from_secs(180)))
+        // The nested run's own waits are capped at STEP_CEILING, so its panic
+        // lands in the log before this whole-test bound (and nextest's kill).
+        .wait_with_timeout(intentd_test_support::TEST_BUDGET)
         .unwrap()
         .expect("isolated Claude WSS test timed out");
     assert!(

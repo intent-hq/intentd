@@ -13,14 +13,14 @@
 //!    followed by the separate completion wake (two wake rows).
 //!
 //! Gated on `node` + the mock script; skips cleanly otherwise. Every wait is
-//! clamped to a per-test [`TEST_BUDGET`] so a stall panics naming its own
+//! clamped to a per-test [`TestBudget`] so a stall panics naming its own
 //! step before nextest's kill (monorepo#1562).
 
 #![cfg(unix)]
 
 use crate::common;
 
-use intentd_test_support::GuardedChild;
+use intentd_test_support::{GuardedChild, TestBudget};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -171,34 +171,8 @@ async fn connect_ws(port: u16, cfg: Arc<ClientConfig>) -> TlsWs {
     common::wss_connect_with_retry(port, cfg, &url).await
 }
 
-/// Whole-test wall-clock budget (monorepo#1562): every wait below is clamped
-/// to this deadline so a stall panics naming its own step with headroom
-/// before nextest's 180s kill.
-// fixed-deadline: allow — stays under nextest's unscaled 180 s slow-timeout kill (.config/nextest.toml) so a stall panics naming its step
-const TEST_BUDGET: Duration = Duration::from_secs(150);
-
-/// Per-test deadline clamp, started before the daemon boots.
-#[derive(Clone, Copy)]
-struct Budget {
-    end: tokio::time::Instant,
-}
-
-impl Budget {
-    fn start() -> Self {
-        Self {
-            end: tokio::time::Instant::now() + TEST_BUDGET,
-        }
-    }
-
-    /// Deadline for one step: `secs` scaled by the multiplier, clamped to the
-    /// whole-test budget.
-    fn step(&self, secs: u64) -> tokio::time::Instant {
-        let scaled = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(secs));
-        scaled.min(self.end)
-    }
-}
-
-/// Bound for one RPC round-trip, clamped below the nextest kill window.
+/// Bound for one RPC round-trip, stricter than the shared
+/// `common::rpc_read_timeout`: a live daemon answers in milliseconds.
 fn rpc_read_budget() -> Duration {
     common::rpc_read_timeout().min(Duration::from_secs(45))
 }
@@ -281,7 +255,7 @@ struct Setup {
     rpc: TlsWs,
 }
 
-async fn boot_daemon(script: &str, behavior: &str, budget: Budget) -> Setup {
+async fn boot_daemon(script: &str, behavior: &str, budget: TestBudget) -> Setup {
     let data_dir_guard = temp_data_dir();
     let data_dir = data_dir_guard.path().to_path_buf();
     let ws_id = seed_workspace_only(&data_dir).await;
@@ -298,12 +272,15 @@ async fn boot_daemon(script: &str, behavior: &str, budget: Budget) -> Setup {
     };
     let socket = data_dir.join("intentd.sock");
     assert!(
-        await_uds(&socket, budget.step(60)).await,
+        await_uds(&socket, budget.step(Duration::from_secs(60))).await,
         "daemon did not start"
     );
-    let status = tokio::time::timeout_at(budget.step(60), common::await_wss_status(&socket))
-        .await
-        .expect("daemon wss status not ready within budget");
+    let status = tokio::time::timeout_at(
+        budget.step(Duration::from_secs(60)),
+        common::await_wss_status(&socket),
+    )
+    .await
+    .expect("daemon wss status not ready within budget");
     let port =
         u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
     let fingerprint = status["result"]["fingerprint"]
@@ -564,7 +541,7 @@ async fn debounced_report_combined_with_completion_wake_over_wss() {
     let Some(script) = gate("WSS report-debounce combine E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('DebounceChild', '{CHILD_GO} do your work', \
@@ -622,7 +599,7 @@ async fn debounced_report_combined_with_completion_wake_over_wss() {
     // While the child's delayed first turn is still in flight, the report is
     // PARKED: the parent's queue holds exactly one report-debounce entry
     // carrying the formatted progress wake and a release deadline.
-    let deadline = budget.step(60);
+    let deadline = budget.step(Duration::from_secs(60));
     let held = loop {
         let entries = held_report_entries(&mut setup.rpc, req_id, &ws_id, &parent).await;
         req_id += 1;
@@ -655,7 +632,7 @@ async fn debounced_report_combined_with_completion_wake_over_wss() {
         &parent,
         "completed.",
         1,
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     // Settle the parent's wake turn, then audit: no separate progress wake
@@ -665,7 +642,7 @@ async fn debounced_report_combined_with_completion_wake_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await
     .to_string();
@@ -743,7 +720,7 @@ async fn immediate_report_wake_when_debounce_disabled_over_wss() {
     let Some(script) = gate("WSS report-debounce disabled E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let spawn_js = format!(
         "const r = await ws.agent.create('ZeroChild', '{CHILD_GO} do your work', \
@@ -805,7 +782,7 @@ async fn immediate_report_wake_when_debounce_disabled_over_wss() {
         &parent,
         "reported. Report:",
         1,
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     await_wake_row_count(
@@ -815,7 +792,7 @@ async fn immediate_report_wake_when_debounce_disabled_over_wss() {
         &parent,
         "completed.",
         1,
-        budget.step(90),
+        budget.step(Duration::from_secs(90)),
     )
     .await;
     let _ = await_conversation_settled(
@@ -823,7 +800,7 @@ async fn immediate_report_wake_when_debounce_disabled_over_wss() {
         &mut req_id,
         &ws_id,
         &parent,
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     let wakes = wake_row_count(

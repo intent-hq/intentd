@@ -19,7 +19,7 @@
 
 use crate::common;
 
-use intentd_test_support::GuardedChild;
+use intentd_test_support::{GuardedChild, TestBudget};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -172,46 +172,27 @@ async fn connect_ws(port: u16, cfg: Arc<ClientConfig>) -> TlsWs {
     common::wss_connect_with_retry(port, cfg, &url).await
 }
 
-/// Whole-test wall-clock budget (monorepo#1562): every wait below is clamped
-/// so a stall panics naming its own step before nextest's 180s kill.
-// fixed-deadline: allow — stays under nextest's unscaled 180 s slow-timeout kill (.config/nextest.toml) so a stall panics naming its step
-const TEST_BUDGET: Duration = Duration::from_secs(150);
-
-#[derive(Clone, Copy)]
-struct Budget {
-    end: tokio::time::Instant,
+/// Deadline for one RPC round-trip (a live daemon answers in ms), clamped
+/// to the whole-test budget so a stall near its end still panics before
+/// nextest's kill.
+fn rpc_deadline(budget: TestBudget) -> tokio::time::Instant {
+    let per_rpc =
+        tokio::time::Instant::now() + common::rpc_read_timeout().min(Duration::from_secs(45));
+    per_rpc.min(budget.end())
 }
 
-impl Budget {
-    fn start() -> Self {
-        Self {
-            end: tokio::time::Instant::now() + TEST_BUDGET,
-        }
-    }
-
-    /// Deadline for one step: `secs` scaled by the multiplier, clamped to the
-    /// whole-test budget.
-    fn step(&self, secs: u64) -> tokio::time::Instant {
-        let scaled = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(secs));
-        scaled.min(self.end)
-    }
-
-    /// Deadline for one RPC round-trip (a live daemon answers in ms), clamped
-    /// to the whole-test budget so a stall near the budget's end still panics
-    /// before nextest's 180s kill.
-    fn rpc_deadline(&self) -> tokio::time::Instant {
-        let per_rpc =
-            tokio::time::Instant::now() + common::rpc_read_timeout().min(Duration::from_secs(45));
-        per_rpc.min(self.end)
-    }
-}
-
-async fn wss_rpc(ws: &mut TlsWs, budget: Budget, id: i64, method: &str, params: Value) -> Value {
+async fn wss_rpc(
+    ws: &mut TlsWs,
+    budget: TestBudget,
+    id: i64,
+    method: &str,
+    params: Value,
+) -> Value {
     let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
     ws.send(Message::Text(frame.to_string().into()))
         .await
         .expect("send rpc frame");
-    let deadline = budget.rpc_deadline();
+    let deadline = rpc_deadline(budget);
     loop {
         let next = tokio::time::timeout_at(deadline, ws.next())
             .await
@@ -274,7 +255,13 @@ async fn seed_workspace_only(data_dir: &Path) -> String {
     ws.0
 }
 
-async fn create_agent(rpc: &mut TlsWs, budget: Budget, id: i64, ws_id: &str, name: &str) -> String {
+async fn create_agent(
+    rpc: &mut TlsWs,
+    budget: TestBudget,
+    id: i64,
+    ws_id: &str,
+    name: &str,
+) -> String {
     let created = wss_rpc(
         rpc,
         budget,
@@ -292,7 +279,7 @@ async fn create_agent(rpc: &mut TlsWs, budget: Budget, id: i64, ws_id: &str, nam
 /// Serialize the agent's conversation for substring assertions.
 async fn conversation_text(
     rpc: &mut TlsWs,
-    budget: Budget,
+    budget: TestBudget,
     id: i64,
     ws_id: &str,
     agent_id: &str,
@@ -312,7 +299,7 @@ async fn conversation_text(
 /// deadline). Returns the conversation text containing the needle.
 async fn await_conversation_contains(
     rpc: &mut TlsWs,
-    budget: Budget,
+    budget: TestBudget,
     req_id: &mut i64,
     ws_id: &str,
     agent_id: &str,
@@ -337,7 +324,7 @@ async fn await_conversation_contains(
 #[expect(clippy::too_many_arguments)]
 async fn await_queue<F>(
     rpc: &mut TlsWs,
-    budget: Budget,
+    budget: TestBudget,
     req_id: &mut i64,
     ws_id: &str,
     agent_id: &str,
@@ -380,7 +367,7 @@ async fn archived_workspace_parks_completion_wake_until_unarchive_over_wss() {
     let Some(script) = gate("WSS archive-parks-wakes E2E") else {
         return;
     };
-    let budget = Budget::start();
+    let budget = TestBudget::start();
 
     let data_dir_guard = temp_data_dir();
     let data_dir = data_dir_guard.path().to_path_buf();
@@ -422,12 +409,15 @@ async fn archived_workspace_parks_completion_wake_until_unarchive_over_wss() {
     };
     let socket = data_dir.join("intentd.sock");
     assert!(
-        await_uds(&socket, budget.step(60)).await,
+        await_uds(&socket, budget.step(Duration::from_secs(60))).await,
         "daemon did not start"
     );
-    let status = tokio::time::timeout_at(budget.step(60), common::await_wss_status(&socket))
-        .await
-        .expect("daemon wss status not ready within budget");
+    let status = tokio::time::timeout_at(
+        budget.step(Duration::from_secs(60)),
+        common::await_wss_status(&socket),
+    )
+    .await
+    .expect("daemon wss status not ready within budget");
     let port =
         u16::try_from(status["result"]["port"].as_u64().expect("port")).expect("value fits in u16");
     let fingerprint = status["result"]["fingerprint"]
@@ -458,7 +448,7 @@ async fn archived_workspace_parks_completion_wake_until_unarchive_over_wss() {
         &ws_id,
         &watcher,
         "watched=true",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     assert!(
@@ -480,7 +470,7 @@ async fn archived_workspace_parks_completion_wake_until_unarchive_over_wss() {
     assert_eq!(sent["success"], true, "target park send ok: {sent}");
     // Wait until the target's turn is live (the archive sweep only
     // interrupts an in-flight turn with a cancellable session).
-    let deadline = budget.step(60);
+    let deadline = budget.step(Duration::from_secs(60));
     loop {
         let got = wss_rpc(
             &mut rpc,
@@ -520,7 +510,7 @@ async fn archived_workspace_parks_completion_wake_until_unarchive_over_wss() {
         &ws_id,
         &watcher,
         "one parked completion wake",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
         |queue| !queue.is_empty(),
     )
     .await;
@@ -559,7 +549,7 @@ async fn archived_workspace_parks_completion_wake_until_unarchive_over_wss() {
         &ws_id,
         &watcher,
         "watcher acknowledged wake",
-        budget.step(60),
+        budget.step(Duration::from_secs(60)),
     )
     .await;
     // The parked entry left the queue.
@@ -571,7 +561,7 @@ async fn archived_workspace_parks_completion_wake_until_unarchive_over_wss() {
         &ws_id,
         &watcher,
         "empty queue after unarchive",
-        budget.step(30),
+        budget.step(Duration::from_secs(30)),
         <[serde_json::Value]>::is_empty,
     )
     .await;

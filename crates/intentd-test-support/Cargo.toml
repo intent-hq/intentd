@@ -24,6 +24,8 @@ nix = { workspace = true }
 # `start_paused`: proves a paused tokio clock does not expire a PausePoint wait.
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+# timeout.rs reads .config/nextest.toml to pin NEXTEST_KILL.
+toml = { workspace = true }
 
 [lints]
 workspace = true

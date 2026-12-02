@@ -39,6 +39,8 @@
 //! - [`test_timeout`]: the one place test budgets read
 //!   `INTENTD_TEST_TIMEOUT_MULTIPLIER`, so hang guards stretch on slow
 //!   coverage runners instead of flaking (`fixed_deadline_lint`).
+//!   [`capped_test_timeout`] and [`TestBudget`] cap that stretch below
+//!   nextest's kill ([`NEXTEST_KILL`]), so a stalled wait reports its step.
 //! - [`block_test_egress`] / [`apply_test_egress`]: route a test binary and
 //!   the daemons it spawns through a dead local proxy, so a forgotten fake
 //!   forge server fails at once instead of reaching GitHub or GitLab.
@@ -90,6 +92,7 @@ pub use pause_point::{PausePoint, DEFAULT_HOLD_TIMEOUT, DEFAULT_REACH_TIMEOUT};
 pub use process_group::{is_running, ProcessGroup};
 pub use tempdir_record::{record_test_tempdir, TEMPDIR_RECORD_ENV};
 pub use timeout::{
-    scale_test_timeout, test_timeout, test_timeout_multiplier, timeout_multiplier,
-    MAX_TIMEOUT_MULTIPLIER, TIMEOUT_MULTIPLIER_ENV,
+    cap_test_timeout, capped_test_timeout, scale_test_timeout, test_timeout,
+    test_timeout_multiplier, timeout_multiplier, TestBudget, MAX_TIMEOUT_MULTIPLIER, NEXTEST_KILL,
+    STEP_CEILING, TEARDOWN_MARGIN, TEST_BUDGET, TIMEOUT_MULTIPLIER_ENV,
 };

@@ -94,119 +94,13 @@ fn agent_home(node_dir: &Path, credential_id: &str, agent_id: &str) -> PathBuf {
     home
 }
 
-/// Ceiling for one step's wait: two thirds of nextest's 180 s kill
-/// (`.config/nextest.toml`), which does not scale with the multiplier. A
-/// stuck step then fails with its own message instead of a bare "timed out"
-/// (intentd#3972). `step_budget_stays_under_nextest_kill` pins both.
-// fixed-deadline: allow — stays under nextest's unscaled 180 s slow-timeout kill (.config/nextest.toml) so a stall panics naming its step
-const STEP_CEILING: Duration = Duration::from_secs(120);
-
-/// `base` scaled by the multiplier, capped at [`STEP_CEILING`]. Every wait
-/// in this suite goes through here.
-fn step(base: Duration) -> Duration {
-    common::test_timeout(base).min(STEP_CEILING)
-}
+// Every wait in this suite is scaled and capped below nextest's kill, so a
+// stuck step fails with its own message instead of a bare "timed out"
+// (intentd#3972). `shared_budget_lint` rejects an uncapped one.
+use intentd_test_support::capped_test_timeout as step;
 
 fn wait() -> Duration {
     step(Duration::from_secs(60))
-}
-
-/// nextest's kill for a `[profile.default]` test: `period × terminate-after`.
-#[track_caller]
-fn nextest_kill(config: &str) -> Duration {
-    let profile = config
-        .split("\n[")
-        .find(|section| section.starts_with("profile.default]"))
-        .expect("nextest config has a [profile.default] table");
-    let slow = profile
-        .lines()
-        .find(|line| line.starts_with("slow-timeout"))
-        .expect("[profile.default] sets slow-timeout");
-    let field = |name: &str| {
-        let rest = &slow[slow
-            .find(name)
-            .unwrap_or_else(|| panic!("{slow}: no {name}"))..];
-        rest[name.len()..]
-            .trim_start_matches([' ', '=', '"'])
-            .split(|c: char| !c.is_ascii_digit())
-            .next()
-            .and_then(|digits| digits.parse::<u32>().ok())
-            .unwrap_or_else(|| panic!("{slow}: {name} is not a whole number"))
-    };
-    assert!(
-        slow.contains(&format!("period = \"{}s\"", field("period"))),
-        "{slow}: period must be whole seconds"
-    );
-    Duration::from_secs(u64::from(field("period") * field("terminate-after")))
-}
-
-#[test]
-fn step_budget_stays_under_nextest_kill() {
-    let root = intentd_test_support::source_lint::workspace_root();
-    let path = root.join(".config/nextest.toml");
-    let config = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-    for block in config.split("[[profile.default.overrides]]").skip(1) {
-        let block = block.split("\n[").next().unwrap_or_default();
-        let filter = block
-            .lines()
-            .find(|l| l.starts_with("filter"))
-            .unwrap_or("");
-        let may_govern = filter.contains("suite_e2e")
-            || filter.contains("e2e_remote_launch")
-            || !filter.contains("binary_id(=");
-        assert!(
-            !(block.lines().any(|l| l.starts_with("slow-timeout")) && may_govern),
-            "{}: an override may change this suite's kill; teach this test which one applies: {filter}",
-            path.display()
-        );
-    }
-    let kill = nextest_kill(&config);
-    assert!(
-        STEP_CEILING * 3 <= kill * 2,
-        "STEP_CEILING {STEP_CEILING:?} must leave a third of nextest's {kill:?} kill for earlier steps"
-    );
-    assert_eq!(step(Duration::from_secs(3600)), STEP_CEILING);
-
-    // Built with concat! so these lines do not match themselves.
-    let unbounded = [
-        concat!("test_", "timeout("),
-        concat!("daemon_startup_", "timeout("),
-        concat!("rpc_read_", "timeout("),
-        concat!("await_wss_", "status("),
-        concat!("await_wss_", "status_logged("),
-    ];
-    let helper = concat!("common::test_", "timeout(base).min(STEP_CEILING)");
-    let tests = root.join("crates/intentd/tests");
-    let mut files = vec![tests.join("e2e_remote_launch.rs")];
-    let mut dirs = vec![tests.join("e2e_remote_launch")];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    let mut offenders = Vec::new();
-    for file in files
-        .iter()
-        .filter(|f| f.extension().is_some_and(|e| e == "rs"))
-    {
-        let text = std::fs::read_to_string(file).unwrap();
-        for (n, line) in text.lines().enumerate() {
-            if unbounded.iter().any(|p| line.contains(p)) && line.trim() != helper {
-                offenders.push(format!("{}:{}", file.display(), n + 1));
-            }
-        }
-    }
-    assert!(
-        offenders.is_empty(),
-        "bound waits with step() (or a helper's budget-taking variant called with \
-         wait()), which caps them below nextest's kill: {offenders:?}"
-    );
 }
 
 #[derive(Debug)]
@@ -456,7 +350,7 @@ async fn spawn_machine(dir: &Path, env: &[(&str, &str)]) -> (common::DaemonGuard
     let daemon = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn the machine's intentd serve"),
     );
-    let status = common::await_wss_status_within(&dir.join("intentd.sock"), wait()).await;
+    let status = common::await_wss_status(&dir.join("intentd.sock")).await;
     let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
     let fingerprint = status["result"]["fingerprint"].as_str().unwrap().to_owned();
     (daemon, port, fingerprint)
@@ -566,7 +460,7 @@ async fn remote_agent_launches_streams_stops_and_leaves_its_wip_ref() {
         common::spawn_guarded(&mut serve).expect("spawn intentd serve"),
     );
     let socket = data_dir.join("intentd.sock");
-    let status = common::await_wss_status_within(&socket, wait()).await;
+    let status = common::await_wss_status(&socket).await;
     let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
     let cfg = client_config(status["result"]["fingerprint"].as_str().unwrap());
 
@@ -1811,7 +1705,7 @@ async fn serve_backend(
     let guard = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn intentd serve"),
     );
-    let status = common::await_wss_status_within(&data_dir.join("intentd.sock"), wait()).await;
+    let status = common::await_wss_status(&data_dir.join("intentd.sock")).await;
     let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
     let cfg = client_config(status["result"]["fingerprint"].as_str().unwrap());
     (guard, port, cfg)
