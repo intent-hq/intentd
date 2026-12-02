@@ -3666,12 +3666,12 @@ impl Runner {
     /// killed, its shared slot freed and its exit record journaled;
     /// `not-running` when no such agent runs, once any exit record still
     /// being written for it is journaled. Repeating a stop is harmless.
+    ///
+    /// The agent's script runs keep going, as a local agent's do when its
+    /// process is reaped (intent-hq/intent#10384): a plain stop is the
+    /// backend's idle reap or an eviction, and a run's exit wakes the agent
+    /// again. A final stop, a sharer stop and shutdown end them first.
     pub(super) fn stop(&self, agent_id: &AgentId) -> StopWait {
-        // The agent's scripts stop with it.
-        let scripts = self.inner.scripts.clone();
-        let agent = agent_id.clone();
-        // caller-binding: allow — node-local script teardown for a stopped agent
-        tokio::spawn(async move { scripts.stop_agent(&agent).await });
         let state = lock(&self.inner.state);
         if let Some(agent) = state.agents.get(agent_id).cloned() {
             drop(state);

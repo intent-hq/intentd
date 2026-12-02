@@ -1911,6 +1911,80 @@ async fn a_final_stop_ends_the_agents_scripts_before_it_is_acknowledged() {
     assert!(!checkout.exists());
 }
 
+/// A plain stop (the backend's idle reap, an eviction) stops only the
+/// provider: the agent's script runs keep going and still report their
+/// exit, as a local agent's scripts do (intent-hq/intent#10384).
+#[tokio::test]
+async fn a_plain_stop_leaves_the_agents_scripts_running() {
+    use intent_core::node_link::{ScriptStartCommand, StopId};
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start(dir.path(), 2).await;
+    let agent = AgentId::from("a-scripted");
+    let mut offer = hello(1, "lease-1", 0);
+    offer.lease_agents = vec![agent.clone()];
+    let mut dialed = dial_link(&node.endpoint, offer).await.unwrap();
+    replay_complete(&mut dialed).await;
+    std::fs::create_dir_all(
+        dir.path()
+            .join("executor")
+            .join(&node.api.credential(&token()).id.0)
+            .join("agents")
+            .join(&agent.0)
+            .join("work"),
+    )
+    .unwrap();
+    let release = dir.path().join("release");
+
+    dialed
+        .link
+        .send(&LinkFrame::ScriptStart(ScriptStartCommand {
+            owner: agent.clone().into(),
+            script_id: "s1".into(),
+            spawn_id: "spawn-1".into(),
+            command: format!(
+                "while [ ! -e '{}' ]; do sleep 0.1; done; exit 7",
+                release.display()
+            ),
+            mode: intent_core::ScriptMode::Command,
+            cwd: None,
+            env: vec![],
+        }))
+        .await
+        .unwrap();
+    let pid = loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptStarted(started)) if started.spawn_id == "spawn-1" => {
+                break i32::try_from(started.pid).unwrap();
+            }
+            Some(LinkFrame::ScriptExited(exited)) => panic!("script did not start: {exited:?}"),
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    };
+
+    dialed
+        .link
+        .stop(agent.clone(), StopId::new_v4(), wait())
+        .await
+        .unwrap();
+    assert!(!process_gone(pid), "a plain stop ended the agent's script");
+
+    std::fs::write(&release, b"").unwrap();
+    let exited = loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptExited(exited)) if exited.spawn_id == "spawn-1" => break exited,
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    };
+    assert_eq!(
+        exited.exit_code,
+        Some(7),
+        "the run ended on its own: {exited:?}"
+    );
+    node.stop().await;
+}
+
 /// The gate both backends' shutdown pushes meet at in
 /// [`shutdown_stops_backends_together`]: it opens only once both are under
 /// way at once.
