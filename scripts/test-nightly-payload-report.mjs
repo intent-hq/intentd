@@ -405,6 +405,36 @@ describe('GitHub client', () => {
       assignees: ['panghy'],
     });
   });
+  it('pages issue inventory by Link cursor, not by deep page offsets', () => {
+    const issue = (number) => ({ number, title: `t${number}`, body: null, state: 'closed', assignees: [] });
+    const all = Array.from({ length: 250 }, (_, i) => issue(i + 1));
+    const comment = { id: 9, body: 'c', issue_url: 'https://api.github.com/repos/intent-hq/intent/issues/1' };
+    const calls = [];
+    const included = (body, next) =>
+      `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n${next ? `Link: <https://api.github.com/${next}>; rel="next", <https://api.github.com/x>; rel="first"\r\n` : ''}\r\n${JSON.stringify(body)}`;
+    const run = (args) => {
+      calls.push(args);
+      const url = args[1];
+      // GitHub's limit on large lists: any page past the first must use the cursor.
+      if (/[?&]page=([2-9]|\d\d)/.test(url))
+        throw new Error('gh api failed: gh: Pagination with the page parameter is not supported for large datasets, please use cursor based pagination (after/before) (HTTP 422)');
+      if (url.includes('/issues/comments')) return included([comment]);
+      const after = Number(/[?&]after=(\d+)/.exec(url)?.[1] ?? 0);
+      const body = all.slice(after, after + 100);
+      const next = after + 100 < all.length ? `repositories/1/issues?state=all&per_page=100&after=${after + 100}` : null;
+      return args.includes('--include') ? included(body, next) : JSON.stringify(body);
+    };
+    const { issues, comments } = githubClient({ run, directory: tmpdir() }).inventory();
+    assert.deepEqual(issues.map((i) => i.number), all.map((i) => i.number));
+    assert.equal(comments.length, 1);
+    assert.equal(calls.filter((args) => args[1].includes('after=')).length, 2);
+  });
+  it('rejects a keyed listing shorter than its total_count and foreign next links', () => {
+    const page = (body, link = '') => () => `HTTP/2.0 200 OK\r\n${link}\r\n${JSON.stringify(body)}`;
+    assert.throws(() => githubClient({ run: page({ total_count: 2, jobs: [{ id: 1 }] }), directory: tmpdir() }).jobs(1), /Truncated/);
+    const foreign = page({ total_count: 2, jobs: [] }, 'Link: <https://evil.example/x>; rel="next"\r\n');
+    assert.throws(() => githubClient({ run: foreign, directory: tmpdir() }).jobs(1), /Unexpected pagination link/);
+  });
   it('picks the newest published release, alpha included', () => {
     const run = () =>
       JSON.stringify([
