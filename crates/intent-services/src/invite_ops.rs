@@ -501,6 +501,33 @@ impl Services {
         self.effective_settings().sharing.max_guests_per_workspace
     }
 
+    /// [`Self::max_guests_per_workspace`] for the request-safe
+    /// `workspace.members.add` only, as an accepted owner-local read for
+    /// stage C (`request_scope`, gate `settings_snapshot`): it reads the cap
+    /// from this process's settings snapshot, then enforces it in its own
+    /// write. Every other reader keeps tripping `settings_registry`.
+    pub(crate) fn members_add_guest_cap(&self) -> u32 {
+        intent_core::request_scope::ProcessLocal::accepted_read(
+            &self.settings_registry,
+            "settings_snapshot",
+        )
+        .as_ref()
+        .map_or_else(
+            || {
+                intent_core::settings_file::SettingsFile::default()
+                    .sharing
+                    .max_guests_per_workspace
+            },
+            |registry| {
+                registry
+                    .snapshot()
+                    .effective
+                    .sharing
+                    .max_guests_per_workspace
+            },
+        )
+    }
+
     /// The listener's link envelope for stamping listed invites with `url`,
     /// once per call: `None` (never an error) when no builder is attached or
     /// no link can be built right now — the invite rows are still answered.

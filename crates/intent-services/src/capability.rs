@@ -767,7 +767,7 @@ impl Services {
             .add_workspace_collaborator_within_cap(
                 workspace_id,
                 principal_id,
-                self.max_guests_per_workspace(),
+                self.members_add_guest_cap(),
             )
             .await?
         {
