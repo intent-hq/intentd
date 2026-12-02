@@ -111,6 +111,7 @@ fn wait() -> Duration {
 }
 
 /// nextest's kill for a `[profile.default]` test: `period × terminate-after`.
+#[track_caller]
 fn nextest_kill(config: &str) -> Duration {
     let profile = config
         .split("\n[")
