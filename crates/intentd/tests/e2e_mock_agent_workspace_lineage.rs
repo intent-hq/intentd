@@ -173,6 +173,36 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
         vec![child_id.clone()]
     );
 
+    // A replay returns the stored child even after its parent is gone: the
+    // parent check runs only when the create actually executes.
+    let doomed_id = WorkspaceId::from_string("ws-lineage-doomed");
+    store
+        .insert_workspace(&workspace(&doomed_id, "Short-lived parent", "parent-repo"))
+        .await
+        .expect("insert doomed parent");
+    let replay_request = || WorkspaceCreate {
+        title: Some("Replayed child".into()),
+        parent_workspace_id: Some(doomed_id.0.clone()),
+        ..Default::default()
+    };
+    let first = services
+        .create_workspace(replay_request(), Some("lineage-replay-key".into()))
+        .await
+        .expect("create child of the doomed parent");
+    store
+        .delete_workspace(&doomed_id)
+        .await
+        .expect("delete the parent");
+    let replayed = services
+        .create_workspace(replay_request(), Some("lineage-replay-key".into()))
+        .await
+        .expect("a replay returns the stored child after the parent is deleted");
+    assert_eq!(replayed.workspace.id, first.workspace.id);
+    assert_eq!(
+        replayed.workspace.parent_workspace_id.as_ref(),
+        Some(&doomed_id)
+    );
+
     // workspace.update never writes the parent.
     let update: Result<WorkspaceUpdate, _> =
         serde_json::from_value(serde_json::json!({ "parentWorkspaceId": other_id.0 }));
@@ -389,5 +419,44 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
     assert_eq!(lineage["parent"], serde_json::Value::Null);
     assert_eq!(lineage["children"][0]["id"], child_id.0);
     assert_eq!(lineage["children"][0]["title"], "Child follow-up");
+
+    // Lineage access is off while the calling workspace has guests: agents
+    // act for the owner, so a guest must not reach the parent through them.
+    let guest = intent_core::Principal {
+        id: intent_core::PrincipalId::new(),
+        github_user_id: None,
+        login: Some("lineage-guest".to_string()),
+        display_name: None,
+        avatar_url: None,
+        is_primary: false,
+        created_at: now_iso(),
+        updated_at: now_iso(),
+        identity: None,
+    };
+    store
+        .upsert_principal(&guest)
+        .await
+        .expect("guest principal");
+    store
+        .add_workspace_member(
+            &child_id,
+            &guest.id,
+            intent_core::WorkspaceRole::Collaborator,
+        )
+        .await
+        .expect("seat a guest on the child");
+    let refused = services
+        .cross_workspace_lineage_target(child_id.clone(), parent_id.clone())
+        .await
+        .expect_err("lineage reads are refused while the child has guests");
+    assert!(matches!(refused, Error::Forbidden(_)), "{refused:?}");
+    let refused_note = services
+        .cross_workspace_list_notes(child_id.clone(), parent_id.clone())
+        .await
+        .expect_err("cross-repository lineage note reads are refused too");
+    assert!(
+        matches!(refused_note, Error::Forbidden(_)),
+        "{refused_note:?}"
+    );
     manager.shutdown().await;
 }

@@ -1224,7 +1224,8 @@ Archived and purged workspaces keep their Home pill; deleted ones are left out.
 Agents in a parent and its children can read each other's spec, notes and agent
 conversations and send each other messages, in any repository. Ask an agent to check
 the parent's spec or to tell a child's agent about a change. Grandparents and other
-workspaces are reached only through the usual same-repository sibling reads.
+workspaces are reached only through the usual same-repository sibling reads. While a
+workspace is shared with guests, its agents cannot reach its parent or children this way.
 
 <!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte. -->
 

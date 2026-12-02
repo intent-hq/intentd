@@ -480,9 +480,16 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("crossWorkspace.") {
-        return cross_workspace::dispatch(api, workspace_id, caller_agent_id, rest, args)
-            .await
-            .map(Some);
+        return cross_workspace::dispatch(
+            api,
+            workspace_id,
+            caller_agent_id,
+            eval_budget,
+            rest,
+            args,
+        )
+        .await
+        .map(Some);
     }
     if let Some(rest) = method.strip_prefix("search.") {
         return search::dispatch(api, workspace_id, rest, args)

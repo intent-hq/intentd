@@ -19,7 +19,7 @@ use intent_core::{
 };
 use serde_json::{json, Value};
 
-use super::{map_err, opt_bool, req_str};
+use super::{map_err, opt_bool, req_str, EvalBudget};
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -54,6 +54,7 @@ pub(crate) async fn dispatch(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     caller_agent_id: Option<&AgentId>,
+    eval_budget: EvalBudget,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
@@ -64,7 +65,7 @@ pub(crate) async fn dispatch(
         "search" => search(api, ws, args).await,
         "listAgents" => list_agents(api, ws, args).await.map(strip_hidden),
         "readConversation" => read_conversation(api, ws, args).await.map(strip_hidden),
-        "send" => send(api, ws, caller_agent_id, args).await,
+        "send" => send(api, ws, caller_agent_id, eval_budget, args).await,
         other => Err(format!("host: unknown method `crossWorkspace.{other}`")),
     }
 }
@@ -217,11 +218,16 @@ async fn read_conversation(
 }
 
 /// `ws.crossWorkspace.send(targetWorkspaceId, agentId, message, priority?)`:
-/// queue (default) or interrupt an agent of a direct lineage relative.
+/// queue (default) or interrupt an agent of a direct lineage relative. Like
+/// `ws.agent.send`, the delivery runs as a spawned task so an eval timeout
+/// cannot cancel it half-way (intent-hq/intent#5387), the message id is
+/// minted up front so an in-flight error can name it, and a caller with a
+/// pending message in the target's queue is refused.
 async fn send(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     caller_agent_id: Option<&AgentId>,
+    eval_budget: EvalBudget,
     args: &Value,
 ) -> Result<Value, String> {
     let caller = caller_agent_id.cloned().ok_or_else(|| {
@@ -239,16 +245,43 @@ async fn send(
         Some(Value::String(value)) if value == "interrupt" => Some(value.clone()),
         Some(_) => return Err("priority must be \"queue\" or \"interrupt\"".to_string()),
     };
-    api.cross_workspace_send(
-        ws.clone(),
-        caller,
-        target_id,
-        AgentId::from(agent_id.as_str()),
-        message,
-        priority,
-    )
+    let message_id = super::agent::new_send_message_id();
+    let target_agent = AgentId::from(agent_id.as_str());
+    let api = Arc::clone(api);
+    let ws = ws.clone();
+    let in_flight_id = message_id.clone();
+    let in_flight_target = agent_id.clone();
+    let delivery = async move {
+        if let Some(refusal) =
+            super::agent::pending_send_refusal(&api, &target_id, Some(&caller), &target_agent).await
+        {
+            return Ok(refusal);
+        }
+        api.cross_workspace_send(
+            ws,
+            caller,
+            target_id,
+            target_agent,
+            message,
+            priority,
+            Some(message_id.clone()),
+        )
+        .await
+        .map(|mut out| {
+            if let Some(obj) = out.as_object_mut() {
+                obj.entry("messageId").or_insert_with(|| json!(message_id));
+            }
+            out
+        })
+        .map_err(map_err)
+    };
+    let label = format!("messageId {in_flight_id} to {in_flight_target}");
+    super::agent::spawn_send_within_budget(eval_budget, label, delivery, move |wait_ms| {
+        format!(
+            "crossWorkspace.send to {in_flight_target} is still in flight after {wait_ms}ms: delivery of messageId {in_flight_id} is not confirmed. The attempt keeps running in the background; check ws.crossWorkspace.readConversation for that agent before sending again."
+        )
+    })
     .await
-    .map_err(map_err)
 }
 
 /// Default and maximum `limit` for `ws.crossWorkspace.search`.

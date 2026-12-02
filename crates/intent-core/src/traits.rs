@@ -9789,6 +9789,7 @@ pub trait WorkspaceApi: Send + Sync {
     /// `ws.crossWorkspace.send` (agent binding only): an agent-origin
     /// message from `caller_agent_id` to an agent in a direct lineage
     /// relative of `workspace_id` (§5.11 "Lineage access").
+    #[expect(clippy::too_many_arguments)]
     fn cross_workspace_send(
         &self,
         workspace_id: WorkspaceId,
@@ -9797,6 +9798,7 @@ pub trait WorkspaceApi: Send + Sync {
         target_agent_id: AgentId,
         message: String,
         priority: Option<String>,
+        message_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let _ = (
             workspace_id,
@@ -9805,6 +9807,7 @@ pub trait WorkspaceApi: Send + Sync {
             target_agent_id,
             message,
             priority,
+            message_id,
         );
         Box::pin(async {
             Err(Error::Internal(

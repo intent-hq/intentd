@@ -28,6 +28,27 @@ fn relative_row(ws: &Workspace) -> Value {
     })
 }
 
+/// Lineage access is off while `workspace_id` has guest collaborators
+/// (§5.11 "Lineage access"): agents act for the owner, so a guest could
+/// otherwise reach a parent or child the guest is not a member of.
+pub(crate) async fn refuse_if_shared_with_guests(
+    store: &intent_store::Store,
+    workspace_id: &WorkspaceId,
+) -> Result<()> {
+    if store
+        .count_workspace_guests(workspace_id)
+        .await?
+        .collaborators
+        > 0
+    {
+        return Err(Error::Forbidden(format!(
+            "workspace {workspace_id} is shared with guests; ws.crossWorkspace \
+             lineage access to its parent and children is off while it has guest collaborators"
+        )));
+    }
+    Ok(())
+}
+
 fn not_relative(target: &WorkspaceId) -> Error {
     Error::NotFound(format!(
         "workspace {target} is not a parent or child of this workspace; \
@@ -109,15 +130,21 @@ impl Services {
             .visible_workspace(&target_workspace_id)
             .await?
             .ok_or_else(|| not_relative(&target_workspace_id))?;
-        if !(allow_self && current.id == target.id) && !are_relatives(&current, &target) {
+        let is_self = allow_self && current.id == target.id;
+        if is_self {
+            return Ok(target);
+        }
+        if !are_relatives(&current, &target) {
             return Err(not_relative(&target_workspace_id));
         }
+        refuse_if_shared_with_guests(&self.store, &workspace_id).await?;
         Ok(target)
     }
 
     /// `ws.crossWorkspace.send`: deliver an agent-origin message from
     /// `caller_agent_id` to an agent in a direct relative workspace. The
     /// recipient sees the sender's name and workspace in the A2A header.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) async fn cross_workspace_send_op(
         &self,
         workspace_id: WorkspaceId,
@@ -126,6 +153,7 @@ impl Services {
         target_agent_id: AgentId,
         message: String,
         priority: Option<String>,
+        message_id: Option<String>,
     ) -> Result<Value> {
         let source = self
             .lineage_relative_op(workspace_id.clone(), target_workspace_id.clone(), false)
@@ -174,7 +202,7 @@ impl Services {
             target_workspace_id.clone(),
             target_agent_id.clone(),
             message,
-            None,
+            message_id,
             None,
             None,
             priority,

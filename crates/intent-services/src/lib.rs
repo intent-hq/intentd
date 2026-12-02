@@ -13002,9 +13002,13 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
-    // A direct parent or child passes in any repository (§5.11 "Lineage
-    // access").
-    if workspace_lineage::are_relatives(&current, &target) {
+    // A same-repository sibling passes as before. A direct parent or child
+    // also passes in any repository, unless the caller's workspace has guest
+    // collaborators (§5.11 "Lineage access").
+    let same_repository =
+        has_repository_identity(&current) && workspaces_share_repository(&current, &target);
+    if !same_repository && workspace_lineage::are_relatives(&current, &target) {
+        workspace_lineage::refuse_if_shared_with_guests(store, current_workspace_id).await?;
         return Ok(target);
     }
     if !has_repository_identity(&current) {
@@ -22865,6 +22869,7 @@ impl WorkspaceApi for Services {
         target_agent_id: AgentId,
         message: String,
         priority: Option<String>,
+        message_id: Option<String>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.cross_workspace_send_op(
             workspace_id,
@@ -22873,6 +22878,7 @@ impl WorkspaceApi for Services {
             target_agent_id,
             message,
             priority,
+            message_id,
         ))
     }
 
@@ -23477,9 +23483,6 @@ impl WorkspaceApi for Services {
                 services.prepare_create_proposal_origin(&mut input, requested_key.as_deref())
             })
             .await?;
-            // Workspace lineage (§5.1): parent validated before any side
-            // effect.
-            boxed_await(|| services.validate_create_parent(&mut input)).await?;
             // Clone fields for logging (input moves into the closure below).
             let execution_origin = input.github_url.clone();
             let log_repo_path = input.repository_path.clone();
@@ -23529,6 +23532,10 @@ impl WorkspaceApi for Services {
                     let store = op_store;
                     let now = now_iso();
                     let mut input = input;
+                    // Workspace lineage (§5.1): validated here, inside the
+                    // idempotent op and before any side effect, so a replay
+                    // returns its stored result even once the parent is gone.
+                    boxed_await(|| services.validate_create_parent(&mut input)).await?;
                     let create_origin = input.origin.take();
                     // Request-shape `-32602`s run here, BEFORE any state
                     // change (row / metadata file / event / spec note /
