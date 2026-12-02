@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.335] - 2026-12-02
+
+### 📚 Documentation
+
+- *(guide)* Open daemon.localhost links in the workspace browser ([#3975](https://github.com/intent-hq/intentd/pull/3975))
+
+
 ## [0.11.334] - 2026-12-01
 
 ### 🚀 Features
