@@ -517,9 +517,11 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.localChanges", ReadOnly),
     ("workspace.markSeen", RequestSafe),
     ("workspace.members.add", RequestSafe),
-    // leave and remove stay owner work: they purge the removed collaborator's
-    // queued instructions from this process's agent queues, and nothing
-    // durable backs that purge up yet (`request_write_scope.rs`,
+    // leave and remove stay owner work: they fence this process's
+    // instruction admission and purge the removed collaborator's queued
+    // instructions from its agent queues. The drain now re-checks workspace
+    // membership (`discard_revoked_instructions`); relabelling still needs
+    // the fixtures (`request_write_scope.rs`,
     // `member_removal_purges_owner_local_queues`).
     ("workspace.members.leave", OwnerOnly),
     ("workspace.members.list", ReadOnly),

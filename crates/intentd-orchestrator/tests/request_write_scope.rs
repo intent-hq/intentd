@@ -1529,13 +1529,12 @@ async fn scoped_member_and_invite_writes_are_refused_after_a_takeover() {
 }
 
 /// Why `workspace.members.remove` and `workspace.members.leave` stay owner
-/// work: run inside the scope, each reaches this process's `agent_queues`
-/// to purge the removed collaborator's queued instructions. Nothing durable
-/// backs that purge up (a host removal has `principal_revocation`, which the
-/// drain re-checks; a workspace removal has nothing), so a removal served by
-/// a process that does not run the agents would let those instructions run.
-/// Relabel the two (with fixtures) once a drain-time membership check backs
-/// the purge up.
+/// work: run inside the scope, each fences this process's instruction
+/// admission and reaches its `agent_queues` to purge the removed
+/// collaborator's queued instructions. The drain now re-checks workspace
+/// membership as it re-checks a host removal's `principal_revocation`
+/// (`discard_revoked_instructions`, intent-hq/intent#10578), so relabelling
+/// the two needs only their fixtures and a non-owner admission fence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_removal_purges_owner_local_queues() {
     let Some(pool) = pool().await else { return };

@@ -755,10 +755,11 @@ impl Services {
             ))),
             Some(WorkspaceRole::Collaborator | WorkspaceRole::Manager) => {
                 let left = self
-                    .store
-                    .remove_workspace_guest(workspace_id, &principal_id)
-                    .await?;
-                self.finish_collaborator_removal(workspace_id, &principal_id, left)
+                    .remove_collaborator_fenced(
+                        workspace_id,
+                        &principal_id,
+                        "workspace.members.leave",
+                    )
                     .await?;
                 Ok(json!({ "left": left }))
             }
@@ -797,7 +798,9 @@ impl Services {
                 self.publish_queue_updated(&agent).await;
             }
             for workspace in &removal.workspaces {
-                self.finish_collaborator_removal(workspace, &principal_id, true)
+                // `drop_principal_queues` above already swept and
+                // republished every queue.
+                self.finish_collaborator_removal(workspace, &principal_id, true, Vec::new())
                     .await?;
             }
         }

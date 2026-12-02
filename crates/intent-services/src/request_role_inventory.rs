@@ -231,6 +231,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("invite_join_admission_pause", TestSeam),
     ("member_removal_publication_pause", TestSeam),
     ("queue_drain_commit_pause", TestSeam),
+    ("instruction_admitted_pause", TestSeam),
     ("presence", Local),
     ("github_api_base_uri", Handle),
     ("gitlab_api_base_uri", Handle),
