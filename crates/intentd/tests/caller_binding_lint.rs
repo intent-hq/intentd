@@ -81,7 +81,9 @@ fn bare_spawns(src: &str, whole: bool) -> Vec<usize> {
         let [before, spawn, open] = window else {
             return None;
         };
-        ((spawn.is("spawn_detached") || spawn.is("spawn_detached_on"))
+        ((spawn.is("spawn_detached")
+            || spawn.is("spawn_detached_on")
+            || spawn.is("spawn_detached_on_carrying_scope"))
             && open.is("(")
             && !before.is("fn")
             && !text.in_test(spawn.start)
@@ -139,10 +141,11 @@ fn a() {
     intent_core::spawn_detached(async move {});
     // caller-binding: allow — never touches the api
     spawn_detached(async move {});
+    intent_core::caller::spawn_detached_on_carrying_scope(&runtime, async move {});
 }
 pub fn spawn_detached<F>(f: F) {}
 ";
-    assert_eq!(bare_spawns(src, false), vec![2, 3, 4, 10, 14, 15, 18]);
+    assert_eq!(bare_spawns(src, false), vec![2, 3, 4, 10, 14, 15, 18, 21]);
     assert!(bare_spawns(src, true).is_empty());
 }
 

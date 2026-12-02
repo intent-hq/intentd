@@ -79,6 +79,22 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          transition event is emitted from this process's last observation; stage D needs \
          a shared baseline",
     ),
+    (
+        "line_attribution_recompute",
+        "a note content write schedules this process's debounced recompute of the note's \
+         line attribution (derived data; the recompute is store-only, like the request-safe \
+         `note.lineAttribution.computeNow`). The debounce and the shutdown drain are per \
+         process; stage D needs the replica to schedule its own recompute, or the recompute \
+         driven by `note:updated` in one process",
+    ),
+    (
+        "agent_attention",
+        "the displayStatus derivation reads this process's parked attention surfacings \
+         (`deferred_attention`) and the agents waiting on a secret request \
+         (`secret_vault`), through `ProcessLocal::accepted_read`; writes to either still \
+         trip. Stage C runs every agent in the owner, so it sees them all; stage D needs \
+         both shared, or the derivation run in the process that runs the agents",
+    ),
 ];
 
 /// The log one scope writes; clones share it.
@@ -167,6 +183,59 @@ pub fn owner_local(gate: &'static str) {
             gate,
             "a request write reached a process-local gate; it is not yet safe across processes"
         );
+    }
+}
+
+/// Run `f`, the synchronous part of handing a request's work to accepted
+/// owner-local machinery `gate` (one of [`ACCEPTED_OWNER_LOCAL`]): its
+/// bookkeeping and the task it spawns. Under a scope this records `gate`
+/// as accepted. The process-local gates `f` reaches that are named in
+/// `bookkeeping` are part of that hand-off, so they are not recorded as
+/// [`owner_local`] hits; any other gate `f` reaches still is, so the
+/// hand-off cannot hide a gate it does not declare. A write `f` opens is
+/// still recorded. Outside a scope it just runs `f`.
+///
+/// # Panics
+/// In debug builds, when `gate` is not listed in [`ACCEPTED_OWNER_LOCAL`].
+pub fn accepted_handoff<R>(
+    gate: &'static str,
+    bookkeeping: &[&'static str],
+    f: impl FnOnce() -> R,
+) -> R {
+    let Ok(outer) = REQUEST_WRITE.try_with(Clone::clone) else {
+        return f();
+    };
+    accepted_owner_local(gate);
+    let inner = ScopeLog::default();
+    let out = REQUEST_WRITE.sync_scope(inner.clone(), f);
+    let inner = inner.counts();
+    let undeclared: Vec<_> = inner
+        .owner_local
+        .into_iter()
+        .filter(|hit| !bookkeeping.contains(hit))
+        .collect();
+    {
+        let mut outer = outer.lock();
+        outer.writes_opened += inner.writes_opened;
+        outer.owner_writes.extend(inner.owner_writes);
+        outer.accepted.extend(inner.accepted);
+    }
+    // Recorded (and warned about) as the request's own hits.
+    REQUEST_WRITE.sync_scope(outer, || undeclared.into_iter().for_each(owner_local));
+    out
+}
+
+/// `f`, inside the current task's request-write scope when there is one:
+/// for a task spawned to finish the request's own work, which its caller
+/// awaits (the store's commit task), so that work still runs, and logs, as
+/// the request. Outside a scope it is `f` as is.
+pub fn carry<F: Future>(f: F) -> impl Future<Output = F::Output> {
+    let log = REQUEST_WRITE.try_with(Clone::clone).ok();
+    async move {
+        match log {
+            Some(log) => REQUEST_WRITE.scope(log, f).await,
+            None => f.await,
+        }
     }
 }
 
@@ -378,5 +447,81 @@ mod tests {
         .await;
         assert!(!inner, "a spawned task runs outside the scope");
         assert_eq!(log.counts().owner_local, vec!["spawn_daemon"]);
+    }
+
+    #[tokio::test]
+    async fn a_task_carrying_the_scope_runs_and_logs_as_the_request() {
+        let log = ScopeLog::default();
+        let inner = scope(log.clone(), async {
+            crate::spawn_daemon_carrying_scope(async {
+                record_write_opened();
+                is_set()
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+        assert!(inner, "the task runs inside the scope");
+        let counts = log.counts();
+        assert_eq!(counts.writes_opened, 1, "its write is logged: {counts:?}");
+        assert!(counts.owner_local.is_empty(), "no tripwire hit: {counts:?}");
+        let runtime = tokio::runtime::Handle::current();
+        let on = scope(log.clone(), async {
+            crate::caller::spawn_detached_on_carrying_scope(&runtime, async { is_set() })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(on);
+        assert!(!crate::spawn_daemon_carrying_scope(async { is_set() })
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_handoff_records_its_gate_not_its_bookkeeping() {
+        let local = ProcessLocal::new("debouncers", 0_u32);
+        let declared = &["debouncers", "spawn_daemon"];
+        assert_eq!(
+            accepted_handoff("line_attribution_recompute", declared, || *local),
+            0
+        );
+        let log = ScopeLog::default();
+        scope(log.clone(), async {
+            accepted_handoff("line_attribution_recompute", declared, || {
+                let _ = *local;
+                drop(crate::spawn_daemon(async {}));
+                record_write_opened();
+                record_owner_write("an owner write");
+            });
+            owner_local("after");
+        })
+        .await;
+        assert_eq!(
+            log.counts(),
+            ScopeCounts {
+                writes_opened: 1,
+                owner_writes: vec!["an owner write".to_owned()],
+                owner_local: vec!["after"],
+                accepted: vec!["line_attribution_recompute"],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_handoff_still_records_an_undeclared_gate() {
+        let declared = ProcessLocal::new("debouncers", 0_u32);
+        let other = ProcessLocal::new("a_cache", 0_u32);
+        let log = ScopeLog::default();
+        scope(log.clone(), async {
+            accepted_handoff("line_attribution_recompute", &["debouncers"], || {
+                let _ = *declared;
+                let _ = *other;
+            });
+        })
+        .await;
+        let counts = log.counts();
+        assert_eq!(counts.owner_local, vec!["a_cache"], "{counts:?}");
+        assert_eq!(counts.accepted, vec!["line_attribution_recompute"]);
     }
 }

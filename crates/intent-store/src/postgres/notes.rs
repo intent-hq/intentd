@@ -699,6 +699,23 @@ impl PgStore {
         Ok(v)
     }
 
+    pub async fn insert_note_with_version_if_absent(
+        &self,
+        note: &Note,
+        author: &NoteVersionAuthor,
+        date: &str,
+    ) -> Result<Option<i64>> {
+        self.prepare_task_events(&note.workspace_id).await;
+        let mut tx = self.begin_write().await?;
+        if !exec_insert_note_if_absent(self, &mut tx, note).await? {
+            tx.commit().await.map_err(db)?;
+            return Ok(None);
+        }
+        let v = insert_note_version(self, &mut tx, note, author, date, note.rev).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(Some(v))
+    }
+
     pub async fn list_note_versions(
         &self,
         workspace_id: &WorkspaceId,
@@ -962,15 +979,43 @@ pub(super) async fn exec_insert_note(
     conn: &mut WriteTx,
     note: &Note,
 ) -> Result<()> {
+    exec_insert_note_on_conflict(store, conn, note, "").await?;
+    Ok(())
+}
+
+/// [`exec_insert_note`] that skips a note whose `(id, workspace_id)` is
+/// taken instead of failing: `true` when it inserted the row.
+pub(super) async fn exec_insert_note_if_absent(
+    store: &PgStore,
+    conn: &mut WriteTx,
+    note: &Note,
+) -> Result<bool> {
+    let inserted = exec_insert_note_on_conflict(
+        store,
+        conn,
+        note,
+        " ON CONFLICT (tenant_id, id, workspace_id) DO NOTHING",
+    )
+    .await?;
+    Ok(inserted == 1)
+}
+
+/// The note INSERT with `on_conflict` appended; the rows it inserted.
+async fn exec_insert_note_on_conflict(
+    store: &PgStore,
+    conn: &mut WriteTx,
+    note: &Note,
+    on_conflict: &str,
+) -> Result<u64> {
     let task_json = note
         .metadata
         .task
         .as_ref()
         .map(encode_task_json)
         .transpose()?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let done = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO note (tenant_id, {NOTE_COLUMNS}) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)"
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16){on_conflict}"
     )))
     .bind(store.tenant())
     .bind(note.id.as_str())
@@ -991,7 +1036,7 @@ pub(super) async fn exec_insert_note(
     .execute(&mut **conn)
     .await
     .map_err(internal("insert note failed"))?;
-    Ok(())
+    Ok(done.rows_affected())
 }
 
 /// The `rev` a note write compares against: the caller's `expectedVersion`
