@@ -8466,6 +8466,32 @@ async fn empty_harness_wake_keeps_stall_blocker_and_nonempty_wake_clears_it() {
     );
 }
 
+/// A harness wake turn's row carries the §7.4 turn window like a prompt turn's.
+#[tokio::test]
+async fn harness_wake_row_carries_the_turn_window() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let (_tx, mut notifications) = mpsc::unbounded_channel();
+    services
+        .run_harness_wake_turn(
+            &mut notifications,
+            message_note("back to work"),
+            &agent_id,
+            &workspace_id,
+            Duration::ZERO,
+        )
+        .await;
+    let messages = services
+        .store
+        .get_agent_messages(&agent_id, None)
+        .await
+        .expect("read messages");
+    let row = messages
+        .iter()
+        .find(|m| m.role == "assistant")
+        .expect("wake turn persisted an assistant row");
+    assert_turn_timing(row);
+}
+
 /// intent-hq/intent#7182 review: a clear cancelled mid-flight (here while
 /// waiting on the attention gate) loses nothing — recognition reads the
 /// persisted row, so the next successful turn still clears the blocker.
