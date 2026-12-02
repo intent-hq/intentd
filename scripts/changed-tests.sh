@@ -839,6 +839,8 @@ is_inert() {
     .github/* | docs/*) return 0 ;;
     # The passkey sidecar is its own Cargo workspace; CI's `passkey` job tests it.
     intent-passkey/* | scripts/build-intent-passkey.sh) return 0 ;;
+    # CI-only apt helper; the release-scripts job tests it.
+    scripts/apt-retry.sh | scripts/test-apt-retry.sh) return 0 ;;
   esac
   return 1
 }
