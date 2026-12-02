@@ -764,6 +764,20 @@ async fn abnormal_finish_reason_persists_on_transcript_over_wss() {
         Some("refusal"),
         "assistant row durably tagged with the abnormal finishReason: {assistant}"
     );
+    // §7.4 turn window: every turn row carries its wall-clock start and end;
+    // the end is the row's own timestamp.
+    let instant = |value: &Value| {
+        chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap_or_default())
+            .unwrap_or_else(|e| panic!("RFC 3339 turn time ({value}): {e}"))
+    };
+    assert_eq!(
+        assistant["metadata"]["turnEndedAt"], assistant["timestamp"],
+        "turnEndedAt is the row timestamp: {assistant}"
+    );
+    assert!(
+        instant(&assistant["metadata"]["turnStartedAt"]) <= instant(&assistant["timestamp"]),
+        "the turn starts before it ends: {assistant}"
+    );
 }
 
 /// Text-block `media` sidecar (PROTOCOL §7.1) over the real WSS wire: the
