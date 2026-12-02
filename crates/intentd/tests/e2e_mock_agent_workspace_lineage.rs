@@ -96,7 +96,7 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
             .expect_err("blank parent is refused");
         assert!(matches!(err, Error::InvalidParams(_)), "{bad:?}: {err:?}");
     }
-    for missing in ["ws-missing".to_string(), WorkspaceId::chief().0] {
+    for missing in ["ws-missing".to_string(), WorkspaceId::new_home_record().0] {
         let err = services
             .create_workspace(
                 WorkspaceCreate {
@@ -121,6 +121,23 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
         .await
         .expect("children before");
     assert!(before.is_empty(), "refused creates wrote nothing");
+
+    // The Assistant workspace is hidden from the user, so naming it as the
+    // parent creates the workspace without lineage instead of failing.
+    let from_assistant = services
+        .create_workspace(
+            WorkspaceCreate {
+                title: Some("From the Assistant".into()),
+                parent_workspace_id: Some(WorkspaceId::chief().0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("an Assistant parent does not block the create");
+    assert_eq!(from_assistant.workspace.parent_workspace_id, None);
+    let assistant_wire = serde_json::to_value(&from_assistant.workspace).unwrap();
+    assert!(assistant_wire.get("parentWorkspaceId").is_none());
 
     let created = services
         .create_workspace(

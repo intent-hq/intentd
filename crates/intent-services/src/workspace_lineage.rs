@@ -39,6 +39,8 @@ impl Services {
     /// `workspace.create { parentWorkspaceId }`: validated before any side
     /// effect and normalized in place (trimmed). One not-found code covers an
     /// unknown, deleted, virtual or non-member parent, as for `workspace.get`.
+    /// The Assistant workspace is the exception: the user never sees it, so
+    /// naming it drops the parent and the create proceeds without lineage.
     pub(crate) async fn validate_create_parent(&self, input: &mut WorkspaceCreate) -> Result<()> {
         let Some(raw) = input.parent_workspace_id.take() else {
             return Ok(());
@@ -53,7 +55,10 @@ impl Services {
         let not_found = || Error::ParentWorkspaceNotFound {
             parent_workspace_id: id.clone(),
         };
-        if parent.is_chief() || parent.is_home_record() {
+        if parent.is_chief() {
+            return Ok(());
+        }
+        if parent.is_home_record() {
             return Err(not_found());
         }
         match self.require_member(&parent).await {
