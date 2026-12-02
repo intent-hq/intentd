@@ -1224,13 +1224,21 @@ the parent, the current workspace and its children as a tree. Click a row to ope
 that workspace; **+** starts a new child and the search box filters the rows.
 Archived and purged workspaces keep their Home pill; deleted ones are left out.
 
+**Home → Workspaces** also has a **Lineage** view, next to the list and board views,
+when at least one workspace has a parent or children. It draws those workspaces as
+board cards in sideways trees, with each parent to the left of its children;
+workspaces without a parent or children are left out. Filters and search apply, and
+the parent of a matching workspace stays visible but faded. Cards behave as on the
+board: click to open the preview, double-click to open the workspace. Drag the
+background or a card, or use the arrow keys, to pan.
+
 Agents in a parent and its children can read each other's spec, notes and agent
 conversations and send each other messages, in any repository. Ask an agent to check
 the parent's spec or to tell a child's agent about a change. Grandparents and other
 workspaces are reached only through the usual same-repository sibling reads. While a
 workspace is shared with guests, its agents cannot reach its parent or children this way.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte; packages/cloudlands-fe/src/features/home/HomeWorkspaceLineage.svelte. -->
 
 When a new workspace uses a remote-tracking base branch from a local repository,
 Intent fetches that branch before creating the checkout; progress shows
