@@ -946,12 +946,43 @@ async fn delegate(
 /// through unchanged. Binding-local by design: the wire-level
 /// `agent.sendMessage` / `agent.sendToTask` RPC defaults (FE front door,
 /// automated deliveries) are untouched.
+///
+/// Agent steer (PROTOCOL §5.5 "Steering a running turn"): an omitted
+/// priority is [`DEFAULT_PRIORITY`]; [`resolve_default_priority`] turns it
+/// into `"steer"` for a busy steerable target, else `"interrupt"`.
 fn effective_priority(args: &Value) -> Option<String> {
     match opt_str(args, "priority") {
-        None => Some("interrupt".to_string()),
+        None => Some(DEFAULT_PRIORITY.to_string()),
         Some(p) if p == "queue" => Some("normal".to_string()),
         other => other,
     }
+}
+
+/// Binding-internal marker for an omitted `priority`; never sent to the
+/// service layer.
+const DEFAULT_PRIORITY: &str = "default";
+
+/// Resolve [`DEFAULT_PRIORITY`] against the target's live state: steer a
+/// busy steerable agent, interrupt anything else. `target` is `None` when
+/// the binding cannot resolve it (a task without an assignee): interrupt.
+fn resolve_default_priority(
+    api: &Arc<dyn WorkspaceApi>,
+    priority: Option<String>,
+    target: Option<&AgentId>,
+) -> Option<String> {
+    if priority.as_deref() != Some(DEFAULT_PRIORITY) {
+        return priority;
+    }
+    let steer = target.is_some_and(|agent| {
+        api.agent_is_busy(agent.clone()) && api.agent_is_steerable(agent.clone())
+    });
+    Some(if steer { "steer" } else { "interrupt" }.to_string())
+}
+
+/// Whether a default-priority steer lost a race with the provider process
+/// stopping: the binding then retries as an interrupt.
+fn is_steer_unsupported(error: &intent_core::Error) -> bool {
+    matches!(error, intent_core::Error::SteerUnsupported { .. })
 }
 
 /// `ws.agent.send`. Guarded by the single-pending-message rule: when the
@@ -1020,11 +1051,13 @@ async fn send(
                 .map(str::to_string);
         }
         let metadata = explicit_metadata(&args);
-        let mut result = api
-            .agent_send_message(
+        let defaulted = priority.as_deref() == Some(DEFAULT_PRIORITY);
+        let priority = resolve_default_priority(&api, priority, Some(&agent_id));
+        let attempt = |priority: Option<String>| {
+            api.agent_send_message(
                 ws.clone(),
                 agent_id.clone(),
-                message,
+                message.clone(),
                 Some(message_id.clone()),
                 None,
                 None,
@@ -1032,11 +1065,17 @@ async fn send(
                 None,
                 None,
                 None,
-                metadata,
+                metadata.clone(),
                 MessageOrigin::Automatic,
             )
-            .await
-            .map_err(map_err)?;
+        };
+        let mut result = match attempt(priority.clone()).await {
+            Err(e) if defaulted && is_steer_unsupported(&e) => {
+                attempt(Some("interrupt".to_string())).await
+            }
+            other => other,
+        }
+        .map_err(map_err)?;
         let mut replace_report: Option<Value> = None;
         if replace_pending {
             if let Some(caller) = caller.as_ref() {
@@ -1140,16 +1179,34 @@ async fn send_to_task(
             }
         }
         let metadata = explicit_metadata(&args);
-        let mut result = api
-            .agent_send_to_task(
+        let defaulted = priority.as_deref() == Some(DEFAULT_PRIORITY);
+        let priority = if defaulted {
+            // Same target resolution as the guard above and the op.
+            let target = api
+                .get_my_task(ws.clone(), NoteId::from_string(&task_note_id))
+                .await
+                .ok()
+                .and_then(|task| task.assigned_agents.first().cloned());
+            resolve_default_priority(&api, priority, target.as_ref())
+        } else {
+            priority
+        };
+        let attempt = |priority: Option<String>| {
+            api.agent_send_to_task(
                 ws.clone(),
                 NoteId::from_string(&task_note_id),
-                message,
+                message.clone(),
                 priority,
-                metadata,
+                metadata.clone(),
             )
-            .await
-            .map_err(map_err)?;
+        };
+        let mut result = match attempt(priority.clone()).await {
+            Err(e) if defaulted && is_steer_unsupported(&e) => {
+                attempt(Some("interrupt".to_string())).await
+            }
+            other => other,
+        }
+        .map_err(map_err)?;
         let target = result
             .get("agentId")
             .and_then(Value::as_str)
