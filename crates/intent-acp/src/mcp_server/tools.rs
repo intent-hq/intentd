@@ -3851,8 +3851,9 @@ const run = async (s, out) => {{
     }
 
     // The snapshot help documents `prs` and `prMonitors`: both fields in the
-    // signature, the grouping semantics, the known-git-roots-only sourcing
-    // rule, and the monitor-label shape.
+    // signature, the grouping semantics, the no-forge sourcing rule, the
+    // label hints (block reasons, unpushed commits), and the monitor-label
+    // shape.
     #[test]
     fn snapshot_help_documents_prs_grouping_and_sourcing() {
         for description in [WORKSPACE_API_DESCRIPTION, WORKSPACE_API_DESCRIPTION_CHIEF] {
@@ -3864,7 +3865,9 @@ const run = async (s, out) => {{
             assert!(description.contains("lists your active PR monitors"));
             assert!(description.contains("\" (changes pending)\""));
             assert!(description.contains("`draft`/`blocked`/`mergeable`/`unknown`"));
-            assert!(description.contains("known git roots only"));
+            assert!(description.contains("known git roots (registered secondary roots) and active PR monitors — no forge calls"));
+            assert!(description.contains("`owner/name#123 (conflicts, checks failing)`"));
+            assert!(description.contains("`(2 unpushed)` or `(2 unpushed, diverged)`"));
         }
     }
 
