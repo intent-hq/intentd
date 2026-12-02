@@ -181,7 +181,12 @@ impl Services {
             match self.store.get_agent_session_summary(agent).await {
                 Ok(summary) => Some(summary.workspace_id.clone()),
                 Err(Error::NotFound(_)) => None,
-                Err(e) => return Err(e),
+                // The membership half is a backstop to the removal sweep:
+                // a failed read keeps the entries rather than stall the drain.
+                Err(e) => {
+                    tracing::warn!(error = %e, agent = %agent, "queue drain: workspace lookup failed; membership backstop skipped");
+                    None
+                }
             }
         };
         for principal in principals {
@@ -190,7 +195,13 @@ impl Services {
                 .principal_instructions_revoked(&principal)
                 .await?
                 || match &workspace {
-                    Some(workspace) => self.lost_workspace_access(workspace, &principal).await?,
+                    Some(workspace) => self
+                        .lost_workspace_access(workspace, &principal)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, agent = %agent, "queue drain: membership read failed; entries kept");
+                            false
+                        }),
                     None => false,
                 };
             if discard {

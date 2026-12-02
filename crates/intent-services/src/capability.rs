@@ -921,8 +921,10 @@ impl Services {
     /// admission while it waits for that fence to start a turn. So once the
     /// fence is released, wait out every admission that passed its member
     /// check before the commit and sweep again what those queued, for each
-    /// detached guest who still has no access (one re-seated since keeps
-    /// its new instructions).
+    /// detached guest who still has no access. A guest re-seated in between
+    /// (unarchive, then `workspace.members.add`) keeps every queued
+    /// instruction, including one admitted before the archive: it is a
+    /// member again, so the drain backstop keeps it too.
     pub(crate) async fn sweep_archived_guests_after_admissions(
         &self,
         workspace_id: &WorkspaceId,
@@ -974,11 +976,8 @@ impl Services {
         if principals.is_empty() {
             return Vec::new();
         }
-        let sessions = match self
-            .store
-            .list_agent_sessions_with_transcripts(workspace_id)
-            .await
-        {
+        // Message-free: this runs under daemon-wide gates.
+        let sessions = match self.store.list_agent_session_summaries(workspace_id).await {
             Ok(sessions) => sessions,
             Err(e) => {
                 tracing::warn!(error = %e, workspace = %workspace_id, "members.remove: agent list failed; queued messages kept");

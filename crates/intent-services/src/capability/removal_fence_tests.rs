@@ -239,3 +239,30 @@ async fn workspace_removal_inside_an_admission_scope_is_refused_not_deadlocked()
             .is_some());
     }
 }
+
+/// Archive inside the caller's own admission scope still archives: its
+/// tail runs on another task, so it skips the post-fence sweep (the drain
+/// backstop covers late entries) instead of waiting on the caller's guard.
+#[tokio::test]
+async fn archive_inside_an_admission_scope_completes_not_deadlocked() {
+    let tmp = TempDb::new();
+    let f = fixture(&tmp).await;
+    let services = f.services.clone();
+    let ws = f.ws.clone();
+    let owner = f.caller(Role::Owner);
+    let nested = f.services.instruction_admission(async move {
+        with_caller(owner, services.archive_workspace(ws, None)).await
+    });
+    let outcome = tokio::time::timeout(test_timeout(Duration::from_secs(10)), nested)
+        .await
+        .unwrap_or_else(|_| panic!("archive deadlocked inside an admission scope"));
+    outcome.unwrap();
+    assert_eq!(
+        f.services
+            .store
+            .get_workspace_member_role(&f.ws, &f.collaborator)
+            .await
+            .unwrap(),
+        None
+    );
+}
