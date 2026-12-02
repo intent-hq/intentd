@@ -449,6 +449,8 @@ struct Rig {
     ws_id: String,
     agent_id: String,
     steer_log: PathBuf,
+    port: u16,
+    cfg: Arc<ClientConfig>,
 }
 
 async fn start_rig(script: &str, behavior: &Value) -> Rig {
@@ -514,7 +516,7 @@ async fn start_rig(script: &str, behavior: &Value) -> Rig {
     )
     .await;
     assert!(subscribed["subscriptionId"].is_string(), "{subscribed}");
-    let mut rpc = connect_ws(port, cfg).await;
+    let mut rpc = connect_ws(port, cfg.clone()).await;
     let hello = wss_rpc(
         &mut rpc,
         9,
@@ -542,6 +544,8 @@ async fn start_rig(script: &str, behavior: &Value) -> Rig {
         ws_id,
         agent_id,
         steer_log,
+        port,
+        cfg,
     }
 }
 
@@ -708,19 +712,203 @@ async fn steer_mid_turn_keeps_one_turn_over_wss() {
         .expect("steer row persisted");
     assert_eq!(steer_row["role"], "user");
     assert_eq!(steer_row["metadata"]["delivery"], "steer", "{steer_row}");
-    let assistants: Vec<&Value> = messages
-        .iter()
-        .filter(|m| m["role"] == "assistant")
-        .collect();
+    // The steer split the turn's reply: the output before it, the steered
+    // row, then the output after it.
     assert_eq!(
-        assistants.len(),
-        1,
-        "one assistant row for one turn: {messages:?}"
-    );
-    assert!(
-        row_text(assistants[0]).contains("STEERED:ALSO_PINEAPPLE"),
+        row_shapes(&messages),
+        [
+            ("user", "please HOLD_FOR_STEER".to_string()),
+            ("assistant", "working-before-steer\n".to_string()),
+            ("user", "ALSO_PINEAPPLE".to_string()),
+            ("assistant", "STEERED:ALSO_PINEAPPLE\n".to_string()),
+        ],
         "{messages:?}"
     );
+}
+
+/// `(role, text)` of each row, in order.
+fn row_shapes(messages: &[Value]) -> Vec<(&str, String)> {
+    messages
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap_or_default(), row_text(m)))
+        .collect()
+}
+
+/// Read one `subscription.push` frame, answering pings.
+async fn chat_push<S>(ws: &mut WebSocketStream<S>, deadline: tokio::time::Instant) -> Value
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .expect("subscription.push deadline elapsed");
+        match timeout(remaining, ws.next())
+            .await
+            .expect("subscription.push timed out")
+        {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = serde_json::from_str(&text).expect("json frame");
+                if v["method"] == "subscription.push" {
+                    return v;
+                }
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Some(Ok(_)) => {}
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+}
+
+/// Apply one chat delta the way the desktop client does: upsert each block by
+/// id into its row (creating the row at the end), adopt the row's `seq`,
+/// remove `removedIds`, then order rows by `seq` with unsequenced (streaming)
+/// rows last.
+fn apply_chat_delta(messages: &mut Vec<Value>, delta: &Value) {
+    for key in ["added", "updated"] {
+        for entity in delta[key].as_array().into_iter().flatten() {
+            let id = entity["messageId"].as_str().expect("messageId");
+            let index = messages
+                .iter()
+                .position(|m| m["id"] == json!(id))
+                .unwrap_or_else(|| {
+                    messages.push(json!({ "id": id, "role": entity["role"], "contentBlocks": [] }));
+                    messages.len() - 1
+                });
+            let row = &mut messages[index];
+            if let Some(seq) = entity.get("messageSeq") {
+                row["seq"] = seq.clone();
+            }
+            let block = entity["block"].clone();
+            let blocks = row["contentBlocks"].as_array_mut().expect("blocks");
+            match blocks.iter().position(|b| b["id"] == block["id"]) {
+                Some(i) => blocks[i] = block,
+                None => blocks.push(block),
+            }
+        }
+    }
+    for removed in delta["removedIds"].as_array().into_iter().flatten() {
+        for row in messages.iter_mut() {
+            if let Some(blocks) = row["contentBlocks"].as_array_mut() {
+                blocks.retain(|b| &b["id"] != removed);
+            }
+        }
+    }
+    messages.retain(|m| m["contentBlocks"].as_array().is_some_and(|b| !b.is_empty()));
+    messages.sort_by_key(|m| m["seq"].as_u64().unwrap_or(u64::MAX));
+}
+
+/// Open a chat subscription for the rig's agent and return it with the
+/// seq-0 snapshot's rows.
+async fn open_chat(
+    rig: &Rig,
+) -> (
+    WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>,
+    Vec<Value>,
+) {
+    let mut chat = connect_ws(rig.port, rig.cfg.clone()).await;
+    let sub = wss_rpc(
+        &mut chat,
+        1,
+        "chat.subscribe",
+        json!({ "agentId": rig.agent_id }),
+    )
+    .await;
+    assert!(sub["subscriptionId"].is_string(), "{sub}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let snap = chat_push(&mut chat, deadline).await;
+    assert_eq!(snap["params"]["kind"], "snapshot", "{snap}");
+    let rows = snap["params"]["snapshot"]["messages"]
+        .as_array()
+        .cloned()
+        .expect("snapshot messages");
+    (chat, rows)
+}
+
+/// The steered row is shown where it was sent, on every surface: between the
+/// output before and after it while the turn runs, after the turn ends, and
+/// after a reload (a fresh snapshot and `agent.getConversation`).
+#[tokio::test]
+async fn steered_row_stays_between_the_output_before_and_after_it_over_wss() {
+    let Some(script) = gate("WSS agent steer row order E2E") else {
+        return;
+    };
+    let behavior = json!({
+        "response": "STEER_E2E_REPLY",
+        "agentInfo": claude_info(),
+        "steering": { "advertise": true, "holdOn": "HOLD_FOR_STEER" },
+    });
+    let mut rig = start_rig(&script, &behavior).await;
+    let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
+    let (mut chat, mut rows) = open_chat(&rig).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+
+    let first = wss_rpc(
+        &mut rig.rpc,
+        20,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "please HOLD_FOR_STEER" }),
+    )
+    .await;
+    assert_eq!(first["queued"], json!(false), "{first}");
+    await_first_chunk(&mut rig.sub, &agent_id).await;
+    while !row_shapes(&rows)
+        .iter()
+        .any(|(_, text)| text.contains("working-before-steer"))
+    {
+        let frame = chat_push(&mut chat, deadline).await;
+        apply_chat_delta(&mut rows, &frame["params"]["delta"]);
+    }
+
+    let steered = wss_rpc(
+        &mut rig.rpc,
+        21,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "ALSO_PINEAPPLE", "priority": "steer" }),
+    )
+    .await;
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+
+    // During the turn: the steered row follows the output before it.
+    while !row_shapes(&rows)
+        .iter()
+        .any(|(_, text)| text == "ALSO_PINEAPPLE")
+    {
+        let frame = chat_push(&mut chat, deadline).await;
+        apply_chat_delta(&mut rows, &frame["params"]["delta"]);
+    }
+    let during = row_shapes(&rows);
+    assert_eq!(
+        during[..3],
+        [
+            ("user", "please HOLD_FOR_STEER".to_string()),
+            ("assistant", "working-before-steer\n".to_string()),
+            ("user", "ALSO_PINEAPPLE".to_string()),
+        ],
+        "during the turn: {rows:?}"
+    );
+
+    // After the turn: the output after the steer follows the steered row.
+    let expected = [
+        ("user", "please HOLD_FOR_STEER".to_string()),
+        ("assistant", "working-before-steer\n".to_string()),
+        ("user", "ALSO_PINEAPPLE".to_string()),
+        ("assistant", "STEERED:ALSO_PINEAPPLE\n".to_string()),
+    ];
+    turn_events(&mut rig.sub, &agent_id).await;
+    while row_shapes(&rows) != expected || rows.iter().any(|m| m["seq"].is_null()) {
+        let frame = chat_push(&mut chat, deadline).await;
+        apply_chat_delta(&mut rows, &frame["params"]["delta"]);
+    }
+
+    // After a reload: a fresh snapshot and the conversation read agree.
+    let (_reloaded, snapshot) = open_chat(&rig).await;
+    assert_eq!(row_shapes(&snapshot), expected, "{snapshot:?}");
+    let messages = conversation(&mut rig.rpc, 22, &ws_id, &agent_id).await;
+    assert_eq!(row_shapes(&messages), expected, "{messages:?}");
 }
 
 /// A busy agent whose adapter does not advertise steering refuses a steer

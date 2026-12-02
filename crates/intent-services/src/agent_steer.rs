@@ -12,23 +12,38 @@
 //! after the task ends. The steer hold records which background tasks the
 //! steer caused (tasks that appeared between the steer and the end of the
 //! steered prompt), so only those keep the following implicit turn open.
+//!
+//! A steer also splits the running turn's assistant output: the open prompt
+//! turn takes split requests, persists the output so far as its own row, and
+//! continues the turn in a new assistant row. The steered user row is
+//! persisted between them, so every read shows it where it was sent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use intent_acp::error::AcpResult;
 use intent_acp::session::PromptOutcome;
 use intent_acp::steering::SteerMethod;
 use intent_core::{AgentId, WorkspaceId};
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// The result of one concurrent `session/prompt` steer.
 pub(crate) type HandoffResult = AcpResult<PromptOutcome>;
 
 /// `messageMetadata.delivery` stamped on a steered user row.
 pub(crate) const STEER_DELIVERY: &str = "steer";
+
+/// A request to split the running turn's assistant row at a steer. The turn
+/// answers once the output so far is persisted (or nothing needed it).
+pub(crate) type SplitRequest = oneshot::Sender<()>;
+
+/// How long a steer waits for the running turn to persist its output so far.
+/// The turn loop serves the request between `session/update`s, so this is a
+/// safety bound, never the normal wait.
+const SPLIT_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy)]
 struct Route {
@@ -45,6 +60,8 @@ pub(crate) struct AgentSteer {
     prompt_turns: Mutex<HashMap<AgentId, (u64, Option<String>)>>,
     /// Background tasks a steer moved to the background, per agent.
     holds: Mutex<HashMap<AgentId, SteerHold>>,
+    /// The split-request channel of each open prompt turn: (token, sender).
+    splits: Mutex<HashMap<AgentId, (u64, mpsc::UnboundedSender<SplitRequest>)>>,
     next_generation: AtomicU64,
 }
 
@@ -189,6 +206,29 @@ impl AgentSteer {
         }
     }
 
+    /// Take split requests for the prompt turn `guard` marks, until it drops.
+    pub(crate) fn accept_splits(
+        &self,
+        guard: &PromptTurnGuard<'_>,
+    ) -> mpsc::UnboundedReceiver<SplitRequest> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.splits
+            .lock()
+            .unwrap()
+            .insert(guard.agent_id.clone(), (guard.token, tx));
+        rx
+    }
+
+    /// Ask the open prompt turn to persist its output so far. `None` when no
+    /// prompt turn takes splits.
+    pub(crate) fn request_split(&self, agent_id: &AgentId) -> Option<oneshot::Receiver<()>> {
+        let splits = self.splits.lock().unwrap();
+        let (_, tx) = splits.get(agent_id)?;
+        let (reply, done) = oneshot::channel();
+        tx.send(reply).ok()?;
+        Some(done)
+    }
+
     /// The open `session/prompt` turn, if any.
     pub(crate) fn prompt_turn(&self, agent_id: &AgentId) -> Option<OpenPromptTurn> {
         self.prompt_turns
@@ -229,6 +269,13 @@ impl Drop for PromptTurnGuard<'_> {
                 .lock()
                 .unwrap()
                 .remove(&self.agent_id);
+        }
+        let mut splits = self.registry.splits.lock().unwrap();
+        if splits
+            .get(&self.agent_id)
+            .is_some_and(|(t, _)| *t == self.token)
+        {
+            splits.remove(&self.agent_id);
         }
     }
 }
@@ -310,6 +357,19 @@ impl crate::Services {
         result
     }
 
+    /// Split the running prompt turn's assistant row before a steer is
+    /// delivered, so the steered user row lands between the output before it
+    /// and the output after it. Returns once the turn persisted its output so
+    /// far, or at once when no prompt turn takes splits.
+    pub(crate) async fn split_turn_for_steer(&self, agent_id: &AgentId) {
+        let Some(done) = self.agent_steer.request_split(agent_id) else {
+            return;
+        };
+        if tokio::time::timeout(SPLIT_WAIT, done).await.is_err() {
+            tracing::warn!(agent = %agent_id, "steer: the running turn did not split in time; the steered row follows the whole reply");
+        }
+    }
+
     /// Whether a background task a steer caused still runs for `agent_id`
     /// (see [`AgentSteer::holds_turn`]).
     pub(crate) fn steer_holds_turn(&self, agent_id: &AgentId) -> bool {
@@ -373,6 +433,19 @@ mod tests {
         }
         assert!(reg.prompt_turn(&agent()).is_none());
         assert!(reg.take_handoff(&agent()).is_none());
+    }
+
+    #[tokio::test]
+    async fn split_requests_reach_only_the_open_prompt_turn() {
+        let reg = AgentSteer::default();
+        assert!(reg.request_split(&agent()).is_none());
+        let turn = reg.begin_prompt_turn(&agent(), Some("t1"));
+        let mut rx = reg.accept_splits(&turn);
+        let done = reg.request_split(&agent()).expect("open turn takes splits");
+        rx.recv().await.expect("request").send(()).unwrap();
+        done.await.expect("answered");
+        drop(turn);
+        assert!(reg.request_split(&agent()).is_none());
     }
 
     #[test]

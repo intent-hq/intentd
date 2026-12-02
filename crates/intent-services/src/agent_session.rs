@@ -9,7 +9,7 @@
 //! `agent:stream:end` is emitted per turn — `complete` and `error` both map to it
 //! (PROTOCOL §7).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -517,6 +517,10 @@ struct Transcript {
     /// This turn's terminal tool-call tally, shared with the live-turn slot
     /// and claimed once into the usage-stats bucket (§5.36).
     pub(crate) tool_tally: ToolTallyCell,
+    /// Block indices whose heavy body was staged mid-turn under
+    /// [`message_id`](Self::message_id) (0109): such a block cannot move to
+    /// another row at a steer split.
+    prestaged: BTreeSet<usize>,
 }
 
 /// Tool calls that reached a terminal status in one turn (§5.36): `total`
@@ -635,6 +639,7 @@ impl Transcript {
             edit_lines: HashMap::new(),
             succeeded_tool_calls: HashSet::new(),
             tool_tally: ToolTallyCell::default(),
+            prestaged: BTreeSet::new(),
         }
     }
 
@@ -1090,6 +1095,48 @@ impl Transcript {
     fn into_blocks(mut self) -> Vec<Value> {
         self.flush_text();
         self.blocks
+    }
+
+    /// Close the assistant row at a steer (PROTOCOL §5.5 "Steering a running
+    /// turn"): return the current message id with the blocks to persist under
+    /// it, and continue the turn under `next_id`. A tool call that is still
+    /// running moves to the new row, with every block after the first such
+    /// call, re-stamped `{next_id}:{index}`, so its later updates patch the
+    /// new row. `None`, with nothing changed, when a block that would move was
+    /// staged mid-turn (its body is stored under the old id).
+    fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
+        self.flush_text();
+        let first_open = self
+            .open_tool_calls
+            .iter()
+            .filter_map(|id| self.tool_use_index.get(id).copied())
+            .min()
+            .unwrap_or(self.blocks.len());
+        if self.prestaged.range(first_open..).next().is_some() {
+            return None;
+        }
+        self.prestaged.clear();
+        let moved = self.blocks.split_off(first_open);
+        let kept = std::mem::take(&mut self.blocks);
+        let old_id = std::mem::replace(&mut self.message_id, next_id);
+        for index in [
+            &mut self.tool_use_index,
+            &mut self.tool_result_index,
+            &mut self.proposal_index,
+        ] {
+            index.retain(|_, i| *i >= first_open);
+            for i in index.values_mut() {
+                *i -= first_open;
+            }
+        }
+        for mut block in moved {
+            let id = self.block_id(self.blocks.len());
+            if let Some(obj) = block.as_object_mut() {
+                obj.insert("id".to_string(), Value::String(id));
+            }
+            self.blocks.push(block);
+        }
+        Some((old_id, kept))
     }
 
     /// A non-consuming snapshot of the coalesced blocks AS THEY STAND mid-turn
@@ -4199,7 +4246,11 @@ impl Services {
         let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
         // Steer target (PROTOCOL §5.5, agent steer): marks this prompt turn
         // open so a concurrent-prompt steer can hand the turn over.
-        let _steer_turn = self.agent_steer().begin_prompt_turn(agent_id, turn_id);
+        let steer_turn = self.agent_steer().begin_prompt_turn(agent_id, turn_id);
+        // A steer splits the assistant row (PROTOCOL §5.5): each request
+        // persists the output so far and the turn continues in a new row.
+        let mut steer_splits = self.agent_steer().accept_splits(&steer_turn);
+        let mut segment_started_at = turn_started_at.clone();
         // Pre-first-token turn-startup hint: the FE renders "Sent prompt…" next
         // to the spinner until the first `agent:stream:activity` clears it. Emitted
         // exactly once per turn immediately before dispatching `session/prompt`.
@@ -4389,6 +4440,26 @@ impl Services {
                             }
                             None => closed = true,
                         },
+                        Some(reply) = steer_splits.recv() => {
+                            // Output that arrived before the steer belongs to
+                            // the row being closed.
+                            while let Ok(note) = notifications.try_recv() {
+                                activity.touch();
+                                any_update_received = true;
+                                updates_applied |= self
+                                    .route_notification(&note, agent_id, workspace_id, &mut transcript)
+                                    .await;
+                            }
+                            self.split_steered_segment(
+                                agent_id,
+                                workspace_id,
+                                turn_id,
+                                &mut transcript,
+                                &mut segment_started_at,
+                            )
+                            .await;
+                            let _ = reply.send(());
+                        }
                         () = tokio::time::sleep(stall_check) => {
                             let silent_ms = activity.idle_ms();
                             let tool_call_open = transcript.open_tool_call_count() > 0;
@@ -4633,7 +4704,12 @@ impl Services {
         // Terminal tool calls of the turn (§5.36), flushed with the turn-end
         // stats delta even when the turn failed without a usage report.
         let tool_tally = transcript.tool_tally.clone();
-        // Accumulate the assistant message (one per turn) into the append-only log.
+        // A steer may have moved the turn to a new assistant row (PROTOCOL
+        // §5.5): the turn end persists that row, timed from the split.
+        let message_id = transcript.message_id.clone();
+        let turn_started_at = segment_started_at;
+        // Accumulate the assistant message (one per turn, or one per steer
+        // segment) into the append-only log.
         let blocks = transcript.into_blocks();
         let block_count = blocks.len();
         let last_response_summary = last_response_summary(&blocks);
@@ -6794,6 +6870,96 @@ impl Services {
         }
     }
 
+    /// Close the running turn's assistant row at a steer (PROTOCOL §5.5
+    /// "Steering a running turn"): persist the output so far under the
+    /// current message id, then continue the turn under a new id. The
+    /// steered user row is persisted after this returns, so it sits between
+    /// the two rows in every read. Leaves the turn whole when an interrupt
+    /// flush already owns the live slot, or when
+    /// [`Transcript::split_off`] refuses.
+    async fn split_steered_segment(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        turn_id: Option<&str>,
+        transcript: &mut Transcript,
+        segment_started_at: &mut String,
+    ) {
+        let next_id = Uuid::now_v7().to_string();
+        let split_at = now_iso();
+        let split = {
+            let Ok(mut slots) = self.live_turns.lock() else {
+                return;
+            };
+            if slots.get(agent_id).is_some_and(|slot| slot.flush_pending) {
+                return;
+            }
+            let Some(split) = transcript.split_off(next_id.clone()) else {
+                tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
+                return;
+            };
+            if let Some(slot) = slots.get_mut(agent_id) {
+                slot.message_id.clone_from(&next_id);
+                slot.blocks = transcript.snapshot_blocks();
+                slot.final_text_block_open = transcript.final_text_block_open();
+                slot.started_at.clone_from(&split_at);
+                slot.last_activity_at = now_iso();
+            }
+            split
+        };
+        trace_stream_correlation_mapping(&next_id, turn_id);
+        let started_at = std::mem::replace(segment_started_at, split_at.clone());
+        let (message_id, blocks) = split;
+        if blocks.is_empty() {
+            return;
+        }
+        let questions = crate::agent_ops::question_block_count_in(&blocks) > 0;
+        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
+        let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
+        let metadata = turn_timing_metadata(&started_at, &split_at);
+        let message = match self
+            .store
+            .append_agent_message_prestaged(
+                agent_id,
+                &message_id,
+                "assistant",
+                &Value::Array(blocks),
+                Some(&metadata),
+                &split_at,
+            )
+            .await
+        {
+            Ok(message) => message,
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer");
+                if let Err(del) = self
+                    .store
+                    .delete_prestaged_agent_message_payloads(&message_id)
+                    .await
+                {
+                    tracing::warn!(agent = %agent_id, message_id = %message_id, error = %del, "failed to reap prestaged payloads after a steer split");
+                }
+                return;
+            }
+        };
+        self.invalidate_agent_list_cache(workspace_id);
+        self.publish_agent_message_events(workspace_id, agent_id, &message, turn_id)
+            .await;
+        if questions
+            && self
+                .record_pending_questions_marker(workspace_id, agent_id, &message_id)
+                .await
+        {
+            self.maybe_emit_display_status_changed(workspace_id).await;
+        }
+        self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
+            .await;
+        if !proposal_ids.is_empty() {
+            self.record_pending_proposals(workspace_id, agent_id, &message_id, &proposal_ids)
+                .await;
+        }
+    }
+
     /// Mid-turn heavy-payload prestage (0109, intent-hq/intent#3884 part 2):
     /// stage each listed transcript block's over-threshold body into
     /// `agent_message_payload` under the live turn's message id and substitute
@@ -6819,7 +6985,10 @@ impl Services {
                 .prestage_agent_message_payload(agent_id, &transcript.message_id, ordinal, block)
                 .await
             {
-                Ok(Some(placeholder)) => transcript.blocks[ordinal] = placeholder,
+                Ok(Some(placeholder)) => {
+                    transcript.blocks[ordinal] = placeholder;
+                    transcript.prestaged.insert(ordinal);
+                }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(

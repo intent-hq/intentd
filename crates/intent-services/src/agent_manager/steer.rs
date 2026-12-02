@@ -4,7 +4,9 @@
 //! the daemon sends it to the adapter (`_session/steering`, or a concurrent
 //! `session/prompt` for Antigravity), persists the user row with
 //! `messageMetadata.delivery: "steer"` and emits its `agent:message`. No new
-//! turn starts. Every case that cannot steer falls back to the ordinary send
+//! turn starts. Before the steer is sent, the running turn persists its
+//! assistant output so far as its own row and continues in a new one, so the
+//! steered row sits between the two. Every case that cannot steer falls back to the ordinary send
 //! path, which queues behind the running turn, except a busy agent whose
 //! session cannot steer at all: that is refused with `steer-unsupported`.
 
@@ -190,6 +192,7 @@ impl AgentManager {
                 &mut content,
                 options.message_metadata.as_ref(),
             );
+            self.services.split_turn_for_steer(&agent_id).await;
             if let Steered::Delivered = self
                 .deliver_steer(&agent_id, &workspace_id, &live, &content, &options)
                 .await?
@@ -289,6 +292,7 @@ impl AgentManager {
             // a steer would show it twice. Keep it queued.
             Ok(Steered::NotDelivered)
         } else {
+            self.services.split_turn_for_steer(&agent_id).await;
             self.deliver_steer(&agent_id, &workspace_id, &live, &entry.content, &options)
                 .await
         };

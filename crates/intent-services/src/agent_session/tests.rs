@@ -12758,3 +12758,84 @@ async fn interrupt_claim_and_cleanup_before_wake_claim_records_one_tally() {
     assert_eq!(sum(|r| r.runs), 0);
     assert_eq!(sum(|r| r.total_run_ms), 0);
 }
+
+/// A steer closes the assistant row (PROTOCOL §5.5): finished output stays
+/// in the old row, and a tool call still running moves to the new row with
+/// every block after it, re-stamped, so its completion patches the new row.
+#[tokio::test]
+async fn steer_split_moves_running_tool_calls_to_the_new_row() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("before".to_string());
+    for update in [
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Looking." } }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "done", "title": "Read a.rs", "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "done", "status": "completed", "rawOutput": "ok" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "running", "title": "Run tests", "kind": "execute", "status": "in_progress" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Still running." } }),
+    ] {
+        services
+            .route_notification(
+                &tool_call_notification(&update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    let (old_id, kept) = transcript.split_off("after".into()).expect("split");
+    assert_eq!(old_id, "before");
+    let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(kept_ids, ["before:0", "before:1", "before:2"], "{kept:?}");
+    assert_eq!(transcript.message_id, "after");
+    services
+        .route_notification(
+            &tool_call_notification(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "running", "status": "completed", "rawOutput": "passed"
+            })),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    let blocks = transcript.into_blocks();
+    let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["after:0", "after:1", "after:2"], "{blocks:?}");
+    assert_eq!(blocks[0]["type"], "tool_use");
+    assert_eq!(blocks[0]["metadata"]["status"], "completed", "{blocks:?}");
+    assert_eq!(blocks[1]["text"], "Still running.");
+    assert_eq!(blocks[2]["type"], "tool_result");
+    assert_eq!(blocks[2]["output"], "passed");
+}
+
+/// No tool call running: the whole output so far stays in the old row and
+/// the new row starts empty.
+#[test]
+fn steer_split_without_running_tools_keeps_all_output() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Output before the steer.", false);
+    let (_, kept) = transcript.split_off("after".into()).expect("split");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["text"], "Output before the steer.");
+    transcript.push_chunk("After.", false);
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks[0]["id"], "after:0");
+    assert_eq!(blocks[0]["text"], "After.");
+}
+
+/// A block staged mid-turn under the old id cannot move: the split is
+/// refused and the transcript is unchanged.
+#[test]
+fn steer_split_refuses_to_move_a_staged_block() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_block(
+        json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
+    );
+    transcript.tool_use_index.insert("running".into(), 0);
+    transcript.open_tool_calls.insert("running".into());
+    transcript
+        .push_block(json!({ "type": "tool_result", "output": "big", "outputTruncated": true }));
+    transcript.prestaged.insert(1);
+    assert!(transcript.split_off("after".into()).is_none());
+    assert_eq!(transcript.message_id, "before");
+    assert_eq!(transcript.blocks.len(), 2);
+}
