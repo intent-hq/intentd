@@ -266,12 +266,15 @@ impl Drop for SteerLease {
         if !self.registry.clear(&self.agent_id, self.generation) {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        // `spawn_daemon` needs a runtime; a drop outside one has no client
+        // to tell.
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
+        }
         let services = self.services.clone();
         let (agent_id, workspace_id) = (self.agent_id.clone(), self.workspace_id.clone());
-        runtime.spawn(async move {
+        // Daemon work: the provider process stopped, no request caused it.
+        intent_core::spawn_daemon(async move {
             services
                 .publish_steerable_changed(&workspace_id, &agent_id, false)
                 .await;
