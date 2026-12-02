@@ -497,8 +497,29 @@ impl Services {
 
     /// The effective `sharing.maxGuestsPerWorkspace` — read live, so a
     /// settings change applies to the next mint / join without a restart.
+    /// An accepted owner-local read for stage C (`request_scope`): the
+    /// request-safe `workspace.members.add` reads the cap from this
+    /// process's settings snapshot, then enforces it in its write.
     pub(crate) fn max_guests_per_workspace(&self) -> u32 {
-        self.effective_settings().sharing.max_guests_per_workspace
+        intent_core::request_scope::ProcessLocal::accepted_read(
+            &self.settings_registry,
+            "settings_snapshot",
+        )
+        .as_ref()
+        .map_or_else(
+            || {
+                intent_core::settings_file::SettingsFile::default()
+                    .sharing
+                    .max_guests_per_workspace
+            },
+            |registry| {
+                registry
+                    .snapshot()
+                    .effective
+                    .sharing
+                    .max_guests_per_workspace
+            },
+        )
     }
 
     /// The listener's link envelope for stamping listed invites with `url`,

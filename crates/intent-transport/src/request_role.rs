@@ -498,15 +498,18 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.import.commit", OwnerOnly),
     ("workspace.initializeRepository", OwnerOnly),
     ("workspace.invite.list", ReadOnly),
-    ("workspace.invite.revoke", OwnerOnly),
+    ("workspace.invite.revoke", RequestSafe),
     ("workspace.list", ReadOnly),
     ("workspace.localChanges", ReadOnly),
     ("workspace.markSeen", RequestSafe),
-    ("workspace.members.add", OwnerOnly),
+    ("workspace.members.add", RequestSafe),
+    // leave and remove are owner work: removing a collaborator purges their queued instructions
+    // from this process's agent queues, and nothing durable stops a missed
+    // one from running (see `request_write_scope.rs`).
     ("workspace.members.leave", OwnerOnly),
     ("workspace.members.list", ReadOnly),
     ("workspace.members.remove", OwnerOnly),
-    ("workspace.members.setRole", OwnerOnly),
+    ("workspace.members.setRole", RequestSafe),
     ("workspace.repositoryContext", OwnerOnly),
     ("workspace.repositoryContext.capture", OwnerOnly),
     ("workspace.repositoryContext.release", OwnerOnly),
@@ -524,8 +527,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.transfer.plan", ReadOnly),
     ("workspace.unarchive", OwnerOnly),
     ("workspace.update", RequestSafe),
-    ("workspace.updateContext", OwnerOnly),
-    ("workspace.updateUiContext", OwnerOnly),
+    ("workspace.updateContext", RequestSafe),
+    ("workspace.updateUiContext", RequestSafe),
 ];
 
 /// `method`'s label; `None` for a name the router does not serve.
@@ -773,7 +776,8 @@ mod tests {
     }
 
     /// Exactly the proven slices are request-safe: the workspace row writes
-    /// (slice 1) and the note, task, comment and primitive writes (slice 2).
+    /// (slice 1), the note, task, comment and primitive writes (slice 2), and
+    /// the workspace context, member and invite writes (slice 3).
     #[test]
     fn the_request_safe_methods_are_the_proven_slices() {
         let safe: Vec<_> = methods_labelled(RequestSafe).collect();
@@ -811,12 +815,20 @@ mod tests {
                 "task.updateNoteStatus",
                 "task.updateStatus",
                 "workspace.dismissAttention",
+                "workspace.invite.revoke",
                 "workspace.markSeen",
+                "workspace.members.add",
+                "workspace.members.setRole",
                 "workspace.setAutoCommit",
                 "workspace.update",
+                "workspace.updateContext",
+                "workspace.updateUiContext",
             ]
         );
         assert_eq!(label("note.saveAsset"), Some(OwnerOnly));
+        assert_eq!(label("workspace.members.remove"), Some(OwnerOnly));
+        assert_eq!(label("workspace.members.leave"), Some(OwnerOnly));
+        assert_eq!(label("host.invite.revoke"), Some(OwnerOnly));
         assert_eq!(label("workspace.update"), Some(RequestSafe));
         assert_eq!(label("workspace.archive"), Some(OwnerOnly));
         assert_eq!(label("workspace.get"), Some(ReadOnly));

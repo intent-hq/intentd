@@ -95,6 +95,16 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          trip. Stage C runs every agent in the owner, so it sees them all; stage D needs \
          both shared, or the derivation run in the process that runs the agents",
     ),
+    (
+        "settings_snapshot",
+        "`workspace.members.add` reads the guest cap (`sharing.maxGuestsPerWorkspace`) \
+         from this process's settings snapshot (`ProcessLocal::accepted_read` on \
+         `settings_registry`); every other access to the registry still trips. The cap \
+         is then enforced inside the add's own write, under the tenant writer lock. On \
+         an orchestrator tenant the snapshot follows the Postgres settings document, so \
+         a replica may enforce a cap one follower lag old; stage D needs the cap read \
+         from the document in the write, or that lag accepted",
+    ),
 ];
 
 /// The log one scope writes; clones share it.

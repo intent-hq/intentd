@@ -13,7 +13,10 @@
 use std::time::Duration;
 
 use intent_core::request_scope::{scope, ScopeCounts, ScopeLog, ACCEPTED_OWNER_LOCAL};
-use intent_core::{with_caller, AgentId, Caller, CommentStatus, NoteId, WorkspaceId};
+use intent_core::{
+    with_caller, AgentId, Caller, CommentStatus, HostRole, NoteId, Principal, PrincipalId,
+    WorkspaceId, WorkspaceInvite, WorkspaceRole,
+};
 use intent_services::feature_api::EventBus;
 use intent_services::test_support::fixtures;
 use intent_services::Services;
@@ -84,8 +87,13 @@ async fn seed_workspace(store: &Store) -> WorkspaceId {
 
 /// Call `method` through the router, as the daemon.
 async fn call(api: &Services, method: &str, params: Value) -> Value {
+    call_as(api, Caller::Daemon, method, params).await
+}
+
+/// Call `method` through the router, as `caller`.
+async fn call_as(api: &Services, caller: Caller, method: &str, params: Value) -> Value {
     let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
-    let reply = with_caller(Caller::Daemon, handle_message(api, &msg))
+    let reply = with_caller(caller, handle_message(api, &msg))
         .await
         .expect("a reply");
     serde_json::from_str(&reply).expect("a JSON reply")
@@ -93,8 +101,18 @@ async fn call(api: &Services, method: &str, params: Value) -> Value {
 
 /// [`call`] inside a request-write scope, with what the scope logged.
 async fn scoped_call(api: &Services, method: &str, params: Value) -> (Value, ScopeCounts) {
+    scoped_call_as(api, Caller::Daemon, method, params).await
+}
+
+/// [`call_as`] inside a request-write scope, with what the scope logged.
+async fn scoped_call_as(
+    api: &Services,
+    caller: Caller,
+    method: &str,
+    params: Value,
+) -> (Value, ScopeCounts) {
     let log = ScopeLog::default();
-    let reply = scope(log.clone(), call(api, method, params)).await;
+    let reply = scope(log.clone(), call_as(api, caller, method, params)).await;
     (reply, log.counts())
 }
 
@@ -162,6 +180,14 @@ enum Effect {
     Comments(NoteId, usize, Option<CommentStatus>),
     /// The workspace has this many task-agent links.
     Links(usize),
+    /// The workspace's context items have these ids, in order.
+    Context(&'static [&'static str]),
+    /// The workspace's UI context is this.
+    UiContext(Value),
+    /// The principal's role on the workspace (`None`: not a member).
+    Member(PrincipalId, Option<WorkspaceRole>),
+    /// The invite is revoked.
+    InviteRevoked(String),
 }
 
 /// The fixture of each request-safe method: its setup (outside the scope),
@@ -233,6 +259,77 @@ async fn seed_comment(api: &Services, ws: &WorkspaceId) -> (NoteId, String) {
         .expect("the comment id")
         .to_owned();
     (note, id)
+}
+
+/// A guest principal of the host (not the primary), with an active
+/// credential when `credentialed`.
+async fn seed_principal(store: &Store, credentialed: bool) -> PrincipalId {
+    let principal = Principal {
+        id: PrincipalId::new(),
+        identity: None,
+        github_user_id: None,
+        login: Some("guest".into()),
+        display_name: Some("Guest".into()),
+        avatar_url: None,
+        is_primary: false,
+        created_at: intent_core::now_iso(),
+        updated_at: intent_core::now_iso(),
+    };
+    store
+        .upsert_principal(&principal)
+        .await
+        .expect("seed the principal");
+    if credentialed {
+        store
+            .insert_principal_credential(&principal.id, &uuid::Uuid::new_v4().simple().to_string())
+            .await
+            .expect("seed a credential");
+    }
+    principal.id
+}
+
+/// A credentialed guest seated on `ws` as a collaborator.
+async fn seed_collaborator(store: &Store, ws: &WorkspaceId) -> PrincipalId {
+    let principal = seed_principal(store, true).await;
+    store
+        .add_workspace_member(ws, &principal, WorkspaceRole::Collaborator)
+        .await
+        .expect("seat the collaborator");
+    principal
+}
+
+/// An open, unpinned invite link to `ws` minted by the primary.
+async fn seed_invite(store: &Store, ws: &WorkspaceId) -> String {
+    let primary = store.get_primary_principal().await.expect("primary").id;
+    let invite = WorkspaceInvite {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: ws.clone(),
+        secret_hash: uuid::Uuid::new_v4().simple().to_string(),
+        secret: None,
+        created_by_principal_id: primary,
+        pin_identity: None,
+        pin_github_user_id: None,
+        pin_login: None,
+        created_at: intent_core::now_iso(),
+        expires_at: "2999-01-01T00:00:00.000Z".into(),
+        redeemed_at: None,
+        redeemed_by_principal_id: None,
+        revoked_at: None,
+        redemption_count: 0,
+    };
+    store
+        .insert_workspace_invite(&invite)
+        .await
+        .expect("seed the invite");
+    invite.id
+}
+
+/// A guest wire caller.
+fn guest(principal: &PrincipalId) -> Caller {
+    Caller::Wire {
+        principal_id: principal.clone(),
+        host_role: HostRole::Guest,
+    }
 }
 
 const CHECKLIST: &str = "Steps\n\n- [ ] first step\n- [ ] second step";
@@ -315,6 +412,43 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 params: json!({ "workspaceId": ws }),
                 events: &["workspace:attention-changed"],
                 effect: Effect::AttentionCleared,
+            }
+        }
+        "workspace.updateContext" => Fixture {
+            params: json!({
+                "workspaceId": ws,
+                "items": [{ "id": "ctx-1", "kind": "note", "label": "scoped" }],
+            }),
+            events: &["workspace:context-changed"],
+            effect: Effect::Context(&["ctx-1"]),
+        },
+        "workspace.updateUiContext" => Fixture {
+            params: json!({ "workspaceId": ws, "uiContext": { "panel": "scoped" } }),
+            events: &[],
+            effect: Effect::UiContext(json!({ "panel": "scoped" })),
+        },
+        "workspace.members.add" => {
+            let principal = seed_principal(store, true).await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "principalId": principal }),
+                events: &["workspace:updated"],
+                effect: Effect::Member(principal, Some(WorkspaceRole::Collaborator)),
+            }
+        }
+        "workspace.members.setRole" => {
+            let principal = seed_collaborator(store, ws).await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "principalId": principal, "role": "manager" }),
+                events: &["workspace:updated"],
+                effect: Effect::Member(principal, Some(WorkspaceRole::Manager)),
+            }
+        }
+        "workspace.invite.revoke" => {
+            let invite = seed_invite(store, ws).await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "inviteId": invite }),
+                events: &["workspace:updated"],
+                effect: Effect::InviteRevoked(invite),
             }
         }
         // The seeded workspace has no spec yet: the first list seeds it.
@@ -784,6 +918,39 @@ async fn check_effect(
             let links = store.list_task_agent_links(ws).await.expect("list links");
             ensure(links.len() == count, format!("{} links", links.len()))
         }
+        Effect::Context(ids) => {
+            let items = store
+                .list_workspace_context_items(ws)
+                .await
+                .expect("list context items");
+            let got: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+            ensure(got == ids, format!("context items {got:?}"))
+        }
+        Effect::UiContext(want) => {
+            let got = store
+                .get_workspace_ui_context(ws)
+                .await
+                .expect("read the UI context");
+            ensure(got.as_ref() == Some(&want), format!("uiContext {got:?}"))
+        }
+        Effect::Member(principal, want) => {
+            let got = store
+                .get_workspace_member_role(ws, &principal)
+                .await
+                .expect("read the member role");
+            ensure(got == want, format!("role {got:?}"))
+        }
+        Effect::InviteRevoked(id) => {
+            let invite = store
+                .get_workspace_invite(&id)
+                .await
+                .expect("read the invite");
+            let revoked = invite
+                .as_ref()
+                .and_then(|i| i.revoked_at.as_ref())
+                .is_some();
+            ensure(revoked, format!("invite {invite:?}"))
+        }
     }
 }
 
@@ -1053,4 +1220,147 @@ async fn a_scoped_request_write_is_refused_after_a_takeover() {
             .any(|t| t == "workspace:updated"),
         "no delta for the refused write"
     );
+}
+
+/// The member and invite writes of slice 3, each held right after its scope
+/// opens in process 1 while process 2 takes the tenant over: on release the
+/// write is refused with `NotOwner`, process 2 reads the membership (or the
+/// invite) unchanged, and no `workspace:updated` delta was logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_member_and_invite_writes_are_refused_after_a_takeover() {
+    let Some(pool) = pool().await else { return };
+    for method in [
+        "workspace.members.add",
+        "workspace.members.setRole",
+        "workspace.invite.revoke",
+    ] {
+        let tenant = tenant("member-takeover");
+        let (store_1, _lease_1) = open_owned(&pool, &tenant, "process-1", SHORT_TTL).await;
+        let ws = seed_workspace(&store_1).await;
+        let api_1 = services(&store_1);
+        let (params, principal, invite) = match method {
+            "workspace.members.add" => {
+                let principal = seed_principal(&store_1, true).await;
+                (
+                    json!({ "workspaceId": ws, "principalId": principal }),
+                    Some(principal),
+                    None,
+                )
+            }
+            "workspace.members.setRole" => {
+                let principal = seed_collaborator(&store_1, &ws).await;
+                (
+                    json!({ "workspaceId": ws, "principalId": principal, "role": "manager" }),
+                    Some(principal),
+                    None,
+                )
+            }
+            _ => {
+                let invite = seed_invite(&store_1, &ws).await;
+                (
+                    json!({ "workspaceId": ws, "inviteId": invite }),
+                    None,
+                    Some(invite),
+                )
+            }
+        };
+        let role_before = match &principal {
+            Some(p) => store_1.get_workspace_member_role(&ws, p).await.unwrap(),
+            None => None,
+        };
+
+        let park = PausePoint::new("scoped member write");
+        let log = ScopeLog::default();
+        let mut write = tokio::spawn({
+            let (park, params) = (park.clone(), params.clone());
+            scope(log.clone(), async move {
+                park.pause().await;
+                call(&api_1, method, params).await
+            })
+        });
+        assert!(park.reached(&mut write).await.is_none(), "{method}");
+
+        wait_for_expiry(&pool, &tenant).await;
+        let (store_2, _lease_2) = open_owned(&pool, &tenant, "process-2", LONG_TTL).await;
+        park.release();
+        let reply = write.await.expect("the write task");
+
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32603),
+            "{method}: refused as NotOwner: {reply}"
+        );
+        let counts = log.counts();
+        assert!(counts.writes_opened >= 1, "{method}: {counts:?}");
+        assert!(counts.owner_writes.is_empty(), "{method}: {counts:?}");
+        if let Some(p) = &principal {
+            assert_eq!(
+                store_2.get_workspace_member_role(&ws, p).await.unwrap(),
+                role_before,
+                "{method}: the membership is unchanged"
+            );
+        }
+        if let Some(id) = &invite {
+            let row = store_2.get_workspace_invite(id).await.unwrap().unwrap();
+            assert!(
+                row.revoked_at.is_none(),
+                "{method}: the invite is still open"
+            );
+        }
+        assert!(
+            !event_types(&store_2, &ws)
+                .await
+                .iter()
+                .any(|t| t == "workspace:updated"),
+            "{method}: no delta for the refused write"
+        );
+    }
+}
+
+/// Why `workspace.members.remove` and `workspace.members.leave` stay owner
+/// work: run inside the scope, each reaches this process's `agent_queues`
+/// to purge the removed collaborator's queued instructions. Nothing durable
+/// backs that purge up (a host removal has `principal_revocation`, which the
+/// drain re-checks; a workspace removal has nothing), so a removal served by
+/// a process that does not run the agents would let those instructions run.
+/// When a drain-time membership check lands, this test fails and the two can
+/// get fixtures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_removal_purges_owner_local_queues() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("member-removal");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    for method in ["workspace.members.remove", "workspace.members.leave"] {
+        assert_eq!(
+            request_role::label(method),
+            Some(RequestLabel::OwnerOnly),
+            "{method}"
+        );
+        let ws = seed_workspace(&store).await;
+        seed_agent(&store, &ws).await;
+        let principal = seed_collaborator(&store, &ws).await;
+        let (caller, params) = if method == "workspace.members.leave" {
+            (guest(&principal), json!({ "workspaceId": ws }))
+        } else {
+            (
+                Caller::Daemon,
+                json!({ "workspaceId": ws, "principalId": principal }),
+            )
+        };
+        let (reply, counts) = scoped_call_as(&api, caller, method, params).await;
+        result(&reply);
+        assert!(
+            counts.owner_local.contains(&"agent_queues"),
+            "{method} no longer reaches agent_queues: {counts:?}"
+        );
+        assert_eq!(
+            store
+                .get_workspace_member_role(&ws, &principal)
+                .await
+                .unwrap(),
+            None,
+            "{method}"
+        );
+    }
 }
