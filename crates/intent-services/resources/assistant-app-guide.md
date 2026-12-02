@@ -910,7 +910,10 @@ the busiest of their agent slots, memory and CPU load (load average where the sy
 Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
 starts a new sandbox), and last the rows that are nearly full or short of memory; rows with
 similar load keep the list's order. Each row is still
-checked as before, so a row that can't take the agent is skipped. Older versions may differ. A backend started as an
+checked as before, so a row that can't take the agent is skipped. With **Least busy**, the New
+Workspace **Runner** picker (and **Start on** for a proposed workspace) lists **Auto (least busy)**
+first and preselects it, unless a runner was chosen there before; picking a specific runner always
+starts the agent there. Older versions may differ. A backend started as an
 orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on those
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
 the enable switches and profiles, with no **Test** button and no sign-in status. On an
