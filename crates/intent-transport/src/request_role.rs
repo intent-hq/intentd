@@ -136,6 +136,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("app.storage.list", ReadOnly),
     ("app.storage.set", OwnerOnly),
     ("app.uninstall", OwnerOnly),
+    ("assistant.resolve", ReadOnly),
     ("client.list", ReadOnly),
     ("cloudMachines.configure", OwnerOnly),
     ("cloudMachines.kill", OwnerOnly),

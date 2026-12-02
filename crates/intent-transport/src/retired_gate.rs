@@ -253,6 +253,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "app.storage.list",
     "app.storage.set",
     "app.uninstall",
+    "assistant.resolve",
     "client.list",
     "cloudMachines.configure",
     "cloudMachines.kill",
