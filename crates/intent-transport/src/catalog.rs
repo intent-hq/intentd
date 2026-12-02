@@ -673,9 +673,10 @@ pub(crate) const REVERSE_METHODS: &[&str] = &[
 /// PR-monitor deletion, and `agent.replaceMessages` — it persists
 /// client-supplied user rows verbatim, so a non-owner could forge
 /// `fromPrincipalId` attribution; collaborators keep
-/// `agent.editAndRegenerate` for the edit flow. The golden test in
-/// `catalog/tests.rs` freezes the refused remainder so a new method must be
-/// classified explicitly. Manager-only creation and saved-script operations
+/// `agent.editAndRegenerate` for the edit flow. The golden
+/// `tests/goldens/method_access.txt` freezes every method's guest class, so a
+/// new method shows up refused in review and an allowlist change shows up as
+/// a changed row. Manager-only creation and saved-script operations
 /// are admitted here and checked against current workspace roles in services.
 pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("agent.appendMessage", "Steer: appends a row to a workspace agent conversation; the caller's principal is stamped on user rows and, for a collaborator member, a user row's content carries the sender preamble (other roles byte-identical). Workspace-scoped, no host reach."),

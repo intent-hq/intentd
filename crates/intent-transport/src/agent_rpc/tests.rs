@@ -44,7 +44,8 @@ fn agent_rpc_classes_match_golden() {
     assert!(
         actual == expected,
         "Agent RPC class drift: a method's class changed or a method was added/removed.\n\
-         Classify it in AGENT_FORBIDDEN_METHODS / AGENT_UNSUPPORTED_METHODS or PAYLOAD_CLASSES, then regenerate:\n  {REGENERATE}"
+         Classify it in AGENT_FORBIDDEN_METHODS / AGENT_UNSUPPORTED_METHODS or PAYLOAD_CLASSES, then regenerate:\n  {REGENERATE}\nor: {}",
+        crate::catalog::tests::UPDATE_ALL_METHOD_GOLDENS
     );
 }
 

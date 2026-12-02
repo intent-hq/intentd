@@ -258,6 +258,9 @@ const METHOD_GOLDEN_REL: &str = "tests/goldens/method_catalog.txt";
 const UPDATE_GOLDENS_ENV: &str = "INTENTD_UPDATE_GOLDENS";
 
 const METHOD_GOLDEN_REGENERATE: &str = "INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-transport --lib catalog::tests::method_catalog_matches_golden";
+/// Refreshes this and every other method snapshot in one run.
+pub(crate) const UPDATE_ALL_METHOD_GOLDENS: &str =
+    "make update-method-goldens (monorepo root or packages/intentd) refreshes every method snapshot at once";
 
 /// The catalog surface a golden is rendered from (parameterized for tests).
 struct CatalogSurface<'a> {
@@ -370,7 +373,8 @@ fn method_golden_drift(expected: &str, actual: &str) -> Option<String> {
         msg,
         "If you added/removed/renamed methods, update the catalog in catalog.rs, \
          update docs/protocol/05-method-catalog.md, and bump the protocol version; \
-         then regenerate {METHOD_GOLDEN_REL} with:\n  {METHOD_GOLDEN_REGENERATE}"
+         then regenerate {METHOD_GOLDEN_REL} with:\n  {METHOD_GOLDEN_REGENERATE}\n\
+         or: {UPDATE_ALL_METHOD_GOLDENS}"
     );
     Some(msg)
 }
@@ -607,593 +611,6 @@ const USER_ORIGIN_MESSAGE_ENTRY_POINTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The complement of [`USER_ORIGIN_MESSAGE_ENTRY_POINTS`]: every other method
-/// in the full catalog (router + fast path), each affirmed NOT to write a
-/// human-authored chat row or queue entry. Together the two ledgers must
-/// partition the catalog exactly ([`chat_write_classification`]), so adding
-/// ANY method — with or without a `messageMetadata` param — fails CI until it
-/// is placed in one list or the other.
-///
-/// Classification notes for the entries a reader might question:
-/// - `agent.replaceMessages` swaps the transcript wholesale (compaction /
-///   restore); it re-persists rows with the metadata they already carry and
-///   is not a human authoring event, so the Product Brief's entry-point set
-///   excludes it. Provenance is intentionally preserved verbatim there —
-///   including any `fromPrincipalId` on restored user rows — because it is an
-///   administrator-only historical restore/compaction operation: wave-3
-///   enforcement removes it from `COLLABORATOR_METHODS`, so collaborators
-///   cannot reach it and no non-owner caller can author a row through it.
-/// - `agent.dismissQuestions` delivers a daemon-authored system notice
-///   (`type: questions_dismissed`, `source: system` — agent/automatic to
-///   the author projection), never a human row; `agent.respondPermission`
-///   and `agent.stop` drive turn control without appending a chat row
-///   (question answers travel as `agent.sendMessage` content).
-/// - `agent.setGoal` (and a `/goal` command) appends only the daemon-authored
-///   `goal_command` system notice, never a human row.
-/// - `discussion.*` uses its own human-only store, never the agent transcript.
-/// - `note.*`, `comment.*`, `task.*`, `github.*` write notes, comments and
-///   forge objects — never the agent transcript; `accept-changes.*` and
-///   `file-tracking.*` drive the worktree / PR flow the same way.
-const NON_USER_ORIGIN_METHODS: &[&str] = &[
-    "accept-changes.addRemote",
-    "accept-changes.execute",
-    "accept-changes.getStatus",
-    "accept-changes.mergePR",
-    "accept-changes.prepare",
-    "accept-changes.reconcile",
-    "accept-changes.release",
-    "agent.cancelDelete",
-    "agent.cancelSubscriptions",
-    "agent.completeOnce",
-    "agent.delegate",
-    "agent.delete",
-    "agent.diagnostics",
-    "agent.dismissQuestions",
-    "agent.enhancePrompt",
-    "agent.get",
-    "agent.getConversation",
-    "agent.getCreationPreferences",
-    "agent.getMessageBlock",
-    "agent.getModels",
-    "agent.getQueue",
-    "agent.getSession",
-    "agent.getSessionStats",
-    "agent.getSubscriptions",
-    "agent.importSession",
-    "agent.importableSessions.list",
-    "agent.list",
-    "agent.listActive",
-    "agent.listInterrupted",
-    "agent.listUserMessages",
-    "agent.markSeen",
-    "agent.memoryUsage",
-    "agent.pendingPermissions",
-    "agent.removeQueuedMessage",
-    "agent.rename",
-    "agent.replaceMessages",
-    "agent.reportToParent",
-    "agent.resolveInterrupted",
-    "agent.resolveProposal",
-    "agent.resolveRpcProposal",
-    "agent.respondPermission",
-    "agent.restore",
-    "agent.retire",
-    "agent.retrySetup",
-    "agent.rpcMethods",
-    "agent.setGoal",
-    "agent.setModel",
-    "agent.stop",
-    "agent.subscribe",
-    "agent.summary",
-    "agent.unsubscribe",
-    "agent.update",
-    "agent.workers.list",
-    "agent.workers.stop",
-    "agent.workers.subscribe",
-    "app.approve",
-    "app.audit.list",
-    "app.complete",
-    "app.exec.run",
-    "app.fs.delete",
-    "app.fs.list",
-    "app.fs.mkdir",
-    "app.fs.read",
-    "app.fs.stat",
-    "app.fs.write",
-    "app.get",
-    "app.install",
-    "app.list",
-    "app.models.list",
-    "app.network.fetch",
-    "app.notify",
-    "app.pendingPermissions",
-    "app.readBundle",
-    "app.respondPermission",
-    "app.revoke",
-    "app.secrets.dismiss",
-    "app.secrets.forget",
-    "app.secrets.list",
-    "app.secrets.provide",
-    "app.secrets.request",
-    "app.session.attach",
-    "app.session.close",
-    "app.session.grantPath",
-    "app.session.open",
-    "app.storage.delete",
-    "app.storage.get",
-    "app.storage.list",
-    "app.storage.set",
-    "app.uninstall",
-    "backends.report",
-    "browser.closeTab",
-    "browser.exec",
-    "browser.listTabs",
-    "browser.navigateTab",
-    "browser.removeTab",
-    "browser.syncTabs",
-    "browser.upsertTab",
-    "client.hello",
-    "client.list",
-    "cloudMachines.configure",
-    "cloudMachines.kill",
-    "cloudMachines.list",
-    "cloudMachines.pause",
-    "cloudMachines.remove",
-    "comment.add",
-    "comment.delete",
-    "comment.getThread",
-    "comment.list",
-    "comment.resolveThread",
-    "comment.respond",
-    "crossWorkspace.listNotes",
-    "crossWorkspace.listSiblings",
-    "crossWorkspace.readNote",
-    "debug.sampleStacks",
-    "desktop.getState",
-    "desktop.respondPermission",
-    "desktop.revoke",
-    "desktop.setPermission",
-    "discussion.conversations",
-    "discussion.delete",
-    "discussion.list",
-    "discussion.react",
-    "discussion.recipients",
-    "discussion.rename",
-    "discussion.retryAgent",
-    "discussion.send",
-    "discussion.stopAgent",
-    "drafts.clear",
-    "drafts.get",
-    "drafts.set",
-    "event.agentActivity",
-    "event.query",
-    "event.workspaceSummary",
-    "events.fence",
-    "events.subscribe",
-    "events.unsubscribe",
-    "executor.invite.create",
-    "executor.list",
-    "executor.mint",
-    "executor.revoke",
-    "file-tracking.getAgentLocks",
-    "file-tracking.getChanges",
-    "file-tracking.loadCommits",
-    "file-tracking.stage",
-    "file-tracking.unstage",
-    "file.attachmentUpload.abort",
-    "file.attachmentUpload.begin",
-    "file.attachmentUpload.chunk",
-    "file.attachmentUpload.commit",
-    "file.delete",
-    "file.exists",
-    "file.getAttachmentInfo",
-    "file.list",
-    "file.mkdir",
-    "file.placeAttachment",
-    "file.read",
-    "file.readChunk",
-    "file.rename",
-    "file.stat",
-    "file.tree",
-    "file.write",
-    "git.agentCommit",
-    "git.branchDiff",
-    "git.branchStatus",
-    "git.changes",
-    "git.checkMergeConflicts",
-    "git.checkoutBranch",
-    "git.clone",
-    "git.commitDetails",
-    "git.commits",
-    "git.createBranch",
-    "git.diffs",
-    "git.discard",
-    "git.fetch",
-    "git.getBranches",
-    "git.getConfig",
-    "git.getRemoteUrl",
-    "git.numstat",
-    "git.pull",
-    "git.push",
-    "git.removeLockFile",
-    "git.renameBranch",
-    "git.showFile",
-    "git.showFileChunk",
-    "git.stage",
-    "git.stageHunk",
-    "git.status",
-    "git.unstage",
-    "git.unstageHunk",
-    "gitRoot.list",
-    "github.authStatus",
-    "github.branches.list",
-    "github.branches.listCached",
-    "github.cancelAuth",
-    "github.connect",
-    "github.getReviewThreads",
-    "github.getUser",
-    "github.identityProof.create",
-    "github.identityProof.delete",
-    "github.issues.get",
-    "github.issues.list",
-    "github.issues.search",
-    "github.listReviewComments",
-    "github.pulls.checks",
-    "github.pulls.create",
-    "github.pulls.files",
-    "github.pulls.get",
-    "github.pulls.list",
-    "github.pulls.merge",
-    "github.pulls.reviews",
-    "github.pulls.search",
-    "github.pulls.updateBranch",
-    "github.relatedRepos.list",
-    "github.replyReviewComment",
-    "github.repoConfig.get",
-    "github.repos.create",
-    "github.repos.get",
-    "github.repos.list",
-    "github.repos.owners",
-    "github.repos.search",
-    "github.resolveThread",
-    "github.revoke",
-    "github.unresolveThread",
-    "github.users.search",
-    "hook.cancel",
-    "hook.list",
-    "hook.runNow",
-    "host.checkAuggie",
-    "host.checkGh",
-    "host.checkGit",
-    "host.checkNode",
-    "host.createDirectory",
-    "host.directoryStatus",
-    "host.env",
-    "host.exec",
-    "host.execStream",
-    "host.execStream.cancel",
-    "host.execStream.write",
-    "host.executionContext",
-    "host.findApp",
-    "host.findBinary",
-    "host.invite.create",
-    "host.invite.list",
-    "host.invite.revoke",
-    "host.invite.searchAccounts",
-    "host.listDirectory",
-    "host.listInstalledEditors",
-    "host.members.list",
-    "host.members.remove",
-    "host.openInEditor",
-    "host.prepareProviderAdapters",
-    "host.providerAuthStatus",
-    "host.providerDiscovery",
-    "host.providerTestPrompt",
-    "host.status",
-    "host.toolAvailability",
-    "identity.authStatus",
-    "identity.cancelAuth",
-    "identity.connect",
-    "identity.getUser",
-    "identity.revoke",
-    "identity.select",
-    "input.autocomplete",
-    "invite.accept",
-    "invite.challenge",
-    "invite.inspect",
-    "invite.prove",
-    "linear.authStatus",
-    "linear.createIssue",
-    "linear.getIssue",
-    "linear.listIssues",
-    "linear.listLabels",
-    "linear.listProjects",
-    "linear.listTeams",
-    "linear.listWorkflowStates",
-    "linear.searchIssues",
-    "linear.updateIssue",
-    "linear.viewer",
-    "mcp.oauth.delete",
-    "mcp.oauth.get",
-    "mcp.oauth.list",
-    "mcp.oauth.set",
-    "mcp.servers.create",
-    "mcp.servers.delete",
-    "mcp.servers.getStatus",
-    "mcp.servers.list",
-    "mcp.servers.restart",
-    "mcp.servers.toggle",
-    "mcp.servers.update",
-    "mcp.testConnection",
-    "metrics.getAgentStats",
-    "models.list",
-    "note.add",
-    "note.create",
-    "note.delete",
-    "note.edit",
-    "note.editLines",
-    "note.get",
-    "note.getVersion",
-    "note.lineAttribution.computeNow",
-    "note.lineAttribution.load",
-    "note.list",
-    "note.listTasks",
-    "note.listVersions",
-    "note.presence.update",
-    "note.readAsset",
-    "note.readAssetChunk",
-    "note.restoreVersion",
-    "note.saveAsset",
-    "note.setContent",
-    "note.update",
-    "note.updateMetadata",
-    "pairing.getInfo",
-    "pairing.getSelfInfo",
-    "plugin.install",
-    "plugin.list",
-    "plugin.toggle",
-    "plugin.uninstall",
-    "plugin.update",
-    "pr.refresh",
-    "prMonitor.cancel",
-    "prMonitor.flush",
-    "prMonitor.list",
-    "presence.snapshot",
-    "presence.update",
-    "primitive.addAgentAction",
-    "primitive.addCli",
-    "primitive.addPatch",
-    "primitive.addReference",
-    "principal.list",
-    "principal.me",
-    "principal.revokeSelf",
-    "providers.catalog",
-    "providers.profiles.create",
-    "providers.profiles.delete",
-    "providers.profiles.list",
-    "providers.profiles.reorder",
-    "providers.profiles.update",
-    "providers.profiles.updateDefault",
-    "push.createLink",
-    "push.revokeLink",
-    "push.status",
-    "remoteLinkTraffic.snapshot",
-    "remoteLinkTraffic.start",
-    "remoteLinkTraffic.stop",
-    "remoteMachines.add",
-    "remoteMachines.backendInfo",
-    "remoteMachines.claim",
-    "remoteMachines.list",
-    "remoteMachines.models",
-    "remoteMachines.order",
-    "remoteMachines.refresh",
-    "remoteMachines.remove",
-    "remoteMachines.setOrder",
-    "remoteMachines.setStrategy",
-    "repo.list",
-    "repo.remove",
-    "repo.warmCache",
-    "repoConfig.ensureDir",
-    "repoConfig.get",
-    "repoConfig.has",
-    "repoConfig.save",
-    "rules.get",
-    "rules.list",
-    "rules.update",
-    "script.archive",
-    "script.create",
-    "script.get",
-    "script.list",
-    "script.output",
-    "script.remove",
-    "script.restart",
-    "script.restore",
-    "script.run",
-    "script.start",
-    "script.status",
-    "script.stop",
-    "scriptMonitor.cancel",
-    "scriptMonitor.cancelRun",
-    "scriptMonitor.get",
-    "scriptMonitor.list",
-    "search.cancel",
-    "search.codebase",
-    "search.events",
-    "search.fileNames",
-    "search.inFiles",
-    "search.messages",
-    "search.notes",
-    "secret.forget",
-    "secret.list",
-    "sentry.assignIssue",
-    "sentry.authStatus",
-    "sentry.getIssue",
-    "sentry.ignoreIssue",
-    "sentry.listIssues",
-    "sentry.listProjects",
-    "sentry.resolveIssue",
-    "sentry.searchIssues",
-    "server.pairingInfo",
-    "server.rotateToken",
-    "settings.get",
-    "settings.list",
-    "settings.reset",
-    "settings.update",
-    "skill.list",
-    "sourceControl.authStatus",
-    "sourceControl.cancelAuth",
-    "sourceControl.checkout.branches",
-    "sourceControl.checkout.capture",
-    "sourceControl.checkout.createProject",
-    "sourceControl.checkout.namespaces",
-    "sourceControl.checkout.project",
-    "sourceControl.checkout.projects",
-    "sourceControl.checkout.release",
-    "sourceControl.checkout.repoConfig",
-    "sourceControl.checkout.warm",
-    "sourceControl.connect",
-    "sourceControl.getUser",
-    "sourceControl.gitlab.childGit.get",
-    "sourceControl.gitlab.childGit.set",
-    "sourceControl.identityProof.create",
-    "sourceControl.identityProof.delete",
-    "sourceControl.read.capture",
-    "sourceControl.read.captureScoped",
-    "sourceControl.read.detail",
-    "sourceControl.read.detailScoped",
-    "sourceControl.read.discussions",
-    "sourceControl.read.list",
-    "sourceControl.read.release",
-    "sourceControl.read.releaseScoped",
-    "sourceControl.read.resolveKnownRepository",
-    "sourceControl.revoke",
-    "specialist.create",
-    "specialist.delete",
-    "specialist.edit",
-    "specialist.get",
-    "specialist.list",
-    "stats.getRateHistory",
-    "stats.getUsage",
-    "system.capabilities",
-    "system.gitCredential",
-    "system.requestUpdate",
-    "system.shutdown",
-    "system.startupStatus",
-    "system.status",
-    "task.assignAgent",
-    "task.convertBlocks",
-    "task.createPrerequisite",
-    "task.get",
-    "task.getMyTask",
-    "task.linkAgent",
-    "task.list",
-    "task.listAgentLinks",
-    "task.markAsTask",
-    "task.removeAgentFromAllTasks",
-    "task.setRelations",
-    "task.unlinkAgent",
-    "task.update",
-    "task.updateNoteStatus",
-    "task.updateStatus",
-    "terminal.create",
-    "terminal.getBuffer",
-    "terminal.kill",
-    "terminal.list",
-    "terminal.readOutput",
-    "terminal.resize",
-    "terminal.write",
-    "unsloth.status",
-    "unsloth.stop",
-    "voice.getWorkspaceVocabulary",
-    "voice.transcribe",
-    "workspace.archive",
-    "workspace.cancelDelete",
-    "workspace.cleanup",
-    "workspace.delete",
-    "workspace.detectProjectType",
-    "workspace.diskUsage",
-    "workspace.dismissAttention",
-    "workspace.export.abort",
-    "workspace.export.finalize",
-    "workspace.export.read",
-    "workspace.export.start",
-    "workspace.findByPullRequest",
-    "workspace.findRepositories",
-    "workspace.generateSetupScript",
-    "workspace.get",
-    "workspace.getAutoCommit",
-    "workspace.getBrowserClient",
-    "workspace.getContext",
-    "workspace.getSetupScript",
-    "workspace.getTokenUsage",
-    "workspace.getUiContext",
-    "workspace.import.abort",
-    "workspace.import.begin",
-    "workspace.import.chunk",
-    "workspace.import.commit",
-    "workspace.initializeRepository",
-    "workspace.invite.create",
-    "workspace.invite.list",
-    "workspace.invite.revoke",
-    "workspace.list",
-    "workspace.localChanges",
-    "workspace.markSeen",
-    "workspace.members.add",
-    "workspace.members.leave",
-    "workspace.members.list",
-    "workspace.members.remove",
-    "workspace.members.setRole",
-    "workspace.repositoryContext",
-    "workspace.repositoryContext.capture",
-    "workspace.repositoryContext.release",
-    "workspace.repositorySelection.capture",
-    "workspace.repositorySelection.reconcile",
-    "workspace.repositorySelection.release",
-    "workspace.repositorySelection.reset",
-    "workspace.repositorySelection.save",
-    "workspace.restore",
-    "workspace.retire",
-    "workspace.saveSetupScript",
-    "workspace.setAutoCommit",
-    "workspace.setBrowserClient",
-    "workspace.setHome",
-    "workspace.transfer.plan",
-    "workspace.unarchive",
-    "workspace.update",
-    "workspace.updateContext",
-    "workspace.updateUiContext",
-];
-
-/// Partition check shared by the golden and its negative control: every
-/// catalog method must be in exactly one ledger, and every ledger entry must
-/// name a catalog method. Returns `(unclassified, doubly_classified, stale)`.
-fn chat_write_classification(catalog: &[&str]) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let catalog: HashSet<&str> = catalog.iter().copied().collect();
-    let user_write: HashSet<&str> = USER_ORIGIN_MESSAGE_ENTRY_POINTS
-        .iter()
-        .map(|(m, _)| *m)
-        .collect();
-    let non_write: HashSet<&str> = NON_USER_ORIGIN_METHODS.iter().copied().collect();
-    let mut unclassified: Vec<String> = catalog
-        .iter()
-        .filter(|m| !user_write.contains(*m) && !non_write.contains(*m))
-        .map(ToString::to_string)
-        .collect();
-    let mut doubly: Vec<String> = user_write
-        .intersection(&non_write)
-        .map(ToString::to_string)
-        .collect();
-    let mut stale: Vec<String> = user_write
-        .union(&non_write)
-        .filter(|m| !catalog.contains(*m))
-        .map(ToString::to_string)
-        .collect();
-    unclassified.sort();
-    doubly.sort();
-    stale.sort();
-    (unclassified, doubly, stale)
-}
-
 /// Router arms whose body reads a `messageMetadata` param, attributed to the
 /// arm's method name(s). Same single-line-arm assumption as
 /// [`extract_router_methods`].
@@ -1264,44 +681,6 @@ fn user_origin_message_entry_points_frozen() {
          attribution coverage and docs/protocol/ updated alongside"
     );
 
-    // Exhaustive partition of the FULL catalog (router + fast path): a new
-    // method — content-only or metadata-carrying — cannot land unclassified.
-    let full_catalog: Vec<&str> = ROUTER_METHODS
-        .iter()
-        .chain(FASTPATH_METHODS.iter())
-        .copied()
-        .collect();
-    let (unclassified, doubly, stale) = chat_write_classification(&full_catalog);
-    assert!(
-        unclassified.is_empty(),
-        "catalog methods with no chat-write classification — add each to \
-         USER_ORIGIN_MESSAGE_ENTRY_POINTS (and stamp the human principal) or to \
-         NON_USER_ORIGIN_METHODS (affirming it writes no human chat row): {unclassified:?}"
-    );
-    assert!(
-        doubly.is_empty(),
-        "methods classified as both user-write and non-write: {doubly:?}"
-    );
-    assert!(
-        stale.is_empty(),
-        "classified methods that are no longer in the catalog: {stale:?}"
-    );
-    assert_eq!(
-        USER_ORIGIN_MESSAGE_ENTRY_POINTS.len() + NON_USER_ORIGIN_METHODS.len(),
-        full_catalog.len(),
-        "the two ledgers must partition the catalog exactly"
-    );
-    let mut previous: Option<&str> = None;
-    for method in NON_USER_ORIGIN_METHODS {
-        if let Some(prev) = previous {
-            assert!(
-                prev < *method,
-                "NON_USER_ORIGIN_METHODS must be sorted and duplicate-free: {prev} before {method}"
-            );
-        }
-        previous = Some(method);
-    }
-
     // Belt and braces: every router arm that reads `messageMetadata` must be
     // on the user-write side (or classified non-write on purpose).
     let reading = router_arms_reading_message_metadata();
@@ -1320,32 +699,6 @@ fn user_origin_message_entry_points_frozen() {
         "router arms read `messageMetadata` without a USER_ORIGIN_MESSAGE_ENTRY_POINTS \
          classification (stamp the human principal or classify why not): {unclassified:?}"
     );
-}
-
-/// Negative control for [`user_origin_message_entry_points_frozen`]: a
-/// content-only method (no `messageMetadata` param, so invisible to the
-/// source scan) added to the catalog is reported as unclassified until a
-/// ledger names it.
-#[test]
-fn content_only_new_method_is_reported_unclassified() {
-    let mut probed: Vec<&str> = ROUTER_METHODS
-        .iter()
-        .chain(FASTPATH_METHODS.iter())
-        .copied()
-        .collect();
-    probed.push("agent.newHumanWrite");
-    let (unclassified, doubly, stale) = chat_write_classification(&probed);
-    assert_eq!(unclassified, vec!["agent.newHumanWrite".to_string()]);
-    assert!(doubly.is_empty() && stale.is_empty());
-
-    // And removing a classified method from the catalog surfaces as stale.
-    let shrunk: Vec<&str> = probed
-        .iter()
-        .copied()
-        .filter(|m| *m != "agent.newHumanWrite" && *m != "agent.appendMessage")
-        .collect();
-    let (_, _, stale) = chat_write_classification(&shrunk);
-    assert_eq!(stale, vec!["agent.appendMessage".to_string()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,331 +756,6 @@ pub(crate) fn client_callable_universe() -> BTreeSet<String> {
         .collect()
 }
 
-/// Golden: every client-callable method a non-administrator may **not** call.
-/// `client_callable_universe() \ COLLABORATOR_METHODS` must equal this list
-/// exactly, so adding a method to the wire surface fails CI until it is
-/// classified — either allowed with a vetting note in `COLLABORATOR_METHODS`
-/// or named here. The failure message prints the recomputed golden.
-///
-/// Owner-only families: `host.*` but the two display probes, `browser.*`,
-/// `forward.*`, `terminal.*`, script definition writes, `github.*`, `linear.*`, `sentry.*`,
-/// `voice.*`, `input.autocomplete` (spends the owner's service key),
-/// `settings.*`, `repo.*` / `repoConfig.*`, `mcp.*`, `server.*`,
-/// `pairing.*`, `system.*` (but `system.capabilities`
-/// and `system.status`),
-/// `rules.list` / `rules.update`, `sandbox.*`, `unsloth.*`, `debug.*`, workspace lifecycle /
-/// export / import / setup / browser-client pinning, `git.clone`,
-/// `git.agentCommit` (agent-only), agent delegation (`agent.delegate`,
-/// `agent.wakeOrCreate`), agent deletion / proposals /
-/// one-shot completions, `agent.replaceMessages` (persists client-supplied user rows
-/// verbatim, so a non-owner could forge `fromPrincipalId`), hook run/cancel,
-/// PR-monitor cancel/flush, daemon-wide metrics, and the `accept-changes.*` /
-/// `file-tracking.*` publishing flow (stages, commits, pushes and merges as
-/// the primary user; refused as a family pending a per-method decision),
-/// and every `app.*` method (the Intent apps library is owner-only, §5.60).
-const COLLABORATOR_REFUSED_METHODS: &[&str] = &[
-    "accept-changes.addRemote",
-    "accept-changes.execute",
-    "accept-changes.getStatus",
-    "accept-changes.mergePR",
-    "accept-changes.prepare",
-    "accept-changes.reconcile",
-    "accept-changes.release",
-    "agent.cancelDelete",
-    "agent.completeOnce",
-    "agent.delegate",
-    "agent.delete",
-    "agent.diagnostics",
-    "agent.enhancePrompt",
-    "agent.importSession",
-    "agent.importableSessions.list",
-    "agent.memoryUsage",
-    "agent.replaceMessages",
-    "agent.reportToParent",
-    "agent.resolveProposal",
-    "agent.resolveRpcProposal",
-    "agent.retrySetup",
-    "agent.rpcMethods",
-    "agent.wakeOrCreate",
-    "app.approve",
-    "app.audit.list",
-    "app.complete",
-    "app.exec.run",
-    "app.fs.delete",
-    "app.fs.list",
-    "app.fs.mkdir",
-    "app.fs.read",
-    "app.fs.stat",
-    "app.fs.write",
-    "app.get",
-    "app.install",
-    "app.list",
-    "app.models.list",
-    "app.network.fetch",
-    "app.notify",
-    "app.pendingPermissions",
-    "app.readBundle",
-    "app.respondPermission",
-    "app.revoke",
-    "app.secrets.dismiss",
-    "app.secrets.forget",
-    "app.secrets.list",
-    "app.secrets.provide",
-    "app.secrets.request",
-    "app.session.attach",
-    "app.session.close",
-    "app.session.grantPath",
-    "app.session.open",
-    "app.storage.delete",
-    "app.storage.get",
-    "app.storage.list",
-    "app.storage.set",
-    "app.uninstall",
-    "backends.report",
-    "browser.closeTab",
-    "browser.exec",
-    "browser.listTabs",
-    "browser.navigateTab",
-    "browser.removeTab",
-    "browser.syncTabs",
-    "browser.upsertTab",
-    "cloudMachines.configure",
-    "cloudMachines.kill",
-    "cloudMachines.list",
-    "cloudMachines.pause",
-    "cloudMachines.remove",
-    "debug.sampleStacks",
-    "desktop.getState",
-    "desktop.respondPermission",
-    "desktop.setPermission",
-    "executor.invite.create",
-    "executor.list",
-    "executor.mint",
-    "executor.revoke",
-    "file-tracking.getAgentLocks",
-    "file-tracking.getChanges",
-    "file-tracking.loadCommits",
-    "file-tracking.stage",
-    "file-tracking.unstage",
-    "git.agentCommit",
-    "git.clone",
-    "github.authStatus",
-    "github.branches.list",
-    "github.branches.listCached",
-    "github.cancelAuth",
-    "github.connect",
-    "github.getReviewThreads",
-    "github.getUser",
-    "github.identityProof.create",
-    "github.identityProof.delete",
-    "github.issues.get",
-    "github.issues.list",
-    "github.issues.search",
-    "github.listReviewComments",
-    "github.pulls.checks",
-    "github.pulls.create",
-    "github.pulls.files",
-    "github.pulls.get",
-    "github.pulls.list",
-    "github.pulls.merge",
-    "github.pulls.reviews",
-    "github.pulls.search",
-    "github.pulls.updateBranch",
-    "github.relatedRepos.list",
-    "github.replyReviewComment",
-    "github.repoConfig.get",
-    "github.repos.create",
-    "github.repos.get",
-    "github.repos.list",
-    "github.repos.owners",
-    "github.repos.search",
-    "github.resolveThread",
-    "github.revoke",
-    "github.unresolveThread",
-    "github.users.search",
-    "hook.cancel",
-    "hook.runNow",
-    "host.checkAuggie",
-    "host.checkGh",
-    "host.checkGit",
-    "host.checkNode",
-    "host.createDirectory",
-    "host.directoryStatus",
-    "host.env",
-    "host.exec",
-    "host.execStream",
-    "host.execStream.cancel",
-    "host.execStream.write",
-    "host.executionContext",
-    "host.findApp",
-    "host.findBinary",
-    "host.invite.create",
-    "host.invite.list",
-    "host.invite.revoke",
-    "host.invite.searchAccounts",
-    "host.listDirectory",
-    "host.listInstalledEditors",
-    "host.members.list",
-    "host.members.remove",
-    "host.openInEditor",
-    "host.prepareProviderAdapters",
-    "host.providerAuthStatus",
-    "host.providerDiscovery",
-    "host.providerTestPrompt",
-    "identity.authStatus",
-    "identity.cancelAuth",
-    "identity.connect",
-    "identity.getUser",
-    "identity.revoke",
-    "identity.select",
-    "input.autocomplete",
-    "invite.accept",
-    "invite.challenge",
-    "invite.inspect",
-    "invite.prove",
-    "linear.authStatus",
-    "linear.createIssue",
-    "linear.getIssue",
-    "linear.listIssues",
-    "linear.listLabels",
-    "linear.listProjects",
-    "linear.listTeams",
-    "linear.listWorkflowStates",
-    "linear.searchIssues",
-    "linear.updateIssue",
-    "linear.viewer",
-    "mcp.oauth.delete",
-    "mcp.oauth.get",
-    "mcp.oauth.list",
-    "mcp.oauth.set",
-    "mcp.servers.create",
-    "mcp.servers.delete",
-    "mcp.servers.getStatus",
-    "mcp.servers.list",
-    "mcp.servers.restart",
-    "mcp.servers.toggle",
-    "mcp.servers.update",
-    "mcp.testConnection",
-    "pairing.getInfo",
-    "plugin.install",
-    "plugin.list",
-    "plugin.toggle",
-    "plugin.uninstall",
-    "plugin.update",
-    "prMonitor.cancel",
-    "prMonitor.flush",
-    "principal.list",
-    "providers.profiles.create",
-    "providers.profiles.delete",
-    "providers.profiles.list",
-    "providers.profiles.reorder",
-    "providers.profiles.update",
-    "providers.profiles.updateDefault",
-    "remoteLinkTraffic.snapshot",
-    "remoteLinkTraffic.start",
-    "remoteLinkTraffic.stop",
-    "remoteMachines.add",
-    "remoteMachines.backendInfo",
-    "remoteMachines.claim",
-    "remoteMachines.list",
-    "remoteMachines.models",
-    "remoteMachines.order",
-    "remoteMachines.refresh",
-    "remoteMachines.remove",
-    "remoteMachines.setOrder",
-    "remoteMachines.setStrategy",
-    "repo.list",
-    "repo.remove",
-    "repo.warmCache",
-    "repoConfig.ensureDir",
-    "repoConfig.get",
-    "repoConfig.has",
-    "repoConfig.save",
-    "rules.list",
-    "rules.update",
-    "script.archive",
-    "script.create",
-    "script.remove",
-    "script.restore",
-    "scriptMonitor.cancel",
-    "scriptMonitor.cancelRun",
-    "sentry.assignIssue",
-    "sentry.authStatus",
-    "sentry.getIssue",
-    "sentry.ignoreIssue",
-    "sentry.listIssues",
-    "sentry.listProjects",
-    "sentry.resolveIssue",
-    "sentry.searchIssues",
-    "server.pairingInfo",
-    "server.rotateToken",
-    "settings.get",
-    "settings.list",
-    "settings.reset",
-    "settings.update",
-    "sourceControl.authStatus",
-    "sourceControl.cancelAuth",
-    "sourceControl.connect",
-    "sourceControl.getUser",
-    "sourceControl.gitlab.childGit.get",
-    "sourceControl.gitlab.childGit.set",
-    "sourceControl.identityProof.create",
-    "sourceControl.identityProof.delete",
-    "sourceControl.read.resolveKnownRepository",
-    "sourceControl.revoke",
-    "specialist.create",
-    "specialist.delete",
-    "specialist.edit",
-    "system.gitCredential",
-    "system.requestUpdate",
-    "system.shutdown",
-    "system.startupStatus",
-    "terminal.create",
-    "terminal.getBuffer",
-    "terminal.kill",
-    "terminal.list",
-    "terminal.readOutput",
-    "terminal.resize",
-    "terminal.write",
-    "unsloth.status",
-    "unsloth.stop",
-    "voice.getWorkspaceVocabulary",
-    "voice.transcribe",
-    "workspace.archive",
-    "workspace.cancelDelete",
-    "workspace.cleanup",
-    "workspace.create",
-    "workspace.delete",
-    "workspace.detectProjectType",
-    "workspace.diskUsage",
-    "workspace.export.abort",
-    "workspace.export.finalize",
-    "workspace.export.read",
-    "workspace.export.start",
-    "workspace.findRepositories",
-    "workspace.generateSetupScript",
-    "workspace.getBrowserClient",
-    "workspace.getSetupScript",
-    "workspace.import.abort",
-    "workspace.import.begin",
-    "workspace.import.chunk",
-    "workspace.import.commit",
-    "workspace.initializeRepository",
-    "workspace.invite.create",
-    "workspace.invite.list",
-    "workspace.invite.revoke",
-    "workspace.members.add",
-    "workspace.members.remove",
-    "workspace.restore",
-    "workspace.retire",
-    "workspace.saveSetupScript",
-    "workspace.setAutoCommit",
-    "workspace.setBrowserClient",
-    "workspace.setHome",
-    "workspace.transfer.plan",
-    "workspace.unarchive",
-];
-
 #[test]
 fn collaborator_methods_are_sorted_unique_and_vetted() {
     let mut sorted: Vec<&str> = COLLABORATOR_METHODS.iter().map(|(m, _)| *m).collect();
@@ -1767,70 +795,153 @@ fn collaborator_methods_are_canonical_and_cataloged() {
     }
 }
 
-#[test]
-fn collaborator_refused_remainder_is_classified() {
-    let allowed: HashSet<&str> = COLLABORATOR_METHODS.iter().map(|(m, _)| *m).collect();
-    let refused: Vec<String> = client_callable_universe()
-        .into_iter()
-        .filter(|m| !allowed.contains(m.as_str()))
-        .collect();
-    let golden: Vec<String> = COLLABORATOR_REFUSED_METHODS
+const ACCESS_GOLDEN_REL: &str = "tests/goldens/method_access.txt";
+const ACCESS_REGENERATE: &str = "INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-transport --lib catalog::tests::method_access_matches_golden";
+
+/// One reviewed row per client-callable method: whether a guest
+/// (`collaborator_may_call`) and a workspace member (`member_may_call`) may
+/// call it, and whether it writes a human-authored chat row or queue entry
+/// (`USER_ORIGIN_MESSAGE_ENTRY_POINTS`, which must stamp the human principal).
+/// A new method lands as `guest=refused member=refused chat=none` and an
+/// allowlist change as a changed row, so each is a reviewed diff line written
+/// by `make update-method-goldens`.
+///
+/// Owner-only families: `host.*` but the two display probes, `browser.*`,
+/// `forward.*`, `terminal.*`, script definition writes, `github.*`, `linear.*`, `sentry.*`,
+/// `voice.*`, `input.autocomplete` (spends the owner's service key),
+/// `settings.*`, `repo.*` / `repoConfig.*`, `mcp.*`, `server.*`,
+/// `pairing.*`, `system.*` (but `system.capabilities`
+/// and `system.status`),
+/// `rules.list` / `rules.update`, `sandbox.*`, `unsloth.*`, `debug.*`, workspace lifecycle /
+/// export / import / setup / browser-client pinning, `git.clone`,
+/// `git.agentCommit` (agent-only), agent delegation (`agent.delegate`,
+/// `agent.wakeOrCreate`), agent deletion / proposals /
+/// one-shot completions, `agent.replaceMessages` (persists client-supplied user rows
+/// verbatim, so a non-owner could forge `fromPrincipalId`), hook run/cancel,
+/// PR-monitor cancel/flush, daemon-wide metrics, and the `accept-changes.*` /
+/// `file-tracking.*` publishing flow (stages, commits, pushes and merges as
+/// the primary user; refused as a family pending a per-method decision),
+/// and every `app.*` method (the Intent apps library is owner-only, §5.60).
+///
+/// `chat=none` notes for the methods a reader might question:
+/// - `agent.replaceMessages` swaps the transcript wholesale (compaction /
+///   restore); it re-persists rows with the metadata they already carry and
+///   is not a human authoring event, so the Product Brief's entry-point set
+///   excludes it. Provenance is intentionally preserved verbatim there —
+///   including any `fromPrincipalId` on restored user rows — because it is an
+///   administrator-only historical restore/compaction operation: wave-3
+///   enforcement removes it from `COLLABORATOR_METHODS`, so collaborators
+///   cannot reach it and no non-owner caller can author a row through it.
+/// - `agent.dismissQuestions` delivers a daemon-authored system notice
+///   (`type: questions_dismissed`, `source: system` — agent/automatic to
+///   the author projection), never a human row; `agent.respondPermission`
+///   and `agent.stop` drive turn control without appending a chat row
+///   (question answers travel as `agent.sendMessage` content).
+/// - `agent.setGoal` (and a `/goal` command) appends only the daemon-authored
+///   `goal_command` system notice, never a human row.
+/// - `discussion.*` uses its own human-only store, never the agent transcript.
+/// - `note.*`, `comment.*`, `task.*`, `github.*` write notes, comments and
+///   forge objects — never the agent transcript; `accept-changes.*` and
+///   `file-tracking.*` drive the worktree / PR flow the same way.
+fn render_access_golden(universe: &BTreeSet<String>) -> String {
+    let user_write: HashSet<&str> = USER_ORIGIN_MESSAGE_ENTRY_POINTS
         .iter()
-        .map(std::string::ToString::to_string)
+        .map(|(m, _)| *m)
         .collect();
-    if refused != golden {
-        let mut msg = String::from(
-            "Collaborator allowlist drift: a client-callable method is neither in COLLABORATOR_METHODS nor in COLLABORATOR_REFUSED_METHODS (or a refused entry is stale).\n\
-             Classify it: allow it in catalog.rs COLLABORATOR_METHODS with a vetting note, or name it in the refused golden below and mirror the change in docs/protocol/.\n",
+    let mut out = String::from(
+        "# Golden: who may call each client-callable method, and whether it writes a\n\
+         # human-authored chat row (chat=user-write stamps the human principal).\n\
+         # Generated from crates/intent-transport/src/catalog.rs COLLABORATOR_METHODS and\n\
+         # MEMBER_METHODS and USER_ORIGIN_MESSAGE_ENTRY_POINTS in catalog/tests.rs; do not\n\
+         # hand-edit. Review every changed row. Regenerate:\n",
+    );
+    let _ = writeln!(out, "#   {ACCESS_REGENERATE}");
+    let class = |allowed: bool| if allowed { "allowed" } else { "refused" };
+    for method in universe {
+        let chat = if user_write.contains(method.as_str()) {
+            "user-write"
+        } else {
+            "none"
+        };
+        let _ = writeln!(
+            out,
+            "{method} guest={} member={} chat={chat}",
+            class(collaborator_may_call(method)),
+            class(super::member_may_call(method)),
         );
-        let refused_set: BTreeSet<&str> = refused.iter().map(String::as_str).collect();
-        let golden_set: BTreeSet<&str> = golden.iter().map(String::as_str).collect();
-        let unclassified: Vec<_> = refused_set.difference(&golden_set).collect();
-        let stale: Vec<_> = golden_set.difference(&refused_set).collect();
-        if !unclassified.is_empty() {
-            let _ = writeln!(
-                msg,
-                "\nUnclassified (refused by default, not in the golden):"
-            );
-            for m in unclassified {
-                let _ = writeln!(msg, "  - {m}");
-            }
-        }
-        if !stale.is_empty() {
-            let _ = writeln!(
-                msg,
-                "\nStale golden entries (no longer client-callable or now allowed):"
-            );
-            for m in stale {
-                let _ = writeln!(msg, "  - {m}");
-            }
-        }
-        let _ = writeln!(msg, "\nRecomputed COLLABORATOR_REFUSED_METHODS golden:");
-        for m in &refused {
-            let _ = writeln!(msg, "    \"{m}\",");
-        }
+    }
+    out
+}
+
+/// The rows only in `expected` or only in `actual`, or `None` when equal.
+fn access_golden_drift(expected: &str, actual: &str) -> Option<String> {
+    let actual = actual.replace("\r\n", "\n");
+    if actual == expected {
+        return None;
+    }
+    let rows = |text: &str| -> BTreeSet<String> {
+        text.lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect()
+    };
+    let (want, have) = (rows(expected), rows(&actual));
+    let mut msg = format!(
+        "Method access drift: a method was added or removed, or its guest / member / chat \
+         class changed. Review each row, then regenerate {ACCESS_GOLDEN_REL}:\n  \
+         {ACCESS_REGENERATE}\nor: {UPDATE_ALL_METHOD_GOLDENS}\n"
+    );
+    for row in want.difference(&have) {
+        let _ = writeln!(msg, "  + {row}");
+    }
+    for row in have.difference(&want) {
+        let _ = writeln!(msg, "  - {row}");
+    }
+    Some(msg)
+}
+
+#[test]
+fn method_access_matches_golden() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(ACCESS_GOLDEN_REL);
+    let expected = render_access_golden(&client_callable_universe());
+    if std::env::var(UPDATE_GOLDENS_ENV).is_ok_and(|v| v == "1") {
+        std::fs::write(&path, &expected).expect("write method access golden");
+        return;
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {}: {e}. Generate it with:\n  {ACCESS_REGENERATE}",
+            path.display()
+        )
+    });
+    if let Some(msg) = access_golden_drift(&expected, &actual) {
         panic!("{msg}");
     }
 }
 
+/// Negative control for [`method_access_matches_golden`]: a new method with
+/// no `messageMetadata` param, and an allowlist change, each fail until the
+/// golden is regenerated.
 #[test]
-fn collaborator_refused_golden_is_sorted_unique_and_disjoint() {
-    let mut sorted = COLLABORATOR_REFUSED_METHODS.to_vec();
-    sorted.sort_unstable();
-    assert_eq!(
-        COLLABORATOR_REFUSED_METHODS,
-        &sorted[..],
-        "COLLABORATOR_REFUSED_METHODS must be sorted alphabetically"
+fn method_access_drift_reports_new_and_reclassified_methods() {
+    let universe = client_callable_universe();
+    let live = render_access_golden(&universe);
+    let mut grown = universe.clone();
+    grown.insert("agent.newHumanWrite".to_string());
+    let msg = access_golden_drift(&render_access_golden(&grown), &live).expect("new method drifts");
+    assert!(
+        msg.contains("+ agent.newHumanWrite guest=refused member=refused chat=none"),
+        "{msg}"
     );
-    let allowed: HashSet<&str> = COLLABORATOR_METHODS.iter().map(|(m, _)| *m).collect();
-    let mut seen = HashSet::new();
-    for method in COLLABORATOR_REFUSED_METHODS {
-        assert!(seen.insert(method), "Duplicate refused method: {method}");
-        assert!(
-            !allowed.contains(method),
-            "{method} is both allowed and refused"
-        );
-    }
+    let widened = live.replace(
+        "host.exec guest=refused member=refused",
+        "host.exec guest=allowed member=allowed",
+    );
+    assert_ne!(widened, live, "host.exec row not found");
+    let msg = access_golden_drift(&live, &widened).expect("reclassified method drifts");
+    assert!(msg.contains("+ host.exec guest=refused"), "{msg}");
+    assert!(msg.contains("- host.exec guest=allowed"), "{msg}");
+    assert!(access_golden_drift(&live, &live.replace('\n', "\r\n")).is_none());
 }
 
 #[test]
@@ -1938,166 +1049,10 @@ fn reverse_methods_are_never_on_the_collaborator_allowlist() {
     }
 }
 
-/// Freeze a separate member remainder; the guest golden remains unchanged.
+/// `MEMBER_METHODS` is canonical, sorted and disjoint from the guest list; the
+/// member class of every method is frozen in `tests/goldens/method_access.txt`.
 #[test]
 fn member_methods_and_administrator_remainder_are_classified() {
-    const REFUSED: &[&str] = &[
-        "agent.importSession",
-        "agent.importableSessions.list",
-        "agent.memoryUsage",
-        "agent.replaceMessages",
-        "agent.reportToParent",
-        "agent.resolveRpcProposal",
-        "agent.retrySetup",
-        "agent.rpcMethods",
-        "app.approve",
-        "app.audit.list",
-        "app.complete",
-        "app.exec.run",
-        "app.fs.delete",
-        "app.fs.list",
-        "app.fs.mkdir",
-        "app.fs.read",
-        "app.fs.stat",
-        "app.fs.write",
-        "app.get",
-        "app.install",
-        "app.list",
-        "app.models.list",
-        "app.network.fetch",
-        "app.notify",
-        "app.pendingPermissions",
-        "app.readBundle",
-        "app.respondPermission",
-        "app.revoke",
-        "app.secrets.dismiss",
-        "app.secrets.forget",
-        "app.secrets.list",
-        "app.secrets.provide",
-        "app.secrets.request",
-        "app.session.attach",
-        "app.session.close",
-        "app.session.grantPath",
-        "app.session.open",
-        "app.storage.delete",
-        "app.storage.get",
-        "app.storage.list",
-        "app.storage.set",
-        "app.uninstall",
-        "backends.report",
-        "cloudMachines.configure",
-        "cloudMachines.remove",
-        "debug.sampleStacks",
-        "executor.invite.create",
-        "executor.list",
-        "executor.mint",
-        "executor.revoke",
-        "github.authStatus",
-        "github.cancelAuth",
-        "github.connect",
-        "github.getUser",
-        "github.identityProof.create",
-        "github.identityProof.delete",
-        "github.revoke",
-        "host.checkAuggie",
-        "host.checkGh",
-        "host.checkGit",
-        "host.checkNode",
-        "host.createDirectory",
-        "host.directoryStatus",
-        "host.env",
-        "host.exec",
-        "host.execStream",
-        "host.execStream.cancel",
-        "host.execStream.write",
-        "host.findApp",
-        "host.findBinary",
-        "host.invite.create",
-        "host.invite.list",
-        "host.invite.revoke",
-        "host.invite.searchAccounts",
-        "host.listDirectory",
-        "host.listInstalledEditors",
-        "host.members.list",
-        "host.members.remove",
-        "host.openInEditor",
-        "host.prepareProviderAdapters",
-        "host.providerTestPrompt",
-        "identity.authStatus",
-        "identity.cancelAuth",
-        "identity.connect",
-        "identity.getUser",
-        "identity.revoke",
-        "identity.select",
-        "invite.accept",
-        "invite.challenge",
-        "invite.inspect",
-        "invite.prove",
-        "linear.authStatus",
-        "mcp.oauth.delete",
-        "mcp.oauth.get",
-        "mcp.oauth.list",
-        "mcp.oauth.set",
-        "mcp.servers.create",
-        "mcp.servers.delete",
-        "mcp.servers.getStatus",
-        "mcp.servers.list",
-        "mcp.servers.restart",
-        "mcp.servers.update",
-        "mcp.testConnection",
-        "pairing.getInfo",
-        "plugin.install",
-        "plugin.list",
-        "plugin.toggle",
-        "plugin.uninstall",
-        "plugin.update",
-        "providers.profiles.create",
-        "providers.profiles.delete",
-        "providers.profiles.list",
-        "providers.profiles.reorder",
-        "providers.profiles.update",
-        "providers.profiles.updateDefault",
-        "remoteLinkTraffic.snapshot",
-        "remoteLinkTraffic.start",
-        "remoteLinkTraffic.stop",
-        "remoteMachines.add",
-        "remoteMachines.backendInfo",
-        "remoteMachines.claim",
-        "remoteMachines.list",
-        "remoteMachines.models",
-        "remoteMachines.refresh",
-        "remoteMachines.remove",
-        "remoteMachines.setOrder",
-        "remoteMachines.setStrategy",
-        "repo.remove",
-        "rules.update",
-        "sentry.authStatus",
-        "server.pairingInfo",
-        "server.rotateToken",
-        "settings.get",
-        "settings.list",
-        "settings.reset",
-        "settings.update",
-        "sourceControl.authStatus",
-        "sourceControl.cancelAuth",
-        "sourceControl.connect",
-        "sourceControl.getUser",
-        "sourceControl.gitlab.childGit.get",
-        "sourceControl.gitlab.childGit.set",
-        "sourceControl.identityProof.create",
-        "sourceControl.identityProof.delete",
-        "sourceControl.read.resolveKnownRepository",
-        "sourceControl.revoke",
-        "specialist.create",
-        "specialist.delete",
-        "specialist.edit",
-        "system.gitCredential",
-        "system.requestUpdate",
-        "system.shutdown",
-        "system.startupStatus",
-        "unsloth.status",
-        "unsloth.stop",
-    ];
     let universe: BTreeSet<_> = ROUTER_METHODS
         .iter()
         .chain(FASTPATH_METHODS)
@@ -2112,11 +1067,6 @@ fn member_methods_and_administrator_remainder_are_classified() {
         allowed.iter().copied().collect::<Vec<_>>(),
         super::MEMBER_METHODS
     );
-    let refused: Vec<_> = universe
-        .into_iter()
-        .filter(|m| !super::member_may_call(m))
-        .collect();
-    assert_eq!(refused, REFUSED);
     for (alias, canonical) in METHOD_ALIASES {
         assert_eq!(
             super::member_may_call(alias),
