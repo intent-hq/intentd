@@ -560,7 +560,7 @@ async fn life(instance_type: &str, region: &str, prefix: &str) {
     assert!(home.join(".intent").join("config.toml").exists());
 
     // While it runs, an exec renews activity (every 10 minutes = 1 s).
-    timeout(common::test_timeout(Duration::from_secs(30)), async {
+    timeout(step(Duration::from_secs(30)), async {
         while !fake.execs_of(&id).iter().any(|c| c.ends_with("true")) {
             keep_alive(rpc_ws).await;
             // timing-guard: poll interval for the renewal (every 10 minutes = 1 s)
@@ -721,7 +721,7 @@ async fn the_reaper_deletes_this_backends_leftover_agent37_instances() {
     };
     let mine = seed(&backend_id);
     let theirs = seed("another-backend");
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         while fake.api().instance(&mine).is_some() {
             keep_alive(rpc_ws).await;
             // timing-guard: poll interval for the reaper (every 10 minutes = 1 s)

@@ -990,7 +990,7 @@ async fn the_reaper_deletes_this_backends_leftover_northflank_machines() {
         northflank_params(&json!({ "size": "2x4", "diskGiB": 6 })),
     )
     .await;
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         loop {
             {
                 let state = fake.state();
