@@ -140,8 +140,8 @@ fn nextest_kill(config: &str) -> Duration {
 
 #[test]
 fn step_budget_stays_under_nextest_kill() {
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = crate_dir.join("../../.config/nextest.toml");
+    let root = intentd_test_support::source_lint::workspace_root();
+    let path = root.join(".config/nextest.toml");
     let config = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     for block in config.split("[[profile.default.overrides]]").skip(1) {
@@ -168,7 +168,7 @@ fn step_budget_stays_under_nextest_kill() {
 
     let scaled = concat!("test_", "timeout(");
     let helper = concat!("common::test_", "timeout(base).min(STEP_CEILING)");
-    let tests = crate_dir.join("tests");
+    let tests = root.join("crates/intentd/tests");
     let mut files = vec![tests.join("e2e_remote_launch.rs")];
     let mut dirs = vec![tests.join("e2e_remote_launch")];
     while let Some(dir) = dirs.pop() {
