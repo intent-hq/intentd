@@ -1350,11 +1350,12 @@ repositories.
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/session-import/ImportSessionTab.svelte; src/features/session-import/importable-sessions.client.ts; src/lib/components/workspace/initializer/RepoSelector.svelte; src/features/onboarding/messages/ProjectPickerMessage.svelte; messages/en.json. -->
 
 To continue a session you started in a provider's own CLI, open the
-**Codebase** row in **New workspace** and choose **Import a session**. It opens
-**Add codebase** on the **Sessions** tab. In onboarding, use the **Sessions**
-tab of the **Choose a project** step. The list loads only when that tab opens
-and shows sessions from your enabled providers whose adapters support it (such
-as Claude Code and Codex), newest first, with search and **Refresh**; a
+**Codebase** row in **New workspace** and choose **Import a session** (older
+versions show it as a **Sessions** tab of **Add codebase**). In onboarding, use
+the **Sessions** tab of the **Choose a project** step. The list loads only when
+it opens and shows sessions from your enabled providers whose adapters support
+it (such as Claude Code and Codex), newest first, with search, a provider menu
+beside the search when several providers list sessions, and **Refresh**; a
 provider that fails to list shows an error without hiding the others. Intent
 keeps each provider's list for 30 seconds, so **Refresh** shows a newer session
 only after that. With a very large session history, the list and search may
