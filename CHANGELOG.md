@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.340] - 2026-12-02
+
+### 🐛 Bug Fixes
+
+- *(hooks)* Keep a hook scheduled when its run hits daemon shutdown ([#4000](https://github.com/intent-hq/intentd/pull/4000))
+
+### 🧪 Testing
+
+- *(transport)* Derive method lists from the catalog ([#4003](https://github.com/intent-hq/intentd/pull/4003))
+- *(e2e)* Start remote test machines with a clean git environment ([#4001](https://github.com/intent-hq/intentd/pull/4001))
+- *(remote-launch)* Cap every step wait below nextest's kill ([#4002](https://github.com/intent-hq/intentd/pull/4002))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(scripts)* Run the frozen help-text goldens first when tools.rs changes ([#4006](https://github.com/intent-hq/intentd/pull/4006))
+
+
 ## [0.11.339] - 2026-12-02
 
 ### 🚀 Features
