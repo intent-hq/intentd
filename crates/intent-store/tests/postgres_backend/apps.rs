@@ -146,3 +146,35 @@ parity_test!(
         }
     }
 );
+
+// A storage write checks, inside its own write, that the app is still
+// installed: an uninstall that committed first (in this process or another)
+// leaves no row behind it. The services' storage gate orders this inside
+// one process only. (Written against the `Written` outcome, so it compiles
+// and fails without the check.)
+parity_test!(app_storage_writes_refuse_an_app_that_is_not_installed, |store| {
+    let written = AppStorageWrite::Written { used_bytes: 1 };
+    assert_ne!(
+        store.app_storage_set("gone", "k", "1", 1, 100).await.unwrap(),
+        written,
+        "never installed"
+    );
+    assert_eq!(store.app_storage_get("gone", "k").await.unwrap(), None);
+    store.put_app_record("gone", "{}", "t0").await.unwrap();
+    assert_eq!(
+        store.app_storage_set("gone", "k", "1", 1, 100).await.unwrap(),
+        written
+    );
+    assert!(store.delete_app("gone").await.unwrap());
+    assert_ne!(
+        store.app_storage_set("gone", "k", "2", 1, 100).await.unwrap(),
+        written,
+        "uninstalled"
+    );
+    assert_eq!(store.app_storage_get("gone", "k").await.unwrap(), None);
+    assert!(store
+        .app_storage_list("gone", "", None, 10)
+        .await
+        .unwrap()
+        .is_empty());
+});

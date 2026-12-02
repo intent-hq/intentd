@@ -147,7 +147,8 @@ fn result(reply: &Value) -> &Value {
     &reply["result"]
 }
 
-/// The types of the durable events of `ws`, in seq order.
+/// The types of the durable events of `ws` and of the daemon-global ones
+/// (no workspace), in seq order.
 async fn event_types(store: &Store, ws: &WorkspaceId) -> Vec<String> {
     store
         .events_after(0, -1)
@@ -155,7 +156,7 @@ async fn event_types(store: &Store, ws: &WorkspaceId) -> Vec<String> {
         .expect("read the event log")
         .into_iter()
         .map(|(event, _)| serde_json::to_value(event).unwrap())
-        .filter(|event| event["workspaceId"] == ws.as_str())
+        .filter(|event| event["workspaceId"] == ws.as_str() || event["workspaceId"] == "")
         .map(|event| event["type"].as_str().unwrap_or_default().to_owned())
         .collect()
 }
@@ -241,6 +242,12 @@ enum Effect {
     DiscussionName(String, &'static str),
     /// The discussion is deleted.
     DiscussionGone(String),
+    /// The host invite is revoked.
+    HostInviteRevoked(String),
+    /// The agent's seen marker is this message.
+    SeenMarker(AgentId, String),
+    /// The app's storage holds this value under this key (`None`: no row).
+    AppStorage(&'static str, &'static str, Option<Value>),
 }
 
 /// The fixture of each request-safe method: its setup (outside the scope),
@@ -377,6 +384,98 @@ async fn seed_invite(store: &Store, ws: &WorkspaceId) -> String {
     invite.id
 }
 
+/// An open host invite minted by the primary.
+async fn seed_host_invite(store: &Store) -> String {
+    let primary = store.get_primary_principal().await.expect("primary").id;
+    let invite = intent_core::HostInvite::new(
+        uuid::Uuid::new_v4().to_string(),
+        primary,
+        intent_core::PrincipalIdentity::github(
+            i64::try_from(uuid::Uuid::new_v4().as_u128() % 1_000_000_000).unwrap(),
+        ),
+        "invitee".into(),
+        uuid::Uuid::new_v4().simple().to_string(),
+        None,
+    )
+    .expect("a host invite");
+    store
+        .insert_host_invite(&invite)
+        .await
+        .expect("seed the host invite");
+    invite.id
+}
+
+/// The app the app storage fixtures run as, one per method.
+fn fixture_app(method: &str) -> &'static str {
+    match method {
+        "app.storage.set" => "scoped-set-app",
+        "app.storage.delete" => "scoped-delete-app",
+        other => panic!("{other} has no fixture app"),
+    }
+}
+
+/// Install `app_id` from a bundle in a workspace checkout and approve it
+/// (outside the scope), as the app library does.
+async fn seed_app(api: &Services, store: &Store, app_id: &str) {
+    let checkout = tempfile::tempdir().expect("a checkout");
+    let bundle = checkout.path().join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let manifest = json!({
+        "manifestVersion": 1,
+        "id": app_id,
+        "name": format!("App {app_id}"),
+        "version": "1.0.0",
+        "permissions": { "level": 1, "features": [] },
+    });
+    std::fs::write(bundle.join("intent-app.json"), manifest.to_string()).unwrap();
+    std::fs::write(bundle.join("index.html"), "<h1>app</h1>").unwrap();
+    let ws = WorkspaceId::new();
+    let mut row = fixtures::workspace(&ws);
+    row.worktree_path = Some(checkout.path().to_string_lossy().into_owned());
+    store.insert_workspace(&row).await.expect("seed the checkout workspace");
+    let installed = call(
+        api,
+        "app.install",
+        json!({ "workspaceId": ws, "path": "bundle", "replace": true }),
+    )
+    .await;
+    let hash = result(&installed)["app"]["bundleHash"]
+        .as_str()
+        .expect("the bundle hash")
+        .to_owned();
+    result(
+        &call(
+            api,
+            "app.approve",
+            json!({ "appId": app_id, "bundleHash": hash, "level": 1, "features": [] }),
+        )
+        .await,
+    );
+}
+
+/// Open a session of `app_id` and attach to it, as the app host does: the
+/// app principal caller (the session lives while `api` does).
+async fn app_caller(api: &Services, app_id: &str) -> Caller {
+    use intent_core::WorkspaceApi as _;
+    let opened = call(api, "app.session.open", json!({ "appId": app_id })).await;
+    let token = result(&opened)["token"]
+        .as_str()
+        .expect("the session token")
+        .to_owned();
+    let attached = with_caller(app_host(), api.app_session_attach(token))
+        .await
+        .expect("attach the session");
+    Caller::App(attached.principal)
+}
+
+/// The app host's wire caller, which attaches an app session.
+fn app_host() -> Caller {
+    Caller::Wire {
+        principal_id: PrincipalId::new(),
+        host_role: HostRole::Owner,
+    }
+}
+
 /// A guest wire caller.
 fn guest(principal: &PrincipalId) -> Caller {
     Caller::Wire {
@@ -415,10 +514,13 @@ async fn primary_human(store: &Store) -> Caller {
 }
 
 /// Who calls `method` in its fixture: a human for the discussion methods,
-/// the daemon otherwise.
-async fn fixture_caller(method: &str, store: &Store) -> Caller {
+/// the fixture app's own session for the app storage methods, the daemon
+/// otherwise.
+async fn fixture_caller(method: &str, api: &Services, store: &Store) -> Caller {
     if method.starts_with("discussion.") {
         primary_human(store).await
+    } else if method.starts_with("app.storage.") {
+        app_caller(api, fixture_app(method)).await
     } else {
         Caller::Daemon
     }
@@ -1013,6 +1115,56 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 effect: Effect::NoteContains(note, "scoped goal"),
             }
         }
+        "agent.markSeen" => {
+            let agent = seed_unseen_session(store, ws).await;
+            let last = store
+                .get_agent_messages(&agent, Some(1))
+                .await
+                .expect("read the messages")
+                .pop()
+                .expect("the last message")
+                .id;
+            Fixture {
+                params: json!({ "workspaceId": ws, "agentId": agent, "messageId": last }),
+                events: &["agent:updated"],
+                effect: Effect::SeenMarker(agent, last),
+            }
+        }
+        "host.invite.revoke" => {
+            let invite = seed_host_invite(store).await;
+            Fixture {
+                params: json!({ "inviteId": invite }),
+                events: &["host:invites-changed"],
+                effect: Effect::HostInviteRevoked(invite),
+            }
+        }
+        "app.storage.set" => {
+            seed_app(api, store, fixture_app(method)).await;
+            Fixture {
+                params: json!({ "key": "scoped", "value": { "n": 1 } }),
+                events: &[],
+                effect: Effect::AppStorage(fixture_app(method), "scoped", Some(json!({ "n": 1 }))),
+            }
+        }
+        "app.storage.delete" => {
+            let app = fixture_app(method);
+            seed_app(api, store, app).await;
+            let session = app_caller(api, app).await;
+            result(
+                &call_as(
+                    api,
+                    session,
+                    "app.storage.set",
+                    json!({ "key": "scoped", "value": 1 }),
+                )
+                .await,
+            );
+            Fixture {
+                params: json!({ "key": "scoped" }),
+                events: &[],
+                effect: Effect::AppStorage(app, "scoped", None),
+            }
+        }
         other => panic!(
             "{other} is RequestSafe but has no fixture in request_write_scope.rs: add one (setup, \
              params, events, effect) before labelling it"
@@ -1140,6 +1292,33 @@ async fn check_effect(
                 format!("discussion still there: {got:?}"),
             )
         }
+        Effect::SeenMarker(agent, message) => {
+            let session = store
+                .get_agent_session_summary(&agent)
+                .await
+                .expect("read the session");
+            let got = session.last_seen_message_id().map(str::to_owned);
+            ensure(
+                got.as_deref() == Some(message.as_str()),
+                format!("seen marker {got:?}"),
+            )
+        }
+        Effect::HostInviteRevoked(id) => {
+            let invite = store.get_host_invite(&id).await.expect("read the invite");
+            let revoked = invite
+                .as_ref()
+                .and_then(|i| i.revoked_at.as_ref())
+                .is_some();
+            ensure(revoked, format!("host invite {invite:?}"))
+        }
+        Effect::AppStorage(app, key, want) => {
+            let got = store
+                .app_storage_get(app, key)
+                .await
+                .expect("read the app storage")
+                .map(|json| serde_json::from_str::<Value>(&json).expect("a JSON value"));
+            ensure(got == want, format!("app storage {key} = {got:?}"))
+        }
         Effect::InviteRevoked(id) => {
             let invite = store
                 .get_workspace_invite(&id)
@@ -1207,7 +1386,7 @@ async fn request_safe_methods_touch_only_shared_gates() {
         );
         let before = event_types(&store, &ws).await;
 
-        let caller = fixture_caller(method, &store).await;
+        let caller = fixture_caller(method, &api, &store).await;
         let (reply, counts) = scoped_call_as(&api, caller, method, fixture.params).await;
         let method = name;
         let mut problems = Vec::new();
