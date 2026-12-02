@@ -356,6 +356,17 @@ it off; a user who turned it off keeps it off.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns default); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. Test-build behavior pending its frontend release. -->
 
+In test builds with **Collapse intermediate output**, the setting is in **Settings →
+Appearance** and the chat pane's **More** menu, and it is off by default. When on, a
+finished turn's work (tool calls, thinking, and the agent's notes between them) folds
+into one **Worked for** row above the final reply, for example **Worked for 3m 12s**.
+Click the row to show the work, and click again to fold it. Turns that are still
+running, were stopped, or end without a written reply stay expanded. Chat search opens
+the row when a match is inside it. The time comes from the daemon; turns from an older
+daemon show **Worked** with no time. Apps without the setting show every step.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/turn-fold.ts; src/lib/components/chat/TurnFoldRow.svelte; src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). Test-build behavior pending its frontend release. -->
+
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
 tool activity** to change the setting for chats on this device. It is on by default.
