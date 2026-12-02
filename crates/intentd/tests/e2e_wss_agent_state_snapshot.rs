@@ -1112,7 +1112,7 @@ async fn snapshot_prs_groups_tracked_open_prs_over_wss() {
     // The tool groups the open PRs by state; the merged PR is excluded.
     let expected_prs = json!({
         "draft": ["o/r#1"],
-        "blocked": ["o/r#2"],
+        "blocked": ["o/r#2 (conflicts)"],
         "mergeable": ["o/r#3"],
         "unknown": ["o/r#4"],
     });

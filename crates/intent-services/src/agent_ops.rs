@@ -24,6 +24,9 @@ use intent_core::{
     PROPOSAL_OUTCOME_APPLIED, PROPOSAL_OUTCOME_DISMISSED, SLIM_PAGE_BUDGET_BYTES,
 };
 use intent_sourcecontrol::RepoRef;
+
+use crate::pr_hints::{self, LocalCheckouts, PrBlockReason, PrGroup};
+use crate::pr_monitor::PrMonitorSnapshot;
 use intent_store::AgentSessionSummary;
 /// Default `agent.diagnostics` stale-responding threshold (10 minutes), matching
 /// the TS `DEFAULT_STALE_RESPONDING_AFTER_MS`.
@@ -543,10 +546,13 @@ pub(crate) struct AgentSnapshot {
 }
 
 /// The snapshot's `prs` object: tracked open PRs grouped by state, built
-/// from persisted columns only (the workspace row's discovered
-/// `pull_requests` plus each registered git root's) — no forge calls, no
+/// from persisted state only (the workspace row's discovered
+/// `pull_requests`, each registered git root's, and the workspace's active
+/// PR monitors' last checklists) plus local refs — no forge calls, no
 /// per-PR statements. Group precedence per PR: `draft` > `blocked` >
-/// `mergeable` > `unknown`; empty groups are omitted from the wire.
+/// `mergeable` > `unknown`; empty groups are omitted from the wire. A
+/// blocked label names its reasons and any label notes unpushed local
+/// commits, e.g. `o/r#1 (conflicts, 2 unpushed)` ([`pr_hints::annotate`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct AgentSnapshotPrs {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -560,86 +566,175 @@ pub(crate) struct AgentSnapshotPrs {
 }
 
 impl AgentSnapshotPrs {
-    fn is_empty(&self) -> bool {
-        self.draft.is_empty()
-            && self.blocked.is_empty()
-            && self.mergeable.is_empty()
-            && self.unknown.is_empty()
-    }
-
-    /// The group vec `pr` belongs to, or `None` when the PR is merged or
-    /// closed (excluded from the snapshot entirely).
-    fn group_for(&mut self, pr: &PullRequestInfo) -> Option<&mut Vec<String>> {
-        if matches!(
-            pr.status,
-            PullRequestStatus::Merged | PullRequestStatus::Closed
-        ) {
-            return None;
+    fn group_mut(&mut self, group: PrGroup) -> &mut Vec<String> {
+        match group {
+            PrGroup::Draft => &mut self.draft,
+            PrGroup::Blocked => &mut self.blocked,
+            PrGroup::Mergeable => &mut self.mergeable,
+            PrGroup::Unknown => &mut self.unknown,
         }
-        let state = pr.mergeable_state.as_deref();
-        if pr.is_draft == Some(true)
-            || pr.status == PullRequestStatus::Draft
-            || state == Some("draft")
-        {
-            return Some(&mut self.draft);
-        }
-        if matches!(state, Some("blocked" | "dirty" | "behind")) || pr.mergeable == Some(false) {
-            return Some(&mut self.blocked);
-        }
-        if matches!(state, Some("clean" | "unstable" | "has_hooks")) || pr.mergeable == Some(true) {
-            return Some(&mut self.mergeable);
-        }
-        Some(&mut self.unknown)
     }
 }
 
-/// Group tracked PR pools into the snapshot's `prs` object. `pools` yields
-/// `(repo, prs)` per repo; a pool with a blank (empty/whitespace) owner or
-/// name is skipped entirely — no meaningful label can be formed — matching
-/// the identity-less-root skip upstream. A merged/closed entry in ANY pool
-/// suppresses that `(repo, number)` entirely: the freshest terminal state
-/// wins over a stale open duplicate regardless of which pool carries it.
-/// Among surviving open duplicates the workspace pool (yielded first) wins
-/// the grouping. The repo half of the key is the case-insensitive
-/// [`RepoRef`] identity, so case-variant pools of one repository dedupe
-/// together. Returns `None` when no open PR survives (the field is then
-/// omitted).
-fn grouped_open_prs<'a>(
+/// The group of a saved PR from its persisted fields, or `None` when it is
+/// merged or closed (excluded from the snapshot entirely).
+fn info_group(pr: &PullRequestInfo) -> Option<PrGroup> {
+    if matches!(
+        pr.status,
+        PullRequestStatus::Merged | PullRequestStatus::Closed
+    ) {
+        return None;
+    }
+    let state = pr.mergeable_state.as_deref();
+    if pr.is_draft == Some(true) || pr.status == PullRequestStatus::Draft || state == Some("draft")
+    {
+        return Some(PrGroup::Draft);
+    }
+    if matches!(state, Some("blocked" | "dirty" | "behind")) || pr.mergeable == Some(false) {
+        return Some(PrGroup::Blocked);
+    }
+    if matches!(state, Some("clean" | "unstable" | "has_hooks")) || pr.mergeable == Some(true) {
+        return Some(PrGroup::Mergeable);
+    }
+    Some(PrGroup::Unknown)
+}
+
+/// An active monitor's PR identity and last persisted checklist.
+struct MonitoredPr {
+    repo: RepoRef,
+    number: u64,
+    snapshot: PrMonitorSnapshot,
+}
+
+/// One open PR the snapshot lists, before its label is rendered.
+#[derive(Debug)]
+struct OpenPr {
+    repo: RepoRef,
+    number: u64,
+    group: PrGroup,
+    reasons: Vec<PrBlockReason>,
+    head_ref: Option<String>,
+    head_sha: Option<String>,
+}
+
+/// Collect the open PRs of `pools` and `monitors`. `pools` yields
+/// `(repo, prs)` per repo; a pool (or monitor) with a blank (empty/
+/// whitespace) owner or name is skipped entirely — no meaningful label can
+/// be formed — matching the identity-less-root skip upstream. A merged/closed
+/// entry in ANY pool or monitor suppresses that `(repo, number)` entirely:
+/// the freshest terminal state wins over a stale open duplicate regardless
+/// of which source carries it. Among surviving open duplicates the
+/// workspace pool (yielded first) wins the ordering. An active monitor's
+/// checklist is the freshest read of its PR, so it decides the group and
+/// reasons where present; PRs only a monitor tracks follow the pools. The
+/// repo half of the key is the case-insensitive [`RepoRef`] identity, so
+/// case-variant sources of one repository dedupe together.
+fn collect_open_prs<'a>(
     pools: impl IntoIterator<Item = (RepoRef, &'a [PullRequestInfo])>,
-) -> Option<AgentSnapshotPrs> {
-    let pools: Vec<(RepoRef, &[PullRequestInfo])> = pools
-        .into_iter()
-        .filter(|(repo, _)| !repo.owner.trim().is_empty() && !repo.name.trim().is_empty())
-        .collect();
+    monitors: &[MonitoredPr],
+) -> Vec<OpenPr> {
+    let named = |repo: &RepoRef| !repo.owner.trim().is_empty() && !repo.name.trim().is_empty();
+    let pools: Vec<(RepoRef, &[PullRequestInfo])> =
+        pools.into_iter().filter(|(repo, _)| named(repo)).collect();
+    let monitors: Vec<&MonitoredPr> = monitors.iter().filter(|m| named(&m.repo)).collect();
+    let monitor_for = |repo: &RepoRef, number: u64| {
+        monitors
+            .iter()
+            .find(|m| m.number == number && m.repo == *repo)
+            .map(|m| &m.snapshot)
+    };
     // Seed the seen-set with every merged/closed key so a terminal state in
-    // any pool suppresses stale open duplicates of the same PR.
+    // any source suppresses stale open duplicates of the same PR.
     let mut seen: HashSet<(RepoRef, u64)> = HashSet::new();
     for (repo, prs) in &pools {
         for pr in *prs {
-            if matches!(
-                pr.status,
-                PullRequestStatus::Merged | PullRequestStatus::Closed
-            ) {
+            if info_group(pr).is_none() {
                 seen.insert((repo.clone(), pr.number));
             }
         }
     }
-    let mut groups = AgentSnapshotPrs::default();
+    for m in &monitors {
+        if pr_hints::monitor_group(&m.snapshot).is_none() {
+            seen.insert((m.repo.clone(), m.number));
+        }
+    }
+    let mut out = Vec::new();
     for (repo, prs) in &pools {
         for pr in *prs {
             if !seen.insert((repo.clone(), pr.number)) {
                 continue;
             }
-            if let Some(group) = groups.group_for(pr) {
-                group.push(crate::harness::latest().pr_monitor_label(
-                    &repo.owner,
-                    &repo.name,
-                    pr.number.cast_signed(),
-                ));
-            }
+            let monitored = monitor_for(repo, pr.number);
+            let (group, reasons) = match monitored {
+                Some(s) => (
+                    pr_hints::monitor_group(s),
+                    pr_hints::monitor_block_reasons(s),
+                ),
+                None => (info_group(pr), pr_hints::info_block_reasons(pr)),
+            };
+            let Some(group) = group else { continue };
+            out.push(OpenPr {
+                repo: repo.clone(),
+                number: pr.number,
+                group,
+                reasons,
+                head_ref: pr
+                    .head_ref
+                    .clone()
+                    .or_else(|| monitored.and_then(|s| s.head_ref.clone())),
+                head_sha: monitored
+                    .and_then(|s| s.head_sha.clone())
+                    .or_else(|| pr.head_sha.clone()),
+            });
         }
     }
-    (!groups.is_empty()).then_some(groups)
+    for m in &monitors {
+        if !seen.insert((m.repo.clone(), m.number)) {
+            continue;
+        }
+        let Some(group) = pr_hints::monitor_group(&m.snapshot) else {
+            continue;
+        };
+        out.push(OpenPr {
+            repo: m.repo.clone(),
+            number: m.number,
+            group,
+            reasons: pr_hints::monitor_block_reasons(&m.snapshot),
+            head_ref: m.snapshot.head_ref.clone(),
+            head_sha: m.snapshot.head_sha.clone(),
+        });
+    }
+    out
+}
+
+/// Render `prs` into the snapshot's groups: block reasons on blocked labels
+/// only, and the local-branch lead from `checkouts` on any label. Blocking
+/// when `checkouts` holds a checkout of a listed PR's repository (local Git
+/// reads). Returns `None` when no open PR survives (the field is then
+/// omitted).
+fn render_open_prs(prs: Vec<OpenPr>, checkouts: &LocalCheckouts) -> Option<AgentSnapshotPrs> {
+    let mut groups = AgentSnapshotPrs::default();
+    let empty = prs.is_empty();
+    for pr in prs {
+        let lead = match (&pr.head_ref, &pr.head_sha) {
+            (Some(branch), Some(sha)) => checkouts.lead(&pr.repo, branch, sha),
+            _ => None,
+        };
+        let reasons: &[PrBlockReason] = if pr.group == PrGroup::Blocked {
+            &pr.reasons
+        } else {
+            &[]
+        };
+        let label = crate::harness::latest().pr_monitor_label(
+            &pr.repo.owner,
+            &pr.repo.name,
+            pr.number.cast_signed(),
+        );
+        groups
+            .group_mut(pr.group)
+            .push(pr_hints::annotate(label, reasons, lead));
+    }
+    (!empty).then_some(groups)
 }
 
 // serde's `skip_serializing_if` requires a `fn(&T) -> bool` signature.
@@ -17022,14 +17117,17 @@ impl Services {
     }
 
     /// The snapshot's `prs` field: the workspace's tracked open PRs grouped
-    /// by state (see [`AgentSnapshotPrs`]), read from persisted columns only
+    /// by state (see [`AgentSnapshotPrs`]), read from persisted state only
     /// — the workspace row's `pull_requests` under its
-    /// `repository_owner`/`repository_name`, plus each registered git root's
+    /// `repository_owner`/`repository_name`, each registered git root's
     /// `pull_requests` under its `repo_owner`/`repo_name` (a pool whose repo
-    /// identity is missing or blank is skipped: no label can be formed). No
-    /// forge calls and
-    /// no per-PR statements (RPC cost contract); best-effort — a store
-    /// failure reads as `None` so a snapshot build never fails on it.
+    /// identity is missing or blank is skipped: no label can be formed), and
+    /// the workspace's ACTIVE PR monitors' last checklists (one indexed
+    /// statement) — plus local refs of the worktree, registered roots and
+    /// their submodules for the unpushed-commit hint. No forge calls, no fetch and no per-PR
+    /// statements (RPC cost contract); best-effort — a store failure skips
+    /// that source and an unreadable checkout gives no hint, so a snapshot
+    /// build never fails on it.
     async fn tracked_open_prs_grouped(
         &self,
         workspace_id: &WorkspaceId,
@@ -17056,6 +17154,32 @@ impl Services {
                 Vec::new()
             }
         };
+        let monitors = match self
+            .store
+            .list_active_pr_monitors_by_workspace(workspace_id)
+            .await
+        {
+            Ok(monitors) => monitors,
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %workspace_id.0,
+                    error = %e,
+                    "pr-monitor lookup failed; snapshot prs skips monitor checklists"
+                );
+                Vec::new()
+            }
+        };
+        let monitors: Vec<MonitoredPr> = monitors
+            .iter()
+            .filter_map(|m| {
+                let snapshot = serde_json::from_str(m.last_snapshot.as_deref()?).ok()?;
+                Some(MonitoredPr {
+                    repo: m.repo(),
+                    number: u64::try_from(m.pr_number).ok()?,
+                    snapshot,
+                })
+            })
+            .collect();
         let mut pools: Vec<(RepoRef, &[PullRequestInfo])> = Vec::new();
         if let Some(ws) = &workspace {
             if let (Some(repo), Some(prs)) = (ws.repo(), ws.pull_requests.as_deref()) {
@@ -17067,7 +17191,27 @@ impl Services {
                 pools.push((repo, prs));
             }
         }
-        grouped_open_prs(pools)
+        let prs = collect_open_prs(pools, &monitors);
+        if prs.is_empty() {
+            return None;
+        }
+        let mut checkouts = LocalCheckouts::new(workspace.as_ref(), &roots);
+        if checkouts.is_empty() {
+            return render_open_prs(prs, &checkouts);
+        }
+        tokio::task::spawn_blocking(move || {
+            checkouts.add_submodules_for(
+                prs.iter()
+                    .filter(|pr| pr.head_ref.is_some() && pr.head_sha.is_some())
+                    .map(|pr| &pr.repo),
+            );
+            render_open_prs(prs, &checkouts)
+        })
+        .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "snapshot prs render failed");
+                None
+            })
     }
 
     /// `ws.agent.snapshot()` (MCP-only, PROTOCOL §7.1): the caller's own

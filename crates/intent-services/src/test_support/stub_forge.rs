@@ -68,6 +68,9 @@ pub struct StubForge {
     /// token without push access), exercising the `pr_state` decision
     /// regression (intent-hq/monorepo#1524).
     pub blocked_pr: bool,
+    /// When set, `get_pr` reports this head SHA instead of `deadbeef`, so
+    /// a test can point the PR head at a real local commit.
+    pub head_sha: Option<String>,
     /// When true, `list_reviews` returns no reviews at all.
     pub no_reviews: bool,
     /// The forge's authoritative `reviewDecision` (`None` mirrors an
@@ -539,6 +542,9 @@ impl SourceControl for StubForge {
         if self.blocked_pr {
             pr.mergeable = Some(false);
             pr.mergeable_state = Some("blocked".into());
+        }
+        if let Some(sha) = &self.head_sha {
+            pr.head_sha = Some(sha.clone());
         }
         Ok(pr)
     }

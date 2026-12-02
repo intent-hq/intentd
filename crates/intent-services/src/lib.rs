@@ -287,6 +287,7 @@ mod one_shot_acp;
 pub mod pagination;
 pub mod pi_cli;
 mod pr_discovery;
+mod pr_hints;
 mod pr_monitor;
 mod pr_ops;
 pub mod presence;
@@ -34476,7 +34477,7 @@ impl WorkspaceApi for Services {
         let this = self.clone();
         self.execution_call(async move {
             self.require_member(&workspace_id).await?;
-            load_ws_for_pr(&store, &workspace_id).await?;
+            let workspace = load_ws_for_pr(&store, &workspace_id).await?;
             // Explicit GitHub addressing keeps its existing path. Implicit
             // reads first resolve the actual original local repository.
             let repo_ref = match repo {
@@ -34614,6 +34615,31 @@ impl WorkspaceApi for Services {
             // resolution state was unreadable.
             if let Some(count) = unresolved_thread_count {
                 snapshot["comments"]["unresolvedThreadCount"] = serde_json::json!(count);
+            }
+            // Presence-detected: the PR head branch in a workspace checkout
+            // of this repository holds commits the PR head lacks — a fix
+            // committed but not pushed (`localDiverged` after a local rebase).
+            // Local refs only, no fetch; unknown reads as absent.
+            if let (Some(head_sha), "open" | "draft") = (pr.head_sha.clone(), state) {
+                let roots = store
+                    .list_workspace_git_roots(&workspace_id)
+                    .await
+                    .unwrap_or_default();
+                let mut checkouts = pr_hints::LocalCheckouts::new(Some(&workspace), &roots);
+                let branch = pr.source_branch.clone();
+                let lead = tokio::task::spawn_blocking(move || {
+                    checkouts.add_submodules_for([&repo_ref]);
+                    checkouts.lead(&repo_ref, &branch, &head_sha)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(lead) = lead {
+                    snapshot["localAhead"] = serde_json::json!(lead.ahead);
+                    if lead.diverged {
+                        snapshot["localDiverged"] = serde_json::json!(true);
+                    }
+                }
             }
             // Presence-detected: while the daemon's global forge rate-limit
             // pause is active, the PR monitors' checklists are not being
