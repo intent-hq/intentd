@@ -37,8 +37,8 @@ pub(crate) type HandoffResult = AcpResult<PromptOutcome>;
 pub(crate) const STEER_DELIVERY: &str = "steer";
 
 /// A request to split the running turn's assistant row at a steer. The turn
-/// answers once the output so far is persisted (or nothing needed it).
-pub(crate) type SplitRequest = oneshot::Sender<()>;
+/// answers whether it split, once the output so far is persisted.
+pub(crate) type SplitRequest = oneshot::Sender<bool>;
 
 /// How long a steer waits for the running turn to persist its output so far.
 /// The turn loop serves the request between `session/update`s, so this is a
@@ -221,7 +221,7 @@ impl AgentSteer {
 
     /// Ask the open prompt turn to persist its output so far. `None` when no
     /// prompt turn takes splits.
-    pub(crate) fn request_split(&self, agent_id: &AgentId) -> Option<oneshot::Receiver<()>> {
+    pub(crate) fn request_split(&self, agent_id: &AgentId) -> Option<oneshot::Receiver<bool>> {
         let splits = self.splits.lock().unwrap();
         let (_, tx) = splits.get(agent_id)?;
         let (reply, done) = oneshot::channel();
@@ -365,8 +365,14 @@ impl crate::Services {
         let Some(done) = self.agent_steer.request_split(agent_id) else {
             return;
         };
-        if tokio::time::timeout(SPLIT_WAIT, done).await.is_err() {
-            tracing::warn!(agent = %agent_id, "steer: the running turn did not split in time; the steered row follows the whole reply");
+        match tokio::time::timeout(SPLIT_WAIT, done).await {
+            Ok(Ok(true)) => {}
+            Ok(_) => {
+                tracing::debug!(agent = %agent_id, "steer: the running turn did not split; the steered row precedes its reply");
+            }
+            Err(_) => {
+                tracing::warn!(agent = %agent_id, "steer: the running turn did not split in time; the steered row precedes its reply");
+            }
         }
     }
 
@@ -442,8 +448,8 @@ mod tests {
         let turn = reg.begin_prompt_turn(&agent(), Some("t1"));
         let mut rx = reg.accept_splits(&turn);
         let done = reg.request_split(&agent()).expect("open turn takes splits");
-        rx.recv().await.expect("request").send(()).unwrap();
-        done.await.expect("answered");
+        rx.recv().await.expect("request").send(true).unwrap();
+        assert!(done.await.expect("answered"));
         drop(turn);
         assert!(reg.request_split(&agent()).is_none());
     }

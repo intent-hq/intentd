@@ -12839,3 +12839,16 @@ fn steer_split_refuses_to_move_a_staged_block() {
     assert_eq!(transcript.message_id, "before");
     assert_eq!(transcript.blocks.len(), 2);
 }
+
+/// Finding the split point changes nothing but the pending text, so a row
+/// that fails to store leaves the turn whole.
+#[test]
+fn steer_split_point_keeps_the_turn_whole_until_applied() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Output before the steer.", false);
+    assert_eq!(transcript.split_point(), Some(1));
+    assert_eq!(transcript.message_id, "before");
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["id"], "before:0");
+}

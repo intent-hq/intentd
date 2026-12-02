@@ -1097,14 +1097,14 @@ impl Transcript {
         self.blocks
     }
 
-    /// Close the assistant row at a steer (PROTOCOL §5.5 "Steering a running
-    /// turn"): return the current message id with the blocks to persist under
-    /// it, and continue the turn under `next_id`. A tool call that is still
-    /// running moves to the new row, with every block after the first such
-    /// call, re-stamped `{next_id}:{index}`, so its later updates patch the
-    /// new row. `None`, with nothing changed, when a block that would move was
-    /// staged mid-turn (its body is stored under the old id).
-    fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
+    /// Where a steer may close the assistant row (PROTOCOL §5.5 "Steering a
+    /// running turn"): the blocks before the index stay in the current row,
+    /// the rest move to the next. A tool call that is still running moves to
+    /// the next row with every block after the first such call, so its later
+    /// updates patch that row. `None` when a block that would move was staged
+    /// mid-turn (its body is stored under the current id). Flushes pending
+    /// text so it belongs to the current row.
+    fn split_point(&mut self) -> Option<usize> {
         self.flush_text();
         let first_open = self
             .open_tool_calls
@@ -1115,8 +1115,15 @@ impl Transcript {
         if self.prestaged.range(first_open..).next().is_some() {
             return None;
         }
+        Some(first_open)
+    }
+
+    /// Continue the turn under `next_id` from [`split_point`](Self::split_point)
+    /// `at`: drop the blocks before it (the caller persisted them under the
+    /// returned old id) and re-stamp the moved ones `{next_id}:{index}`.
+    fn split_off_at(&mut self, at: usize, next_id: String) -> (String, Vec<Value>) {
         self.prestaged.clear();
-        let moved = self.blocks.split_off(first_open);
+        let moved = self.blocks.split_off(at);
         let kept = std::mem::take(&mut self.blocks);
         let old_id = std::mem::replace(&mut self.message_id, next_id);
         for index in [
@@ -1124,9 +1131,9 @@ impl Transcript {
             &mut self.tool_result_index,
             &mut self.proposal_index,
         ] {
-            index.retain(|_, i| *i >= first_open);
+            index.retain(|_, i| *i >= at);
             for i in index.values_mut() {
-                *i -= first_open;
+                *i -= at;
             }
         }
         for mut block in moved {
@@ -1136,7 +1143,14 @@ impl Transcript {
             }
             self.blocks.push(block);
         }
-        Some((old_id, kept))
+        (old_id, kept)
+    }
+
+    /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
+    #[cfg(test)]
+    fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
+        let at = self.split_point()?;
+        Some(self.split_off_at(at, next_id))
     }
 
     /// A non-consuming snapshot of the coalesced blocks AS THEY STAND mid-turn
@@ -4450,15 +4464,16 @@ impl Services {
                                     .route_notification(&note, agent_id, workspace_id, &mut transcript)
                                     .await;
                             }
-                            self.split_steered_segment(
-                                agent_id,
-                                workspace_id,
-                                turn_id,
-                                &mut transcript,
-                                &mut segment_started_at,
-                            )
-                            .await;
-                            let _ = reply.send(());
+                            let split = self
+                                .split_steered_segment(
+                                    agent_id,
+                                    workspace_id,
+                                    turn_id,
+                                    &mut transcript,
+                                    &mut segment_started_at,
+                                )
+                                .await;
+                            let _ = reply.send(split);
                         }
                         () = tokio::time::sleep(stall_check) => {
                             let silent_ms = activity.idle_ms();
@@ -6874,9 +6889,9 @@ impl Services {
     /// "Steering a running turn"): persist the output so far under the
     /// current message id, then continue the turn under a new id. The
     /// steered user row is persisted after this returns, so it sits between
-    /// the two rows in every read. Leaves the turn whole when an interrupt
-    /// flush already owns the live slot, or when
-    /// [`Transcript::split_off`] refuses.
+    /// the two rows in every read. Returns whether the turn split; it stays
+    /// whole (nothing lost) when an interrupt flush already owns the live
+    /// slot, a staged block would move, or the row cannot be stored.
     async fn split_steered_segment(
         &self,
         agent_id: &AgentId,
@@ -6884,20 +6899,48 @@ impl Services {
         turn_id: Option<&str>,
         transcript: &mut Transcript,
         segment_started_at: &mut String,
-    ) {
-        let next_id = Uuid::now_v7().to_string();
+    ) -> bool {
+        let pinned = self.live_turns.lock().map_or(true, |slots| {
+            slots.get(agent_id).is_some_and(|slot| slot.flush_pending)
+        });
+        if pinned {
+            return false;
+        }
+        let Some(at) = transcript.split_point() else {
+            tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
+            return false;
+        };
         let split_at = now_iso();
-        let split = {
-            let Ok(mut slots) = self.live_turns.lock() else {
-                return;
-            };
-            if slots.get(agent_id).is_some_and(|slot| slot.flush_pending) {
-                return;
+        let message_id = transcript.message_id.clone();
+        // Persist a copy first: the turn changes only once the row is
+        // stored, so a failed write loses nothing and keeps the turn whole.
+        let blocks = transcript.blocks[..at].to_vec();
+        let message = if blocks.is_empty() {
+            None
+        } else {
+            let metadata = turn_timing_metadata(segment_started_at, &split_at);
+            match self
+                .store
+                .append_agent_message_prestaged(
+                    agent_id,
+                    &message_id,
+                    "assistant",
+                    &Value::Array(blocks.clone()),
+                    Some(&metadata),
+                    &split_at,
+                )
+                .await
+            {
+                Ok(message) => Some(message),
+                Err(e) => {
+                    tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer; the turn keeps one assistant row");
+                    return false;
+                }
             }
-            let Some(split) = transcript.split_off(next_id.clone()) else {
-                tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
-                return;
-            };
+        };
+        let next_id = Uuid::now_v7().to_string();
+        transcript.split_off_at(at, next_id.clone());
+        if let Ok(mut slots) = self.live_turns.lock() {
             if let Some(slot) = slots.get_mut(agent_id) {
                 slot.message_id.clone_from(&next_id);
                 slot.blocks = transcript.snapshot_blocks();
@@ -6905,59 +6948,31 @@ impl Services {
                 slot.started_at.clone_from(&split_at);
                 slot.last_activity_at = now_iso();
             }
-            split
-        };
-        trace_stream_correlation_mapping(&next_id, turn_id);
-        let started_at = std::mem::replace(segment_started_at, split_at.clone());
-        let (message_id, blocks) = split;
-        if blocks.is_empty() {
-            return;
         }
-        let questions = crate::agent_ops::question_block_count_in(&blocks) > 0;
-        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
-        let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
-        let metadata = turn_timing_metadata(&started_at, &split_at);
-        let message = match self
-            .store
-            .append_agent_message_prestaged(
-                agent_id,
-                &message_id,
-                "assistant",
-                &Value::Array(blocks),
-                Some(&metadata),
-                &split_at,
-            )
-            .await
-        {
-            Ok(message) => message,
-            Err(e) => {
-                tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer");
-                if let Err(del) = self
-                    .store
-                    .delete_prestaged_agent_message_payloads(&message_id)
-                    .await
-                {
-                    tracing::warn!(agent = %agent_id, message_id = %message_id, error = %del, "failed to reap prestaged payloads after a steer split");
-                }
-                return;
-            }
+        trace_stream_correlation_mapping(&next_id, turn_id);
+        *segment_started_at = split_at;
+        let Some(message) = message else {
+            return true;
         };
         self.invalidate_agent_list_cache(workspace_id);
         self.publish_agent_message_events(workspace_id, agent_id, &message, turn_id)
             .await;
-        if questions
+        if crate::agent_ops::question_block_count_in(&blocks) > 0
             && self
                 .record_pending_questions_marker(workspace_id, agent_id, &message_id)
                 .await
         {
             self.maybe_emit_display_status_changed(workspace_id).await;
         }
+        let secret_request_ids = crate::secret_requests::secret_request_ids_in(&blocks);
         self.surface_secret_requests(workspace_id, agent_id, &secret_request_ids)
             .await;
+        let proposal_ids = crate::tool_block::proposal_ids_in(&blocks);
         if !proposal_ids.is_empty() {
             self.record_pending_proposals(workspace_id, agent_id, &message_id, &proposal_ids)
                 .await;
         }
+        true
     }
 
     /// Mid-turn heavy-payload prestage (0109, intent-hq/intent#3884 part 2):
