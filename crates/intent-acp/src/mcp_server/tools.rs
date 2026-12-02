@@ -435,7 +435,7 @@ Examples (the final one shows the N+1 pattern: list items first, then batch-read
 /// Chief-workspace variant of [`WORKSPACE_API_DESCRIPTION`]: includes the
 /// full `ws.app.*` surface, including Assistant chat and MCP configuration.
 /// Reference wording from `workspace-js-api-tool.ts` lines 58–78. Frozen
-/// like it: see "Frozen text" there.
+/// like [`WORKSPACE_API_DESCRIPTION`]: see "Frozen text" on it.
 pub(crate) const WORKSPACE_API_DESCRIPTION_CHIEF: &str = r###"Execute JavaScript against the workspace API. Your code runs as an async function — use `return` to send results back.
 
 Rules:
