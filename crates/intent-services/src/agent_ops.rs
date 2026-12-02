@@ -17208,10 +17208,10 @@ impl Services {
             render_open_prs(prs, &checkouts)
         })
         .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "snapshot prs render failed");
-                None
-            })
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "snapshot prs render failed");
+            None
+        })
     }
 
     /// `ws.agent.snapshot()` (MCP-only, PROTOCOL §7.1): the caller's own

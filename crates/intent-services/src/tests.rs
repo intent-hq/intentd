@@ -18892,12 +18892,15 @@ pub(crate) mod pr {
             git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
         let tree_id = repo.index().unwrap().write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
-        let pushed = repo.commit(None, &sig, &sig, "feature", &tree, &[]).unwrap();
+        let pushed = repo
+            .commit(None, &sig, &sig, "feature", &tree, &[])
+            .unwrap();
         let parent = repo.find_commit(pushed).unwrap();
         let fix = repo
             .commit(None, &sig, &sig, "fix", &tree, &[&parent])
             .unwrap();
-        repo.reference("refs/heads/feature", fix, true, "fix").unwrap();
+        repo.reference("refs/heads/feature", fix, true, "fix")
+            .unwrap();
         pushed
     }
 

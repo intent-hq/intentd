@@ -58,7 +58,9 @@ pub(crate) fn monitor_block_reasons(s: &PrMonitorSnapshot) -> Vec<PrBlockReason>
     if s.has_conflicts_known() || merge_state == Some("DIRTY") {
         out.push(PrBlockReason::Conflicts);
     }
-    if r.is_behind || s.branch_update_required_known() == Some(true) || merge_state == Some("BEHIND")
+    if r.is_behind
+        || s.branch_update_required_known() == Some(true)
+        || merge_state == Some("BEHIND")
     {
         out.push(PrBlockReason::Behind);
     }

@@ -47871,11 +47871,20 @@ async fn agent_snapshot_prs_name_block_reasons_from_monitors() {
 
 /// Write `msg` as a commit on `refname` with a fixed signature, so the same
 /// history replays to the same SHAs in another repository.
-fn fixed_commit(repo: &git2::Repository, refname: &str, parents: &[git2::Oid], msg: &str) -> git2::Oid {
-    let sig = git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+fn fixed_commit(
+    repo: &git2::Repository,
+    refname: &str,
+    parents: &[git2::Oid],
+    msg: &str,
+) -> git2::Oid {
+    let sig =
+        git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
     let tree_id = repo.index().unwrap().write_tree().unwrap();
     let tree = repo.find_tree(tree_id).unwrap();
-    let parents: Vec<_> = parents.iter().map(|p| repo.find_commit(*p).unwrap()).collect();
+    let parents: Vec<_> = parents
+        .iter()
+        .map(|p| repo.find_commit(*p).unwrap())
+        .collect();
     let refs: Vec<_> = parents.iter().collect();
     let oid = repo.commit(None, &sig, &sig, msg, &tree, &refs).unwrap();
     repo.reference(refname, oid, true, msg).unwrap();
@@ -47943,7 +47952,8 @@ async fn agent_snapshot_prs_flag_unpushed_local_commits() {
     );
 
     // Pushed: the local branch now equals the PR head.
-    repo.reference("refs/heads/feat", pushed, true, "reset").unwrap();
+    repo.reference("refs/heads/feat", pushed, true, "reset")
+        .unwrap();
     let v = svc
         .agent_snapshot_op(ws.clone(), agent.clone())
         .await

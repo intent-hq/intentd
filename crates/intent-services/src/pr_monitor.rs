@@ -10311,7 +10311,10 @@ mod tests {
         ("/statusChecks", "frozen legacy evidence, internal"),
         ("/requiredCheckNames", "internal required-flag evidence"),
         ("/observedAt", "freshness anchor; never diffed"),
-        ("/headRef", "branch name for the local-branch hint; never diffed"),
+        (
+            "/headRef",
+            "branch name for the local-branch hint; never diffed",
+        ),
         (
             "/prUpdatedAt",
             "forge recency for pool ordering; never diffed",

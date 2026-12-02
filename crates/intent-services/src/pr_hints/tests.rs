@@ -293,7 +293,11 @@ fn equal_behind_absent_or_unknown_heads_give_no_hint() {
 fn a_path_that_is_not_a_repository_gives_no_hint() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
-        local_branch_lead(dir.path(), "feat", "0123456789abcdef0123456789abcdef01234567"),
+        local_branch_lead(
+            dir.path(),
+            "feat",
+            "0123456789abcdef0123456789abcdef01234567"
+        ),
         None
     );
     assert_eq!(
@@ -384,7 +388,11 @@ fn an_uninitialized_submodule_or_missing_parent_is_skipped() {
     ]);
     checkouts.add_submodules_for([&sub_repo]);
     assert_eq!(
-        checkouts.lead(&sub_repo, "feat", "0123456789abcdef0123456789abcdef01234567"),
+        checkouts.lead(
+            &sub_repo,
+            "feat",
+            "0123456789abcdef0123456789abcdef01234567"
+        ),
         None
     );
 }
