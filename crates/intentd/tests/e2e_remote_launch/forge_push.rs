@@ -20,7 +20,7 @@ const ROTATED: &str = "ghp_forgeE2eRotated3Kx8Vb5Nm1";
 /// the agent's checkout (that of the empty string without a helper). The
 /// host's own git configuration is left out, so only the agent's
 /// environment can supply a helper.
-const CREDENTIAL_DIGEST: &str = "printf 'protocol=https\\nhost=github.com\\n\\n' | env -u XDG_CONFIG_HOME HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 git credential fill 2>/dev/null | sed -n 's/^password=//p' | tr -d '\\n' | sha256sum | cut -c1-64";
+pub(super) const CREDENTIAL_DIGEST: &str = "printf 'protocol=https\\nhost=github.com\\n\\n' | env -u XDG_CONFIG_HOME HOME=/nonexistent GIT_CONFIG_NOSYSTEM=1 git credential fill 2>/dev/null | sed -n 's/^password=//p' | tr -d '\\n' | sha256sum | cut -c1-64";
 
 /// Run `command` in the agent's environment; its `{ code, out }`.
 pub(super) async fn sh(
@@ -84,9 +84,8 @@ async fn a_top_level_remote_agent_pushes_the_workspace_branch_and_its_sub_agent_
     .await;
     let node_dir = scratch.path().join("node");
     std::fs::create_dir_all(&node_dir).unwrap();
-    // The machine's own git configuration has a `store` helper (and none
-    // from the test's environment): the agents' git must never hand it the
-    // backend's token.
+    // The machine's own git configuration has a `store` helper: the agents'
+    // git must never hand it the backend's token.
     let store = format!(
         "'credential.helper=store --file={}'",
         node_dir.join("git-credentials").display()
