@@ -1734,8 +1734,9 @@ fn help_lists_machines_and_cloud_entries_in_the_saved_order() {
     );
 }
 
-/// Harness 3.16: the prompt text and `ws.help("agent")` point agents at
-/// each machine's load for placing parallel sub-agents, and the lookup's
+/// Harness 3.16: the prompt text says the backend places agents by the
+/// user's machine strategy, `ws.help("agent")` still shows each machine's
+/// load, and the lookup's
 /// line documents `load` and `local`. The identity list is unchanged and
 /// the text still carries no live facts.
 #[test]
@@ -1755,7 +1756,7 @@ fn load_aware_help_points_at_each_machines_load() {
     assert_eq!(
         text,
         "Remote placement (experimental): machines exposed to this backend:\n\
-         Listed in the user's order of preference. Use the first that can run what you need; pick a later one if the task needs it (platform, model) or it has more free slots.\n\
+         Listed in the user's order of preference. You need not pick one: the backend places agents by the user's machine strategy.\n\
          1. \"Mac mini\" (nodeId `d-mac`, macos/aarch64)\n\
          Before you choose a machine, provider or model for a remote agent, confirm it with `ws.agent.machineModels(nodeId?, { provider?, model? }?)`: each machine's state, sign-in status, full model list and load. How to place one: `ws.help(\"agent\")`.\n\
          On a remote machine, run anything over 30 s with `ws.script.start`; shell background jobs never wake you."
