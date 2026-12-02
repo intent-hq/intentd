@@ -58,10 +58,14 @@ pub(crate) fn monitor_block_reasons(s: &PrMonitorSnapshot) -> Vec<PrBlockReason>
     if s.has_conflicts_known() || merge_state == Some("DIRTY") {
         out.push(PrBlockReason::Conflicts);
     }
-    if r.is_behind
-        || s.branch_update_required_known() == Some(true)
-        || merge_state == Some("BEHIND")
-    {
+    // The forge reports no update verdict under BLOCKED, so a carried one
+    // stands only while mergeability is recomputing.
+    let update_required = if s.merge_recomputing() {
+        s.branch_update_required_known()
+    } else {
+        r.branch_update_required
+    };
+    if r.is_behind || update_required == Some(true) || merge_state == Some("BEHIND") {
         out.push(PrBlockReason::Behind);
     }
     if !r.checks.failing_required.is_empty() {
@@ -156,7 +160,8 @@ pub(crate) fn annotate(
 }
 
 /// How the local `branch` in the repository at `path` relates to the PR
-/// head `head_sha`: `Some` only when the branch has commits the head lacks.
+/// head `head_sha`: `Some` only when the branch has commits the head lacks
+/// and its remote-tracking ref does not already contain them.
 /// Local refs and objects only — no fetch. Every unknown reads as no hint:
 /// no repository, no such branch, a malformed SHA or branch name, or a head
 /// commit that is not in the local object store.
@@ -174,7 +179,7 @@ pub(crate) fn local_branch_lead(
         .find_reference(&format!("refs/heads/{branch}"))
         .ok()?
         .target()?;
-    if local == head {
+    if local == head || pushed(&repo, branch, local) {
         return None;
     }
     repo.find_commit(head).ok()?;
@@ -183,6 +188,26 @@ pub(crate) fn local_branch_lead(
         ahead: u64::try_from(ahead).unwrap_or(u64::MAX),
         diverged: behind > 0,
     })
+}
+
+/// Whether the remote-tracking ref of `branch` (its configured upstream, or
+/// `origin/<branch>`) already contains the local tip `local`: the saved PR
+/// head lags a push until the next forge read, so this keeps a just-pushed
+/// branch from reading as unpushed.
+fn pushed(repo: &git2::Repository, branch: &str, local: git2::Oid) -> bool {
+    let upstream = repo
+        .find_branch(branch, git2::BranchType::Local)
+        .ok()
+        .and_then(|b| b.upstream().ok())
+        .and_then(|u| u.get().target());
+    let origin = repo
+        .find_reference(&format!("refs/remotes/origin/{branch}"))
+        .ok()
+        .and_then(|r| r.target());
+    upstream
+        .into_iter()
+        .chain(origin)
+        .any(|remote| remote == local || repo.graph_descendant_of(remote, local).unwrap_or(false))
 }
 
 /// The workspace's local checkouts by repository: its worktree under the

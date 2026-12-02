@@ -69,6 +69,22 @@ fn required_update_reads_behind() {
 }
 
 #[test]
+fn a_remembered_update_requirement_reads_behind_only_while_recomputing() {
+    // Updated, then blocked by reviews: the forge reports no update verdict
+    // under BLOCKED, and the carried `Some(true)` is stale.
+    let mut s = ready();
+    s.requirements.merge_state_status = Some("BLOCKED".into());
+    s.requirements.branch_update_required = None;
+    s.branch_update_required_last_known = Some(true);
+    assert!(labels(&s).is_empty());
+    // While GitHub recomputes, the last known verdict still stands.
+    s.requirements.mergeable = None;
+    s.requirements.merge_state_status = Some("UNKNOWN".into());
+    s.merge_state_status_last_known = None;
+    assert_eq!(labels(&s), ["behind"]);
+}
+
+#[test]
 fn failing_and_pending_required_checks_are_named_apart() {
     let mut s = ready();
     s.requirements.checks.failing_required = vec!["lint".into()];
@@ -247,6 +263,42 @@ fn local_branch_ahead_of_pr_head_reports_unpushed_commits() {
         Some(LocalBranchLead {
             ahead: 2,
             diverged: false
+        })
+    );
+}
+
+#[test]
+fn a_branch_its_remote_tracking_ref_already_contains_is_pushed() {
+    // Just pushed: the saved PR head still names the old tip, but the
+    // remote-tracking ref has the new one.
+    let (dir, repo) = repo();
+    let old_head = commit(&repo, "refs/heads/feat", &[], "base");
+    let fix = commit(&repo, "refs/heads/feat", &[old_head], "fix");
+    repo.reference("refs/remotes/origin/feat", fix, true, "push")
+        .unwrap();
+    assert_eq!(lead(dir.path(), "feat", old_head), None);
+    // A newer local commit on top of the pushed one is unpushed again.
+    commit(&repo, "refs/heads/feat", &[fix], "fix 2");
+    assert_eq!(
+        lead(dir.path(), "feat", old_head),
+        Some(LocalBranchLead {
+            ahead: 2,
+            diverged: false
+        })
+    );
+    // A rebase not yet force-pushed still reads diverged.
+    let (dir, repo) = repo();
+    let base = commit(&repo, "refs/heads/main", &[], "base");
+    let pushed = commit(&repo, "refs/heads/feat", &[base], "pr commit");
+    repo.reference("refs/remotes/origin/feat", pushed, true, "push")
+        .unwrap();
+    let main = commit(&repo, "refs/heads/main", &[base], "main moved");
+    commit(&repo, "refs/heads/feat", &[main], "pr commit rebased");
+    assert_eq!(
+        lead(dir.path(), "feat", pushed),
+        Some(LocalBranchLead {
+            ahead: 2,
+            diverged: true
         })
     );
 }
