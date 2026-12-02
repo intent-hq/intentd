@@ -58,7 +58,8 @@ const pendingPromptIds = [];
 // `holdOn` streams one chunk and parks until a steer arrives:
 // - `_session/steering` (advertised): answers `{ outcome: "injected" }`,
 //   streams `STEERED:<text>` and resolves the parked prompt `end_turn`. With
-//   no parked prompt it answers `{ outcome: "promptRequired" }`.
+//   no parked prompt it answers `{ outcome: "promptRequired" }`. With
+//   `backgroundOnSteer` it also backgrounds a task (see `spawnAsyncTask`).
 // - a second `session/prompt` (not advertised; the agy shape): the parked
 //   prompt resolves `end_turn` at once, then the second streams
 //   `STEERED:<text>` and resolves `end_turn`.
@@ -494,7 +495,13 @@ function maybeSpawnAsyncTask(behavior, params) {
   if (!workers || typeof workers.spawnOn !== 'string' || !extractPromptText(params).includes(workers.spawnOn)) {
     return;
   }
-  const sessionId = (params && params.sessionId) || SESSION_ID;
+  const autoComplete = typeof workers.autoCompleteOn === 'string'
+    && extractPromptText(params).includes(workers.autoCompleteOn);
+  spawnAsyncTask(workers, (params && params.sessionId) || SESSION_ID, autoComplete);
+}
+// Background one task (the shape claude-agent-acp reports) and, when
+// `autoComplete`, complete it `completeAfterMs` later with the optional tails.
+function spawnAsyncTask(workers, sessionId, autoComplete) {
   const taskId = `bg-${asyncTasks.size + 1}`;
   const toolCallId = `tool-${taskId}`;
   const command = workers.command || 'sleep 300';
@@ -510,8 +517,6 @@ function maybeSpawnAsyncTask(behavior, params) {
   asyncTasks.set(taskId, 'running');
   update({ sessionUpdate: 'async_task_spawned', asyncTaskId: taskId, name: command, taskType: 'shell',
     canStop: true, showInTranscript: true, toolCallId });
-  const autoComplete = typeof workers.autoCompleteOn === 'string'
-    && extractPromptText(params).includes(workers.autoCompleteOn);
   // `tailText` / `tailAfterText` model Claude's trailing work after a steer:
   // unprompted output shortly after the prompt resolves, silence while the
   // task runs, then a final reply once it completes.
@@ -1762,6 +1767,12 @@ async function dispatch(msg) {
       result(msg.id, { outcome: 'injected' });
       const parked = steerParkedPromptId;
       steerParkedPromptId = null;
+      // `backgroundOnSteer` (an `asyncTasks`-shaped config): like Claude,
+      // move the running command to the background and end the prompt early;
+      // the tails carry the rest of the work.
+      if (behavior.steering.backgroundOnSteer) {
+        spawnAsyncTask(behavior.steering.backgroundOnSteer, p.sessionId || SESSION_ID, true);
+      }
       setTimeout(() => {
         steerChunk(p.sessionId, `STEERED:${text}\n`);
         result(parked, { stopReason: 'end_turn' });

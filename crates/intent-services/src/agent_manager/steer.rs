@@ -316,7 +316,11 @@ impl AgentManager {
             SteerMethod::Steering => {
                 match intent_acp::steering::steer(&live.connection, &live.session_id, &prompt).await
                 {
-                    Ok(SteerOutcome::Injected) => Ok(Steered::Delivered),
+                    Ok(SteerOutcome::Injected) => {
+                        let running = self.services.agent_workers().running_worker_ids(agent_id);
+                        self.services.agent_steer().mark_steered(agent_id, running);
+                        Ok(Steered::Delivered)
+                    }
                     Ok(SteerOutcome::PromptRequired(reason)) => {
                         tracing::debug!(agent = %agent_id, %reason, "steer not injected; delivering as an ordinary send");
                         Ok(Steered::NotDelivered)

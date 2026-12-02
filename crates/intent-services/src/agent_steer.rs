@@ -6,8 +6,14 @@
 //! concurrent-prompt handoffs of Antigravity steers: each steer sends a second
 //! `session/prompt`, which resolves the running one at once, so the turn loop
 //! awaits the handoffs in order and ends the turn only when the last resolves.
+//!
+//! A `_session/steering` steer can make Claude move the running command to
+//! the background and end the prompt early; the rest of the work arrives
+//! after the task ends. The steer hold records which background tasks the
+//! steer caused (tasks that appeared between the steer and the end of the
+//! steered prompt), so only those keep the following implicit turn open.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +43,19 @@ pub(crate) struct AgentSteer {
     handoffs: Mutex<HashMap<AgentId, VecDeque<oneshot::Receiver<HandoffResult>>>>,
     /// The open `session/prompt` turn of each agent: (token, turn id).
     prompt_turns: Mutex<HashMap<AgentId, (u64, Option<String>)>>,
+    /// Background tasks a steer moved to the background, per agent.
+    holds: Mutex<HashMap<AgentId, SteerHold>>,
     next_generation: AtomicU64,
+}
+
+/// The background tasks attributed to a steer.
+#[derive(Debug)]
+struct SteerHold {
+    /// Tasks already running when the steer was injected (never held).
+    baseline: HashSet<String>,
+    /// Tasks that appeared after the steer, fixed once the steered prompt
+    /// turn has ended; `None` until then.
+    caused: Option<HashSet<String>>,
 }
 
 impl AgentSteer {
@@ -69,6 +87,7 @@ impl AgentSteer {
             routes.remove(agent_id);
             drop(routes);
             self.handoffs.lock().unwrap().remove(agent_id);
+            self.holds.lock().unwrap().remove(agent_id);
             return true;
         }
         false
@@ -109,6 +128,46 @@ impl AgentSteer {
             handoffs.remove(agent_id);
         }
         next
+    }
+
+    /// Record an injected `_session/steering` steer; `running` are the task
+    /// ids running at that moment. An earlier unresolved hold is kept.
+    pub(crate) fn mark_steered(&self, agent_id: &AgentId, running: Vec<String>) {
+        self.holds
+            .lock()
+            .unwrap()
+            .entry(agent_id.clone())
+            .or_insert_with(|| SteerHold {
+                baseline: running.into_iter().collect(),
+                caused: None,
+            });
+    }
+
+    /// Whether a background task a steer caused is still running, so an
+    /// implicit turn must not settle. `running` are the running task ids now.
+    /// The hold is dropped once none of its tasks runs.
+    pub(crate) fn holds_turn(&self, agent_id: &AgentId, running: Vec<String>) -> bool {
+        let prompt_open = self.prompt_turns.lock().unwrap().contains_key(agent_id);
+        let mut holds = self.holds.lock().unwrap();
+        let Some(hold) = holds.get_mut(agent_id) else {
+            return false;
+        };
+        let running: HashSet<String> = running.into_iter().collect();
+        if hold.caused.is_none() {
+            if prompt_open {
+                // The steered prompt still runs: it owns the turn.
+                return false;
+            }
+            hold.caused = Some(running.difference(&hold.baseline).cloned().collect());
+        }
+        let live = hold
+            .caused
+            .as_ref()
+            .is_some_and(|caused| caused.iter().any(|id| running.contains(id)));
+        if !live {
+            holds.remove(agent_id);
+        }
+        live
     }
 
     /// Mark a `session/prompt` turn open until the guard drops. A
@@ -239,6 +298,13 @@ impl crate::Services {
         result
     }
 
+    /// Whether a background task a steer caused still runs for `agent_id`
+    /// (see [`AgentSteer::holds_turn`]).
+    pub(crate) fn steer_holds_turn(&self, agent_id: &AgentId) -> bool {
+        let running = self.agent_workers().running_worker_ids(agent_id);
+        self.agent_steer.holds_turn(agent_id, running)
+    }
+
     /// `agent:updated { agentId, steerable }` (PROTOCOL §6, agent steer).
     pub(crate) async fn publish_steerable_changed(
         &self,
@@ -292,6 +358,33 @@ mod tests {
         }
         assert_eq!(reg.prompt_turn(&agent()), None);
         assert!(reg.take_handoff(&agent()).is_none());
+    }
+
+    #[test]
+    fn steer_hold_keeps_only_tasks_the_steer_caused() {
+        let reg = AgentSteer::default();
+        let ids = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // No steer: a running dev server never holds a turn.
+        assert!(!reg.holds_turn(&agent(), ids(&["dev-server"])));
+        let turn = reg.begin_prompt_turn(&agent(), Some("t1"));
+        reg.mark_steered(&agent(), ids(&["dev-server"]));
+        // While the steered prompt runs, the prompt owns the turn.
+        assert!(!reg.holds_turn(&agent(), ids(&["dev-server", "bg-2"])));
+        drop(turn);
+        assert!(reg.holds_turn(&agent(), ids(&["dev-server", "bg-2"])));
+        // A task started later is not attributed to the steer.
+        assert!(reg.holds_turn(&agent(), ids(&["dev-server", "bg-2", "bg-3"])));
+        assert!(!reg.holds_turn(&agent(), ids(&["dev-server", "bg-3"])));
+        // The hold is gone once its task ended.
+        assert!(!reg.holds_turn(&agent(), ids(&["dev-server", "bg-2"])));
+    }
+
+    #[test]
+    fn steer_without_a_new_task_holds_nothing() {
+        let reg = AgentSteer::default();
+        reg.mark_steered(&agent(), vec!["dev-server".into()]);
+        assert!(!reg.holds_turn(&agent(), vec!["dev-server".into()]));
+        assert!(!reg.holds_turn(&agent(), vec!["dev-server".into(), "bg-9".into()]));
     }
 
     #[test]

@@ -6,8 +6,9 @@
 //! user row with `messageMetadata.delivery: "steer"`, and the turn stays one
 //! turn (one `agent:stream:end`). An adapter that does not advertise it is
 //! refused with `steer-unsupported`, and a queued entry stays queued. A
-//! Claude-style background task keeps the implicit turn that follows a
-//! prompt open across a silent gap until the task ends.
+//! background task that a steer caused keeps the implicit turn that follows
+//! the prompt open across a silent gap until the task ends; any other
+//! background task does not.
 //!
 //! Hermetic setup as in `e2e_wss_agent_workers`: fake `node` / `npx` /
 //! `claude` on `PATH` exec the deterministic mock ACP fixture. Gated on
@@ -826,23 +827,103 @@ async fn steer_is_refused_for_an_agent_that_cannot_steer_over_wss() {
     );
 }
 
-/// Fix (b) for Claude's trailing work after a steer: unprompted output that
-/// follows a prompt while a background task runs is ONE implicit turn, kept
-/// open across an 8 s silent gap until the task ends and the final reply
-/// arrives.
+/// The implicit-turn events after a prompt turn, and the assistant rows
+/// that carry the tail markers.
+async fn tail_turns(rig: &mut Rig, id: i64) -> (Vec<Value>, Vec<String>) {
+    let tail = events_within(
+        &mut rig.sub,
+        &rig.agent_id,
+        intentd_test_support::test_timeout(Duration::from_secs(20)),
+    )
+    .await;
+    let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
+    let rows = conversation(&mut rig.rpc, id, &ws_id, &agent_id)
+        .await
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(row_text)
+        .filter(|t| t.contains("TAIL_"))
+        .collect();
+    (tail, rows)
+}
+
+fn wake_starts(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter(|e| e["type"] == "agent:stream:start" && e["data"]["reason"] == "harness-wake")
+        .count()
+}
+
+/// Fix (b): when a steer makes the (mock) Claude adapter move the running
+/// command to the background and end the prompt early, the trailing work is
+/// ONE implicit turn, kept open across an 8 s silent gap until the task ends
+/// and the final reply arrives.
 #[tokio::test]
-async fn background_task_keeps_one_implicit_turn_open_over_wss() {
+async fn steer_backgrounded_task_keeps_one_implicit_turn_open_over_wss() {
     let Some(script) = gate("WSS steer background-task E2E") else {
         return;
     };
     let behavior = json!({
         "response": "BG_TURN_REPLY",
         "agentInfo": claude_info(),
+        "steering": {
+            "advertise": true, "holdOn": "HOLD_FOR_STEER",
+            "backgroundOnSteer": {
+                "command": "npm run build", "completeAfterMs": 10000,
+                "tailText": "TAIL_START moved to the background. ", "tailDelayMs": 1500,
+                "tailAfterText": "TAIL_END all done.",
+            },
+        },
+    });
+    let mut rig = start_rig(&script, &behavior).await;
+    let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
+    let sent = wss_rpc(
+        &mut rig.rpc,
+        20,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "please HOLD_FOR_STEER" }),
+    )
+    .await;
+    assert_eq!(sent["queued"], json!(false), "{sent}");
+    await_first_chunk(&mut rig.sub, &agent_id).await;
+    let steered = wss_rpc(
+        &mut rig.rpc,
+        21,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "ALSO_PINEAPPLE", "priority": "steer" }),
+    )
+    .await;
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    turn_events(&mut rig.sub, &agent_id).await;
+    let (tail, rows) = tail_turns(&mut rig, 22).await;
+    let ends = tail
+        .iter()
+        .filter(|e| e["type"] == "agent:stream:end")
+        .count();
+    assert_eq!(wake_starts(&tail), 1, "one implicit turn: {tail:?}");
+    assert_eq!(ends, 1, "the implicit turn ends once: {tail:?}");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].contains("TAIL_START") && rows[0].contains("TAIL_END"),
+        "both halves in one row: {rows:?}"
+    );
+}
+
+/// A background task no steer caused (a dev server, say) does not hold the
+/// implicit turn: the same silent gap splits the tail into two turns.
+#[tokio::test]
+async fn unsteered_background_task_does_not_hold_the_implicit_turn_over_wss() {
+    let Some(script) = gate("WSS unsteered background-task E2E") else {
+        return;
+    };
+    let behavior = json!({
+        "response": "BG_TURN_REPLY",
+        "agentInfo": claude_info(),
         "asyncTasks": {
-            "spawnOn": "RUN_BG", "command": "npm run build",
+            "spawnOn": "RUN_BG", "command": "npm run dev",
             "autoCompleteOn": "AUTO_DONE", "completeAfterMs": 10000,
-            "tailText": "TAIL_START moved to the background. ", "tailDelayMs": 1500,
-            "tailAfterText": "TAIL_END all done.",
+            "tailText": "TAIL_START serving. ", "tailDelayMs": 1500,
+            "tailAfterText": "TAIL_END stopped.",
         },
     });
     let mut rig = start_rig(&script, &behavior).await;
@@ -855,38 +936,12 @@ async fn background_task_keeps_one_implicit_turn_open_over_wss() {
     )
     .await;
     assert_eq!(sent["queued"], json!(false), "{sent}");
-    let prompt_turn = turn_events(&mut rig.sub, &agent_id).await;
-    assert!(
-        prompt_turn.iter().any(|e| e["type"] == "agent:stream:end"),
-        "{prompt_turn:?}"
+    turn_events(&mut rig.sub, &agent_id).await;
+    let (tail, rows) = tail_turns(&mut rig, 21).await;
+    assert_eq!(
+        wake_starts(&tail),
+        2,
+        "the gap settles the first tail: {tail:?}"
     );
-    // The implicit turn: its start, the 8 s gap, the final reply, one end.
-    let tail = events_within(
-        &mut rig.sub,
-        &agent_id,
-        intentd_test_support::test_timeout(Duration::from_secs(20)),
-    )
-    .await;
-    let starts: Vec<&Value> = tail
-        .iter()
-        .filter(|e| e["type"] == "agent:stream:start" && e["data"]["reason"] == "harness-wake")
-        .collect();
-    let ends: Vec<&Value> = tail
-        .iter()
-        .filter(|e| e["type"] == "agent:stream:end")
-        .collect();
-    assert_eq!(starts.len(), 1, "one implicit turn: {tail:?}");
-    assert_eq!(ends.len(), 1, "the implicit turn ends once: {tail:?}");
-    let messages = conversation(&mut rig.rpc, 21, &ws_id, &agent_id).await;
-    let wake_rows: Vec<String> = messages
-        .iter()
-        .filter(|m| m["role"] == "assistant")
-        .map(row_text)
-        .filter(|t| t.contains("TAIL_"))
-        .collect();
-    assert_eq!(wake_rows.len(), 1, "{wake_rows:?}");
-    assert!(
-        wake_rows[0].contains("TAIL_START") && wake_rows[0].contains("TAIL_END"),
-        "both halves in one row: {wake_rows:?}"
-    );
+    assert_eq!(rows.len(), 2, "{rows:?}");
 }

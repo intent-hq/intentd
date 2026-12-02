@@ -5923,17 +5923,19 @@ impl Services {
         let mut last_update = tokio::time::Instant::now();
         let open_tool_timeout = Duration::from_millis(open_tool_call_terminal_ms());
         let mut failure = None;
-        // A live provider background task (a Claude command moved to the
-        // background, PROTOCOL §5.5b) is still work during silence: Claude
-        // sends the rest of a steered turn only when the task ends. The turn
-        // does not settle while one runs, and the settle window restarts
-        // when the last one ends so the reply that follows joins this turn.
+        // A background task a steer caused (Claude moves the running command
+        // to the background when steered, PROTOCOL §5.5 "Steering a running
+        // turn") is still work during silence: Claude sends the rest of the
+        // steered turn only when the task ends. The turn does not settle
+        // while one runs, and the settle window restarts when the last one
+        // ends so the reply that follows joins this turn. Other background
+        // workers (a dev server) never hold the turn.
         let mut workers_were_live = false;
         loop {
             if settle.is_zero() || self.has_ready_to_send(agent_id) {
                 break;
             }
-            let workers_live = self.agent_workers().has_running_workers(agent_id);
+            let workers_live = self.steer_holds_turn(agent_id);
             if workers_were_live && !workers_live {
                 last_update = tokio::time::Instant::now();
             }

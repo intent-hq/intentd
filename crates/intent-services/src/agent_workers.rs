@@ -445,6 +445,19 @@ impl Projection {
             && self.rows.iter().any(|r| r.provider_state == "running")
     }
 
+    /// The task ids of the running workers this generation vouches for
+    /// (the rows [`Projection::has_running_workers`] counts).
+    pub(crate) fn running_worker_ids(&self) -> Vec<String> {
+        if !(self.supported() && self.continuity == Continuity::Continuous) {
+            return Vec::new();
+        }
+        self.rows
+            .iter()
+            .filter(|r| r.provider_state == "running")
+            .map(|r| r.async_task_id.clone())
+            .collect()
+    }
+
     /// The complete `WorkerSnapshot` (§5.5b).
     pub(crate) fn snapshot(&mut self, now: u64) -> Value {
         let as_of = self.clock(now);
@@ -713,6 +726,15 @@ impl AgentWorkers {
         self.lock()
             .get(agent_id)
             .is_some_and(|e| e.projection.has_running_workers())
+    }
+
+    /// The running worker task ids of the agent's current generation
+    /// ([`Projection::running_worker_ids`]); empty without a generation.
+    pub(crate) fn running_worker_ids(&self, agent_id: &AgentId) -> Vec<String> {
+        self.lock()
+            .get(agent_id)
+            .map(|e| e.projection.running_worker_ids())
+            .unwrap_or_default()
     }
 
     /// Whether any agent of `workspace_id` has a current generation that
