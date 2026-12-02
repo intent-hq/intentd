@@ -72,7 +72,13 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("agent.listActive", ReadOnly),
     ("agent.listInterrupted", ReadOnly),
     ("agent.listUserMessages", ReadOnly),
-    ("agent.markSeen", OwnerOnly),
+    // A guarded single-key write of the seen marker (compare-and-set on the
+    // marker it read), then the guarded workspace unread settle
+    // (`settle_workspace_unread_after_seen`). Its `agent:updated` goes
+    // through the accepted event writer after the commit, so two processes'
+    // markers may reach the log out of commit order (stage D: append it in
+    // the write, as `edit_agent_session_metadata` does).
+    ("agent.markSeen", RequestSafe),
     ("agent.memoryUsage", ReadOnly),
     ("agent.pendingPermissions", ReadOnly),
     ("agent.queueMessage", OwnerOnly),
@@ -131,10 +137,15 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("app.session.close", OwnerOnly),
     ("app.session.grantPath", OwnerOnly),
     ("app.session.open", OwnerOnly),
-    ("app.storage.delete", OwnerOnly),
+    // delete and set: one store write each, by the app's own session. The
+    // session table and the storage gate are read through the accepted
+    // `app_session` gate (the session is bound to the connection the call
+    // arrives on); the write itself refuses an app that is no longer
+    // installed, so an uninstall in another process cannot be outrun.
+    ("app.storage.delete", RequestSafe),
     ("app.storage.get", ReadOnly),
     ("app.storage.list", ReadOnly),
-    ("app.storage.set", OwnerOnly),
+    ("app.storage.set", RequestSafe),
     ("app.uninstall", OwnerOnly),
     ("client.list", ReadOnly),
     ("cloudMachines.configure", OwnerOnly),
@@ -266,12 +277,16 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("github.revoke", OwnerOnly),
     ("github.unresolveThread", OwnerOnly),
     ("github.users.search", ReadOnly),
+    // Aborts this process's hook scheduler task (`hook_tasks`), writes the
+    // state unguarded and wakes the owning agent: agent runtime.
     ("hook.cancel", OwnerOnly),
     ("hook.list", ReadOnly),
     ("hook.runNow", OwnerOnly),
     ("host.executionContext", ReadOnly),
     ("host.invite.list", ReadOnly),
-    ("host.invite.revoke", OwnerOnly),
+    // One store write on a daemon-global row; the join re-checks
+    // `revoked_at` inside its own write under the tenant writer lock.
+    ("host.invite.revoke", RequestSafe),
     ("host.invite.searchAccounts", ReadOnly),
     ("host.members.list", ReadOnly),
     ("host.members.remove", OwnerOnly),
@@ -335,6 +350,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("plugin.uninstall", OwnerOnly),
     ("plugin.update", OwnerOnly),
     ("pr.refresh", OwnerOnly),
+    // The state write is a guarded CAS, but the cancel drops this process's
+    // catch-up marker and queued wake and wakes the owning agent.
     ("prMonitor.cancel", OwnerOnly),
     ("prMonitor.flush", OwnerOnly),
     ("prMonitor.list", ReadOnly),
@@ -353,6 +370,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("providers.profiles.reorder", OwnerOnly),
     ("providers.profiles.update", OwnerOnly),
     ("providers.profiles.updateDefault", OwnerOnly),
+    // createLink and revokeLink rewrite a process-cached state blob in the
+    // secret store and kick this process's relay publisher.
     ("push.createLink", OwnerOnly),
     ("push.revokeLink", OwnerOnly),
     ("push.status", ReadOnly),
@@ -667,6 +686,19 @@ mod tests {
             // Seeds the default spec when it is missing.
             "note.list",
         ];
+        // Request-safe writes of rows no workspace owns, which the retired
+        // gate therefore leaves open: a host invite, an app's own storage.
+        const DAEMON_GLOBAL_WRITES: &[&str] = &[
+            "app.storage.delete",
+            "app.storage.set",
+            "host.invite.revoke",
+        ];
+        for m in DAEMON_GLOBAL_WRITES {
+            assert!(
+                crate::retired_gate::RETIRED_UNGATED_METHODS.contains(m),
+                "{m} is listed as a daemon-global write but the retired gate scopes it"
+            );
+        }
         for m in methods_labelled(ReadOnly) {
             assert!(
                 !RETIRED_GATED_METHODS.contains(&m),
@@ -677,7 +709,8 @@ mod tests {
             assert!(
                 RETIRED_GATED_METHODS.contains(&m)
                     || RETIRED_EXEMPT_METHODS.contains(&m)
-                    || UNGATED_SELF_HEALING_READS.contains(&m),
+                    || UNGATED_SELF_HEALING_READS.contains(&m)
+                    || DAEMON_GLOBAL_WRITES.contains(&m),
                 "{m} is RequestSafe but the retired gate does not list it as a write"
             );
         }
@@ -794,13 +827,18 @@ mod tests {
 
     /// Exactly the proven slices are request-safe: the workspace row writes
     /// (slice 1), the note, task, comment and primitive writes (slice 2), and
-    /// the workspace context, member and invite writes (slice 3).
+    /// the workspace context, member and invite writes (slice 3), the
+    /// discussion writes (slice 4), and the host invite revoke and app
+    /// storage writes (slice 5).
     #[test]
     fn the_request_safe_methods_are_the_proven_slices() {
         let safe: Vec<_> = methods_labelled(RequestSafe).collect();
         assert_eq!(
             safe,
             [
+                "agent.markSeen",
+                "app.storage.delete",
+                "app.storage.set",
                 "comment.add",
                 "comment.delete",
                 "comment.resolveThread",
@@ -808,6 +846,7 @@ mod tests {
                 "discussion.delete",
                 "discussion.react",
                 "discussion.rename",
+                "host.invite.revoke",
                 "note.add",
                 "note.create",
                 "note.delete",
@@ -846,9 +885,21 @@ mod tests {
             ]
         );
         assert_eq!(label("note.saveAsset"), Some(OwnerOnly));
+        // Slice 5's named candidates that stay owner work, by inspection:
+        // hook.cancel aborts this process's hook scheduler task and wakes the
+        // owning agent; prMonitor.cancel drops this process's catch-up marker
+        // and queued wake and wakes the owning agent; the push links rewrite a
+        // process-cached state blob and kick this process's relay publisher.
+        for owner_work in [
+            "hook.cancel",
+            "prMonitor.cancel",
+            "push.createLink",
+            "push.revokeLink",
+        ] {
+            assert_eq!(label(owner_work), Some(OwnerOnly), "{owner_work}");
+        }
         assert_eq!(label("workspace.members.remove"), Some(OwnerOnly));
         assert_eq!(label("workspace.members.leave"), Some(OwnerOnly));
-        assert_eq!(label("host.invite.revoke"), Some(OwnerOnly));
         assert_eq!(label("settings.update"), Some(OwnerOnly));
         assert_eq!(label("settings.reset"), Some(OwnerOnly));
         assert_eq!(label("discussion.stopAgent"), Some(OwnerOnly));
