@@ -288,7 +288,10 @@ mod request_role_inventory {
     use Kind::{CrossProcess, Handle, PerProcess, Tripwire};
 
     const TENANT_STATE: &[(&str, Kind)] = &[
-        ("note_write_lanes", Tripwire("lock_note_content")),
+        (
+            "note_write_lanes",
+            CrossProcess("queues this process's writers of one note; every write under the lock is the note rev CAS (exec_update_note), so another process's writer gets Conflict, never a lost update (stage D: unversioned metadata writers must then retry; see NoteWriteLanes::lock)"),
+        ),
         (
             "task_event_baselines",
             CrossProcess("orders this process's publications; the baseline itself is the shared task_projection row (commit_task_projection CAS)"),
@@ -312,7 +315,7 @@ mod request_role_inventory {
         ("tenant", Handle),
         ("options", Handle),
         ("role", Handle),
-        ("note_write_lanes", Tripwire("lock_note_content")),
+        ("note_write_lanes", CrossProcess("see TenantState")),
         ("task_event_baselines", CrossProcess("see TenantState")),
         ("task_events_enabled", PerProcess("see TenantState")),
         ("browser_tab_displayed", Tripwire("browser_tab_displayed")),
@@ -326,7 +329,6 @@ mod request_role_inventory {
 
     /// The sources that call the tripwire.
     const TRIPWIRE_SOURCES: &[&str] = &[
-        include_str!("../note_write_lock.rs"),
         include_str!("../desktop_repo.rs"),
         include_str!("../browser_tab_repo.rs"),
         include_str!("agents.rs"),

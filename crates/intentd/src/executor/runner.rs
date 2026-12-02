@@ -440,6 +440,16 @@ impl State {
             .unwrap_or_else(|| agent_id.clone())
     }
 
+    /// Every agent that has worked in `owner`'s checkout, running or not:
+    /// a stopped one's script runs may still run there.
+    fn sharers(&self, owner: &AgentId) -> Vec<AgentId> {
+        self.shares
+            .iter()
+            .filter(|(_, of)| *of == owner)
+            .map(|(agent_id, _)| agent_id.clone())
+            .collect()
+    }
+
     /// The agents that work in `owner`'s checkout and are running or
     /// exiting.
     fn live_sharers(&self, owner: &AgentId) -> Vec<AgentId> {
@@ -3381,15 +3391,20 @@ impl Runner {
     }
 
     /// Stop every agent working in `owner`'s checkout, their script runs
-    /// first, and wait until each one's exit is journaled. `false` when one
-    /// could not be confirmed stopped.
+    /// first (a stopped sharer's too), and wait until each one's exit is
+    /// journaled. `false` when one could not be confirmed stopped.
     async fn stop_sharers(&self, owner: &AgentId) -> bool {
-        let sharers = lock(&self.inner.state).live_sharers(owner);
+        let (sharers, live) = {
+            let state = lock(&self.inner.state);
+            (state.sharers(owner), state.live_sharers(owner))
+        };
         let mut stopped = true;
-        for sharer in sharers {
-            if !self.inner.scripts.stop_agent(&sharer).await {
+        for sharer in &sharers {
+            if !self.inner.scripts.stop_agent(sharer).await {
                 stopped = false;
             }
+        }
+        for sharer in live {
             stopped &= self.stop(&sharer).wait().await.is_some();
         }
         stopped
@@ -3666,12 +3681,12 @@ impl Runner {
     /// killed, its shared slot freed and its exit record journaled;
     /// `not-running` when no such agent runs, once any exit record still
     /// being written for it is journaled. Repeating a stop is harmless.
+    ///
+    /// The agent's script runs keep going, as a local agent's do when its
+    /// process is reaped (intent-hq/intent#10384): a plain stop is the
+    /// backend's idle reap or an eviction, and a run's exit wakes the agent
+    /// again. A final stop, a sharer stop and shutdown end them first.
     pub(super) fn stop(&self, agent_id: &AgentId) -> StopWait {
-        // The agent's scripts stop with it.
-        let scripts = self.inner.scripts.clone();
-        let agent = agent_id.clone();
-        // caller-binding: allow — node-local script teardown for a stopped agent
-        tokio::spawn(async move { scripts.stop_agent(&agent).await });
         let state = lock(&self.inner.state);
         if let Some(agent) = state.agents.get(agent_id).cloned() {
             drop(state);

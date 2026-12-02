@@ -32,15 +32,9 @@ dest="$root/packaging/libexec"
 target="$arch-unknown-linux-gnu"
 host_arch=$(uname -m)
 
-apt_install() {
-  local i
-  for i in 1 2 3; do
-    if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-    if [ "$i" -eq 3 ]; then return 1; fi
-    sleep $((i * 15))
-  done
-  sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends "$@"
-}
+# apt_install: update + install, retried through lock races and mirror syncs.
+# shellcheck source=scripts/apt-retry.sh
+. "$root/scripts/apt-retry.sh"
 
 # Restricts the existing Ubuntu sources to the host architecture and adds the
 # mirror that carries $deb_arch, so `apt-get install pkg:$deb_arch` resolves.

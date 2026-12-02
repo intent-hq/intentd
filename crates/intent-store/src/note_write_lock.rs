@@ -70,8 +70,18 @@ impl Drop for LaneSlot {
 }
 
 impl NoteWriteLanes {
+    /// Not a request-write tripwire: on a shared (Postgres) store every
+    /// write under the lock is the note's `rev` compare-and-swap, so the lane
+    /// only queues this process's writers and another process's writer gets
+    /// a `Conflict`, never a lost update.
+    ///
+    /// Inside one process the lane also makes a write with no expected
+    /// version conflict-free. Across processes it does not: such a write can
+    /// get a `Conflict`, and the metadata writers that send no expected
+    /// version (task status, task relations and assignees, note metadata)
+    /// do not retry. Stage C runs every request in the owner, so it cannot
+    /// happen yet; stage D needs those writers to re-read and retry.
     pub(crate) async fn lock(self: &Arc<Self>, key: NoteKey) -> NoteWriteLock {
-        intent_core::request_scope::owner_local("lock_note_content");
         let mutex = {
             let mut lanes = self
                 .lanes

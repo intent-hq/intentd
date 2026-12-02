@@ -138,6 +138,65 @@ async fn final_stops_keep_a_shared_checkout_until_its_owner_ends() {
     assert!(error.starts_with(codes::CHECKOUT), "{error}");
 }
 
+/// A sharing agent's script runs outlive its plain stop (the backend's
+/// idle reap), and the owner's final stop still ends them before the
+/// shared checkout is removed (intent-hq/intent#10384).
+#[cfg(unix)]
+#[tokio::test]
+async fn the_owners_final_stop_ends_a_stopped_sharers_script_runs() {
+    use intent_core::node_link::{LinkFrame, ScriptStartCommand};
+    use intent_transport::node_link::LinkEvent;
+    let alive = |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+    let Some(h) = harness(2, &[]) else { return };
+    owner_and_child(&h, "o1", "c1").await;
+    let owner = AgentId::from("o1");
+    let child = AgentId::from("c1");
+    let checkout = h.storage.existing_agent_dir(&owner).unwrap();
+    let link_dir = tempfile::tempdir().unwrap();
+    let (link, mut head, _served) = crate::executor::test_link::bound_link(link_dir.path()).await;
+
+    h.runner
+        .script_start(
+            &link,
+            intent_core::nodes::NodeCounter(1),
+            ScriptStartCommand {
+                owner: child.clone().into(),
+                script_id: "s1".into(),
+                spawn_id: "spawn-1".into(),
+                command: "while :; do sleep 1; done".into(),
+                mode: intent_core::ScriptMode::Command,
+                cwd: None,
+                env: vec![],
+            },
+        )
+        .await;
+    let pid = loop {
+        match tokio::time::timeout(wait(), head.events.recv())
+            .await
+            .expect("timed out waiting for scriptStarted")
+            .expect("link closed")
+        {
+            LinkEvent::Frame(LinkFrame::ScriptStarted(started)) => {
+                break i32::try_from(started.pid).unwrap();
+            }
+            LinkEvent::Frame(LinkFrame::ScriptExited(exited)) => {
+                panic!("script did not start: {exited:?}")
+            }
+            _ => {}
+        }
+    };
+
+    h.runner.stop(&child).wait().await.unwrap();
+    assert!(alive(pid), "the sharer's plain stop ended its script");
+
+    assert_eq!(
+        h.runner.final_stop(&owner).await,
+        Some((StopOutcome::Stopped, FinalPush::Pushed))
+    );
+    assert!(!alive(pid), "the owner's final stop left a sharer's script");
+    assert!(!checkout.exists());
+}
+
 /// The bind sweep keeps a stopped owner's checkout while an agent sharing
 /// it runs, or is on the lease.
 #[tokio::test]
