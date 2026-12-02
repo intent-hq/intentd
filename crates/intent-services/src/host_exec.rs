@@ -98,6 +98,17 @@ pub struct HostExecError {
     pub message: String,
     /// The JSON-RPC `error.data`, when the failure documents one.
     pub data: Option<serde_json::Value>,
+    pub kind: HostExecErrorKind,
+}
+
+/// Why a `host.exec` call failed, beyond its wire code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostExecErrorKind {
+    /// The request or the command failed.
+    Failure,
+    /// The daemon is shutting down: the call was refused or its command was
+    /// reaped. It maps to [`intent_core::Error::ShuttingDown`].
+    ShuttingDown,
 }
 
 impl HostExecError {
@@ -106,6 +117,7 @@ impl HostExecError {
             code: INVALID_PARAMS,
             message: msg.into(),
             data: None,
+            kind: HostExecErrorKind::Failure,
         }
     }
     fn internal(msg: impl Into<String>) -> Self {
@@ -113,6 +125,13 @@ impl HostExecError {
             code: INTERNAL_ERROR,
             message: msg.into(),
             data: None,
+            kind: HostExecErrorKind::Failure,
+        }
+    }
+    pub(crate) fn shutting_down(msg: impl Into<String>) -> Self {
+        Self {
+            kind: HostExecErrorKind::ShuttingDown,
+            ..Self::internal(msg)
         }
     }
 }
@@ -588,7 +607,7 @@ async fn run_prepared(
         (out, err, status, true)
     };
     if shutting_down {
-        return Err(HostExecError::internal("daemon shutting down"));
+        return Err(HostExecError::shutting_down("daemon shutting down"));
     }
 
     let status = wait_result.map_err(|e| HostExecError::internal(format!("wait failed: {e}")))?;
@@ -692,7 +711,7 @@ impl HostExecRuntime {
             };
             let _ = result.send(outcome);
         }) else {
-            return Err(HostExecError::internal("daemon shutting down"));
+            return Err(HostExecError::shutting_down("daemon shutting down"));
         };
         done.await
             .map_err(|_| HostExecError::internal("host.exec worker failed"))?
@@ -763,6 +782,9 @@ fn workspace_args(workspace_id: &WorkspaceId, params: Value) -> intent_core::Res
 
 /// Fold a [`HostExecError`] onto the domain error enum for the trait seam.
 pub(crate) fn domain_err(e: HostExecError) -> intent_core::Error {
+    if e.kind == HostExecErrorKind::ShuttingDown {
+        return intent_core::Error::ShuttingDown;
+    }
     match e.code {
         INVALID_PARAMS => intent_core::Error::InvalidParams(e.message),
         _ => intent_core::Error::Internal(e.message),
@@ -773,6 +795,22 @@ pub(crate) fn domain_err(e: HostExecError) -> intent_core::Error {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn domain_err_maps_only_the_shutdown_kind_to_shutting_down() {
+        assert!(matches!(
+            domain_err(HostExecError::shutting_down("daemon shutting down")),
+            intent_core::Error::ShuttingDown
+        ));
+        assert!(matches!(
+            domain_err(HostExecError::internal("daemon shutting down")),
+            intent_core::Error::Internal(_)
+        ));
+        assert!(matches!(
+            domain_err(HostExecError::invalid("bad")),
+            intent_core::Error::InvalidParams(_)
+        ));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
