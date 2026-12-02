@@ -503,9 +503,10 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("workspace.localChanges", ReadOnly),
     ("workspace.markSeen", RequestSafe),
     ("workspace.members.add", RequestSafe),
-    // leave and remove are owner work: removing a collaborator purges their queued instructions
-    // from this process's agent queues, and nothing durable stops a missed
-    // one from running (see `request_write_scope.rs`).
+    // leave and remove stay owner work: they purge the removed collaborator's
+    // queued instructions from this process's agent queues, and nothing
+    // durable backs that purge up yet (`request_write_scope.rs`,
+    // `member_removal_purges_owner_local_queues`).
     ("workspace.members.leave", OwnerOnly),
     ("workspace.members.list", ReadOnly),
     ("workspace.members.remove", OwnerOnly),

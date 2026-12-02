@@ -98,8 +98,9 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
     (
         "settings_snapshot",
         "`workspace.members.add` reads the guest cap (`sharing.maxGuestsPerWorkspace`) \
-         from this process's settings snapshot (`ProcessLocal::accepted_read` on \
-         `settings_registry`); every other access to the registry still trips. The cap \
+         from this process's settings snapshot (`members_add_guest_cap`, a \
+         `ProcessLocal::accepted_read` on `settings_registry`); every other access to the \
+         registry, other readers of the cap included, still trips. The cap \
          is then enforced inside the add's own write, under the tenant writer lock. On \
          an orchestrator tenant the snapshot follows the Postgres settings document, so \
          a replica may enforce a cap one follower lag old; stage D needs the cap read \

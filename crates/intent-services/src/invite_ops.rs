@@ -497,10 +497,16 @@ impl Services {
 
     /// The effective `sharing.maxGuestsPerWorkspace` — read live, so a
     /// settings change applies to the next mint / join without a restart.
-    /// An accepted owner-local read for stage C (`request_scope`): the
-    /// request-safe `workspace.members.add` reads the cap from this
-    /// process's settings snapshot, then enforces it in its write.
     pub(crate) fn max_guests_per_workspace(&self) -> u32 {
+        self.effective_settings().sharing.max_guests_per_workspace
+    }
+
+    /// [`Self::max_guests_per_workspace`] for the request-safe
+    /// `workspace.members.add` only, as an accepted owner-local read for
+    /// stage C (`request_scope`, gate `settings_snapshot`): it reads the cap
+    /// from this process's settings snapshot, then enforces it in its own
+    /// write. Every other reader keeps tripping `settings_registry`.
+    pub(crate) fn members_add_guest_cap(&self) -> u32 {
         intent_core::request_scope::ProcessLocal::accepted_read(
             &self.settings_registry,
             "settings_snapshot",

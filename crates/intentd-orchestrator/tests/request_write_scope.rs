@@ -345,6 +345,10 @@ const VARIANTS: &[&str] = &[
     "note.delete#task",
     // A content write holding a task block: auto-converted.
     "note.setContent#blocks",
+    // An invite already revoked: the write matches no row, so no delta.
+    "workspace.invite.revoke#revoked",
+    // A principal already seated: answered `added: false`, no delta.
+    "workspace.members.add#existing",
 ];
 
 /// A note of `ws` whose checklist line links the new task note `task`.
@@ -449,6 +453,30 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 params: json!({ "workspaceId": ws, "inviteId": invite }),
                 events: &["workspace:updated"],
                 effect: Effect::InviteRevoked(invite),
+            }
+        }
+        "workspace.invite.revoke#revoked" => {
+            let invite = seed_invite(store, ws).await;
+            result(
+                &call(
+                    api,
+                    "workspace.invite.revoke",
+                    json!({ "workspaceId": ws, "inviteId": invite }),
+                )
+                .await,
+            );
+            Fixture {
+                params: json!({ "workspaceId": ws, "inviteId": invite }),
+                events: &[],
+                effect: Effect::Reply("/revoked", json!(false)),
+            }
+        }
+        "workspace.members.add#existing" => {
+            let principal = seed_collaborator(store, ws).await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "principalId": principal }),
+                events: &[],
+                effect: Effect::Reply("/added", json!(false)),
             }
         }
         // The seeded workspace has no spec yet: the first list seeds it.
@@ -1290,6 +1318,13 @@ async fn scoped_member_and_invite_writes_are_refused_after_a_takeover() {
             json!(-32603),
             "{method}: refused as NotOwner: {reply}"
         );
+        assert!(
+            store_1
+                .tenant_fence()
+                .expect("process 1's claim")
+                .is_fenced(),
+            "{method}: the refusal came from process 1's fence"
+        );
         let counts = log.counts();
         assert!(counts.writes_opened >= 1, "{method}: {counts:?}");
         assert!(counts.owner_writes.is_empty(), "{method}: {counts:?}");
@@ -1323,8 +1358,8 @@ async fn scoped_member_and_invite_writes_are_refused_after_a_takeover() {
 /// backs that purge up (a host removal has `principal_revocation`, which the
 /// drain re-checks; a workspace removal has nothing), so a removal served by
 /// a process that does not run the agents would let those instructions run.
-/// When a drain-time membership check lands, this test fails and the two can
-/// get fixtures.
+/// Relabel the two (with fixtures) once a drain-time membership check backs
+/// the purge up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_removal_purges_owner_local_queues() {
     let Some(pool) = pool().await else { return };
@@ -1363,4 +1398,27 @@ async fn member_removal_purges_owner_local_queues() {
             "{method}"
         );
     }
+}
+
+/// The accepted `settings_snapshot` read is `workspace.members.add`'s alone:
+/// another reader of the guest cap (`workspace.members.list`'s `guestLimit`)
+/// still trips `settings_registry` inside the scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_members_add_accepts_the_guest_cap_read() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("guest-cap");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    let ws = seed_workspace(&store).await;
+    let (reply, counts) =
+        scoped_call(&api, "workspace.members.list", json!({ "workspaceId": ws })).await;
+    result(&reply);
+    assert!(
+        counts.owner_local.contains(&"settings_registry"),
+        "{counts:?}"
+    );
+    assert!(
+        !counts.accepted.contains(&"settings_snapshot"),
+        "{counts:?}"
+    );
 }
