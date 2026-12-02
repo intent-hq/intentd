@@ -4197,6 +4197,9 @@ impl Services {
         // ANY exit — including the interrupt/abort path that drops this worker
         // before `stream:end` — so subscribers never see a stale in-flight turn.
         let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
+        // Steer target (PROTOCOL §5.5, agent steer): marks this prompt turn
+        // open so a concurrent-prompt steer can hand the turn over.
+        let _steer_turn = self.agent_steer().begin_prompt_turn(agent_id, turn_id);
         // Pre-first-token turn-startup hint: the FE renders "Sent prompt…" next
         // to the spinner until the first `agent:stream:activity` clears it. Emitted
         // exactly once per turn immediately before dispatching `session/prompt`.
@@ -4329,7 +4332,7 @@ impl Services {
         let mut stall_emitted = false;
         let result = loop {
             let attempt_result = {
-                let prompt_fut = async {
+                let base_fut = async {
                     if let Some(input) = local.as_mut() {
                         if required {
                             let admission = input.required.take().ok_or_else(|| {
@@ -4361,6 +4364,14 @@ impl Services {
                     } else {
                         conn.prompt(acp_session_id, prompt.clone(), &activity).await
                     }
+                };
+                // An Antigravity steer resolves the running prompt at once and
+                // carries the rest of the turn on its own `session/prompt`:
+                // follow the handoffs so the Intent turn ends only when the
+                // last one resolves.
+                let prompt_fut = async {
+                    let first = base_fut.await;
+                    self.follow_steer_handoffs(agent_id, first).await
                 };
                 tokio::pin!(prompt_fut);
                 let attempt_result = loop {
@@ -5931,9 +5942,35 @@ impl Services {
         let mut last_update = tokio::time::Instant::now();
         let open_tool_timeout = Duration::from_millis(open_tool_call_terminal_ms());
         let mut failure = None;
+        // A background task a steer caused (Claude moves the running command
+        // to the background when steered, PROTOCOL §5.5 "Steering a running
+        // turn") is still work during silence: Claude sends the rest of the
+        // steered turn only when the task ends. The turn does not settle
+        // while one runs, and the settle window restarts when the last one
+        // ends so the reply that follows joins this turn. Other background
+        // workers (a dev server) never hold the turn.
+        let mut workers_were_live = false;
         loop {
             if settle.is_zero() || self.has_ready_to_send(agent_id) {
                 break;
+            }
+            let workers_live = self.steer_holds_turn(agent_id);
+            if workers_were_live && !workers_live {
+                last_update = tokio::time::Instant::now();
+            }
+            workers_were_live = workers_live;
+            if workers_live {
+                match tokio::time::timeout(Duration::from_millis(50), notifications.recv()).await {
+                    Ok(Some(note)) => {
+                        updates_applied |= self
+                            .route_notification(&note, agent_id, workspace_id, &mut transcript)
+                            .await;
+                        last_update = tokio::time::Instant::now();
+                    }
+                    Ok(None) => break,
+                    Err(_) => {}
+                }
+                continue;
             }
             let tool_open = transcript.open_tool_call_count() > 0;
             let quiet_window = if tool_open { open_tool_timeout } else { settle };

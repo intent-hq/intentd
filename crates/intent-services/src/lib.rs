@@ -77,6 +77,7 @@ mod agent_manager;
 mod agent_ops;
 mod agent_resources;
 mod agent_session;
+mod agent_steer;
 mod agent_subscriptions;
 mod agent_wake;
 mod agent_workers;
@@ -694,6 +695,8 @@ pub struct Services {
     event_bus: Option<EventBus>,
     /// Provider worker observations per live agent generation (§5.5b).
     agent_workers: ProcessLocal<Arc<agent_workers::AgentWorkers>>,
+    /// Steer routes of live provider sessions (PROTOCOL §5.5, agent steer).
+    agent_steer: ProcessLocal<Arc<agent_steer::AgentSteer>>,
     /// Per-agent in-memory send queues backing `agent.queueMessage` /
     /// `agent.getQueue` (and the `agent.sendMessage` auto-queue fallback). The
     /// live-stream coupling (flipping `queued` while a turn is mid-flight) lands
@@ -2036,6 +2039,10 @@ impl Services {
             agent_workers: ProcessLocal::new(
                 "agent_workers",
                 Arc::new(agent_workers::AgentWorkers::default()),
+            ),
+            agent_steer: ProcessLocal::new(
+                "agent_steer",
+                Arc::new(agent_steer::AgentSteer::default()),
             ),
             agent_queues: ProcessLocal::new("agent_queues", Arc::new(Mutex::new(HashMap::new()))),
             queue_versions_shown: ProcessLocal::new("queue_versions_shown", Arc::default()),
@@ -20782,6 +20789,8 @@ impl WorkspaceApi for Services {
             // Conversation goal (§5.5): `/goal`, `agent.setGoal` and the
             // per-turn goal block.
             caps.insert("conversationGoal".into(), serde_json::json!(1));
+            // Agent steer (§5.5 "Steering a running turn").
+            caps.insert("agentSteer".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -32783,6 +32792,10 @@ impl WorkspaceApi for Services {
         }
     }
 
+    fn agent_is_steerable(&self, agent_id: AgentId) -> bool {
+        self.agent_steer.steerable(&agent_id)
+    }
+
     fn agent_activity_flags(&self, agent_id: AgentId) -> BoxFuture<'_, serde_json::Value> {
         Box::pin(async move {
             // Load only session metadata: activity and liveness do not need
@@ -33125,6 +33138,10 @@ impl WorkspaceApi for Services {
                             options,
                         )
                         .await
+                } else if crate::agent_ops::is_steer_priority(priority.as_deref()) {
+                    manager
+                        .steer_send_message(agent_id, workspace_id, content, message_id, options)
+                        .await
                 } else {
                     manager
                         .send_message(agent_id, workspace_id, content, message_id, options)
@@ -33176,6 +33193,24 @@ impl WorkspaceApi for Services {
                         .await
                 }
             }
+        }))
+    }
+
+    fn agent_steer_queued_message_now(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        message_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            self.require_agent_member_in(&agent_id, &workspace_id)
+                .await?;
+            let manager = self.agent_manager().ok_or_else(|| {
+                Error::Unsupported("steering a queued message requires an agent manager".into())
+            })?;
+            manager
+                .steer_queued_message_now(agent_id, workspace_id, message_id)
+                .await
         }))
     }
 

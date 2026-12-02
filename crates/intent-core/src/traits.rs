@@ -2473,6 +2473,14 @@ pub trait WorkspaceApi: Send + Sync {
         false
     }
 
+    /// Whether `agent_id`'s live provider session can take a steer
+    /// (PROTOCOL §5.5 "Steering a running turn"; the `steerable` field).
+    /// Synchronous (no I/O); default `false`.
+    fn agent_is_steerable(&self, agent_id: AgentId) -> bool {
+        let _ = agent_id;
+        false
+    }
+
     /// The daemon-owned runtime activity flags for `agent_id` as the object
     /// `{ isResponding, isWaitingOnTool, isWaitingForOtherAgents, waitingForAgentIds }`
     /// (PROTOCOL §5.5/§7.1): the BE-authoritative port of the FE agent-state
@@ -2692,6 +2700,24 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::agent_send_queued_message_now not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `agent.sendQueuedMessageNow { mode: "steer" }` (PROTOCOL §5.5,
+    /// "Steering a running turn"): deliver the queued entry under the
+    /// `priority: "steer"` rules. A busy agent that cannot steer answers
+    /// `steer-unsupported` and the entry stays queued.
+    fn agent_steer_queued_message_now(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        message_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id, message_id);
+        Box::pin(async {
+            Err(Error::Unsupported(
+                "steering a queued message requires an agent manager".to_string(),
             ))
         })
     }

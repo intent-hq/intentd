@@ -108,6 +108,7 @@ impl OriginalTurn {
 
 mod monitor_wake;
 mod repository_origin;
+mod steer;
 mod turn_lifecycle;
 #[cfg(test)]
 mod turn_schedule;
@@ -3125,6 +3126,9 @@ struct AgentHandle {
     /// The per-agent idle-notification listener (monorepo#855), installed by
     /// `create_agent` after the handle lands; aborted when the handle drops.
     wake_listener: Option<JoinHandle<()>>,
+    /// The steer route of this child's handshake (PROTOCOL §5.5, agent
+    /// steer); dropping the handle clears it and reports `steerable: false`.
+    steer_lease: Option<crate::agent_steer::SteerLease>,
 }
 
 #[cfg(test)]
@@ -5031,6 +5035,7 @@ impl AgentManager {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Concurrency safety: fully reap any stale handle + child for this agent
         // BEFORE installing the new one, reusing the process-group teardown.
@@ -5552,6 +5557,15 @@ impl AgentManager {
                 }
             }
         }
+        boxed_await(|| {
+            self.install_steer_route(
+                agent_id,
+                &session_record.workspace_id,
+                provider,
+                handshake.initialize.meta.as_ref(),
+            )
+        })
+        .await;
 
         // Per the ACP schema, http/sse `McpServer` entries are only valid when
         // the agent advertised `mcpCapabilities.http`/`sse` in `initialize` —
@@ -6702,6 +6716,33 @@ impl AgentManager {
     /// combined delivery), the preempted message's text is delivered ahead of
     /// `content` in the same prompt body, so the interrupt turn honors both
     /// messages in order.
+    /// One notice block per `noteIds` entry (Fidelity B, PROTOCOL §5.5):
+    /// the note's id, title and embedded image URLs, never its content.
+    async fn note_reference_blocks(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_ids: Option<&Value>,
+    ) -> Vec<ContentBlock> {
+        let ids: Vec<String> = note_ids
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut blocks = Vec::new();
+        if ids.is_empty() {
+            return blocks;
+        }
+        for note in self.services.load_note_references(workspace_id, &ids).await {
+            let notice =
+                note_reference_notice(&note.title, &note.id, &note.image_urls, note.omitted);
+            blocks.extend(text_prompt(&notice));
+        }
+        blocks
+    }
+
     async fn build_turn_prompt(
         &self,
         agent_id: &AgentId,
@@ -6866,19 +6907,8 @@ impl AgentManager {
         // `contextReferences` (port of the FE reference builder in
         // `agent-backend-handler.service.ts`); an explicit `stdinContext`
         // always wins.
-        let synthesised = match options.stdin_context.as_deref() {
-            Some(ctx) if !ctx.is_empty() => None,
-            _ => build_stdin_context_from_context_references(options.context_references.as_ref()),
-        };
-        let stdin_context = match options.stdin_context.as_deref() {
-            Some(ctx) if !ctx.is_empty() => Some(ctx),
-            _ => synthesised.as_deref().filter(|ctx| !ctx.is_empty()),
-        };
-        // App knowledge follows the installed daemon, including for old Assistant chats.
-        let assistant_context = workspace_id
-            .is_chief()
-            .then(|| crate::assistant_context::turn_context(stdin_context));
-        let stdin_context = assistant_context.as_deref().or(stdin_context);
+        let stdin_context = turn_stdin_context(workspace_id, options);
+        let stdin_context = stdin_context.as_deref();
         // Per-turn agent state snapshot (`current ws.agent.snapshot() =>
         // {...}`): the outermost RECURRING per-turn decoration — before
         // context/naming/reminder, after only the fire-once FirstTurnPrepend.
@@ -6987,27 +7017,10 @@ impl AgentManager {
         // full of screenshots cannot overflow the provider image budget and
         // fail every turn while it is in context; the agent reads what it
         // needs with `ws.note.read` / `ws.note.readAsset`.
-        if let Some(ids_json) = options.note_ids.as_ref() {
-            let ids: Vec<String> = ids_json
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !ids.is_empty() {
-                for note in self.services.load_note_references(workspace_id, &ids).await {
-                    let notice = note_reference_notice(
-                        &note.title,
-                        &note.id,
-                        &note.image_urls,
-                        note.omitted,
-                    );
-                    blocks.extend(text_prompt(&notice));
-                }
-            }
-        }
+        blocks.extend(
+            self.note_reference_blocks(workspace_id, options.note_ids.as_ref())
+                .await,
+        );
         // Auto-unarchive prompt notice: the claim that started THIS turn
         // actually flipped the workspace from Archived to Active
         // (`try_begin_outcome` armed the one-shot flag on the confirmed
@@ -13935,6 +13948,7 @@ impl AgentManager {
             confirmed_effort: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Same teardown fence as a local install: a stop or workspace
         // teardown that armed first wins, and the runtime is stopped.
@@ -15434,6 +15448,24 @@ mod shutdown_writer_tests {
 }
 
 /// One `text` ACP prompt content block for a user message.
+/// The turn's `Context:` text: an explicit non-empty `stdinContext` wins,
+/// else one synthesised from `contextReferences` (port of the FE reference
+/// builder in `agent-backend-handler.service.ts`). An Assistant workspace
+/// adds its app knowledge, which follows the installed daemon.
+fn turn_stdin_context(workspace_id: &WorkspaceId, options: &TurnOptions) -> Option<String> {
+    let stdin_context = match options.stdin_context.as_deref() {
+        Some(ctx) if !ctx.is_empty() => Some(ctx.to_string()),
+        _ => build_stdin_context_from_context_references(options.context_references.as_ref())
+            .filter(|ctx| !ctx.is_empty()),
+    };
+    if workspace_id.is_chief() {
+        return Some(crate::assistant_context::turn_context(
+            stdin_context.as_deref(),
+        ));
+    }
+    stdin_context
+}
+
 fn text_prompt(content: &str) -> Vec<ContentBlock> {
     serde_json::from_value(json!([{ "type": "text", "text": content }])).unwrap_or_default()
 }
@@ -23486,6 +23518,7 @@ mod dead_child_respawn_tests {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         }
     }
 

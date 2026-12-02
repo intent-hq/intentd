@@ -156,6 +156,7 @@ const REGISTERED_EGRESS: &[(&str, Key)] = &[
         "SendQueuedMessageNow",
         Key::Fn("send_queued_message_now_detached"),
     ),
+    ("SendQueuedMessageNow", Key::Fn("steer_queued_message_now")),
     ("Diagnostics", Key::Fn("agent_diagnostics_op")),
     ("Diagnostics", Key::Fn("queue_snapshot_preview")),
 ];

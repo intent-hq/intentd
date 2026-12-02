@@ -101,6 +101,15 @@ pub enum Error {
     #[error("{message}")]
     SecretRequest { code: &'static str, message: String },
 
+    /// `priority: "steer"` reached a busy agent whose live provider session
+    /// cannot take a steer (PROTOCOL §5.5 "Steering a running turn").
+    /// Surfaces as `-32602` with `error.data = { code: "steer-unsupported",
+    /// agentId }`. Nothing was persisted or queued.
+    #[error(
+        "agent {agent_id} cannot be steered: its provider does not support steering a running turn"
+    )]
+    SteerUnsupported { agent_id: String },
+
     /// A conversation goal call (`agent.setGoal`, a `/goal` command) failed
     /// for a documented reason (PROTOCOL §5.5 "Conversation goal").
     /// Surfaces as `-32602` with the exact contract message and
@@ -863,6 +872,7 @@ impl Error {
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
             | Error::SecretRequest { .. }
+            | Error::SteerUnsupported { .. }
             | Error::RepoNameTaken(_)
             | Error::ConversationGoal(_)
             | Error::InvalidInput(_)

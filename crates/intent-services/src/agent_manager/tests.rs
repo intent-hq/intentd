@@ -2715,6 +2715,7 @@ fn mock_handle() -> AgentHandle {
         confirmed_effort: None,
         wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         wake_listener: None,
+        steer_lease: None,
     }
 }
 
@@ -5937,6 +5938,7 @@ fn track_mock_agent_inner(
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -6099,6 +6101,7 @@ fn track_mock_agent_prompt_rpc_error_inner(
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -9956,6 +9959,7 @@ async fn interrupt_on_wedged_transport_still_emits_terminal_events() {
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -24864,6 +24868,7 @@ mod harness_wake_tests {
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         (handle, note_tx)
     }
@@ -26822,6 +26827,40 @@ mod pending_questions_no_gate {
     /// delivers DIRECTLY (claims the slot, no `heldForQuestions`, not
     /// queued), and the pending-questions marker survives the turn — only
     /// the answer-tagged user row clears it.
+    /// A steered `question_answers` row runs the same answer intake as a
+    /// direct send: the pending-questions marker clears (PROTOCOL §5.5).
+    #[tokio::test]
+    async fn steered_answer_clears_the_pending_questions_marker() {
+        let (_tmp, mgr, _bus) = manager_with_bus().await;
+        let mgr = Arc::new(mgr);
+        let (ws, id) = mock_agent(&mgr, "ws-pq-steer", "a-pq-steer").await;
+        let asked = mark_pending(&mgr, &ws, &id).await;
+        let options = TurnOptions {
+            message_metadata: Some(answer_metadata(&asked)),
+            origin: MessageOrigin::User,
+            ..TurnOptions::default()
+        };
+        let r = mgr
+            .persist_steer_row(&id, &ws, "Scope: all", "steer-answer-1", &options, None)
+            .await
+            .expect("steer row");
+        assert_eq!(r["queued"], json!(false));
+        assert!(
+            !mgr.services.questions_pending(&id).await,
+            "the steered answer resolves the pending questions"
+        );
+        let rows = mgr
+            .services
+            .store
+            .get_agent_messages(&id, None)
+            .await
+            .expect("messages");
+        let row = rows.iter().find(|m| m.id == "steer-answer-1").expect("row");
+        let metadata = row.metadata.as_ref().expect("metadata");
+        assert_eq!(metadata["delivery"], "steer");
+        assert_eq!(metadata["type"], "question_answers");
+    }
+
     #[tokio::test]
     async fn automatic_send_delivers_despite_pending_questions() {
         let script = mock_agent_script();

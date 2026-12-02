@@ -3666,6 +3666,12 @@ pub(crate) fn is_interrupt_priority(priority: Option<&str>) -> bool {
     priority == Some("interrupt")
 }
 
+/// Whether a wire `priority` requests steer delivery (PROTOCOL §5.5,
+/// "Steering a running turn"): add the message to the running turn.
+pub(crate) fn is_steer_priority(priority: Option<&str>) -> bool {
+    priority == Some("steer")
+}
+
 /// A2A sender-attribution header (intent-hq/intent#3721, monorepo#1015): prepends
 /// [`crate::harness::Harness::a2a_sender_note`] (+ blank line) to an
 /// agent-origin send's content when `message_metadata` is an object carrying
@@ -5106,6 +5112,9 @@ impl Services {
         lite.waiting_for_agent_ids = waiting_for_agent_ids;
         lite.turn_in_flight = turn_in_flight;
         lite.last_stream_activity_at = last_stream_activity_at;
+        // Agent steer overlay (PROTOCOL §5.5): set at the provider handshake,
+        // cleared when the provider process stops.
+        lite.steerable = self.agent_steer().steerable(&lite.id);
         // Context-occupancy overlay (intent-hq/intent#3797): the latest ACP
         // `usage_update` `used`/`size` for this agent, from the in-memory
         // registry (O(1) map lookup, never persisted). Omitted when no live
@@ -9354,6 +9363,11 @@ impl Services {
             None
         };
         if let Value::Object(map) = &mut out {
+            // Agent steer (PROTOCOL §5.5): the live session's steer support.
+            map.insert(
+                "steerable".to_string(),
+                json!(self.agent_steer().steerable(&session.id)),
+            );
             map.insert(
                 "promptBreakdown".to_string(),
                 intent_core::prompt_breakdown::prompt_breakdown_wire(
@@ -17933,7 +17947,8 @@ impl Services {
     /// `agent.sendToTask`: deliver to the agent assigned to a task note (PROTOCOL §5.5).
     /// `priority: "interrupt"` preempts the assignee's in-flight turn keep-alive
     /// (never killing the child) and delivers immediately when the runtime
-    /// manager is attached; other priorities keep the existing delivery.
+    /// manager is attached; `priority: "steer"` adds the message to the
+    /// running turn; other priorities keep the existing delivery.
     /// The target resolution (`task.assigned_agents.first()`) is mirrored by
     /// the MCP `ws.agent.sendToTask` single-pending guard in
     /// `intent-acp/src/mcp_server/bindings/agent.rs` — if this resolution
@@ -17973,6 +17988,11 @@ impl Services {
             (Some(manager), true) => {
                 manager
                     .interrupt_send_message(agent.clone(), workspace_id, message, None, options)
+                    .await?
+            }
+            (Some(manager), false) if is_steer_priority(priority.as_deref()) => {
+                manager
+                    .steer_send_message(agent.clone(), workspace_id, message, None, options)
                     .await?
             }
             (Some(manager), false) => {

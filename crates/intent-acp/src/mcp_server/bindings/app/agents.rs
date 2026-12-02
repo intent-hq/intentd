@@ -830,6 +830,7 @@ mod tests {
             waiting_on_pr_monitors: vec![],
             waiting_on_script_monitors: vec![],
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
             stats: None,

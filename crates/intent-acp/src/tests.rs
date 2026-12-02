@@ -11477,6 +11477,13 @@ mod wsapi4_bindings_tests {
         /// (sendToTask guard-path tests). Unset → `get_my_task` errors, so
         /// the guard falls through as on a resolution failure.
         task_assignee: Mutex<Option<String>>,
+        /// Agents `agent_is_busy` / `agent_is_steerable` report (agent steer
+        /// default-priority tests).
+        busy_agents: Mutex<Vec<String>>,
+        steerable_agents: Mutex<Vec<String>>,
+        /// When set, the next `priority: "steer"` send fails with
+        /// `SteerUnsupported` (the steerable-then-stopped race).
+        steer_unsupported_once: Mutex<bool>,
         /// When set, overrides the `agent_send_message` result (delivery-shape tests).
         agent_send_result: Mutex<Option<Value>>,
         /// When set, overrides the `agent_send_to_task` result (delivery-shape tests).
@@ -11548,6 +11555,7 @@ mod wsapi4_bindings_tests {
             waiting_on_pr_monitors: vec![],
             waiting_on_script_monitors: vec![],
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
             stats: None,
@@ -11604,6 +11612,22 @@ mod wsapi4_bindings_tests {
     }
 
     impl WorkspaceApi for FakeApi {
+        fn agent_is_busy(&self, agent_id: AgentId) -> bool {
+            self.busy_agents
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a == agent_id.as_str())
+        }
+
+        fn agent_is_steerable(&self, agent_id: AgentId) -> bool {
+            self.steerable_agents
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|a| a == agent_id.as_str())
+        }
+
         // Pin the `workspaceApi.*` output knobs to the legacy behavior (plain
         // pretty JSON, no size limit) so this fixture keeps asserting raw JSON
         // bodies; the TOON/limit paths are covered by
@@ -11813,6 +11837,8 @@ mod wsapi4_bindings_tests {
             self.agent_send_message_ids.lock().unwrap().push(message_id);
             let hold = self.agent_send_hold.lock().unwrap().clone();
             let error = self.agent_send_error.lock().unwrap().clone();
+            let steer_refused = priority.as_deref() == Some("steer")
+                && std::mem::take(&mut *self.steer_unsupported_once.lock().unwrap());
             let result = self
                 .agent_send_result
                 .lock()
@@ -11834,6 +11860,11 @@ mod wsapi4_bindings_tests {
                 ));
                 self.call_order.lock().unwrap().push("send");
                 self.agent_send_landed.notify_one();
+                if steer_refused {
+                    return Err(Error::SteerUnsupported {
+                        agent_id: agent_id.as_str().to_string(),
+                    });
+                }
                 if let Some(e) = error {
                     return Err(Error::Internal(e));
                 }
@@ -13581,6 +13612,88 @@ mod wsapi4_bindings_tests {
         assert_eq!(calls[2].2.as_deref(), Some("interrupt"));
     }
 
+    /// Agent steer (PROTOCOL §5.5): an omitted priority steers a busy
+    /// steerable target and interrupts a busy target that cannot steer or
+    /// an idle one.
+    #[tokio::test]
+    async fn agent_send_default_steers_a_busy_steerable_target() {
+        let (srv, api) = server();
+        api.busy_agents
+            .lock()
+            .unwrap()
+            .extend(["a-1".to_string(), "a-2".to_string()]);
+        api.steerable_agents
+            .lock()
+            .unwrap()
+            .extend(["a-1".to_string(), "a-3".to_string()]);
+        for target in ["a-1", "a-2", "a-3"] {
+            let resp = call(
+                &srv,
+                &format!("return await ws.agent.send('{target}', 'hi');"),
+            )
+            .await;
+            assert_eq!(resp["result"]["isError"], json!(false), "{target}");
+        }
+        let resp = call(
+            &srv,
+            "return await ws.agent.send('a-1', 'hi', 'interrupt');",
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let resp = call(&srv, "return await ws.agent.send('a-2', 'hi', 'steer');").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let calls = api.agent_send_calls.lock().unwrap();
+        let priorities: Vec<_> = calls.iter().map(|c| c.2.as_deref()).collect();
+        assert_eq!(
+            priorities,
+            [
+                Some("steer"),
+                Some("interrupt"),
+                Some("interrupt"),
+                Some("interrupt"),
+                Some("steer"),
+            ]
+        );
+    }
+
+    /// A default steer that loses the race with the provider stopping is
+    /// retried once as an interrupt; an explicit steer surfaces the refusal.
+    #[tokio::test]
+    async fn agent_send_default_steer_falls_back_to_interrupt_when_refused() {
+        let (srv, api) = server();
+        api.busy_agents.lock().unwrap().push("a-1".to_string());
+        api.steerable_agents.lock().unwrap().push("a-1".to_string());
+        *api.steer_unsupported_once.lock().unwrap() = true;
+        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi');").await;
+        assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+        {
+            let calls = api.agent_send_calls.lock().unwrap();
+            let priorities: Vec<_> = calls.iter().map(|c| c.2.as_deref()).collect();
+            assert_eq!(priorities, [Some("steer"), Some("interrupt")]);
+        }
+        *api.steer_unsupported_once.lock().unwrap() = true;
+        let resp = call(&srv, "return await ws.agent.send('a-1', 'hi', 'steer');").await;
+        assert_eq!(resp["result"]["isError"], json!(true), "{resp}");
+        assert!(text(&resp).contains("cannot be steered"), "{resp}");
+    }
+
+    /// `sendToTask` resolves the default against the task's assignee.
+    #[tokio::test]
+    async fn agent_send_to_task_default_steers_a_busy_steerable_assignee() {
+        let (srv, api) = server();
+        *api.task_assignee.lock().unwrap() = Some("a-1".to_string());
+        api.busy_agents.lock().unwrap().push("a-1".to_string());
+        api.steerable_agents.lock().unwrap().push("a-1".to_string());
+        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        api.steerable_agents.lock().unwrap().clear();
+        let resp = call(&srv, "return await ws.agent.sendToTask('tn-1', 'hi');").await;
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let calls = api.agent_send_to_task_calls.lock().unwrap();
+        assert_eq!(calls[0].2.as_deref(), Some("steer"));
+        assert_eq!(calls[1].2.as_deref(), Some("interrupt"));
+    }
+
     #[tokio::test]
     async fn agent_send_with_caller_registers_sub1_watch() {
         let (srv, api) = server_with_caller("caller-1");
@@ -15166,6 +15279,7 @@ mod workspace_apply_proposal_tests {
             waiting_on_pr_monitors: vec![],
             waiting_on_script_monitors: vec![],
             turn_in_flight: true,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
             stats: None,
