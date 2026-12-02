@@ -2320,8 +2320,8 @@ file inside a folder). **Browsers** opens the first browser in its list; **Shell
 opens the first terminal, creating one when none exists. Like **Related**, these two
 show only when they have something to list: **Browsers** while the workspace has a
 browser tab or a running script serves a page, **Shells** while it has a terminal or a
-saved script, or its scripts are still loading or failed to load. Open a new browser or terminal from the **File** menu, the command
-palette, or a panel's new-tab menu. A grey dot on **Shells** means open terminals or a
+script, or its scripts are still loading or failed to load. Open a new browser or
+terminal from the **File** menu, the command palette, or a panel's new-tab menu. A grey dot on **Shells** means open terminals or a
 running script. Older versions may differ. A click in the collapsed
 rail opens the section's default content immediately. With one pane selected,
 arrow keys select a section without opening main content. With multiple panes
