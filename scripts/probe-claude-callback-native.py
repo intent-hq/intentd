@@ -278,9 +278,7 @@ class OriginalProcessTree:
             self.closed = True
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
-def process_limit():
-    # RLIMIT_NPROC counts the shared host UID's threads, not just this tree.
-    # Bound the absolute UID total without assuming the host has <128 threads.
+def uid_threads():
     threads = 0
     for path in Path("/proc").glob("[0-9]*"):
         try:
@@ -288,7 +286,12 @@ def process_limit():
                 threads += len(list((path / "task").iterdir()))
         except FileNotFoundError:
             pass
-    value = threads + 128
+    return threads
+
+def process_limit():
+    # RLIMIT_NPROC counts the shared host UID's threads, not just this tree.
+    # Bound the absolute UID total without assuming the host has <128 threads.
+    value = uid_threads() + 128
     require(value <= 4096, "host UID exceeds the bounded process budget")
     return value
 

@@ -21,13 +21,19 @@ SPEC = importlib.util.spec_from_file_location("native_probe", Path(__file__).wit
 probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
 
+def patch_process_budget(test):
+    # RLIMIT_NPROC counts every thread of this UID on the host, so a fixed
+    # budget makes fork() fail in inert children on busy dev hosts. Keep the
+    # production shape (live count plus headroom) without its absolute cap.
+    budget = patch.object(probe, "process_limit", side_effect=lambda: probe.uid_threads() + 1024)
+    budget.start(); test.addCleanup(budget.stop)
+
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="native-runner-inert-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        budget = patch.object(probe, "process_limit", return_value=4096)
-        budget.start(); self.addCleanup(budget.stop)
+        patch_process_budget(self)
 
     def args(self):
         return argparse.Namespace(case="containment", output=self.root / "result", bundle=None,
@@ -184,8 +190,7 @@ class CleanupOwnershipTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="native-cleanup-inert-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        budget = patch.object(probe, "process_limit", return_value=4096)
-        budget.start(); self.addCleanup(budget.stop)
+        patch_process_budget(self)
 
     @staticmethod
     def command(code):
