@@ -1234,8 +1234,8 @@ board: click to open the preview, double-click to open the workspace. Drag the
 background or a card, or use the arrow keys, to pan.
 
 Agents in a parent and its children can read each other's spec, notes and agent
-conversations and send each other messages, in any repository. An agent's first turn
-names the parent and children, so it can look them up when that helps. Ask an agent to check
+conversations and send each other messages, in any repository. An agent's first turn in a
+child workspace names its parent, so it can look the parent up when that helps. Ask an agent to check
 the parent's spec or to tell a child's agent about a change. Grandparents and other
 workspaces are reached only through the usual same-repository sibling reads. While a
 workspace is shared with guests, its agents cannot reach its parent or children this way.

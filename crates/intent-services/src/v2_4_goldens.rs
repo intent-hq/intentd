@@ -296,11 +296,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(naming_nudge(None, None));
     same!(role_reminder_prefix("Implementor", "Stay in scope."));
     same!(conversation_goal_block("Ship it.\nDone when green."));
-    same!(lineage_note(
-        Some(("ws-p", "Parent")),
-        &[("ws-c", "Child")],
-        1
-    ));
+    same!(lineage_note("ws-p", "Parent"));
     same!(setup_in_progress_notice("Setup Script"));
     same!(setup_failed_notice(Some(3), "Setup Script"));
     same!(setup_failed_notice(None, "Setup Script"));

@@ -126,43 +126,17 @@ impl Harness for V3_17 {
         ))
     }
 
-    fn lineage_note(
-        &self,
-        parent: Option<(&str, &str)>,
-        children: &[(&str, &str)],
-        more_children: usize,
-    ) -> Option<String> {
-        if parent.is_none() && children.is_empty() {
-            return None;
-        }
-        let row = |(id, title): (&str, &str)| {
-            let title =
-                super::v1::single_line_name(Some(title)).unwrap_or_else(|| "Untitled".to_string());
-            format!("{id} \"{}\"", title.replace('"', "'"))
-        };
-        let mut parts = Vec::new();
-        if let Some(parent) = parent {
-            parts.push(format!(
-                "This workspace was started from workspace {} (its parent).",
-                row(parent)
-            ));
-        }
-        if !children.is_empty() {
-            let mut rows: Vec<String> = children.iter().copied().map(row).collect();
-            if more_children > 0 {
-                rows.push(format!("and {more_children} more"));
-            }
-            let list = rows.join(", ");
-            parts.push(format!(
-                "Workspaces started from it (its children): {list}."
-            ));
-        }
+    fn lineage_note(&self, parent_id: &str, parent_title: &str) -> Option<String> {
+        let title = super::v1::single_line_name(Some(parent_title))
+            .unwrap_or_else(|| "Untitled".to_string())
+            .replace('"', "'");
         Some(format!(
-            "[System: workspace lineage. {} If it helps this task, read their spec, notes and \
-             agent conversations with ws.crossWorkspace.* (readNote, listNotes, listAgents, \
-             readConversation) or message their agents with ws.crossWorkspace.send; \
-             ws.workspace.details() lists them. Not shown to the user.]",
-            parts.join(" ")
+            "[System: workspace lineage. This workspace was started from workspace \
+             {parent_id} \"{title}\" (its parent). If it helps this task, read its spec, notes \
+             and agent conversations with ws.crossWorkspace.* (readNote, listNotes, listAgents, \
+             readConversation) or message its agents with ws.crossWorkspace.send; \
+             ws.workspace.details() lists the parent and any child workspaces. Not shown to \
+             the user.]"
         ))
     }
 
@@ -483,26 +457,18 @@ mod tests {
     }
 
     #[test]
-    fn lineage_note_lists_relatives_and_counts_the_rest() {
-        assert_eq!(V3_17.lineage_note(None, &[], 0), None);
+    fn lineage_note_names_the_parent_on_one_line() {
         let note = V3_17
-            .lineage_note(
-                Some(("ws-p", "Parent \"one\"\nline")),
-                &[("ws-a", "A"), ("ws-b", "")],
-                3,
-            )
+            .lineage_note("ws-p", "Parent \"one\"\nline")
             .expect("note");
         assert!(note.starts_with("[System: workspace lineage."), "{note}");
         assert!(
             note.contains("ws-p \"Parent 'one' line\" (its parent)"),
             "{note}"
         );
-        assert!(
-            note.contains("ws-a \"A\", ws-b \"Untitled\", and 3 more."),
-            "{note}"
-        );
-        let child_only = V3_17.lineage_note(None, &[("ws-a", "A")], 0).expect("note");
-        assert!(!child_only.contains("its parent"), "{child_only}");
+        assert!(!note.contains('\n'), "{note}");
+        let blank = V3_17.lineage_note("ws-p", "  ").expect("note");
+        assert!(blank.contains("ws-p \"Untitled\""), "{blank}");
     }
 
     #[test]

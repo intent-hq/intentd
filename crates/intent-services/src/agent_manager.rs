@@ -6570,14 +6570,13 @@ impl AgentManager {
         }
     }
 
-    /// Children named in the lineage note; the rest are counted.
-    const LINEAGE_NOTE_MAX_CHILDREN: usize = 5;
-
     /// The fire-once hidden lineage note (§5.1 "Workspace lineage") for the
-    /// agent's first turn: the workspace's parent and children, so the agent
-    /// can choose to look them up. `None` after the first turn, without
-    /// lineage, in the Assistant workspace, and while the workspace has
-    /// guest collaborators (lineage access is off then).
+    /// agent's first turn: the workspace's parent, which never changes, so
+    /// the agent can choose to look it up. Children change over the
+    /// workspace's life and are left to `ws.workspace.details()`. `None`
+    /// after the first turn, without a visible parent, in the Assistant
+    /// workspace, and while the workspace has guest collaborators (lineage
+    /// access is off then).
     async fn build_lineage_note(
         &self,
         agent_id: &AgentId,
@@ -6587,21 +6586,15 @@ impl AgentManager {
             return None;
         }
         let store = &self.services.store;
+        let current = store.get_workspace(workspace_id).await.ok()?;
+        let parent_id = current
+            .parent_workspace_id
+            .filter(|id| !id.is_chief() && !id.is_home_record())?;
         if store.agent_has_assistant_message(agent_id).await.ok()? {
             return None;
         }
-        let current = store.get_workspace(workspace_id).await.ok()?;
-        let shown_relative =
-            |w: &intent_core::Workspace| w.status != intent_core::WorkspaceStatus::Deleted;
-        let parent = match current.parent_workspace_id.as_ref() {
-            Some(id) if !id.is_chief() && !id.is_home_record() => {
-                store.get_workspace(id).await.ok().filter(shown_relative)
-            }
-            _ => None,
-        };
-        let mut children = store.list_workspace_children(workspace_id).await.ok()?;
-        children.retain(shown_relative);
-        if parent.is_none() && children.is_empty() {
+        let parent = store.get_workspace(&parent_id).await.ok()?;
+        if parent.status == intent_core::WorkspaceStatus::Deleted {
             return None;
         }
         if store
@@ -6613,17 +6606,7 @@ impl AgentManager {
         {
             return None;
         }
-        let shown: Vec<(&str, &str)> = children
-            .iter()
-            .take(Self::LINEAGE_NOTE_MAX_CHILDREN)
-            .map(|w| (w.id.as_str(), w.title.as_str()))
-            .collect();
-        let more = children.len().saturating_sub(shown.len());
-        crate::harness::latest().lineage_note(
-            parent.as_ref().map(|w| (w.id.as_str(), w.title.as_str())),
-            &shown,
-            more,
-        )
+        crate::harness::latest().lineage_note(parent.id.as_str(), &parent.title)
     }
 
     /// The workspace setup-stage notice for a turn starting now (§6.5),
@@ -6992,7 +6975,7 @@ impl AgentManager {
         // provisional — and told once when the script failed. Never persisted.
         let setup_notice = self.build_setup_notice(agent_id, workspace_id);
         // Hidden workspace-lineage note (§5.1): fire-once on the agent's
-        // first turn when the workspace has a parent or children.
+        // first turn in a workspace started from another one.
         let lineage_note = self.build_lineage_note(agent_id, workspace_id).await;
         // FirstTurnPrepend fallback (§18.1): for providers with no (usable)
         // native system-prompt mechanism (codex, cortex, pi, grok, mock), the
@@ -21884,12 +21867,13 @@ mod role_reminder_tests {
             }
         };
 
-        // The child's agent is told about its parent, the parent's about its child.
+        // The child's agent is told about its parent. Children change over a
+        // workspace's life, so the parent's agent gets no note.
         let kid_text = built(kid_agent.clone(), child_id.clone()).await;
         assert!(kid_text.contains("workspace lineage"), "{kid_text}");
         assert!(kid_text.contains("ws-1 \"WS\""), "{kid_text}");
         let parent_text = built(agent_id.clone(), parent_id.clone()).await;
-        assert!(parent_text.contains("ws-kid \"Kid work\""), "{parent_text}");
+        assert!(!parent_text.contains("workspace lineage"), "{parent_text}");
 
         // Fire-once: no note after the agent's first turn.
         store
@@ -21919,18 +21903,23 @@ mod role_reminder_tests {
         store.upsert_principal(&guest).await.unwrap();
         store
             .add_workspace_member(
-                &parent_id,
+                &child_id,
                 &guest.id,
                 intent_core::WorkspaceRole::Collaborator,
             )
             .await
             .unwrap();
-        let shared = built(agent_id.clone(), parent_id.clone()).await;
+        let second_kid = AgentId::from("agent-kid-2");
+        store
+            .insert_agent_session(&session(&second_kid, &child_id, None))
+            .await
+            .unwrap();
+        let shared = built(second_kid, child_id.clone()).await;
         assert!(!shared.contains("workspace lineage"), "{shared}");
     }
 
     #[tokio::test]
-    async fn no_lineage_note_without_a_parent_or_children() {
+    async fn no_lineage_note_without_a_parent() {
         let (mgr, agent_id, _db) = manager_with(None, None).await;
         let text = prompt_text(
             &mgr.build_turn_prompt(
