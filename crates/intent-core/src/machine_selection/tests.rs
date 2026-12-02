@@ -1782,7 +1782,7 @@ fn load_aware_help_points_at_each_machines_load() {
         "`local` is this backend's host in the same shape, counting every agent it runs",
         "the whole host's CPU use",
         "has no `load`",
-        "prefer the machine with the most free slots",
+        "the backend places agents itself",
     ] {
         assert!(reference.contains(doc), "{doc} missing: {reference}");
     }

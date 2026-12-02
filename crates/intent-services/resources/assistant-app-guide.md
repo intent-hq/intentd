@@ -902,7 +902,11 @@ own; hover the machine's name for the agent limit and the whole computer's CPU a
 updates within seconds of an agent starting or stopping; CPU and memory refresh when they
 move noticeably. Older machines show no CPU or memory. Newer agent sessions see the same figures when they choose a machine, so a coordinator can spread
 sub-agents onto the least busy one. An agent started without a **Start on** choice runs on the first row that can run
-it; a sub-agent started by an agent on this computer stays here. Pending frontend release (not in
+it. A sub-agent that an agent starts without naming a machine (or naming only a platform) runs
+where its parent runs when that place has the platform, provider, model and room for it;
+otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
+Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
+sub-agents on its machine even when it was full. Pending frontend release (not in
 current builds): above the list, the owner can set **Start new agents on** to **First available in
 order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by

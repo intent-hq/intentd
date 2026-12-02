@@ -205,20 +205,24 @@ impl Services {
         })?;
         let model = session.model.clone().filter(|m| !m.trim().is_empty());
         let walked = self
-            .walk_machine_order(&provider, |placement| {
-                let provider = provider.clone();
-                let model = model.clone();
-                async move {
-                    self.admit_remote_agent(
-                        workspace_id,
-                        &provider,
-                        model.as_deref(),
-                        &placement,
-                        false,
-                    )
-                    .await
-                }
-            })
+            .walk_machine_order(
+                &provider,
+                &intent_core::placement::AgentPlacement::default(),
+                |placement| {
+                    let provider = provider.clone();
+                    let model = model.clone();
+                    async move {
+                        self.admit_remote_agent(
+                            workspace_id,
+                            &provider,
+                            model.as_deref(),
+                            &placement,
+                            false,
+                        )
+                        .await
+                    }
+                },
+            )
             .await;
         let (view, picked) = match walked? {
             Some(admitted) => admitted,
