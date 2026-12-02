@@ -106,6 +106,15 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          a replica may enforce a cap one follower lag old; stage D needs the cap read \
          from the document in the write, or that lag accepted",
     ),
+    (
+        "home_setup_status",
+        "the workspace row a request-safe workspace write replies with carries its home's \
+         setup status from this process's `home_setups` (`attach_workspace_membership`, a \
+         `ProcessLocal::accepted_read`); every other access, the setup's own updates \
+         included, still trips. The status is in memory in the process that opened the \
+         home; stage D needs it shared (or the row's `setup` left to that process), or a \
+         replica replies without a setup in progress",
+    ),
 ];
 
 /// The log one scope writes; clones share it.

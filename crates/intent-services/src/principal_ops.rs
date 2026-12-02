@@ -1855,7 +1855,14 @@ impl Services {
             match self.store.get_shown_workspace_home(&ws.id).await {
                 Ok(home) => {
                     ws.home = home.map(|mut home| {
-                        self.home_setups.attach(&ws.id, &mut home, false);
+                        // The one request-safe read of the setup status
+                        // (the row a workspace write replies with); every
+                        // other access still trips `home_setups`.
+                        intent_core::request_scope::ProcessLocal::accepted_read(
+                            &self.home_setups,
+                            "home_setup_status",
+                        )
+                        .attach(&ws.id, &mut home, false);
                         Box::new(home)
                     });
                 }
