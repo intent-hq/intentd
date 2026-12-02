@@ -9784,7 +9784,7 @@ mod tests {
             )
             .into(),
             head_sha: Some(head.into()),
-            head_ref: None,
+            head_ref: Some(pick(b, "feat", "feat-rebased").into()),
             conversation_count: pick(b, 1, 3),
             review_comment_count: pick(b, 2, 5),
             requirements: MergeRequirements {
