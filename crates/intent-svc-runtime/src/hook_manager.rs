@@ -7511,6 +7511,18 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_that_hits_shutdown_stays_active_and_runs_again() {
+        async fn set_gate(svc: &Services, gate: &mut intent_core::Note, content: &str) {
+            gate.content = content.to_string();
+            svc.store()
+                .update_note(
+                    &svc.store()
+                        .lock_note_content(&gate.workspace_id, &gate.id)
+                        .await,
+                    gate,
+                )
+                .await
+                .unwrap();
+        }
         let (_tmp, _root, svc, ws, owner) = setup().await;
         let mut gate = note(&ws, "gate-note", "skip");
         svc.store().insert_note(&gate).await.unwrap();
@@ -7530,18 +7542,6 @@ mod tests {
         let scheduled_for = hook.next_run_at.clone();
 
         svc.host_exec_runtime().shutdown().await;
-        async fn set_gate(svc: &Services, gate: &mut intent_core::Note, content: &str) {
-            gate.content = content.to_string();
-            svc.store()
-                .update_note(
-                    &svc.store()
-                        .lock_note_content(&gate.workspace_id, &gate.id)
-                        .await,
-                    gate,
-                )
-                .await
-                .unwrap();
-        }
         set_gate(&svc, &mut gate, "exec").await;
         svc.hook_run_now_op(&ws, &hook.hook_id)
             .await
