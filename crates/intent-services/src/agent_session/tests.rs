@@ -10250,6 +10250,7 @@ async fn suspend_enrollment_flush_leaves_a_foreign_pin_to_its_teardown() {
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
     };
     let enrolled = services
@@ -10347,6 +10348,7 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
     };
     let flushed = services
@@ -10395,6 +10397,7 @@ async fn interrupt_flush_stamps_the_turn_window_from_the_live_slot() {
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
     };
     let flushed = services
@@ -12757,4 +12760,219 @@ async fn interrupt_claim_and_cleanup_before_wake_claim_records_one_tally() {
     assert_eq!(sum(|r| r.tool_calls_failed), 1);
     assert_eq!(sum(|r| r.runs), 0);
     assert_eq!(sum(|r| r.total_run_ms), 0);
+}
+
+/// A steer closes the assistant row (PROTOCOL §5.5): finished output stays
+/// in the old row, and a tool call still running moves to the new row with
+/// every block after it, re-stamped, so its completion patches the new row.
+#[tokio::test]
+async fn steer_split_moves_running_tool_calls_to_the_new_row() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("before".to_string());
+    for update in [
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Looking." } }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "done", "title": "Read a.rs", "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "done", "status": "completed", "rawOutput": "ok" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "running", "title": "Run tests", "kind": "execute", "status": "in_progress" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Still running." } }),
+    ] {
+        services
+            .route_notification(
+                &tool_call_notification(&update),
+                &agent_id,
+                &workspace_id,
+                &mut transcript,
+            )
+            .await;
+    }
+    let (old_id, kept) = transcript.split_off("after".into()).expect("split");
+    assert_eq!(old_id, "before");
+    let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(kept_ids, ["before:0", "before:1", "before:2"], "{kept:?}");
+    assert_eq!(transcript.message_id, "after");
+    services
+        .route_notification(
+            &tool_call_notification(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "running", "status": "completed", "rawOutput": "passed"
+            })),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    let blocks = transcript.into_blocks();
+    let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["after:0", "after:1", "after:2"], "{blocks:?}");
+    assert_eq!(blocks[0]["type"], "tool_use");
+    assert_eq!(blocks[0]["metadata"]["status"], "completed", "{blocks:?}");
+    assert_eq!(blocks[1]["text"], "Still running.");
+    assert_eq!(blocks[2]["type"], "tool_result");
+    assert_eq!(blocks[2]["output"], "passed");
+}
+
+/// No tool call running: the whole output so far stays in the old row and
+/// the new row starts empty.
+#[test]
+fn steer_split_without_running_tools_keeps_all_output() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Output before the steer.", false);
+    let (_, kept) = transcript.split_off("after".into()).expect("split");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["text"], "Output before the steer.");
+    transcript.push_chunk("After.", false);
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks[0]["id"], "after:0");
+    assert_eq!(blocks[0]["text"], "After.");
+}
+
+/// A block staged mid-turn under the old id cannot move: the split is
+/// refused and the transcript is unchanged.
+#[test]
+fn steer_split_refuses_to_move_a_staged_block() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_block(
+        json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
+    );
+    transcript.tool_use_index.insert("running".into(), 0);
+    transcript.open_tool_calls.insert("running".into());
+    transcript
+        .push_block(json!({ "type": "tool_result", "output": "big", "outputTruncated": true }));
+    transcript.prestaged.insert(1);
+    assert!(transcript.split_off("after".into()).is_none());
+    assert_eq!(transcript.message_id, "before");
+    assert_eq!(transcript.blocks.len(), 2);
+}
+
+/// Finding the split point changes nothing but the pending text, so a row
+/// that fails to store leaves the turn whole.
+#[test]
+fn steer_split_point_keeps_the_turn_whole_until_applied() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Output before the steer.", false);
+    assert_eq!(transcript.split_point(), Some(1));
+    assert_eq!(transcript.message_id, "before");
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["id"], "before:0");
+}
+
+/// A Stop that lands while a steer split is storing its closed row: the
+/// interrupt flush stores the closed row first, then the interrupted tail,
+/// whether or not the split's own write already committed.
+#[tokio::test]
+async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
+    for prefix_committed in [false, true] {
+        let (_tmp, services, _bus, agent_id, _ws) = setup().await;
+        let prefix_blocks = vec![json!({ "id": "a:0", "type": "text", "text": "before" })];
+        if prefix_committed {
+            services
+                .store
+                .append_agent_message_prestaged(
+                    &agent_id,
+                    "a",
+                    "assistant",
+                    &Value::Array(prefix_blocks.clone()),
+                    None,
+                    "2026-01-01T00:00:01Z",
+                )
+                .await
+                .unwrap();
+        }
+        let live = super::LiveTurn {
+            message_id: "b".to_string(),
+            blocks: vec![json!({ "id": "b:0", "type": "tool_use", "name": "Bash" })],
+            final_text_block_open: false,
+            started_at: "2026-01-01T00:00:01Z".to_string(),
+            last_activity_at: "2026-01-01T00:00:01Z".to_string(),
+            last_activity_emit: None,
+            flush_pending: true,
+            flush_failed: false,
+            pending_prefix: Some(super::SplitPrefix {
+                message_id: "a".to_string(),
+                blocks: prefix_blocks.clone(),
+                metadata: json!({}),
+                created_at: "2026-01-01T00:00:01Z".to_string(),
+            }),
+            tool_tally: super::ToolTallyCell::default(),
+        };
+        let outcome = services
+            .flush_partial_turn_on_interruption(
+                &agent_id,
+                live,
+                super::InterruptReason::UserStop,
+                None,
+                true,
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            super::InterruptFlushOutcome::Appended("b".to_string())
+        );
+        let rows = services
+            .store
+            .get_agent_messages(&agent_id, None)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"], "committed={prefix_committed}");
+    }
+}
+
+/// A split whose closed row cannot be stored is undone exactly.
+#[test]
+fn steer_split_restore_puts_the_turn_back() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Looking.", false);
+    transcript.push_block(
+        json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
+    );
+    transcript.tool_use_index.insert("running".into(), 1);
+    transcript.open_tool_calls.insert("running".into());
+    let at = transcript.split_point().expect("split point");
+    let saved = transcript.split_state();
+    let (old_id, prefix) = transcript.split_off_at(at, "after".into());
+    assert_eq!(transcript.tool_use_index["running"], 0);
+    transcript.restore_split(saved, old_id, prefix);
+    assert_eq!(transcript.message_id, "before");
+    assert_eq!(transcript.tool_use_index["running"], 1);
+    let ids: Vec<String> = transcript
+        .into_blocks()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["before:0", "before:1"]);
+}
+
+/// A pending steer prefix that cannot be stored stops the interrupt flush:
+/// it reports `Failed` and the pinned slot keeps the prefix for a retry.
+#[tokio::test]
+async fn interrupt_flush_keeps_the_slot_when_the_steer_prefix_fails() {
+    let (_tmp, services, _bus, _seeded, _ws) = setup().await;
+    // No agent_session row: every append fails the foreign key, a genuine
+    // store error.
+    let agent_id = AgentId::from("agent-prefix-fails");
+    let prefix = super::SplitPrefix {
+        message_id: "a".to_string(),
+        blocks: vec![json!({ "id": "a:0", "type": "text", "text": "before" })],
+        metadata: json!({}),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+    };
+    assert!(!services.store_split_prefix(&agent_id, prefix.clone()).await);
+    services.set_live_turn(&agent_id, "b", partial_blocks());
+    services.pin_live_turn(&agent_id);
+    if let Ok(mut slots) = services.live_turns.lock() {
+        slots.get_mut(&agent_id).unwrap().pending_prefix = Some(prefix);
+    }
+    let flushed = services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("the pinned slot was there to flush");
+    assert_eq!(flushed.outcome, super::InterruptFlushOutcome::Failed);
+    let slot = services.live_turn(&agent_id).expect("slot kept");
+    assert!(slot.flush_pending && slot.flush_failed);
+    assert_eq!(
+        slot.pending_prefix.map(|p| p.message_id).as_deref(),
+        Some("a"),
+        "the prefix stays for the retry"
+    );
 }

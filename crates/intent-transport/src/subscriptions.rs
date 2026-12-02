@@ -1656,12 +1656,44 @@ impl ChatDeltaState {
     /// entities.
     pub(crate) async fn delta(&mut self, api: &dyn WorkspaceApi, event: &Event) -> Option<Value> {
         match event.event_type.as_str() {
-            CHAT_STREAM_DELTA => self.chunk_delta(event),
-            AGENT_TOOL_CALL => self.tool_delta(event),
+            CHAT_STREAM_DELTA | AGENT_TOOL_CALL => {
+                // A steer moves the running turn to a new assistant row
+                // (PROTOCOL §5.5): close the previous row before its
+                // successor's first block, unless the steered row's echo
+                // already closed it.
+                let closed = self.close_superseded_row(api, event).await;
+                let live = if event.event_type == CHAT_STREAM_DELTA {
+                    self.chunk_delta(event)
+                } else {
+                    self.tool_delta(event)
+                };
+                merge_deltas(closed, live)
+            }
             AGENT_STREAM_END => self.finalize(api, event).await,
             AGENT_MESSAGE => self.message_row_delta(api, event).await,
             _ => None,
         }
+    }
+
+    /// The terminal frame for the in-flight row when `event` streams into a
+    /// different assistant row of the same turn (a steer split it), and the
+    /// per-turn state reset; `None` otherwise.
+    async fn close_superseded_row(
+        &mut self,
+        api: &dyn WorkspaceApi,
+        event: &Event,
+    ) -> Option<Value> {
+        let next = event.data.get("messageId").and_then(Value::as_str)?;
+        if self
+            .message_id
+            .as_deref()
+            .is_none_or(|current| current == next)
+        {
+            return None;
+        }
+        let closed = self.reconcile(api).await;
+        self.reset_turn();
+        closed
     }
 
     /// Map an `agent:message` echo for a persisted NON-assistant row (user /
@@ -1697,6 +1729,28 @@ impl ChatDeltaState {
             .await
             .ok()?;
         let messages = conv.get("messages").and_then(Value::as_array)?;
+        // A steer persists the running turn's output so far as its own row
+        // right before the steered user row (PROTOCOL §5.5): when the
+        // in-flight row is stored ahead of this row, close it now, in the
+        // same frame, so it settles above the steered row.
+        let seq_of = |id: &str| {
+            messages
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
+                .and_then(|m| m.get("seq").and_then(Value::as_u64))
+        };
+        let closed = match self.message_id.clone() {
+            Some(current)
+                if seq_of(&current)
+                    .zip(seq_of(&message_id))
+                    .is_some_and(|(row, user)| row < user) =>
+            {
+                let closed = self.reconcile_rows(&current, messages);
+                self.reset_turn();
+                Some(closed)
+            }
+            _ => None,
+        };
         let Some(msg) = messages
             .iter()
             .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id.as_str()))
@@ -1706,7 +1760,7 @@ impl ChatDeltaState {
                 message = %message_id,
                 "agent:message re-read miss; delta dropped"
             );
-            return None;
+            return closed;
         };
         let role = msg.get("role").and_then(Value::as_str).unwrap_or(role);
         // Defense-in-depth: the role above is re-resolved from the persisted
@@ -1714,7 +1768,7 @@ impl ChatDeltaState {
         // payload must still map to `None` (the stream + terminal reconcile
         // owns assistant content).
         if role == "assistant" {
-            return None;
+            return closed;
         }
         let seq = msg.get("seq").and_then(Value::as_u64);
         let ts = msg.get("timestamp").and_then(Value::as_str);
@@ -1735,7 +1789,9 @@ impl ChatDeltaState {
         // entity so subscribers render the human author live, mirroring the
         // `agent.getConversation` row shape. Omitted when absent.
         let author = msg.get("author").filter(|v| !v.is_null());
-        let blocks = msg.get("contentBlocks").and_then(Value::as_array)?;
+        let Some(blocks) = msg.get("contentBlocks").and_then(Value::as_array) else {
+            return closed;
+        };
         let mut added = Vec::new();
         let mut updated = Vec::new();
         for (index, block) in blocks.iter().enumerate() {
@@ -1775,10 +1831,9 @@ impl ChatDeltaState {
             }
             push_entity(&mut added, &mut updated, is_added, entity);
         }
-        if added.is_empty() && updated.is_empty() {
-            return None;
-        }
-        Some(json!({ "added": added, "updated": updated, "removedIds": [] }))
+        let row = (!added.is_empty() || !updated.is_empty())
+            .then(|| json!({ "added": added, "updated": updated, "removedIds": [] }));
+        merge_deltas(closed, row)
     }
 
     /// Map a `chat:stream:delta`: accumulate the chunk and emit the block
@@ -2015,13 +2070,18 @@ impl ChatDeltaState {
                 .map(str::to_string);
         }
         let delta = self.reconcile(api).await;
+        self.reset_turn();
+        delta
+    }
+
+    /// Drop the per-row accumulation once its row is reconciled.
+    fn reset_turn(&mut self) {
         self.text_acc.clear();
         self.media_acc.clear();
         self.seen_ids.clear();
         self.emitted_ids.clear();
         self.message_id = None;
         self.live_blocks.clear();
-        delta
     }
 
     /// Re-read the now-persisted assistant message and emit a terminal delta that
@@ -2093,12 +2153,19 @@ impl ChatDeltaState {
             );
             return Some(self.best_effort_terminal(&message_id));
         };
+        Some(self.reconcile_rows(&message_id, messages))
+    }
+
+    /// The terminal frame for `message_id` built from a re-read page: every
+    /// persisted block of the row, plus `removedIds` for live blocks the row
+    /// does not contain (see [`Self::reconcile`]).
+    fn reconcile_rows(&self, message_id: &str, messages: &[Value]) -> Value {
         let mut added = Vec::new();
         let mut updated = Vec::new();
         let mut persisted_ids: HashSet<String> = HashSet::new();
         if let Some(msg) = messages
             .iter()
-            .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id.as_str()))
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(message_id))
         {
             let seq = msg.get("seq").and_then(Value::as_u64);
             let ts = msg.get("timestamp").and_then(Value::as_str);
@@ -2110,7 +2177,7 @@ impl ChatDeltaState {
                     };
                     persisted_ids.insert(bid.to_string());
                     let is_added = !self.seen_ids.contains(bid);
-                    let mut entity = self.entity(&message_id, block.clone(), seq, ts, true);
+                    let mut entity = self.entity(message_id, block.clone(), seq, ts, true);
                     if let (Some(obj), Some(md)) = (entity.as_object_mut(), metadata) {
                         obj.insert("metadata".to_string(), md.clone());
                     }
@@ -2125,7 +2192,7 @@ impl ChatDeltaState {
             .cloned()
             .collect();
         removed.sort();
-        Some(json!({ "added": added, "updated": updated, "removedIds": removed }))
+        json!({ "added": added, "updated": updated, "removedIds": removed })
     }
 
     /// The degraded terminal frame for a reconcile whose re-read failed twice:
@@ -2344,6 +2411,27 @@ fn single_delta(added: bool, entity: &Value) -> Value {
     } else {
         json!({ "added": [], "updated": [entity], "removedIds": [] })
     }
+}
+
+/// Join two optional block deltas into one frame, `first`'s entities first.
+fn merge_deltas(first: Option<Value>, second: Option<Value>) -> Option<Value> {
+    let (mut first, second) = match (first, second) {
+        (Some(first), Some(second)) => (first, second),
+        (first, second) => return first.or(second),
+    };
+    for key in ["added", "updated", "removedIds"] {
+        let extra = second
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(list) = first.get_mut(key).and_then(Value::as_array_mut) {
+            list.extend(extra);
+        } else {
+            first[key] = Value::Array(extra);
+        }
+    }
+    Some(first)
 }
 
 /// Route an entity into the `added` or `updated` bucket by first-sighting flag.
