@@ -762,6 +762,31 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         .env("INTENTD_EXECUTOR_WORK_DIR", data_dir.join("w"));
 }
 
+/// Keep the test runner's command-scope git configuration out of `cmd`:
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and every inherited
+/// `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`. Inside an Intent agent these
+/// carry Intent's own GitHub credential helpers, which CI never has
+/// (intentd#3992). A value the command already sets is the test's and stays,
+/// so call order does not matter.
+pub fn clear_inherited_git_config(cmd: &mut std::process::Command) {
+    let inherited = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_"));
+    let keys: Vec<String> = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(inherited)
+        .collect();
+    for key in keys {
+        let caller_owned = cmd
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new(&key) && v.is_some());
+        if !caller_owned {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 /// Deliberate mock-token exception. Call only with a test-owned synthetic token
 /// and a loopback API mock; a statement-local fixture-identity marker names the
 /// scenario. Restore private paths first so generic overrides cannot leak in.
