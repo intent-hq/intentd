@@ -102,6 +102,7 @@ app.storage.get
 app.storage.list
 app.storage.set
 app.uninstall
+assistant.resolve
 backends.report
 browser.closeTab
 browser.exec
