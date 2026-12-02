@@ -20,6 +20,7 @@ use super::*;
 use crate::test_support::capability_fixtures::Fixture;
 use crate::tests::TempDb;
 use intent_core::{now_iso, with_caller, AgentId, WorkspaceApi};
+use intentd_test_support::test_timeout;
 
 #[derive(Debug, Clone, Copy)]
 enum Removal {
@@ -121,7 +122,7 @@ async fn workspace_removal_sweeps_an_instruction_admitted_before_it() {
         let mut removal = remove(&f, how);
         // Removal may not finish while the admitted send is in flight. When
         // it does not fence, it finishes here and the send queues after it.
-        let early = tokio::time::timeout(Duration::from_millis(500), &mut removal).await;
+        let early = tokio::time::timeout(test_timeout(Duration::from_millis(500)), &mut removal).await;
         let _ = release.send(());
         let _ = send.await.unwrap();
         let removal = match early {
@@ -212,7 +213,7 @@ async fn workspace_removal_inside_an_admission_scope_is_refused_not_deadlocked()
                     .map(drop),
             }
         });
-        let outcome = tokio::time::timeout(Duration::from_secs(10), nested)
+        let outcome = tokio::time::timeout(test_timeout(Duration::from_secs(10)), nested)
             .await
             .unwrap_or_else(|_| panic!("{how:?} deadlocked inside an admission scope"));
         assert!(outcome.is_err(), "{how:?}: {outcome:?}");
