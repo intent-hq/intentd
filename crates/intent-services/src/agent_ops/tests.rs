@@ -47502,7 +47502,7 @@ async fn agent_snapshot_groups_tracked_open_prs_and_forces_injection() {
         v["prs"],
         json!({
             "draft": ["o/r#1", "o/r#2", "o/r#10"],
-            "blocked": ["o/r#3", "o/r#4"],
+            "blocked": ["o/r#3 (conflicts)", "o/r#4"],
             "mergeable": ["o/r#5", "o/r#6"],
             "unknown": ["o/r#7"],
         }),
@@ -47783,6 +47783,220 @@ async fn agent_snapshot_omits_prs_when_no_open_tracked_pr() {
         svc.agent_state_snapshot_line(&agent).await,
         None,
         "no open tracked PR keeps the snapshot trivial"
+    );
+}
+
+/// Seed an ACTIVE monitor in `ws` on `owner/name#number` whose persisted
+/// snapshot is `snapshot`.
+async fn seed_monitor_snapshot(
+    svc: &Services,
+    ws: &WorkspaceId,
+    agent: &AgentId,
+    (owner, name, number): (&str, &str, i64),
+    snapshot: &crate::pr_monitor::PrMonitorSnapshot,
+) {
+    let json = serde_json::to_string(snapshot).unwrap();
+    let inserted = svc
+        .store()
+        .insert_pr_monitor(&intent_core::PrMonitor {
+            monitor_id: intent_core::PrMonitorId::new(),
+            workspace_id: ws.clone(),
+            agent_id: agent.clone(),
+            repo_owner: owner.into(),
+            repo_name: name.into(),
+            pr_number: number,
+            state: intent_core::PrMonitorState::Active,
+            last_snapshot: Some(json.clone()),
+            baseline_snapshot: Some(json),
+            pending_changes: vec![],
+            pending_since: None,
+            last_change_at: None,
+            last_polled_at: None,
+            last_error: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        })
+        .await
+        .expect("insert monitor");
+    assert!(inserted);
+}
+
+/// A blocked label names why: an active monitor's checklist wins over the
+/// saved `mergeableState` (which only says `blocked`), and a PR that only a
+/// monitor tracks joins `prs` with its own reasons.
+#[tokio::test]
+async fn agent_snapshot_prs_name_block_reasons_from_monitors() {
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Watcher").await;
+
+    let mut row = svc.store().get_workspace(&ws).await.expect("workspace");
+    row.repository_owner = Some("o".into());
+    row.repository_name = Some("r".into());
+    row.pull_requests = Some(vec![tracked_pr(
+        1,
+        PullRequestStatus::Open,
+        Some(true),
+        Some("blocked"),
+        None,
+    )]);
+    svc.store().update_workspace(&row).await.expect("update ws");
+
+    // Pending required build, review required, one required thread.
+    let checklist = crate::v1_goldens::pr_snapshot("open");
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o", "r", 1), &checklist).await;
+    let mut conflicting = crate::v1_goldens::pr_snapshot("open");
+    conflicting.requirements.has_conflicts = true;
+    conflicting.requirements.mergeable = Some(false);
+    conflicting.requirements.checks.pending_required.clear();
+    conflicting.requirements.approvals.decision = "approved".into();
+    conflicting.requirements.approvals.have = 1;
+    conflicting.requirements.threads.unresolved = Some(0);
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o2", "r2", 5), &conflicting).await;
+
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(
+        v["prs"],
+        json!({
+            "blocked": [
+                "o/r#1 (checks pending, review required, unresolved threads)",
+                "o2/r2#5 (conflicts)",
+            ],
+        }),
+        "{v}"
+    );
+}
+
+/// Write `msg` as a commit on `refname` with a fixed signature, so the same
+/// history replays to the same SHAs in another repository.
+fn fixed_commit(
+    repo: &git2::Repository,
+    refname: &str,
+    parents: &[git2::Oid],
+    msg: &str,
+) -> git2::Oid {
+    let sig =
+        git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+    let tree_id = repo.index().unwrap().write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let parents: Vec<_> = parents
+        .iter()
+        .map(|p| repo.find_commit(*p).unwrap())
+        .collect();
+    let refs: Vec<_> = parents.iter().collect();
+    let oid = repo.commit(None, &sig, &sig, msg, &tree, &refs).unwrap();
+    repo.reference(refname, oid, true, msg).unwrap();
+    oid
+}
+
+/// A registered git root holding the PR head branch with commits the PR
+/// head lacks shows them as unpushed on the label — for a saved PR (branch
+/// from `headRef`) and a monitor-only PR (branch from the monitor's
+/// snapshot), the latter rebased (diverged). Equal or absent branches show
+/// no hint.
+#[tokio::test]
+async fn agent_snapshot_prs_flag_unpushed_local_commits() {
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Watcher").await;
+
+    let dir = crate::test_support::test_tempdir("snapshot-unpushed-");
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let base = fixed_commit(&repo, "refs/heads/main", &[], "base");
+    let pushed = fixed_commit(&repo, "refs/heads/feat", &[base], "feat");
+    fixed_commit(&repo, "refs/heads/feat", &[pushed], "fix");
+    let conflict_head = fixed_commit(&repo, "refs/heads/old-fix", &[base], "fix pr");
+    let main = fixed_commit(&repo, "refs/heads/main", &[base], "main moved");
+    fixed_commit(&repo, "refs/heads/fix", &[main], "fix pr rebased");
+
+    let mut saved = tracked_pr(7, PullRequestStatus::Open, Some(true), Some("clean"), None);
+    saved.head_ref = Some("feat".into());
+    saved.head_sha = Some(pushed.to_string());
+    let mut gone = tracked_pr(9, PullRequestStatus::Open, Some(true), Some("clean"), None);
+    gone.head_ref = Some("not-here".into());
+    gone.head_sha = Some(pushed.to_string());
+    svc.store()
+        .upsert_workspace_git_root(&tracked_git_root(
+            &ws,
+            &dir.path().to_string_lossy(),
+            Some("o"),
+            Some("r"),
+            vec![saved.clone(), gone],
+        ))
+        .await
+        .expect("upsert root");
+
+    let mut monitored = crate::v1_goldens::pr_snapshot("open");
+    monitored.requirements.has_conflicts = true;
+    monitored.requirements.mergeable = Some(false);
+    monitored.requirements.checks.pending_required.clear();
+    monitored.requirements.approvals.decision = "approved".into();
+    monitored.requirements.approvals.have = 1;
+    monitored.requirements.threads.unresolved = Some(0);
+    monitored.head_sha = Some(conflict_head.to_string());
+    monitored.head_ref = Some("fix".into());
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o", "r", 8), &monitored).await;
+
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(
+        v["prs"],
+        json!({
+            "blocked": ["o/r#8 (conflicts, 2 unpushed, diverged)"],
+            "mergeable": ["o/r#7 (1 unpushed)", "o/r#9"],
+        }),
+        "{v}"
+    );
+
+    // Pushed: the local branch now equals the PR head.
+    repo.reference("refs/heads/feat", pushed, true, "reset")
+        .unwrap();
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(v["prs"]["mergeable"], json!(["o/r#7", "o/r#9"]), "{v}");
+}
+
+/// A submodule of the workspace worktree that is not a registered git root
+/// still answers for its own repository: a monitored PR on it whose branch
+/// leads the PR head shows the unpushed hint.
+#[tokio::test]
+async fn agent_snapshot_prs_flag_unpushed_commits_in_an_unregistered_submodule() {
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Watcher").await;
+
+    let dir = crate::test_support::test_tempdir("snapshot-submodule-");
+    let sub = crate::pr_hints::tests::repo_with_submodule(dir.path());
+    let pushed = fixed_commit(&sub, "refs/heads/feat", &[], "feat");
+    fixed_commit(&sub, "refs/heads/feat", &[pushed], "fix");
+
+    let mut row = svc.store().get_workspace(&ws).await.expect("workspace");
+    row.repository_owner = Some("o".into());
+    row.repository_name = Some("parent".into());
+    row.worktree_path = Some(dir.path().to_string_lossy().into_owned());
+    svc.store().update_workspace(&row).await.expect("update ws");
+
+    let mut monitored = crate::v1_goldens::pr_snapshot("open");
+    monitored.head_sha = Some(pushed.to_string());
+    monitored.head_ref = Some("feat".into());
+    seed_monitor_snapshot(&svc, &ws, &agent, ("o", "sub", 3), &monitored).await;
+
+    let v = svc
+        .agent_snapshot_op(ws.clone(), agent.clone())
+        .await
+        .expect("snapshot");
+    assert_eq!(
+        v["prs"],
+        json!({
+            "blocked": [
+                "o/sub#3 (checks pending, review required, unresolved threads, 1 unpushed)",
+            ],
+        }),
+        "{v}"
     );
 }
 
