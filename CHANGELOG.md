@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.339] - 2026-12-02
+
+### 🚀 Features
+
+- *(request-scope)* Request-safe workspace context, member and invite writes ([#3996](https://github.com/intent-hq/intentd/pull/3996))
+- *(remote)* Let top-level agents in a workspace home push to GitHub ([#3992](https://github.com/intent-hq/intentd/pull/3992))
+- *(agent)* Steer a running turn ([#3985](https://github.com/intent-hq/intentd/pull/3985))
+- *(snapshot)* Name PR block reasons and flag unpushed local commits ([#3997](https://github.com/intent-hq/intentd/pull/3997))
+
+### 📚 Documentation
+
+- *(guide)* Closing a tab from another computer closes it there ([#3993](https://github.com/intent-hq/intentd/pull/3993))
+- Describe the notes tidy-up agent in the app guide ([#3995](https://github.com/intent-hq/intentd/pull/3995))
+- *(guide)* Describe the Home lineage view ([#3998](https://github.com/intent-hq/intentd/pull/3998))
+
+
 ## [0.11.338] - 2026-12-02
 
 ### 🚀 Features
