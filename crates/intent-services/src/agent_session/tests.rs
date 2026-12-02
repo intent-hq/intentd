@@ -11627,10 +11627,10 @@ fn prompt_auth_required_turn_error_matches_mapped_shape() {
     let disabled = crate::agent_ops::ensure_provider_enabled(
         "session/prompt",
         "codex",
-        Some(&std::collections::BTreeMap::from([(
-            "codex".to_string(),
-            false,
-        )])),
+        crate::provider_enablement::ProviderEnablement::saved_for_test(
+            &std::collections::BTreeMap::from([("codex".to_string(), false)]),
+            None,
+        ),
     )
     .expect_err("codex disabled");
     assert!(

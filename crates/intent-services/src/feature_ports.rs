@@ -1298,11 +1298,12 @@ pub trait AgentWakePort: Send + Sync + 'static {
     /// Whether `status` is terminal: the agent can no longer receive wakes.
     fn is_terminal_status(&self, status: AgentStatus) -> bool;
 
-    /// Whether settings disable `provider_id` (`providers.enabled`).
+    /// Whether settings turn `provider_id` off (PROTOCOL §5.12 "Effective
+    /// provider enablement").
     fn provider_is_disabled(
         &self,
         provider_id: &str,
-        enabled: Option<&std::collections::BTreeMap<String, bool>>,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> bool;
 }
 
@@ -1372,7 +1373,7 @@ impl AgentWakePort for UnavailableAgentWake {
     fn provider_is_disabled(
         &self,
         _provider_id: &str,
-        _enabled: Option<&std::collections::BTreeMap<String, bool>>,
+        _settings: &intent_core::settings_file::SettingsFile,
     ) -> bool {
         false
     }
@@ -3212,8 +3213,9 @@ mod tests {
         .expect("a fresh gate is free")
         .expect("no lease without a shared store");
         assert!(port.is_terminal_status(intent_core::AgentStatus::Idle));
-        let disabled = std::collections::BTreeMap::from([("claude".to_owned(), false)]);
-        assert!(!port.provider_is_disabled("claude", Some(&disabled)));
+        let mut disabled = intent_core::settings_file::SettingsFile::default();
+        disabled.providers.enabled = Some([("claude".to_owned(), false)].into());
+        assert!(!port.provider_is_disabled("claude", &disabled));
     }
 
     #[tokio::test]
@@ -3240,11 +3242,17 @@ mod tests {
                 true,
             )])),
         ] {
+            let mut settings = intent_core::settings_file::SettingsFile::default();
+            settings.providers.enabled = enabled;
             for provider in ["claude", "codex", "no-such-provider"] {
                 assert_eq!(
-                    port.provider_is_disabled(provider, enabled.as_ref()),
-                    crate::agent_ops::provider_is_disabled(provider, enabled.as_ref()),
-                    "{provider} {enabled:?}"
+                    port.provider_is_disabled(provider, &settings),
+                    crate::agent_ops::provider_is_disabled(
+                        provider,
+                        crate::provider_enablement::ProviderEnablement::of(&settings),
+                    ),
+                    "{provider} {:?}",
+                    settings.providers.enabled
                 );
             }
         }

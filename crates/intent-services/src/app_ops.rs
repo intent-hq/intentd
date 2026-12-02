@@ -1751,7 +1751,7 @@ impl Services {
                 crate::agent_ops::ensure_provider_enabled(
                     method,
                     provider_ref,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 )
             } else if is_auggie {
                 // The auggie print route resolves its CLI itself
@@ -1760,7 +1760,7 @@ impl Services {
                 crate::agent_ops::ensure_provider_enabled(
                     method,
                     provider_ref,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 )
                 .and_then(|()| {
                     if check_bare_verdict {
@@ -1778,13 +1778,11 @@ impl Services {
                 crate::agent_ops::ensure_provider_available_checked(
                     method,
                     provider_ref,
-                    &settings.providers,
+                    &settings,
                     check_bare_verdict,
                 )
             }
-            .and_then(|()| {
-                self.ensure_provider_ref_selectable_in(provider_ref, &settings.providers)
-            });
+            .and_then(|()| self.ensure_provider_ref_selectable_in(provider_ref, &settings));
             let models: Vec<Value> = catalog
                 .cached_catalog_rows(provider_ref)
                 .unwrap_or_default()

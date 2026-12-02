@@ -13047,11 +13047,14 @@ impl AgentManager {
         // Default account (PROTOCOL §5.54). Bare selections keep the re-home.
         if crate::provider_profiles::is_qualified_ref(&raw) {
             self.services
-                .ensure_provider_ref_selectable_in(&raw, &settings.providers)?;
+                .ensure_provider_ref_selectable_in(&raw, settings)?;
             return Ok((session, false));
         }
         let current = intent_providers::provider_config(&raw).id;
-        if !crate::agent_ops::provider_is_disabled(current, settings.providers.enabled.as_ref()) {
+        if !crate::agent_ops::provider_is_disabled(
+            current,
+            crate::provider_enablement::ProviderEnablement::of(settings),
+        ) {
             return Ok((session, false));
         }
         let Some(target) =
@@ -13065,7 +13068,7 @@ impl AgentManager {
             return crate::agent_ops::ensure_provider_enabled(
                 METHOD,
                 current,
-                settings.providers.enabled.as_ref(),
+                crate::provider_enablement::ProviderEnablement::of(settings),
             )
             .map(|()| (session, false));
         };
@@ -16460,7 +16463,10 @@ pub fn resolve_provider_launch(
     }
     let provider = *intent_providers::find_provider(provider_id)
         .filter(|p| {
-            !crate::agent_ops::provider_is_disabled(p.id, settings.providers.enabled.as_ref())
+            !crate::agent_ops::provider_is_disabled(
+                p.id,
+                crate::provider_enablement::ProviderEnablement::of(settings),
+            )
         })
         .ok_or_else(|| Error::NotFound(format!("provider {provider_id:?}")))?;
     let (provider_binary, npx_fallback_binary, npx_fallback_package) =
@@ -24215,7 +24221,11 @@ mod disabled_provider_rehome_tests {
         let script = mock_agent_script();
         let _env = mock_env(&script);
         let (mgr, bus, _db, _cfg) = registry_manager().await;
-        set(&mgr, "providers.enabled", json!({ "codex": false }));
+        set(
+            &mgr,
+            "providers.enabled",
+            json!({ "codex": false, "mock": true }),
+        );
         set(&mgr, "model.defaultProvider", json!("codex"));
         let agent_id = AgentId::from("agent-5737-enabled");
         seed_session(&mgr, &agent_id, "mock", Some("m-1"), Some("low")).await;
@@ -26293,10 +26303,10 @@ mod turn_failure_tests {
         let err = crate::agent_ops::ensure_provider_enabled(
             "session/prompt",
             "codex",
-            Some(&std::collections::BTreeMap::from([(
-                "codex".to_string(),
-                false,
-            )])),
+            crate::provider_enablement::ProviderEnablement::saved_for_test(
+                &std::collections::BTreeMap::from([("codex".to_string(), false)]),
+                None,
+            ),
         )
         .expect_err("codex disabled");
         assert!(!turn_failure_events_already_emitted(&err));

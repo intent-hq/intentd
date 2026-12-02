@@ -55,6 +55,11 @@ pub mod agent_ops {
     };
 }
 
+/// The effective provider enablement rule.
+pub mod provider_enablement {
+    pub use crate::provider_enablement::ProviderEnablement;
+}
+
 /// The agent manager and its teardown fence.
 pub mod agent_manager {
     pub use crate::agent_manager::{AgentManager, TeardownFence};

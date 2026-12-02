@@ -18364,9 +18364,18 @@ async fn workspace_create_rejects_every_invalid_input_before_side_effects() {
     // in settings, claude-code with a cached hard-false auth verdict, and
     // cached catalogs proving `sonnet4.5` belongs to auggie (with effort
     // evidence `low`/`high`) and not grok.
+    // A saved map turns unset providers off (PROTOCOL §5.12), so every
+    // other provider is turned on explicitly.
+    let enabled: serde_json::Map<String, serde_json::Value> = intent_providers::all_provider_ids()
+        .into_iter()
+        .map(|id| (id.to_owned(), json!(id != "opencode")))
+        .collect();
     svc.settings_registry()
         .expect("registry")
-        .apply(&[("providers.enabled".into(), json!({ "opencode": false }))])
+        .apply(&[(
+            "providers.enabled".into(),
+            serde_json::Value::Object(enabled),
+        )])
         .expect("disable opencode");
     let _auth_reset = AuthVerdictReset("claude-code");
     crate::provider_auth::seed_auth_verdict_for_tests("claude-code", Some(false));

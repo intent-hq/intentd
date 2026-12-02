@@ -458,7 +458,7 @@ impl Services {
                     || crate::agent_ops::ensure_provider_available_checked(
                         "agent.importableSessions.list",
                         id,
-                        &settings.providers,
+                        &settings,
                         false,
                     )
                     .is_ok()
@@ -515,7 +515,7 @@ impl Services {
                 let settings = services.effective_settings();
                 if crate::agent_ops::provider_is_disabled(
                     &provider,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 ) {
                     return (
                         index,
@@ -609,7 +609,7 @@ impl Services {
             crate::agent_ops::ensure_provider_available_checked(
                 "agent.importSession",
                 &provider,
-                &self.effective_settings().providers,
+                &self.effective_settings(),
                 false,
             )?;
         }

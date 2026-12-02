@@ -610,6 +610,14 @@ enabled provider/model. New agents and quick actions cannot run on a disabled
 provider; update their saved selections or re-enable it. Intent does not choose an
 arbitrary replacement for a disabled app default.
 
+**Providers you never turned on.** Once any provider choice is saved (the app saves
+one for your first provider), a provider you never turned on or off is off, except the
+default provider, which stays on until you disable it. Settings, every model picker
+and agent launches agree on this, so an agent cannot start a provider that Settings
+shows as off. A daemon with no saved choices, such as a fresh remote machine, runs every
+provider. Older versions may differ: they ran a provider unless it was explicitly
+disabled.
+
 <!-- Sources: packages/cloudlands-fe/src/features/onboarding/messages/{ProviderCard,ProviderTerminalButton}.svelte; packages/cloudlands-fe/src/features/providers/utils/provider-install-commands.ts; packages/cloudlands-fe/src/store/renderer/slices/agent-availability/sagas/provider-availability-saga.ts; packages/cloudlands-fe/src/features/terminal/TerminalAdapter.ts (handleLinkClick); packages/cloudlands-fe/src/main/open-external.ts (Intent OS in-app links). -->
 In onboarding, a card that is not installed shows **Install** when Intent knows the
 provider's install command, and a card that needs sign-in shows **Log in** for Claude
