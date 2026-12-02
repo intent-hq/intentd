@@ -907,7 +907,7 @@ listed under **Machines <backend> can run agents on**. An orchestrator (hub icon
 offers **Let <backend> run agents here**: it never runs agents for another host, and
 adding it anyway fails with **<machine> is an orchestrator, so it can't run agents for
 <backend>. To use it, switch to it as a host.** (older versions may differ).
-Running agents on those machines is experimental. That list is in the user's order of
+That list is in the user's order of
 preference, and its first row is marked **Preferred**: **This computer** first by default, then machines and cloud entries as they
 were added (pending frontend release: the list is the **Runners** section, with no
 **Preferred** mark, and the host's own row shows its name with **This host**). Reorder it by dragging a row, or with **Move up** / **Move down** in the row's
@@ -948,8 +948,7 @@ omit the placement still get the first available runner. A backend choice saved 
 change follows the order too. Also pending: first-run onboarding on an
 orchestrator checks only git (no Node.js), shows each provider card as **Runs on a
 runner** with no install or sign-in step, and keeps **Let's go** disabled with a link to
-**Settings → Machines** while its runner list is empty (an orchestrator shows **Settings → Machines**
-and reads that list without the Labs **Remote agents** switch; if the list can't be read,
+**Settings → Machines** while its runner list is empty (if the list can't be read,
 onboarding does not block). Also pending: on an orchestrator, onboarding and **Settings →
 Providers** offer the providers with profiles: Claude Code, Codex, Grok, Cursor, Auggie
 and (while enabled) Factory Droid (in Settings, another provider stays listed while it is
@@ -1033,8 +1032,8 @@ instance installed under a path, like `https://host/gitlab`). There is no switch
 backend's settings file key `sourceControl.gitlab.shareTokenWithRemoteMachines = false`
 turns it off. Older versions may differ.
 <!-- Sources: packages/intentd/crates/intentd/src/executor/checkout.rs; packages/intentd/crates/intent-git/src/node_git/forge.rs; packages/intentd/crates/intentd/src/executor/forge.rs; packages/intentd/crates/intent-svc-remote/src/forge_token.rs. -->
-<!-- Labs (remote agents): describe only when the user asks about cloud machines,
-and say it is Labs. The backend can start its own machines from a saved cloud entry:
+Running agents on other machines needs no Labs switch (older versions had a Labs
+**Remote agents** switch). The backend can also start its own machines from a saved cloud entry:
 an E2B entry (API key) starts a sandbox, a Northflank entry (API token and project id)
 starts a Northflank service with its own disk, an Agent37 entry (API key) starts an
 Agent37 instance, and a Vercel entry (access token, team id and project id) starts a
@@ -1070,7 +1069,7 @@ button in the picker header asks again (the machine also sends its list once rea
 A report with nothing the agent can use says **Nothing to choose on <machine>** with
 **Check again**. On an orchestrator, pickers not tied to one machine (such as the
 default model in Settings) list the models its machines report.
-Sources: packages/intentd/crates/intent-svc-remote/src/cloud/ (config.rs, lifecycle.rs, bootstrap.rs),
+<!-- Sources: packages/intentd/crates/intent-svc-remote/src/cloud/ (config.rs, lifecycle.rs, bootstrap.rs),
 packages/intentd/crates/intentd/src/executor/checkout.rs (first_turn_notice),
 packages/intentd/crates/intentd/src/executor.rs (refresh_report),
 packages/cloudlands-fe/src/lib/components/chat/input/ModelPicker.svelte (remoteCloudEmpty, orchestratorCatalogModels),
@@ -1389,9 +1388,6 @@ includes the other linked PRs, even when their details are not loaded.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/{CompactWorkspaceInitializer,MultiSelectTabbedSidebar,CreateAgentSection}.svelte; packages/cloudlands-fe/src/lib/components/workspace/initializer/{InitialAgentPicker,RepoSelector,BranchSelector,SetupScriptPicker,SetupScriptEditor,StartOnPicker,WorkspaceCreateButton,CreateButtonProgress}.svelte; packages/cloudlands-fe/src/lib/components/modals/SetupScriptModal.svelte; packages/cloudlands-fe/src/store/renderer/slices/workspace-initializer/utils/agent-settings-repo-key.ts; packages/cloudlands-fe/src/features/onboarding/messages/ProjectPickerMessage.svelte; packages/cloudlands-fe/src/features/hardware-console/voice/transcription-service.ts; packages/cloudlands-fe/src/features/voice/components/{DictationStopButton,DictationMeter}.svelte; packages/cloudlands-fe/messages/en.json. -->
 
-<!-- The searchable Machines picker for initial-agent placement is Labs-only;
-do not list it among the normal workspace settings below. -->
-
 Open **New workspace** (`/workspace/new`), describe the work in the prompt, and
 choose **Create workspace**. During creation, the button shows the current step
 and a loader on the right, with a progress bar along its bottom edge. While a
@@ -1505,13 +1501,13 @@ the top tab strip, and the current workspace stays selected. Once created, the
 card shows **Open workspace**, whoever applied it; if that workspace was deleted,
 a message says it no longer exists.
 
-<!-- Labs (remote agents): describe only when the user asks about remote agents,
-and say it is Labs. The card's **Start on** defaults to where the proposing agent
+The card's **Start on** defaults to where the proposing agent
 runs: the backend, its remote machine, or a new cloud machine (E2B, Northflank, Agent37 or Vercel)
 from the same entry.
 The user can change it before **Create workspace**; an offline machine shows a
 warning. An agent applying its own proposal uses that default, and a machine
-error is reported back with its reason. Sources: packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs (proposer_placement, apply_create_failure). -->
+error is reported back with its reason.
+<!-- Sources: packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs (proposer_placement, apply_create_failure). -->
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/workspace/utils/workspace-tab-navigation.ts; src/lib/utils/shortcut-bindings.ts; src/lib/components/terminal/QuakeTerminalOverlay.svelte; messages/en.json. -->
 
@@ -2023,15 +2019,15 @@ tag, and commits Intent saw merged in a pull request count as pushed; older vers
 may treat tag-only commits as unpushed).
 When a purge is refused, the error says why; older versions show only that the
 purge failed.
-<!-- Labs (remote agents): describe only when the user asks about remote agents,
-and say it is Labs. Purging a CoW or Direct workspace first stops its remote agents
+Purging a CoW or Direct workspace first stops its remote agents
 for good: each machine saves the agent's work into the folder and removes its copy,
 and the purge waits up to about a minute and a half for that, then checks the folder
 as above. A machine that is offline or does not confirm in time refuses the purge;
 the error names the machine and how many agents wait on it (older versions of the app
 show only that the purge failed). Purge again once the machine is online, or remove
 the machine. The automatic purge retries every hour. Older versions refused
-the purge while the workspace had any remote agent. Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs. -->
+the purge while the workspace had any remote agent.
+<!-- Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs. -->
 To purge automatically, turn on **Workspaces → Free disk space for
 archived workspaces** and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an
