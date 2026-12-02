@@ -2353,10 +2353,11 @@ real_tree_cases() {
   real_case crates/intent-acp/src/mcp_server/tools.rs
   [[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-services --lib -E '$frozen_expr'" ]] ||
     fail "$case_name: plan was"$'\n'"$stdout"
-  grep -q '^mod session_surface_goldens;$' "$real_repo/crates/intent-services/src/lib.rs" &&
-    grep -q '^mod context_budget;$' "$real_repo/crates/intent-services/src/lib.rs" &&
-    grep -q '^async fn context_budget_report()' "$real_repo/crates/intent-services/src/context_budget.rs" ||
+  if ! grep -q '^mod session_surface_goldens;$' "$real_repo/crates/intent-services/src/lib.rs" ||
+    ! grep -q '^mod context_budget;$' "$real_repo/crates/intent-services/src/lib.rs" ||
+    ! grep -q '^async fn context_budget_report()' "$real_repo/crates/intent-services/src/context_budget.rs"; then
     fail "$case_name: crates/intent-services no longer declares the goldens the plan names"
+  fi
 
   case_name="real map: --check-map accepts the real map"
   git -C "$real_repo" reset -q --hard
