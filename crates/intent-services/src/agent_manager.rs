@@ -6570,6 +6570,45 @@ impl AgentManager {
         }
     }
 
+    /// The fire-once hidden lineage note (§5.1 "Workspace lineage") for the
+    /// agent's first turn: the workspace's parent, which never changes, so
+    /// the agent can choose to look it up. Children change over the
+    /// workspace's life and are left to `ws.workspace.details()`. `None`
+    /// after the first turn, without a visible parent, in the Assistant
+    /// workspace, and while the workspace has guest collaborators (lineage
+    /// access is off then).
+    async fn build_lineage_note(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) -> Option<String> {
+        if workspace_id.is_chief() {
+            return None;
+        }
+        let store = &self.services.store;
+        let current = store.get_workspace(workspace_id).await.ok()?;
+        let parent_id = current
+            .parent_workspace_id
+            .filter(|id| !id.is_chief() && !id.is_home_record())?;
+        if store.agent_has_assistant_message(agent_id).await.ok()? {
+            return None;
+        }
+        let parent = store.get_workspace(&parent_id).await.ok()?;
+        if parent.status == intent_core::WorkspaceStatus::Deleted {
+            return None;
+        }
+        if store
+            .count_workspace_guests(workspace_id)
+            .await
+            .ok()?
+            .collaborators
+            > 0
+        {
+            return None;
+        }
+        crate::harness::latest().lineage_note(parent.id.as_str(), &parent.title)
+    }
+
     /// The workspace setup-stage notice for a turn starting now (§6.5),
     /// prompt-only: while the setup script is `pending` / `running` every
     /// turn carries the in-progress notice (the worktree is provisional until
@@ -6935,6 +6974,9 @@ impl AgentManager {
         // initial send, or any later message) is told the worktree is
         // provisional — and told once when the script failed. Never persisted.
         let setup_notice = self.build_setup_notice(agent_id, workspace_id);
+        // Hidden workspace-lineage note (§5.1): fire-once on the agent's
+        // first turn in a workspace started from another one.
+        let lineage_note = self.build_lineage_note(agent_id, workspace_id).await;
         // FirstTurnPrepend fallback (§18.1): for providers with no (usable)
         // native system-prompt mechanism (codex, cortex, pi, grok, mock), the
         // assembled system prompt is delivered as the OUTERMOST `<system>`
@@ -6956,6 +6998,7 @@ impl AgentManager {
                 setup_notice: setup_notice.as_deref(),
                 stdin_context,
                 naming_nudge: naming.as_deref(),
+                lineage_note: lineage_note.as_deref(),
                 role_reminder: reminder.as_deref(),
                 conversation_goal: goal_block.as_deref(),
                 body: &body,
@@ -21796,6 +21839,99 @@ mod role_reminder_tests {
             .update_workspace(&workspace)
             .await
             .expect("update workspace");
+    }
+
+    #[tokio::test]
+    async fn first_turn_carries_a_hidden_lineage_note() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let store = mgr.services.store.clone();
+        let parent_id = WorkspaceId::from("ws-1");
+        let child_id = WorkspaceId::from("ws-kid");
+        let mut child = workspace(&child_id);
+        child.title = "Kid work".to_string();
+        child.parent_workspace_id = Some(parent_id.clone());
+        store.insert_workspace(&child).await.unwrap();
+        let kid_agent = AgentId::from("agent-kid");
+        store
+            .insert_agent_session(&session(&kid_agent, &child_id, None))
+            .await
+            .unwrap();
+        let built = |agent: AgentId, ws: WorkspaceId| {
+            let mgr = &mgr;
+            async move {
+                prompt_text(
+                    &mgr.build_turn_prompt(&agent, &ws, "start", &TurnOptions::default())
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+
+        // The child's agent is told about its parent. Children change over a
+        // workspace's life, so the parent's agent gets no note.
+        let kid_text = built(kid_agent.clone(), child_id.clone()).await;
+        assert!(kid_text.contains("workspace lineage"), "{kid_text}");
+        assert!(kid_text.contains("ws-1 \"WS\""), "{kid_text}");
+        let parent_text = built(agent_id.clone(), parent_id.clone()).await;
+        assert!(!parent_text.contains("workspace lineage"), "{parent_text}");
+
+        // Fire-once: no note after the agent's first turn.
+        store
+            .append_agent_message(
+                &kid_agent,
+                "assistant",
+                &serde_json::json!("done"),
+                &now_iso(),
+            )
+            .await
+            .unwrap();
+        let later = built(kid_agent.clone(), child_id.clone()).await;
+        assert!(!later.contains("workspace lineage"), "{later}");
+
+        // No note while the workspace is shared with guests (lineage access is off).
+        let guest = intent_core::Principal {
+            id: intent_core::PrincipalId::new(),
+            github_user_id: None,
+            login: Some("guest".to_string()),
+            display_name: None,
+            avatar_url: None,
+            is_primary: false,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            identity: None,
+        };
+        store.upsert_principal(&guest).await.unwrap();
+        store
+            .add_workspace_member(
+                &child_id,
+                &guest.id,
+                intent_core::WorkspaceRole::Collaborator,
+            )
+            .await
+            .unwrap();
+        let second_kid = AgentId::from("agent-kid-2");
+        store
+            .insert_agent_session(&session(&second_kid, &child_id, None))
+            .await
+            .unwrap();
+        let shared = built(second_kid, child_id.clone()).await;
+        assert!(!shared.contains("workspace lineage"), "{shared}");
+    }
+
+    #[tokio::test]
+    async fn no_lineage_note_without_a_parent() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let text = prompt_text(
+            &mgr.build_turn_prompt(
+                &agent_id,
+                &WorkspaceId::from("ws-1"),
+                "start",
+                &TurnOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!text.contains("workspace lineage"), "{text}");
     }
 
     #[tokio::test]

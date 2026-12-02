@@ -126,7 +126,34 @@ impl Harness for V3_17 {
         ))
     }
 
+    fn lineage_note(&self, parent_id: &str, parent_title: &str) -> Option<String> {
+        let title = super::v1::single_line_name(Some(parent_title))
+            .unwrap_or_else(|| "Untitled".to_string())
+            .replace('"', "'");
+        Some(format!(
+            "[System: workspace lineage. This workspace was started from workspace \
+             {parent_id} \"{title}\" (its parent). If it helps this task, read its spec, notes \
+             and agent conversations with ws.crossWorkspace.* (readNote, listNotes, listAgents, \
+             readConversation) or message its agents with ws.crossWorkspace.send; \
+             ws.workspace.details() lists the parent and any child workspaces. Not shown to \
+             the user.]"
+        ))
+    }
+
     fn compose_turn_prompt(&self, params: &TurnEnvelopeParams<'_>) -> String {
+        // The lineage note sits with the naming nudge, outside the goal and
+        // role reminder.
+        if let Some(note) = params.lineage_note {
+            let merged = match params.naming_nudge {
+                Some(nudge) => format!("{note}\n\n{nudge}"),
+                None => note.to_string(),
+            };
+            return self.compose_turn_prompt(&TurnEnvelopeParams {
+                naming_nudge: Some(&merged),
+                lineage_note: None,
+                ..*params
+            });
+        }
         // 3.14's layering with the goal block between the role reminder and
         // the body: the inner layers are composed by 3.14 around a body that
         // already carries the goal.
@@ -422,10 +449,41 @@ mod tests {
             setup_notice: None,
             stdin_context: Some("ctx"),
             naming_nudge: Some("[NUDGE]"),
+            lineage_note: None,
             role_reminder,
             conversation_goal,
             body,
         }
+    }
+
+    #[test]
+    fn lineage_note_names_the_parent_on_one_line() {
+        let note = V3_17
+            .lineage_note("ws-p", "Parent \"one\"\nline")
+            .expect("note");
+        assert!(note.starts_with("[System: workspace lineage."), "{note}");
+        assert!(
+            note.contains("ws-p \"Parent 'one' line\" (its parent)"),
+            "{note}"
+        );
+        assert!(!note.contains('\n'), "{note}");
+        let blank = V3_17.lineage_note("ws-p", "  ").expect("note");
+        assert!(blank.contains("ws-p \"Untitled\""), "{blank}");
+    }
+
+    #[test]
+    fn lineage_note_sits_before_the_naming_nudge() {
+        let mut p = params(None, None, "BODY");
+        p.lineage_note = Some("[LINEAGE]");
+        let out = V3_17.compose_turn_prompt(&p);
+        let lineage = out.find("[LINEAGE]").expect("lineage note");
+        let nudge = out.find("[NUDGE]").expect("nudge");
+        assert!(
+            lineage < nudge && nudge < out.find("BODY").unwrap(),
+            "{out}"
+        );
+        p.naming_nudge = None;
+        assert!(V3_17.compose_turn_prompt(&p).contains("[LINEAGE]"));
     }
 
     #[test]

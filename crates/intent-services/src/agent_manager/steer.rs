@@ -49,6 +49,7 @@ pub(super) fn steer_prompt(
         setup_notice: None,
         stdin_context: stdin_context.as_deref(),
         naming_nudge: None,
+        lineage_note: None,
         role_reminder: None,
         conversation_goal: None,
         body: content,
