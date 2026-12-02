@@ -2245,15 +2245,12 @@ impl Runner {
         if let Some(forge) = &agent.forge {
             let branch = &forge.branch;
             let url = &forge.remote_url;
-            let checkout = match &agent.home {
-                Some(home) => {
-                    let local = intent_core::node_link::forge_home_branch(&home.home_id);
-                    format!("Your checkout is the workspace's home checkout, which its other agents share. Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it. On a branch of your own, push it with `git push -u origin <branch>`.")
-                }
-                None => {
-                    let local = intent_core::node_link::forge_agent_branch(&agent.id);
-                    format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.")
-                }
+            let checkout = if let Some(home) = &agent.home {
+                let local = intent_core::node_link::forge_home_branch(&home.home_id);
+                format!("Your checkout is the workspace's home checkout, which its other agents share. Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it. On a branch of your own, push it with `git push -u origin <branch>`.")
+            } else {
+                let local = intent_core::node_link::forge_agent_branch(&agent.id);
+                format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.")
             };
             let modules = if agent.forge_modules.is_empty() {
                 String::new()
