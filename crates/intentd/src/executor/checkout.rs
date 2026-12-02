@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 
 use intent_core::node_link::{
-    forge_agent_branch, ForgeFetchModule, ForgeLaunch, HomeRef, SubmodulePin,
+    forge_agent_branch, forge_home_branch, ForgeFetchModule, ForgeLaunch, HomeRef, SubmodulePin,
 };
 use intent_core::{AgentId, BoxFuture, HomeId, WorkspaceId};
 use intent_git::node_git::{self, AgentRemote, CheckoutCache, ModuleCheckout};
@@ -121,6 +121,18 @@ pub(super) trait Checkouts: Send + Sync {
         forge: Option<&'a ForgeLaunch>,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         let _ = (agent_id, worktree, forge);
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Give the home checkout `worktree` of `home` its branch and
+    /// `origin` for a top-level agent's `forge` (nodeProtocol 23).
+    fn forge_home<'a>(
+        &'a self,
+        home: &'a HomeRef,
+        worktree: &'a Path,
+        forge: &'a ForgeLaunch,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        let _ = (home, worktree, forge);
         Box::pin(async { Ok(()) })
     }
 
@@ -392,6 +404,25 @@ impl Checkouts for GitCheckouts {
         })
     }
 
+    fn forge_home<'a>(
+        &'a self,
+        home: &'a HomeRef,
+        worktree: &'a Path,
+        forge: &'a ForgeLaunch,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            self.cache
+                .set_home_forge(
+                    worktree,
+                    &forge_home_branch(&home.home_id),
+                    &forge.remote_url,
+                    &forge.branch,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("set up the home's branch and origin: {e}"))
+        })
+    }
+
     fn forge_origin<'a>(
         &'a self,
         worktree: &'a Path,
@@ -575,10 +606,10 @@ impl Checkouts for GitCheckouts {
     fn remove_home<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             self.storage.remove_home(home_id)?;
-            self.cache
-                .prune()
-                .await
-                .map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
+            let pruned = self.cache.prune().await;
+            // Also after a failed prune: the branch is the home's alone.
+            self.cache.delete_branch(&forge_home_branch(home_id)).await;
+            pruned.map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
         })
     }
 }

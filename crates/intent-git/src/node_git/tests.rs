@@ -1110,6 +1110,103 @@ async fn a_forge_checkout_gets_its_own_branch_and_origin() {
     assert_eq!(try_ref(&b, "refs/heads/intent/a"), None);
 }
 
+/// A home checkout, shared by its agents, goes from a detached `HEAD` to
+/// the home branch (keeping uncommitted work); one already on a branch,
+/// one detached away from an existing home branch, and one mid-rebase stay
+/// where they are. The home branch tracks the workspace branch every time.
+#[tokio::test]
+async fn a_home_forge_moves_only_a_fresh_detached_checkout_to_the_home_branch() {
+    let fixture = Fixture::new();
+    let home = fixture.checkout("home").await;
+    let other = fixture.checkout("other").await;
+    std::fs::write(home.join("wip.txt"), "wip\n").unwrap();
+    fixture
+        .cache
+        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+        .await
+        .unwrap();
+    assert_eq!(
+        git(&home, &["symbolic-ref", "HEAD"]),
+        "refs/heads/intent/home/h"
+    );
+    assert_eq!(git(&home, &["rev-parse", "HEAD"]), fixture.base);
+    assert_eq!(
+        std::fs::read_to_string(home.join("wip.txt")).unwrap(),
+        "wip\n"
+    );
+    assert_eq!(
+        try_config(&home, "remote.origin.url").as_deref(),
+        Some(FORGE_URL)
+    );
+    assert_eq!(
+        try_config(&home, "branch.intent/home/h.merge").as_deref(),
+        Some("refs/heads/main")
+    );
+    assert_eq!(
+        try_config(&home, "push.default").as_deref(),
+        Some("upstream")
+    );
+    assert_eq!(try_config(&other, "remote.origin.url"), None);
+
+    // An agent's own branch in the home stays checked out.
+    git(&home, &["switch", "-q", "-c", "bugfix/x"]);
+    fixture
+        .cache
+        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+        .await
+        .unwrap();
+    assert_eq!(git(&home, &["symbolic-ref", "HEAD"]), "refs/heads/bugfix/x");
+    assert_eq!(
+        try_config(&home, "branch.intent/home/h.merge").as_deref(),
+        Some("refs/heads/main")
+    );
+
+    // Detached on purpose while the home branch exists: neither moves.
+    git(
+        &home,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "on bugfix",
+        ],
+    );
+    git(&home, &["checkout", "-q", "--detach"]);
+    fixture
+        .cache
+        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+        .await
+        .unwrap();
+    assert_eq!(git(&home, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    assert_eq!(git(&home, &["rev-parse", "intent/home/h"]), fixture.base);
+
+    // Mid-rebase with no home branch yet: no switch.
+    git(&home, &["branch", "-q", "-D", "intent/home/h"]);
+    let rebase = git(
+        &home,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "rebase-merge",
+        ],
+    );
+    std::fs::create_dir_all(&rebase).unwrap();
+    fixture
+        .cache
+        .set_home_forge(&home, "intent/home/h", FORGE_URL, "main")
+        .await
+        .unwrap();
+    assert_eq!(git(&home, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    assert_eq!(try_ref(&home, "refs/heads/intent/home/h"), None);
+    std::fs::remove_dir_all(&rebase).unwrap();
+}
+
 /// The hook takes only refs under the receiving session's own prefix: a
 /// home session cannot write a ref that merely contains its names
 /// (`home/rewritten/agents/x/head`), a pin of its own, or an agent's ref;

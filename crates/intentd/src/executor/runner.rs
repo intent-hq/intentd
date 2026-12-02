@@ -665,6 +665,9 @@ struct Agent {
     /// The submodules it also fetches through the backend, with
     /// [`Self::forge_fetch`] only.
     forge_fetch_modules: Vec<intent_core::node_link::ForgeFetchModule>,
+    /// The submodules whose GitHub `origin` it gets, with [`Self::forge`]
+    /// only.
+    forge_modules: Vec<intent_core::node_link::ForgeFetchModule>,
     /// The backend's commit identity for the workspace, set as the
     /// provider's `GIT_AUTHOR_*` / `GIT_COMMITTER_*`.
     git_identity: Option<intent_core::node_link::GitIdentity>,
@@ -1597,6 +1600,7 @@ impl Runner {
         resolved: Result<ProviderLaunch, String>,
     ) -> Option<JournalEntry> {
         let forge_fetch_modules_valid = command.forge_fetch_modules_valid();
+        let forge_modules_valid = command.forge_modules_valid();
         let LaunchCommand {
             agent_id,
             workspace_id,
@@ -1613,6 +1617,7 @@ impl Runner {
             compact_tool_descriptions,
             checkout_of,
             forge,
+            forge_modules,
             forge_fetch,
             forge_fetch_modules,
             git_identity,
@@ -1675,8 +1680,10 @@ impl Runner {
             }
         };
         let shares = checkout_of.is_some() || home.is_some();
+        // A top-level agent in the home checkout pushes too (nodeProtocol
+        // 23); an agent in another agent's checkout never does.
         if let Some(forge) = &forge {
-            if shares || is_sub_agent || !forge.is_valid() {
+            if checkout_of.is_some() || is_sub_agent || !forge.is_valid() || !forge_modules_valid {
                 drop(state);
                 return Some(exited(format!(
                     "{}: the launch's forge branch or remote is not usable",
@@ -1800,6 +1807,7 @@ impl Runner {
             forge,
             forge_fetch,
             forge_fetch_modules,
+            forge_modules,
             git_identity,
             npx_launch_dir: Mutex::new(None),
             default_account: profile.is_none().then(|| {
@@ -2009,17 +2017,30 @@ impl Runner {
             }
         };
         // A top-level agent's own checkout gets its forge branch and
-        // `origin`, or loses them on a launch without (nodeProtocol 15).
+        // `origin`, or loses them on a launch without (nodeProtocol 15); a
+        // home checkout gets the home's branch and `origin` for a top-level
+        // agent with `forge` and keeps them otherwise (nodeProtocol 23).
         // A sub-agent that fetches through the backend gets an `origin`
         // when its checkout has none (nodeProtocol 17).
         let prepared = match prepared {
             Some(Ok(ready)) => {
                 let configured = async {
-                    if agent.checkout_of.is_none() && agent.home.is_none() {
-                        self.inner
-                            .checkouts
-                            .forge(&agent.id, &ready.worktree, agent.forge.as_ref())
-                            .await?;
+                    match (&agent.home, &agent.forge) {
+                        (Some(home), Some(forge)) => {
+                            self.inner
+                                .checkouts
+                                .forge_home(home, &ready.worktree, forge)
+                                .await?;
+                        }
+                        (Some(_), None) => {}
+                        (None, forge) => {
+                            if agent.checkout_of.is_none() {
+                                self.inner
+                                    .checkouts
+                                    .forge(&agent.id, &ready.worktree, forge.as_ref())
+                                    .await?;
+                            }
+                        }
                     }
                     if let Some(fetch) = &agent.forge_fetch {
                         self.inner
@@ -2029,7 +2050,7 @@ impl Runner {
                     }
                     // A submodule's `origin` is a convenience: a failure
                     // there leaves only that submodule without one.
-                    for module in &agent.forge_fetch_modules {
+                    for module in agent.forge_fetch_modules.iter().chain(&agent.forge_modules) {
                         if let Err(error) = self
                             .inner
                             .checkouts
@@ -2218,20 +2239,56 @@ impl Runner {
 
     /// What a remote agent's first turn says about GitHub (nodeProtocol
     /// 15): a top-level agent with `forge` learns its branch and how to
-    /// push; a sub-agent with the backend's token is told to read only.
+    /// push (in a home checkout, the home's branch: nodeProtocol 23); a
+    /// sub-agent with the backend's token is told to read only.
     fn forge_notice(&self, agent: &Agent) -> Option<String> {
         if let Some(forge) = &agent.forge {
-            let local = intent_core::node_link::forge_agent_branch(&agent.id);
             let branch = &forge.branch;
+            let url = &forge.remote_url;
+            let checkout = match &agent.home {
+                Some(home) => {
+                    let local = intent_core::node_link::forge_home_branch(&home.home_id);
+                    format!("Your checkout is the workspace's home checkout, which its other agents share. Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it. On a branch of your own, push it with `git push -u origin <branch>`.")
+                }
+                None => {
+                    let local = intent_core::node_link::forge_agent_branch(&agent.id);
+                    format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.")
+                }
+            };
+            let modules = if agent.forge_modules.is_empty() {
+                String::new()
+            } else {
+                let paths = agent
+                    .forge_modules
+                    .iter()
+                    .map(|module| format!("`{}`", module.path))
+                    .collect::<Vec<_>>();
+                format!(
+                    " The submodules {} have their GitHub repository as `origin` too, and pushes there use the same credentials.",
+                    paths.join(", ")
+                )
+            };
             return Some(format!(
-                "Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it. Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. To open a pull request, run `gh pr create --head {branch}`.",
-                forge.remote_url
+                "{checkout}{modules} Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. To open a pull request, run `gh pr create --head {branch}`."
             ));
         }
-        let sub_agent =
-            agent.gates.is_sub_agent || agent.checkout_of.is_some() || agent.home.is_some();
-        let token = (sub_agent && self.inner.head.forge().get().is_some()).then(|| {
-            "`GH_TOKEN` is set so that `gh` can read from GitHub. Use it only to read: do not push, and do not create or change anything on GitHub. Your work goes back to your parent agent through Intent.".to_owned()
+        let sub_agent = agent.gates.is_sub_agent || agent.checkout_of.is_some();
+        // A top-level agent in a home without `forge` (no token, or an
+        // older backend) has no parent to hand its work to.
+        let (hand_back, sentence) = if sub_agent || agent.home.is_none() {
+            (
+                "your work goes back to your parent agent through Intent.",
+                "Your work goes back to your parent agent through Intent.",
+            )
+        } else {
+            (
+                "the workspace's commits reach GitHub when someone pushes them from Intent.",
+                "The workspace's commits reach GitHub when someone pushes them from Intent.",
+            )
+        };
+        let reads_only = sub_agent || agent.home.is_some();
+        let token = (reads_only && self.inner.head.forge().get().is_some()).then(|| {
+            format!("`GH_TOKEN` is set so that `gh` can read from GitHub. Use it only to read: do not push, and do not create or change anything on GitHub. {sentence}")
         });
         let fetch = (agent.forge_fetch.is_some() && self.inner.forge_git.is_some()).then(|| {
             let modules = agent
@@ -2244,7 +2301,7 @@ impl Runner {
             } else {
                 format!(", also inside the submodules {}", modules.join(", "))
             };
-            format!("`git fetch origin` gets the current branches from GitHub through Intent{inside}. `git push` to GitHub is refused: your work goes back to your parent agent through Intent.")
+            format!("`git fetch origin` gets the current branches from GitHub through Intent{inside}. `git push` to GitHub is refused: {hand_back}")
         });
         [token, fetch]
             .into_iter()

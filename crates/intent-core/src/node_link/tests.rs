@@ -95,8 +95,11 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // of an agent's checkout files, 17 sub-agent fetch through the backend,
     // 18 an orchestrator's quick actions on the machine, 19 workspace
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
-    // setup retry; a protocol-7 peer still binds and runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 22 });
+    // setup retry, 23 `forge` in a home; a protocol-7 peer still binds and
+    // runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 23 });
+    assert_eq!(SETUP_RETRY_PROTOCOL, 22);
+    assert_eq!(HOME_FORGE_PROTOCOL, 23);
     assert_eq!(ONE_SHOT_PROTOCOL, 18);
     assert_eq!(SCRIPT_PROTOCOL, 8);
     assert_eq!(FINAL_STOP_PROTOCOL, 9);
@@ -506,6 +509,7 @@ fn every_frame() -> Vec<LinkFrame> {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
@@ -1363,6 +1367,7 @@ fn launch_profile_env_never_debug_renders_its_values() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
@@ -1400,6 +1405,7 @@ fn launch_without_a_profile_omits_profile_env() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
@@ -1838,6 +1844,7 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
@@ -1877,6 +1884,7 @@ fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
@@ -1937,6 +1945,7 @@ fn a_launch_carries_the_harness_version_on_any_protocol() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
@@ -1979,6 +1988,7 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
@@ -2302,6 +2312,86 @@ fn launch_forge_fetch_modules_are_optional_closed_and_ignorable() {
     ))));
 }
 
+/// `forge` into a home checkout (nodeProtocol 23) raises the launch to
+/// that protocol; `forgeModules` rides with `forge` without raising it, is
+/// absent when empty, and is checked as `forgeFetchModules` is, against
+/// `forge`'s URL.
+#[test]
+fn launch_forge_in_a_home_needs_protocol_23_and_forge_modules_ride_with_forge() {
+    let LinkFrame::Launch(mut command) = every_frame()
+        .into_iter()
+        .find(|frame| matches!(frame, LinkFrame::Launch(c) if c.checkout.is_none() && c.mcp_proxies.is_empty() && c.checkout_of.is_none()))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    command.is_sub_agent = false;
+    command.forge = Some(Box::new(ForgeLaunch {
+        remote_url: "https://github.com/o/root.git".into(),
+        branch: "main".into(),
+    }));
+    assert_eq!(
+        LinkFrame::Launch(command.clone()).min_protocol(),
+        FORGE_TOKEN_PROTOCOL
+    );
+    let home = HomeRef {
+        workspace_id: command.workspace_id.clone(),
+        home_id: HomeId::new(),
+    };
+    let mut in_home = command.clone();
+    in_home.checkout_of = Some(Box::new(CheckoutOf::Home(home.clone())));
+    assert_eq!(
+        LinkFrame::Launch(in_home.clone()).min_protocol(),
+        HOME_FORGE_PROTOCOL
+    );
+    in_home.forge = None;
+    assert_eq!(LinkFrame::Launch(in_home).min_protocol(), HOMES_PROTOCOL);
+    assert_eq!(
+        forge_home_branch(&home.home_id),
+        format!("intent/home/{}", home.home_id.0)
+    );
+
+    let module =
+        ForgeFetchModule::for_github("packages/ios", "k1", "git@github.com:o/ios.git").unwrap();
+    command.forge_modules = vec![module];
+    assert!(command.forge_modules_valid());
+    let frame = LinkFrame::Launch(command.clone());
+    let value = serde_json::to_value(&frame).unwrap();
+    assert_eq!(
+        value["forgeModules"],
+        json!([{ "path": "packages/ios", "moduleKey": "k1", "remoteUrl": "https://github.com/o/ios.git" }])
+    );
+    assert_eq!(frame.min_protocol(), FORGE_TOKEN_PROTOCOL);
+    assert_eq!(
+        LinkFrame::decode(value.to_string().as_bytes()).unwrap(),
+        frame
+    );
+    let mut bare = command.clone();
+    bare.forge_modules.clear();
+    assert!(serde_json::to_value(LinkFrame::Launch(bare))
+        .unwrap()
+        .get("forgeModules")
+        .is_none());
+    // Without `forge`, with the root's URL, or with a repeated path.
+    let invalid = |edit: &dyn Fn(&mut LaunchCommand)| {
+        let mut bad = command.clone();
+        edit(&mut bad);
+        !bad.forge_modules_valid()
+    };
+    assert!(invalid(&|c| c.forge = None));
+    for (path, key, url) in [
+        ("x", "k2", "https://github.com/o/root.git"),
+        ("packages/ios", "k2", "https://github.com/o/x.git"),
+        ("../x", "k2", "https://github.com/o/x.git"),
+    ] {
+        assert!(invalid(&|c| c.forge_modules.push(ForgeFetchModule {
+            path: path.into(),
+            module_key: key.into(),
+            remote_url: url.into(),
+        })));
+    }
+}
+
 #[test]
 fn launch_forge_fetch_needs_protocol_17_and_is_closed() {
     let LinkFrame::Launch(mut command) = every_frame()
@@ -2437,6 +2527,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
@@ -2515,6 +2606,7 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
