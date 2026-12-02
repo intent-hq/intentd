@@ -1205,6 +1205,30 @@ your task immediately.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/modals/NewSpaceModal.svelte. -->
 
+### Start a workspace from another one
+
+To continue from an existing workspace, right-click it in **Home → Workspaces** or
+open the workspace's **…** menu and choose **New workspace from this…**. The New
+Workspace form opens with a chip naming that workspace, its repository selected and
+its branch as the base branch; you can change either. The new workspace records the
+original as its **parent**. Remove the chip with its **×** to create an unrelated
+workspace instead. A follow-up workspace an agent proposes, once you create it, also
+records the proposing workspace as its parent. The link is set when the workspace is
+created and cannot be changed later. Older versions may not offer it.
+
+A workspace with a parent or children shows a **Related** section in its sidebar:
+the parent, the current workspace and its children as a tree. Click a row to open
+that workspace; **+** starts a new child and the search box filters the rows.
+Archived and purged workspaces keep their Home pill; deleted ones are left out.
+
+Agents in a parent and its children can read each other's spec, notes and agent
+conversations and send each other messages, in any repository. Ask an agent to check
+the parent's spec or to tell a child's agent about a change. Grandparents and other
+workspaces are reached only through the usual same-repository sibling reads. While a
+workspace is shared with guests, its agents cannot reach its parent or children this way.
+
+<!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte. -->
+
 When a new workspace uses a remote-tracking base branch from a local repository,
 Intent fetches that branch before creating the checkout; progress shows
 "Updating <base> from <remote>…". If the fetch fails, creation stops and the

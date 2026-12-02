@@ -9781,6 +9781,67 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// Workspace lineage for `ws.workspace.details()` (§5.1 "Workspace
+    /// lineage"): `{ parent: { id, title, status } | null, children: [...] }`
+    /// with only relatives the caller can see.
+    fn workspace_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = workspace_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::workspace_lineage not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// The `ws.crossWorkspace` lineage read gate (§5.11 "Lineage access"):
+    /// the target workspace when it is `workspace_id` itself or a direct
+    /// parent or child the caller can see, else `NotFound`.
+    fn cross_workspace_lineage_target(
+        &self,
+        workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        let _ = (workspace_id, target_workspace_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::cross_workspace_lineage_target not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.crossWorkspace.send` (agent binding only): an agent-origin
+    /// message from `caller_agent_id` to an agent in a direct lineage
+    /// relative of `workspace_id` (§5.11 "Lineage access").
+    #[expect(clippy::too_many_arguments)]
+    fn cross_workspace_send(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: AgentId,
+        target_workspace_id: WorkspaceId,
+        target_agent_id: AgentId,
+        message: String,
+        priority: Option<String>,
+        message_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (
+            workspace_id,
+            caller_agent_id,
+            target_workspace_id,
+            target_agent_id,
+            message,
+            priority,
+            message_id,
+        );
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::cross_workspace_send not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `crossWorkspace.listNotes`: notes in a sibling workspace as a bare array
     /// of `{ id, title, createdAt, updatedAt }`.
     fn cross_workspace_list_notes(

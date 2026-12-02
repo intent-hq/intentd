@@ -146,6 +146,10 @@ pub(crate) fn server_json(
     // project"): `github.repos.owners` / `create` and, with
     // `gitlabCheckout`, `sourceControl.checkout.namespaces` / `createProject`.
     capabilities["repoCreate"] = json!(1);
+    // Workspace lineage (§5.1 "Workspace lineage"): `Workspace.parentWorkspaceId`,
+    // `workspace.create { parentWorkspaceId }` and lineage access for
+    // `ws.crossWorkspace.*`.
+    capabilities["workspaceLineage"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,

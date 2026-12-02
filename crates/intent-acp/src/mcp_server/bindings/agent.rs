@@ -112,7 +112,7 @@ fn log_late_send_outcome(send: &str, elapsed_ms: u128, result: Result<Value, Str
 /// delivery starts (same `user-msg-<uuid>` shape the services layer mints),
 /// so a timed-out send can name the id its queue entry / transcript row
 /// carries.
-fn new_send_message_id() -> String {
+pub(crate) fn new_send_message_id() -> String {
     format!("user-msg-{}", uuid::Uuid::new_v4())
 }
 
@@ -2095,7 +2095,7 @@ async fn fetch_queue_with_count(
 /// caller can both observe no pending entry and both park (TOCTOU). The
 /// queue registry lock lives in `Services`; consumers must not assume the
 /// single-pending property is enforced.
-async fn pending_send_refusal(
+pub(crate) async fn pending_send_refusal(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     caller: Option<&AgentId>,

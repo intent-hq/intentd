@@ -1804,6 +1804,8 @@ CREATE TABLE IF NOT EXISTS workspace (
     plain_folder bigint NOT NULL DEFAULT 0,
     -- sqlite: 0208_workspace_work_done.sql
     work_done bigint NOT NULL DEFAULT 0,
+    -- sqlite: 0209_workspace_parent.sql
+    parent_workspace_id text,
     row_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, id)
 );
@@ -2108,6 +2110,7 @@ CREATE INDEX IF NOT EXISTS idx_tracked_changes_ws_path_stage_agent ON tracked_ch
 CREATE INDEX IF NOT EXISTS idx_tracked_changes_agent ON tracked_changes (tenant_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_tracked_changes_commit ON tracked_changes (tenant_id, commit_hash);
 CREATE INDEX IF NOT EXISTS idx_tracked_changes_ws ON tracked_changes (tenant_id, workspace_id);
+CREATE INDEX IF NOT EXISTS idx_workspace_parent ON workspace (tenant_id, parent_workspace_id) WHERE parent_workspace_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_workspace_context_item_workspace_ordinal ON workspace_context_item (tenant_id, workspace_id, ordinal);
 CREATE UNIQUE INDEX IF NOT EXISTS workspace_discussion_creation_retry ON workspace_discussion_conversation (tenant_id, workspace_id, first_principal_id, first_client_message_id);
 CREATE UNIQUE INDEX IF NOT EXISTS discussion_agent_retry ON workspace_discussion_message (tenant_id, workspace_id, agent_id, client_message_id);

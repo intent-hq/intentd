@@ -19,6 +19,7 @@ mod e2e_mock_agent_client_services;
 mod e2e_mock_agent_tmpdir;
 mod e2e_mock_agent_workspace_api_bindings;
 mod e2e_mock_agent_workspace_api_bindings2;
+mod e2e_mock_agent_workspace_lineage;
 mod e2e_mock_agent_workspace_title;
 mod e2e_mock_agent_ws_app;
 mod e2e_wss_agent_config_option;

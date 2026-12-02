@@ -381,6 +381,14 @@ impl WorkspaceApi for FakeApi {
         })
     }
 
+    fn cross_workspace_lineage_target(
+        &self,
+        _workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        Box::pin(async move { Ok(stub_workspace(target_workspace_id.as_str())) })
+    }
+
     fn agent_list(&self, ws: WorkspaceId) -> BoxFuture<'_, Result<Vec<AgentLite>>> {
         Box::pin(async move { Ok(vec![stub_agent(CALLER, &ws), stub_agent(TARGET, &ws)]) })
     }

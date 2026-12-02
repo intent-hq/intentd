@@ -64,6 +64,14 @@ pub enum Error {
     #[error("{operation} is not available in plain-folder workspaces")]
     PlainFolderUnsupported { operation: &'static str },
 
+    /// `workspace.create { parentWorkspaceId }` named no workspace the
+    /// caller can see (§5.1 "Workspace lineage"): unknown, deleted, the
+    /// Assistant workspace, or a workspace the caller is not a member of.
+    /// Raised before any side effect. Surfaces as `-32602` with
+    /// `error.data = { code: "parent-workspace-not-found", parentWorkspaceId }`.
+    #[error("invalid params: parent workspace {parent_workspace_id} not found")]
+    ParentWorkspaceNotFound { parent_workspace_id: String },
+
     /// `agent.delegate` asked for `isolation: "cow"`: per-agent `CoW`
     /// sandboxes are retired (protocol 16, `methods/nodes.md` "Errors and
     /// retirement gates"). Raised before any side effect. Surfaces as
@@ -859,6 +867,7 @@ impl Error {
             | Error::WorkspaceRetired { .. }
             | Error::RetireUnsupported { .. }
             | Error::PlainFolderUnsupported { .. }
+            | Error::ParentWorkspaceNotFound { .. }
             | Error::IsolationRemoved
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
