@@ -567,20 +567,13 @@ jobs:
         run: python3 scripts/setup-sccache.py
       # openssl-sys needs the OpenSSL headers. GitHub-hosted and intent-cache images
       # ship libssl-dev, so this is normally a no-op; the install path needs
-      # passwordless sudo, which intent-cache slots do not have. Concurrent
-      # jobs can race for the apt locks (monorepo#1515):
-      # DPkg::Lock::Timeout makes `install` wait for the dpkg locks, and the
-      # retry loop covers `update`, whose lists lock has no wait option
-      # (Debian bug #1069167).
+      # passwordless sudo, which intent-cache slots do not have.
+      # scripts/apt-retry.sh rides out apt lock races (monorepo#1515) and
+      # mirror syncs (intentd#3978) for a few minutes.
       - name: Install libssl-dev if missing
         run: |
           if ! pkg-config --exists openssl; then
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq libssl-dev
+            ./scripts/apt-retry.sh libssl-dev
           fi
       - name: Resolve pinned Rust channel
         id: toolchain
@@ -954,12 +947,7 @@ jobs:
               echo "::error::${RUNNER_NAME:-this runner} lacks ${missing[*]} and passwordless sudo to install them; windows-cross-lint needs a runner from route's cloud map (never a self-hosted slot)."
               exit 1
             fi
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends "${missing[@]}"
+            ./scripts/apt-retry.sh "${missing[@]}"
           fi
           x86_64-w64-mingw32-gcc --version | head -n1
       - name: Resolve pinned Rust channel
@@ -1035,12 +1023,7 @@ jobs:
               echo "::error::${RUNNER_NAME:-this runner} lacks libssl-dev and passwordless sudo to install it; macos-cross-lint needs a runner from route's cloud map (never a self-hosted slot)."
               exit 1
             fi
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends libssl-dev
+            ./scripts/apt-retry.sh libssl-dev
           fi
           for tool in cc ar perl make; do command -v "$tool" >/dev/null || { echo "::error::$tool not found"; exit 1; }; done
       - name: Resolve pinned Rust channel
@@ -1652,12 +1635,7 @@ jobs:
       - name: Install libssl-dev if missing
         run: |
           if ! pkg-config --exists openssl; then
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq libssl-dev
+            ./scripts/apt-retry.sh libssl-dev
           fi
       - name: Resolve pinned Rust channel
         id: toolchain
@@ -1819,12 +1797,7 @@ jobs:
       - name: Install libssl-dev if missing
         run: |
           if ! pkg-config --exists openssl; then
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq libssl-dev
+            ./scripts/apt-retry.sh libssl-dev
           fi
       # Raise the per-user inotify instance ceiling. The instrumented full
       # suite starts many real notify watchers in parallel (file, .git
@@ -2060,12 +2033,7 @@ jobs:
         if: steps.select.outputs.has_selection == 'true'
         run: |
           if ! pkg-config --exists openssl; then
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq libssl-dev
+            ./scripts/apt-retry.sh libssl-dev
           fi
       - name: Resolve pinned Rust channel
         id: toolchain
@@ -2434,12 +2402,7 @@ jobs:
       - name: Install ShellCheck when absent
         run: |
           if ! command -v shellcheck >/dev/null; then
-            for attempt in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$attempt" -eq 3 ]; then exit 1; fi
-              sleep $((attempt * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq shellcheck
+            ./scripts/apt-retry.sh shellcheck
           fi
       # The pinned binary is cached by version: GitHub release downloads
       # returned 504s for long enough to eject intentd#3153 from the queue
@@ -2595,6 +2558,8 @@ jobs:
         run: ./scripts/test-mirror-release-assets.sh
       - name: Test ci-lld-retry.sh
         run: ./scripts/test-ci-lld-retry.sh
+      - name: Test apt-retry.sh
+        run: ./scripts/test-apt-retry.sh
       - name: Test ci-killed-rustc-retry.sh
         run: ./scripts/test-ci-killed-rustc-retry.sh
       - name: Test macos-lint-cc.sh
