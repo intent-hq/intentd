@@ -884,7 +884,8 @@ for <host>** for each; there is no separate Hosts with access section (older ver
 under Hosts even when it also runs agents for the current host. **Add host** under Hosts opens
 setup with the host choices (paste a link, enter details, **Install a host**); **Add runner**
 under Runners offers **Install a runner** and, when cloud runners can be added, the cloud
-providers.
+providers. Running agents on other machines and cloud machines is available whenever the
+backend supports it, with no Labs switch (older versions had a Labs **Remote agents** switch).
 <!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts. -->
 <!-- Labs (SSH machine setup, desktop app only): describe only when the user asks about
 installing over SSH, and say it is Labs (turn on **SSH machine setup** in
@@ -1032,8 +1033,7 @@ instance installed under a path, like `https://host/gitlab`). There is no switch
 backend's settings file key `sourceControl.gitlab.shareTokenWithRemoteMachines = false`
 turns it off. Older versions may differ.
 <!-- Sources: packages/intentd/crates/intentd/src/executor/checkout.rs; packages/intentd/crates/intent-git/src/node_git/forge.rs; packages/intentd/crates/intentd/src/executor/forge.rs; packages/intentd/crates/intent-svc-remote/src/forge_token.rs. -->
-Running agents on other machines needs no Labs switch (older versions had a Labs
-**Remote agents** switch). The backend can also start its own machines from a saved cloud entry:
+The backend can also start its own machines from a saved cloud entry:
 an E2B entry (API key) starts a sandbox, a Northflank entry (API token and project id)
 starts a Northflank service with its own disk, an Agent37 entry (API key) starts an
 Agent37 instance, and a Vercel entry (access token, team id and project id) starts a
