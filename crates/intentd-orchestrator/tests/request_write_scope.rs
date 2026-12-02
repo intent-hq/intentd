@@ -2068,3 +2068,128 @@ async fn only_the_row_attach_accepts_the_home_setup_read() {
     assert!(counts.accepted.contains(&"home_setup_status"), "{counts:?}");
     assert!(!counts.owner_local.contains(&"home_setups"), "{counts:?}");
 }
+
+/// The writes of slice 5, each held right after its scope opens in process
+/// 1 while process 2 takes the tenant over: on release the write is refused
+/// with `NotOwner` from process 1's fence, and process 2 reads the host
+/// invite still open, the seen marker unmoved, or no storage row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_slice_5_writes_are_refused_after_a_takeover() {
+    let Some(pool) = pool().await else { return };
+    for method in ["host.invite.revoke", "agent.markSeen", "app.storage.set"] {
+        let tenant = tenant("slice5-takeover");
+        let (store_1, _lease_1) = open_owned(&pool, &tenant, "process-1", SHORT_TTL).await;
+        let ws = seed_workspace(&store_1).await;
+        let api_1 = services(&store_1);
+        let fixture = fixture(method, &api_1, &store_1, &ws).await;
+        let caller = fixture_caller(method, &api_1, &store_1).await;
+
+        let park = PausePoint::new("scoped slice 5 write");
+        let log = ScopeLog::default();
+        let mut write = tokio::spawn({
+            let (park, params) = (park.clone(), fixture.params.clone());
+            scope(log.clone(), async move {
+                park.pause().await;
+                call_as(&api_1, caller, method, params).await
+            })
+        });
+        assert!(park.reached(&mut write).await.is_none(), "{method}");
+
+        wait_for_expiry(&pool, &tenant).await;
+        let (store_2, _lease_2) = open_owned(&pool, &tenant, "process-2", LONG_TTL).await;
+        park.release();
+        let reply = write.await.expect("the write task");
+
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32603),
+            "{method}: refused as NotOwner: {reply}"
+        );
+        assert!(
+            store_1
+                .tenant_fence()
+                .expect("process 1's claim")
+                .is_fenced(),
+            "{method}: the refusal came from process 1's fence"
+        );
+        let counts = log.counts();
+        assert!(counts.writes_opened >= 1, "{method}: {counts:?}");
+        assert!(counts.owner_writes.is_empty(), "{method}: {counts:?}");
+        match fixture.effect {
+            Effect::HostInviteRevoked(id) => {
+                let row = store_2.get_host_invite(&id).await.unwrap().unwrap();
+                assert!(row.revoked_at.is_none(), "{method}: the invite is open");
+            }
+            Effect::SeenMarker(agent, message) => {
+                let session = store_2.get_agent_session_summary(&agent).await.unwrap();
+                assert_ne!(
+                    session.last_seen_message_id(),
+                    Some(message.as_str()),
+                    "{method}: the marker did not move"
+                );
+            }
+            Effect::AppStorage(app, key, _) => {
+                assert_eq!(
+                    store_2.app_storage_get(app, key).await.unwrap(),
+                    None,
+                    "{method}: no storage row"
+                );
+            }
+            _ => unreachable!("{method}"),
+        }
+    }
+}
+
+/// The accepted `app_session` read is the storage writes' alone: an app's
+/// storage read (`app.storage.get`) still trips `apps` inside the scope,
+/// while `app.storage.set` records only the accepted gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_app_storage_writes_accept_the_session_read() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("app-session");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    let app = fixture_app("app.storage.set");
+    seed_app(&api, &store, app).await;
+    let caller = app_caller(&api, app).await;
+    let (reply, counts) =
+        scoped_call_as(&api, caller.clone(), "app.storage.get", json!({ "key": "k" })).await;
+    result(&reply);
+    assert!(counts.owner_local.contains(&"apps"), "{counts:?}");
+    assert!(!counts.accepted.contains(&"app_session"), "{counts:?}");
+    let (reply, counts) = scoped_call_as(
+        &api,
+        caller,
+        "app.storage.set",
+        json!({ "key": "k", "value": 1 }),
+    )
+    .await;
+    result(&reply);
+    assert!(counts.accepted.contains(&"app_session"), "{counts:?}");
+    assert!(counts.owner_local.is_empty(), "{counts:?}");
+}
+
+/// A storage write by a session that outlived its app's uninstall (as a
+/// session in another process would: the uninstall ends only its own
+/// process's sessions) is refused, and leaves no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_storage_write_after_an_uninstall_elsewhere_is_refused() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("app-uninstall");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    let app = fixture_app("app.storage.set");
+    seed_app(&api, &store, app).await;
+    let caller = app_caller(&api, app).await;
+    // The uninstall's store write, as another process commits it.
+    assert!(store.delete_app(app).await.unwrap());
+    let (reply, _) =
+        scoped_call_as(&api, caller, "app.storage.set", json!({ "key": "k", "value": 1 })).await;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("app session ended")),
+        "refused as an ended session: {reply}"
+    );
+    assert_eq!(store.app_storage_get(app, "k").await.unwrap(), None);
+}

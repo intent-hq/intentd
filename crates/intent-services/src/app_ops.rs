@@ -302,7 +302,9 @@ pub(crate) struct AppsState {
     /// Storage writes hold it shared and recheck their session under it;
     /// uninstall holds it exclusively while it ends the session and deletes
     /// the storage, so a write admitted before an uninstall can never land
-    /// after it.
+    /// after it. In this process only: the store's storage write checks
+    /// that the app is still installed inside its own write, which covers
+    /// an uninstall committed by another process.
     storage_gate: tokio::sync::RwLock<()>,
     /// Test seam: parks a storage write after admission, before the gate.
     #[cfg(test)]
@@ -499,6 +501,16 @@ fn require_app_caller() -> Result<Arc<AppPrincipal>> {
     match current_caller() {
         Some(Caller::App(app)) => Ok(app),
         _ => Err(Error::Forbidden(forbidden::APP_PRINCIPAL_REQUIRED.into())),
+    }
+}
+
+/// The bound app, re-checked against `apps`' live session table.
+fn live_app_in(apps: &AppsState) -> Result<Arc<AppPrincipal>> {
+    let app = require_app_caller()?;
+    if apps.sessions().ids.contains_key(&app.session_id) {
+        Ok(app)
+    } else {
+        Err(Error::Forbidden("app session ended".into()))
     }
 }
 
@@ -1553,24 +1565,32 @@ impl Services {
     /// raced its session's end is refused even before the transport closes
     /// the connection.
     fn live_app(&self) -> Result<Arc<AppPrincipal>> {
-        let app = require_app_caller()?;
-        if self.apps.sessions().ids.contains_key(&app.session_id) {
-            Ok(app)
-        } else {
-            Err(Error::Forbidden("app session ended".into()))
-        }
+        live_app_in(&self.apps)
+    }
+
+    /// The apps state, for a storage write (`app.storage.set` / `delete`,
+    /// request-safe): read under the accepted gate `app_session`. The
+    /// session the call names is bound to the connection the call arrives
+    /// on, so it is in this process's table; the storage gate orders the
+    /// write with an uninstall in this process, and the store write's own
+    /// installed check with one in any process. Every other access to the
+    /// apps state still trips `apps`.
+    fn storage_apps(&self) -> &AppsState {
+        intent_core::request_scope::ProcessLocal::<Arc<AppsState>>::accepted_read(
+            &self.apps,
+            "app_session",
+        )
     }
 
     /// Enter the storage gate for a write and recheck, under it, that the
     /// session is still live (an uninstall in between ended it).
-    async fn storage_write_guard(
-        &self,
+    async fn storage_write_guard<'a>(
+        apps: &'a AppsState,
         app: &AppPrincipal,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+    ) -> Result<tokio::sync::RwLockReadGuard<'a, ()>> {
         #[cfg(test)]
         {
-            let pause = self
-                .apps
+            let pause = apps
                 .storage_write_pause
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1579,8 +1599,8 @@ impl Services {
                 pause.pause().await;
             }
         }
-        let guard = self.apps.storage_gate.read().await;
-        if self.apps.sessions().ids.contains_key(&app.session_id) {
+        let guard = apps.storage_gate.read().await;
+        if apps.sessions().ids.contains_key(&app.session_id) {
             Ok(guard)
         } else {
             Err(Error::Forbidden("app session ended".into()))
@@ -1601,7 +1621,8 @@ impl Services {
     }
 
     async fn app_storage_set(&self, params: &Map<String, Value>) -> Result<Value> {
-        let app = self.live_app()?;
+        let apps = self.storage_apps();
+        let app = live_app_in(apps)?;
         let key = storage_key(params)?;
         let Some(value) = params.get("value") else {
             return Err(app_invalid_params("value is required"));
@@ -1615,7 +1636,7 @@ impl Services {
             ));
         }
         let size = (key.len() + encoded.len()) as u64;
-        let _storage = self.storage_write_guard(&app).await?;
+        let _storage = Self::storage_write_guard(apps, &app).await?;
         match self
             .store
             .app_storage_set(&app.app_id, &key, &encoded, size, STORAGE_QUOTA_BYTES)
@@ -1628,13 +1649,17 @@ impl Services {
                 json!({ "limitBytes": STORAGE_QUOTA_BYTES, "usedBytes": used_bytes }),
             )
             .into_error()),
+            // An uninstall (in any process) committed first: it ended the
+            // session, as the session check would have said.
+            AppStorageWrite::NotInstalled => Err(Error::Forbidden("app session ended".into())),
         }
     }
 
     async fn app_storage_delete(&self, params: &Map<String, Value>) -> Result<Value> {
-        let app = self.live_app()?;
+        let apps = self.storage_apps();
+        let app = live_app_in(apps)?;
         let key = storage_key(params)?;
-        let _storage = self.storage_write_guard(&app).await?;
+        let _storage = Self::storage_write_guard(apps, &app).await?;
         let deleted = self.store.app_storage_delete(&app.app_id, &key).await?;
         Ok(json!({ "deleted": deleted }))
     }

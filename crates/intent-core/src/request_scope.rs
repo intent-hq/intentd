@@ -115,6 +115,17 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          home; stage D needs it shared (or the row's `setup` left to that process), or a \
          replica replies without a setup in progress",
     ),
+    (
+        "app_session",
+        "`app.storage.set` and `app.storage.delete` check the calling app's session in this \
+         process's session table and hold this process's storage gate (`storage_apps`, a \
+         `ProcessLocal::accepted_read` on `apps`); every other access to the apps state \
+         still trips. The session is bound to the connection the call arrives on, so it is \
+         in this process; an uninstall in any process is caught by the write's own \
+         installed check under the tenant writer lock. Stage D needs an uninstall, revoke \
+         or bundle update in one process to end the app's sessions in every process (a \
+         revoked app's session on a replica would keep writing its storage until then)",
+    ),
 ];
 
 /// The log one scope writes; clones share it.

@@ -18,6 +18,9 @@ pub enum AppStorageWrite {
     /// The write would exceed the limit; nothing changed. `used_bytes` is the
     /// app's current total.
     OverQuota { used_bytes: u64 },
+    /// The app is not installed (an uninstall committed first); nothing
+    /// changed. Checked inside the write, so it holds across processes.
+    NotInstalled,
 }
 
 impl Store {
@@ -332,6 +335,15 @@ impl crate::SqliteStore {
             .begin()
             .await
             .map_err(db("app storage set failed"))?;
+        let installed: Option<i64> = sqlx::query_scalar("SELECT 1 FROM intent_app WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db("app storage set failed"))?;
+        if installed.is_none() {
+            tx.rollback().await.map_err(db("app storage set failed"))?;
+            return Ok(AppStorageWrite::NotInstalled);
+        }
         let used: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM intent_app_storage WHERE app_id = ?",
         )
@@ -588,6 +600,7 @@ mod tests {
     #[tokio::test]
     async fn storage_quota_counts_the_replaced_row_and_changes_nothing_on_refusal() {
         let (_dir, store) = store().await;
+        store.put_app_record("a", "{}", "t0").await.unwrap();
         assert_eq!(
             store
                 .app_storage_set("a", "k1", "\"x\"", 6, 10)
@@ -618,6 +631,9 @@ mod tests {
     #[tokio::test]
     async fn storage_list_is_bytewise_prefix_and_cursor_paged() {
         let (_dir, store) = store().await;
+        for app in ["app", "other"] {
+            store.put_app_record(app, "{}", "t0").await.unwrap();
+        }
         for key in ["b", "a%", "a_", "aB", "ab", "a", "ab\u{e9}", "c"] {
             store
                 .app_storage_set("app", key, "0", 1, 1000)

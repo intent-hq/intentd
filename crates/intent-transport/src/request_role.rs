@@ -274,6 +274,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("github.revoke", OwnerOnly),
     ("github.unresolveThread", OwnerOnly),
     ("github.users.search", ReadOnly),
+    // Aborts this process's hook scheduler task (`hook_tasks`), writes the
+    // state unguarded and wakes the owning agent: agent runtime.
     ("hook.cancel", OwnerOnly),
     ("hook.list", ReadOnly),
     ("hook.runNow", OwnerOnly),
@@ -345,6 +347,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("plugin.uninstall", OwnerOnly),
     ("plugin.update", OwnerOnly),
     ("pr.refresh", OwnerOnly),
+    // The state write is a guarded CAS, but the cancel drops this process's
+    // catch-up marker and queued wake and wakes the owning agent.
     ("prMonitor.cancel", OwnerOnly),
     ("prMonitor.flush", OwnerOnly),
     ("prMonitor.list", ReadOnly),
@@ -363,6 +367,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("providers.profiles.reorder", OwnerOnly),
     ("providers.profiles.update", OwnerOnly),
     ("providers.profiles.updateDefault", OwnerOnly),
+    // createLink and revokeLink rewrite a process-cached state blob in the
+    // secret store and kick this process's relay publisher.
     ("push.createLink", OwnerOnly),
     ("push.revokeLink", OwnerOnly),
     ("push.status", ReadOnly),
@@ -871,6 +877,19 @@ mod tests {
             ]
         );
         assert_eq!(label("note.saveAsset"), Some(OwnerOnly));
+        // Slice 5's named candidates that stay owner work, by inspection:
+        // hook.cancel aborts this process's hook scheduler task and wakes the
+        // owning agent; prMonitor.cancel drops this process's catch-up marker
+        // and queued wake and wakes the owning agent; the push links rewrite a
+        // process-cached state blob and kick this process's relay publisher.
+        for owner_work in [
+            "hook.cancel",
+            "prMonitor.cancel",
+            "push.createLink",
+            "push.revokeLink",
+        ] {
+            assert_eq!(label(owner_work), Some(OwnerOnly), "{owner_work}");
+        }
         assert_eq!(label("workspace.members.remove"), Some(OwnerOnly));
         assert_eq!(label("workspace.members.leave"), Some(OwnerOnly));
         assert_eq!(label("settings.update"), Some(OwnerOnly));

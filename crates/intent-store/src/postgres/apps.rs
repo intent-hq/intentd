@@ -123,8 +123,20 @@ impl PgStore {
         size_bytes: u64,
         limit_bytes: u64,
     ) -> Result<AppStorageWrite> {
-        // The tenant writer lock serializes this read-check-write.
+        // The tenant writer lock serializes this read-check-write, and the
+        // installed check with an uninstall (`delete_app`) in any process.
         let mut tx = self.begin_write().await?;
+        let installed: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM intent_app WHERE tenant_id = $1 AND app_id = $2")
+                .bind(self.tenant())
+                .bind(app_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        if installed.is_none() {
+            tx.commit().await.map_err(db)?;
+            return Ok(AppStorageWrite::NotInstalled);
+        }
         let used: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM intent_app_storage \
              WHERE tenant_id = $1 AND app_id = $2",
