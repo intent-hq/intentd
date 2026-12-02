@@ -375,7 +375,7 @@ impl AgentManager {
         }
     }
 
-    async fn persist_steer_row(
+    pub(super) async fn persist_steer_row(
         &self,
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
@@ -412,6 +412,15 @@ impl AgentManager {
             self.services
                 .schedule_last_activity_event(workspace_id.clone());
         }
+        // Answer intake, as on the direct and send-now paths (PROTOCOL §5.5,
+        // pending questions): a steered `question_answers` row resolves the
+        // pending Q&A, then the displayStatus is recomputed.
+        self.services
+            .resolve_pending_questions_for_answer(workspace_id, agent_id, Some(&metadata))
+            .await;
+        self.services
+            .maybe_emit_display_status_changed(workspace_id)
+            .await;
         let mut result = json!({
             "success": true,
             "queued": false,
