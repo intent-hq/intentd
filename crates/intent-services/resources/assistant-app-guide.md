@@ -365,7 +365,7 @@ running, were stopped, or end without a written reply stay expanded. Chat search
 the row when a match is inside it. The time comes from the daemon; turns from an older
 daemon show **Worked** with no time. Apps without the setting show every step.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/turn-fold.ts; src/lib/components/chat/TurnFoldRow.svelte; src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). Test-build behavior pending its frontend release. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). Test-build behavior pending its frontend release. -->
 
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
