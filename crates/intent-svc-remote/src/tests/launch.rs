@@ -1948,6 +1948,11 @@ async fn a_remote_agents_sub_agent_defaults_to_its_machine() {
 async fn an_inherited_placement_falls_back_to_the_list() {
     let (f, link, _machine) = fixture().await;
     let (parent, _) = f.placed().await;
+    // A link older than `pushWip` is not asked for the parent's work, which
+    // nothing on this test link would answer.
+    f.node
+        .shared_ref()
+        .set_protocol_for_test(intent_core::node_link::SHARED_CHECKOUT_PROTOCOL - 1);
     let _one = f.node.attach(&AgentId::new(), &workspace());
     let _two = f.node.attach(&AgentId::new(), &workspace());
     let created = answered(forward(&link, &parent, "agent.create", child(json!({}))).await);
@@ -2218,7 +2223,11 @@ async fn a_batch_child_the_machine_refuses_does_not_stop_the_others() {
             "agent.delegate",
             json!({
                 "tasks": [
-                    { "taskNoteId": refused_task, "model": "no-such-model" },
+                    {
+                        "taskNoteId": refused_task,
+                        "model": "no-such-model",
+                        "placement": { "target": "remote", "nodeId": machine.id() },
+                    },
                     eligible,
                 ],
                 "provider": "mock",
