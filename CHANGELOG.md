@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.341] - 2026-12-02
+
+### 🚀 Features
+
+- *(agents)* Tell a child workspace's agent about its parent on the first turn ([#4004](https://github.com/intent-hq/intentd/pull/4004))
+- *(request-scope)* Request-safe discussion rename, react and delete ([#4009](https://github.com/intent-hq/intentd/pull/4009))
+- *(lineage)* Let agents read lineage siblings ([#4010](https://github.com/intent-hq/intentd/pull/4010))
+
+### 🐛 Bug Fixes
+
+- Fence workspace member removal against in-flight instructions ([#4008](https://github.com/intent-hq/intentd/pull/4008))
+
+
 ## [0.11.340] - 2026-12-02
 
 ### 🐛 Bug Fixes
