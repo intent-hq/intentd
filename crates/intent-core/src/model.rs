@@ -6573,6 +6573,8 @@ pub enum HookState {
     /// A run signalled dispatch; the owner was woken and the hook terminated.
     Dispatched,
     /// Evicted after a throw/timeout; the owner was woken with the reason.
+    /// A run that failed because the daemon was shutting down is not evicted:
+    /// it is rescheduled and runs again after the restart.
     Evicted,
     /// Cancelled by the owner or from the FE.
     Cancelled,

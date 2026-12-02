@@ -69,6 +69,9 @@ use intent_services::feature_api::{publish_event, system_actor, Services};
 /// Minimum inter-run delay (spec decision 5): `delayMs` below this floor is
 /// rejected at schedule time.
 pub(crate) const MIN_HOOK_DELAY_MS: i64 = 10_000;
+/// Least wait before re-running a hook whose run hit daemon shutdown.
+const HOOK_SHUTDOWN_RETRY_FLOOR: Duration =
+    Duration::from_millis(MIN_HOOK_DELAY_MS.cast_unsigned());
 
 /// Default and maximum hook TTL: every hook expires at most 24 hours after
 /// creation. A schedulable `ttlMs` is clamped into
@@ -217,6 +220,10 @@ pub(crate) enum RunOutcome {
     },
     /// Throw or timeout — evict, persist the error, wake the owner.
     Failed { error: String, logs: RunLogs },
+    /// The run failed because a call inside it hit daemon shutdown
+    /// ([`intent_core::Error::ShuttingDown`]): not a hook failure, so the
+    /// hook is rescheduled as boot resumes an interrupted run.
+    Interrupted,
 }
 
 /// How a completed run updates the hook's persisted carry-over state
@@ -583,7 +590,8 @@ fn is_expired(expires_at: Option<&str>, skew_ms: i64) -> bool {
 /// eval budget and is threaded to the bindings so `ws.script.run` derives
 /// its `timeoutSeconds` ceiling from the hook budget, not the `workspace_api`
 /// default.
-/// Never panics; every failure mode folds into [`RunOutcome::Failed`].
+/// Never panics; every failure mode folds into [`RunOutcome::Failed`], or
+/// [`RunOutcome::Interrupted`] when a call inside the run hit shutdown.
 async fn run_hook_script(
     api: Arc<dyn WorkspaceApi>,
     hook: &Hook,
@@ -719,7 +727,17 @@ async fn run_hook_script(
             }
         }),
     );
-    match eval.await {
+    let (result, hit_shutdown) = intent_core::shutdown::observe(eval).await;
+    let outcome = run_outcome(result);
+    if hit_shutdown && matches!(outcome, RunOutcome::Failed { .. }) {
+        return RunOutcome::Interrupted;
+    }
+    outcome
+}
+
+/// Interpret the eval envelope (or the eval failure) of one run.
+fn run_outcome(result: std::result::Result<Value, intent_js::JsError>) -> RunOutcome {
+    match result {
         Ok(v) => {
             let logs = v
                 .get("__logs")
@@ -1173,7 +1191,7 @@ impl HookServicesExt for Services {
         .await;
         // A failed validation has no durable outcome or notification to own.
         // Preserve its original error, including pre-closed JS cancellation.
-        if matches!(outcome, RunOutcome::Failed { .. }) {
+        if matches!(outcome, RunOutcome::Failed { .. } | RunOutcome::Interrupted) {
             return self.commit_hook_validation(hook, kind, outcome).await;
         }
         // Inline validation may be running inside a parent's cancellable JS
@@ -1208,6 +1226,7 @@ impl HookServicesExt for Services {
             RunOutcome::Failed { error, .. } => Err(Error::InvalidParams(format!(
                 "hook.schedule: first run failed: {error}"
             ))),
+            RunOutcome::Interrupted => Err(Error::ShuttingDown),
             RunOutcome::Dispatch {
                 message,
                 logs,
@@ -2197,6 +2216,30 @@ impl HookServicesExt for Services {
                     .await;
                 self.maybe_emit_waiting_changed(&hook.workspace_id).await;
                 Ok(None)
+            }
+            RunOutcome::Interrupted => {
+                // Resume as boot would resume this interrupted run. A
+                // `runAt` hook is due now; wait a floor so a call refused
+                // before the scheduler sees shutdown cannot spin.
+                let (mut next_run_at, mut next_delay) = resumed_next_run(hook);
+                if next_delay < HOOK_SHUTDOWN_RETRY_FLOOR {
+                    next_delay = HOOK_SHUTDOWN_RETRY_FLOOR;
+                    next_run_at = next_run_at_iso(MIN_HOOK_DELAY_MS);
+                }
+                let next_ref = next_run_at.as_str();
+                self.hook_store_retry(id, "update_hook_next_run", move || {
+                    store.update_hook_next_run(id, Some(next_ref))
+                })
+                .await?;
+                self.hook_store_retry(id, "update_hook_state(scheduled)", move || {
+                    store.update_hook_state(id, HookState::Scheduled)
+                })
+                .await?;
+                hook.state = HookState::Scheduled;
+                hook.next_run_at = Some(next_run_at.clone());
+                self.emit_hook_event(HOOK_SCHEDULED, hook, Some(next_run_at))
+                    .await;
+                Ok(Some(next_delay))
             }
             RunOutcome::Failed { error, logs } => {
                 let run_at = last_run_at.as_str();
@@ -7459,6 +7502,79 @@ mod tests {
         .await;
         assert_eq!(hook.last_error, None);
         assert_eq!(hook.state, HookState::Scheduled);
+    }
+
+    /// A run whose `ws.host.exec` is refused because the daemon is shutting
+    /// down is not a hook failure: the hook stays active with no `lastError`
+    /// and runs again on its next tick (a release watcher was evicted with
+    /// "internal error: daemon shutting down" after 4 healthy runs).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_that_hits_shutdown_stays_active_and_runs_again() {
+        let (_tmp, _root, svc, ws, owner) = setup().await;
+        let mut gate = note(&ws, "gate-note", "skip");
+        svc.store().insert_note(&gate).await.unwrap();
+        let code = "const n = await ws.note.read('gate-note'); \
+                    if (n.content.includes('exec')) await ws.host.exec({ command: 'true' }); \
+                    return { dispatch: false };";
+        let out = svc
+            .hook_schedule_op(
+                &ws,
+                &owner,
+                &json!({ "name": "shutdown-retry", "code": code, "delayMs": 600_000 }),
+            )
+            .await
+            .expect("schedule");
+        let hook: Hook = serde_json::from_value(out["hook"].clone()).unwrap();
+        assert_eq!(hook.run_count, 1);
+        let scheduled_for = hook.next_run_at.clone();
+
+        svc.host_exec_runtime().shutdown().await;
+        async fn set_gate(svc: &Services, gate: &mut intent_core::Note, content: &str) {
+            gate.content = content.to_string();
+            svc.store()
+                .update_note(
+                    &svc.store()
+                        .lock_note_content(&gate.workspace_id, &gate.id)
+                        .await,
+                    gate,
+                )
+                .await
+                .unwrap();
+        }
+        set_gate(&svc, &mut gate, "exec").await;
+        svc.hook_run_now_op(&ws, &hook.hook_id)
+            .await
+            .expect("runNow");
+        let hook = wait_for_hook(&svc, &hook.hook_id, |h| {
+            h.state == HookState::Scheduled && h.next_run_at != scheduled_for
+        })
+        .await;
+        assert_eq!(hook.run_count, 1, "an interrupted run is not counted");
+        assert_eq!(hook.last_error, None);
+        assert!(svc.hook_task_alive(&hook.hook_id));
+
+        set_gate(&svc, &mut gate, "skip").await;
+        svc.hook_run_now_op(&ws, &hook.hook_id)
+            .await
+            .expect("runNow");
+        let hook = wait_for_hook(&svc, &hook.hook_id, |h| {
+            h.run_count == 2 && h.state == HookState::Scheduled
+        })
+        .await;
+        assert_eq!(hook.last_error, None);
+
+        // A first run that hits shutdown refuses the schedule as a shutdown,
+        // not as a broken script.
+        set_gate(&svc, &mut gate, "exec").await;
+        let refused = svc
+            .hook_schedule_op(
+                &ws,
+                &owner,
+                &json!({ "name": "shutdown-first", "code": code, "delayMs": 600_000 }),
+            )
+            .await;
+        assert!(matches!(refused, Err(Error::ShuttingDown)), "{refused:?}");
     }
 
     /// The summary names the uncapped failure total and flags the lines the

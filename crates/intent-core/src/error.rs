@@ -109,6 +109,13 @@ pub enum Error {
     #[error("internal error: {0}")]
     Internal(String),
 
+    /// The daemon is shutting down, so the operation was refused or cut off.
+    /// Nothing about the request was wrong: the same call can succeed after
+    /// the daemon restarts. Renders like `Internal` and surfaces as `-32603`;
+    /// daemon-owned runs (hooks) see it through [`crate::shutdown`].
+    #[error("internal error: daemon shutting down")]
+    ShuttingDown,
+
     /// A conditional write lost an optimistic-concurrency check: the entity's
     /// current `rev` did not match the supplied `expectedVersion`. Carries the
     /// current entity so the client can reconcile (PROTOCOL §4, §5.6 — surfaced
@@ -876,6 +883,7 @@ impl Error {
                 | CloneErrorCategory::Other => -32603,
             },
             Error::Internal(_)
+            | Error::ShuttingDown
             | Error::BaseRefreshFailed(_)
             | Error::GitAuthorization(_)
             | Error::VoiceNotConfigured { .. }
