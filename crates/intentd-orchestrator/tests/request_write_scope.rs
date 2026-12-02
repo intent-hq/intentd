@@ -2193,3 +2193,73 @@ async fn app_storage_write_after_an_uninstall_elsewhere_is_refused() {
     );
     assert_eq!(store.app_storage_get(app, "k").await.unwrap(), None);
 }
+
+/// Change `app_id`'s stored record as another process's `app.revoke` or
+/// bundle update commits it: that process ends only its own sessions, so a
+/// session here outlives the change.
+async fn change_app_record_elsewhere(store: &Store, app_id: &str, change: &str) {
+    let json = store
+        .get_app_record(app_id)
+        .await
+        .unwrap()
+        .expect("the app record");
+    let mut record: Value = serde_json::from_str(&json).unwrap();
+    match change {
+        "revoke" => record["approval"]["status"] = json!("revoked"),
+        "update" => {
+            let hash = "f".repeat(64);
+            record["bundleHash"] = json!(hash);
+            record["approval"]["bundleHash"] = json!(hash);
+        }
+        other => panic!("{other}"),
+    }
+    store
+        .put_app_record(app_id, &record.to_string(), &intent_core::now_iso())
+        .await
+        .unwrap();
+}
+
+/// A storage write (set or delete) by a session whose grant another process
+/// revoked or replaced (a new bundle) is refused inside the write, and
+/// changes no row: the session must hold the app's current approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_storage_writes_after_a_revoke_or_update_elsewhere_are_refused() {
+    let Some(pool) = pool().await else { return };
+    for change in ["revoke", "update"] {
+        for method in ["app.storage.set", "app.storage.delete"] {
+            let tenant = tenant("app-grant");
+            let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+            let api = services(&store);
+            let app = fixture_app(method);
+            seed_app(&api, &store, app).await;
+            let caller = app_caller(&api, app).await;
+            result(
+                &call_as(
+                    &api,
+                    caller.clone(),
+                    "app.storage.set",
+                    json!({ "key": "k", "value": 1 }),
+                )
+                .await,
+            );
+            change_app_record_elsewhere(&store, app, change).await;
+            let params = if method == "app.storage.set" {
+                json!({ "key": "k", "value": 2 })
+            } else {
+                json!({ "key": "k" })
+            };
+            let (reply, _) = scoped_call_as(&api, caller, method, params).await;
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("app session ended")),
+                "{change} {method}: refused as an ended session: {reply}"
+            );
+            assert_eq!(
+                store.app_storage_get(app, "k").await.unwrap().as_deref(),
+                Some("1"),
+                "{change} {method}: the row is unchanged"
+            );
+        }
+    }
+}
