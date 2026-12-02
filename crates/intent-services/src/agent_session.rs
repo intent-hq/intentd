@@ -1146,6 +1146,35 @@ impl Transcript {
         (old_id, kept)
     }
 
+    /// The index state [`split_off_at`](Self::split_off_at) rewrites, so
+    /// [`restore_split`](Self::restore_split) can undo it exactly.
+    fn split_state(&self) -> SplitState {
+        SplitState {
+            tool_use_index: self.tool_use_index.clone(),
+            tool_result_index: self.tool_result_index.clone(),
+            proposal_index: self.proposal_index.clone(),
+            prestaged: self.prestaged.clone(),
+        }
+    }
+
+    /// Undo [`split_off_at`](Self::split_off_at) when the closed row could not
+    /// be stored: put `prefix` back under `old_id` and re-stamp the rest.
+    fn restore_split(&mut self, saved: SplitState, old_id: String, prefix: Vec<Value>) {
+        self.message_id = old_id;
+        let moved = std::mem::replace(&mut self.blocks, prefix);
+        for mut block in moved {
+            let id = self.block_id(self.blocks.len());
+            if let Some(obj) = block.as_object_mut() {
+                obj.insert("id".to_string(), Value::String(id));
+            }
+            self.blocks.push(block);
+        }
+        self.tool_use_index = saved.tool_use_index;
+        self.tool_result_index = saved.tool_result_index;
+        self.proposal_index = saved.proposal_index;
+        self.prestaged = saved.prestaged;
+    }
+
     /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
     #[cfg(test)]
     fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
@@ -1308,6 +1337,23 @@ pub(crate) fn replay_to_messages(notes: &[IncomingNotification]) -> Vec<Replayed
 /// `session/prompt` turn streams so a `chat.subscribe` arriving mid-turn can
 /// reconstruct the in-flight message; cleared (by [`LiveTurnGuard`] and on the
 /// happy path before `stream:end`) once the turn's message is persisted.
+/// [`Transcript`] index state saved across a steer split's write.
+struct SplitState {
+    tool_use_index: HashMap<String, usize>,
+    tool_result_index: HashMap<String, usize>,
+    proposal_index: HashMap<String, usize>,
+    prestaged: BTreeSet<usize>,
+}
+
+/// The closed row of a steer split, kept on the live slot until it is stored.
+#[derive(Clone, Debug)]
+pub(crate) struct SplitPrefix {
+    pub(crate) message_id: String,
+    pub(crate) blocks: Vec<Value>,
+    pub(crate) metadata: Value,
+    pub(crate) created_at: String,
+}
+
 #[derive(Clone)]
 pub(crate) struct LiveTurn {
     pub(crate) message_id: String,
@@ -1354,6 +1400,10 @@ pub(crate) struct LiveTurn {
     /// Reset by [`pin_live_turn`](Services::pin_live_turn): a fresh pin means a
     /// fresh flush attempt is in flight.
     pub(crate) flush_failed: bool,
+    /// A steer split's closed row while it is being stored (PROTOCOL §5.5):
+    /// the slot already carries the continued row, so an interrupt flush in
+    /// that window stores this prefix first and nothing is lost.
+    pub(crate) pending_prefix: Option<SplitPrefix>,
     /// The turn's terminal tool-call tally (§5.36) as of the last
     /// [`update_live_turn`](Services::update_live_turn). Survives the
     /// `worker.abort()` that drops the `Transcript`, so the interrupt flush
@@ -2529,6 +2579,7 @@ impl Services {
                     last_activity_emit: None,
                     flush_pending: false,
                     flush_failed: false,
+                    pending_prefix: None,
                     tool_tally: ToolTallyCell::default(),
                 },
             );
@@ -2990,6 +3041,12 @@ impl Services {
         interrupted_by: Option<&InterruptedBy>,
         owns_slot: bool,
     ) -> InterruptFlushOutcome {
+        let mut live = live;
+        // A steer split that was storing its closed row when the turn was
+        // stopped: store that row first, so the interrupted row follows it.
+        if let Some(prefix) = live.pending_prefix.take() {
+            self.store_split_prefix(agent_id, prefix).await;
+        }
         let block_count = live.blocks.len();
         let tool_tally = live.tool_tally.clone();
         // A partial tail can already carry proposal blocks (the interrupt
@@ -5814,6 +5871,7 @@ impl Services {
             last_activity_emit: None,
             flush_pending: false,
             flush_failed: false,
+            pending_prefix: None,
             tool_tally,
         };
         // A failed flush deliberately does NOT reap the turn's mid-turn
@@ -6891,7 +6949,9 @@ impl Services {
     /// steered user row is persisted after this returns, so it sits between
     /// the two rows in every read. Returns whether the turn split; it stays
     /// whole (nothing lost) when an interrupt flush already owns the live
-    /// slot, a staged block would move, or the row cannot be stored.
+    /// slot, a staged block would move, or the row cannot be stored. The
+    /// slot moves to the continued row before the write and keeps the closed
+    /// row as a pending prefix, so an interrupt in between stores both.
     async fn split_steered_segment(
         &self,
         agent_id: &AgentId,
@@ -6900,25 +6960,45 @@ impl Services {
         transcript: &mut Transcript,
         segment_started_at: &mut String,
     ) -> bool {
-        let pinned = self.live_turns.lock().map_or(true, |slots| {
-            slots.get(agent_id).is_some_and(|slot| slot.flush_pending)
-        });
-        if pinned {
-            return false;
-        }
         let Some(at) = transcript.split_point() else {
             tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
             return false;
         };
         let split_at = now_iso();
-        let message_id = transcript.message_id.clone();
-        // Persist a copy first: the turn changes only once the row is
-        // stored, so a failed write loses nothing and keeps the turn whole.
-        let blocks = transcript.blocks[..at].to_vec();
+        let next_id = Uuid::now_v7().to_string();
+        let saved = transcript.split_state();
+        let (message_id, blocks) = transcript.split_off_at(at, next_id.clone());
+        let metadata = turn_timing_metadata(segment_started_at, &split_at);
+        // Hand the live slot to the continued row BEFORE the write, with the
+        // closed row as its pending prefix: a Stop that aborts this worker at
+        // any point lets the interrupt flush store both, in order.
+        let handed_over = self.live_turns.lock().is_ok_and(|mut slots| {
+            let Some(slot) = slots.get_mut(agent_id) else {
+                return true;
+            };
+            if slot.flush_pending {
+                return false;
+            }
+            slot.message_id.clone_from(&next_id);
+            slot.blocks = transcript.snapshot_blocks();
+            slot.final_text_block_open = transcript.final_text_block_open();
+            slot.started_at.clone_from(&split_at);
+            slot.last_activity_at = now_iso();
+            slot.pending_prefix = (!blocks.is_empty()).then(|| SplitPrefix {
+                message_id: message_id.clone(),
+                blocks: blocks.clone(),
+                metadata: metadata.clone(),
+                created_at: split_at.clone(),
+            });
+            true
+        });
+        if !handed_over {
+            transcript.restore_split(saved, message_id, blocks);
+            return false;
+        }
         let message = if blocks.is_empty() {
             None
         } else {
-            let metadata = turn_timing_metadata(segment_started_at, &split_at);
             match self
                 .store
                 .append_agent_message_prestaged(
@@ -6934,19 +7014,28 @@ impl Services {
                 Ok(message) => Some(message),
                 Err(e) => {
                     tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer; the turn keeps one assistant row");
+                    let started_at = segment_started_at.clone();
+                    transcript.restore_split(saved, message_id.clone(), blocks);
+                    if let Ok(mut slots) = self.live_turns.lock() {
+                        if let Some(slot) = slots.get_mut(agent_id) {
+                            if !slot.flush_pending {
+                                slot.message_id = message_id;
+                                slot.blocks = transcript.snapshot_blocks();
+                                slot.final_text_block_open = transcript.final_text_block_open();
+                                slot.started_at = started_at;
+                                slot.pending_prefix = None;
+                            }
+                        }
+                    }
                     return false;
                 }
             }
         };
-        let next_id = Uuid::now_v7().to_string();
-        transcript.split_off_at(at, next_id.clone());
         if let Ok(mut slots) = self.live_turns.lock() {
             if let Some(slot) = slots.get_mut(agent_id) {
-                slot.message_id.clone_from(&next_id);
-                slot.blocks = transcript.snapshot_blocks();
-                slot.final_text_block_open = transcript.final_text_block_open();
-                slot.started_at.clone_from(&split_at);
-                slot.last_activity_at = now_iso();
+                if !slot.flush_pending {
+                    slot.pending_prefix = None;
+                }
             }
         }
         trace_stream_correlation_mapping(&next_id, turn_id);
@@ -6973,6 +7062,42 @@ impl Services {
                 .await;
         }
         true
+    }
+
+    /// Store a steer split's closed row on the interrupt path. A row already
+    /// stored under its id (the split's own write won) is left as it is.
+    async fn store_split_prefix(&self, agent_id: &AgentId, prefix: SplitPrefix) {
+        match self
+            .store
+            .append_agent_message_prestaged(
+                agent_id,
+                &prefix.message_id,
+                "assistant",
+                &Value::Array(prefix.blocks),
+                Some(&prefix.metadata),
+                &prefix.created_at,
+            )
+            .await
+        {
+            Ok(message) => {
+                if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
+                    self.invalidate_agent_list_cache(&session.workspace_id);
+                    self.publish_agent_message_events(
+                        &session.workspace_id,
+                        agent_id,
+                        &message,
+                        None,
+                    )
+                    .await;
+                }
+            }
+            Err(e)
+                if e.to_string()
+                    .contains("UNIQUE constraint failed: agent_message.id") => {}
+            Err(e) => {
+                tracing::warn!(agent = %agent_id, message_id = %prefix.message_id, error = %e, "failed to store the output before a steer at interruption");
+            }
+        }
     }
 
     /// Mid-turn heavy-payload prestage (0109, intent-hq/intent#3884 part 2):

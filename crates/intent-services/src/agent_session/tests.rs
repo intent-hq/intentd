@@ -10250,6 +10250,7 @@ async fn suspend_enrollment_flush_leaves_a_foreign_pin_to_its_teardown() {
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
     };
     let enrolled = services
@@ -10347,6 +10348,7 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
     };
     let flushed = services
@@ -10395,6 +10397,7 @@ async fn interrupt_flush_stamps_the_turn_window_from_the_live_slot() {
         last_activity_emit: None,
         flush_pending: false,
         flush_failed: false,
+        pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
     };
     let flushed = services
@@ -12851,4 +12854,91 @@ fn steer_split_point_keeps_the_turn_whole_until_applied() {
     let blocks = transcript.into_blocks();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["id"], "before:0");
+}
+
+/// A Stop that lands while a steer split is storing its closed row: the
+/// interrupt flush stores the closed row first, then the interrupted tail,
+/// whether or not the split's own write already committed.
+#[tokio::test]
+async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
+    for prefix_committed in [false, true] {
+        let (_tmp, services, _bus, agent_id, _ws) = setup().await;
+        let prefix_blocks = vec![json!({ "id": "a:0", "type": "text", "text": "before" })];
+        if prefix_committed {
+            services
+                .store
+                .append_agent_message_prestaged(
+                    &agent_id,
+                    "a",
+                    "assistant",
+                    &Value::Array(prefix_blocks.clone()),
+                    None,
+                    "2026-01-01T00:00:01Z",
+                )
+                .await
+                .unwrap();
+        }
+        let live = super::LiveTurn {
+            message_id: "b".to_string(),
+            blocks: vec![json!({ "id": "b:0", "type": "tool_use", "name": "Bash" })],
+            final_text_block_open: false,
+            started_at: "2026-01-01T00:00:01Z".to_string(),
+            last_activity_at: "2026-01-01T00:00:01Z".to_string(),
+            last_activity_emit: None,
+            flush_pending: true,
+            flush_failed: false,
+            pending_prefix: Some(super::SplitPrefix {
+                message_id: "a".to_string(),
+                blocks: prefix_blocks.clone(),
+                metadata: json!({}),
+                created_at: "2026-01-01T00:00:01Z".to_string(),
+            }),
+            tool_tally: super::ToolTallyCell::default(),
+        };
+        let outcome = services
+            .flush_partial_turn_on_interruption(
+                &agent_id,
+                live,
+                super::InterruptReason::UserStop,
+                None,
+                true,
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            super::InterruptFlushOutcome::Appended("b".to_string())
+        );
+        let rows = services
+            .store
+            .get_agent_messages(&agent_id, None)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = rows.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"], "committed={prefix_committed}");
+    }
+}
+
+/// A split whose closed row cannot be stored is undone exactly.
+#[test]
+fn steer_split_restore_puts_the_turn_back() {
+    let mut transcript = super::Transcript::new("before".to_string());
+    transcript.push_chunk("Looking.", false);
+    transcript.push_block(
+        json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
+    );
+    transcript.tool_use_index.insert("running".into(), 1);
+    transcript.open_tool_calls.insert("running".into());
+    let at = transcript.split_point().expect("split point");
+    let saved = transcript.split_state();
+    let (old_id, prefix) = transcript.split_off_at(at, "after".into());
+    assert_eq!(transcript.tool_use_index["running"], 0);
+    transcript.restore_split(saved, old_id, prefix);
+    assert_eq!(transcript.message_id, "before");
+    assert_eq!(transcript.tool_use_index["running"], 1);
+    let ids: Vec<String> = transcript
+        .into_blocks()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["before:0", "before:1"]);
 }
