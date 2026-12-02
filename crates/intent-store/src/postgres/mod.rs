@@ -1196,6 +1196,8 @@ impl WriteTx {
     /// COMMIT and the hand-off run in their own task, which owns the
     /// transaction and the slot: a caller cancelled while COMMIT is in
     /// flight cannot leave the events durable but never handed off.
+    /// The task carries the caller's request-write scope: it finishes the
+    /// caller's own transaction, which already chose its fence.
     pub(crate) async fn commit_handing_off(
         self,
         after_commit: Arc<dyn CommittedEvents>,
@@ -1206,7 +1208,7 @@ impl WriteTx {
             appended,
             ..
         } = self;
-        intent_core::spawn_daemon(async move {
+        intent_core::spawn_daemon_carrying_scope(async move {
             tx.commit().await.map_err(db)?;
             if !appended.is_empty() {
                 after_commit.committed(&appended);

@@ -85,6 +85,12 @@
 #                                    -p <c> --lib -E 'binary_id(=<c>)&test(/^(<m>)::/)'
 #                                    (module-less: --lib whole)
 #   .config/e2e-test-map.txt itself  every mapped end-to-end module
+#   crates/intent-acp/src/mcp_server/tools.rs
+#                                    also, as the first plan, the goldens that
+#                                    freeze its help text for older harness
+#                                    versions: -p intent-services --lib -E
+#                                    '<session_surface_goldens, context_budget_report>'
+#                                    with a note; exit 3 names their make test-select
 #   outside crates/, inert           ignored: *.md, LICENSE, NOTICE, .gitignore,
 #                                    .github/**, docs/**, deny.toml,
 #                                    release-plz.toml, dist-workspace.toml
@@ -392,6 +398,17 @@ git rev-parse --git-dir >/dev/null 2>&1 || die 2 "$repo_root is not a git checko
 # a script-binding change in intent-acp broke an intentd end-to-end test that
 # only the merge queue ran). Format and rules are in the file's header.
 e2e_map=.config/e2e-test-map.txt
+
+# Frozen help text: sessions on older harness versions keep these files'
+# workspace_api text byte for byte, which the intent-services goldens below
+# pin. intentd#3997 edited tools.rs and learned that 50 minutes into
+# test-changed, so a change to one of them runs the goldens as the first plan.
+frozen_surface_sources=" crates/intent-acp/src/mcp_server/tools.rs "
+frozen_surface_expr="binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(=context_budget::context_budget_report))"
+frozen_surface_hits=""
+frozen_surface_note() {
+  echo "note: $1 holds workspace_api help text frozen for older harness versions; the frozen-surface goldens run first (a change needs a new harness version)"
+}
 e2e_entries=""
 map_errors=""
 map_count=0
@@ -839,6 +856,8 @@ is_inert() {
     .github/* | docs/*) return 0 ;;
     # The passkey sidecar is its own Cargo workspace; CI's `passkey` job tests it.
     intent-passkey/* | scripts/build-intent-passkey.sh) return 0 ;;
+    # CI-only apt helper; the release-scripts job tests it.
+    scripts/apt-retry.sh | scripts/test-apt-retry.sh) return 0 ;;
   esac
   return 1
 }
@@ -959,6 +978,7 @@ classify() {
   local path=$1 e2e records
   [[ -n "$path" && "$seen" != *$'\n'"$path"$'\n'* ]] || return 0
   seen+=$'\n'"$path"$'\n'
+  [[ "$frozen_surface_sources" != *" $path "* ]] || frozen_surface_hits+="$path"$'\n'
   # Editing the map runs every module it names (a new entry is exercised by
   # the change that adds it) instead of deferring to the full suite; deleting
   # it falls through to the outside-crates/ fallback.
@@ -1009,6 +1029,10 @@ if [[ -n "$fallback" ]]; then
   else
     echo "[$label] build-wide change(s) vs $base need the full suite -- run 'make test':" >&2
     printf '%s' "$fallback" | while IFS= read -r path; do echo "  $path" >&2; done
+    # The full suite cannot order its tests: name the goldens' own run.
+    while IFS= read -r path; do
+      [[ -z "$path" ]] || echo "[$label] $(frozen_surface_note "$path"); run them before 'make test': make test-select E='$frozen_surface_expr'" >&2
+    done <<<"$frozen_surface_hits"
     exit 3
   fi
 fi
@@ -1016,6 +1040,9 @@ fi
 while IFS= read -r note; do
   [[ -z "$note" ]] || log "$note"
 done <<<"$e2e_notes"
+while IFS= read -r path; do
+  [[ -z "$path" ]] || log "$(frozen_surface_note "$path")"
+done <<<"$frozen_surface_hits"
 
 # Succeeds when the $mapped records select crate $1's src or every target (a
 # src or other non-test file of the crate changed): a propagation root then
@@ -1263,6 +1290,9 @@ while IFS=$'\t' read -r crate filter; do
   done <<<"$selections"
   plans+="$members$filter"$'\n'
 done <<<"$selections"
+# Ahead of every other plan, even one that also selects these tests: it
+# builds one crate's library and fails within minutes.
+[[ -z "$frozen_surface_hits" ]] || plans="-p intent-services --lib -E $frozen_surface_expr"$'\n'"$plans"
 
 # Whether crate $1's manifest declares feature $2 under [features].
 crate_declares_feature() {

@@ -550,7 +550,7 @@ fn log_tail_section(path: &Path, max_lines: usize) -> String {
 /// it additionally dumps the log tail on timeout (monorepo#1051).
 #[cfg(unix)]
 pub async fn await_wss_status(socket: &Path) -> serde_json::Value {
-    await_wss_status_impl(socket, None).await
+    await_wss_status_impl(socket, None, daemon_startup_timeout()).await
 }
 
 /// [`await_wss_status`] variant that also surfaces the tail of the daemon
@@ -558,12 +558,23 @@ pub async fn await_wss_status(socket: &Path) -> serde_json::Value {
 /// attributable from the failure output alone (monorepo#1051).
 #[cfg(unix)]
 pub async fn await_wss_status_logged(socket: &Path, log_path: &Path) -> serde_json::Value {
-    await_wss_status_impl(socket, Some(log_path)).await
+    await_wss_status_impl(socket, Some(log_path), daemon_startup_timeout()).await
+}
+
+/// [`await_wss_status`] bounded by `budget` instead of
+/// [`daemon_startup_timeout`], for a suite that caps every wait below
+/// nextest's kill (180 s at the 3x coverage multiplier, as that timeout is).
+#[cfg(unix)]
+pub async fn await_wss_status_within(socket: &Path, budget: Duration) -> serde_json::Value {
+    await_wss_status_impl(socket, None, budget).await
 }
 
 #[cfg(unix)]
-async fn await_wss_status_impl(socket: &Path, log_path: Option<&Path>) -> serde_json::Value {
-    let budget = daemon_startup_timeout();
+async fn await_wss_status_impl(
+    socket: &Path,
+    log_path: Option<&Path>,
+    budget: Duration,
+) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + budget;
     let rpc_budget = test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);
@@ -760,6 +771,32 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         .env("INTENTD_SECRETS_FILE", secrets)
         // A machine's agent checkouts stay out of the runner's home.
         .env("INTENTD_EXECUTOR_WORK_DIR", data_dir.join("w"));
+}
+
+/// Keep the test runner's command-scope git configuration out of `cmd`:
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and every inherited
+/// `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`. Inside an Intent agent these
+/// carry Intent's own GitHub credential helpers, which CI never has
+/// (intentd#3992). A value the command already sets is the test's and stays,
+/// so call order does not matter. A test that sets `GIT_CONFIG_COUNT` sets
+/// its `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` pairs too.
+pub fn clear_inherited_git_config(cmd: &mut std::process::Command) {
+    let inherited = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_"));
+    let keys: Vec<String> = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(inherited)
+        .collect();
+    for key in keys {
+        let caller_owned = cmd
+            .get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new(&key) && v.is_some());
+        if !caller_owned {
+            cmd.env_remove(key);
+        }
+    }
 }
 
 /// Deliberate mock-token exception. Call only with a test-owned synthetic token

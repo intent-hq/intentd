@@ -15,7 +15,7 @@
 //! switch the failed attempt is swallowed (no `agent:failed`, no error row)
 //! and the worker loops back through its spawn with the same content.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use intent_core::{now_iso, AgentId, WorkspaceId};
@@ -210,7 +210,7 @@ pub(crate) fn next_backup(
     current: &str,
     tried: &[String],
     profiles: &[ProfileMeta],
-    enabled: Option<&BTreeMap<String, bool>>,
+    enabled: crate::provider_enablement::ProviderEnablement<'_>,
 ) -> Option<String> {
     next_candidate(current, None, tried, profiles, enabled)
 }
@@ -232,7 +232,7 @@ pub(crate) fn next_candidate(
     home: Option<&str>,
     tried: &[String],
     profiles: &[ProfileMeta],
-    enabled: Option<&BTreeMap<String, bool>>,
+    enabled: crate::provider_enablement::ProviderEnablement<'_>,
 ) -> Option<String> {
     next_candidate_avoiding(current, home, tried, &[], profiles, enabled)
 }
@@ -248,7 +248,7 @@ pub(crate) fn next_candidate_avoiding(
     tried: &[String],
     exhausted: &[String],
     profiles: &[ProfileMeta],
-    enabled: Option<&BTreeMap<String, bool>>,
+    enabled: crate::provider_enablement::ProviderEnablement<'_>,
 ) -> Option<String> {
     let mut eligible = candidate_walk(current, home, tried, profiles, enabled).into_iter();
     let first = eligible.next()?;
@@ -270,7 +270,7 @@ pub(crate) fn first_unmarked_candidate(
     home: Option<&str>,
     exhausted: &[String],
     profiles: &[ProfileMeta],
-    enabled: Option<&BTreeMap<String, bool>>,
+    enabled: crate::provider_enablement::ProviderEnablement<'_>,
 ) -> Option<String> {
     candidate_walk(current, home, &[], profiles, enabled)
         .into_iter()
@@ -284,7 +284,7 @@ fn candidate_walk(
     home: Option<&str>,
     tried: &[String],
     profiles: &[ProfileMeta],
-    enabled: Option<&BTreeMap<String, bool>>,
+    enabled: crate::provider_enablement::ProviderEnablement<'_>,
 ) -> Vec<String> {
     let current = provider_profiles::canonical_selection(current);
     let base = if provider_profiles::is_qualified_ref(&current) {
@@ -551,7 +551,7 @@ impl Services {
             &tried,
             &self.exhausted_providers(),
             &profiles,
-            settings.providers.enabled.as_ref(),
+            crate::provider_enablement::ProviderEnablement::of(&settings),
         )
         .is_some()
     }
@@ -659,7 +659,7 @@ impl Services {
                     tried,
                     &exhausted,
                     &profiles,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 );
                 if let Some(candidate) = &candidate {
                     tried.push(candidate.clone());

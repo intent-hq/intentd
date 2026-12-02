@@ -135,6 +135,9 @@ pub(crate) fn server_json(
     // Conversation goal (§5.5): the `goal` session field, `agent.setGoal`,
     // `interpretCommands` on sends and `goal_command` notice rows.
     capabilities["conversationGoal"] = json!(1);
+    // Agent steer (§5.5 "Steering a running turn"): `steerable`,
+    // `priority: "steer"` and `agent.sendQueuedMessageNow { mode: "steer" }`.
+    capabilities["agentSteer"] = json!(1);
     // `script.output` `cursor: true` and positioned `script:output` (§5.8).
     capabilities["scriptOutputCursor"] = json!(1);
     // Per-agent CoW sandboxes are retired (protocol 16).
@@ -143,6 +146,10 @@ pub(crate) fn server_json(
     // project"): `github.repos.owners` / `create` and, with
     // `gitlabCheckout`, `sourceControl.checkout.namespaces` / `createProject`.
     capabilities["repoCreate"] = json!(1);
+    // Workspace lineage (§5.1 "Workspace lineage"): `Workspace.parentWorkspaceId`,
+    // `workspace.create { parentWorkspaceId }` and lineage access for
+    // `ws.crossWorkspace.*`.
+    capabilities["workspaceLineage"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,
@@ -207,6 +214,9 @@ pub(crate) fn with_runtime_capabilities(
                 // `remoteMachines.order` / `setOrder`: the user-ordered
                 // list that placements without a machine walk.
                 capabilities["machineOrder"] = json!(1);
+                // `remoteMachines.setStrategy`: the walk may rank the
+                // list by load (`leastBusy`).
+                capabilities["machineStrategy"] = json!(1);
                 // `agent.retrySetup`: a remote agent's failed setup runs
                 // again in its kept checkout (nodeProtocol 22).
                 capabilities["remoteSetupRetry"] = json!(1);

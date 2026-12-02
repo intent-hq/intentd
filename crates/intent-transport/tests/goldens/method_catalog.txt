@@ -387,6 +387,7 @@ router remoteMachines.order
 router remoteMachines.refresh
 router remoteMachines.remove
 router remoteMachines.setOrder
+router remoteMachines.setStrategy
 router repo.list
 router repo.remove
 router repo.warmCache

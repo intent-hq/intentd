@@ -1864,15 +1864,6 @@ async fn connected_machines_count_live_links() {
     assert_eq!(feature.connected_machines(), 0);
 }
 
-/// The sessions in the fixture's workspace.
-async fn sessions(f: &Fixture) -> Vec<intent_core::AgentSession> {
-    f.services
-        .store()
-        .list_agent_sessions_with_transcripts(&workspace())
-        .await
-        .unwrap()
-}
-
 /// A forwarded call's value, or a panic with its refusal.
 fn answered(outcome: LinkOutcome) -> Value {
     match outcome {
@@ -1950,48 +1941,27 @@ async fn a_remote_agents_sub_agent_defaults_to_its_machine() {
     f.node.shutdown();
 }
 
-/// An inherited placement the machine cannot honour fails with the
-/// normal error, never quietly running on the backend, and says how to.
+/// A remote agent's open sub-agent prefers the parent's machine; when that
+/// machine refuses it (here: both of its slots in use), the backend walks
+/// the ordered list instead of failing, and "This computer" takes it.
 #[tokio::test]
-async fn an_inherited_placement_fails_without_falling_back() {
+async fn an_inherited_placement_falls_back_to_the_list() {
     let (f, link, _machine) = fixture().await;
     let (parent, _) = f.placed().await;
-    let before = sessions(&f).await.len();
-    let hint = "The sub-agent defaults to \"Test machine\" because its parent runs there; pass placement { target: \"local\" } to run it on the backend.";
-
-    let model = refused(
-        forward(
-            &link,
-            &parent,
-            "agent.create",
-            child(json!({ "model": "no-such-model" })),
-        )
-        .await,
-    );
-    assert!(
-        model.message.contains("isn't available") && model.message.contains(hint),
-        "{model:?}"
-    );
-    assert!(
-        model.message.contains("\"code\":\"model-unavailable\""),
-        "{model:?}"
-    );
-
-    // Both of the machine's slots in use: no-capacity on that machine.
+    // A link older than `pushWip` is not asked for the parent's work, which
+    // nothing on this test link would answer.
+    f.node
+        .shared_ref()
+        .set_protocol_for_test(intent_core::node_link::SHARED_CHECKOUT_PROTOCOL - 1);
     let _one = f.node.attach(&AgentId::new(), &workspace());
     let _two = f.node.attach(&AgentId::new(), &workspace());
-    let full = refused(forward(&link, &parent, "agent.create", child(json!({}))).await);
+    let created = answered(forward(&link, &parent, "agent.create", child(json!({}))).await);
+    let id = created["agentId"].as_str().unwrap();
     assert!(
-        full.message
-            .starts_with("No capacity on Test machine: 2 of 2 agents running"),
-        "{full:?}"
+        placement_of(&f, id).await.is_none(),
+        "the full machine was passed over: {created}"
     );
-    assert!(full.message.contains(hint), "{full:?}");
-    assert!(
-        full.message.contains("\"code\":\"placement-unavailable\""),
-        "{full:?}"
-    );
-    assert_eq!(sessions(&f).await.len(), before, "nothing was created");
+    assert!(created.get("nodeId").is_none(), "{created}");
     f.node.shutdown();
 }
 
@@ -2253,7 +2223,11 @@ async fn a_batch_child_the_machine_refuses_does_not_stop_the_others() {
             "agent.delegate",
             json!({
                 "tasks": [
-                    { "taskNoteId": refused_task, "model": "no-such-model" },
+                    {
+                        "taskNoteId": refused_task,
+                        "model": "no-such-model",
+                        "placement": { "target": "remote", "nodeId": machine.id() },
+                    },
                     eligible,
                 ],
                 "provider": "mock",

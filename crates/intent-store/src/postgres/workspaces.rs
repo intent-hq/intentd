@@ -159,6 +159,8 @@ fn map_workspace_row(row: &PgRow) -> Result<Workspace> {
         auto_archive_disabled: col::<i64>(row, "auto_archive_disabled")? != 0,
         plain_folder: col::<i64>(row, "plain_folder")? != 0,
         work_done: col::<i64>(row, "work_done")? != 0,
+        parent_workspace_id: col::<Option<String>>(row, "parent_workspace_id")?
+            .map(WorkspaceId::from_string),
         ..Default::default()
     })
 }
@@ -354,7 +356,7 @@ impl PgStore {
             "INSERT INTO workspace (tenant_id, {columns}, auto_commit_enabled) VALUES \
              ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
              $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, \
-             $34, $35, $36, $37, $38, $39, $40, $41, $42)"
+             $34, $35, $36, $37, $38, $39, $40, $41, $42, $43)"
         );
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Workspace(ws.id.clone())])?;
         let mut tx = self.begin_write().await?;
@@ -409,12 +411,24 @@ impl PgStore {
             .bind(i64::from(ws.auto_archive_disabled))
             .bind(i64::from(ws.plain_folder))
             .bind(i64::from(ws.work_done))
+            .bind(ws.parent_workspace_id.as_ref().map(WorkspaceId::as_str))
             .bind(auto_commit.map(i64::from))
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("workspace insert failed: {e}")))?;
         tx.commit().await.map_err(db)?;
         lifecycle.settle_after_retirement().await
+    }
+
+    pub async fn list_workspace_children(&self, parent: &WorkspaceId) -> Result<Vec<Workspace>> {
+        let columns = ws_repo::WORKSPACE_COLUMNS;
+        let sql = format!(
+            "SELECT {columns} FROM workspace WHERE tenant_id = $1 AND parent_workspace_id = $2 \
+             AND id <> $3 AND substr(id, 1, 9) <> '__home__:' \
+             ORDER BY created_at COLLATE \"C\", row_seq"
+        );
+        self.workspace_rows(&sql, &[parent.0.as_str(), CHIEF_WORKSPACE_ID])
+            .await
     }
 
     pub async fn get_workspace(&self, id: &WorkspaceId) -> Result<Workspace> {

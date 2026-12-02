@@ -52,6 +52,32 @@ function sandboxRejection(mode, allowed) {
   } };
 }
 const pendingPromptIds = [];
+// Agent steer (PROTOCOL §5.5 "Steering a running turn"), driven by
+// `behavior.steering`: `{ advertise?, holdOn }`. `advertise: true` answers
+// `initialize` with `_meta.steering.supported: true`. A prompt containing
+// `holdOn` streams one chunk and parks until a steer arrives:
+// - `_session/steering` (advertised): answers `{ outcome: "injected" }`,
+//   streams `STEERED:<text>` and resolves the parked prompt `end_turn`. With
+//   no parked prompt it answers `{ outcome: "promptRequired" }`. With
+//   `backgroundOnSteer` it also backgrounds a task (see `spawnAsyncTask`).
+// - a second `session/prompt` (not advertised; the agy shape): the parked
+//   prompt resolves `end_turn` at once, then the second streams
+//   `STEERED:<text>` and resolves `end_turn`.
+// Every steer is logged to MOCK_AGENT_STEER_LOG ({ method, text }).
+let steerParkedPromptId = null;
+function logSteer(method, text) {
+  const path = process.env.MOCK_AGENT_STEER_LOG;
+  if (!path) return;
+  try {
+    fs.appendFileSync(path, JSON.stringify({ method, text }) + '\n');
+  } catch (err) {
+    log(`steer log write failed: ${err.message}`);
+  }
+}
+function steerChunk(sessionId, text) {
+  note('session/update', { sessionId: sessionId || SESSION_ID,
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+}
 // Tool calls parked by `parkMidToolCall`; on `session/cancel` each gets a
 // title-less failed `tool_call_update` echo before the prompt resolves (STAB-124).
 const cancelledToolCallIds = [];
@@ -469,7 +495,13 @@ function maybeSpawnAsyncTask(behavior, params) {
   if (!workers || typeof workers.spawnOn !== 'string' || !extractPromptText(params).includes(workers.spawnOn)) {
     return;
   }
-  const sessionId = (params && params.sessionId) || SESSION_ID;
+  const autoComplete = typeof workers.autoCompleteOn === 'string'
+    && extractPromptText(params).includes(workers.autoCompleteOn);
+  spawnAsyncTask(workers, (params && params.sessionId) || SESSION_ID, autoComplete);
+}
+// Background one task (the shape claude-agent-acp reports) and, when
+// `autoComplete`, complete it `completeAfterMs` later with the optional tails.
+function spawnAsyncTask(workers, sessionId, autoComplete) {
   const taskId = `bg-${asyncTasks.size + 1}`;
   const toolCallId = `tool-${taskId}`;
   const command = workers.command || 'sleep 300';
@@ -485,13 +517,21 @@ function maybeSpawnAsyncTask(behavior, params) {
   asyncTasks.set(taskId, 'running');
   update({ sessionUpdate: 'async_task_spawned', asyncTaskId: taskId, name: command, taskType: 'shell',
     canStop: true, showInTranscript: true, toolCallId });
-  const autoComplete = typeof workers.autoCompleteOn === 'string'
-    && extractPromptText(params).includes(workers.autoCompleteOn);
+  // `tailText` / `tailAfterText` model Claude's trailing work after a steer:
+  // unprompted output shortly after the prompt resolves, silence while the
+  // task runs, then a final reply once it completes.
+  const chunk = (text) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+  if (autoComplete && typeof workers.tailText === 'string') {
+    setTimeout(() => chunk(workers.tailText), Number.isFinite(workers.tailDelayMs) ? workers.tailDelayMs : 300);
+  }
   if (autoComplete && Number.isFinite(workers.completeAfterMs)) {
     setTimeout(() => {
       if (asyncTasks.get(taskId) !== 'running') return;
       asyncTasks.set(taskId, 'completed');
       update({ sessionUpdate: 'async_task_state_update', asyncTaskId: taskId, state: 'completed', toolCallId });
+      if (typeof workers.tailAfterText === 'string') {
+        setTimeout(() => chunk(workers.tailAfterText), 200);
+      }
     }, workers.completeAfterMs);
   }
 }
@@ -533,6 +573,23 @@ async function handlePrompt(id, params) {
     behavior = JSON.parse(process.env.MOCK_AGENT_BEHAVIOR || '{}');
   } catch {
     behavior = {};
+  }
+  if (behavior.steering && steerParkedPromptId !== null && !behavior.steering.advertise) {
+    // Concurrent-prompt steer: the running prompt resolves at once and this
+    // prompt carries the rest of the turn.
+    const text = extractPromptText(params);
+    logSteer('session/prompt', text);
+    result(steerParkedPromptId, { stopReason: 'end_turn' });
+    steerParkedPromptId = null;
+    await new Promise((r) => setTimeout(r, 300));
+    steerChunk(params && params.sessionId, `STEERED:${text}\n`);
+    return result(id, { stopReason: 'end_turn' });
+  }
+  if (behavior.steering && typeof behavior.steering.holdOn === 'string'
+    && extractPromptText(params).includes(behavior.steering.holdOn)) {
+    steerChunk(params && params.sessionId, 'working-before-steer\n');
+    steerParkedPromptId = id;
+    return;
   }
   maybeSpawnAsyncTask(behavior, params);
   if (behavior.sandboxPolicy) {
@@ -1413,6 +1470,8 @@ async function dispatch(msg) {
           } } : {}),
         },
         ...(behavior.agentInfo ? { agentInfo: behavior.agentInfo } : {}),
+        ...(behavior.steering && behavior.steering.advertise
+          ? { _meta: { steering: { supported: true } } } : {}),
       });
     case 'authenticate':
       return result(msg.id, {});
@@ -1695,6 +1754,31 @@ async function dispatch(msg) {
         result(pendingPromptIds.shift(), { stopReason: 'cancelled' });
       }
       return;
+    case '_session/steering': {
+      const p = msg.params || {};
+      const text = extractPromptText(p);
+      logSteer('_session/steering', text);
+      if (!behavior.steering || !behavior.steering.advertise) {
+        return send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'no _session/steering' } });
+      }
+      if (steerParkedPromptId === null) {
+        return result(msg.id, { outcome: 'promptRequired', reason: 'noRunningTurn' });
+      }
+      result(msg.id, { outcome: 'injected' });
+      const parked = steerParkedPromptId;
+      steerParkedPromptId = null;
+      // `backgroundOnSteer` (an `asyncTasks`-shaped config): like Claude,
+      // move the running command to the background and end the prompt early;
+      // the tails carry the rest of the work.
+      if (behavior.steering.backgroundOnSteer) {
+        spawnAsyncTask(behavior.steering.backgroundOnSteer, p.sessionId || SESSION_ID, true);
+      }
+      setTimeout(() => {
+        steerChunk(p.sessionId, `STEERED:${text}\n`);
+        result(parked, { stopReason: 'end_turn' });
+      }, 300);
+      return;
+    }
     case '_session/async_task/stop': {
       const p = msg.params || {};
       if (process.env.MOCK_AGENT_STOP_LOG) {

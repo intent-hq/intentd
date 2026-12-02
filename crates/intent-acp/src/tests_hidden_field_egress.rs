@@ -172,6 +172,7 @@ fn stub_agent(id: &str, ws: &WorkspaceId) -> AgentLite {
         waiting_on_pr_monitors: vec![],
         waiting_on_script_monitors: vec![],
         turn_in_flight: false,
+        steerable: false,
         last_stream_activity_at: None,
         context_usage: None,
         stats: None,
@@ -378,6 +379,14 @@ impl WorkspaceApi for FakeApi {
                 )))
             }
         })
+    }
+
+    fn cross_workspace_lineage_target(
+        &self,
+        _workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        Box::pin(async move { Ok(stub_workspace(target_workspace_id.as_str())) })
     }
 
     fn agent_list(&self, ws: WorkspaceId) -> BoxFuture<'_, Result<Vec<AgentLite>>> {

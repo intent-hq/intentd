@@ -43,6 +43,7 @@ pub mod human_author;
 pub mod ids;
 pub mod link_traffic;
 pub mod machine_calls;
+pub mod machine_load;
 pub mod machine_order;
 pub mod machine_selection;
 pub mod machines;
@@ -79,6 +80,7 @@ pub mod request_scope;
 pub mod secrets;
 pub mod server_control;
 pub mod settings_file;
+pub mod shutdown;
 pub mod slug;
 pub mod startup;
 pub mod tailcat;
@@ -108,8 +110,9 @@ pub use caller::{
     current_caller, is_human_authored_metadata, project_queue_for_caller,
     queue_attribution_visible_to, queue_attribution_with, queue_contents_visible_to,
     queue_entry_attribution, queue_processing_event_attribution, queue_processing_event_metadata,
-    queue_visible_to, redact_self_queue_events, spawn_daemon, spawn_detached, with_caller, Caller,
-    QueueAttribution, QUEUE_AUTHOR_UNKNOWN_HUMAN_KEY, SELF_QUEUE_DELIVERY_MESSAGE,
+    queue_visible_to, redact_self_queue_events, spawn_daemon, spawn_daemon_carrying_scope,
+    spawn_detached, with_caller, Caller, QueueAttribution, QUEUE_AUTHOR_UNKNOWN_HUMAN_KEY,
+    SELF_QUEUE_DELIVERY_MESSAGE,
 };
 pub use chief_cwd::{chief_cwd_root, create_chief_cwd_dir, sweep_chief_cwd};
 pub use clock::{

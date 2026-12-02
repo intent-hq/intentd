@@ -202,6 +202,26 @@ impl AgentPlacement {
         )
     }
 
+    /// Whether this placement is open (nodes.md "Ordered machine list"):
+    /// only `os`, `arch` and `target: "remote"` constrain it, so the backend
+    /// matches it against the parent's place and then the ordered list.
+    /// One naming a machine, an entry, the backend or a cloud target is
+    /// explicit.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.node_id.is_none()
+            && self.cloud_machine_id.is_none()
+            && matches!(self.target, None | Some(PlacementTarget::Remote))
+            && self.exclusive != Some(true)
+            && self.effective_checkout() == PlacementCheckout::Isolated
+    }
+
+    /// Whether this placement constrains the platform.
+    #[must_use]
+    pub fn constrains_platform(&self) -> bool {
+        self.os.is_some() || self.arch.is_some()
+    }
+
     /// Whether an omitted `cloudMachineId` picks among the entries of
     /// every provider (`target: "cloud"`), not only E2B's.
     #[must_use]

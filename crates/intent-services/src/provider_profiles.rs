@@ -1674,7 +1674,7 @@ impl Services {
     /// `provider-profile-replacement-required` and never falls back to the
     /// base's Default configuration or the app default.
     pub(crate) fn ensure_provider_ref_selectable(&self, reference: &str) -> Result<()> {
-        self.ensure_provider_ref_selectable_in(reference, &self.effective_settings().providers)
+        self.ensure_provider_ref_selectable_in(reference, &self.effective_settings())
     }
 
     /// [`Self::ensure_provider_ref_selectable`] against an already-read
@@ -1682,9 +1682,9 @@ impl Services {
     pub(crate) fn ensure_provider_ref_selectable_in(
         &self,
         reference: &str,
-        providers: &intent_core::settings_file::ProvidersSettings,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> Result<()> {
-        match self.provider_replacement_reason_in(reference, providers) {
+        match self.provider_replacement_reason_in(reference, settings) {
             Some(reason) => Err(replacement_required(reference, reason)),
             None => Ok(()),
         }
@@ -1696,7 +1696,7 @@ impl Services {
     fn provider_replacement_reason_in(
         &self,
         reference: &str,
-        providers: &intent_core::settings_file::ProvidersSettings,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> Option<&'static str> {
         if !is_qualified_ref(reference) {
             return None;
@@ -1707,7 +1707,10 @@ impl Services {
         if !self.provider_profiles.has_reference(reference) {
             return Some("profile-missing");
         }
-        if crate::agent_ops::provider_is_disabled(base, providers.enabled.as_ref()) {
+        if crate::agent_ops::provider_is_disabled(
+            base,
+            crate::provider_enablement::ProviderEnablement::of(settings),
+        ) {
             return Some("provider-disabled");
         }
         None
@@ -1718,8 +1721,7 @@ impl Services {
     /// refused. Bare (legacy) selections never carry it.
     pub(crate) fn provider_replacement_required(&self, provider: Option<&str>) -> Option<Value> {
         let reference = provider.filter(|p| is_qualified_ref(p))?;
-        let reason =
-            self.provider_replacement_reason_in(reference, &self.effective_settings().providers)?;
+        let reason = self.provider_replacement_reason_in(reference, &self.effective_settings())?;
         Some(json!({ "providerRef": reference, "reason": reason }))
     }
 
@@ -1933,7 +1935,7 @@ impl Services {
         ) else {
             return Ok(());
         };
-        self.ensure_provider_ref_selectable_in(&selection, &settings.providers)
+        self.ensure_provider_ref_selectable_in(&selection, &settings)
     }
 
     /// [`Self::ensure_provider_ref_selectable`] then
@@ -2072,7 +2074,7 @@ impl Services {
             .filter(|provider| {
                 crate::agent_ops::provider_is_disabled(
                     provider.id,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 )
             })
             .map(|provider| provider.id.to_owned())
@@ -2176,12 +2178,12 @@ impl Services {
         &self,
         method: &str,
         provider_id: &str,
-        providers: &intent_core::settings_file::ProvidersSettings,
+        settings: &intent_core::settings_file::SettingsFile,
     ) -> Result<()> {
         crate::agent_ops::ensure_provider_available_checked(
             method,
             provider_id,
-            providers,
+            settings,
             !self.default_has_overrides(provider_id),
         )
     }

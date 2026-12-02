@@ -18883,6 +18883,58 @@ pub(crate) mod pr {
         assert_eq!(v["requirements"]["threads"]["unresolved"], 1);
     }
 
+    /// The PR head branch history the local-branch tests replay: `feature`
+    /// at the pushed PR head plus one local fix. Fixed signatures give the
+    /// same SHAs in every repository; returns the pushed head.
+    fn replay_pr_branch(path: &std::path::Path) -> git2::Oid {
+        let repo = git2::Repository::init(path).unwrap();
+        let sig =
+            git2::Signature::new("t", "t@example.com", &git2::Time::new(1_700_000_000, 0)).unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let pushed = repo
+            .commit(None, &sig, &sig, "feature", &tree, &[])
+            .unwrap();
+        let parent = repo.find_commit(pushed).unwrap();
+        let fix = repo
+            .commit(None, &sig, &sig, "fix", &tree, &[&parent])
+            .unwrap();
+        repo.reference("refs/heads/feature", fix, true, "fix")
+            .unwrap();
+        pushed
+    }
+
+    /// The PR head branch checked out in the workspace with a commit the PR
+    /// head lacks reports `localAhead`; once the branch equals the head,
+    /// neither `localAhead` nor `localDiverged` appears.
+    #[intent_test_macros::daemon_test]
+    async fn state_snapshot_reports_unpushed_local_commits() {
+        let scratch = test_tempdir("snapshot-pr-branch-");
+        let pushed = replay_pr_branch(scratch.path());
+        let (_t, svc, ws) = setup_with(
+            StubForge {
+                head_sha: Some(pushed.to_string()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await;
+        let git = snapshot_git_root(&svc, &ws).await;
+        assert_eq!(replay_pr_branch(git.path()), pushed);
+
+        let v = svc.pr_state(ws.clone(), 42, None).await.expect("snapshot");
+        assert_eq!(v["localAhead"], 1, "{v}");
+        assert!(v.get("localDiverged").is_none(), "{v}");
+
+        git2::Repository::open(git.path())
+            .unwrap()
+            .reference("refs/heads/feature", pushed, true, "pushed")
+            .unwrap();
+        let v = svc.pr_state(ws, 42, None).await.expect("snapshot");
+        assert!(v.get("localAhead").is_none(), "{v}");
+        assert!(v.get("localDiverged").is_none(), "{v}");
+    }
+
     #[intent_test_macros::daemon_test]
     async fn state_snapshot_counts_via_rest_fallback() {
         // GraphQL threads unavailable: inline comments are counted from the

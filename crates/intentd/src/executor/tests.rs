@@ -339,6 +339,7 @@ fn host_at(cpu: Option<u8>, used_gib: u64) -> intent_core::node_link::HostResour
         cpu_percent: cpu,
         memory_used_bytes: used_gib << 30,
         memory_total_bytes: 32 << 30,
+        load_average_percent: None,
     }
 }
 
@@ -534,6 +535,7 @@ fn launch_of(id: &str, provider: &str) -> LinkFrame {
         forge: None,
         forge_fetch: None,
         forge_fetch_modules: Vec::new(),
+        forge_modules: Vec::new(),
         git_identity: None,
         new_machine: None,
         resumed_from_disk: false,
@@ -910,6 +912,7 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,
@@ -1910,6 +1913,80 @@ async fn a_final_stop_ends_the_agents_scripts_before_it_is_acknowledged() {
     assert!(!checkout.exists());
 }
 
+/// A plain stop (the backend's idle reap, an eviction) stops only the
+/// provider: the agent's script runs keep going and still report their
+/// exit, as a local agent's scripts do (intent-hq/intent#10384).
+#[tokio::test]
+async fn a_plain_stop_leaves_the_agents_scripts_running() {
+    use intent_core::node_link::{ScriptStartCommand, StopId};
+    let dir = tempfile::tempdir().unwrap();
+    let node = Running::start(dir.path(), 2).await;
+    let agent = AgentId::from("a-scripted");
+    let mut offer = hello(1, "lease-1", 0);
+    offer.lease_agents = vec![agent.clone()];
+    let mut dialed = dial_link(&node.endpoint, offer).await.unwrap();
+    replay_complete(&mut dialed).await;
+    std::fs::create_dir_all(
+        dir.path()
+            .join("executor")
+            .join(&node.api.credential(&token()).id.0)
+            .join("agents")
+            .join(&agent.0)
+            .join("work"),
+    )
+    .unwrap();
+    let release = dir.path().join("release");
+
+    dialed
+        .link
+        .send(&LinkFrame::ScriptStart(ScriptStartCommand {
+            owner: agent.clone().into(),
+            script_id: "s1".into(),
+            spawn_id: "spawn-1".into(),
+            command: format!(
+                "while [ ! -e '{}' ]; do sleep 0.1; done; exit 7",
+                release.display()
+            ),
+            mode: intent_core::ScriptMode::Command,
+            cwd: None,
+            env: vec![],
+        }))
+        .await
+        .unwrap();
+    let pid = loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptStarted(started)) if started.spawn_id == "spawn-1" => {
+                break i32::try_from(started.pid).unwrap();
+            }
+            Some(LinkFrame::ScriptExited(exited)) => panic!("script did not start: {exited:?}"),
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    };
+
+    dialed
+        .link
+        .stop(agent.clone(), StopId::new_v4(), wait())
+        .await
+        .unwrap();
+    assert!(!process_gone(pid), "a plain stop ended the agent's script");
+
+    std::fs::write(&release, b"").unwrap();
+    let exited = loop {
+        match next_frame(&mut dialed).await {
+            Some(LinkFrame::ScriptExited(exited)) if exited.spawn_id == "spawn-1" => break exited,
+            Some(_) => {}
+            None => panic!("the link closed"),
+        }
+    };
+    assert_eq!(
+        exited.exit_code,
+        Some(7),
+        "the run ended on its own: {exited:?}"
+    );
+    node.stop().await;
+}
+
 /// The gate both backends' shutdown pushes meet at in
 /// [`shutdown_stops_backends_together`]: it opens only once both are under
 /// way at once.
@@ -2703,32 +2780,31 @@ async fn a_requested_refresh_that_changes_the_report_reaches_every_link() {
     node.stop().await;
 }
 
-/// The report follows the enabled set by value: a change is reported once,
+/// The report follows the disabled set by value: a change is reported once,
 /// however many settings notices it arrived in (or none, when a newer
 /// notice replaced it), and changing back before the loop acts reports
 /// nothing.
 #[test]
 fn an_enabled_set_change_is_taken_once_by_value() {
-    let set = |pairs: &[(&str, bool)]| {
-        Some(
-            pairs
-                .iter()
-                .map(|(id, on)| ((*id).to_owned(), *on))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-        )
-    };
-    let mut watch = EnabledWatch::new(None);
-    assert!(!watch.take_change(None), "unchanged");
-    assert!(
-        watch.take_change(set(&[("codex", false)])),
-        "disabled codex"
-    );
-    assert!(
-        !watch.take_change(set(&[("codex", false)])),
-        "already taken"
-    );
-    assert!(watch.take_change(set(&[("codex", true)])), "enabled again");
-    assert!(watch.take_change(None), "back to the default");
+    let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let mut watch = EnabledWatch::new(set(&[]));
+    assert!(!watch.take_change(set(&[])), "unchanged");
+    assert!(watch.take_change(set(&["codex"])), "disabled codex");
+    assert!(!watch.take_change(set(&["codex"])), "already taken");
+    assert!(watch.take_change(set(&[])), "enabled again");
+}
+
+/// The watched set is the effective one, so a default-provider change that
+/// turns an unset provider on is a change, with the map untouched.
+#[test]
+fn a_default_provider_change_changes_the_watched_set() {
+    use intent_services::feature_api::provider_enablement::ProviderEnablement;
+    let mut settings = intent_core::settings_file::SettingsFile::default();
+    settings.providers.enabled = Some([("claude-code".to_owned(), true)].into());
+    settings.model.default_provider = Some("claude-code".into());
+    let mut watch = EnabledWatch::new(ProviderEnablement::of(&settings).disabled_provider_ids());
+    settings.model.default_provider = Some("codex".into());
+    assert!(watch.take_change(ProviderEnablement::of(&settings).disabled_provider_ids()));
 }
 
 fn observed(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapability {
@@ -2777,7 +2853,7 @@ fn the_machine_refuses_a_provider_disabled_in_its_own_settings() {
     settings
         .apply(&[(
             "providers.enabled".into(),
-            serde_json::json!({ "codex": false }),
+            serde_json::json!({ "codex": false, "claude-code": true }),
         )])
         .unwrap();
     let launch = SettingsLaunch(settings, true);
@@ -2789,6 +2865,11 @@ fn the_machine_refuses_a_provider_disabled_in_its_own_settings() {
         launch.resolve("claude-code").err().as_deref(),
         Some("unknown or disabled"),
         "an enabled provider is not refused as disabled"
+    );
+    assert_eq!(
+        launch.resolve("cursor").err().as_deref(),
+        Some("unknown or disabled"),
+        "an unset provider is off once a map is saved"
     );
 }
 

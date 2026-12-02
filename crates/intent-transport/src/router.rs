@@ -427,6 +427,18 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: Some(json!({ "code": "plain-folder-unsupported", "operation": operation })),
         },
+        // Workspace lineage (§5.1): -32602 with `data = { code:
+        // "parent-workspace-not-found", parentWorkspaceId }`.
+        ref e @ Error::ParentWorkspaceNotFound {
+            ref parent_workspace_id,
+        } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({
+                "code": "parent-workspace-not-found",
+                "parentWorkspaceId": parent_workspace_id,
+            })),
+        },
         // Retired per-agent CoW isolation (`methods/nodes.md` "Errors and
         // retirement gates"): -32602 with `data = { code: "isolation-removed" }`.
         ref e @ Error::IsolationRemoved => RpcErr {
@@ -519,6 +531,11 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             code: e.code(),
             message: e.to_string(),
             data: Some(json!({ "code": code })),
+        },
+        ref e @ Error::SteerUnsupported { ref agent_id } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "steer-unsupported", "agentId": agent_id })),
         },
         ref e @ (Error::IdentityMismatch | Error::IdentityInUse) => RpcErr {
             code: e.code(),
@@ -2577,6 +2594,7 @@ async fn remote_machines_methods(
         "remoteMachines.refresh" => remote_machines(api, "refresh", params).await,
         "remoteMachines.order" => remote_machines(api, "order", params).await,
         "remoteMachines.setOrder" => remote_machines(api, "setOrder", params).await,
+        "remoteMachines.setStrategy" => remote_machines(api, "setStrategy", params).await,
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }
 }
@@ -3651,10 +3669,21 @@ async fn agent_methods(
             let agent_id = require_agent_id(params)?;
             let message_id = require_str_param(params, "messageId")?;
             let ws = require_ws_note(params)?;
-            let result = api
-                .agent_send_queued_message_now(ws, agent_id, message_id)
-                .await
-                .map_err(domain_to_rpc)?;
+            // `mode` (agent steer): "interrupt" (default) or "steer".
+            let steer = match params.get("mode") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(mode)) if mode == "interrupt" => false,
+                Some(Value::String(mode)) if mode == "steer" => true,
+                Some(_) => return Err(invalid_params("mode must be \"interrupt\" or \"steer\"")),
+            };
+            let result = if steer {
+                api.agent_steer_queued_message_now(ws, agent_id, message_id)
+                    .await
+            } else {
+                api.agent_send_queued_message_now(ws, agent_id, message_id)
+                    .await
+            }
+            .map_err(domain_to_rpc)?;
             Ok(result)
         }
         "agent.dismissQuestions" => {

@@ -224,6 +224,7 @@ fn shared_host_capabilities_are_independent_of_client_authority() {
         assert_eq!(server["capabilities"]["messageBlockPages"], json!(1));
         assert_eq!(server["capabilities"]["sessionImport"], json!(1));
         assert_eq!(server["capabilities"]["conversationGoal"], json!(1));
+        assert_eq!(server["capabilities"]["agentSteer"], json!(1));
         assert_eq!(server["capabilities"]["boundedReads"], json!(1));
         for capability in [
             "repositoryContext",
@@ -1014,6 +1015,7 @@ fn runtime_capabilities_are_added_only_when_on() {
             "remoteMachineModels": 1,
             "remoteMachineClaim": 1,
             "machineOrder": 1,
+            "machineStrategy": 1,
             "remoteSetupRetry": 1,
         })
     );
@@ -1036,6 +1038,7 @@ fn runtime_capabilities_are_added_only_when_on() {
             "remoteMachineModels": 1,
             "remoteMachineClaim": 1,
             "machineOrder": 1,
+            "machineStrategy": 1,
             "remoteSetupRetry": 1,
             "startupStatus": 1,
         })

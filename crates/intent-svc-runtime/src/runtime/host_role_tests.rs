@@ -199,7 +199,10 @@ async fn member_execution_enablement_events_follow_committed_changes_and_reset()
     let registry =
         Arc::new(intent_services::feature_api::SettingsRegistry::load(path.clone()).unwrap());
     registry
-        .apply(&[("sourceControl.github.tokenSource".into(), json!("explicit"))])
+        .apply(&[
+            ("sourceControl.github.tokenSource".into(), json!("explicit")),
+            ("model.defaultProvider".into(), json!("claude-code")),
+        ])
         .unwrap();
     let bus = EventBus::new(svc.store().clone());
     let svc = svc
@@ -212,16 +215,17 @@ async fn member_execution_enablement_events_follow_committed_changes_and_reset()
     });
     let mut all = intent_providers::all_provider_ids();
     all.sort_unstable();
-    let disabled: Vec<_> = all.iter().copied().filter(|id| *id != "codex").collect();
     let before = with_caller(caller(&member), svc.host_execution_context())
         .await
         .unwrap();
+    // PROTOCOL §5.12: with a saved map only explicit `true` entries and the
+    // unset default provider (claude-code here) are on.
     for (map, expected) in [
-        (json!({"codex":false}), json!(disabled)),
-        (json!({"codex":true}), json!(all)),
-        (json!({"codex":false}), json!(disabled)),
-        (json!({}), json!(all)),
-        (json!({"codex":false}), json!(disabled)),
+        (json!({"codex":false}), json!(["claude-code"])),
+        (json!({"codex":true}), json!(["claude-code", "codex"])),
+        (json!({"codex":false}), json!(["claude-code"])),
+        (json!({}), json!(["claude-code"])),
+        (json!({"claude-code":false}), json!([])),
     ] {
         let update = with_caller(
             Caller::Daemon,
@@ -355,22 +359,24 @@ async fn member_execution_enablement_projects_complete_canonical_policy() {
     let mut all = intent_providers::all_provider_ids();
     all.sort_unstable();
     all.dedup();
-    let without_codex: Vec<_> = all.iter().copied().filter(|id| *id != "codex").collect();
-    // Case variants and legacy aliases must neither disable the canonical
-    // provider nor manufacture extra IDs. Duplicate JSON keys collapse at parse.
+    // PROTOCOL §5.12 (no default provider here): no saved map turns every
+    // provider on; with a saved map only explicit `true` entries are on.
+    // Case variants and legacy aliases must neither enable nor disable the
+    // canonical provider, nor manufacture extra IDs. Duplicate JSON keys
+    // collapse at parse.
     let duplicate = serde_json::from_str::<serde_json::Value>(
-        r#"{"codex":true,"codex":false,"Codex":true,"augment":false,"acp":false,"default":false,"unknown":true}"#,
+        r#"{"codex":true,"codex":false,"Codex":true,"augment":true,"acp":true,"default":true,"unknown":true}"#,
     )
     .unwrap();
     for (map, expected) in [
         (json!(null), json!(all)),
-        (json!({}), json!(all)),
-        (json!({"codex":false}), json!(without_codex)),
-        (json!({"codex":true}), json!(all)),
-        (duplicate, json!(without_codex)),
+        (json!({}), json!([])),
+        (json!({"codex":false}), json!([])),
+        (json!({"codex":true}), json!(["codex"])),
+        (duplicate, json!([])),
         (
-            json!({"Codex":false,"augment":false,"unknown":true}),
-            json!(all),
+            json!({"codex":true,"Codex":false,"augment":false,"unknown":true}),
+            json!(["codex"]),
         ),
     ] {
         registry
@@ -394,8 +400,10 @@ async fn member_execution_enablement_projects_complete_canonical_policy() {
         }
     }
     for provider in intent_providers::ACP_PROVIDERS {
+        let map: std::collections::BTreeMap<_, _> =
+            all.iter().map(|id| (*id, *id != provider.id)).collect();
         registry
-            .apply(&[("providers.enabled".into(), json!({provider.id:false}))])
+            .apply(&[("providers.enabled".into(), json!(map))])
             .unwrap();
         let context = with_caller(caller(&member), svc.host_execution_context())
             .await

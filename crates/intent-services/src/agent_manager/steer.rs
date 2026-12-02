@@ -1,0 +1,479 @@
+//! `priority: "steer"` delivery (PROTOCOL §5.5 "Steering a running turn").
+//!
+//! A steer adds a user message to the running turn without cancelling it:
+//! the daemon sends it to the adapter (`_session/steering`, or a concurrent
+//! `session/prompt` for Antigravity), persists the user row with
+//! `messageMetadata.delivery: "steer"` and emits its `agent:message`. No new
+//! turn starts. Every case that cannot steer falls back to the ordinary send
+//! path, which queues behind the running turn, except a busy agent whose
+//! session cannot steer at all: that is refused with `steer-unsupported`.
+
+use std::sync::Arc;
+
+use intent_acp::session::ContentBlock;
+use intent_acp::steering::{SteerMethod, SteerOutcome};
+use intent_core::{now_iso, AgentId, Error, Result, WorkspaceId};
+use intent_providers::ProviderConfig;
+use serde_json::{json, Value};
+
+use super::{
+    text_prompt, turn_stdin_context, usage_message_origin, AgentManager, LiveCancel, TurnOptions,
+};
+use crate::agent_ops::new_message_id;
+use crate::agent_steer::{SteerLease, STEER_DELIVERY};
+
+/// The persisted row's `messageMetadata`: the caller's object (when it is
+/// one) with `delivery: "steer"` merged in.
+pub(super) fn steer_metadata(metadata: Option<Value>) -> Value {
+    let mut metadata = match metadata {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    metadata.insert("delivery".into(), json!(STEER_DELIVERY));
+    Value::Object(metadata)
+}
+
+/// The steer's text: the user content inside the same `Context:` block an
+/// ordinary turn gives `stdinContext` / `contextReferences`. Per-turn
+/// decorations (snapshot line, role reminder, goal) are not repeated: the
+/// running turn already carries them.
+pub(super) fn steer_prompt(
+    workspace_id: &WorkspaceId,
+    content: &str,
+    options: &TurnOptions,
+) -> Vec<ContentBlock> {
+    let stdin_context = turn_stdin_context(workspace_id, options);
+    let text = crate::harness::latest().compose_turn_prompt(&crate::harness::TurnEnvelopeParams {
+        first_turn_prepend: None,
+        snapshot_line: None,
+        setup_notice: None,
+        stdin_context: stdin_context.as_deref(),
+        naming_nudge: None,
+        lineage_note: None,
+        role_reminder: None,
+        conversation_goal: None,
+        body: content,
+    });
+    text_prompt(&text)
+}
+
+/// What the agent's live state allows for a steer right now.
+enum SteerTarget {
+    /// Not busy: an ordinary send starts a new turn.
+    Idle,
+    /// Busy, but no turn can take a steer yet (starting up, or a
+    /// concurrent-prompt adapter outside a prompt turn): queue.
+    Queue,
+    /// Busy and the session cannot steer.
+    Unsupported,
+    /// A running turn the adapter can steer.
+    Live(LiveSteer),
+}
+
+/// The running turn a steer goes to.
+struct LiveSteer {
+    method: SteerMethod,
+    connection: Arc<intent_acp::Connection>,
+    session_id: String,
+    turn_id: Option<String>,
+}
+
+/// Whether the adapter took the steer.
+enum Steered {
+    Delivered,
+    NotDelivered,
+}
+
+impl AgentManager {
+    /// Record how this child's session takes a steer, from the handshake,
+    /// and publish `agent:updated { steerable }` when the value changed.
+    pub(super) async fn install_steer_route(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        provider: &ProviderConfig,
+        initialize_meta: Option<&intent_acp::session::Meta>,
+    ) {
+        let base = intent_providers::base_provider_id(provider.id);
+        let method = intent_acp::steering::method_for(base, initialize_meta);
+        let registry = self.services.agent_steer().clone();
+        let (generation, changed) = registry.set(agent_id, method);
+        let lease = method.map(|_| {
+            SteerLease::new(
+                self.services.clone(),
+                registry,
+                agent_id.clone(),
+                workspace_id.clone(),
+                generation,
+            )
+        });
+        // A replaced lease names an older generation, so dropping it leaves
+        // the new route in place. With no live handle the lease drops here
+        // and clears the route at once.
+        let displaced = {
+            let mut handles = self.handles.lock().unwrap();
+            match handles.get_mut(agent_id) {
+                Some(handle) => std::mem::replace(&mut handle.steer_lease, lease),
+                None => lease,
+            }
+        };
+        drop(displaced);
+        if changed {
+            self.services
+                .publish_steerable_changed(workspace_id, agent_id, method.is_some())
+                .await;
+        }
+    }
+
+    fn steer_target(&self, agent_id: &AgentId) -> SteerTarget {
+        if !self.is_busy(agent_id) {
+            return SteerTarget::Idle;
+        }
+        let Some(method) = self.services.agent_steer().method(agent_id) else {
+            return SteerTarget::Unsupported;
+        };
+        if self.services.live_turn(agent_id).is_none() {
+            return SteerTarget::Queue;
+        }
+        let prompt_turn = self.services.agent_steer().prompt_turn(agent_id);
+        if method == SteerMethod::ConcurrentPrompt && prompt_turn.is_none() {
+            return SteerTarget::Queue;
+        }
+        let LiveCancel::Session { session_id, .. } = self.live_cancel(agent_id) else {
+            return SteerTarget::Queue;
+        };
+        let connection = {
+            let handles = self.handles.lock().unwrap();
+            handles
+                .get(agent_id)
+                .and_then(|handle| handle.execution.connection())
+        };
+        let Some(connection) = connection else {
+            return SteerTarget::Unsupported;
+        };
+        SteerTarget::Live(LiveSteer {
+            method,
+            connection,
+            session_id,
+            turn_id: prompt_turn.and_then(|turn| turn.turn_id),
+        })
+    }
+
+    /// `agent.sendMessage` / `agent.sendToTask` with `priority: "steer"`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SteerUnsupported`] when the agent is busy and its session
+    /// cannot steer; otherwise the errors of [`AgentManager::send_message`]
+    /// and of the user-row persist.
+    pub(crate) async fn steer_send_message(
+        self: &Arc<Self>,
+        agent_id: AgentId,
+        workspace_id: WorkspaceId,
+        mut content: String,
+        message_id: Option<String>,
+        options: TurnOptions,
+    ) -> Result<Value> {
+        crate::agent_ops::validate_submission_id(message_id.as_deref())?;
+        let session = self.services.require_agent_session(&agent_id).await?;
+        let workspace_id = Self::session_workspace(&agent_id, &workspace_id, &session);
+        let live = match self.steer_target(&agent_id) {
+            SteerTarget::Idle | SteerTarget::Queue => None,
+            SteerTarget::Unsupported => {
+                return Err(Error::SteerUnsupported {
+                    agent_id: agent_id.0.clone(),
+                });
+            }
+            SteerTarget::Live(live) => Some(live),
+        };
+        if let Some(live) = live {
+            crate::agent_ops::annotate_sender_attribution(
+                &mut content,
+                options.message_metadata.as_ref(),
+            );
+            if let Steered::Delivered = self
+                .deliver_steer(&agent_id, &workspace_id, &live, &content, &options)
+                .await?
+            {
+                let message_id = message_id.unwrap_or_else(new_message_id);
+                return self
+                    .persist_steer_row(
+                        &agent_id,
+                        &workspace_id,
+                        &content,
+                        &message_id,
+                        &options,
+                        live.turn_id,
+                    )
+                    .await;
+            }
+        }
+        Box::pin(self.send_message(agent_id, workspace_id, content, message_id, options)).await
+    }
+
+    /// `agent.sendQueuedMessageNow { mode: "steer" }`: deliver one queued
+    /// entry under the `priority: "steer"` rules. An idle agent takes the
+    /// ordinary send-now path; a busy agent that cannot take the steer yet
+    /// keeps the entry queued; a non-steerable busy agent refuses with
+    /// `steer-unsupported` and the entry stays.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SteerUnsupported`]; `-32602` for an absent entry; the errors
+    /// of the queue pop and the user-row persist.
+    pub(crate) async fn steer_queued_message_now(
+        self: &Arc<Self>,
+        agent_id: AgentId,
+        workspace_id: WorkspaceId,
+        message_id: String,
+    ) -> Result<Value> {
+        let session = self.services.require_agent_session(&agent_id).await?;
+        let workspace_id = Self::session_workspace(&agent_id, &workspace_id, &session);
+        let gate = self.services.queue_entry_gate(&agent_id, false).await?;
+        let not_found = || Error::InvalidParams(format!("queued message not found: {message_id}"));
+        let live = match self.steer_target(&agent_id) {
+            SteerTarget::Idle => {
+                return self
+                    .send_queued_message_now(agent_id, workspace_id, message_id)
+                    .await;
+            }
+            SteerTarget::Unsupported => {
+                return Err(Error::SteerUnsupported {
+                    agent_id: agent_id.0.clone(),
+                });
+            }
+            SteerTarget::Queue => None,
+            SteerTarget::Live(live) => Some(live),
+        };
+        let Some(live) = live else {
+            // Same visibility rule as the send-now path: a gated caller sees
+            // only the live entries its `agent.getQueue` shows it.
+            if let Some(gate) = gate.as_ref() {
+                let live_entry = self
+                    .services
+                    .find_queued_message(&agent_id, &message_id)
+                    .ok_or_else(not_found)?;
+                gate.check(&live_entry)?;
+            }
+            let entry = self
+                .services
+                .queue_snapshot(&agent_id)
+                .into_iter()
+                .find(|m| m["id"].as_str() == Some(message_id.as_str()))
+                .ok_or_else(not_found)?;
+            return Ok(json!({ "success": true, "queued": true, "queuedMessage": entry }));
+        };
+        self.services.park_queue_mutation_gate(gate.as_ref()).await;
+        let destination_owner = self
+            .services
+            .destination_owner_queue_authorization(&agent_id, &message_id)
+            .await?;
+        let (mut entry, draining) = self
+            .services
+            .take_queued_message_for_send(
+                &agent_id,
+                &message_id,
+                gate.as_ref(),
+                destination_owner.as_ref(),
+            )
+            .await?;
+        drop(destination_owner);
+        let options = TurnOptions {
+            image_blocks: entry.image_blocks.clone(),
+            file_blocks: entry.file_blocks.clone(),
+            message_metadata: entry.message_metadata.clone(),
+            origin: intent_core::MessageOrigin::User,
+            ..TurnOptions::default()
+        };
+        let delivered = if entry.persisted {
+            // Its row already reached the transcript (a failure requeue):
+            // a steer would show it twice. Keep it queued.
+            Ok(Steered::NotDelivered)
+        } else {
+            self.deliver_steer(&agent_id, &workspace_id, &live, &entry.content, &options)
+                .await
+        };
+        if !matches!(delivered, Ok(Steered::Delivered)) {
+            entry.user_origin = true;
+            let (restored, position) = self.services.requeue_front(&agent_id, entry);
+            let restored = restored.to_value(position);
+            drop(draining);
+            self.services.publish_queue_updated(&agent_id).await;
+            delivered?;
+            return Ok(json!({ "success": true, "queued": true, "queuedMessage": restored }));
+        }
+        self.services
+            .commit_provisional_queue_delivery(&agent_id, std::slice::from_ref(&entry));
+        self.services.persist_queue_snapshot(&agent_id).await;
+        let result = self
+            .persist_steer_row(
+                &agent_id,
+                &workspace_id,
+                &entry.content,
+                &entry.id,
+                &options,
+                live.turn_id,
+            )
+            .await;
+        drop(draining);
+        self.services.publish_queue_updated(&agent_id).await;
+        result
+    }
+
+    /// Send the steer to the adapter. `NotDelivered` means the caller must
+    /// fall back to an ordinary (queued) delivery.
+    async fn deliver_steer(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        live: &LiveSteer,
+        content: &str,
+        options: &TurnOptions,
+    ) -> Result<Steered> {
+        let mut prompt: Vec<ContentBlock> = steer_prompt(workspace_id, content, options);
+        self.append_resolved_attachments(
+            workspace_id,
+            &mut prompt,
+            options.image_blocks.as_ref(),
+            options.file_blocks.as_ref(),
+        )
+        .await?;
+        prompt.extend(
+            self.note_reference_blocks(workspace_id, options.note_ids.as_ref())
+                .await,
+        );
+        match live.method {
+            SteerMethod::Steering => {
+                match intent_acp::steering::steer(&live.connection, &live.session_id, &prompt).await
+                {
+                    Ok(SteerOutcome::Injected) => {
+                        let running = self.services.agent_workers().running_worker_ids(agent_id);
+                        self.services.agent_steer().mark_steered(agent_id, running);
+                        Ok(Steered::Delivered)
+                    }
+                    Ok(SteerOutcome::PromptRequired(reason)) => {
+                        tracing::debug!(agent = %agent_id, %reason, "steer not injected; delivering as an ordinary send");
+                        Ok(Steered::NotDelivered)
+                    }
+                    Err(error) => {
+                        tracing::warn!(agent = %agent_id, %error, "steer request failed; delivering as an ordinary send");
+                        Ok(Steered::NotDelivered)
+                    }
+                }
+            }
+            SteerMethod::ConcurrentPrompt => {
+                // Arm the handoff BEFORE the write: the running prompt
+                // resolves within milliseconds of receiving this one.
+                let handoff = self.services.agent_steer().arm_handoff(agent_id);
+                let (conn, session) = (live.connection.clone(), live.session_id.clone());
+                intent_core::spawn_daemon(async move {
+                    let result =
+                        intent_acp::steering::concurrent_prompt(&conn, &session, prompt).await;
+                    let _ = handoff.send(result);
+                });
+                Ok(Steered::Delivered)
+            }
+        }
+    }
+
+    pub(super) async fn persist_steer_row(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        content: &str,
+        message_id: &str,
+        options: &TurnOptions,
+        turn_id: Option<String>,
+    ) -> Result<Value> {
+        let metadata = steer_metadata(options.message_metadata.clone());
+        let blocks = crate::agent_ops::user_message_blocks(
+            content,
+            options.image_blocks.as_ref(),
+            options.file_blocks.as_ref(),
+        );
+        let origin = usage_message_origin(options.origin, Some(&metadata));
+        let message = self
+            .services
+            .store
+            .append_agent_message_with_provenance(
+                agent_id,
+                message_id,
+                "user",
+                &blocks,
+                Some(&metadata),
+                &now_iso(),
+                origin,
+            )
+            .await?;
+        self.services.invalidate_agent_list_cache(workspace_id);
+        self.services
+            .publish_agent_message_events(workspace_id, agent_id, &message, turn_id.as_deref())
+            .await;
+        if options.origin.is_user() {
+            self.services
+                .schedule_last_activity_event(workspace_id.clone());
+        }
+        // Answer intake, as on the direct and send-now paths (PROTOCOL §5.5,
+        // pending questions): a steered `question_answers` row resolves the
+        // pending Q&A, then the displayStatus is recomputed.
+        self.services
+            .resolve_pending_questions_for_answer(workspace_id, agent_id, Some(&metadata))
+            .await;
+        self.services
+            .maybe_emit_display_status_changed(workspace_id)
+            .await;
+        let mut result = json!({
+            "success": true,
+            "queued": false,
+            "messageId": message.id,
+            "submissionIds": [message.id],
+        });
+        if let Some(turn_id) = turn_id {
+            result["turnId"] = json!(turn_id);
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt_text(blocks: &[ContentBlock]) -> String {
+        serde_json::to_value(blocks).unwrap()[0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn steer_prompt_carries_supplied_context() {
+        let ws = WorkspaceId::from_string("ws-1");
+        let plain = steer_prompt(&ws, "steer me", &TurnOptions::default());
+        assert_eq!(prompt_text(&plain), "steer me");
+        let options = TurnOptions {
+            stdin_context: Some("selected lines".into()),
+            ..TurnOptions::default()
+        };
+        let text = prompt_text(&steer_prompt(&ws, "steer me", &options));
+        assert!(text.contains("selected lines"), "{text}");
+        assert!(text.ends_with("steer me"), "{text}");
+        let options = TurnOptions {
+            context_references: Some(json!([{ "type": "file", "path": "src/a.rs" }])),
+            ..TurnOptions::default()
+        };
+        let text = prompt_text(&steer_prompt(&ws, "steer me", &options));
+        assert!(text.contains("src/a.rs"), "{text}");
+    }
+
+    #[test]
+    fn steer_metadata_merges_into_caller_metadata() {
+        let merged = steer_metadata(Some(json!({ "fromAgentId": "a", "delivery": "x" })));
+        assert_eq!(merged, json!({ "fromAgentId": "a", "delivery": "steer" }));
+        assert_eq!(steer_metadata(None), json!({ "delivery": "steer" }));
+        assert_eq!(
+            steer_metadata(Some(json!("bad"))),
+            json!({ "delivery": "steer" })
+        );
+    }
+}

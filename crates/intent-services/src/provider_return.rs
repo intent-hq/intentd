@@ -549,11 +549,11 @@ impl Services {
         }
         let settings = self.effective_settings();
         if self
-            .ensure_provider_ref_selectable_in(&state.home, &settings.providers)
+            .ensure_provider_ref_selectable_in(&state.home, &settings)
             .is_err()
             || crate::agent_ops::provider_is_disabled(
                 intent_providers::base_provider_id(&state.home),
-                settings.providers.enabled.as_ref(),
+                crate::provider_enablement::ProviderEnablement::of(&settings),
             )
         {
             tracing::info!(agent = %agent_id, home = %state.home, "home provider no longer available; staying on the current one");
@@ -688,7 +688,7 @@ impl Services {
             return_state.as_ref().map(|s| s.home.as_str()),
             &self.provider_quota_cache.exhausted(now),
             &profiles,
-            settings.providers.enabled.as_ref(),
+            crate::provider_enablement::ProviderEnablement::of(&settings),
         ) else {
             tracing::debug!(agent = %agent_id, provider = %current, "provider marked out of quota but no unmarked candidate; trying it anyway");
             return;

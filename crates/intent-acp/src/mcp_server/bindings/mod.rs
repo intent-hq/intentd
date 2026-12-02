@@ -282,8 +282,10 @@ pub(crate) const RETIRED_ALLOWED_METHODS: &[&str] = &[
     "browser.listTabs",
     "comment.getThread",
     "comment.list",
+    "crossWorkspace.listAgents",
     "crossWorkspace.listNotes",
     "crossWorkspace.listSiblings",
+    "crossWorkspace.readConversation",
     "crossWorkspace.readNote",
     "crossWorkspace.search",
     "discussion.conversations",
@@ -478,9 +480,16 @@ async fn dispatch_binding(
             .map(Some);
     }
     if let Some(rest) = method.strip_prefix("crossWorkspace.") {
-        return cross_workspace::dispatch(api, workspace_id, rest, args)
-            .await
-            .map(Some);
+        return cross_workspace::dispatch(
+            api,
+            workspace_id,
+            caller_agent_id,
+            eval_budget,
+            rest,
+            args,
+        )
+        .await
+        .map(Some);
     }
     if let Some(rest) = method.strip_prefix("search.") {
         return search::dispatch(api, workspace_id, rest, args)
@@ -703,10 +712,13 @@ pub(crate) async fn is_plain_folder(
 
 /// Convert a [`intent_core::Error`] into the JS-visible error text used
 /// throughout these bindings (the trait's `Display` impl already renders the
-/// message content the reference builders threw).
+/// message content the reference builders threw). A shutdown error is also
+/// noted for the enclosing run ([`intent_core::shutdown`]), since its type
+/// does not survive the text.
 // By-value so it slots point-free into `map_err(map_err)` in every binding.
 #[expect(clippy::needless_pass_by_value)]
 pub(crate) fn map_err(e: intent_core::Error) -> String {
+    intent_core::shutdown::note(&e);
     e.to_string()
 }
 

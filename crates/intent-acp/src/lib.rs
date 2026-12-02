@@ -35,6 +35,7 @@ pub mod review_monitoring;
 pub mod session;
 pub mod session_import;
 pub mod spawn;
+pub mod steering;
 pub mod terminal;
 pub(crate) mod tool_restrictions;
 pub mod transport;

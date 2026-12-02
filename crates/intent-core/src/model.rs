@@ -406,6 +406,12 @@ pub struct Workspace {
     /// `false`) while off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub work_done: bool,
+    /// Workspace lineage (§5.1 "Workspace lineage"): the workspace this one
+    /// started from. Set only by `workspace.create { parentWorkspaceId }`
+    /// and never changed. May name a deleted workspace; readers treat an id
+    /// naming no visible workspace as no parent. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_workspace_id: Option<WorkspaceId>,
     /// Derived, read-only; never persisted (§9.9).
     pub activity: WorkspaceActivity,
     pub attention: WorkspaceAttention,
@@ -1598,6 +1604,11 @@ pub struct WorkspaceCreate {
     /// options or a path the folder cannot live at. `false` / absent keeps
     /// the legacy behavior exactly.
     pub plain_folder: Option<bool>,
+    /// Workspace lineage (§5.1 "Workspace lineage"): the parent workspace.
+    /// The service validates it before any side effect
+    /// (`parent-workspace-not-found`) and persists it on the row. A wire
+    /// `null` reads as absent.
+    pub parent_workspace_id: Option<String>,
     /// Client-supplied correlation id (PROTOCOL §5.1): when present, every
     /// `git:clone:progress` / `git:clone:done` frame this create emits echoes
     /// it as `data.progressId`, and provisioning paths that stream nothing
@@ -1853,6 +1864,14 @@ pub struct WorkspaceUpdate {
         deserialize_with = "reject_plain_folder_update"
     )]
     pub plain_folder: Option<serde::de::IgnoredAny>,
+    /// `Workspace.parentWorkspaceId` is create-only (§5.1 "Workspace
+    /// lineage"); rejected like `plainFolder`.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "reject_parent_workspace_update"
+    )]
+    pub parent_workspace_id: Option<serde::de::IgnoredAny>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1937,6 +1956,19 @@ where
 {
     Err(serde::de::Error::custom(
         "plainFolder is set only by workspace.create and cannot be changed",
+    ))
+}
+
+/// `workspace.update` never writes `parentWorkspaceId` (§5.1): reject the
+/// key whatever its value.
+fn reject_parent_workspace_update<'de, D>(
+    _deserializer: D,
+) -> std::result::Result<Option<serde::de::IgnoredAny>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::custom(
+        "parentWorkspaceId is set only by workspace.create and cannot be changed",
     ))
 }
 
@@ -4052,6 +4084,7 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "waitingOnPrMonitors",
     "turnInFlight",
     "lastStreamActivityAt",
+    "steerable",
     "contextUsage",
     "createdAt",
     "updatedAt",
@@ -5372,6 +5405,12 @@ pub struct AgentLite {
     pub turn_in_flight: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stream_activity_at: Option<String>,
+    /// Agent steer (PROTOCOL §5.5 "Steering a running turn"): `true` while
+    /// the agent's live provider session can take a `priority: "steer"`
+    /// message. Stays `false` in [`AgentLite::from_session`] (no runtime
+    /// context) and is overlaid by the service projection.
+    #[serde(default)]
+    pub steerable: bool,
     /// Context-window occupancy from the latest ACP `usage_update`
     /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt }` —
     /// latest-wins per live session, in-memory only (a daemon restart drops
@@ -5649,6 +5688,7 @@ impl AgentLite {
             waiting_on_pr_monitors: Vec::new(),
             waiting_on_script_monitors: Vec::new(),
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
             stats: session.stats,
@@ -6573,6 +6613,8 @@ pub enum HookState {
     /// A run signalled dispatch; the owner was woken and the hook terminated.
     Dispatched,
     /// Evicted after a throw/timeout; the owner was woken with the reason.
+    /// A run that failed because the daemon was shutting down is not evicted:
+    /// it is rescheduled and runs again after the restart.
     Evicted,
     /// Cancelled by the owner or from the FE.
     Cancelled,

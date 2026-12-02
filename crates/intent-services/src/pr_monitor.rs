@@ -559,6 +559,12 @@ pub(crate) struct PrMonitorSnapshot {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    /// The PR's head branch name, so the agent snapshot can compare a local
+    /// checkout of that branch to `head_sha` (its unpushed-commit hint).
+    /// Never diffed and omitted from the public projection; absent on
+    /// snapshots persisted before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
     pub conversation_count: i64,
     pub review_comment_count: i64,
     pub requirements: MergeRequirements,
@@ -821,6 +827,8 @@ pub struct SharedPrSnapshot {
     pub(crate) title: String,
     pub(crate) url: String,
     pub(crate) head_sha: Option<String>,
+    /// The PR's head branch; materialized into [`PrMonitorSnapshot::head_ref`].
+    pub(crate) head_ref: Option<String>,
     /// The forge's `updatedAt` for the PR (`None` when the forge reported
     /// none); materialized into [`PrMonitorSnapshot::pr_updated_at`].
     pub(crate) pr_updated_at: Option<String>,
@@ -981,6 +989,7 @@ impl SharedPrSnapshot {
             title: self.title.clone(),
             url: self.url.clone(),
             head_sha: self.head_sha.clone(),
+            head_ref: self.head_ref.clone(),
             conversation_count: self
                 .conversation_count
                 .unwrap_or_else(|| previous.map_or(0, |p| p.conversation_count)),
@@ -1388,6 +1397,11 @@ async fn observe_pr(
     }
 }
 
+/// The PR's head branch name, `None` when the forge reported none.
+fn pr_head_ref(pr: &PullRequest) -> Option<String> {
+    Some(pr.source_branch.clone()).filter(|branch| !branch.is_empty())
+}
+
 /// [`finish_shared_snapshot`] for a folded observation: the checklist is
 /// composed from it (see [`pr_ops::merge_requirements_from_observation`])
 /// and the conversation-comment count it carries needs no further read.
@@ -1404,6 +1418,7 @@ async fn shared_snapshot_from_observation(
         title: observation.pr.title.clone(),
         url: observation.pr.url.clone(),
         head_sha: observation.pr.head_sha.clone(),
+        head_ref: pr_head_ref(&observation.pr),
         pr_updated_at: forge_updated_at(&observation.pr),
         conversation_count: Some(observation.conversation_count),
         review_comment_count: read.review_comment_count,
@@ -1708,6 +1723,7 @@ async fn finish_shared_snapshot(
         title: pr.title.clone(),
         url: pr.url.clone(),
         head_sha: pr.head_sha.clone(),
+        head_ref: pr_head_ref(&pr),
         pr_updated_at: forge_updated_at(&pr),
         conversation_count,
         review_comment_count: read.review_comment_count,
@@ -6841,6 +6857,7 @@ mod tests {
             title: "Add thing".into(),
             url: "https://github.com/o/r/pull/42".into(),
             head_sha: Some("aaaaaaaa".into()),
+            head_ref: None,
             conversation_count: 1,
             review_comment_count: 2,
             requirements: MergeRequirements {
@@ -7516,6 +7533,7 @@ mod tests {
             title: s.title.clone(),
             url: s.url.clone(),
             head_sha: s.head_sha.clone(),
+            head_ref: s.head_ref.clone(),
             pr_updated_at: s.pr_updated_at.clone(),
             conversation_count: Some(s.conversation_count),
             review_comment_count: s.review_comment_count,
@@ -9766,6 +9784,7 @@ mod tests {
             )
             .into(),
             head_sha: Some(head.into()),
+            head_ref: Some(pick(b, "feat", "feat-rebased").into()),
             conversation_count: pick(b, 1, 3),
             review_comment_count: pick(b, 2, 5),
             requirements: MergeRequirements {
@@ -10292,6 +10311,10 @@ mod tests {
         ("/statusChecks", "frozen legacy evidence, internal"),
         ("/requiredCheckNames", "internal required-flag evidence"),
         ("/observedAt", "freshness anchor; never diffed"),
+        (
+            "/headRef",
+            "branch name for the local-branch hint; never diffed",
+        ),
         (
             "/prUpdatedAt",
             "forge recency for pool ordering; never diffed",

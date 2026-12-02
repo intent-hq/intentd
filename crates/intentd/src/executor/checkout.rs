@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 
 use intent_core::node_link::{
-    forge_agent_branch, ForgeFetchModule, ForgeLaunch, HomeRef, SubmodulePin,
+    forge_agent_branch, forge_home_branch, ForgeFetchModule, ForgeLaunch, HomeRef, SubmodulePin,
 };
 use intent_core::{AgentId, BoxFuture, HomeId, WorkspaceId};
 use intent_git::node_git::{self, AgentRemote, CheckoutCache, ModuleCheckout};
@@ -124,6 +124,19 @@ pub(super) trait Checkouts: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Give the home checkout `worktree` of `home` its branch and
+    /// `origin` for a top-level agent's `forge` (nodeProtocol 23); whether
+    /// the checkout is on that branch.
+    fn forge_home<'a>(
+        &'a self,
+        home: &'a HomeRef,
+        worktree: &'a Path,
+        forge: &'a ForgeLaunch,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        let _ = (home, worktree, forge);
+        Box::pin(async { Ok(true) })
+    }
+
     /// Give `worktree` an `origin` at `remote_url` when it has none, for a
     /// sub-agent that fetches GitHub through the backend (nodeProtocol 17).
     fn forge_origin<'a>(
@@ -136,15 +149,16 @@ pub(super) trait Checkouts: Send + Sync {
     }
 
     /// Give the submodule `module` of `checkout` its `origin` when it is
-    /// populated there, is no symlink, and is that module's repository.
+    /// populated there, is no symlink, and is that module's repository;
+    /// whether it has one now (set, or kept).
     fn forge_module_origin<'a>(
         &'a self,
         checkout: &'a Path,
         repo_key: &'a str,
         module: &'a ForgeFetchModule,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         let _ = (checkout, repo_key, module);
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(false) })
     }
 
     /// The checkout of the workspace home `home` (nodeProtocol 19), made
@@ -392,6 +406,25 @@ impl Checkouts for GitCheckouts {
         })
     }
 
+    fn forge_home<'a>(
+        &'a self,
+        home: &'a HomeRef,
+        worktree: &'a Path,
+        forge: &'a ForgeLaunch,
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
+        Box::pin(async move {
+            self.cache
+                .set_home_forge(
+                    worktree,
+                    &forge_home_branch(&home.home_id),
+                    &forge.remote_url,
+                    &forge.branch,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("set up the home's branch and origin: {e}"))
+        })
+    }
+
     fn forge_origin<'a>(
         &'a self,
         worktree: &'a Path,
@@ -410,7 +443,7 @@ impl Checkouts for GitCheckouts {
         checkout: &'a Path,
         repo_key: &'a str,
         module: &'a ForgeFetchModule,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
+    ) -> BoxFuture<'a, anyhow::Result<bool>> {
         Box::pin(async move {
             self.cache
                 .ensure_module_origin(
@@ -421,7 +454,6 @@ impl Checkouts for GitCheckouts {
                     &module.remote_url,
                 )
                 .await
-                .map(|_| ())
                 .map_err(|e| anyhow::anyhow!("set up the submodule's origin: {e}"))
         })
     }
@@ -575,10 +607,10 @@ impl Checkouts for GitCheckouts {
     fn remove_home<'a>(&'a self, home_id: &'a HomeId) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move {
             self.storage.remove_home(home_id)?;
-            self.cache
-                .prune()
-                .await
-                .map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
+            let pruned = self.cache.prune().await;
+            // Also after a failed prune: the branch is the home's alone.
+            self.cache.delete_branch(&forge_home_branch(home_id)).await;
+            pruned.map_err(|e| anyhow::anyhow!("prune the checkout caches: {e}"))
         })
     }
 }

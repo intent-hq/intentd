@@ -74,7 +74,7 @@ commands, change credentials, or manage sharing. Host membership retains its exi
 authority. Role downgrades apply to subsequent operations on open connections.
 
 A guest who joined a workspace by invite can leave it from the workspace sidebar's
-**…** menu → **Leave…** (shown where owners see **Share…**), or from **Settings →
+**…** menu → **Leave…** (at the bottom of the menu), or from **Settings →
 Collaboration** → **Leave** beside that workspace. Both ask for confirmation, remove
 access to that one workspace, and keep other workspaces on the same host. Rejoining
 needs a new invite. Access through host membership cannot be left per workspace; ask
@@ -356,6 +356,17 @@ it off; a user who turned it off keeps it off.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns default); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. Test-build behavior pending its frontend release. -->
 
+In test builds with **Collapse intermediate output**, the setting is in **Settings →
+Appearance** and the chat pane's **More** menu, and it is off by default. When on, a
+finished turn's work (tool calls, thinking, and the agent's notes between them) folds
+into one **Worked for** row above the final reply, for example **Worked for 3m 12s**.
+Click the row to show the work, and click again to fold it. Turns that are still
+running, were stopped, or end without a written reply stay expanded. Chat search opens
+the row when a match is inside it. The time comes from the daemon; turns from an older
+daemon show **Worked** with no time. Apps without the setting show every step.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). Test-build behavior pending its frontend release. -->
+
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
 tool activity** to change the setting for chats on this device. It is on by default.
@@ -598,6 +609,14 @@ instead. If no usable default exists, re-enable the provider or choose another
 enabled provider/model. New agents and quick actions cannot run on a disabled
 provider; update their saved selections or re-enable it. Intent does not choose an
 arbitrary replacement for a disabled app default.
+
+**Providers you never turned on.** Once any provider choice is saved (the app saves
+one for your first provider), a provider you never turned on or off is off, except the
+default provider, which stays on until you disable it. Settings, every model picker
+and agent launches agree on this, so an agent cannot start a provider that Settings
+shows as off. A daemon with no saved choices, such as a fresh remote machine, runs every
+provider. Older versions may differ: they ran a provider unless it was explicitly
+disabled.
 
 <!-- Sources: packages/cloudlands-fe/src/features/onboarding/messages/{ProviderCard,ProviderTerminalButton}.svelte; packages/cloudlands-fe/src/features/providers/utils/provider-install-commands.ts; packages/cloudlands-fe/src/store/renderer/slices/agent-availability/sagas/provider-availability-saga.ts; packages/cloudlands-fe/src/features/terminal/TerminalAdapter.ts (handleLinkClick); packages/cloudlands-fe/src/main/open-external.ts (Intent OS in-app links). -->
 In onboarding, a card that is not installed shows **Install** when Intent knows the
@@ -882,8 +901,24 @@ run on it in total (**3 agents running**), counting other backends' agents and t
 own; hover the machine's name for the agent limit and the whole computer's CPU and memory use. The count
 updates within seconds of an agent starting or stopping; CPU and memory refresh when they
 move noticeably. Older machines show no CPU or memory. Newer agent sessions see the same figures when they choose a machine, so a coordinator can spread
-sub-agents onto the least busy one; nothing balances the load automatically. An agent started without a **Start on** choice runs on the first row that can run
-it; a sub-agent started by an agent on this computer stays here. A backend started as an
+sub-agents onto the least busy one. An agent started without a **Start on** choice runs on the first row that can run
+it. A sub-agent that an agent starts without naming a machine (or naming only a platform) runs
+where its parent runs when that place has the platform, provider, model and room for it;
+otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
+Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
+sub-agents on its machine even when it was full. Pending frontend release (not in
+current builds): above the list, the owner can set **Start new agents on** to **First available in
+order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
+choice tries the rows from the least loaded: connected machines and the host itself are compared by
+the busiest of their agent slots, memory and CPU load (load average where the system has one).
+Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
+starts a new sandbox), and last the rows that are nearly full or short of memory; rows with
+similar load keep the list's order. Each row is still
+checked as before, so a row that can't take the agent is skipped. With **Least busy**, the New
+Workspace **Runner** picker lists **Auto (least busy)** first and preselects it, unless a runner was
+chosen there before. **Start on** for a proposed workspace lists it too, but keeps the proposing
+agent's own place preselected when the proposal names one. Picking a specific runner always starts
+the agent there. Older versions may differ. A backend started as an
 orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on those
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
 the enable switches and profiles, with no **Test** button and no sign-in status. On an
@@ -916,7 +951,10 @@ to restore it on another machine from its last backup. Nothing on that computer 
 deleted. Older versions may differ. Homes are part of
 orchestrator mode: on an orchestrator a git workspace
 gets a **home**, a machine that holds its files, terminals and scripts, shown as
-**Home: <machine>** under the workspace title (hover it for the last backup). Right after
+**Home: <machine>** under the workspace title (hover it for the last backup). Agents placed
+on the home's machine work in the home; there a top-level agent can push the workspace branch
+to GitHub and open pull requests, also in submodules hosted on GitHub, while sub-agents only
+read from GitHub. Older versions may differ. Right after
 a workspace whose home is a paired machine is created, a banner shows **Setting up home on
 <machine>…** with its step (**Preparing checkout**, then **Running setup**) until the home
 is ready. **Couldn't set up home on <machine>** means the checkout failed (with the
@@ -941,7 +979,7 @@ was deleted while paused is rebuilt from its last backup at its next use, with a
 the workspace. While the home is unavailable, moving or starting, **Start** and **Restart**
 for scripts are off (hover one for the reason) and **Stop** still works; a file that could
 not open because of the home shows that reason and opens again once the home is back.
-<!-- Sources: packages/cloudlands-fe/src/features/workspace-home/{workspace-home.ts,workspace-home-copy.ts,workspace-home-saga.ts,components/MoveHomeDialog.svelte,components/WorkspaceHomeBanner.svelte,components/WorkspaceHomeBannerHost.svelte}; packages/cloudlands-fe/messages/en.json; packages/cloudlands-fe/src/features/layout/tab-types/FileTabType.svelte; packages/intentd/crates/intent-services/src/home_setup.rs; packages/intentd/crates/intent-svc-remote/src/{home_move.rs,cloud/home.rs,homes.rs}. -->
+<!-- Sources: packages/cloudlands-fe/src/features/workspace-home/{workspace-home.ts,workspace-home-copy.ts,workspace-home-saga.ts,components/MoveHomeDialog.svelte,components/WorkspaceHomeBanner.svelte,components/WorkspaceHomeBannerHost.svelte}; packages/cloudlands-fe/messages/en.json; packages/cloudlands-fe/src/features/layout/tab-types/FileTabType.svelte; packages/intentd/crates/intent-services/src/home_setup.rs; packages/intentd/crates/intent-svc-remote/src/{home_move.rs,cloud/home.rs,homes.rs,launch.rs}; packages/intentd/crates/intentd/src/executor/runner.rs (forge_notice). -->
 Agents see each machine's name and
 platform, and look up its providers, sign-in status and models when they need them.
 A Default with **Use on remote machines** turned on in **Settings → Providers** is
@@ -1170,6 +1208,42 @@ your task immediately.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/modals/NewSpaceModal.svelte. -->
 
+### Start a workspace from another one
+
+To continue from an existing workspace, right-click it in **Home → Workspaces** or
+open the workspace's **…** menu and choose **New workspace from this…**. The New
+Workspace form opens with a chip naming that workspace and its repository selected,
+starting from the repository's default branch rather than the original's branch, since
+most follow-up work does not build on it; you can change either. The new workspace records the
+original as its **parent**. Remove the chip with its **×** to create an unrelated
+workspace instead. A follow-up workspace an agent proposes, once you create it, also
+records the proposing workspace as its parent. The link is set when the workspace is
+created and cannot be changed later. Older versions may not offer it.
+
+A workspace with a parent or children shows a **Related** section in its sidebar:
+the parent, the current workspace and its children as a tree. Click a row to open
+that workspace; **+** starts a new child and the search box filters the rows.
+Archived and purged workspaces keep their Home pill; deleted ones are left out.
+
+**Home → Workspaces** also has a **Lineage** view, next to the list and board views,
+when at least one workspace has a parent or children. It draws those workspaces as
+board cards in sideways trees, with each parent to the left of its children;
+workspaces without a parent or children are left out. Filters and search apply, and
+the parent of a matching workspace stays visible but faded. Cards behave as on the
+board: click to open the preview, double-click to open the workspace. Drag the
+background or a card, or use the arrow keys, to pan.
+
+Agents in a parent and its children can read each other's spec, notes and agent
+conversations and send each other messages, in any repository. An agent's first turn in a
+child workspace names its parent, so it can look the parent up when that helps. Ask an agent
+to check the parent's spec or to tell a child's agent about a change. Agents can also read,
+but not message, the other workspaces started from the same parent, in any repository.
+Grandparents and other workspaces are reached only through the usual same-repository
+sibling reads. While a workspace is shared with guests, its agents cannot reach its
+parent, children or siblings this way. Older versions may differ.
+
+<!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte; packages/cloudlands-fe/src/features/home/HomeWorkspaceLineage.svelte. -->
+
 When a new workspace uses a remote-tracking base branch from a local repository,
 Intent fetches that branch before creating the checkout; progress shows
 "Updating <base> from <remote>…". If the fetch fails, creation stops and the
@@ -1331,11 +1405,12 @@ repositories.
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/session-import/ImportSessionTab.svelte; src/features/session-import/importable-sessions.client.ts; src/lib/components/workspace/initializer/RepoSelector.svelte; src/features/onboarding/messages/ProjectPickerMessage.svelte; messages/en.json. -->
 
 To continue a session you started in a provider's own CLI, open the
-**Codebase** row in **New workspace** and choose **Import a session**. It opens
-**Add codebase** on the **Sessions** tab. In onboarding, use the **Sessions**
-tab of the **Choose a project** step. The list loads only when that tab opens
-and shows sessions from your enabled providers whose adapters support it (such
-as Claude Code and Codex), newest first, with search and **Refresh**; a
+**Codebase** row in **New workspace** and choose **Import a session** (older
+versions show it as a **Sessions** tab of **Add codebase**). In onboarding, use
+the **Sessions** tab of the **Choose a project** step. The list loads only when
+it opens and shows sessions from your enabled providers whose adapters support
+it (such as Claude Code and Codex), newest first, with search, a provider menu
+beside the search when several providers list sessions, and **Refresh**; a
 provider that fails to list shows an error without hiding the others. Intent
 keeps each provider's list for 30 seconds, so **Refresh** shows a newer session
 only after that. With a very large session history, the list and search may
@@ -1831,8 +1906,10 @@ in the HUD and Dock.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{home-workspace-menu.ts,HomeWorkspaceControls.svelte}; src/lib/components/modals/RetireWorkspaceConfirmDialog.svelte; src/lib/components/settings/GitWorkspaceSettings.svelte; messages/en.json. Daemon: workspace.archive, workspace.retire, workspace.update `autoArchiveDisabled`, packages/intentd/crates/intent-services/src/{archive_script,auto_archive,retire,auto_retire,local_work}.rs. -->
 
-In **Home → Workspaces**, right-click a workspace and choose **Archive**. To archive,
-purge or delete several at once, Cmd-click (Ctrl-click) them first (see
+In **Home → Workspaces**, right-click a workspace and choose **Archive Workspace**.
+A workspace's top tab, its card, and the workspace sidebar's **⋯** menu list the same
+actions in the same order. Older versions may differ. To archive, purge or delete
+several at once, Cmd-click (Ctrl-click) them first (see
 **Home Workspaces**).
 Archiving stops its agents, hooks and PR monitors and keeps its folder. Archived
 workspaces appear under the **Archived** filter. Choose **Unarchive**, or send an
@@ -1858,7 +1935,7 @@ count as unpushed, even after the merged branch is deleted on the remote; commit
 made after the merge still do.
 
 To keep one workspace from being archived automatically, right-click it in **Home →
-Workspaces** and turn off **Auto-archive**; turn it back on the same way. It is
+Workspaces** (or open the workspace sidebar's **⋯** menu) and turn off **Auto-archive**; turn it back on the same way. It is
 on for every workspace by default, only the workspace owner sees it, it appears only
 while **Archive idle workspaces** is on, and it does not stop you archiving the
 workspace yourself.
@@ -1930,7 +2007,8 @@ both list and board views. Matching smaller squares appear at the left of top
 workspace tabs, including pinned tabs. Numbers **1–6** identify the workspace's
 Micro key assignment. An unassigned workspace has no number.
 
-Right-click a workspace's list row, board card, or top tab and choose **Assign to
+Right-click a workspace's list row, board card, or top tab, or open the workspace
+sidebar's **⋯** menu, and choose **Assign to
 Micro Key**, then a key number. This also works for workspaces without a number;
 the workspace does not need to be selected. Archived, deleted, and Assistant
 workspaces cannot receive Micro assignments.
@@ -2003,6 +2081,23 @@ For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
 
+<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
+
+While an agent is working, **Steer** adds your message to its current response
+without stopping it. The agent reads the message and keeps working; no new
+response starts, and the message shows in the conversation as a steer. **Send
+now** still stops the current response and starts a new one. Steer shows next to
+**Send now** on a queued message and next to the send control while the agent
+works, only for agents that support it: Claude Code, Codex and Google
+Antigravity. Other agents show no Steer. A setting, **⌘Enter steers a running
+agent** (off by default), makes **⌘Enter** steer instead of interrupt when the
+agent supports it. If the agent finishes before the steer arrives, the message
+is queued and sent as the next message. Claude Code can move a running command
+to the background when you steer; the agent stays busy until that command ends.
+An agent messaging another agent steers a busy agent that supports it and
+otherwise interrupts it, unless it asks to queue. Apps without Steer show only
+**Send now**, and older daemons queue a steer like an ordinary message.
+
 Earlier failures appear in place as a quiet **Response failed** row. Expand it to
 inspect the saved errors and timestamps and use **Copy details**. Consecutive
 failures share one row; it does not count attempts or prove that they belong to
@@ -2072,7 +2167,7 @@ keeps using the installed CLI.
 
 ## Restore workspace browser use
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{SetPrimaryClientConfirmDialog.svelte,driving-indicator.ts}; src/lib/components/workspace/sidebar/WorkspaceProgressCard.svelte; src/lib/components/browser/{BrowserStatusControl,BrowserViewerTabHeader,EmbeddedBrowser}.svelte; src/lib/components/layout/panel-system/PanelTabBar.svelte; src/features/layout/tab-types/BrowserTabType.svelte; src/features/events/daemon-events-bridge.client.ts; src/store/renderer/slices/browser-clients/{browser-clients-selectors,browser-clients-slice}.ts; src/store/renderer/slices/browser-clients/sagas/browser-clients-saga.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{SetPrimaryClientConfirmDialog.svelte,driving-indicator.ts}; src/lib/components/workspace/sidebar/WorkspaceProgressCard.svelte; src/lib/components/browser/{BrowserStatusControl,BrowserViewerTabHeader,EmbeddedBrowser}.svelte; src/lib/components/layout/panel-system/PanelTabBar.svelte; src/features/layout/tab-types/BrowserTabType.svelte; src/features/events/daemon-events-bridge.client.ts; src/store/renderer/slices/browser-clients/{browser-clients-selectors,browser-clients-slice}.ts; src/store/renderer/slices/browser-clients/sagas/browser-clients-saga.ts; src/store/renderer/slices/panel-layout/sagas/browser-tab-registry-saga.ts; messages/en.json. -->
 
 The workspace sidebar's menu shows **Primary client**: the client that runs this
 workspace's agent browser tabs and tunnels. When that client is offline, the menu
@@ -2106,10 +2201,27 @@ for host details. For an agent-owned tab, these details explain that cookies
 and page state stay on the other computer, so the page may differ from what the
 agent sees and its address can change on its own. The offline warning pauses navigation
 until that computer reconnects; click the status for details and **Close anyway**.
+Closing a tab that runs on another computer with its **×** closes it on that computer
+too, and it stays closed after Intent restarts; while that computer is offline the
+tab is closed everywhere. The **×** on an agent-owned tab from another computer only
+hides it in this app, and it stays hidden after a restart until you show it again.
+Older versions may differ.
 Page-error icons appear beside Reload; click one for the message and **Retry**.
 In test builds, page-load failures also show the same message and **Retry** directly
 in the preview. Test-build behavior pending its frontend release.
 If the page closed itself, its empty page shows the message and **Retry** directly.
+
+## Open daemon links in the workspace browser
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/link-handler.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; src/lib/components/ui/tooltip/LinkTooltip.svelte; src/shared/utils/link-helpers.ts; messages/en.json. -->
+
+In a workspace, clicking a `daemon.localhost` or `client.localhost` link in a chat,
+a note or script output opens it in the workspace browser, not the system browser:
+only Intent resolves these names, `daemon.localhost` to the daemon's machine and
+`client.localhost` to yours. Hovering one shows **Click to open in app**. Most
+other web links open in the system browser unless you hold **⌘** (**Ctrl** on
+Windows and Linux) while clicking. Outside a workspace, such as in Settings, these
+links open in the system browser. Older versions may differ.
 
 ## View images in desktop browser popups
 
@@ -2254,6 +2366,17 @@ With a supporting daemon, the desktop app shows a note over 500 KB truncated and
 render-only, with a banner, so the user cannot edit it there. Agents still read
 and write the full content; make large-note edits with note tools rather than
 asking the user to edit them in the app.
+
+The Spec shows a warning from 100 KB; above 200 KB it opens as plain text. To
+clean up, use the broom button (**Tidy up notes**) in the **Context** header, or
+**Tidy up** on these Spec warnings and on the truncated-Spec banner. Each starts
+one general agent named **Notes tidy-up** (translated in other languages) with its
+start date and time. It reviews the workspace notes and agents, asks before it
+deletes notes or rewrites the Spec (it may propose a new title), and retires itself
+when done. These buttons are hidden where you cannot start agents, such as in a
+retired workspace or without agent access. Older versions may differ.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{MultiSelectTabbedSidebar,NoteWithComments}.svelte; src/features/layout/tab-types/TruncatedNoteView.svelte; src/store/renderer/slices/workspace-agents/sagas/agent-creation-saga.ts; messages/en.json. -->
 
 In test builds that include **Back to rendered view**, use **Edit Raw Markdown**
 in a note's **…** menu to edit Markdown directly; large notes otherwise stay

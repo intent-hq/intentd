@@ -2191,6 +2191,80 @@ expect_map_valid 4
 write crates/gamma/tests/smoke.rs $'// changed-tests: not a source reader:\nconst ALPHA: &str = "../alpha/src/lib.rs";'
 expect_reader_error "crates/gamma/tests/smoke.rs: 'changed-tests: not a source reader:' needs a reason after the colon"
 
+# intent-acp's tools.rs holds workspace_api help text that sessions on older
+# harness versions keep byte for byte. intentd#3997 edited it and learned that
+# from the session-surface goldens 50 minutes into test-changed, so a tools.rs
+# change runs those goldens before every other plan.
+frozen_expr="binary_id(=intent-services)&(test(/^session_surface_goldens::/)|test(=context_budget::context_budget_report))"
+frozen_plan="-p intent-services --lib -E $frozen_expr"
+frozen_note="note: crates/intent-acp/src/mcp_server/tools.rs holds workspace_api help text frozen for older harness versions; the frozen-surface goldens run first (a change needs a new harness version)"
+setup_intent_acp() {
+  write crates/intent-acp/Cargo.toml $'[package]\nname = "intent-acp"'
+  write crates/intent-acp/src/lib.rs
+  write crates/intent-acp/src/spawn.rs
+  write crates/intent-acp/src/mcp_server/tools.rs
+  commit_all "intent-acp fixture"
+  g update-ref refs/remotes/origin/main HEAD
+}
+
+case_name="a tools.rs change runs the frozen-surface goldens first"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+edit crates/alpha/tests/one.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_plan "-p intent-services --lib -E '$frozen_expr'" "-p alpha --test one" "-p intent-acp --lib --bins --tests"
+[[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-services --lib -E '$frozen_expr'" ]] ||
+  fail "$case_name: the goldens are not the first plan:"$'\n'"$stdout"
+expect_cargo "$frozen_plan" "-p alpha --test one" "-p intent-acp --lib --bins --tests"
+[[ "$stdout" == *"[test-changed] $frozen_note"* ]] || fail "$case_name: no frozen-surface note: $stdout"
+
+case_name="the runner gets the frozen-surface goldens as its first plan"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+NEXTEST_RUNNER="$bin_dir/runner" run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_runner --plan "$frozen_plan" --plan "-p intent-acp --lib --bins --tests" --base origin/main --label test-changed
+
+case_name="--instrumented runs the frozen-surface goldens first under the coverage exclusion"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+run_script --instrumented
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+[[ "${cargo_log%%$'\n'*}" == "$repo: INTENTD_TEST_TIMEOUT_MULTIPLIER=3 llvm-cov --no-report nextest -p intent-services --lib --no-tests=warn -E ($frozen_expr) and (not test(/^auggie_context_e2e::/))" ]] ||
+  fail "$case_name: cargo argv was"$'\n'"$cargo_log"
+[[ "$stdout" == *"[coverage-changed] $frozen_note"* ]] || fail "$case_name: no frozen-surface note: $stdout"
+
+case_name="another intent-acp source file does not run the frozen-surface goldens"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/spawn.rs
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+expect_ok
+expect_cargo "-p intent-acp --lib --bins --tests"
+[[ "$stdout" != *"frozen-surface"* ]] || fail "$case_name: unexpected frozen-surface note: $stdout"
+
+# The full suite cannot order its tests, so exit 3 names the command that runs
+# the goldens on their own first.
+case_name="a tools.rs change next to a build-wide change names the goldens command"
+reset_repo
+setup_intent_acp
+edit crates/intent-acp/src/mcp_server/tools.rs
+edit Cargo.lock
+run_script
+g update-ref refs/remotes/origin/main "$base_sha"
+[[ "$status" -eq 3 ]] || fail "$case_name exited $status (expected 3): $stderr"
+[[ -z "$stdout" ]] || fail "$case_name printed '$stdout'"
+[[ "$stderr" == *"[test-changed] $frozen_note; run them before 'make test': make test-select E='$frozen_expr'"* ]] ||
+  fail "$case_name stderr: $stderr"
+
 # Prints, NUL-separated, every path under pathspecs $2... of checkout $1 that
 # differs from HEAD, staged or not (both sides of a rename), plus untracked
 # files.
@@ -2272,6 +2346,18 @@ real_tree_cases() {
   real_case crates/intent-services/src/lib.rs
   [[ "$stdout" == *"[test-changed] cargo nextest run -p intent-transport --lib -E '(binary_id(=intent-transport)&test(/^(events::tests::emit_path_taxonomy)::/))'"* ]] ||
     fail "$case_name: plan was"$'\n'"$stdout"
+
+  # The goldens are named by test path, not checked by --check-map: a rename
+  # of either one fails here instead of silently selecting nothing.
+  case_name="real tree: a tools.rs change runs the real frozen-surface goldens first"
+  real_case crates/intent-acp/src/mcp_server/tools.rs
+  [[ "$(grep -m1 '^\[test-changed\] cargo nextest run ' <<<"$stdout")" == "[test-changed] cargo nextest run -p intent-services --lib -E '$frozen_expr'" ]] ||
+    fail "$case_name: plan was"$'\n'"$stdout"
+  if ! grep -q '^mod session_surface_goldens;$' "$real_repo/crates/intent-services/src/lib.rs" ||
+    ! grep -q '^mod context_budget;$' "$real_repo/crates/intent-services/src/lib.rs" ||
+    ! grep -q '^async fn context_budget_report()' "$real_repo/crates/intent-services/src/context_budget.rs"; then
+    fail "$case_name: crates/intent-services no longer declares the goldens the plan names"
+  fi
 
   case_name="real map: --check-map accepts the real map"
   git -C "$real_repo" reset -q --hard

@@ -269,6 +269,18 @@ where
     tokio::spawn(with_caller(Caller::Daemon, f))
 }
 
+/// [`spawn_daemon`] for a task that finishes the current request's own
+/// work and that the caller awaits (the store's commit task): the task
+/// carries the request-write scope ([`crate::request_scope::carry`]), so
+/// it is not a tripwire hit and its work still runs as the request.
+pub fn spawn_daemon_carrying_scope<F>(f: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(with_caller(Caller::Daemon, crate::request_scope::carry(f)))
+}
+
 /// `tokio::spawn` as is, binding no caller (the task sees none unless `f`
 /// binds one, as `with_caller(captured, …)` does), for the store and for
 /// service work that must not change its caller. Inside a request-write
@@ -298,6 +310,22 @@ where
 {
     crate::request_scope::owner_local("spawn_detached");
     runtime.spawn(f)
+}
+
+/// [`spawn_detached_on`] for a task that does the current request's own
+/// store work (a guard renewing or releasing the request's reservation
+/// row): it carries the request-write scope
+/// ([`crate::request_scope::carry`]), so its writes run, and log, as the
+/// request instead of being a tripwire hit. Binds no caller.
+pub fn spawn_detached_on_carrying_scope<F>(
+    runtime: &tokio::runtime::Handle,
+    f: F,
+) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime.spawn(crate::request_scope::carry(f))
 }
 
 /// Spawn work with the current caller and wire credential captured at spawn.

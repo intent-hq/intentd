@@ -9,6 +9,7 @@
 
 use serde_json::{json, Map, Value};
 
+use intent_core::machine_load::RowLoad;
 use intent_core::machine_order::MachineOrderKey;
 use intent_core::machines::{ExposedMachine, RemoteMachineState};
 use intent_core::nodes::NodeCounter;
@@ -143,6 +144,7 @@ pub(crate) async fn call(
         "models" => models(feature, svc, &params).await,
         "order" => crate::order::order(svc).await,
         "setOrder" => crate::order::set_order(svc, &params).await,
+        "setStrategy" => crate::order::set_strategy(svc, &params).await,
         "add" => add(feature, svc, &params).await,
         "claim" => crate::claim::claim(feature, svc, &params).await,
         "remove" => remove(feature, svc, &params).await,
@@ -327,6 +329,9 @@ fn load_json(
         }
         load["memoryUsedBytes"] = json!(resources.memory_used_bytes);
         load["memoryTotalBytes"] = json!(resources.memory_total_bytes);
+        if let Some(average) = resources.load_average_percent {
+            load["loadAveragePercent"] = json!(average);
+        }
     }
     load
 }
@@ -334,16 +339,47 @@ fn load_json(
 /// This backend's own load from its process registry, while it runs agents
 /// itself: `None` in orchestrator mode or without an agent manager.
 fn local_load(svc: &Services) -> Option<Value> {
+    let load = local_row_load(svc)?;
+    Some(load_json(
+        load.running_agents,
+        load.agent_cap,
+        load.resources,
+    ))
+}
+
+/// "This computer"'s load: its process registry and host sample. `None` in
+/// orchestrator mode or without an agent manager.
+pub(crate) fn local_row_load(svc: &Services) -> Option<RowLoad> {
     if svc.orchestrator_mode() {
         return None;
     }
     let manager = svc.agent_manager()?;
     let registry = manager.registry();
-    Some(load_json(
-        u32::try_from(registry.size()).unwrap_or(u32::MAX),
-        u32::try_from(registry.cap()).unwrap_or(u32::MAX),
-        intent_services::host_resources::sample_host(),
-    ))
+    Some(RowLoad {
+        running_agents: u32::try_from(registry.size()).unwrap_or(u32::MAX),
+        reclaimable_agents: 0,
+        agent_cap: u32::try_from(registry.cap()).unwrap_or(u32::MAX),
+        resources: intent_services::host_resources::sample_host(),
+    })
+}
+
+/// An exposed machine's load from its report, while it is connected and
+/// pushes its load (the report has `resources`), as `MachineModels.load`;
+/// the running count raised to this backend's agents attached there since.
+/// `None` otherwise: its load is unknown.
+pub(crate) fn machine_row_load(row: &ExposedMachine, live: Option<&Node>) -> Option<RowLoad> {
+    let node = live.filter(|node| node.view().is_connected())?;
+    let caps = row
+        .capabilities
+        .as_ref()
+        .filter(|caps| caps.resources.is_some())?;
+    let attached = u32::try_from(node.running()).unwrap_or(u32::MAX);
+    Some(RowLoad {
+        running_agents: caps.capacity.running_agents.max(attached),
+        reclaimable_agents: caps.capacity.reclaimable_agents,
+        agent_cap: caps.capacity.agent_cap,
+        resources: caps.resources,
+    })
 }
 
 /// One `MachineModels` row, or `None` when a `provider` or `model` filter

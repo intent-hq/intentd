@@ -2003,6 +2003,7 @@ mod stop_acks {
             forge: None,
             forge_fetch: None,
             forge_fetch_modules: Vec::new(),
+            forge_modules: Vec::new(),
             git_identity: None,
             new_machine: None,
             resumed_from_disk: false,

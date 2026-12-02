@@ -108,6 +108,7 @@ impl OriginalTurn {
 
 mod monitor_wake;
 mod repository_origin;
+mod steer;
 mod turn_lifecycle;
 #[cfg(test)]
 mod turn_schedule;
@@ -3125,6 +3126,9 @@ struct AgentHandle {
     /// The per-agent idle-notification listener (monorepo#855), installed by
     /// `create_agent` after the handle lands; aborted when the handle drops.
     wake_listener: Option<JoinHandle<()>>,
+    /// The steer route of this child's handshake (PROTOCOL §5.5, agent
+    /// steer); dropping the handle clears it and reports `steerable: false`.
+    steer_lease: Option<crate::agent_steer::SteerLease>,
 }
 
 #[cfg(test)]
@@ -5031,6 +5035,7 @@ impl AgentManager {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Concurrency safety: fully reap any stale handle + child for this agent
         // BEFORE installing the new one, reusing the process-group teardown.
@@ -5552,6 +5557,15 @@ impl AgentManager {
                 }
             }
         }
+        boxed_await(|| {
+            self.install_steer_route(
+                agent_id,
+                &session_record.workspace_id,
+                provider,
+                handshake.initialize.meta.as_ref(),
+            )
+        })
+        .await;
 
         // Per the ACP schema, http/sse `McpServer` entries are only valid when
         // the agent advertised `mcpCapabilities.http`/`sse` in `initialize` —
@@ -6556,6 +6570,45 @@ impl AgentManager {
         }
     }
 
+    /// The fire-once hidden lineage note (§5.1 "Workspace lineage") for the
+    /// agent's first turn: the workspace's parent, which never changes, so
+    /// the agent can choose to look it up. Children change over the
+    /// workspace's life and are left to `ws.workspace.details()`. `None`
+    /// after the first turn, without a visible parent, in the Assistant
+    /// workspace, and while the workspace has guest collaborators (lineage
+    /// access is off then).
+    async fn build_lineage_note(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+    ) -> Option<String> {
+        if workspace_id.is_chief() {
+            return None;
+        }
+        let store = &self.services.store;
+        let current = store.get_workspace(workspace_id).await.ok()?;
+        let parent_id = current
+            .parent_workspace_id
+            .filter(|id| !id.is_chief() && !id.is_home_record())?;
+        if store.agent_has_assistant_message(agent_id).await.ok()? {
+            return None;
+        }
+        let parent = store.get_workspace(&parent_id).await.ok()?;
+        if parent.status == intent_core::WorkspaceStatus::Deleted {
+            return None;
+        }
+        if store
+            .count_workspace_guests(workspace_id)
+            .await
+            .ok()?
+            .collaborators
+            > 0
+        {
+            return None;
+        }
+        crate::harness::latest().lineage_note(parent.id.as_str(), &parent.title)
+    }
+
     /// The workspace setup-stage notice for a turn starting now (§6.5),
     /// prompt-only: while the setup script is `pending` / `running` every
     /// turn carries the in-progress notice (the worktree is provisional until
@@ -6702,6 +6755,33 @@ impl AgentManager {
     /// combined delivery), the preempted message's text is delivered ahead of
     /// `content` in the same prompt body, so the interrupt turn honors both
     /// messages in order.
+    /// One notice block per `noteIds` entry (Fidelity B, PROTOCOL §5.5):
+    /// the note's id, title and embedded image URLs, never its content.
+    async fn note_reference_blocks(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_ids: Option<&Value>,
+    ) -> Vec<ContentBlock> {
+        let ids: Vec<String> = note_ids
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut blocks = Vec::new();
+        if ids.is_empty() {
+            return blocks;
+        }
+        for note in self.services.load_note_references(workspace_id, &ids).await {
+            let notice =
+                note_reference_notice(&note.title, &note.id, &note.image_urls, note.omitted);
+            blocks.extend(text_prompt(&notice));
+        }
+        blocks
+    }
+
     async fn build_turn_prompt(
         &self,
         agent_id: &AgentId,
@@ -6866,19 +6946,8 @@ impl AgentManager {
         // `contextReferences` (port of the FE reference builder in
         // `agent-backend-handler.service.ts`); an explicit `stdinContext`
         // always wins.
-        let synthesised = match options.stdin_context.as_deref() {
-            Some(ctx) if !ctx.is_empty() => None,
-            _ => build_stdin_context_from_context_references(options.context_references.as_ref()),
-        };
-        let stdin_context = match options.stdin_context.as_deref() {
-            Some(ctx) if !ctx.is_empty() => Some(ctx),
-            _ => synthesised.as_deref().filter(|ctx| !ctx.is_empty()),
-        };
-        // App knowledge follows the installed daemon, including for old Assistant chats.
-        let assistant_context = workspace_id
-            .is_chief()
-            .then(|| crate::assistant_context::turn_context(stdin_context));
-        let stdin_context = assistant_context.as_deref().or(stdin_context);
+        let stdin_context = turn_stdin_context(workspace_id, options);
+        let stdin_context = stdin_context.as_deref();
         // Per-turn agent state snapshot (`current ws.agent.snapshot() =>
         // {...}`): the outermost RECURRING per-turn decoration — before
         // context/naming/reminder, after only the fire-once FirstTurnPrepend.
@@ -6905,6 +6974,9 @@ impl AgentManager {
         // initial send, or any later message) is told the worktree is
         // provisional — and told once when the script failed. Never persisted.
         let setup_notice = self.build_setup_notice(agent_id, workspace_id);
+        // Hidden workspace-lineage note (§5.1): fire-once on the agent's
+        // first turn in a workspace started from another one.
+        let lineage_note = self.build_lineage_note(agent_id, workspace_id).await;
         // FirstTurnPrepend fallback (§18.1): for providers with no (usable)
         // native system-prompt mechanism (codex, cortex, pi, grok, mock), the
         // assembled system prompt is delivered as the OUTERMOST `<system>`
@@ -6926,6 +6998,7 @@ impl AgentManager {
                 setup_notice: setup_notice.as_deref(),
                 stdin_context,
                 naming_nudge: naming.as_deref(),
+                lineage_note: lineage_note.as_deref(),
                 role_reminder: reminder.as_deref(),
                 conversation_goal: goal_block.as_deref(),
                 body: &body,
@@ -6987,27 +7060,10 @@ impl AgentManager {
         // full of screenshots cannot overflow the provider image budget and
         // fail every turn while it is in context; the agent reads what it
         // needs with `ws.note.read` / `ws.note.readAsset`.
-        if let Some(ids_json) = options.note_ids.as_ref() {
-            let ids: Vec<String> = ids_json
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !ids.is_empty() {
-                for note in self.services.load_note_references(workspace_id, &ids).await {
-                    let notice = note_reference_notice(
-                        &note.title,
-                        &note.id,
-                        &note.image_urls,
-                        note.omitted,
-                    );
-                    blocks.extend(text_prompt(&notice));
-                }
-            }
-        }
+        blocks.extend(
+            self.note_reference_blocks(workspace_id, options.note_ids.as_ref())
+                .await,
+        );
         // Auto-unarchive prompt notice: the claim that started THIS turn
         // actually flipped the workspace from Archived to Active
         // (`try_begin_outcome` armed the one-shot flag on the confirmed
@@ -13047,11 +13103,14 @@ impl AgentManager {
         // Default account (PROTOCOL §5.54). Bare selections keep the re-home.
         if crate::provider_profiles::is_qualified_ref(&raw) {
             self.services
-                .ensure_provider_ref_selectable_in(&raw, &settings.providers)?;
+                .ensure_provider_ref_selectable_in(&raw, settings)?;
             return Ok((session, false));
         }
         let current = intent_providers::provider_config(&raw).id;
-        if !crate::agent_ops::provider_is_disabled(current, settings.providers.enabled.as_ref()) {
+        if !crate::agent_ops::provider_is_disabled(
+            current,
+            crate::provider_enablement::ProviderEnablement::of(settings),
+        ) {
             return Ok((session, false));
         }
         let Some(target) =
@@ -13065,7 +13124,7 @@ impl AgentManager {
             return crate::agent_ops::ensure_provider_enabled(
                 METHOD,
                 current,
-                settings.providers.enabled.as_ref(),
+                crate::provider_enablement::ProviderEnablement::of(settings),
             )
             .map(|()| (session, false));
         };
@@ -13932,6 +13991,7 @@ impl AgentManager {
             confirmed_effort: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Same teardown fence as a local install: a stop or workspace
         // teardown that armed first wins, and the runtime is stopped.
@@ -15431,6 +15491,24 @@ mod shutdown_writer_tests {
 }
 
 /// One `text` ACP prompt content block for a user message.
+/// The turn's `Context:` text: an explicit non-empty `stdinContext` wins,
+/// else one synthesised from `contextReferences` (port of the FE reference
+/// builder in `agent-backend-handler.service.ts`). An Assistant workspace
+/// adds its app knowledge, which follows the installed daemon.
+fn turn_stdin_context(workspace_id: &WorkspaceId, options: &TurnOptions) -> Option<String> {
+    let stdin_context = match options.stdin_context.as_deref() {
+        Some(ctx) if !ctx.is_empty() => Some(ctx.to_string()),
+        _ => build_stdin_context_from_context_references(options.context_references.as_ref())
+            .filter(|ctx| !ctx.is_empty()),
+    };
+    if workspace_id.is_chief() {
+        return Some(crate::assistant_context::turn_context(
+            stdin_context.as_deref(),
+        ));
+    }
+    stdin_context
+}
+
 fn text_prompt(content: &str) -> Vec<ContentBlock> {
     serde_json::from_value(json!([{ "type": "text", "text": content }])).unwrap_or_default()
 }
@@ -16460,7 +16538,10 @@ pub fn resolve_provider_launch(
     }
     let provider = *intent_providers::find_provider(provider_id)
         .filter(|p| {
-            !crate::agent_ops::provider_is_disabled(p.id, settings.providers.enabled.as_ref())
+            !crate::agent_ops::provider_is_disabled(
+                p.id,
+                crate::provider_enablement::ProviderEnablement::of(settings),
+            )
         })
         .ok_or_else(|| Error::NotFound(format!("provider {provider_id:?}")))?;
     let (provider_binary, npx_fallback_binary, npx_fallback_package) =
@@ -21761,6 +21842,99 @@ mod role_reminder_tests {
     }
 
     #[tokio::test]
+    async fn first_turn_carries_a_hidden_lineage_note() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let store = mgr.services.store.clone();
+        let parent_id = WorkspaceId::from("ws-1");
+        let child_id = WorkspaceId::from("ws-kid");
+        let mut child = workspace(&child_id);
+        child.title = "Kid work".to_string();
+        child.parent_workspace_id = Some(parent_id.clone());
+        store.insert_workspace(&child).await.unwrap();
+        let kid_agent = AgentId::from("agent-kid");
+        store
+            .insert_agent_session(&session(&kid_agent, &child_id, None))
+            .await
+            .unwrap();
+        let built = |agent: AgentId, ws: WorkspaceId| {
+            let mgr = &mgr;
+            async move {
+                prompt_text(
+                    &mgr.build_turn_prompt(&agent, &ws, "start", &TurnOptions::default())
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+
+        // The child's agent is told about its parent. Children change over a
+        // workspace's life, so the parent's agent gets no note.
+        let kid_text = built(kid_agent.clone(), child_id.clone()).await;
+        assert!(kid_text.contains("workspace lineage"), "{kid_text}");
+        assert!(kid_text.contains("ws-1 \"WS\""), "{kid_text}");
+        let parent_text = built(agent_id.clone(), parent_id.clone()).await;
+        assert!(!parent_text.contains("workspace lineage"), "{parent_text}");
+
+        // Fire-once: no note after the agent's first turn.
+        store
+            .append_agent_message(
+                &kid_agent,
+                "assistant",
+                &serde_json::json!("done"),
+                &now_iso(),
+            )
+            .await
+            .unwrap();
+        let later = built(kid_agent.clone(), child_id.clone()).await;
+        assert!(!later.contains("workspace lineage"), "{later}");
+
+        // No note while the workspace is shared with guests (lineage access is off).
+        let guest = intent_core::Principal {
+            id: intent_core::PrincipalId::new(),
+            github_user_id: None,
+            login: Some("guest".to_string()),
+            display_name: None,
+            avatar_url: None,
+            is_primary: false,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            identity: None,
+        };
+        store.upsert_principal(&guest).await.unwrap();
+        store
+            .add_workspace_member(
+                &child_id,
+                &guest.id,
+                intent_core::WorkspaceRole::Collaborator,
+            )
+            .await
+            .unwrap();
+        let second_kid = AgentId::from("agent-kid-2");
+        store
+            .insert_agent_session(&session(&second_kid, &child_id, None))
+            .await
+            .unwrap();
+        let shared = built(second_kid, child_id.clone()).await;
+        assert!(!shared.contains("workspace lineage"), "{shared}");
+    }
+
+    #[tokio::test]
+    async fn no_lineage_note_without_a_parent() {
+        let (mgr, agent_id, _db) = manager_with(None, None).await;
+        let text = prompt_text(
+            &mgr.build_turn_prompt(
+                &agent_id,
+                &WorkspaceId::from("ws-1"),
+                "start",
+                &TurnOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!text.contains("workspace lineage"), "{text}");
+    }
+
+    #[tokio::test]
     async fn generated_agent_naming_nudge_does_not_depend_on_workspace_title() {
         let (mgr, agent_id, _db) = manager_with(None, None).await;
         configure_agent_name(&mgr, &agent_id, "Agent abc123", false, None).await;
@@ -23480,6 +23654,7 @@ mod dead_child_respawn_tests {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         }
     }
 
@@ -24215,7 +24390,11 @@ mod disabled_provider_rehome_tests {
         let script = mock_agent_script();
         let _env = mock_env(&script);
         let (mgr, bus, _db, _cfg) = registry_manager().await;
-        set(&mgr, "providers.enabled", json!({ "codex": false }));
+        set(
+            &mgr,
+            "providers.enabled",
+            json!({ "codex": false, "mock": true }),
+        );
         set(&mgr, "model.defaultProvider", json!("codex"));
         let agent_id = AgentId::from("agent-5737-enabled");
         seed_session(&mgr, &agent_id, "mock", Some("m-1"), Some("low")).await;
@@ -26293,10 +26472,10 @@ mod turn_failure_tests {
         let err = crate::agent_ops::ensure_provider_enabled(
             "session/prompt",
             "codex",
-            Some(&std::collections::BTreeMap::from([(
-                "codex".to_string(),
-                false,
-            )])),
+            crate::provider_enablement::ProviderEnablement::saved_for_test(
+                &std::collections::BTreeMap::from([("codex".to_string(), false)]),
+                None,
+            ),
         )
         .expect_err("codex disabled");
         assert!(!turn_failure_events_already_emitted(&err));

@@ -575,7 +575,7 @@ impl FakeE2b {
                 .await
                 .is_ok()
         };
-        timeout(common::test_timeout(Duration::from_secs(30)), async {
+        timeout(step(Duration::from_secs(30)), async {
             while listening().await {
                 // timing-guard: poll interval until the killed daemon's port closes
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -594,10 +594,11 @@ impl FakeE2b {
             .stdout(log.try_clone().unwrap())
             .stderr(log);
         common::hermetic_fixture_identity(&mut serve, &dir);
+        common::clear_inherited_git_config(&mut serve);
         group.join(&mut serve);
         let mut child = tokio::process::Command::from(serve).spawn().unwrap();
         tokio::spawn(async move { child.wait().await });
-        timeout(common::test_timeout(Duration::from_secs(60)), async {
+        timeout(step(Duration::from_secs(60)), async {
             while !listening().await {
                 // timing-guard: poll interval until the new daemon listens
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -811,7 +812,7 @@ impl Drop for FakeE2b {
 /// How long a sandbox daemon may take to shut down on `SIGTERM` before it
 /// is killed (`SIGKILL`), as deleting its sandbox would.
 fn stop_grace() -> Duration {
-    common::test_timeout(Duration::from_secs(5))
+    step(Duration::from_secs(5))
 }
 
 /// `agent.get` until `check` holds.
@@ -821,7 +822,7 @@ async fn agent_until(
     id: i64,
     check: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(180));
+    let deadline = tokio::time::Instant::now() + step(Duration::from_secs(180));
     let mut id = id;
     loop {
         id += 1;
@@ -1507,7 +1508,7 @@ async fn machine_until(
     sandbox: &str,
     check: impl Fn(Option<&Value>) -> bool,
 ) -> Option<Value> {
-    let deadline = tokio::time::Instant::now() + common::test_timeout(Duration::from_secs(120));
+    let deadline = tokio::time::Instant::now() + step(Duration::from_secs(120));
     let mut id = id;
     loop {
         id += 1;
@@ -1543,12 +1544,7 @@ async fn failure_containing(events: &mut common::TlsWs, agent_id: &str, needle: 
 /// pings, until it stays quiet for a moment.
 async fn drain_events(events: &mut common::TlsWs, seen: &mut Vec<String>) {
     loop {
-        match timeout(
-            common::test_timeout(Duration::from_millis(200)),
-            events.next(),
-        )
-        .await
-        {
+        match timeout(step(Duration::from_millis(200)), events.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => seen.push(text.to_string()),
             Ok(Some(Ok(Message::Ping(p)))) => {
                 let _ = events.send(Message::Pong(p)).await;
@@ -1623,7 +1619,7 @@ async fn call_until(
     sandbox: &str,
     check: impl Fn(&[(String, String)]) -> bool,
 ) {
-    timeout(common::test_timeout(Duration::from_secs(120)), async {
+    timeout(step(Duration::from_secs(120)), async {
         let mut polls = 0_u32;
         while !check(&fake.calls_for(sandbox)) {
             // timing-guard: poll interval for the backend's next E2B call
@@ -2249,7 +2245,7 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
         json!({ "sandboxID": "undated1",
                 "metadata": { "intentBackendId": backend_id, "agentId": "gone-too" } }),
     ]);
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         while !fake.state().deletes.contains(&"orphan1".to_owned()) {
             keep_alive(&mut rpc_ws).await;
             // timing-guard: poll interval for the reaper (every 10 minutes = 1 s)
@@ -2262,7 +2258,7 @@ async fn a_cloud_sandbox_pauses_resumes_and_is_deleted() {
         !fake.state().deletes.contains(&"undated1".to_owned()),
         "an orphan without a start time gets the grace from first sight"
     );
-    timeout(common::test_timeout(Duration::from_secs(60)), async {
+    timeout(step(Duration::from_secs(60)), async {
         while !fake.state().deletes.contains(&"undated1".to_owned()) {
             keep_alive(&mut rpc_ws).await;
             // timing-guard: poll interval for the reaper after the 1.5 s grace

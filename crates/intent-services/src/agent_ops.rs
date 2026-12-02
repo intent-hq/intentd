@@ -24,6 +24,9 @@ use intent_core::{
     PROPOSAL_OUTCOME_APPLIED, PROPOSAL_OUTCOME_DISMISSED, SLIM_PAGE_BUDGET_BYTES,
 };
 use intent_sourcecontrol::RepoRef;
+
+use crate::pr_hints::{self, LocalCheckouts, PrBlockReason, PrGroup};
+use crate::pr_monitor::PrMonitorSnapshot;
 use intent_store::AgentSessionSummary;
 /// Default `agent.diagnostics` stale-responding threshold (10 minutes), matching
 /// the TS `DEFAULT_STALE_RESPONDING_AFTER_MS`.
@@ -157,6 +160,7 @@ fn bounded_diagnostics(mut header: Value, sections: &DiagnosticsSections, limit:
 pub(crate) const MAX_MESSAGE_ID_LEN: usize = 256;
 
 use crate::agent_subscriptions::CompletionWatch;
+use crate::provider_enablement::ProviderEnablement;
 
 /// `waitMode` value that defers the completion watch into an `after_all`
 /// delegation group (AS-4) rather than registering a standalone ungrouped
@@ -542,10 +546,13 @@ pub(crate) struct AgentSnapshot {
 }
 
 /// The snapshot's `prs` object: tracked open PRs grouped by state, built
-/// from persisted columns only (the workspace row's discovered
-/// `pull_requests` plus each registered git root's) — no forge calls, no
+/// from persisted state only (the workspace row's discovered
+/// `pull_requests`, each registered git root's, and the workspace's active
+/// PR monitors' last checklists) plus local refs — no forge calls, no
 /// per-PR statements. Group precedence per PR: `draft` > `blocked` >
-/// `mergeable` > `unknown`; empty groups are omitted from the wire.
+/// `mergeable` > `unknown`; empty groups are omitted from the wire. A
+/// blocked label names its reasons and any label notes unpushed local
+/// commits, e.g. `o/r#1 (conflicts, 2 unpushed)` ([`pr_hints::annotate`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct AgentSnapshotPrs {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -559,86 +566,175 @@ pub(crate) struct AgentSnapshotPrs {
 }
 
 impl AgentSnapshotPrs {
-    fn is_empty(&self) -> bool {
-        self.draft.is_empty()
-            && self.blocked.is_empty()
-            && self.mergeable.is_empty()
-            && self.unknown.is_empty()
-    }
-
-    /// The group vec `pr` belongs to, or `None` when the PR is merged or
-    /// closed (excluded from the snapshot entirely).
-    fn group_for(&mut self, pr: &PullRequestInfo) -> Option<&mut Vec<String>> {
-        if matches!(
-            pr.status,
-            PullRequestStatus::Merged | PullRequestStatus::Closed
-        ) {
-            return None;
+    fn group_mut(&mut self, group: PrGroup) -> &mut Vec<String> {
+        match group {
+            PrGroup::Draft => &mut self.draft,
+            PrGroup::Blocked => &mut self.blocked,
+            PrGroup::Mergeable => &mut self.mergeable,
+            PrGroup::Unknown => &mut self.unknown,
         }
-        let state = pr.mergeable_state.as_deref();
-        if pr.is_draft == Some(true)
-            || pr.status == PullRequestStatus::Draft
-            || state == Some("draft")
-        {
-            return Some(&mut self.draft);
-        }
-        if matches!(state, Some("blocked" | "dirty" | "behind")) || pr.mergeable == Some(false) {
-            return Some(&mut self.blocked);
-        }
-        if matches!(state, Some("clean" | "unstable" | "has_hooks")) || pr.mergeable == Some(true) {
-            return Some(&mut self.mergeable);
-        }
-        Some(&mut self.unknown)
     }
 }
 
-/// Group tracked PR pools into the snapshot's `prs` object. `pools` yields
-/// `(repo, prs)` per repo; a pool with a blank (empty/whitespace) owner or
-/// name is skipped entirely — no meaningful label can be formed — matching
-/// the identity-less-root skip upstream. A merged/closed entry in ANY pool
-/// suppresses that `(repo, number)` entirely: the freshest terminal state
-/// wins over a stale open duplicate regardless of which pool carries it.
-/// Among surviving open duplicates the workspace pool (yielded first) wins
-/// the grouping. The repo half of the key is the case-insensitive
-/// [`RepoRef`] identity, so case-variant pools of one repository dedupe
-/// together. Returns `None` when no open PR survives (the field is then
-/// omitted).
-fn grouped_open_prs<'a>(
+/// The group of a saved PR from its persisted fields, or `None` when it is
+/// merged or closed (excluded from the snapshot entirely).
+fn info_group(pr: &PullRequestInfo) -> Option<PrGroup> {
+    if matches!(
+        pr.status,
+        PullRequestStatus::Merged | PullRequestStatus::Closed
+    ) {
+        return None;
+    }
+    let state = pr.mergeable_state.as_deref();
+    if pr.is_draft == Some(true) || pr.status == PullRequestStatus::Draft || state == Some("draft")
+    {
+        return Some(PrGroup::Draft);
+    }
+    if matches!(state, Some("blocked" | "dirty" | "behind")) || pr.mergeable == Some(false) {
+        return Some(PrGroup::Blocked);
+    }
+    if matches!(state, Some("clean" | "unstable" | "has_hooks")) || pr.mergeable == Some(true) {
+        return Some(PrGroup::Mergeable);
+    }
+    Some(PrGroup::Unknown)
+}
+
+/// An active monitor's PR identity and last persisted checklist.
+struct MonitoredPr {
+    repo: RepoRef,
+    number: u64,
+    snapshot: PrMonitorSnapshot,
+}
+
+/// One open PR the snapshot lists, before its label is rendered.
+#[derive(Debug)]
+struct OpenPr {
+    repo: RepoRef,
+    number: u64,
+    group: PrGroup,
+    reasons: Vec<PrBlockReason>,
+    head_ref: Option<String>,
+    head_sha: Option<String>,
+}
+
+/// Collect the open PRs of `pools` and `monitors`. `pools` yields
+/// `(repo, prs)` per repo; a pool (or monitor) with a blank (empty/
+/// whitespace) owner or name is skipped entirely — no meaningful label can
+/// be formed — matching the identity-less-root skip upstream. A merged/closed
+/// entry in ANY pool or monitor suppresses that `(repo, number)` entirely:
+/// the freshest terminal state wins over a stale open duplicate regardless
+/// of which source carries it. Among surviving open duplicates the
+/// workspace pool (yielded first) wins the ordering. An active monitor's
+/// checklist is the freshest read of its PR, so it decides the group and
+/// reasons where present; PRs only a monitor tracks follow the pools. The
+/// repo half of the key is the case-insensitive [`RepoRef`] identity, so
+/// case-variant sources of one repository dedupe together.
+fn collect_open_prs<'a>(
     pools: impl IntoIterator<Item = (RepoRef, &'a [PullRequestInfo])>,
-) -> Option<AgentSnapshotPrs> {
-    let pools: Vec<(RepoRef, &[PullRequestInfo])> = pools
-        .into_iter()
-        .filter(|(repo, _)| !repo.owner.trim().is_empty() && !repo.name.trim().is_empty())
-        .collect();
+    monitors: &[MonitoredPr],
+) -> Vec<OpenPr> {
+    let named = |repo: &RepoRef| !repo.owner.trim().is_empty() && !repo.name.trim().is_empty();
+    let pools: Vec<(RepoRef, &[PullRequestInfo])> =
+        pools.into_iter().filter(|(repo, _)| named(repo)).collect();
+    let monitors: Vec<&MonitoredPr> = monitors.iter().filter(|m| named(&m.repo)).collect();
+    let monitor_for = |repo: &RepoRef, number: u64| {
+        monitors
+            .iter()
+            .find(|m| m.number == number && m.repo == *repo)
+            .map(|m| &m.snapshot)
+    };
     // Seed the seen-set with every merged/closed key so a terminal state in
-    // any pool suppresses stale open duplicates of the same PR.
+    // any source suppresses stale open duplicates of the same PR.
     let mut seen: HashSet<(RepoRef, u64)> = HashSet::new();
     for (repo, prs) in &pools {
         for pr in *prs {
-            if matches!(
-                pr.status,
-                PullRequestStatus::Merged | PullRequestStatus::Closed
-            ) {
+            if info_group(pr).is_none() {
                 seen.insert((repo.clone(), pr.number));
             }
         }
     }
-    let mut groups = AgentSnapshotPrs::default();
+    for m in &monitors {
+        if pr_hints::monitor_group(&m.snapshot).is_none() {
+            seen.insert((m.repo.clone(), m.number));
+        }
+    }
+    let mut out = Vec::new();
     for (repo, prs) in &pools {
         for pr in *prs {
             if !seen.insert((repo.clone(), pr.number)) {
                 continue;
             }
-            if let Some(group) = groups.group_for(pr) {
-                group.push(crate::harness::latest().pr_monitor_label(
-                    &repo.owner,
-                    &repo.name,
-                    pr.number.cast_signed(),
-                ));
-            }
+            let monitored = monitor_for(repo, pr.number);
+            let (group, reasons) = match monitored {
+                Some(s) => (
+                    pr_hints::monitor_group(s),
+                    pr_hints::monitor_block_reasons(s),
+                ),
+                None => (info_group(pr), pr_hints::info_block_reasons(pr)),
+            };
+            let Some(group) = group else { continue };
+            out.push(OpenPr {
+                repo: repo.clone(),
+                number: pr.number,
+                group,
+                reasons,
+                head_ref: pr
+                    .head_ref
+                    .clone()
+                    .or_else(|| monitored.and_then(|s| s.head_ref.clone())),
+                head_sha: monitored
+                    .and_then(|s| s.head_sha.clone())
+                    .or_else(|| pr.head_sha.clone()),
+            });
         }
     }
-    (!groups.is_empty()).then_some(groups)
+    for m in &monitors {
+        if !seen.insert((m.repo.clone(), m.number)) {
+            continue;
+        }
+        let Some(group) = pr_hints::monitor_group(&m.snapshot) else {
+            continue;
+        };
+        out.push(OpenPr {
+            repo: m.repo.clone(),
+            number: m.number,
+            group,
+            reasons: pr_hints::monitor_block_reasons(&m.snapshot),
+            head_ref: m.snapshot.head_ref.clone(),
+            head_sha: m.snapshot.head_sha.clone(),
+        });
+    }
+    out
+}
+
+/// Render `prs` into the snapshot's groups: block reasons on blocked labels
+/// only, and the local-branch lead from `checkouts` on any label. Blocking
+/// when `checkouts` holds a checkout of a listed PR's repository (local Git
+/// reads). Returns `None` when no open PR survives (the field is then
+/// omitted).
+fn render_open_prs(prs: Vec<OpenPr>, checkouts: &LocalCheckouts) -> Option<AgentSnapshotPrs> {
+    let mut groups = AgentSnapshotPrs::default();
+    let empty = prs.is_empty();
+    for pr in prs {
+        let lead = match (&pr.head_ref, &pr.head_sha) {
+            (Some(branch), Some(sha)) => checkouts.lead(&pr.repo, branch, sha),
+            _ => None,
+        };
+        let reasons: &[PrBlockReason] = if pr.group == PrGroup::Blocked {
+            &pr.reasons
+        } else {
+            &[]
+        };
+        let label = crate::harness::latest().pr_monitor_label(
+            &pr.repo.owner,
+            &pr.repo.name,
+            pr.number.cast_signed(),
+        );
+        groups
+            .group_mut(pr.group)
+            .push(pr_hints::annotate(label, reasons, lead));
+    }
+    (!empty).then_some(groups)
 }
 
 // serde's `skip_serializing_if` requires a `fn(&T) -> bool` signature.
@@ -1515,11 +1611,7 @@ fn resolve_delegate_provider(
     match crate::agent_session::derived_default_provider(&settings) {
         Some(derived) => {
             services.ensure_selectable_provider("agent.delegate", &derived)?;
-            services.ensure_provider_available_for(
-                "agent.delegate",
-                &derived,
-                &settings.providers,
-            )?;
+            services.ensure_provider_available_for("agent.delegate", &derived, &settings)?;
             Ok(Some(derived))
         }
         None => Err(crate::agent_session::no_default_provider_error(
@@ -1545,11 +1637,7 @@ fn resolve_specialist_provider(
     });
     if let Some(provider) = provider.as_deref() {
         services.ensure_selectable_provider(method, provider)?;
-        services.ensure_provider_available_for(
-            method,
-            provider,
-            &services.effective_settings().providers,
-        )?;
+        services.ensure_provider_available_for(method, provider, &services.effective_settings())?;
     }
     Ok(provider)
 }
@@ -1593,7 +1681,7 @@ impl Services {
             services.ensure_provider_available_for(
                 method,
                 &candidate,
-                &services.effective_settings().providers,
+                &services.effective_settings(),
             )
         })
         .await
@@ -1652,19 +1740,17 @@ pub(crate) fn resolve_delegate_provider_preview(
     crate::agent_session::derived_default_provider(&services.effective_settings())
 }
 
-/// Reject a known provider id that the user explicitly disabled in the
-/// `providers.enabled` settings map (`enabled[id] == false`, for providers
-/// with [`intent_providers::ProviderConfig::can_be_disabled`]) with a
-/// distinct "not enabled" `-32602` (monorepo#3178). Disabled beats installed:
-/// a disabled provider must fail fast at every create/delegate front door
-/// regardless of whether its binary (or npx) would resolve. An absent map or
-/// absent entry means enabled (the settings default).
+/// Reject a known provider id that settings turn off
+/// ([`ProviderEnablement`], PROTOCOL §5.12 "Effective provider enablement")
+/// with a distinct "not enabled" `-32602` (monorepo#3178). Disabled beats
+/// installed: a disabled provider must fail fast at every create/delegate
+/// front door regardless of whether its binary (or npx) would resolve.
 pub(crate) fn ensure_provider_enabled(
     method: &str,
     provider_id: &str,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
+    enablement: ProviderEnablement<'_>,
 ) -> Result<()> {
-    if provider_is_disabled(provider_id, enabled) {
+    if enablement.is_disabled(provider_id) {
         let display = intent_providers::provider_config(provider_id).display_name;
         return Err(Error::InvalidParams(format!(
             "{method}: provider \"{provider_id}\" ({display}) is not enabled — enable it in \
@@ -1674,24 +1760,10 @@ pub(crate) fn ensure_provider_enabled(
     Ok(())
 }
 
-/// The predicate half of [`ensure_provider_enabled`]: a registered provider
-/// with [`intent_providers::ProviderConfig::can_be_disabled`] whose
-/// `providers.enabled[id]` entry is `false`. An absent map or absent entry
-/// means enabled (the settings default); providers that cannot be disabled
-/// and unregistered ids are never disabled.
-pub(crate) fn provider_is_disabled(
-    provider_id: &str,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
-) -> bool {
-    intent_providers::find_provider(intent_providers::base_provider_id(provider_id))
-        .is_some_and(|provider| provider_config_is_disabled(provider, enabled))
-}
-
-fn provider_config_is_disabled(
-    provider: &intent_providers::ProviderConfig,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
-) -> bool {
-    provider.can_be_disabled && enabled.is_some_and(|m| m.get(provider.id) == Some(&false))
+/// The predicate half of [`ensure_provider_enabled`]; see
+/// [`ProviderEnablement::is_disabled`].
+pub(crate) fn provider_is_disabled(provider_id: &str, enablement: ProviderEnablement<'_>) -> bool {
+    enablement.is_disabled(provider_id)
 }
 
 /// Where a turn-start re-home lands (intent-hq/intent#5737): the target
@@ -1725,7 +1797,7 @@ pub(crate) fn resolve_disabled_provider_rehome(
 ) -> Option<DisabledProviderRehome> {
     let provider = crate::agent_session::derived_default_provider(settings)?;
     services
-        .ensure_provider_available_for(method, &provider, &settings.providers)
+        .ensure_provider_available_for(method, &provider, settings)
         .ok()?;
     // Create-seam parity: a settings-chain model that provably belongs to
     // another provider is dropped to the CLI default, never an error the
@@ -1768,9 +1840,9 @@ pub(crate) fn resolve_disabled_provider_rehome(
 pub(crate) fn ensure_provider_available(
     method: &str,
     provider_id: &str,
-    providers: &intent_core::settings_file::ProvidersSettings,
+    settings: &intent_core::settings_file::SettingsFile,
 ) -> Result<()> {
-    ensure_provider_available_checked(method, provider_id, providers, true)
+    ensure_provider_available_checked(method, provider_id, settings, true)
 }
 
 /// [`ensure_provider_available`] with the bare auth-verdict gate optional:
@@ -1780,10 +1852,11 @@ pub(crate) fn ensure_provider_available(
 pub(crate) fn ensure_provider_available_checked(
     method: &str,
     provider_id: &str,
-    providers: &intent_core::settings_file::ProvidersSettings,
+    settings: &intent_core::settings_file::SettingsFile,
     check_bare_verdict: bool,
 ) -> Result<()> {
-    ensure_provider_enabled(method, provider_id, providers.enabled.as_ref())?;
+    ensure_provider_enabled(method, provider_id, ProviderEnablement::of(settings))?;
+    let providers = &settings.providers;
     if check_bare_verdict {
         ensure_provider_authenticated(
             method,
@@ -3688,6 +3761,12 @@ pub(crate) fn is_interrupt_priority(priority: Option<&str>) -> bool {
     priority == Some("interrupt")
 }
 
+/// Whether a wire `priority` requests steer delivery (PROTOCOL §5.5,
+/// "Steering a running turn"): add the message to the running turn.
+pub(crate) fn is_steer_priority(priority: Option<&str>) -> bool {
+    priority == Some("steer")
+}
+
 /// A2A sender-attribution header (intent-hq/intent#3721, monorepo#1015): prepends
 /// [`crate::harness::Harness::a2a_sender_note`] (+ blank line) to an
 /// agent-origin send's content when `message_metadata` is an object carrying
@@ -3775,6 +3854,19 @@ fn is_placement_refusal(error: &Error) -> bool {
 /// The sentence a sub-agent's inherited-placement failure ends with: why
 /// it went to `node_name` and, where this backend runs agents, how to run
 /// it here instead.
+/// Where an open sub-agent tries first ([`Services::parent_place`]).
+enum ParentPlace {
+    /// No parent place applies: the ordered list decides.
+    None,
+    /// The backend, where its local parent runs.
+    Here,
+    /// The parent's machine or sandbox, if admission there passes.
+    Machine {
+        placement: intent_core::placement::AgentPlacement,
+        node_name: String,
+    },
+}
+
 fn inherited_placement_hint(node_name: &str, backend_runs_agents: bool) -> String {
     if !backend_runs_agents {
         return format!("The sub-agent defaults to \"{node_name}\" because its parent runs there.");
@@ -5115,6 +5207,9 @@ impl Services {
         lite.waiting_for_agent_ids = waiting_for_agent_ids;
         lite.turn_in_flight = turn_in_flight;
         lite.last_stream_activity_at = last_stream_activity_at;
+        // Agent steer overlay (PROTOCOL §5.5): set at the provider handshake,
+        // cleared when the provider process stops.
+        lite.steerable = self.agent_steer().steerable(&lite.id);
         // Context-occupancy overlay (intent-hq/intent#3797): the latest ACP
         // `usage_update` `used`/`size` for this agent, from the in-memory
         // registry (O(1) map lookup, never persisted). Omitted when no live
@@ -6350,7 +6445,7 @@ impl Services {
             ensure_provider_enabled(
                 method,
                 p,
-                self.effective_settings().providers.enabled.as_ref(),
+                ProviderEnablement::of(&self.effective_settings()),
             )?;
             // A profile is gated on its own saved settings' verdict, never
             // the base provider's Default verdict.
@@ -6594,73 +6689,114 @@ impl Services {
         if on_backend {
             self.refuse_in_orchestrator_mode("placement target \"local\"")?;
         }
-        let unplaced = requested.is_none();
-        let (placement, inherited_from) = match requested {
-            Some(_) if on_backend => (None, None),
-            Some(placement) => (Some(placement), None),
-            None => match self
-                .inherited_placement(plan.parent_agent_id.as_ref())
+        // An open placement (none, or only os / arch / target "remote") is
+        // matched against the parent's place first, then the ordered list in
+        // the strategy's order (nodes.md "Ordered machine list"); an explicit
+        // one is honored as given.
+        let open = requested
+            .as_ref()
+            .is_none_or(intent_core::placement::AgentPlacement::is_open);
+        let mut runs_here = on_backend;
+        let mut first_refusal: Option<Error> = None;
+        let mut admitted = None;
+        if open && !on_backend {
+            match self
+                .parent_place(
+                    plan.parent_agent_id.as_ref(),
+                    requested.as_ref(),
+                    &plan.provider,
+                )
                 .await?
             {
-                Some((placement, node_name)) => (Some(placement), Some(node_name)),
-                None => (None, None),
-            },
-        };
-        let walked = if unplaced
-            && placement.is_none()
-            && !(self.may_run_agents_locally()
-                && Self::created_by_local_parent(plan.parent_agent_id.as_ref()))
-        {
-            self.walk_machine_order(&plan.provider, |placement| {
-                let workspace_id = &workspace_id;
-                let provider = plan.provider.clone();
-                let model = plan.model.clone();
-                async move {
-                    self.admit_remote_agent(
-                        workspace_id,
-                        &provider,
-                        model.as_deref(),
+                ParentPlace::Here => runs_here = true,
+                ParentPlace::Machine {
+                    placement,
+                    node_name,
+                } => match self
+                    .admit_remote_agent(
+                        &workspace_id,
+                        &plan.provider,
+                        plan.model.as_deref(),
                         &placement,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(placed) => admitted = Some(placed),
+                    Err(error) if is_placement_refusal(&error) => {
+                        first_refusal = Some(error.with_hint(&inherited_placement_hint(
+                            &node_name,
+                            self.may_run_agents_locally(),
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                },
+                ParentPlace::None => {}
+            }
+        }
+        if !runs_here && admitted.is_none() {
+            let walks = requested
+                .as_ref()
+                .is_none_or(|placement| placement.is_open() && placement.target.is_none());
+            if walks {
+                let constraints = requested.clone().unwrap_or_default();
+                let walked = self
+                    .walk_machine_order(&plan.provider, &constraints, |placement| {
+                        let workspace_id = &workspace_id;
+                        let provider = plan.provider.clone();
+                        let model = plan.model.clone();
+                        async move {
+                            self.admit_remote_agent(
+                                workspace_id,
+                                &provider,
+                                model.as_deref(),
+                                &placement,
+                                false,
+                            )
+                            .await
+                        }
+                    })
+                    .await;
+                match walked {
+                    Ok(Some(placed)) => admitted = Some(placed),
+                    // "This computer" passed, or was passed over only for a
+                    // disabled provider with nothing refusing: the parent's
+                    // machine's refusal wins over that local failure.
+                    Ok(None) => match first_refusal.take() {
+                        Some(refusal) if self.local_provider_disabled(&plan.provider) => {
+                            return Err(refusal)
+                        }
+                        _ => runs_here = true,
+                    },
+                    Err(error) => return Err(first_refusal.unwrap_or(error)),
+                }
+            } else if let Some(placement) = &requested {
+                match self
+                    .admit_remote_agent(
+                        &workspace_id,
+                        &plan.provider,
+                        plan.model.as_deref(),
+                        placement,
                         false,
                     )
                     .await
-                }
-            })
-            .await?
-        } else {
-            None
-        };
-        let admitted = match (walked, placement) {
-            (Some(walked), _) => Some(Ok(walked)),
-            (None, Some(placement)) => Some(
-                self.admit_remote_agent(
-                    &workspace_id,
-                    &plan.provider,
-                    plan.model.as_deref(),
-                    &placement,
-                    inherited_from.is_some(),
-                )
-                .await,
-            ),
-            (None, None) => None,
-        };
-        if let Some(admitted) = admitted {
-            let mut view = match (admitted, inherited_from) {
-                (Ok((view, picked)), _) => {
-                    if let Some(picked) = picked {
-                        plan.provider.clone_from(&picked.provider_ref);
-                        plan.auto_selected = Some(picked);
+                {
+                    Ok(placed) => admitted = Some(placed),
+                    Err(error) => {
+                        return Err(match first_refusal {
+                            Some(refusal) if is_placement_refusal(&error) => refusal,
+                            _ => error,
+                        })
                     }
-                    view
                 }
-                (Err(error), Some(node_name)) => {
-                    return Err(error.with_hint(&inherited_placement_hint(
-                        &node_name,
-                        self.may_run_agents_locally(),
-                    )))
-                }
-                (Err(error), None) => return Err(error),
-            };
+            }
+        }
+        if let Some((view, picked)) = admitted {
+            let mut view = view;
+            if let Some(picked) = picked {
+                plan.provider.clone_from(&picked.provider_ref);
+                plan.auto_selected = Some(picked);
+            }
             if let Some((parent, parent_view)) =
                 self.remote_parent(plan.parent_agent_id.as_ref()).await?
             {
@@ -6673,7 +6809,7 @@ impl Services {
             self.ensure_fits_planned_prompt("agent.create", &plan)
                 .await?;
         }
-        if on_backend {
+        if runs_here {
             plan.backend_parent_work = self
                 .backend_parent_work(&workspace_id, plan.parent_agent_id.as_ref())
                 .await;
@@ -6731,6 +6867,75 @@ impl Services {
         }))
     }
 
+    /// Where an open sub-agent should try first: its parent's own place,
+    /// when the caller is that parent and the place can satisfy the
+    /// constraints (nodes.md "Ordered machine list", precedence 2.1). A
+    /// remote parent's machine is only a candidate: admission there decides.
+    /// A failed read of the parent's session is an error, never a silent
+    /// fallback.
+    async fn parent_place(
+        &self,
+        parent: Option<&AgentId>,
+        requested: Option<&intent_core::placement::AgentPlacement>,
+        provider: &str,
+    ) -> Result<ParentPlace> {
+        use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
+        if !Self::created_by_local_parent(parent) {
+            return Ok(ParentPlace::None);
+        }
+        let constraints = requested.cloned().unwrap_or_default();
+        if let Some((_, view)) = self.remote_parent(parent).await? {
+            if view.is_cloud() {
+                // A cloud parent's sandbox has no known platform: only an
+                // unconstrained sub-agent shares it.
+                if requested.is_some() {
+                    return Ok(ParentPlace::None);
+                }
+                return Ok(ParentPlace::Machine {
+                    placement: AgentPlacement {
+                        target: Some(PlacementTarget::E2b),
+                        ..Default::default()
+                    },
+                    node_name: view.node_name,
+                });
+            }
+            return Ok(ParentPlace::Machine {
+                placement: AgentPlacement {
+                    target: Some(PlacementTarget::Remote),
+                    node_id: Some(view.node_id),
+                    os: constraints.os,
+                    arch: constraints.arch,
+                    ..Default::default()
+                },
+                node_name: view.node_name,
+            });
+        }
+        let host_matches = AgentPlatform::host()
+            .map_or(!constraints.constrains_platform(), |host| {
+                constraints.matches_platform(host)
+            });
+        if self.may_run_agents_locally()
+            && constraints.target != Some(PlacementTarget::Remote)
+            && host_matches
+            && !self.local_provider_disabled(provider)
+        {
+            return Ok(ParentPlace::Here);
+        }
+        Ok(ParentPlace::None)
+    }
+
+    /// Whether `provider` (a base id or profile reference) is switched off
+    /// in this backend's own `providers.enabled`.
+    fn local_provider_disabled(&self, provider: &str) -> bool {
+        let base = crate::provider_profiles::parse_profile_ref(provider)
+            .map_or(provider, |(base, _)| base);
+        let settings = self.effective_settings();
+        provider_is_disabled(
+            base,
+            crate::provider_enablement::ProviderEnablement::of(&settings),
+        )
+    }
+
     /// Whether the caller is `parent` itself, an agent running on this
     /// backend: its unplaced sub-agents stay here too, so reordering the
     /// machine list never splits a local agent tree across machines (a
@@ -6758,6 +6963,7 @@ impl Services {
     pub(crate) async fn walk_machine_order<F, Fut, T>(
         &self,
         provider: &str,
+        constraints: &intent_core::placement::AgentPlacement,
         admit: F,
     ) -> Result<Option<T>>
     where
@@ -6765,17 +6971,20 @@ impl Services {
         Fut: std::future::Future<Output = Result<T>>,
     {
         use intent_core::machine_order::MachineOrderKey;
-        use intent_core::placement::{AgentPlacement, PlacementTarget};
+        use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
         let order = self.ports.remote_launch().machine_order(self).await?;
-        let base = crate::provider_profiles::parse_profile_ref(provider)
-            .map_or(provider, |(base, _)| base);
         let mut first_refusal = None;
         let mut local_disabled = false;
+        let constrained = constraints.constrains_platform();
         for key in order {
             let placement = match key {
                 MachineOrderKey::Local => {
-                    let settings = self.effective_settings();
-                    if provider_is_disabled(base, settings.providers.enabled.as_ref()) {
+                    let host_matches = AgentPlatform::host()
+                        .map_or(!constrained, |host| constraints.matches_platform(host));
+                    if !host_matches {
+                        continue;
+                    }
+                    if self.local_provider_disabled(provider) {
                         local_disabled = true;
                         continue;
                     }
@@ -6784,8 +6993,12 @@ impl Services {
                 MachineOrderKey::Machine { node_id } => AgentPlacement {
                     target: Some(PlacementTarget::Remote),
                     node_id: Some(node_id),
+                    os: constraints.os,
+                    arch: constraints.arch,
                     ..Default::default()
                 },
+                // A sandbox reports its platform only once it starts.
+                MachineOrderKey::Cloud { .. } if constrained => continue,
                 MachineOrderKey::Cloud { cloud_machine_id } => AgentPlacement {
                     target: Some(PlacementTarget::Cloud),
                     cloud_machine_id: Some(cloud_machine_id),
@@ -7047,27 +7260,32 @@ impl Services {
             let model = plan.model.clone();
             let provider = plan.provider.clone();
             let walked = self
-                .walk_machine_order(&provider, |placement| {
-                    let model = model.clone();
-                    let provider = &provider;
-                    async move {
-                        let admit = |reference: String, profile_fallback: bool| {
-                            let placement = &placement;
-                            let model = model.as_deref();
-                            async move {
-                                let mut needs = self
-                                    .remote_launch_needs(&reference, model, placement)
-                                    .await?;
-                                needs.profile_fallback = profile_fallback && needs.machine_sign_in;
-                                self.ports
-                                    .remote_launch()
-                                    .admit_new_workspace(self, placement, &needs)
-                                    .await
-                            }
-                        };
-                        self.admit_with_auto_pick(provider, &placement, admit).await
-                    }
-                })
+                .walk_machine_order(
+                    &provider,
+                    &intent_core::placement::AgentPlacement::default(),
+                    |placement| {
+                        let model = model.clone();
+                        let provider = &provider;
+                        async move {
+                            let admit = |reference: String, profile_fallback: bool| {
+                                let placement = &placement;
+                                let model = model.as_deref();
+                                async move {
+                                    let mut needs = self
+                                        .remote_launch_needs(&reference, model, placement)
+                                        .await?;
+                                    needs.profile_fallback =
+                                        profile_fallback && needs.machine_sign_in;
+                                    self.ports
+                                        .remote_launch()
+                                        .admit_new_workspace(self, placement, &needs)
+                                        .await
+                                }
+                            };
+                            self.admit_with_auto_pick(provider, &placement, admit).await
+                        }
+                    },
+                )
                 .await?;
             let Some((view, picked)) = walked else {
                 return Ok(());
@@ -8129,7 +8347,7 @@ impl Services {
                 self.ensure_provider_available_for(
                     "agent.setModel",
                     &pid,
-                    &self.effective_settings().providers,
+                    &self.effective_settings(),
                 )?;
             }
             Some(pid)
@@ -9240,6 +9458,11 @@ impl Services {
             None
         };
         if let Value::Object(map) = &mut out {
+            // Agent steer (PROTOCOL §5.5): the live session's steer support.
+            map.insert(
+                "steerable".to_string(),
+                json!(self.agent_steer().steerable(&session.id)),
+            );
             map.insert(
                 "promptBreakdown".to_string(),
                 intent_core::prompt_breakdown::prompt_breakdown_wire(
@@ -14839,7 +15062,7 @@ impl Services {
                         services.ensure_provider_available_for(
                             "agent.delegate",
                             provider_param,
-                            &services.effective_settings().providers,
+                            &services.effective_settings(),
                         )?;
                     }
                     Some(provider_param.to_string())
@@ -15302,7 +15525,7 @@ impl Services {
                 self.ensure_provider_available_for(
                     "agent.delegate",
                     provider_param,
-                    &self.effective_settings().providers,
+                    &self.effective_settings(),
                 )?;
             }
         }
@@ -16908,14 +17131,17 @@ impl Services {
     }
 
     /// The snapshot's `prs` field: the workspace's tracked open PRs grouped
-    /// by state (see [`AgentSnapshotPrs`]), read from persisted columns only
+    /// by state (see [`AgentSnapshotPrs`]), read from persisted state only
     /// — the workspace row's `pull_requests` under its
-    /// `repository_owner`/`repository_name`, plus each registered git root's
+    /// `repository_owner`/`repository_name`, each registered git root's
     /// `pull_requests` under its `repo_owner`/`repo_name` (a pool whose repo
-    /// identity is missing or blank is skipped: no label can be formed). No
-    /// forge calls and
-    /// no per-PR statements (RPC cost contract); best-effort — a store
-    /// failure reads as `None` so a snapshot build never fails on it.
+    /// identity is missing or blank is skipped: no label can be formed), and
+    /// the workspace's ACTIVE PR monitors' last checklists (one indexed
+    /// statement) — plus local refs of the worktree, registered roots and
+    /// their submodules for the unpushed-commit hint. No forge calls, no fetch and no per-PR
+    /// statements (RPC cost contract); best-effort — a store failure skips
+    /// that source and an unreadable checkout gives no hint, so a snapshot
+    /// build never fails on it.
     async fn tracked_open_prs_grouped(
         &self,
         workspace_id: &WorkspaceId,
@@ -16942,6 +17168,32 @@ impl Services {
                 Vec::new()
             }
         };
+        let monitors = match self
+            .store
+            .list_active_pr_monitors_by_workspace(workspace_id)
+            .await
+        {
+            Ok(monitors) => monitors,
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %workspace_id.0,
+                    error = %e,
+                    "pr-monitor lookup failed; snapshot prs skips monitor checklists"
+                );
+                Vec::new()
+            }
+        };
+        let monitors: Vec<MonitoredPr> = monitors
+            .iter()
+            .filter_map(|m| {
+                let snapshot = serde_json::from_str(m.last_snapshot.as_deref()?).ok()?;
+                Some(MonitoredPr {
+                    repo: m.repo(),
+                    number: u64::try_from(m.pr_number).ok()?,
+                    snapshot,
+                })
+            })
+            .collect();
         let mut pools: Vec<(RepoRef, &[PullRequestInfo])> = Vec::new();
         if let Some(ws) = &workspace {
             if let (Some(repo), Some(prs)) = (ws.repo(), ws.pull_requests.as_deref()) {
@@ -16953,7 +17205,27 @@ impl Services {
                 pools.push((repo, prs));
             }
         }
-        grouped_open_prs(pools)
+        let prs = collect_open_prs(pools, &monitors);
+        if prs.is_empty() {
+            return None;
+        }
+        let mut checkouts = LocalCheckouts::new(workspace.as_ref(), &roots);
+        if checkouts.is_empty() {
+            return render_open_prs(prs, &checkouts);
+        }
+        tokio::task::spawn_blocking(move || {
+            checkouts.add_submodules_for(
+                prs.iter()
+                    .filter(|pr| pr.head_ref.is_some() && pr.head_sha.is_some())
+                    .map(|pr| &pr.repo),
+            );
+            render_open_prs(prs, &checkouts)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "snapshot prs render failed");
+            None
+        })
     }
 
     /// `ws.agent.snapshot()` (MCP-only, PROTOCOL §7.1): the caller's own
@@ -17819,7 +18091,8 @@ impl Services {
     /// `agent.sendToTask`: deliver to the agent assigned to a task note (PROTOCOL §5.5).
     /// `priority: "interrupt"` preempts the assignee's in-flight turn keep-alive
     /// (never killing the child) and delivers immediately when the runtime
-    /// manager is attached; other priorities keep the existing delivery.
+    /// manager is attached; `priority: "steer"` adds the message to the
+    /// running turn; other priorities keep the existing delivery.
     /// The target resolution (`task.assigned_agents.first()`) is mirrored by
     /// the MCP `ws.agent.sendToTask` single-pending guard in
     /// `intent-acp/src/mcp_server/bindings/agent.rs` — if this resolution
@@ -17859,6 +18132,11 @@ impl Services {
             (Some(manager), true) => {
                 manager
                     .interrupt_send_message(agent.clone(), workspace_id, message, None, options)
+                    .await?
+            }
+            (Some(manager), false) if is_steer_priority(priority.as_deref()) => {
+                manager
+                    .steer_send_message(agent.clone(), workspace_id, message, None, options)
                     .await?
             }
             (Some(manager), false) => {
@@ -23266,7 +23544,10 @@ impl Services {
                     .flatten()?
             }
         };
-        if provider_is_disabled(&provider, settings.providers.enabled.as_ref()) {
+        if provider_is_disabled(
+            &provider,
+            crate::provider_enablement::ProviderEnablement::of(&settings),
+        ) {
             let display = intent_providers::provider_config(&provider).display_name;
             return Some(format!(
                 "provider \"{provider}\" ({display}) is not enabled"

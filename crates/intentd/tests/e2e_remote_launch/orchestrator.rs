@@ -152,7 +152,7 @@ async fn an_orchestrator_runs_nothing_itself() {
 
     // No "This computer" row, and it cannot be added.
     let order = ok(&mut rpc_ws, 3, "remoteMachines.order", json!({})).await;
-    assert_eq!(order, json!({ "order": [] }));
+    assert_eq!(order, json!({ "order": [], "strategy": "order" }));
     let stale = rpc(
         &mut rpc_ws,
         4,

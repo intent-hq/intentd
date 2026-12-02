@@ -12,8 +12,9 @@
 //! script; the backend's supervisor does, with a new `spawnId`.
 //!
 //! Processes belong to the link binding that started them: when that link
-//! ends, or its agent is stopped, they are killed, so no script outlives
-//! its link.
+//! ends they are killed, so no script outlives its link. They also end
+//! with their agent's final stop (or its checkout owner's, or its home's),
+//! but not with a plain stop, which ends only the provider.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};

@@ -64,6 +64,14 @@ pub enum Error {
     #[error("{operation} is not available in plain-folder workspaces")]
     PlainFolderUnsupported { operation: &'static str },
 
+    /// `workspace.create { parentWorkspaceId }` named no workspace the
+    /// caller can see (§5.1 "Workspace lineage"): unknown, deleted, the
+    /// Assistant workspace, or a workspace the caller is not a member of.
+    /// Raised before any side effect. Surfaces as `-32602` with
+    /// `error.data = { code: "parent-workspace-not-found", parentWorkspaceId }`.
+    #[error("invalid params: parent workspace {parent_workspace_id} not found")]
+    ParentWorkspaceNotFound { parent_workspace_id: String },
+
     /// `agent.delegate` asked for `isolation: "cow"`: per-agent `CoW`
     /// sandboxes are retired (protocol 16, `methods/nodes.md` "Errors and
     /// retirement gates"). Raised before any side effect. Surfaces as
@@ -93,6 +101,15 @@ pub enum Error {
     #[error("{message}")]
     SecretRequest { code: &'static str, message: String },
 
+    /// `priority: "steer"` reached a busy agent whose live provider session
+    /// cannot take a steer (PROTOCOL §5.5 "Steering a running turn").
+    /// Surfaces as `-32602` with `error.data = { code: "steer-unsupported",
+    /// agentId }`. Nothing was persisted or queued.
+    #[error(
+        "agent {agent_id} cannot be steered: its provider does not support steering a running turn"
+    )]
+    SteerUnsupported { agent_id: String },
+
     /// A conversation goal call (`agent.setGoal`, a `/goal` command) failed
     /// for a documented reason (PROTOCOL §5.5 "Conversation goal").
     /// Surfaces as `-32602` with the exact contract message and
@@ -108,6 +125,13 @@ pub enum Error {
     /// An unexpected internal failure (I/O, persistence, serialization).
     #[error("internal error: {0}")]
     Internal(String),
+
+    /// The daemon is shutting down, so the operation was refused or cut off.
+    /// Nothing about the request was wrong: the same call can succeed after
+    /// the daemon restarts. Renders like `Internal` and surfaces as `-32603`;
+    /// daemon-owned runs (hooks) see it through [`crate::shutdown`].
+    #[error("internal error: daemon shutting down")]
+    ShuttingDown,
 
     /// A conditional write lost an optimistic-concurrency check: the entity's
     /// current `rev` did not match the supplied `expectedVersion`. Carries the
@@ -850,10 +874,12 @@ impl Error {
             | Error::WorkspaceRetired { .. }
             | Error::RetireUnsupported { .. }
             | Error::PlainFolderUnsupported { .. }
+            | Error::ParentWorkspaceNotFound { .. }
             | Error::IsolationRemoved
             | Error::PlainFolderInvalidParams(_)
             | Error::PlainFolderPathRejected(_)
             | Error::SecretRequest { .. }
+            | Error::SteerUnsupported { .. }
             | Error::RepoNameTaken(_)
             | Error::ConversationGoal(_)
             | Error::InvalidInput(_)
@@ -876,6 +902,7 @@ impl Error {
                 | CloneErrorCategory::Other => -32603,
             },
             Error::Internal(_)
+            | Error::ShuttingDown
             | Error::BaseRefreshFailed(_)
             | Error::GitAuthorization(_)
             | Error::VoiceNotConfigured { .. }

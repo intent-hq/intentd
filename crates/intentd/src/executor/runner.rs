@@ -440,6 +440,16 @@ impl State {
             .unwrap_or_else(|| agent_id.clone())
     }
 
+    /// Every agent that has worked in `owner`'s checkout, running or not:
+    /// a stopped one's script runs may still run there.
+    fn sharers(&self, owner: &AgentId) -> Vec<AgentId> {
+        self.shares
+            .iter()
+            .filter(|(_, of)| *of == owner)
+            .map(|(agent_id, _)| agent_id.clone())
+            .collect()
+    }
+
     /// The agents that work in `owner`'s checkout and are running or
     /// exiting.
     fn live_sharers(&self, owner: &AgentId) -> Vec<AgentId> {
@@ -599,6 +609,16 @@ async fn unsent_submodules(settled: &mut Settled, cwd: &Path) {
     }
 }
 
+/// What a launch set up of an agent's `forge`.
+#[derive(Debug, Default)]
+struct ForgeSetup {
+    /// In a home checkout: whether its branch was set up, and if so
+    /// whether the checkout is on it; `None` when it could not be.
+    home_branch: Option<bool>,
+    /// The submodules with an `origin` (set now, or kept).
+    modules: Vec<String>,
+}
+
 struct Agent {
     id: AgentId,
     workspace_id: WorkspaceId,
@@ -665,6 +685,12 @@ struct Agent {
     /// The submodules it also fetches through the backend, with
     /// [`Self::forge_fetch`] only.
     forge_fetch_modules: Vec<intent_core::node_link::ForgeFetchModule>,
+    /// The submodules whose GitHub `origin` it gets, with [`Self::forge`]
+    /// only.
+    forge_modules: Vec<intent_core::node_link::ForgeFetchModule>,
+    /// What its launch set up of [`Self::forge`], for its first turn's
+    /// notice.
+    forge_setup: Mutex<ForgeSetup>,
     /// The backend's commit identity for the workspace, set as the
     /// provider's `GIT_AUTHOR_*` / `GIT_COMMITTER_*`.
     git_identity: Option<intent_core::node_link::GitIdentity>,
@@ -1597,6 +1623,7 @@ impl Runner {
         resolved: Result<ProviderLaunch, String>,
     ) -> Option<JournalEntry> {
         let forge_fetch_modules_valid = command.forge_fetch_modules_valid();
+        let forge_modules_valid = command.forge_modules_valid();
         let LaunchCommand {
             agent_id,
             workspace_id,
@@ -1613,6 +1640,7 @@ impl Runner {
             compact_tool_descriptions,
             checkout_of,
             forge,
+            forge_modules,
             forge_fetch,
             forge_fetch_modules,
             git_identity,
@@ -1675,8 +1703,10 @@ impl Runner {
             }
         };
         let shares = checkout_of.is_some() || home.is_some();
+        // A top-level agent in the home checkout pushes too (nodeProtocol
+        // 23); an agent in another agent's checkout never does.
         if let Some(forge) = &forge {
-            if shares || is_sub_agent || !forge.is_valid() {
+            if checkout_of.is_some() || is_sub_agent || !forge.is_valid() {
                 drop(state);
                 return Some(exited(format!(
                     "{}: the launch's forge branch or remote is not usable",
@@ -1694,6 +1724,16 @@ impl Runner {
                 )));
             }
         }
+        // Submodule origins are a convenience: entries that are not usable,
+        // or that come without `forge`, are dropped, never fail the launch.
+        let forge_modules = if forge.is_some() && forge_modules_valid {
+            forge_modules
+        } else {
+            if !forge_modules.is_empty() {
+                tracing::warn!(agent = %agent_id, "node: the launch's submodule origins are not usable; ignored");
+            }
+            Vec::new()
+        };
         if !forge_fetch_modules_valid {
             drop(state);
             return Some(exited(format!(
@@ -1797,9 +1837,11 @@ impl Runner {
                 Some(self.inner.head.forge().clone()),
             )),
             forge_lease: Mutex::new(None),
+            forge_setup: Mutex::new(ForgeSetup::default()),
             forge,
             forge_fetch,
             forge_fetch_modules,
+            forge_modules,
             git_identity,
             npx_launch_dir: Mutex::new(None),
             default_account: profile.is_none().then(|| {
@@ -2009,17 +2051,40 @@ impl Runner {
             }
         };
         // A top-level agent's own checkout gets its forge branch and
-        // `origin`, or loses them on a launch without (nodeProtocol 15).
+        // `origin`, or loses them on a launch without (nodeProtocol 15); a
+        // home checkout gets the home's branch and `origin` for a top-level
+        // agent with `forge` and keeps them otherwise (nodeProtocol 23).
         // A sub-agent that fetches through the backend gets an `origin`
         // when its checkout has none (nodeProtocol 17).
         let prepared = match prepared {
             Some(Ok(ready)) => {
                 let configured = async {
-                    if agent.checkout_of.is_none() && agent.home.is_none() {
-                        self.inner
-                            .checkouts
-                            .forge(&agent.id, &ready.worktree, agent.forge.as_ref())
-                            .await?;
+                    let mut setup = ForgeSetup::default();
+                    match (&agent.home, &agent.forge) {
+                        // The home checkout is shared: another agent's git
+                        // may hold it busy, which must not fail this launch.
+                        (Some(home), Some(forge)) => {
+                            match self
+                                .inner
+                                .checkouts
+                                .forge_home(home, &ready.worktree, forge)
+                                .await
+                            {
+                                Ok(on_branch) => setup.home_branch = Some(on_branch),
+                                Err(error) => {
+                                    tracing::warn!(agent = %agent.id, %error, "node: no branch or origin for the home checkout");
+                                }
+                            }
+                        }
+                        (Some(_), None) => {}
+                        (None, forge) => {
+                            if agent.checkout_of.is_none() {
+                                self.inner
+                                    .checkouts
+                                    .forge(&agent.id, &ready.worktree, forge.as_ref())
+                                    .await?;
+                            }
+                        }
                     }
                     if let Some(fetch) = &agent.forge_fetch {
                         self.inner
@@ -2029,16 +2094,21 @@ impl Runner {
                     }
                     // A submodule's `origin` is a convenience: a failure
                     // there leaves only that submodule without one.
-                    for module in &agent.forge_fetch_modules {
-                        if let Err(error) = self
+                    for module in agent.forge_fetch_modules.iter().chain(&agent.forge_modules) {
+                        match self
                             .inner
                             .checkouts
                             .forge_module_origin(&ready.worktree, &agent.repo_key, module)
                             .await
                         {
-                            tracing::warn!(agent = %agent.id, path = %module.path, %error, "node: no origin for the submodule");
+                            Ok(true) => setup.modules.push(module.path.clone()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(agent = %agent.id, path = %module.path, %error, "node: no origin for the submodule");
+                            }
                         }
                     }
+                    *lock(&agent.forge_setup) = setup;
                     Ok::<(), anyhow::Error>(())
                 };
                 Some(configured.await.map(|()| ready))
@@ -2218,20 +2288,66 @@ impl Runner {
 
     /// What a remote agent's first turn says about GitHub (nodeProtocol
     /// 15): a top-level agent with `forge` learns its branch and how to
-    /// push; a sub-agent with the backend's token is told to read only.
+    /// push (in a home checkout, the home's branch: nodeProtocol 23); a
+    /// sub-agent with the backend's token is told to read only.
     fn forge_notice(&self, agent: &Agent) -> Option<String> {
         if let Some(forge) = &agent.forge {
-            let local = intent_core::node_link::forge_agent_branch(&agent.id);
             let branch = &forge.branch;
+            let url = &forge.remote_url;
+            let setup = lock(&agent.forge_setup);
+            let checkout = if let Some(home) = &agent.home {
+                let local = intent_core::node_link::forge_home_branch(&home.home_id);
+                let intro =
+                    "Your checkout is the workspace's home checkout, which its other agents share.";
+                match setup.home_branch {
+                    Some(on_branch) => {
+                        let elsewhere = if on_branch {
+                            String::new()
+                        } else {
+                            format!(" The checkout is not on that branch now: `git switch {local}` moves to it.")
+                        };
+                        format!("{intro} Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.{elsewhere} On a branch of your own, push it with `git push -u origin <branch>`.")
+                    }
+                    None => format!("{intro} Intent could not set up its branch and `origin` this time: `git push {url} HEAD:{branch}` updates `{branch}` on GitHub with your credentials."),
+                }
+            } else {
+                let local = intent_core::node_link::forge_agent_branch(&agent.id);
+                format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.")
+            };
+            let modules = if setup.modules.is_empty() {
+                String::new()
+            } else {
+                let paths = setup
+                    .modules
+                    .iter()
+                    .map(|path| format!("`{path}`"))
+                    .collect::<Vec<_>>();
+                format!(
+                    " The submodules {} have an `origin` too, and pushes there use the same credentials.",
+                    paths.join(", ")
+                )
+            };
             return Some(format!(
-                "Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it. Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. To open a pull request, run `gh pr create --head {branch}`.",
-                forge.remote_url
+                "{checkout}{modules} Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. To open a pull request, run `gh pr create --head {branch}`."
             ));
         }
-        let sub_agent =
-            agent.gates.is_sub_agent || agent.checkout_of.is_some() || agent.home.is_some();
-        let token = (sub_agent && self.inner.head.forge().get().is_some()).then(|| {
-            "`GH_TOKEN` is set so that `gh` can read from GitHub. Use it only to read: do not push, and do not create or change anything on GitHub. Your work goes back to your parent agent through Intent.".to_owned()
+        let sub_agent = agent.gates.is_sub_agent || agent.checkout_of.is_some();
+        // A top-level agent in a home without `forge` (no token, or an
+        // older backend) has no parent to hand its work to.
+        let (hand_back, sentence) = if sub_agent || agent.home.is_none() {
+            (
+                "your work goes back to your parent agent through Intent.",
+                "Your work goes back to your parent agent through Intent.",
+            )
+        } else {
+            (
+                "the workspace's commits reach GitHub when someone pushes them from Intent.",
+                "The workspace's commits reach GitHub when someone pushes them from Intent.",
+            )
+        };
+        let reads_only = sub_agent || agent.home.is_some();
+        let token = (reads_only && self.inner.head.forge().get().is_some()).then(|| {
+            format!("`GH_TOKEN` is set so that `gh` can read from GitHub. Use it only to read: do not push, and do not create or change anything on GitHub. {sentence}")
         });
         let fetch = (agent.forge_fetch.is_some() && self.inner.forge_git.is_some()).then(|| {
             let modules = agent
@@ -2244,7 +2360,7 @@ impl Runner {
             } else {
                 format!(", also inside the submodules {}", modules.join(", "))
             };
-            format!("`git fetch origin` gets the current branches from GitHub through Intent{inside}. `git push` to GitHub is refused: your work goes back to your parent agent through Intent.")
+            format!("`git fetch origin` gets the current branches from GitHub through Intent{inside}. `git push` to GitHub is refused: {hand_back}")
         });
         [token, fetch]
             .into_iter()
@@ -3381,15 +3497,20 @@ impl Runner {
     }
 
     /// Stop every agent working in `owner`'s checkout, their script runs
-    /// first, and wait until each one's exit is journaled. `false` when one
-    /// could not be confirmed stopped.
+    /// first (a stopped sharer's too), and wait until each one's exit is
+    /// journaled. `false` when one could not be confirmed stopped.
     async fn stop_sharers(&self, owner: &AgentId) -> bool {
-        let sharers = lock(&self.inner.state).live_sharers(owner);
+        let (sharers, live) = {
+            let state = lock(&self.inner.state);
+            (state.sharers(owner), state.live_sharers(owner))
+        };
         let mut stopped = true;
-        for sharer in sharers {
-            if !self.inner.scripts.stop_agent(&sharer).await {
+        for sharer in &sharers {
+            if !self.inner.scripts.stop_agent(sharer).await {
                 stopped = false;
             }
+        }
+        for sharer in live {
             stopped &= self.stop(&sharer).wait().await.is_some();
         }
         stopped
@@ -3666,12 +3787,12 @@ impl Runner {
     /// killed, its shared slot freed and its exit record journaled;
     /// `not-running` when no such agent runs, once any exit record still
     /// being written for it is journaled. Repeating a stop is harmless.
+    ///
+    /// The agent's script runs keep going, as a local agent's do when its
+    /// process is reaped (intent-hq/intent#10384): a plain stop is the
+    /// backend's idle reap or an eviction, and a run's exit wakes the agent
+    /// again. A final stop, a sharer stop and shutdown end them first.
     pub(super) fn stop(&self, agent_id: &AgentId) -> StopWait {
-        // The agent's scripts stop with it.
-        let scripts = self.inner.scripts.clone();
-        let agent = agent_id.clone();
-        // caller-binding: allow — node-local script teardown for a stopped agent
-        tokio::spawn(async move { scripts.stop_agent(&agent).await });
         let state = lock(&self.inner.state);
         if let Some(agent) = state.agents.get(agent_id).cloned() {
             drop(state);

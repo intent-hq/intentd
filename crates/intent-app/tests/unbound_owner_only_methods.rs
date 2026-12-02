@@ -5,7 +5,8 @@
 //! [`intent_app::compose`]; intent-transport must not depend on a feature crate.
 //!
 //! Every owner-only **router** method — `ROUTER_METHODS \ COLLABORATOR_METHODS`,
-//! the service-layer half of [`COLLABORATOR_REFUSED_METHODS`] — dispatched
+//! the service-layer half of the `guest=refused` rows in intent-transport's
+//! `tests/goldens/method_access.txt` — dispatched
 //! through the real router into a real `Services` with **no caller bound**
 //! must answer `-32003 Forbidden` from the capability gate — never a
 //! successful early return ahead of a gate (the `agent.respondPermission`
@@ -21,9 +22,10 @@
 //! The table below is params-only: it supplies the minimal *valid* arguments
 //! so each arm gets past `-32602` parsing and reaches the service method
 //! (the fixture workspace exists, so a lookup ordered before the gate still
-//! ends at the gate). It is derived from the catalog, so a new owner-only
-//! router method fails here until it is given a row — and then fails again
-//! until its service method is gated or it is named in
+//! ends at the gate). The swept methods come from the catalog; one without a
+//! row is called with `{}`, so a new owner-only router method needs a row only
+//! when `{}` does not reach its gate (the sweep then reports `-32602`). It
+//! fails until its service method is gated or it is named in
 //! [`UNGATED_AT_SERVICE_LAYER`] on purpose.
 //!
 //! The remaining refused methods — the connection-task fast paths (`host.*`,
@@ -449,6 +451,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         ("remoteMachines.refresh", json!({ "machineId": "m-1" })),
         ("remoteMachines.remove", json!({ "machineId": "m-1" })),
         ("remoteMachines.setOrder", json!({ "order": [] })),
+        (
+            "remoteMachines.setStrategy",
+            json!({ "strategy": "leastBusy" }),
+        ),
         ("repo.list", json!({})),
         ("repo.remove", json!({ "path": dir })),
         (
@@ -724,28 +730,22 @@ async fn every_owner_only_router_method_is_forbidden_unbound() {
     let table: BTreeMap<&str, Value> = minimal_params(&f).into_iter().collect();
     let universe = owner_only_router_methods();
 
-    // The table and the derived universe must match exactly, so a new
-    // owner-only router method cannot escape the sweep.
-    let missing: Vec<&str> = universe
-        .iter()
-        .copied()
-        .filter(|m| !table.contains_key(m))
-        .collect();
     let stale: Vec<&str> = table
         .keys()
         .copied()
         .filter(|m| !universe.contains(m))
         .collect();
     assert!(
-        missing.is_empty() && stale.is_empty(),
-        "owner-only router table drift — add a minimal-params row for each new \
-         method (missing: {missing:?}); drop rows for methods no longer owner-only \
-         or no longer routed (stale: {stale:?})"
+        stale.is_empty(),
+        "drop minimal-params rows for methods no longer owner-only or no longer \
+         routed: {stale:?}"
     );
 
+    let empty = json!({});
     let mut ungated: Vec<(String, String)> = Vec::new();
     for method in &universe {
-        let outcome = dispatch_unbound(&f.services, method, &table[method]).await;
+        let params = table.get(method).unwrap_or(&empty);
+        let outcome = dispatch_unbound(&f.services, method, params).await;
         if outcome != "-32003" {
             ungated.push(((*method).to_string(), outcome));
         }
@@ -783,6 +783,17 @@ async fn every_owner_only_router_method_is_forbidden_unbound() {
         );
         for (m, o) in &ungated {
             let _ = writeln!(msg, "    (\"{m}\", \"{o}\"),");
+        }
+        let rowless: Vec<&str> = ungated
+            .iter()
+            .filter(|(m, o)| o == "-32602" && !table.contains_key(m.as_str()))
+            .map(|(m, _)| m.as_str())
+            .collect();
+        if !rowless.is_empty() {
+            let _ = writeln!(
+                msg,
+                "Called with `{{}}` for want of a row, add a minimal_params row for: {rowless:?}"
+            );
         }
         panic!("{msg}");
     }

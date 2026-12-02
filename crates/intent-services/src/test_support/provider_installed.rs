@@ -114,6 +114,13 @@ mod tests {
     use super::*;
     use intent_core::settings_file::ProvidersSettings;
 
+    fn settings_of(providers: &ProvidersSettings) -> intent_core::settings_file::SettingsFile {
+        intent_core::settings_file::SettingsFile {
+            providers: providers.clone(),
+            ..Default::default()
+        }
+    }
+
     fn marked(bases: &[&str]) -> ProvidersSettings {
         let mut providers = ProvidersSettings::default();
         mark(&mut providers.paths, bases);
@@ -154,8 +161,12 @@ mod tests {
     fn a_marked_provider_counts_as_installed() {
         let providers = marked(&["codex", "claude-code"]);
         for id in ["codex", "codex@work", "claude-code"] {
-            crate::agent_ops::ensure_provider_available("agent.create", id, &providers)
-                .unwrap_or_else(|e| panic!("{id} marked installed: {e}"));
+            crate::agent_ops::ensure_provider_available(
+                "agent.create",
+                id,
+                &settings_of(&providers),
+            )
+            .unwrap_or_else(|e| panic!("{id} marked installed: {e}"));
         }
     }
 
@@ -163,8 +174,12 @@ mod tests {
     fn the_disabled_gate_still_applies() {
         let mut providers = marked(&["codex"]);
         providers.enabled = Some(BTreeMap::from([("codex".to_string(), false)]));
-        let err = crate::agent_ops::ensure_provider_available("agent.create", "codex", &providers)
-            .expect_err("disabled provider rejected");
+        let err = crate::agent_ops::ensure_provider_available(
+            "agent.create",
+            "codex",
+            &settings_of(&providers),
+        )
+        .expect_err("disabled provider rejected");
         assert!(err.to_string().contains("not enabled"), "{err}");
     }
 
@@ -177,8 +192,12 @@ mod tests {
         providers
             .paths
             .insert("cortex".to_string(), MARKER.to_string());
-        let err = crate::agent_ops::ensure_provider_available("agent.create", "cortex", &providers)
-            .expect_err("gated provider rejected");
+        let err = crate::agent_ops::ensure_provider_available(
+            "agent.create",
+            "cortex",
+            &settings_of(&providers),
+        )
+        .expect_err("gated provider rejected");
         assert!(err.to_string().contains("INTENTD_ENABLE_CORTEX"), "{err}");
     }
 
@@ -190,8 +209,11 @@ mod tests {
         let real =
             intent_providers::provider_availability_for("codex", &|_| None).expect("registered");
         assert!(real.gated_off.is_none() && !real.has_npx_fallback);
-        let result =
-            crate::agent_ops::ensure_provider_available("agent.create", "codex", &providers);
+        let result = crate::agent_ops::ensure_provider_available(
+            "agent.create",
+            "codex",
+            &settings_of(&providers),
+        );
         assert_eq!(result.is_ok(), real.installed, "{result:?}");
     }
 }

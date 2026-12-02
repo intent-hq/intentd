@@ -278,7 +278,7 @@ async fn read_conversation(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<
 }
 
 /// Read an already-resolved target; each namespace validates its own scope first.
-pub(super) async fn read_conversation_for_agent(
+pub(crate) async fn read_conversation_for_agent(
     api: &Arc<dyn WorkspaceApi>,
     workspace: &Workspace,
     agent: &AgentLite,
@@ -830,6 +830,7 @@ mod tests {
             waiting_on_pr_monitors: vec![],
             waiting_on_script_monitors: vec![],
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
             stats: None,

@@ -2,6 +2,95 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.341] - 2026-12-02
+
+### 🚀 Features
+
+- *(agents)* Tell a child workspace's agent about its parent on the first turn ([#4004](https://github.com/intent-hq/intentd/pull/4004))
+- *(request-scope)* Request-safe discussion rename, react and delete ([#4009](https://github.com/intent-hq/intentd/pull/4009))
+- *(lineage)* Let agents read lineage siblings ([#4010](https://github.com/intent-hq/intentd/pull/4010))
+
+### 🐛 Bug Fixes
+
+- Fence workspace member removal against in-flight instructions ([#4008](https://github.com/intent-hq/intentd/pull/4008))
+
+
+## [0.11.340] - 2026-12-02
+
+### 🐛 Bug Fixes
+
+- *(hooks)* Keep a hook scheduled when its run hits daemon shutdown ([#4000](https://github.com/intent-hq/intentd/pull/4000))
+
+### 🧪 Testing
+
+- *(transport)* Derive method lists from the catalog ([#4003](https://github.com/intent-hq/intentd/pull/4003))
+- *(e2e)* Start remote test machines with a clean git environment ([#4001](https://github.com/intent-hq/intentd/pull/4001))
+- *(remote-launch)* Cap every step wait below nextest's kill ([#4002](https://github.com/intent-hq/intentd/pull/4002))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(scripts)* Run the frozen help-text goldens first when tools.rs changes ([#4006](https://github.com/intent-hq/intentd/pull/4006))
+
+
+## [0.11.339] - 2026-12-02
+
+### 🚀 Features
+
+- *(request-scope)* Request-safe workspace context, member and invite writes ([#3996](https://github.com/intent-hq/intentd/pull/3996))
+- *(remote)* Let top-level agents in a workspace home push to GitHub ([#3992](https://github.com/intent-hq/intentd/pull/3992))
+- *(agent)* Steer a running turn ([#3985](https://github.com/intent-hq/intentd/pull/3985))
+- *(snapshot)* Name PR block reasons and flag unpushed local commits ([#3997](https://github.com/intent-hq/intentd/pull/3997))
+
+### 📚 Documentation
+
+- *(guide)* Closing a tab from another computer closes it there ([#3993](https://github.com/intent-hq/intentd/pull/3993))
+- Describe the notes tidy-up agent in the app guide ([#3995](https://github.com/intent-hq/intentd/pull/3995))
+- *(guide)* Describe the Home lineage view ([#3998](https://github.com/intent-hq/intentd/pull/3998))
+
+
+## [0.11.338] - 2026-12-02
+
+### 🚀 Features
+
+- *(remote)* Pick the least busy runner for unplaced agents ([#3972](https://github.com/intent-hq/intentd/pull/3972))
+- *(request-scope)* Request-safe note, task, comment and primitive writes ([#3944](https://github.com/intent-hq/intentd/pull/3944))
+- Workspace lineage with parent links and parent/child agent access ([#3976](https://github.com/intent-hq/intentd/pull/3976))
+
+### 🐛 Bug Fixes
+
+- *(executor)* Keep an agent's script runs on a plain stop ([#3988](https://github.com/intent-hq/intentd/pull/3988))
+
+### 📚 Documentation
+
+- *(guide)* Describe the unified workspace menu order ([#3979](https://github.com/intent-hq/intentd/pull/3979))
+- *(app-guide)* Describe Import a session as its own codebase picker step ([#3986](https://github.com/intent-hq/intentd/pull/3986))
+
+### 🧪 Testing
+
+- *(transport)* Let the hello capabilities fixture lead the daemon ([#3989](https://github.com/intent-hq/intentd/pull/3989))
+
+
+## [0.11.337] - 2026-12-02
+
+### 🔧 Refactor
+
+- *(providers)* Give provider enablement one daemon-owned rule ([#3980](https://github.com/intent-hq/intentd/pull/3980))
+
+
+## [0.11.336] - 2026-12-02
+
+### 🚀 Features
+
+- *(agent-session)* Stamp the turn window on assistant rows ([#3978](https://github.com/intent-hq/intentd/pull/3978))
+
+
+## [0.11.335] - 2026-12-02
+
+### 📚 Documentation
+
+- *(guide)* Open daemon.localhost links in the workspace browser ([#3975](https://github.com/intent-hq/intentd/pull/3975))
+
+
 ## [0.11.334] - 2026-12-01
 
 ### 🚀 Features

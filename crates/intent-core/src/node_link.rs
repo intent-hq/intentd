@@ -79,16 +79,17 @@ fn is_false(value: &bool) -> bool {
 /// ([`ONE_SHOT_PROTOCOL`]); 19 adds workspace homes ([`HOMES_PROTOCOL`]);
 /// 20 adds the exit reason of a script or terminal ([`EXIT_REASON_PROTOCOL`]);
 /// 21 adds the provider session `_meta` of a launch ([`SESSION_META_PROTOCOL`]);
-/// 22 adds the setup retry ([`SETUP_RETRY_PROTOCOL`]);
+/// 22 adds the setup retry ([`SETUP_RETRY_PROTOCOL`]); 23 adds `forge` for
+/// a top-level agent in a home checkout ([`HOME_FORGE_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 22: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 23: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 22 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 23 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -141,6 +142,14 @@ pub const SESSION_META_PROTOCOL: u32 = 21;
 /// script again in its kept checkout. The backend sends no `setupRetry` on a
 /// link that negotiated less.
 pub const SETUP_RETRY_PROTOCOL: u32 = 22;
+
+/// The first protocol where a top-level agent that works in a workspace
+/// home's checkout ([`CheckoutOf::Home`]) carries [`LaunchCommand::forge`]:
+/// the machine puts the home checkout on [`forge_home_branch`] and gives
+/// the agent the credential helper. The backend sends `forge` with a home
+/// only on a link that negotiated this protocol; below, the agent fetches
+/// through the backend as before ([`LaunchCommand::forge_fetch`]).
+pub const HOME_FORGE_PROTOCOL: u32 = 23;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -1436,6 +1445,11 @@ pub struct HostResources {
     pub memory_used_bytes: u64,
     /// Physical memory installed.
     pub memory_total_bytes: u64,
+    /// The 1-minute load average per logical CPU, × 100 (100 = one
+    /// runnable task per CPU; can pass 100). Absent where the platform has
+    /// none (Windows) and from older machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_average_percent: Option<u16>,
 }
 
 impl HostResources {
@@ -1450,8 +1464,9 @@ impl HostResources {
         u8::try_from(percent).unwrap_or(100)
     }
 
-    /// Whether `self` moved far enough from `reported` to push: CPU or
-    /// memory by `threshold` points or more, or CPU newly known.
+    /// Whether `self` moved far enough from `reported` to push: CPU, load
+    /// average or memory by `threshold` points or more, or CPU or load
+    /// average newly known.
     #[must_use]
     pub fn moved_from(&self, reported: Option<&Self>, threshold: u8) -> bool {
         let Some(reported) = reported else {
@@ -1462,7 +1477,12 @@ impl HostResources {
             (Some(_), None) => true,
             _ => false,
         };
-        cpu || self.memory_percent().abs_diff(reported.memory_percent()) >= threshold
+        let load = match (self.load_average_percent, reported.load_average_percent) {
+            (Some(now), Some(then)) => now.abs_diff(then) >= u16::from(threshold),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        cpu || load || self.memory_percent().abs_diff(reported.memory_percent()) >= threshold
     }
 }
 
@@ -1664,9 +1684,17 @@ pub struct LaunchCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_of: Option<Box<CheckoutOf>>,
     /// A top-level agent's GitHub branch and remote. Sent only on a link of
-    /// [`FORGE_TOKEN_PROTOCOL`] or later, never for a sub-agent.
+    /// [`FORGE_TOKEN_PROTOCOL`] or later, never for a sub-agent or an agent
+    /// sharing another agent's checkout; with a home checkout only on
+    /// [`HOME_FORGE_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge: Option<Box<ForgeLaunch>>,
+    /// The populated submodules of the agent's checkout whose own `origin`
+    /// is on GitHub: the machine gives each that `origin`. Sent only with
+    /// [`Self::forge`]; needs no protocol of its own: a machine from before
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forge_modules: Vec<ForgeFetchModule>,
     /// A sub-agent's route to the workspace's GitHub repository through the
     /// backend. Sent only on a link of [`FORGE_FETCH_PROTOCOL`] or later,
     /// only for a sub-agent, never with [`Self::forge`].
@@ -1926,24 +1954,44 @@ impl LaunchCommand {
     /// `node-checkout-failed`.
     #[must_use]
     pub fn forge_fetch_modules_valid(&self) -> bool {
-        if self.forge_fetch_modules.is_empty() {
-            return true;
-        }
-        let Some(root) = &self.forge_fetch else {
-            return false;
-        };
-        let mut paths = std::collections::HashSet::new();
-        let mut keys = std::collections::HashSet::new();
-        let mut urls = std::collections::HashSet::from([root.remote_url.as_str()]);
-        self.forge_fetch_modules.iter().all(|module| {
-            safe_relative_path(&module.path)
-                && safe_ref_component(&module.module_key)
-                && github_owner_repo(&module.remote_url).is_some()
-                && paths.insert(module.path.as_str())
-                && keys.insert(module.module_key.as_str())
-                && urls.insert(module.remote_url.as_str())
-        })
+        modules_valid(
+            self.forge_fetch
+                .as_ref()
+                .map(|root| root.remote_url.as_str()),
+            &self.forge_fetch_modules,
+        )
     }
+
+    /// Whether [`Self::forge_modules`] may be used, as
+    /// [`Self::forge_fetch_modules_valid`] with [`Self::forge`] as the root.
+    #[must_use]
+    pub fn forge_modules_valid(&self) -> bool {
+        modules_valid(
+            self.forge.as_ref().map(|root| root.remote_url.as_str()),
+            &self.forge_modules,
+        )
+    }
+}
+
+/// See [`LaunchCommand::forge_fetch_modules_valid`].
+fn modules_valid(root: Option<&str>, modules: &[ForgeFetchModule]) -> bool {
+    if modules.is_empty() {
+        return true;
+    }
+    let Some(root) = root else {
+        return false;
+    };
+    let mut paths = std::collections::HashSet::new();
+    let mut keys = std::collections::HashSet::new();
+    let mut urls = std::collections::HashSet::from([root]);
+    modules.iter().all(|module| {
+        safe_relative_path(&module.path)
+            && safe_ref_component(&module.module_key)
+            && github_owner_repo(&module.remote_url).is_some()
+            && paths.insert(module.path.as_str())
+            && keys.insert(module.module_key.as_str())
+            && urls.insert(module.remote_url.as_str())
+    })
 }
 
 /// A `/`-separated relative path with no empty, `.` or `..` component.
@@ -1983,6 +2031,13 @@ fn github_owner_repo(url: &str) -> Option<(&str, &str)> {
 #[must_use]
 pub fn forge_agent_branch(agent_id: &AgentId) -> String {
     format!("intent/{}", agent_id.0)
+}
+
+/// The local branch a workspace home's checkout takes for its top-level
+/// agents' `forge` (nodeProtocol 23).
+#[must_use]
+pub fn forge_home_branch(home_id: &HomeId) -> String {
+    format!("intent/home/{}", home_id.0)
 }
 
 /// Whether `name` is a branch name git accepts (`git check-ref-format
@@ -2987,6 +3042,15 @@ impl LinkFrame {
     #[must_use]
     pub fn min_protocol(&self) -> u32 {
         match self {
+            Self::Launch(command)
+                if command.forge.is_some()
+                    && command
+                        .checkout_of
+                        .as_ref()
+                        .is_some_and(|of| of.home().is_some()) =>
+            {
+                HOME_FORGE_PROTOCOL
+            }
             Self::SetupRetry(_) | Self::SetupRetryReply(_) => SETUP_RETRY_PROTOCOL,
             Self::PtyExited(exited) if exited.exit_reason.is_some() => EXIT_REASON_PROTOCOL,
             Self::ScriptExited(exited) if exited.exit_reason.is_some() => EXIT_REASON_PROTOCOL,

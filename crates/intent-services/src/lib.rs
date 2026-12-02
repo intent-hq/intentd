@@ -77,6 +77,7 @@ mod agent_manager;
 mod agent_ops;
 mod agent_resources;
 mod agent_session;
+mod agent_steer;
 mod agent_subscriptions;
 mod agent_wake;
 mod agent_workers;
@@ -94,6 +95,7 @@ pub mod host_resources;
 mod import_placement;
 mod link_traffic_ops;
 pub mod lock_order;
+mod workspace_lineage;
 pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
 mod node_invite_ops;
 mod orchestrator_create;
@@ -287,6 +289,7 @@ mod one_shot_acp;
 pub mod pagination;
 pub mod pi_cli;
 mod pr_discovery;
+mod pr_hints;
 mod pr_monitor;
 mod pr_ops;
 pub mod presence;
@@ -297,6 +300,7 @@ pub mod provider_auth;
 pub(crate) mod provider_catalog;
 pub mod provider_cli;
 pub(crate) mod provider_cli_launch;
+mod provider_enablement;
 mod provider_images;
 pub mod provider_models;
 mod provider_preparation;
@@ -692,6 +696,8 @@ pub struct Services {
     event_bus: Option<EventBus>,
     /// Provider worker observations per live agent generation (§5.5b).
     agent_workers: ProcessLocal<Arc<agent_workers::AgentWorkers>>,
+    /// Steer routes of live provider sessions (PROTOCOL §5.5, agent steer).
+    agent_steer: ProcessLocal<Arc<agent_steer::AgentSteer>>,
     /// Per-agent in-memory send queues backing `agent.queueMessage` /
     /// `agent.getQueue` (and the `agent.sendMessage` auto-queue fallback). The
     /// live-stream coupling (flipping `queued` while a turn is mid-flight) lands
@@ -1543,6 +1549,10 @@ pub struct Services {
     member_removal_publication_pause: Arc<member_removal::MutationBarrier>,
     #[cfg(test)]
     queue_drain_commit_pause: Arc<member_removal::MutationBarrier>,
+    /// Parks `agent.queueMessage` after its member check, still under the
+    /// read admission.
+    #[cfg(test)]
+    instruction_admitted_pause: Arc<member_removal::MutationBarrier>,
     /// Ephemeral workspace / note presence table (multiplayer w5), shared
     /// with the caret coalescer's trailing-flush tasks.
     presence: ProcessLocal<Arc<presence::PresenceRegistry>>,
@@ -1831,7 +1841,10 @@ pub struct Services {
     /// Per-`(workspace, idempotencyKey)` in-flight guard behind
     /// [`with_idempotency`]: same-key first-use callers serialize on the
     /// key so one runs the operation and the rest replay its stored result.
-    idempotency_inflight: ProcessLocal<Arc<IdempotencyInflight>>,
+    /// Cross-process: it only queues this process's callers in front of the
+    /// store reservation (`reserve_idempotency_key`), which orders every
+    /// process.
+    idempotency_inflight: Arc<IdempotencyInflight>,
     /// Registered feature ports (see [`feature_ports`]); shared across
     /// clones.
     ports: feature_ports::FeaturePorts,
@@ -2031,6 +2044,10 @@ impl Services {
             agent_workers: ProcessLocal::new(
                 "agent_workers",
                 Arc::new(agent_workers::AgentWorkers::default()),
+            ),
+            agent_steer: ProcessLocal::new(
+                "agent_steer",
+                Arc::new(agent_steer::AgentSteer::default()),
             ),
             agent_queues: ProcessLocal::new("agent_queues", Arc::new(Mutex::new(HashMap::new()))),
             queue_versions_shown: ProcessLocal::new("queue_versions_shown", Arc::default()),
@@ -2448,6 +2465,8 @@ impl Services {
             member_removal_publication_pause: Arc::new(member_removal::MutationBarrier::default()),
             #[cfg(test)]
             queue_drain_commit_pause: Arc::new(member_removal::MutationBarrier::default()),
+            #[cfg(test)]
+            instruction_admitted_pause: Arc::new(member_removal::MutationBarrier::default()),
             principal_revocations: ProcessLocal::new(
                 "principal_revocations",
                 tokio::sync::broadcast::channel(invite_ops::REVOCATION_CHANNEL_CAPACITY).0,
@@ -2601,10 +2620,7 @@ impl Services {
                 "attachment_idempotency_inflight",
                 Arc::new(Mutex::new(HashMap::new())),
             ),
-            idempotency_inflight: ProcessLocal::new(
-                "idempotency_inflight",
-                Arc::new(IdempotencyInflight::default()),
-            ),
+            idempotency_inflight: Arc::new(IdempotencyInflight::default()),
             ports: feature_ports::FeaturePorts::default(),
             features: feature_ports::FeatureSet::default(),
         };
@@ -5897,7 +5913,9 @@ impl Services {
     /// `displayStatus` stays `in_progress` until the requests actually
     /// surface.
     pub(crate) fn attention_surfacing_deferred(&self, agent_id: &AgentId) -> bool {
-        match self.deferred_attention.lock() {
+        // A read the displayStatus derivation makes: accepted owner-local
+        // state for stage C (`request_scope`); writes still trip.
+        match ProcessLocal::accepted_read(&self.deferred_attention, "agent_attention").lock() {
             Ok(map) => map.contains_key(agent_id),
             Err(_) => false,
         }
@@ -12580,6 +12598,22 @@ impl Services {
         workspace_id: &WorkspaceId,
         note_id: &NoteId,
     ) {
+        // A hand-off to this process's debounced recompute: under a
+        // request-write scope it is the accepted `line_attribution_recompute`
+        // gate, and the debouncer and task registry it reaches are its own;
+        // any other gate it reached would still trip.
+        intent_core::request_scope::accepted_handoff(
+            "line_attribution_recompute",
+            &["line_attribution_debouncers", "store_tasks", "spawn_daemon"],
+            || self.schedule_line_attribution_recompute_now(workspace_id, note_id),
+        );
+    }
+
+    fn schedule_line_attribution_recompute_now(
+        &self,
+        workspace_id: &WorkspaceId,
+        note_id: &NoteId,
+    ) {
         let key = (workspace_id.clone(), note_id.clone());
         let services = self.clone();
         let key_for_task = key.clone();
@@ -12947,8 +12981,15 @@ async fn ensure_spec_note(
         updated_at: now,
     };
     // Workspace-seed spec is daemon-internal; no caller agent applies.
+    // Insert-if-absent: concurrent seeders (two lists, in one process or
+    // two) race only the INSERT, and the loser writes and announces nothing.
     let author = system_version_author();
-    boxed_await(|| persist_new_note(store, &note, &author)).await?;
+    let inserted =
+        boxed_await(|| store.insert_note_with_version_if_absent(&note, &author, &note.updated_at))
+            .await?;
+    if inserted.is_none() {
+        return Ok(());
+    }
     let created = note_change_event(
         &note.workspace_id,
         &note.id,
@@ -12975,14 +13016,18 @@ async fn fetch_note_peer(
 }
 
 /// Resolve a sibling workspace for the `crossWorkspace.*` reads, enforcing that
-/// the caller and target share a repository per [`workspaces_share_repository`].
+/// the caller and target share a repository per [`workspaces_share_repository`]
+/// or are lineage relatives: a direct parent or child
+/// ([`workspace_lineage::are_relatives`]) or a sibling under a visible parent
+/// ([`Services::are_visible_siblings`]).
 /// Mirrors the TS `getSiblingWorkspaceOrThrow` messages; all failures surface
 /// as [`Error::Internal`] (→ `-32603`) to match the TS handler.
 async fn sibling_workspace_or_throw(
-    store: &Store,
+    services: &Services,
     current_workspace_id: &WorkspaceId,
     target_workspace_id: &WorkspaceId,
 ) -> Result<Workspace> {
+    let store = &services.store;
     let current = match store.get_workspace(current_workspace_id).await {
         Ok(w) => w,
         Err(Error::NotFound(_)) => {
@@ -12990,11 +13035,6 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
-    if !has_repository_identity(&current) {
-        return Err(Error::Internal(
-            "Current workspace is not associated with a repository".to_string(),
-        ));
-    }
     let target = match store.get_workspace(target_workspace_id).await {
         Ok(w) => w,
         Err(Error::NotFound(_)) => {
@@ -13004,6 +13044,24 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
+    // A same-repository sibling passes as before. A direct parent or child,
+    // or a lineage sibling under a visible parent, also passes in any
+    // repository, unless the caller's workspace has guest collaborators
+    // (§5.11 "Lineage access").
+    let same_repository =
+        has_repository_identity(&current) && workspaces_share_repository(&current, &target);
+    if !same_repository
+        && (workspace_lineage::are_relatives(&current, &target)
+            || services.are_visible_siblings(&current, &target).await?)
+    {
+        workspace_lineage::refuse_if_shared_with_guests(store, current_workspace_id).await?;
+        return Ok(target);
+    }
+    if !has_repository_identity(&current) {
+        return Err(Error::Internal(
+            "Current workspace is not associated with a repository".to_string(),
+        ));
+    }
     if !workspaces_share_repository(&current, &target) {
         return Err(Error::Internal(
             "Access denied: Can only access workspaces in the same repository".to_string(),
@@ -17402,7 +17460,7 @@ impl HeldReservation {
                 claim.clone(),
             );
             // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
-            intent_core::caller::spawn_detached_on(&runtime, async move {
+            intent_core::caller::spawn_detached_on_carrying_scope(&runtime, async move {
                 loop {
                     tokio::time::sleep(IDEMPOTENCY_RENEW_EVERY).await;
                     match store.renew_idempotent(&workspace_id, &key, &claim).await {
@@ -17462,7 +17520,7 @@ impl Drop for HeldReservation {
         // which no longer waits once the in-process lock is dropped), it
         // leaves that one alone.
         // caller-binding: allow — a reservation guard renewing or releasing its own idempotency row; binds no caller, as the runtime.spawn it replaces
-        intent_core::caller::spawn_detached_on(&runtime, async move {
+        intent_core::caller::spawn_detached_on_carrying_scope(&runtime, async move {
             if let Err(e) = store.release_idempotent(&workspace_id, &key, &claim).await {
                 tracing::warn!(method, error = %e, "idempotency key release failed");
             }
@@ -20745,6 +20803,8 @@ impl WorkspaceApi for Services {
             // Conversation goal (§5.5): `/goal`, `agent.setGoal` and the
             // per-turn goal block.
             caps.insert("conversationGoal".into(), serde_json::json!(1));
+            // Agent steer (§5.5 "Steering a running turn").
+            caps.insert("agentSteer".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -22834,6 +22894,42 @@ impl WorkspaceApi for Services {
         Box::pin(self.app_workspaces_search_op(workspace_id, search, repository))
     }
 
+    fn workspace_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.workspace_lineage_op(workspace_id))
+    }
+
+    fn cross_workspace_lineage_target(
+        &self,
+        workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        Box::pin(self.lineage_relative_op(workspace_id, target_workspace_id, true))
+    }
+
+    fn cross_workspace_send(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: AgentId,
+        target_workspace_id: WorkspaceId,
+        target_agent_id: AgentId,
+        message: String,
+        priority: Option<String>,
+        message_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.cross_workspace_send_op(
+            workspace_id,
+            caller_agent_id,
+            target_workspace_id,
+            target_agent_id,
+            message,
+            priority,
+            message_id,
+        ))
+    }
+
     fn cross_workspace_list_notes(
         &self,
         workspace_id: WorkspaceId,
@@ -22843,7 +22939,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             self.require_member(&target_workspace_id).await?;
-            sibling_workspace_or_throw(&store, &workspace_id, &target_workspace_id).await?;
+            sibling_workspace_or_throw(self, &workspace_id, &target_workspace_id).await?;
             let notes = store.list_notes(&target_workspace_id).await?;
             let out: Vec<serde_json::Value> = notes
                 .into_iter()
@@ -22873,7 +22969,7 @@ impl WorkspaceApi for Services {
             self.require_member(&workspace_id).await?;
             self.require_member(&target_workspace_id).await?;
             let target =
-                sibling_workspace_or_throw(&store, &workspace_id, &target_workspace_id).await?;
+                sibling_workspace_or_throw(self, &workspace_id, &target_workspace_id).await?;
             let note = match store.get_note(&target_workspace_id, &note_id).await {
                 Ok(n) => n,
                 Err(Error::NotFound(_)) => {
@@ -23469,7 +23565,7 @@ impl WorkspaceApi for Services {
             // (stored result, op skipped) is distinguishable afterwards.
             let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let executed_op = executed.clone();
-            let inflight = (*services.idempotency_inflight).clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             let result = boxed_await(|| with_idempotency(
                 &inflight,
                 &store,
@@ -23484,6 +23580,10 @@ impl WorkspaceApi for Services {
                     let store = op_store;
                     let now = now_iso();
                     let mut input = input;
+                    // Workspace lineage (§5.1): validated here, inside the
+                    // idempotent op and before any side effect, so a replay
+                    // returns its stored result even once the parent is gone.
+                    boxed_await(|| services.validate_create_parent(&mut input)).await?;
                     let create_origin = input.origin.take();
                     // Request-shape `-32602`s run here, BEFORE any state
                     // change (row / metadata file / event / spec note /
@@ -24536,6 +24636,10 @@ impl WorkspaceApi for Services {
                         // as absent so the wire shape omits it (§5.1).
                         context_links: input.context_links.filter(|l| !l.is_empty()),
                         plain_folder: plain_target.is_some(),
+                        parent_workspace_id: input
+                            .parent_workspace_id
+                            .take()
+                            .map(WorkspaceId::from_string),
                         // `activity` is derived (§9.9) and the card aggregates
                         // are computed on the list/get emit path only.
                         ..Default::default()
@@ -27036,9 +27140,8 @@ impl WorkspaceApi for Services {
             //
             // Every other reseed failure stays best-effort so `note.list`
             // never regresses from Ok(_) to Err on transient conditions the
-            // caller cannot act on — e.g. the check-then-insert race between
-            // concurrent list callers (whichever loses the insert would trip
-            // the unique constraint) — except when the failure was itself
+            // caller cannot act on (concurrent list callers race only the
+            // insert-if-absent, which the loser skips) — except when the failure was itself
             // caused by the workspace vanishing mid-reseed (see the re-check
             // below). Log-warn and fall through to `store.list_notes`, which
             // returns the freshly-seeded row when the winning insert already
@@ -27115,7 +27218,7 @@ impl WorkspaceApi for Services {
             }
             let ws_scope = workspace_id.0.clone();
             let op_store = store.clone();
-            let inflight = (*services.idempotency_inflight).clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             with_idempotency(
                 &inflight,
                 &store,
@@ -29214,7 +29317,7 @@ impl WorkspaceApi for Services {
             // Emission lives inside the idempotency scope so a replayed add
             // (same idempotencyKey) returns the cached result without a second
             // `comment:added` (design note TB-0 §5).
-            let inflight = (*services.idempotency_inflight).clone();
+            let inflight = Arc::clone(&services.idempotency_inflight);
             let result = with_idempotency(
                 &inflight,
                 &store,
@@ -32703,6 +32806,10 @@ impl WorkspaceApi for Services {
         }
     }
 
+    fn agent_is_steerable(&self, agent_id: AgentId) -> bool {
+        self.agent_steer.steerable(&agent_id)
+    }
+
     fn agent_activity_flags(&self, agent_id: AgentId) -> BoxFuture<'_, serde_json::Value> {
         Box::pin(async move {
             // Load only session metadata: activity and liveness do not need
@@ -33045,6 +33152,10 @@ impl WorkspaceApi for Services {
                             options,
                         )
                         .await
+                } else if crate::agent_ops::is_steer_priority(priority.as_deref()) {
+                    manager
+                        .steer_send_message(agent_id, workspace_id, content, message_id, options)
+                        .await
                 } else {
                     manager
                         .send_message(agent_id, workspace_id, content, message_id, options)
@@ -33096,6 +33207,24 @@ impl WorkspaceApi for Services {
                         .await
                 }
             }
+        }))
+    }
+
+    fn agent_steer_queued_message_now(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+        message_id: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            self.require_agent_member_in(&agent_id, &workspace_id)
+                .await?;
+            let manager = self.agent_manager().ok_or_else(|| {
+                Error::Unsupported("steering a queued message requires an agent manager".into())
+            })?;
+            manager
+                .steer_queued_message_now(agent_id, workspace_id, message_id)
+                .await
         }))
     }
 
@@ -33371,6 +33500,8 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(self.instruction_admission(async move {
             self.require_agent_member(&agent_id).await?;
+            #[cfg(test)]
+            self.instruction_admitted_pause.pause().await;
             // Captured on the queue entry, so the drain persists what the
             // model sees and every `agent:queue:*` payload names the sender.
             let message_metadata = self
@@ -34475,7 +34606,7 @@ impl WorkspaceApi for Services {
         let this = self.clone();
         self.execution_call(async move {
             self.require_member(&workspace_id).await?;
-            load_ws_for_pr(&store, &workspace_id).await?;
+            let workspace = load_ws_for_pr(&store, &workspace_id).await?;
             // Explicit GitHub addressing keeps its existing path. Implicit
             // reads first resolve the actual original local repository.
             let repo_ref = match repo {
@@ -34613,6 +34744,31 @@ impl WorkspaceApi for Services {
             // resolution state was unreadable.
             if let Some(count) = unresolved_thread_count {
                 snapshot["comments"]["unresolvedThreadCount"] = serde_json::json!(count);
+            }
+            // Presence-detected: the PR head branch in a workspace checkout
+            // of this repository holds commits the PR head lacks — a fix
+            // committed but not pushed (`localDiverged` after a local rebase).
+            // Local refs only, no fetch; unknown reads as absent.
+            if let (Some(head_sha), "open" | "draft") = (pr.head_sha.clone(), state) {
+                let roots = store
+                    .list_workspace_git_roots(&workspace_id)
+                    .await
+                    .unwrap_or_default();
+                let mut checkouts = pr_hints::LocalCheckouts::new(Some(&workspace), &roots);
+                let branch = pr.source_branch.clone();
+                let lead = tokio::task::spawn_blocking(move || {
+                    checkouts.add_submodules_for([&repo_ref]);
+                    checkouts.lead(&repo_ref, &branch, &head_sha)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(lead) = lead {
+                    snapshot["localAhead"] = serde_json::json!(lead.ahead);
+                    if lead.diverged {
+                        snapshot["localDiverged"] = serde_json::json!(true);
+                    }
+                }
             }
             // Presence-detected: while the daemon's global forge rate-limit
             // pause is active, the PR monitors' checklists are not being
@@ -41800,6 +41956,9 @@ impl Services {
             // stops running for good — the hook is `cancelled` by the sweep
             // like any other hook in the workspace.
             let id_for_log = id.clone();
+            // The tail runs on another task, so decide here whether its
+            // admission fence could wait on this caller's own read guard.
+            let fence_admissions = !this.holds_instruction_authority();
             let tail = self.store_tasks.spawn_draining(async move {
                 let mut ws = ws;
                 // Announce the committed guest sweep first — one
@@ -41821,6 +41980,15 @@ impl Services {
                     park.pause().await;
                 }
                 drop(fence);
+                // Instructions admitted before the commit, swept once their
+                // admissions finish (see `sweep_archived_guests_after_admissions`).
+                if fence_admissions {
+                    this.sweep_archived_guests_after_admissions(
+                        &id,
+                        &guest_sweep.removed_collaborators,
+                    )
+                    .await;
+                }
                 // The script-monitor cancel's completion redelivery, now
                 // outside the fence. The row is archived, so a watcher in
                 // this workspace parks its wake instead of starting a turn.
