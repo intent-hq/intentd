@@ -796,6 +796,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn domain_err_maps_only_the_shutdown_kind_to_shutting_down() {
+        assert!(matches!(
+            domain_err(HostExecError::shutting_down("daemon shutting down")),
+            intent_core::Error::ShuttingDown
+        ));
+        assert!(matches!(
+            domain_err(HostExecError::internal("daemon shutting down")),
+            intent_core::Error::Internal(_)
+        ));
+        assert!(matches!(
+            domain_err(HostExecError::invalid("bad")),
+            intent_core::Error::InvalidParams(_)
+        ));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_reaps_a_command_without_timeout_after_its_caller_is_cancelled() {

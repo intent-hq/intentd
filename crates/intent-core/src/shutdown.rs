@@ -31,3 +31,32 @@ pub fn note(error: &Error) {
         let _ = OBSERVED.try_with(|seen| seen.store(true, Ordering::SeqCst));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interleaved_scopes_see_only_their_own_shutdown() {
+        let hit = observe(async {
+            tokio::task::yield_now().await;
+            note(&Error::ShuttingDown);
+            tokio::task::yield_now().await;
+        });
+        let clean = observe(async {
+            tokio::task::yield_now().await;
+            note(&Error::Internal("daemon shutting down".into()));
+            tokio::task::yield_now().await;
+        });
+        let (((), hit), ((), clean)) = tokio::join!(hit, clean);
+        assert!(hit);
+        assert!(!clean, "only the typed error counts, not its text");
+    }
+
+    #[tokio::test]
+    async fn a_note_outside_a_scope_does_not_reach_a_later_one() {
+        note(&Error::ShuttingDown);
+        let ((), seen) = observe(async {}).await;
+        assert!(!seen);
+    }
+}
