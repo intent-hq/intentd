@@ -1,7 +1,10 @@
-//! Serialize human instruction admission with committed host revocation.
+//! Serialize human instruction admission with committed host and
+//! workspace removal.
 use std::future::Future;
 
-use intent_core::{lift_from_principal_id, AgentId, BoxFuture, PrincipalId, Result};
+use intent_core::{
+    lift_from_principal_id, AgentId, BoxFuture, Error, HostRole, PrincipalId, Result, WorkspaceId,
+};
 
 use crate::Services;
 
@@ -75,13 +78,10 @@ impl Services {
         F: Future<Output = T> + Send + 'a,
         T: Send + 'a,
     {
-        let identity = std::sync::Arc::as_ptr(&self.human_instruction_authority) as usize;
-        if INSTRUCTION_AUTHORITY
-            .try_with(|held| held.identity == identity)
-            .unwrap_or(false)
-        {
+        if self.holds_instruction_authority() {
             return Box::pin(future);
         }
+        let identity = std::sync::Arc::as_ptr(&self.human_instruction_authority) as usize;
         Box::pin(async move {
             let guard = (*self.human_instruction_authority)
                 .clone()
@@ -93,6 +93,49 @@ impl Services {
             };
             INSTRUCTION_AUTHORITY.scope(authority, future).await
         })
+    }
+
+    /// Whether the current task already holds this daemon's read admission.
+    pub(crate) fn holds_instruction_authority(&self) -> bool {
+        let identity = std::sync::Arc::as_ptr(&self.human_instruction_authority) as usize;
+        INSTRUCTION_AUTHORITY
+            .try_with(|held| held.identity == identity)
+            .unwrap_or(false)
+    }
+
+    /// The write side for a workspace removal: once granted, every
+    /// instruction admitted before it has finished queueing, and every later
+    /// one reads the committed removal. Refused inside a read admission,
+    /// where it would wait on its own guard.
+    pub(crate) async fn workspace_removal_authority(
+        &self,
+        what: &str,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        if self.holds_instruction_authority() {
+            return Err(Error::Internal(format!(
+                "{what} cannot run inside an instruction admission"
+            )));
+        }
+        Ok(self.human_instruction_authority.write().await)
+    }
+
+    /// Whether `principal` lost access to `workspace`: a guest with no
+    /// membership row. Host owners and members keep access, and an unknown
+    /// principal is left to the host revocation check.
+    pub(crate) async fn lost_workspace_access(
+        &self,
+        workspace: &WorkspaceId,
+        principal: &PrincipalId,
+    ) -> Result<bool> {
+        match self.store.get_host_role(principal).await {
+            Ok(HostRole::Guest) => Ok(self
+                .store
+                .get_workspace_member_role(workspace, principal)
+                .await?
+                .is_none()),
+            Ok(HostRole::Owner | HostRole::Member) | Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Called only after the durable sweep, with queue persistence excluded.
@@ -119,7 +162,8 @@ impl Services {
     }
 
     /// Restart/retry backstop: a removed person's stale queued instructions
-    /// cannot be admitted even if an old snapshot was persisted late.
+    /// cannot be admitted even if an old snapshot was persisted late. Covers
+    /// host revocation and loss of the agent's workspace.
     pub(crate) async fn discard_revoked_instructions(&self, agent: &AgentId) -> Result<()> {
         let principals: std::collections::HashSet<_> = self
             .agent_queues
@@ -131,12 +175,25 @@ impl Services {
             .filter_map(|m| lift_from_principal_id(m.message_metadata.as_ref()))
             .collect();
         let mut changed = false;
+        let workspace = if principals.is_empty() {
+            None
+        } else {
+            match self.store.get_agent_session_summary(agent).await {
+                Ok(summary) => Some(summary.workspace_id.clone()),
+                Err(Error::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            }
+        };
         for principal in principals {
-            if self
+            let discard = self
                 .store
                 .principal_instructions_revoked(&principal)
                 .await?
-            {
+                || match &workspace {
+                    Some(workspace) => self.lost_workspace_access(workspace, &principal).await?,
+                    None => false,
+                };
+            if discard {
                 let mut queues = self.agent_queues.lock().expect("agent queues poisoned");
                 if let Some(queue) = queues.get_mut(agent) {
                     let before = queue.len();

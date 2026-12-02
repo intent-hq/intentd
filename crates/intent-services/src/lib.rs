@@ -41949,6 +41949,9 @@ impl Services {
             // stops running for good — the hook is `cancelled` by the sweep
             // like any other hook in the workspace.
             let id_for_log = id.clone();
+            // The tail runs on another task, so decide here whether its
+            // admission fence could wait on this caller's own read guard.
+            let fence_admissions = !this.holds_instruction_authority();
             let tail = self.store_tasks.spawn_draining(async move {
                 let mut ws = ws;
                 // Announce the committed guest sweep first — one
@@ -41970,6 +41973,15 @@ impl Services {
                     park.pause().await;
                 }
                 drop(fence);
+                // Instructions admitted before the commit, swept once their
+                // admissions finish (see `sweep_archived_guests_after_admissions`).
+                if fence_admissions {
+                    this.sweep_archived_guests_after_admissions(
+                        &id,
+                        &guest_sweep.removed_collaborators,
+                    )
+                    .await;
+                }
                 // The script-monitor cancel's completion redelivery, now
                 // outside the fence. The row is archived, so a watcher in
                 // this workspace parks its wake instead of starting a turn.
