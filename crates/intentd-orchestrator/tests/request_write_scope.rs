@@ -2239,9 +2239,7 @@ async fn app_storage_write_after_an_uninstall_elsewhere_is_refused() {
     )
     .await;
     assert!(
-        reply["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("app session ended")),
+        reply["error"]["data"]["detail"] == "app session ended",
         "refused as an ended session: {reply}"
     );
     assert_eq!(store.app_storage_get(app, "k").await.unwrap(), None);
@@ -2303,9 +2301,7 @@ async fn app_storage_writes_after_a_revoke_or_update_elsewhere_are_refused() {
             };
             let (reply, _) = scoped_call_as(&api, caller, method, params).await;
             assert!(
-                reply["error"]["message"]
-                    .as_str()
-                    .is_some_and(|m| m.contains("app session ended")),
+                reply["error"]["data"]["detail"] == "app session ended",
                 "{change} {method}: refused as an ended session: {reply}"
             );
             assert_eq!(
