@@ -10,6 +10,11 @@
 //! To change a capability: run this test from a monorepo checkout with
 //! `UPDATE_HELLO_CAPABILITIES=1` to rewrite the canonical file, land that docs
 //! change, then re-export the copy from the merged commit.
+//!
+//! Docs lead: a capability the fixture lists and this daemon does not
+//! announce yet is reported as a note, not a failure. The canonical file
+//! holds every documented addition, so strict equality would block each
+//! component PR on every other pending one.
 
 use super::{server_json, with_runtime_capabilities};
 use intent_core::settings_file::DaemonMode;
@@ -111,18 +116,34 @@ fn generated() -> String {
     )
 }
 
-/// Per-profile capability differences, `-` for the fixture and `+` for the code.
-fn differences(fixture: &Value, code: &Value) -> Vec<String> {
-    let mut lines = Vec::new();
+/// The comparison of the fixture copy with the code.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Comparison {
+    /// Mismatches that fail the test, `-` for the fixture and `+` for the code.
+    failures: Vec<String>,
+    /// Docs-lead capabilities: in the fixture, not yet announced by the code.
+    docs_lead: Vec<String>,
+}
+
+/// Compare the fixture with the code. Docs lead the daemon (root
+/// `AGENTS.md`, "Docs lead the pin"): a capability the fixture lists and the
+/// code does not announce yet is only a note, because the canonical file
+/// holds every documented addition at once and another component change
+/// may not have landed. Everything else is strict: a capability the code
+/// announces must be in the fixture with the same value, and the profile
+/// list and profile fields must match.
+fn differences(fixture: &Value, code: &Value) -> Comparison {
+    let mut out = Comparison::default();
     for field in ["fixtureFormatVersion", "description"] {
         if fixture[field] != code[field] {
-            lines.push(format!("{field} {} -> {}", fixture[field], code[field]));
+            out.failures
+                .push(format!("{field} {} -> {}", fixture[field], code[field]));
         }
     }
     let profiles = |doc: &Value| doc["profiles"].as_array().cloned().unwrap_or_default();
     for theirs in profiles(fixture) {
         if !profiles(code).iter().any(|p| p["id"] == theirs["id"]) {
-            lines.push(format!(
+            out.failures.push(format!(
                 "{}: profile the code no longer builds",
                 theirs["id"]
             ));
@@ -134,20 +155,26 @@ fn differences(fixture: &Value, code: &Value) -> Vec<String> {
             .into_iter()
             .find(|p| p["id"] == ours["id"])
         else {
-            lines.push(format!("{id}: profile missing from the fixture"));
+            out.failures
+                .push(format!("{id}: profile missing from the fixture"));
             continue;
         };
         let empty = serde_json::Map::new();
         let a = theirs["capabilities"].as_object().unwrap_or(&empty);
         let b = ours["capabilities"].as_object().unwrap_or(&empty);
         for (key, value) in a {
-            if b.get(key) != Some(value) {
-                lines.push(format!("{id}: - {key}: {value}"));
+            match b.get(key) {
+                None => out.docs_lead.push(format!("{id}: {key}: {value}")),
+                Some(ours) if ours != value => {
+                    out.failures.push(format!("{id}: - {key}: {value}"));
+                    out.failures.push(format!("{id}: + {key}: {ours}"));
+                }
+                Some(_) => {}
             }
         }
         for (key, value) in b {
-            if a.get(key) != Some(value) {
-                lines.push(format!("{id}: + {key}: {value}"));
+            if !a.contains_key(key) {
+                out.failures.push(format!("{id}: + {key}: {value}"));
             }
         }
         for field in [
@@ -157,14 +184,14 @@ fn differences(fixture: &Value, code: &Value) -> Vec<String> {
             "description",
         ] {
             if theirs[field] != ours[field] {
-                lines.push(format!(
+                out.failures.push(format!(
                     "{id}: {field} {} -> {}",
                     theirs[field], ours[field]
                 ));
             }
         }
     }
-    lines
+    out
 }
 
 #[test]
@@ -188,12 +215,59 @@ fn hello_capabilities_match_the_protocol_fixture() {
     }
     let fixture: Value = serde_json::from_str(COPY).expect("fixture json");
     let code: Value = serde_json::from_str(&generated).expect("generated json");
+    let comparison = differences(&fixture, &code);
+    for line in &comparison.docs_lead {
+        eprintln!("note: docs-lead capability not announced by this daemon yet: {line}");
+    }
     assert!(
-        fixture == code,
+        comparison.failures.is_empty(),
         "client.hello capabilities differ from {COPY_PATH}:\n{}\n\
-         Docs lead: from a monorepo checkout, rerun this test with UPDATE_HELLO_CAPABILITIES=1 to \
-         rewrite {CANONICAL_PATH}, land it, then re-export the copy with \
+         Every capability the daemon announces must be in the fixture with the same value \
+         (a capability only the fixture lists is allowed: docs lead). Docs lead: add the \
+         capability to {CANONICAL_PATH} in the monorepo, land it, then re-export the copy with \
          scripts/hello-capabilities-contract.mjs export.",
-        differences(&fixture, &code).join("\n")
+        comparison.failures.join("\n")
     );
+}
+
+fn profile(capabilities: &Value) -> Value {
+    json!({
+        "fixtureFormatVersion": 1,
+        "description": "d",
+        "profiles": [{
+            "id": "regular",
+            "description": "p",
+            "daemonMode": "regular",
+            "startupStatus": true,
+            "remoteMachines": true,
+            "capabilities": capabilities,
+        }],
+    })
+}
+
+#[test]
+fn a_fixture_only_capability_is_a_docs_lead_note() {
+    let fixture = profile(&json!({ "a": 1, "lead": 1 }));
+    let code = profile(&json!({ "a": 1 }));
+    let comparison = differences(&fixture, &code);
+    assert!(comparison.failures.is_empty(), "{comparison:?}");
+    assert_eq!(comparison.docs_lead, ["regular: lead: 1"]);
+}
+
+#[test]
+fn a_daemon_only_capability_fails() {
+    let fixture = profile(&json!({ "a": 1 }));
+    let code = profile(&json!({ "a": 1, "new": 1 }));
+    let comparison = differences(&fixture, &code);
+    assert_eq!(comparison.failures, ["regular: + new: 1"]);
+    assert!(comparison.docs_lead.is_empty());
+}
+
+#[test]
+fn a_value_mismatch_fails() {
+    let fixture = profile(&json!({ "a": 1 }));
+    let code = profile(&json!({ "a": 2 }));
+    let comparison = differences(&fixture, &code);
+    assert_eq!(comparison.failures, ["regular: - a: 1", "regular: + a: 2"]);
+    assert!(comparison.docs_lead.is_empty());
 }
