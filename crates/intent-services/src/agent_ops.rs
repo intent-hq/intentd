@@ -3753,6 +3753,19 @@ fn is_placement_refusal(error: &Error) -> bool {
 /// The sentence a sub-agent's inherited-placement failure ends with: why
 /// it went to `node_name` and, where this backend runs agents, how to run
 /// it here instead.
+/// Where an open sub-agent tries first ([`Services::parent_place`]).
+enum ParentPlace {
+    /// No parent place applies: the ordered list decides.
+    None,
+    /// The backend, where its local parent runs.
+    Here,
+    /// The parent's machine or sandbox, if admission there passes.
+    Machine {
+        placement: intent_core::placement::AgentPlacement,
+        node_name: String,
+    },
+}
+
 fn inherited_placement_hint(node_name: &str, backend_runs_agents: bool) -> String {
     if !backend_runs_agents {
         return format!("The sub-agent defaults to \"{node_name}\" because its parent runs there.");
@@ -6572,73 +6585,114 @@ impl Services {
         if on_backend {
             self.refuse_in_orchestrator_mode("placement target \"local\"")?;
         }
-        let unplaced = requested.is_none();
-        let (placement, inherited_from) = match requested {
-            Some(_) if on_backend => (None, None),
-            Some(placement) => (Some(placement), None),
-            None => match self
-                .inherited_placement(plan.parent_agent_id.as_ref())
+        // An open placement (none, or only os / arch / target "remote") is
+        // matched against the parent's place first, then the ordered list in
+        // the strategy's order (nodes.md "Ordered machine list"); an explicit
+        // one is honored as given.
+        let open = requested
+            .as_ref()
+            .is_none_or(intent_core::placement::AgentPlacement::is_open);
+        let mut runs_here = on_backend;
+        let mut first_refusal: Option<Error> = None;
+        let mut admitted = None;
+        if open && !on_backend {
+            match self
+                .parent_place(
+                    plan.parent_agent_id.as_ref(),
+                    requested.as_ref(),
+                    &plan.provider,
+                )
                 .await?
             {
-                Some((placement, node_name)) => (Some(placement), Some(node_name)),
-                None => (None, None),
-            },
-        };
-        let walked = if unplaced
-            && placement.is_none()
-            && !(self.may_run_agents_locally()
-                && Self::created_by_local_parent(plan.parent_agent_id.as_ref()))
-        {
-            self.walk_machine_order(&plan.provider, |placement| {
-                let workspace_id = &workspace_id;
-                let provider = plan.provider.clone();
-                let model = plan.model.clone();
-                async move {
-                    self.admit_remote_agent(
-                        workspace_id,
-                        &provider,
-                        model.as_deref(),
+                ParentPlace::Here => runs_here = true,
+                ParentPlace::Machine {
+                    placement,
+                    node_name,
+                } => match self
+                    .admit_remote_agent(
+                        &workspace_id,
+                        &plan.provider,
+                        plan.model.as_deref(),
                         &placement,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(placed) => admitted = Some(placed),
+                    Err(error) if is_placement_refusal(&error) => {
+                        first_refusal = Some(error.with_hint(&inherited_placement_hint(
+                            &node_name,
+                            self.may_run_agents_locally(),
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                },
+                ParentPlace::None => {}
+            }
+        }
+        if !runs_here && admitted.is_none() {
+            let walks = requested
+                .as_ref()
+                .is_none_or(|placement| placement.is_open() && placement.target.is_none());
+            if walks {
+                let constraints = requested.clone().unwrap_or_default();
+                let walked = self
+                    .walk_machine_order(&plan.provider, &constraints, |placement| {
+                        let workspace_id = &workspace_id;
+                        let provider = plan.provider.clone();
+                        let model = plan.model.clone();
+                        async move {
+                            self.admit_remote_agent(
+                                workspace_id,
+                                &provider,
+                                model.as_deref(),
+                                &placement,
+                                false,
+                            )
+                            .await
+                        }
+                    })
+                    .await;
+                match walked {
+                    Ok(Some(placed)) => admitted = Some(placed),
+                    // "This computer" passed, or was passed over only for a
+                    // disabled provider with nothing refusing: the parent's
+                    // machine's refusal wins over that local failure.
+                    Ok(None) => match first_refusal.take() {
+                        Some(refusal) if self.local_provider_disabled(&plan.provider) => {
+                            return Err(refusal)
+                        }
+                        _ => runs_here = true,
+                    },
+                    Err(error) => return Err(first_refusal.unwrap_or(error)),
+                }
+            } else if let Some(placement) = &requested {
+                match self
+                    .admit_remote_agent(
+                        &workspace_id,
+                        &plan.provider,
+                        plan.model.as_deref(),
+                        placement,
                         false,
                     )
                     .await
-                }
-            })
-            .await?
-        } else {
-            None
-        };
-        let admitted = match (walked, placement) {
-            (Some(walked), _) => Some(Ok(walked)),
-            (None, Some(placement)) => Some(
-                self.admit_remote_agent(
-                    &workspace_id,
-                    &plan.provider,
-                    plan.model.as_deref(),
-                    &placement,
-                    inherited_from.is_some(),
-                )
-                .await,
-            ),
-            (None, None) => None,
-        };
-        if let Some(admitted) = admitted {
-            let mut view = match (admitted, inherited_from) {
-                (Ok((view, picked)), _) => {
-                    if let Some(picked) = picked {
-                        plan.provider.clone_from(&picked.provider_ref);
-                        plan.auto_selected = Some(picked);
+                {
+                    Ok(placed) => admitted = Some(placed),
+                    Err(error) => {
+                        return Err(match first_refusal {
+                            Some(refusal) if is_placement_refusal(&error) => refusal,
+                            _ => error,
+                        })
                     }
-                    view
                 }
-                (Err(error), Some(node_name)) => {
-                    return Err(error.with_hint(&inherited_placement_hint(
-                        &node_name,
-                        self.may_run_agents_locally(),
-                    )))
-                }
-                (Err(error), None) => return Err(error),
-            };
+            }
+        }
+        if let Some((view, picked)) = admitted {
+            let mut view = view;
+            if let Some(picked) = picked {
+                plan.provider.clone_from(&picked.provider_ref);
+                plan.auto_selected = Some(picked);
+            }
             if let Some((parent, parent_view)) =
                 self.remote_parent(plan.parent_agent_id.as_ref()).await?
             {
@@ -6651,7 +6705,7 @@ impl Services {
             self.ensure_fits_planned_prompt("agent.create", &plan)
                 .await?;
         }
-        if on_backend {
+        if runs_here {
             plan.backend_parent_work = self
                 .backend_parent_work(&workspace_id, plan.parent_agent_id.as_ref())
                 .await;
@@ -6709,6 +6763,75 @@ impl Services {
         }))
     }
 
+    /// Where an open sub-agent should try first: its parent's own place,
+    /// when the caller is that parent and the place can satisfy the
+    /// constraints (nodes.md "Ordered machine list", precedence 2.1). A
+    /// remote parent's machine is only a candidate: admission there decides.
+    /// A failed read of the parent's session is an error, never a silent
+    /// fallback.
+    async fn parent_place(
+        &self,
+        parent: Option<&AgentId>,
+        requested: Option<&intent_core::placement::AgentPlacement>,
+        provider: &str,
+    ) -> Result<ParentPlace> {
+        use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
+        if !Self::created_by_local_parent(parent) {
+            return Ok(ParentPlace::None);
+        }
+        let constraints = requested.cloned().unwrap_or_default();
+        if let Some((_, view)) = self.remote_parent(parent).await? {
+            if view.is_cloud() {
+                // A cloud parent's sandbox has no known platform: only an
+                // unconstrained sub-agent shares it.
+                if requested.is_some() {
+                    return Ok(ParentPlace::None);
+                }
+                return Ok(ParentPlace::Machine {
+                    placement: AgentPlacement {
+                        target: Some(PlacementTarget::E2b),
+                        ..Default::default()
+                    },
+                    node_name: view.node_name,
+                });
+            }
+            return Ok(ParentPlace::Machine {
+                placement: AgentPlacement {
+                    target: Some(PlacementTarget::Remote),
+                    node_id: Some(view.node_id),
+                    os: constraints.os,
+                    arch: constraints.arch,
+                    ..Default::default()
+                },
+                node_name: view.node_name,
+            });
+        }
+        let host_matches = AgentPlatform::host()
+            .map_or(!constraints.constrains_platform(), |host| {
+                constraints.matches_platform(host)
+            });
+        if self.may_run_agents_locally()
+            && constraints.target != Some(PlacementTarget::Remote)
+            && host_matches
+            && !self.local_provider_disabled(provider)
+        {
+            return Ok(ParentPlace::Here);
+        }
+        Ok(ParentPlace::None)
+    }
+
+    /// Whether `provider` (a base id or profile reference) is switched off
+    /// in this backend's own `providers.enabled`.
+    fn local_provider_disabled(&self, provider: &str) -> bool {
+        let base = crate::provider_profiles::parse_profile_ref(provider)
+            .map_or(provider, |(base, _)| base);
+        let settings = self.effective_settings();
+        provider_is_disabled(
+            base,
+            crate::provider_enablement::ProviderEnablement::of(&settings),
+        )
+    }
+
     /// Whether the caller is `parent` itself, an agent running on this
     /// backend: its unplaced sub-agents stay here too, so reordering the
     /// machine list never splits a local agent tree across machines (a
@@ -6736,6 +6859,7 @@ impl Services {
     pub(crate) async fn walk_machine_order<F, Fut, T>(
         &self,
         provider: &str,
+        constraints: &intent_core::placement::AgentPlacement,
         admit: F,
     ) -> Result<Option<T>>
     where
@@ -6743,20 +6867,20 @@ impl Services {
         Fut: std::future::Future<Output = Result<T>>,
     {
         use intent_core::machine_order::MachineOrderKey;
-        use intent_core::placement::{AgentPlacement, PlacementTarget};
+        use intent_core::placement::{AgentPlacement, AgentPlatform, PlacementTarget};
         let order = self.ports.remote_launch().machine_order(self).await?;
-        let base = crate::provider_profiles::parse_profile_ref(provider)
-            .map_or(provider, |(base, _)| base);
         let mut first_refusal = None;
         let mut local_disabled = false;
+        let constrained = constraints.constrains_platform();
         for key in order {
             let placement = match key {
                 MachineOrderKey::Local => {
-                    let settings = self.effective_settings();
-                    if provider_is_disabled(
-                        base,
-                        crate::provider_enablement::ProviderEnablement::of(&settings),
-                    ) {
+                    let host_matches = AgentPlatform::host()
+                        .map_or(!constrained, |host| constraints.matches_platform(host));
+                    if !host_matches {
+                        continue;
+                    }
+                    if self.local_provider_disabled(provider) {
                         local_disabled = true;
                         continue;
                     }
@@ -6765,8 +6889,12 @@ impl Services {
                 MachineOrderKey::Machine { node_id } => AgentPlacement {
                     target: Some(PlacementTarget::Remote),
                     node_id: Some(node_id),
+                    os: constraints.os,
+                    arch: constraints.arch,
                     ..Default::default()
                 },
+                // A sandbox reports its platform only once it starts.
+                MachineOrderKey::Cloud { .. } if constrained => continue,
                 MachineOrderKey::Cloud { cloud_machine_id } => AgentPlacement {
                     target: Some(PlacementTarget::Cloud),
                     cloud_machine_id: Some(cloud_machine_id),
@@ -7028,27 +7156,32 @@ impl Services {
             let model = plan.model.clone();
             let provider = plan.provider.clone();
             let walked = self
-                .walk_machine_order(&provider, |placement| {
-                    let model = model.clone();
-                    let provider = &provider;
-                    async move {
-                        let admit = |reference: String, profile_fallback: bool| {
-                            let placement = &placement;
-                            let model = model.as_deref();
-                            async move {
-                                let mut needs = self
-                                    .remote_launch_needs(&reference, model, placement)
-                                    .await?;
-                                needs.profile_fallback = profile_fallback && needs.machine_sign_in;
-                                self.ports
-                                    .remote_launch()
-                                    .admit_new_workspace(self, placement, &needs)
-                                    .await
-                            }
-                        };
-                        self.admit_with_auto_pick(provider, &placement, admit).await
-                    }
-                })
+                .walk_machine_order(
+                    &provider,
+                    &intent_core::placement::AgentPlacement::default(),
+                    |placement| {
+                        let model = model.clone();
+                        let provider = &provider;
+                        async move {
+                            let admit = |reference: String, profile_fallback: bool| {
+                                let placement = &placement;
+                                let model = model.as_deref();
+                                async move {
+                                    let mut needs = self
+                                        .remote_launch_needs(&reference, model, placement)
+                                        .await?;
+                                    needs.profile_fallback =
+                                        profile_fallback && needs.machine_sign_in;
+                                    self.ports
+                                        .remote_launch()
+                                        .admit_new_workspace(self, placement, &needs)
+                                        .await
+                                }
+                            };
+                            self.admit_with_auto_pick(provider, &placement, admit).await
+                        }
+                    },
+                )
                 .await?;
             let Some((view, picked)) = walked else {
                 return Ok(());

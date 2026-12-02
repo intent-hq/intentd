@@ -2577,6 +2577,7 @@ async fn remote_machines_methods(
         "remoteMachines.refresh" => remote_machines(api, "refresh", params).await,
         "remoteMachines.order" => remote_machines(api, "order", params).await,
         "remoteMachines.setOrder" => remote_machines(api, "setOrder", params).await,
+        "remoteMachines.setStrategy" => remote_machines(api, "setStrategy", params).await,
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }
 }

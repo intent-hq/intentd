@@ -584,15 +584,15 @@ impl PlacementMachines for ExposedMachines<'_> {
     }
 }
 
-/// The exposed machines in the user's order (the ordered machine list);
-/// a machine the list does not name yet keeps its `addedAt` place at the
-/// end.
+/// The exposed machines in the walk's order (the ordered machine list,
+/// ranked by load under `leastBusy`); a machine the list does not name yet
+/// keeps its `addedAt` place at the end.
 pub(crate) async fn ranked_machines(svc: &Services) -> Result<Vec<ExposedMachine>> {
     let mut rows = svc.store().list_exposed_machines().await?;
-    let order = crate::order::current(svc).await?;
+    let order = crate::order::walk_order(svc).await?;
     let rank = |id: &str| {
-        order.iter().position(|row| {
-            matches!(&row.key, intent_core::machine_order::MachineOrderKey::Machine { node_id } if node_id == id)
+        order.iter().position(|key| {
+            matches!(key, intent_core::machine_order::MachineOrderKey::Machine { node_id } if node_id == id)
         })
     };
     rows.sort_by_key(|row| rank(&row.id).unwrap_or(usize::MAX));
@@ -1033,13 +1033,7 @@ impl RemoteLaunchPort for RemoteLaunch {
         &'a self,
         svc: &'a Services,
     ) -> BoxFuture<'a, Result<Vec<intent_core::machine_order::MachineOrderKey>>> {
-        Box::pin(async move {
-            Ok(crate::order::current(svc)
-                .await?
-                .into_iter()
-                .map(|row| row.key)
-                .collect())
-        })
+        Box::pin(crate::order::walk_order(svc))
     }
 
     fn place_sub_agent<'a>(
