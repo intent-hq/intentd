@@ -362,7 +362,9 @@ class NativeTests(unittest.TestCase):
                 self.assertIsNone(child.poll())
             self.assertEqual(child.wait(timeout=90), 0)
             reader.join(timeout=5)
-            self.assertTrue(list((profile / 'deps').glob('*.rmeta')))
+            # The temp project uses the runner's default cargo, not the repo pin.
+            # Cargo 1.100 defaults to the build-dir layout (build/<pkg>/<hash>/out).
+            self.assertTrue(list(profile.rglob('libcleanup_lock_proof-*.rmeta')))
         finally:
             if child:
                 if child.poll() is None:
