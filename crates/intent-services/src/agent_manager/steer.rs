@@ -16,7 +16,9 @@ use intent_core::{now_iso, AgentId, Error, Result, WorkspaceId};
 use intent_providers::ProviderConfig;
 use serde_json::{json, Value};
 
-use super::{text_prompt, usage_message_origin, AgentManager, LiveCancel, TurnOptions};
+use super::{
+    text_prompt, turn_stdin_context, usage_message_origin, AgentManager, LiveCancel, TurnOptions,
+};
 use crate::agent_ops::new_message_id;
 use crate::agent_steer::{SteerLease, STEER_DELIVERY};
 
@@ -29,6 +31,29 @@ pub(super) fn steer_metadata(metadata: Option<Value>) -> Value {
     };
     metadata.insert("delivery".into(), json!(STEER_DELIVERY));
     Value::Object(metadata)
+}
+
+/// The steer's text: the user content inside the same `Context:` block an
+/// ordinary turn gives `stdinContext` / `contextReferences`. Per-turn
+/// decorations (snapshot line, role reminder, goal) are not repeated: the
+/// running turn already carries them.
+pub(super) fn steer_prompt(
+    workspace_id: &WorkspaceId,
+    content: &str,
+    options: &TurnOptions,
+) -> Vec<ContentBlock> {
+    let stdin_context = turn_stdin_context(workspace_id, options);
+    let text = crate::harness::latest().compose_turn_prompt(&crate::harness::TurnEnvelopeParams {
+        first_turn_prepend: None,
+        snapshot_line: None,
+        setup_notice: None,
+        stdin_context: stdin_context.as_deref(),
+        naming_nudge: None,
+        role_reminder: None,
+        conversation_goal: None,
+        body: content,
+    });
+    text_prompt(&text)
 }
 
 /// What the agent's live state allows for a steer right now.
@@ -304,7 +329,7 @@ impl AgentManager {
         content: &str,
         options: &TurnOptions,
     ) -> Result<Steered> {
-        let mut prompt: Vec<ContentBlock> = text_prompt(content);
+        let mut prompt: Vec<ContentBlock> = steer_prompt(workspace_id, content, options);
         self.append_resolved_attachments(
             workspace_id,
             &mut prompt,
@@ -312,6 +337,10 @@ impl AgentManager {
             options.file_blocks.as_ref(),
         )
         .await?;
+        prompt.extend(
+            self.note_reference_blocks(workspace_id, options.note_ids.as_ref())
+                .await,
+        );
         match live.method {
             SteerMethod::Steering => {
                 match intent_acp::steering::steer(&live.connection, &live.session_id, &prompt).await
@@ -399,6 +428,33 @@ impl AgentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prompt_text(blocks: &[ContentBlock]) -> String {
+        serde_json::to_value(blocks).unwrap()[0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn steer_prompt_carries_supplied_context() {
+        let ws = WorkspaceId::from_string("ws-1");
+        let plain = steer_prompt(&ws, "steer me", &TurnOptions::default());
+        assert_eq!(prompt_text(&plain), "steer me");
+        let options = TurnOptions {
+            stdin_context: Some("selected lines".into()),
+            ..TurnOptions::default()
+        };
+        let text = prompt_text(&steer_prompt(&ws, "steer me", &options));
+        assert!(text.contains("selected lines"), "{text}");
+        assert!(text.ends_with("steer me"), "{text}");
+        let options = TurnOptions {
+            context_references: Some(json!([{ "type": "file", "path": "src/a.rs" }])),
+            ..TurnOptions::default()
+        };
+        let text = prompt_text(&steer_prompt(&ws, "steer me", &options));
+        assert!(text.contains("src/a.rs"), "{text}");
+    }
 
     #[test]
     fn steer_metadata_merges_into_caller_metadata() {
