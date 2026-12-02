@@ -129,7 +129,7 @@ impl Services {
             .filter(|provider| {
                 !crate::agent_ops::provider_is_disabled(
                     provider.id,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 )
             })
             .map(|provider| ProviderCapability {
@@ -146,22 +146,13 @@ impl Services {
             .collect()
     }
 
-    /// The providers this build knows that this machine's own
-    /// `providers.enabled` switches off, in registry order: the
-    /// `disabledProviders` of its capabilities report.
+    /// The providers this build knows that this machine's own settings turn
+    /// off, in registry order: the `disabledProviders` of its capabilities
+    /// report.
     #[must_use]
     pub fn executor_disabled_providers(&self) -> Vec<String> {
-        let settings = self.effective_settings();
-        intent_providers::ACP_PROVIDERS
-            .iter()
-            .filter(|provider| {
-                crate::agent_ops::provider_is_disabled(
-                    provider.id,
-                    settings.providers.enabled.as_ref(),
-                )
-            })
-            .map(|provider| provider.id.to_owned())
-            .collect()
+        crate::provider_enablement::ProviderEnablement::of(&self.effective_settings())
+            .disabled_provider_ids()
     }
 
     /// Every enabled provider this build knows, with its status and (for a
@@ -183,7 +174,7 @@ impl Services {
         for provider in intent_providers::ACP_PROVIDERS {
             if crate::agent_ops::provider_is_disabled(
                 provider.id,
-                settings.providers.enabled.as_ref(),
+                crate::provider_enablement::ProviderEnablement::of(&settings),
             ) {
                 continue;
             }

@@ -76,28 +76,27 @@ pub(crate) trait MachineReport: Send + Sync {
     /// is cheap to know, keeping what was observed of the others. Never
     /// blocks for long.
     fn reconcile(&self);
-    /// The providers switched off in the machine's own `providers.enabled`,
-    /// read from the current settings. Never blocks for long.
+    /// The providers the machine's own settings turn off, read from the
+    /// current settings. Never blocks for long.
     fn disabled_providers(&self) -> Vec<String>;
 }
 
-/// The machine's `providers.enabled` as the capabilities report last
-/// followed it. The loop compares values rather than reading a settings
-/// change's paths: the settings watch keeps only the newest change, and a
-/// change seen while the loop could not act must still be reported.
-pub(crate) struct EnabledWatch(Option<std::collections::BTreeMap<String, bool>>);
+/// The providers the machine's settings turn off, as the capabilities report
+/// last followed them. The loop compares the effective set rather than
+/// reading a settings change's paths: the settings watch keeps only the
+/// newest change, a change seen while the loop could not act must still be
+/// reported, and a `model.defaultProvider` change can turn an unset provider
+/// on or off.
+pub(crate) struct EnabledWatch(Vec<String>);
 
 impl EnabledWatch {
-    pub(crate) fn new(current: Option<std::collections::BTreeMap<String, bool>>) -> Self {
+    pub(crate) fn new(current: Vec<String>) -> Self {
         Self(current)
     }
 
     /// Whether `current` differs from what the report last followed; if so,
     /// it is what the report follows from now on.
-    pub(crate) fn take_change(
-        &mut self,
-        current: Option<std::collections::BTreeMap<String, bool>>,
-    ) -> bool {
+    pub(crate) fn take_change(&mut self, current: Vec<String>) -> bool {
         if current == self.0 {
             return false;
         }
@@ -1748,7 +1747,12 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
         let service = Arc::downgrade(&service);
         let registry = parts.settings.clone();
         let mut settings = registry.subscribe();
-        let enabled_now = move || registry.snapshot().effective.providers.enabled.clone();
+        let enabled_now = move || {
+            intent_services::feature_api::provider_enablement::ProviderEnablement::of(
+                &registry.snapshot().effective,
+            )
+            .disabled_provider_ids()
+        };
         let mut enabled = EnabledWatch::new(enabled_now());
         async move {
             let mut tick = tokio::time::interval(REPORT_POLL);

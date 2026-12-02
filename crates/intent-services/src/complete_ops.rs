@@ -523,11 +523,11 @@ impl Services {
         // Keep named-profile replacement errors intact; a bare selection uses
         // the existing one-shot unavailable result. Check the resolved route,
         // since a legacy quick-action override can name a different provider.
-        self.ensure_provider_ref_selectable_in(&run_provider, &settings.providers)?;
+        self.ensure_provider_ref_selectable_in(&run_provider, &settings)?;
         if let Err(error) = crate::agent_ops::ensure_provider_enabled(
             "agent.completeOnce",
             &run_provider,
-            settings.providers.enabled.as_ref(),
+            crate::provider_enablement::ProviderEnablement::of(&settings),
         ) {
             return Ok(unavailable(error));
         }
@@ -804,7 +804,7 @@ impl Services {
             .inspect_err(|e| tracing::warn!(error = %e, "quick-action failover skipped: profiles unreadable"))
             .ok()?;
         let settings = self.effective_settings();
-        let enabled = settings.providers.enabled.as_ref();
+        let enabled = crate::provider_enablement::ProviderEnablement::of(&settings);
         let exhausted = self.exhausted_providers();
         match tried {
             Some(tried) => crate::quota_failover::next_candidate_avoiding(

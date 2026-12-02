@@ -31,7 +31,7 @@ impl HostExecutionExt for Services {
         let agents = self.feature_agent_wake();
         let mut enabled_provider_ids: Vec<_> = intent_providers::all_provider_ids()
             .into_iter()
-            .filter(|id| !agents.provider_is_disabled(id, settings.providers.enabled.as_ref()))
+            .filter(|id| !agents.provider_is_disabled(id, &settings))
             .map(str::to_owned)
             .collect();
         enabled_provider_ids.sort_unstable();

@@ -2703,32 +2703,31 @@ async fn a_requested_refresh_that_changes_the_report_reaches_every_link() {
     node.stop().await;
 }
 
-/// The report follows the enabled set by value: a change is reported once,
+/// The report follows the disabled set by value: a change is reported once,
 /// however many settings notices it arrived in (or none, when a newer
 /// notice replaced it), and changing back before the loop acts reports
 /// nothing.
 #[test]
 fn an_enabled_set_change_is_taken_once_by_value() {
-    let set = |pairs: &[(&str, bool)]| {
-        Some(
-            pairs
-                .iter()
-                .map(|(id, on)| ((*id).to_owned(), *on))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-        )
-    };
-    let mut watch = EnabledWatch::new(None);
-    assert!(!watch.take_change(None), "unchanged");
-    assert!(
-        watch.take_change(set(&[("codex", false)])),
-        "disabled codex"
-    );
-    assert!(
-        !watch.take_change(set(&[("codex", false)])),
-        "already taken"
-    );
-    assert!(watch.take_change(set(&[("codex", true)])), "enabled again");
-    assert!(watch.take_change(None), "back to the default");
+    let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let mut watch = EnabledWatch::new(set(&[]));
+    assert!(!watch.take_change(set(&[])), "unchanged");
+    assert!(watch.take_change(set(&["codex"])), "disabled codex");
+    assert!(!watch.take_change(set(&["codex"])), "already taken");
+    assert!(watch.take_change(set(&[])), "enabled again");
+}
+
+/// The watched set is the effective one, so a default-provider change that
+/// turns an unset provider on is a change, with the map untouched.
+#[test]
+fn a_default_provider_change_changes_the_watched_set() {
+    use intent_services::feature_api::provider_enablement::ProviderEnablement;
+    let mut settings = intent_core::settings_file::SettingsFile::default();
+    settings.providers.enabled = Some([("claude-code".to_owned(), true)].into());
+    settings.model.default_provider = Some("claude-code".into());
+    let mut watch = EnabledWatch::new(ProviderEnablement::of(&settings).disabled_provider_ids());
+    settings.model.default_provider = Some("codex".into());
+    assert!(watch.take_change(ProviderEnablement::of(&settings).disabled_provider_ids()));
 }
 
 fn observed(id: &str, status: ProviderStatus, models: &[&str]) -> ProviderCapability {

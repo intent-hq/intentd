@@ -157,6 +157,7 @@ fn bounded_diagnostics(mut header: Value, sections: &DiagnosticsSections, limit:
 pub(crate) const MAX_MESSAGE_ID_LEN: usize = 256;
 
 use crate::agent_subscriptions::CompletionWatch;
+use crate::provider_enablement::ProviderEnablement;
 
 /// `waitMode` value that defers the completion watch into an `after_all`
 /// delegation group (AS-4) rather than registering a standalone ungrouped
@@ -1515,11 +1516,7 @@ fn resolve_delegate_provider(
     match crate::agent_session::derived_default_provider(&settings) {
         Some(derived) => {
             services.ensure_selectable_provider("agent.delegate", &derived)?;
-            services.ensure_provider_available_for(
-                "agent.delegate",
-                &derived,
-                &settings.providers,
-            )?;
+            services.ensure_provider_available_for("agent.delegate", &derived, &settings)?;
             Ok(Some(derived))
         }
         None => Err(crate::agent_session::no_default_provider_error(
@@ -1545,11 +1542,7 @@ fn resolve_specialist_provider(
     });
     if let Some(provider) = provider.as_deref() {
         services.ensure_selectable_provider(method, provider)?;
-        services.ensure_provider_available_for(
-            method,
-            provider,
-            &services.effective_settings().providers,
-        )?;
+        services.ensure_provider_available_for(method, provider, &services.effective_settings())?;
     }
     Ok(provider)
 }
@@ -1593,7 +1586,7 @@ impl Services {
             services.ensure_provider_available_for(
                 method,
                 &candidate,
-                &services.effective_settings().providers,
+                &services.effective_settings(),
             )
         })
         .await
@@ -1652,19 +1645,17 @@ pub(crate) fn resolve_delegate_provider_preview(
     crate::agent_session::derived_default_provider(&services.effective_settings())
 }
 
-/// Reject a known provider id that the user explicitly disabled in the
-/// `providers.enabled` settings map (`enabled[id] == false`, for providers
-/// with [`intent_providers::ProviderConfig::can_be_disabled`]) with a
-/// distinct "not enabled" `-32602` (monorepo#3178). Disabled beats installed:
-/// a disabled provider must fail fast at every create/delegate front door
-/// regardless of whether its binary (or npx) would resolve. An absent map or
-/// absent entry means enabled (the settings default).
+/// Reject a known provider id that settings turn off
+/// ([`ProviderEnablement`], PROTOCOL §5.12 "Effective provider enablement")
+/// with a distinct "not enabled" `-32602` (monorepo#3178). Disabled beats
+/// installed: a disabled provider must fail fast at every create/delegate
+/// front door regardless of whether its binary (or npx) would resolve.
 pub(crate) fn ensure_provider_enabled(
     method: &str,
     provider_id: &str,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
+    enablement: ProviderEnablement<'_>,
 ) -> Result<()> {
-    if provider_is_disabled(provider_id, enabled) {
+    if enablement.is_disabled(provider_id) {
         let display = intent_providers::provider_config(provider_id).display_name;
         return Err(Error::InvalidParams(format!(
             "{method}: provider \"{provider_id}\" ({display}) is not enabled — enable it in \
@@ -1674,24 +1665,10 @@ pub(crate) fn ensure_provider_enabled(
     Ok(())
 }
 
-/// The predicate half of [`ensure_provider_enabled`]: a registered provider
-/// with [`intent_providers::ProviderConfig::can_be_disabled`] whose
-/// `providers.enabled[id]` entry is `false`. An absent map or absent entry
-/// means enabled (the settings default); providers that cannot be disabled
-/// and unregistered ids are never disabled.
-pub(crate) fn provider_is_disabled(
-    provider_id: &str,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
-) -> bool {
-    intent_providers::find_provider(intent_providers::base_provider_id(provider_id))
-        .is_some_and(|provider| provider_config_is_disabled(provider, enabled))
-}
-
-fn provider_config_is_disabled(
-    provider: &intent_providers::ProviderConfig,
-    enabled: Option<&std::collections::BTreeMap<String, bool>>,
-) -> bool {
-    provider.can_be_disabled && enabled.is_some_and(|m| m.get(provider.id) == Some(&false))
+/// The predicate half of [`ensure_provider_enabled`]; see
+/// [`ProviderEnablement::is_disabled`].
+pub(crate) fn provider_is_disabled(provider_id: &str, enablement: ProviderEnablement<'_>) -> bool {
+    enablement.is_disabled(provider_id)
 }
 
 /// Where a turn-start re-home lands (intent-hq/intent#5737): the target
@@ -1725,7 +1702,7 @@ pub(crate) fn resolve_disabled_provider_rehome(
 ) -> Option<DisabledProviderRehome> {
     let provider = crate::agent_session::derived_default_provider(settings)?;
     services
-        .ensure_provider_available_for(method, &provider, &settings.providers)
+        .ensure_provider_available_for(method, &provider, &settings)
         .ok()?;
     // Create-seam parity: a settings-chain model that provably belongs to
     // another provider is dropped to the CLI default, never an error the
@@ -1768,9 +1745,9 @@ pub(crate) fn resolve_disabled_provider_rehome(
 pub(crate) fn ensure_provider_available(
     method: &str,
     provider_id: &str,
-    providers: &intent_core::settings_file::ProvidersSettings,
+    settings: &intent_core::settings_file::SettingsFile,
 ) -> Result<()> {
-    ensure_provider_available_checked(method, provider_id, providers, true)
+    ensure_provider_available_checked(method, provider_id, settings, true)
 }
 
 /// [`ensure_provider_available`] with the bare auth-verdict gate optional:
@@ -1780,10 +1757,11 @@ pub(crate) fn ensure_provider_available(
 pub(crate) fn ensure_provider_available_checked(
     method: &str,
     provider_id: &str,
-    providers: &intent_core::settings_file::ProvidersSettings,
+    settings: &intent_core::settings_file::SettingsFile,
     check_bare_verdict: bool,
 ) -> Result<()> {
-    ensure_provider_enabled(method, provider_id, providers.enabled.as_ref())?;
+    ensure_provider_enabled(method, provider_id, ProviderEnablement::of(settings))?;
+    let providers = &settings.providers;
     if check_bare_verdict {
         ensure_provider_authenticated(
             method,
@@ -6350,7 +6328,7 @@ impl Services {
             ensure_provider_enabled(
                 method,
                 p,
-                self.effective_settings().providers.enabled.as_ref(),
+                ProviderEnablement::of(&self.effective_settings()),
             )?;
             // A profile is gated on its own saved settings' verdict, never
             // the base provider's Default verdict.
@@ -6775,7 +6753,10 @@ impl Services {
             let placement = match key {
                 MachineOrderKey::Local => {
                     let settings = self.effective_settings();
-                    if provider_is_disabled(base, settings.providers.enabled.as_ref()) {
+                    if provider_is_disabled(
+                        base,
+                        crate::provider_enablement::ProviderEnablement::of(&settings),
+                    ) {
                         local_disabled = true;
                         continue;
                     }
@@ -8129,7 +8110,7 @@ impl Services {
                 self.ensure_provider_available_for(
                     "agent.setModel",
                     &pid,
-                    &self.effective_settings().providers,
+                    &self.effective_settings(),
                 )?;
             }
             Some(pid)
@@ -14839,7 +14820,7 @@ impl Services {
                         services.ensure_provider_available_for(
                             "agent.delegate",
                             provider_param,
-                            &services.effective_settings().providers,
+                            &services.effective_settings(),
                         )?;
                     }
                     Some(provider_param.to_string())
@@ -15302,7 +15283,7 @@ impl Services {
                 self.ensure_provider_available_for(
                     "agent.delegate",
                     provider_param,
-                    &self.effective_settings().providers,
+                    &self.effective_settings(),
                 )?;
             }
         }
@@ -23266,7 +23247,10 @@ impl Services {
                     .flatten()?
             }
         };
-        if provider_is_disabled(&provider, settings.providers.enabled.as_ref()) {
+        if provider_is_disabled(
+            &provider,
+            crate::provider_enablement::ProviderEnablement::of(&settings),
+        ) {
             let display = intent_providers::provider_config(&provider).display_name;
             return Some(format!(
                 "provider \"{provider}\" ({display}) is not enabled"
