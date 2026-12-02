@@ -28,9 +28,12 @@ pub enum RequestLabel {
     /// queues or waiters, the MCP hub or owner-only store rows; or it is not
     /// proven yet. The default.
     OwnerOnly,
-    /// It is expected to open no store write transaction (a first pass by
-    /// name, checked on a sample). Not "replica-safe": many replies read
-    /// live state that only the owner process has.
+    /// The request opens no store write transaction and reaches no
+    /// owner-only store work (every one is run by the orchestrator's
+    /// `read_only_methods_open_no_write`). Work it hands to the owner (a
+    /// detached task, a durable event) and the process-local state it reads
+    /// are pinned there. Not "replica-safe": many replies read live state
+    /// that only the owner process has.
     ReadOnly,
 }
 
@@ -114,10 +117,12 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("app.complete", OwnerOnly),
     ("app.exec.run", OwnerOnly),
     ("app.fs.delete", OwnerOnly),
-    ("app.fs.list", ReadOnly),
+    // The privileged app reads (fs list, read and stat, secrets list) write
+    // an audit row per call, allowed or denied (`app_privileged_call`).
+    ("app.fs.list", OwnerOnly),
     ("app.fs.mkdir", OwnerOnly),
-    ("app.fs.read", ReadOnly),
-    ("app.fs.stat", ReadOnly),
+    ("app.fs.read", OwnerOnly),
+    ("app.fs.stat", OwnerOnly),
     ("app.fs.write", OwnerOnly),
     ("app.get", ReadOnly),
     ("app.install", OwnerOnly),
@@ -131,7 +136,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("app.revoke", OwnerOnly),
     ("app.secrets.dismiss", OwnerOnly),
     ("app.secrets.forget", OwnerOnly),
-    ("app.secrets.list", ReadOnly),
+    ("app.secrets.list", OwnerOnly),
     ("app.secrets.provide", OwnerOnly),
     ("app.secrets.request", OwnerOnly),
     ("app.session.close", OwnerOnly),

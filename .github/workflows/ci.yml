@@ -2910,6 +2910,23 @@ jobs:
         run: cargo clippy -p intentd-orchestrator --features postgres --all-targets --no-deps -- -D warnings
       - name: Orchestrator tests
         run: cargo nextest run -p intentd-orchestrator --features postgres
+      # Stage C's request-write switch (INTENTD_ORCHESTRATOR_REQUEST_WRITES,
+      # off by default in production) on, for the suites that serve a
+      # tenant's clients through the router: in process (they turn the
+      # switch on from the env, tests/common) and the binary-spawning ones,
+      # which inherit it. The request-safe RPCs then run in the request-write
+      # scope. No rebuild (same features); runs in well under a minute.
+      # request_writes_e2e and request_write_scope already run both ways in
+      # the step above. The two-process gate suites call Services directly,
+      # not the router, so the switch would not change them.
+      - name: Orchestrator tests (request writes on)
+        env:
+          INTENTD_ORCHESTRATOR_REQUEST_WRITES: '1'
+        run: >-
+          cargo nextest run -p intentd-orchestrator --features postgres
+          -E 'binary(client_listener) | binary(status_extras) | binary(tenant_settings)
+          | binary(remote_agent_turn) | binary(fence_shutdown_logs) | binary(lease_wait)
+          | binary(clean_shutdown) | binary(process_startup)'
 
 
   # intent-passkey (the WebAuthn sidecar, its own Cargo workspace under

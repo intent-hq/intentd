@@ -1490,47 +1490,687 @@ async fn concurrent_first_note_lists_seed_one_spec() {
     assert_eq!(versions.len(), 1, "one seed written");
 }
 
-/// A sample of read-only methods opens no write inside the scope.
+/// What the read-only sweep's calls read: one workspace with a git checkout
+/// and one of everything a read names, seeded outside the scope.
+struct ReadSeed {
+    ws: WorkspaceId,
+    sibling: WorkspaceId,
+    sibling_note: NoteId,
+    checkout: tempfile::TempDir,
+    head: String,
+    agent: AgentId,
+    message: String,
+    note: NoteId,
+    version: i64,
+    task: NoteId,
+    comment: String,
+    conversation: String,
+}
+
+/// Run `git args` in `dir`, isolated from the host's git config; stdout.
+fn git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The read-only sweep's app, installed and approved.
+const READ_APP: &str = "read-only-sweep-app";
+
+async fn seed_reads(api: &Services, store: &Store) -> ReadSeed {
+    let checkout = tempfile::tempdir().expect("a checkout");
+    git(checkout.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(checkout.path().join("README.md"), "read me\n").unwrap();
+    git(checkout.path(), &["add", "README.md"]);
+    git(checkout.path(), &["commit", "-q", "-m", "first"]);
+    let head = git(checkout.path(), &["rev-parse", "HEAD"]);
+    let ws = WorkspaceId::new();
+    let mut row = fixtures::workspace(&ws);
+    row.worktree_path = Some(checkout.path().to_string_lossy().into_owned());
+    store
+        .insert_workspace(&row)
+        .await
+        .expect("seed the workspace");
+    seed_home(store, &ws).await;
+    let agent = seed_unseen_session(store, &ws).await;
+    let message = store
+        .get_agent_messages(&agent, Some(1))
+        .await
+        .expect("read the messages")
+        .pop()
+        .expect("the last message")
+        .id;
+    let task = seed_task(api, &ws, "A task").await;
+    let (note, comment) = seed_comment(api, &ws).await;
+    let versions = call(
+        api,
+        "note.listVersions",
+        json!({ "workspaceId": ws, "noteId": note }),
+    )
+    .await;
+    let version = result(&versions)
+        .as_array()
+        .and_then(|v| v.iter().find_map(|v| v["v"].as_i64()))
+        .expect("a version");
+    let (conversation, _) = seed_discussion(api, store, &ws).await;
+    let sibling = seed_workspace(store).await;
+    let sibling_note = seed_note(api, &sibling, "Sibling", "sibling body").await;
+    seed_app(api, store, READ_APP).await;
+    ReadSeed {
+        ws,
+        sibling,
+        sibling_note,
+        checkout,
+        head,
+        agent,
+        message,
+        note,
+        version,
+        task,
+        comment,
+        conversation,
+    }
+}
+
+/// Who calls a read-only method in the sweep.
+enum ReadCaller {
+    Daemon,
+    /// The primary as a human wire caller.
+    Human,
+    /// The sweep app's own session.
+    App,
+}
+
+/// The sweep's call of read-only `method`: its caller and params.
+fn read_call(method: &str, seed: &ReadSeed) -> (ReadCaller, Value) {
+    let ws = &seed.ws;
+    let mut caller = ReadCaller::Daemon;
+    let mut params = json!({ "workspaceId": ws });
+    let extra = match method {
+        m if m.starts_with("agent.") => json!({
+            "agentId": seed.agent, "messageId": seed.message, "blockId": "0",
+            "sessionId": seed.agent,
+        }),
+        "app.audit.list" | "app.get" => json!({ "appId": READ_APP }),
+        "app.storage.get" | "app.storage.list" => {
+            caller = ReadCaller::App;
+            json!({ "key": "k" })
+        }
+        "comment.getThread" | "comment.list" => {
+            json!({ "noteId": seed.note, "commentId": seed.comment })
+        }
+        "metrics.getAgentStats" | "secret.list" => json!({ "agentId": seed.agent }),
+        "crossWorkspace.listNotes" => json!({ "targetWorkspaceId": seed.sibling }),
+        "crossWorkspace.readNote" => {
+            json!({ "targetWorkspaceId": seed.sibling, "noteId": seed.sibling_note })
+        }
+        m if m.starts_with("discussion.") || m == "push.status" => {
+            caller = ReadCaller::Human;
+            json!({ "conversationId": seed.conversation })
+        }
+        "file.list" | "file.tree" => json!({ "path": "." }),
+        m if m.starts_with("file.") => json!({ "path": "README.md" }),
+        "git.commitDetails" => json!({ "sha": seed.head, "hash": seed.head }),
+        "git.showFile" | "git.showFileChunk" => {
+            json!({ "path": "README.md", "filePath": "README.md", "ref": "HEAD" })
+        }
+        "git.getRemoteUrl" => json!({ "repoPath": seed.checkout.path() }),
+        "github.branches.listCached" => json!({ "owner": "o", "repo": "r" }),
+        "identity.authStatus"
+        | "identity.getUser"
+        | "sourceControl.authStatus"
+        | "sourceControl.getUser" => json!({ "provider": "github" }),
+        "note.get" | "note.listVersions" | "note.lineAttribution.load" | "note.listTasks" => {
+            json!({ "noteId": seed.note })
+        }
+        "note.getVersion" => json!({ "noteId": seed.note, "v": seed.version }),
+        "rules.get" => json!({ "ruleType": "user" }),
+        "settings.get" => json!({ "path": DOCUMENT_KEY }),
+        "sourceControl.gitlab.childGit.get" => return (ReadCaller::Human, json!({})),
+        "stats.getUsage" => json!({ "period": "24h" }),
+        "task.get" | "task.getMyTask" => json!({ "noteId": seed.task, "taskNoteId": seed.task }),
+        "workspace.findByPullRequest" => json!({ "url": "https://github.com/o/r/pull/1" }),
+        _ => json!({}),
+    };
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    (caller, params)
+}
+
+/// Read-only methods the sweep cannot run to a successful reply here, and
+/// why. They still run, so their writes are still checked; one that starts
+/// succeeding fails the test until it is taken off this list.
+const READ_ONLY_UNRUN: &[(&str, &str)] = &[
+    (
+        "agent.getMessageBlock",
+        "needs a message with content blocks",
+    ),
+    (
+        "agent.importableSessions.list",
+        "off on an orchestrator: agents run only on machines",
+    ),
+    (
+        "cloudMachines.list",
+        "no cloud or exposed machines in the test Services",
+    ),
+    (
+        "crossWorkspace.listNotes",
+        "internal error in the test Services (not diagnosed)",
+    ),
+    (
+        "crossWorkspace.listSiblings",
+        "internal error in the test Services (not diagnosed)",
+    ),
+    (
+        "crossWorkspace.readNote",
+        "internal error in the test Services (not diagnosed)",
+    ),
+    (
+        "file-tracking.getAgentLocks",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file-tracking.getChanges",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file-tracking.loadCommits",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file.exists",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file.getAttachmentInfo",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file.list",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file.read",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file.readChunk",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file.stat",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "file.tree",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.branchDiff",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.branchStatus",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.changes",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.checkMergeConflicts",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.commitDetails",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.commits",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.diffs",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.getBranches",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.numstat",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.showFile",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.showFileChunk",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    (
+        "git.status",
+        "reads the checkout on the workspace's home machine; no machine is connected",
+    ),
+    ("github.getReviewThreads", "needs a GitHub connection"),
+    ("github.getUser", "needs a GitHub connection"),
+    ("github.issues.get", "needs a GitHub connection"),
+    ("github.issues.list", "needs a GitHub connection"),
+    ("github.issues.search", "needs a GitHub connection"),
+    ("github.listReviewComments", "needs a GitHub connection"),
+    ("github.pulls.checks", "needs a GitHub connection"),
+    ("github.pulls.files", "needs a GitHub connection"),
+    ("github.pulls.get", "needs a GitHub connection"),
+    ("github.pulls.list", "needs a GitHub connection"),
+    ("github.pulls.reviews", "needs a GitHub connection"),
+    ("github.pulls.search", "needs a GitHub connection"),
+    ("github.relatedRepos.list", "needs a GitHub connection"),
+    ("github.repoConfig.get", "needs a GitHub connection"),
+    ("github.repos.get", "needs a GitHub connection"),
+    ("github.repos.list", "needs a GitHub connection"),
+    ("github.repos.owners", "needs a GitHub connection"),
+    ("github.repos.search", "needs a GitHub connection"),
+    ("github.users.search", "needs a GitHub connection"),
+    (
+        "hook.list",
+        "a feature service the test Services does not wire (internal error)",
+    ),
+    (
+        "host.executionContext",
+        "internal error in the test Services (not diagnosed)",
+    ),
+    ("host.invite.searchAccounts", "needs a forge account search"),
+    ("linear.authStatus", "needs a Linear connection"),
+    ("linear.getIssue", "needs a Linear connection"),
+    ("linear.listIssues", "needs a Linear connection"),
+    ("linear.listLabels", "needs a Linear connection"),
+    ("linear.listProjects", "needs a Linear connection"),
+    ("linear.listTeams", "needs a Linear connection"),
+    ("linear.listWorkflowStates", "needs a Linear connection"),
+    ("linear.searchIssues", "needs a Linear connection"),
+    ("linear.viewer", "needs a Linear connection"),
+    ("mcp.oauth.get", "needs an MCP server"),
+    ("mcp.servers.getStatus", "needs an MCP server"),
+    ("note.readAsset", "needs a saved asset"),
+    ("note.readAssetChunk", "needs a saved asset"),
+    (
+        "remoteMachines.backendInfo",
+        "no cloud or exposed machines in the test Services",
+    ),
+    (
+        "remoteMachines.list",
+        "no cloud or exposed machines in the test Services",
+    ),
+    ("script.get", "needs a script"),
+    (
+        "script.list",
+        "a feature service the test Services does not wire (internal error)",
+    ),
+    ("script.output", "needs a script"),
+    ("script.status", "needs a script"),
+    ("scriptMonitor.get", "needs a script monitor"),
+    (
+        "scriptMonitor.list",
+        "a feature service the test Services does not wire (internal error)",
+    ),
+    ("sentry.authStatus", "needs a Sentry connection"),
+    ("sentry.getIssue", "needs a Sentry connection"),
+    ("sentry.listIssues", "needs a Sentry connection"),
+    ("sentry.listProjects", "needs a Sentry connection"),
+    ("sentry.searchIssues", "needs a Sentry connection"),
+    (
+        "sourceControl.gitlab.childGit.get",
+        "refused to the test caller (not diagnosed)",
+    ),
+    (
+        "sourceControl.read.list",
+        "needs a captured repository read context",
+    ),
+    ("specialist.get", "needs a specialist"),
+    ("terminal.getBuffer", "needs a terminal (PTY)"),
+    (
+        "terminal.list",
+        "a feature service the test Services does not wire (internal error)",
+    ),
+    ("terminal.readOutput", "needs a terminal (PTY)"),
+    ("workspace.export.read", "needs a workspace export"),
+    (
+        "workspace.transfer.plan",
+        "internal error in the test Services (not diagnosed)",
+    ),
+];
+
+/// Owner-local machinery a read-only method hands work to, which runs (and
+/// may write) as the owner outside the request: `spawn_daemon`,
+/// `store_tasks` and `settings_tasks` are detached tasks, `event_writer` a
+/// durable event. Stage D: a replica must not start this work, or must send
+/// the method to the owner.
+const HANDOFF_GATES: &[&str] = &[
+    "event_writer",
+    "settings_tasks",
+    "spawn_daemon",
+    "store_tasks",
+];
+
+/// Every read-only method whose sweep call hands work to the owner, with
+/// the hand-offs (from [`HANDOFF_GATES`]).
+const READ_ONLY_HANDOFFS: &[(&str, &[&str])] = &[
+    ("agent.getSessionStats", &["event_writer"]),
+    ("identity.authStatus", &["settings_tasks", "spawn_daemon"]),
+    ("identity.getUser", &["settings_tasks", "spawn_daemon"]),
+    ("mcp.servers.list", &["spawn_daemon"]),
+    ("principal.list", &["settings_tasks", "spawn_daemon"]),
+    ("principal.me", &["settings_tasks", "spawn_daemon"]),
+    ("push.status", &["spawn_daemon"]),
+    ("repo.list", &["spawn_daemon", "store_tasks"]),
+    ("sentry.authStatus", &["spawn_daemon"]),
+    ("sentry.listIssues", &["spawn_daemon"]),
+    ("sentry.listProjects", &["spawn_daemon"]),
+    ("settings.list", &["spawn_daemon"]),
+    ("skill.list", &["event_writer"]),
+    (
+        "workspace.members.list",
+        &["settings_tasks", "spawn_daemon"],
+    ),
+];
+
+/// Every read-only method whose sweep call reads process-local state, with
+/// the gates (accepted ones included). Its reply is only as complete as
+/// this process's view: correct in stage C, where every request runs in
+/// the owner; stage D needs a shared source or the owner to answer.
+const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
+    (
+        "accept-changes.getStatus",
+        &["ac_status_inflight", "git_status_cache"],
+    ),
+    (
+        "agent.diagnostics",
+        &[
+            "agent_manager",
+            "agent_queues",
+            "agent_subscriptions",
+            "draining_queue_entries",
+            "event_subscriptions",
+            "last_turn_silent_tails",
+            "live_turns",
+        ],
+    ),
+    (
+        "agent.get",
+        &[
+            "agent_manager",
+            "agent_steer",
+            "agent_subscriptions",
+            "context_usages",
+            "pending_agent_deletes",
+            "profile_activation",
+            "settings_registry",
+        ],
+    ),
+    ("agent.getConversation", &["agent_manager"]),
+    (
+        "agent.getSession",
+        &[
+            "agent_manager",
+            "agent_steer",
+            "pending_agent_deletes",
+            "settings_registry",
+        ],
+    ),
+    ("agent.getSessionStats", &["session_stats_cache"]),
+    (
+        "agent.getSubscriptions",
+        &["agent_subscriptions", "event_subscriptions"],
+    ),
+    (
+        "agent.list",
+        &[
+            "agent_list_cache",
+            "agent_manager",
+            "agent_steer",
+            "agent_subscriptions",
+            "context_usages",
+            "pending_agent_deletes",
+            "profile_activation",
+            "settings_registry",
+        ],
+    ),
+    ("agent.listActive", &["agent_manager"]),
+    ("agent.listInterrupted", &["startup_resume_candidates"]),
+    ("agent.memoryUsage", &["agent_manager"]),
+    ("agent.pendingPermissions", &["agent_manager"]),
+    ("agent.workers.list", &["agent_workers"]),
+    ("app.get", &["apps"]),
+    ("app.list", &["apps"]),
+    ("app.pendingPermissions", &["apps"]),
+    ("app.storage.get", &["apps"]),
+    ("app.storage.list", &["apps"]),
+    ("github.authStatus", &["github_auth_flow", "secrets"]),
+    (
+        "github.branches.listCached",
+        &["secrets", "settings_registry"],
+    ),
+    ("github.getUser", &["secrets"]),
+    (
+        "github.repos.list",
+        &["execution_invalidation", "secrets", "settings_registry"],
+    ),
+    (
+        "github.repos.owners",
+        &["execution_invalidation", "secrets", "settings_registry"],
+    ),
+    (
+        "identity.authStatus",
+        &["collaboration_auth", "gitlab_secret_store"],
+    ),
+    (
+        "identity.getUser",
+        &["collaboration_auth", "gitlab_secret_store"],
+    ),
+    ("linear.authStatus", &["secrets"]),
+    ("linear.listIssues", &["secrets"]),
+    ("linear.listLabels", &["secrets"]),
+    ("linear.listProjects", &["secrets"]),
+    ("linear.listTeams", &["secrets"]),
+    ("linear.listWorkflowStates", &["secrets"]),
+    ("linear.viewer", &["secrets"]),
+    (
+        "mcp.servers.list",
+        &["mcp_hub", "secrets", "settings_registry"],
+    ),
+    ("presence.snapshot", &["presence"]),
+    ("principal.list", &["principal_identity_refreshed_at"]),
+    ("principal.me", &["principal_identity_refreshed_at"]),
+    ("providers.catalog", &["provider_profiles"]),
+    (
+        "providers.profiles.list",
+        &["profile_activation", "provider_profiles"],
+    ),
+    (
+        "push.status",
+        &["push_relay", "secrets", "settings_registry"],
+    ),
+    ("remoteLinkTraffic.snapshot", &["link_traffic"]),
+    ("repo.list", &["settings_registry"]),
+    ("secret.list", &["secret_vault"]),
+    ("sentry.authStatus", &["secrets", "settings_registry"]),
+    ("sentry.listIssues", &["secrets", "settings_registry"]),
+    ("sentry.listProjects", &["secrets", "settings_registry"]),
+    (
+        "settings.get",
+        &[
+            "secrets",
+            "settings_registry",
+            "settings_revision",
+            "settings_revision_gate",
+            "settings_secret_gates",
+        ],
+    ),
+    (
+        "settings.list",
+        &[
+            "secrets",
+            "settings_registry",
+            "settings_revision",
+            "settings_revision_gate",
+            "settings_secret_gates",
+        ],
+    ),
+    (
+        "sourceControl.authStatus",
+        &["github_auth_flow", "secrets", "settings_registry"],
+    ),
+    ("sourceControl.getUser", &["secrets", "settings_registry"]),
+    ("unsloth.status", &["agent_manager"]),
+    (
+        "voice.getWorkspaceVocabulary",
+        &["secrets", "settings_registry", "workspace_vocabulary"],
+    ),
+    (
+        "workspace.get",
+        &[
+            "agent_activity",
+            "agent_attention",
+            "agent_subscriptions",
+            "agent_workers",
+            "display_status_cache",
+            "home_setup_status",
+            "home_setups",
+            "pending_workspace_deletes",
+        ],
+    ),
+    ("workspace.getAutoCommit", &["settings_registry"]),
+    (
+        "workspace.list",
+        &[
+            "agent_activity",
+            "agent_attention",
+            "agent_subscriptions",
+            "agent_workers",
+            "display_status_cache",
+            "home_setups",
+            "pending_workspace_deletes",
+        ],
+    ),
+    (
+        "workspace.members.list",
+        &["principal_identity_refreshed_at", "settings_registry"],
+    ),
+];
+
+/// Every read-only method, run through the router inside the scope on an
+/// owner store, opens no write and reaches no owner-only store work. Each
+/// gets a fresh `Services` (so per-process once-guards fire for each), and
+/// the owner-local state it reads or hands work to is pinned in
+/// [`READ_ONLY_HANDOFFS`] and [`READ_ONLY_OWNER_LOCAL_READS`]; those it
+/// cannot run here are in [`READ_ONLY_UNRUN`] with the reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sampled_read_only_methods_open_no_write() {
+async fn read_only_methods_open_no_write() {
     let Some(pool) = pool().await else { return };
     let tenant = tenant("read-only");
     let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
-    let api = services(&store);
-    let ws = seed_workspace(&store).await;
-    seed_unseen_session(&store, &ws).await;
+    let seed = seed_reads(&services(&store), &store).await;
 
-    let mut wrote = Vec::new();
-    for method in [
-        "workspace.get",
-        "workspace.list",
-        "workspace.getAutoCommit",
-        "workspace.getContext",
-        "workspace.getUiContext",
-        "workspace.members.list",
-        "workspace.getSetupScript",
-        "task.list",
-        "comment.list",
-        "discussion.list",
-        "hook.list",
-        "prMonitor.list",
-        "settings.list",
-        "agent.list",
-    ] {
-        assert_eq!(
-            request_role::label(method),
-            Some(RequestLabel::ReadOnly),
-            "{method}"
-        );
-        let (_reply, counts) = scoped_call(&api, method, json!({ "workspaceId": ws })).await;
+    let mut failures = Vec::new();
+    let mut unrun = Vec::new();
+    let mut handoffs = Vec::new();
+    let mut reads = Vec::new();
+    for method in request_role::methods_labelled(RequestLabel::ReadOnly) {
+        let api = services(&store);
+        let (caller, params) = read_call(method, &seed);
+        let caller = match caller {
+            ReadCaller::Daemon => Caller::Daemon,
+            ReadCaller::Human => primary_human(&store).await,
+            ReadCaller::App => app_caller(&api, READ_APP).await,
+        };
+        let call = scoped_call_as(&api, caller, method, params);
+        let Ok((reply, counts)) = tokio::time::timeout(test_timeout(LONG_TTL), call).await else {
+            failures.push(format!("{method}: no reply"));
+            continue;
+        };
         if counts.writes_opened > 0 || !counts.owner_writes.is_empty() {
-            wrote.push((method, counts));
+            failures.push(format!("{method}: wrote; label it OwnerOnly: {counts:?}"));
+        }
+        if let Some(error) = reply.get("error") {
+            unrun.push((
+                method,
+                error["message"].as_str().unwrap_or_default().to_owned(),
+            ));
+        }
+        let mut gates: Vec<&str> = counts
+            .owner_local
+            .iter()
+            .chain(&counts.accepted)
+            .copied()
+            .collect();
+        gates.sort_unstable();
+        gates.dedup();
+        let (handed, read): (Vec<&str>, Vec<&str>) = gates
+            .into_iter()
+            .partition(|gate| HANDOFF_GATES.contains(gate));
+        if !handed.is_empty() {
+            handoffs.push((method, handed));
+        }
+        if !read.is_empty() {
+            reads.push((method, read));
         }
     }
-    assert!(
-        wrote.is_empty(),
-        "these ReadOnly methods wrote; label them OwnerOnly: {wrote:?}"
-    );
+    let listed: Vec<&str> = READ_ONLY_UNRUN.iter().map(|(m, _)| *m).collect();
+    let ran: Vec<&str> = unrun.iter().map(|(m, _)| *m).collect();
+    if ran != listed {
+        failures.push(format!(
+            "READ_ONLY_UNRUN is out of date (give a new method a fixture in read_call, or list \
+             it with the reason; drop one that runs now); the errors now:\n{}",
+            unrun
+                .iter()
+                .map(|(m, e)| format!("    ({m:?}, {e:?}),"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    let pinned = |list: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+        list.iter()
+            .map(|(m, g)| ((*m).to_owned(), g.iter().map(|g| (*g).to_owned()).collect()))
+            .collect()
+    };
+    let observed = |list: &[(&str, Vec<&str>)]| -> Vec<(String, Vec<String>)> {
+        list.iter()
+            .map(|(m, g)| ((*m).to_owned(), g.iter().map(|g| (*g).to_owned()).collect()))
+            .collect()
+    };
+    let render = |list: &[(&str, Vec<&str>)]| -> String {
+        list.iter()
+            .map(|(m, g)| format!("    ({m:?}, &{g:?}),"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if observed(&handoffs) != pinned(READ_ONLY_HANDOFFS) {
+        failures.push(format!(
+            "READ_ONLY_HANDOFFS is out of date (a new hand-off from a read is a stage D item; \
+             say why in its comment); now:\n{}",
+            render(&handoffs)
+        ));
+    }
+    if observed(&reads) != pinned(READ_ONLY_OWNER_LOCAL_READS) {
+        failures.push(format!(
+            "READ_ONLY_OWNER_LOCAL_READS is out of date; now:\n{}",
+            render(&reads)
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Wait until `tenant`'s lease has expired by the database clock.

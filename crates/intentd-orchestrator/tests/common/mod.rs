@@ -250,3 +250,18 @@ pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
+
+/// Turn the request-write switch on in this test process when
+/// `INTENTD_ORCHESTRATOR_REQUEST_WRITES` says so, as the orchestrator's
+/// start does: the store-postgres CI job reruns the suites that serve a
+/// tenant's clients with it on, so their request-safe RPCs run in the
+/// request-write scope. The binary's own tripwire log is checked by
+/// `request_writes_e2e`.
+pub fn request_writes_from_env() {
+    let raw = std::env::var(intentd_orchestrator::REQUEST_WRITES_ENV).ok();
+    if intentd_orchestrator::request_writes_from_env(raw.as_deref())
+        .expect("a valid request-writes switch")
+    {
+        intent_transport::request_role::enable_request_write_scope();
+    }
+}

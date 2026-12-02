@@ -1,7 +1,8 @@
 //! The orchestrator binary with `INTENTD_ORCHESTRATOR_REQUEST_WRITES` on and
-//! off: the four request-safe RPCs (`intent_transport::request_role`)
-//! succeed over the local socket and a subscribed client sees their events
-//! either way. On, the start says so and no request write reaches a
+//! off: the request-safe RPCs (`intent_transport::request_role`) of the
+//! workspace row, note, task, comment, primitive and context slices succeed
+//! over the local socket and a subscribed client sees their events either
+//! way. On, the start says so and no request write reaches a
 //! process-local gate (the tripwire stays silent); off, nothing changes.
 //!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (the
@@ -260,7 +261,10 @@ async fn exercise(request_writes: bool) -> Option<String> {
     client
         .call(
             "events.subscribe",
-            json!({ "workspaceId": ws, "eventTypes": ["workspace:*"] }),
+            json!({
+                "workspaceId": ws,
+                "eventTypes": ["workspace:*", "note:*", "task:*", "comment:*"],
+            }),
         )
         .await;
 
@@ -311,6 +315,8 @@ async fn exercise(request_writes: bool) -> Option<String> {
         json!({ "enabled": false, "source": "workspace" })
     );
 
+    notes_tasks_and_comments(&mut client, &ws).await;
+
     let row = seed.get_workspace(&ws).await.expect("read the row back");
     assert_eq!(row.title, "Renamed");
     assert_eq!(row.attention, intent_core::WorkspaceAttention::None);
@@ -325,6 +331,147 @@ async fn exercise(request_writes: bool) -> Option<String> {
     drop_database(&server, &database).await;
     server.close().await;
     Some(log)
+}
+
+/// The note, task, comment, primitive and context writes (stage C slices 2
+/// and 3) over the socket: each succeeds and announces its event.
+async fn notes_tasks_and_comments(client: &mut Client, ws: &WorkspaceId) {
+    let listed = client.call("note.list", json!({ "workspaceId": ws })).await;
+    assert!(
+        listed["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().any(|n| n["id"] == "spec")),
+        "the first list seeds the spec: {listed}"
+    );
+    client.saw(ws, "note:created").await;
+
+    let created = client
+        .call(
+            "note.create",
+            json!({ "workspaceId": ws, "title": "Plan", "content": "alpha beta\nanchor text" }),
+        )
+        .await;
+    let note = created["note"]["id"]
+        .as_str()
+        .expect("the note id")
+        .to_owned();
+    client.saw(ws, "note:created").await;
+    for (method, params) in [
+        ("note.add", json!({ "content": "added line" })),
+        ("note.edit", json!({ "old": "beta", "new": "gamma" })),
+        (
+            "note.editLines",
+            json!({ "start": 1, "end": 1, "content": "alpha gamma delta" }),
+        ),
+        (
+            "note.updateMetadata",
+            json!({ "title": "Plan 2", "tags": ["e2e"] }),
+        ),
+        (
+            "primitive.addCli",
+            json!({ "command": "echo e2e", "description": "a command" }),
+        ),
+        (
+            "primitive.addReference",
+            json!({ "semanticId": "src/lib.rs#symbol:E2e", "description": "a reference" }),
+        ),
+        ("task.markAsTask", json!({ "status": "not_started" })),
+    ] {
+        let mut params = params;
+        params["workspaceId"] = json!(ws);
+        params["noteId"] = json!(note);
+        client.call(method, params).await;
+        client.saw(ws, "note:updated").await;
+    }
+    client
+        .call(
+            "task.updateNoteStatus",
+            json!({ "workspaceId": ws, "noteId": note, "status": "in_progress" }),
+        )
+        .await;
+    client.saw(ws, "task:status-changed").await;
+
+    let checklist = client
+        .call(
+            "note.create",
+            json!({
+                "workspaceId": ws, "title": "Checklist",
+                "content": "Steps\n\n- [ ] first step\n- [ ] second step",
+            }),
+        )
+        .await;
+    let checklist = checklist["note"]["id"]
+        .as_str()
+        .expect("the note id")
+        .to_owned();
+    client.saw(ws, "note:created").await;
+    client
+        .call(
+            "task.updateStatus",
+            json!({
+                "workspaceId": ws, "noteId": checklist, "taskText": "first step", "status": "done",
+            }),
+        )
+        .await;
+    client.saw(ws, "note:updated").await;
+    client
+        .call(
+            "note.setContent",
+            json!({
+                "workspaceId": ws, "noteId": checklist, "content": "anchor text here",
+                "confirmReplacement": true,
+            }),
+        )
+        .await;
+    client.saw(ws, "note:updated").await;
+
+    let added = client
+        .call(
+            "comment.add",
+            json!({
+                "workspaceId": ws, "noteId": checklist, "searchContext": "anchor text here",
+                "commentTarget": "anchor", "comment": "root",
+            }),
+        )
+        .await;
+    let comment = added["commentId"]
+        .as_str()
+        .expect("the comment id")
+        .to_owned();
+    client.saw(ws, "comment:added").await;
+    client
+        .call(
+            "comment.respond",
+            json!({
+                "workspaceId": ws, "noteId": checklist, "commentId": comment, "comment": "reply",
+            }),
+        )
+        .await;
+    client.saw(ws, "comment:added").await;
+    client
+        .call(
+            "comment.resolveThread",
+            json!({ "workspaceId": ws, "noteId": checklist, "commentId": comment }),
+        )
+        .await;
+    client.saw(ws, "comment:resolved").await;
+
+    client
+        .call(
+            "workspace.updateContext",
+            json!({
+                "workspaceId": ws, "items": [{ "id": "ctx-1", "kind": "note", "label": "e2e" }],
+            }),
+        )
+        .await;
+    client.saw(ws, "workspace:context-changed").await;
+    client
+        .call(
+            "note.delete",
+            json!({ "workspaceId": ws, "noteId": checklist }),
+        )
+        .await;
+    client.saw(ws, "note:deleted").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
