@@ -10,6 +10,7 @@
 //! `INTENT_STORE_REQUIRE_PG=1`.
 #![cfg(feature = "postgres")]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use intent_core::request_scope::{scope, ScopeCounts, ScopeLog, ACCEPTED_OWNER_LOCAL};
@@ -19,11 +20,13 @@ use intent_core::{
 };
 use intent_services::feature_api::EventBus;
 use intent_services::test_support::fixtures;
-use intent_services::Services;
-use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId, TenantLease};
+use intent_services::{Services, SettingOrigin, SettingsRegistry};
+use intent_store::postgres::{self, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLease};
 use intent_store::{OrchestratorOnly, Store};
 use intent_transport::request_role::{self, RequestLabel};
 use intent_transport::router::handle_message;
+use intentd_orchestrator::secrets::TenantSecrets;
+use intentd_orchestrator::settings::TenantSettings;
 use intentd_test_support::{test_timeout, PausePoint};
 use serde_json::{json, Value};
 
@@ -71,9 +74,31 @@ async fn open_owned(
     .expect("claim the tenant")
 }
 
-/// A process's `Services` over `store`, with its own durable event bus.
+/// The tenant secrets' keyring (every process of a test shares it).
+fn keyring() -> Arc<SecretKeyring> {
+    Arc::new(SecretKeyring::new("k1", &[0x44; 32]).unwrap())
+}
+
+/// `store`'s tenant settings document, loaded into a fresh registry.
+fn settings_registry(store: &Store) -> SettingsRegistry {
+    SettingsRegistry::load_from_store(Arc::new(TenantSettings::new(store).unwrap()))
+        .expect("load the tenant settings")
+}
+
+/// `store`'s tenant secret rows.
+fn tenant_secrets(store: &Store) -> TenantSecrets {
+    TenantSecrets::new(store, keyring()).unwrap()
+}
+
+/// A process's `Services` over `store`, wired as the orchestrator wires a
+/// tenant's: its own durable event bus, the tenant's Postgres settings
+/// document (its own registry) and the tenant's secret rows.
 fn services(store: &Store) -> Services {
-    Services::new_isolated(store.clone()).with_event_bus(EventBus::new(store.clone()))
+    Services::new_isolated(store.clone())
+        .with_event_bus(EventBus::new(store.clone()))
+        .with_settings_registry(Arc::new(settings_registry(store)))
+        .with_secret_store(Arc::new(tenant_secrets(store)))
+        .with_orchestrator_mode(true)
 }
 
 async fn seed_workspace(store: &Store) -> WorkspaceId {
@@ -135,6 +160,30 @@ async fn event_types(store: &Store, ws: &WorkspaceId) -> Vec<String> {
         .collect()
 }
 
+/// Home `ws` on a machine, as every orchestrator workspace is: replies
+/// that attach the workspace's home then read its setup status.
+async fn seed_home(store: &Store, ws: &WorkspaceId) {
+    store
+        .set_workspace_home(
+            ws,
+            &intent_core::WorkspaceHome {
+                home_id: intent_core::HomeId::from(
+                    format!("home-{}", uuid::Uuid::new_v4().simple()).as_str(),
+                ),
+                node_id: Some("machine-1".into()),
+                cloud_machine_id: None,
+                name: "machine".into(),
+                state: intent_core::HomeState::Attached,
+                since: intent_core::now_iso(),
+                last_backup_at: None,
+                backup_warning: false,
+                setup: None,
+            },
+        )
+        .await
+        .expect("home the workspace");
+}
+
 /// A top-level session of `ws` whose last message (from the assistant) its
 /// user has not seen: `workspace.markSeen` advances its marker.
 async fn seed_unseen_session(store: &Store, ws: &WorkspaceId) -> AgentId {
@@ -188,6 +237,10 @@ enum Effect {
     Member(PrincipalId, Option<WorkspaceRole>),
     /// The invite is revoked.
     InviteRevoked(String),
+    /// The discussion's name is this.
+    DiscussionName(String, &'static str),
+    /// The discussion is deleted.
+    DiscussionGone(String),
 }
 
 /// The fixture of each request-safe method: its setup (outside the scope),
@@ -349,7 +402,59 @@ const VARIANTS: &[&str] = &[
     "workspace.invite.revoke#revoked",
     // A principal already seated: answered `added: false`, no delta.
     "workspace.members.add#existing",
+    // Removing a reaction.
+    "discussion.react#remove",
 ];
+
+/// The primary as a human wire caller (the discussion methods need one).
+async fn primary_human(store: &Store) -> Caller {
+    Caller::Wire {
+        principal_id: store.get_primary_principal().await.expect("primary").id,
+        host_role: HostRole::Owner,
+    }
+}
+
+/// Who calls `method` in its fixture: a human for the discussion methods,
+/// the daemon otherwise.
+async fn fixture_caller(method: &str, store: &Store) -> Caller {
+    if method.starts_with("discussion.") {
+        primary_human(store).await
+    } else {
+        Caller::Daemon
+    }
+}
+
+/// A workspace-wide discussion of `ws` with one message from the primary
+/// (outside the scope): the conversation's and the message's ids.
+async fn seed_discussion(api: &Services, store: &Store, ws: &WorkspaceId) -> (String, String) {
+    let sent = call_as(
+        api,
+        primary_human(store).await,
+        "discussion.send",
+        json!({
+            "workspaceId": ws,
+            "messageId": format!("msg-{}", uuid::Uuid::new_v4().simple()),
+            "body": "hello",
+            "createConversation": true,
+        }),
+    )
+    .await;
+    let sent = result(&sent);
+    (
+        sent["conversation"]["id"]
+            .as_str()
+            .expect("the conversation id")
+            .to_owned(),
+        sent["message"]["id"]
+            .as_str()
+            .expect("the message id")
+            .to_owned(),
+    )
+}
+
+const DOCUMENT_KEY: &str = "workspace.branchPrefix";
+const DB_KEY: &str = "userRules";
+const SECRET_KEY: &str = "linear.token";
 
 /// A note of `ws` whose checklist line links the new task note `task`.
 async fn seed_linked_checklist(api: &Services, ws: &WorkspaceId) -> (NoteId, NoteId) {
@@ -477,6 +582,59 @@ async fn fixture(method: &str, api: &Services, store: &Store, ws: &WorkspaceId) 
                 params: json!({ "workspaceId": ws, "principalId": principal }),
                 events: &[],
                 effect: Effect::Reply("/added", json!(false)),
+            }
+        }
+        "discussion.rename" => {
+            let (conversation, _) = seed_discussion(api, store, ws).await;
+            Fixture {
+                params: json!({
+                    "workspaceId": ws, "conversationId": conversation, "name": "Scoped",
+                }),
+                // Discussion events are transient (not in the durable log).
+                events: &[],
+                effect: Effect::DiscussionName(conversation, "Scoped"),
+            }
+        }
+        "discussion.delete" => {
+            let (conversation, _) = seed_discussion(api, store, ws).await;
+            Fixture {
+                params: json!({ "workspaceId": ws, "conversationId": conversation }),
+                events: &[],
+                effect: Effect::DiscussionGone(conversation),
+            }
+        }
+        "discussion.react" => {
+            let (conversation, message) = seed_discussion(api, store, ws).await;
+            Fixture {
+                params: json!({
+                    "workspaceId": ws, "conversationId": conversation, "messageId": message,
+                    "reaction": "👍", "active": true,
+                }),
+                events: &[],
+                effect: Effect::Reply("/reactions/0/count", json!(1)),
+            }
+        }
+        "discussion.react#remove" => {
+            let (conversation, message) = seed_discussion(api, store, ws).await;
+            let params = json!({
+                "workspaceId": ws, "conversationId": conversation, "messageId": message,
+                "reaction": "👍", "active": true,
+            });
+            result(
+                &call_as(
+                    api,
+                    primary_human(store).await,
+                    "discussion.react",
+                    params.clone(),
+                )
+                .await,
+            );
+            let mut params = params;
+            params["active"] = json!(false);
+            Fixture {
+                params,
+                events: &[],
+                effect: Effect::Reply("/reactionVersion", json!(2)),
             }
         }
         // The seeded workspace has no spec yet: the first list seeds it.
@@ -968,6 +1126,20 @@ async fn check_effect(
                 .expect("read the member role");
             ensure(got == want, format!("role {got:?}"))
         }
+        Effect::DiscussionName(id, name) => {
+            let got = store.discussion_conversation(ws, &id).await.map(|c| c.name);
+            ensure(
+                matches!(&got, Ok(Some(n)) if n == name),
+                format!("discussion name {got:?}"),
+            )
+        }
+        Effect::DiscussionGone(id) => {
+            let got = store.discussion_conversation(ws, &id).await;
+            ensure(
+                matches!(got, Err(intent_core::Error::NotFound(_))),
+                format!("discussion still there: {got:?}"),
+            )
+        }
         Effect::InviteRevoked(id) => {
             let invite = store
                 .get_workspace_invite(&id)
@@ -1025,6 +1197,9 @@ async fn request_safe_methods_touch_only_shared_gates() {
         // A top-level session, as in every real workspace: the displayStatus
         // derivation reads agent attention only when there is one.
         seed_agent(&store, &ws).await;
+        // A home, as every orchestrator workspace has: a reply that attaches
+        // it reads the home's setup status.
+        seed_home(&store, &ws).await;
         let fixture = fixture(name, &api, &store, &ws).await;
         assert!(
             request_role::request_safe_call(method, fixture.params.as_object().unwrap()),
@@ -1032,7 +1207,8 @@ async fn request_safe_methods_touch_only_shared_gates() {
         );
         let before = event_types(&store, &ws).await;
 
-        let (reply, counts) = scoped_call(&api, method, fixture.params).await;
+        let caller = fixture_caller(method, &store).await;
+        let (reply, counts) = scoped_call_as(&api, caller, method, fixture.params).await;
         let method = name;
         let mut problems = Vec::new();
         if reply.get("error").is_some() {
@@ -1421,4 +1597,295 @@ async fn only_members_add_accepts_the_guest_cap_read() {
         !counts.accepted.contains(&"settings_snapshot"),
         "{counts:?}"
     );
+}
+
+/// The discussion writes of slice 4, each held right after its scope opens
+/// in process 1 while process 2 takes the tenant over: on release the write
+/// is refused with `NotOwner` from process 1's fence, and process 2 reads
+/// the discussion (its name, its existence, the message's reactions)
+/// unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_discussion_writes_are_refused_after_a_takeover() {
+    let Some(pool) = pool().await else { return };
+    for method in ["discussion.rename", "discussion.delete", "discussion.react"] {
+        let tenant = tenant("discussion-takeover");
+        let (store_1, _lease_1) = open_owned(&pool, &tenant, "process-1", SHORT_TTL).await;
+        let ws = seed_workspace(&store_1).await;
+        let api_1 = services(&store_1);
+        let (conversation, message) = seed_discussion(&api_1, &store_1, &ws).await;
+        let params = match method {
+            "discussion.rename" => json!({
+                "workspaceId": ws, "conversationId": conversation, "name": "Refused",
+            }),
+            "discussion.delete" => json!({ "workspaceId": ws, "conversationId": conversation }),
+            _ => json!({
+                "workspaceId": ws, "conversationId": conversation, "messageId": message,
+                "reaction": "👍", "active": true,
+            }),
+        };
+        let caller = primary_human(&store_1).await;
+
+        let park = PausePoint::new("scoped discussion write");
+        let log = ScopeLog::default();
+        let mut write = tokio::spawn({
+            let (park, params) = (park.clone(), params.clone());
+            scope(log.clone(), async move {
+                park.pause().await;
+                call_as(&api_1, caller, method, params).await
+            })
+        });
+        assert!(park.reached(&mut write).await.is_none(), "{method}");
+
+        wait_for_expiry(&pool, &tenant).await;
+        let (store_2, _lease_2) = open_owned(&pool, &tenant, "process-2", LONG_TTL).await;
+        park.release();
+        let reply = write.await.expect("the write task");
+
+        assert_eq!(
+            reply["error"]["code"],
+            json!(-32603),
+            "{method}: refused as NotOwner: {reply}"
+        );
+        assert!(
+            store_1
+                .tenant_fence()
+                .expect("process 1's claim")
+                .is_fenced(),
+            "{method}: the refusal came from process 1's fence"
+        );
+        let counts = log.counts();
+        assert!(counts.writes_opened >= 1, "{method}: {counts:?}");
+        assert!(counts.owner_writes.is_empty(), "{method}: {counts:?}");
+        let row = store_2
+            .discussion_conversation(&ws, &conversation)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: the discussion is still there: {e}"));
+        assert_eq!(row.name, None, "{method}: the name is unchanged");
+        let page = store_2
+            .list_discussion_messages_in(&ws, &conversation, None, None, 10)
+            .await
+            .expect("read the messages");
+        assert_eq!(
+            page.messages.len(),
+            1,
+            "{method}: the message is still there"
+        );
+        assert!(
+            page.messages[0].reactions.is_empty(),
+            "{method}: no reaction landed: {:?}",
+            page.messages[0].reactions
+        );
+    }
+}
+
+/// The settings rollbacks' guarded restores (intentd#3929) under the
+/// request role: inside the scope each is a request write (it opens a
+/// write and reaches no owner-only store work) that restores this
+/// handle's write; once process 2 took the tenant over, process 1's
+/// restore is refused with `NotOwner` and the value process 1 wrote
+/// stands, so a fenced process cannot roll back over the new owner's
+/// rows. What settings still need before they can be request writes is
+/// `settings_writes_stay_owner_work`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_guarded_restores_are_request_writes() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("settings-restore");
+    let (store_1, _lease_1) = open_owned(&pool, &tenant, "process-1", SHORT_TTL).await;
+    let secrets_1 = postgres::TenantSecretStore::new(&store_1, keyring()).unwrap();
+
+    // Before the takeover: both restores apply, as request writes.
+    let log = ScopeLog::default();
+    let (setting, secret) = scope(log.clone(), async {
+        store_1.set_setting(DB_KEY, "\"written\"").await.unwrap();
+        let setting = store_1
+            .restore_setting_if_unchanged(DB_KEY, "\"written\"", Some("\"prior\""))
+            .await;
+        secrets_1.store(SECRET_KEY, "written").await.unwrap();
+        let secret = secrets_1
+            .restore_if_unchanged(SECRET_KEY, &["written"], &[(SECRET_KEY, Some("prior"))])
+            .await;
+        (setting, secret)
+    })
+    .await;
+    assert!(setting.unwrap(), "the setting is restored");
+    assert!(secret.unwrap(), "the secret is restored");
+    let counts = log.counts();
+    assert!(counts.writes_opened >= 4, "{counts:?}");
+    assert!(counts.owner_writes.is_empty(), "{counts:?}");
+    assert!(counts.owner_local.is_empty(), "{counts:?}");
+    assert_eq!(
+        store_1.get_setting(DB_KEY).await.unwrap().as_deref(),
+        Some("\"prior\"")
+    );
+    assert_eq!(
+        secrets_1.load(SECRET_KEY).await.unwrap().as_deref(),
+        Some("prior")
+    );
+
+    // Process 1 writes again, then is held before its restores while
+    // process 2 takes the tenant over.
+    store_1.set_setting(DB_KEY, "\"again\"").await.unwrap();
+    secrets_1.store(SECRET_KEY, "again").await.unwrap();
+    let park = PausePoint::new("scoped settings restore");
+    let log = ScopeLog::default();
+    let mut restore = tokio::spawn({
+        let (park, store_1, secrets_1) = (park.clone(), store_1.clone(), secrets_1.clone());
+        scope(log.clone(), async move {
+            park.pause().await;
+            let setting = store_1
+                .restore_setting_if_unchanged(DB_KEY, "\"again\"", Some("\"prior\""))
+                .await;
+            let secret = secrets_1
+                .restore_if_unchanged(SECRET_KEY, &["again"], &[(SECRET_KEY, Some("prior"))])
+                .await;
+            (setting, secret)
+        })
+    });
+    assert!(park.reached(&mut restore).await.is_none());
+    wait_for_expiry(&pool, &tenant).await;
+    let (store_2, _lease_2) = open_owned(&pool, &tenant, "process-2", LONG_TTL).await;
+    park.release();
+    let (setting, secret) = restore.await.expect("the restore task");
+
+    assert!(
+        matches!(setting, Err(intent_core::Error::NotOwner(_))),
+        "the setting restore is refused: {setting:?}"
+    );
+    assert!(
+        matches!(secret, Err(intent_core::Error::NotOwner(_))),
+        "the secret restore is refused: {secret:?}"
+    );
+    assert!(store_1
+        .tenant_fence()
+        .expect("process 1's claim")
+        .is_fenced());
+    let counts = log.counts();
+    assert!(counts.owner_writes.is_empty(), "{counts:?}");
+    assert_eq!(
+        store_2.get_setting(DB_KEY).await.unwrap().as_deref(),
+        Some("\"again\""),
+        "the setting is unchanged"
+    );
+    let secrets_2 = postgres::TenantSecretStore::new(&store_2, keyring()).unwrap();
+    assert_eq!(
+        secrets_2.load(SECRET_KEY).await.unwrap().as_deref(),
+        Some("again"),
+        "the secret is unchanged"
+    );
+}
+
+/// Why `settings.update` and `settings.reset` stay owner work: inside the
+/// scope, the mutation runs in a `settings_tasks` supervisor task and a
+/// `spawn_daemon` worker, so its writes leave the scope and run as the
+/// owner (the scope sees none). Carrying the scope into both still reaches
+/// `settings_secret_gates`, `settings_revision_gate`, `secrets` (whose
+/// timed I/O spawns again, so a secret row is written as the owner),
+/// `settings_registry` (this process's copy of the document and its watch
+/// subscribers) and `settings_revision` (this process's counter, which the
+/// `settings:changed` event and the reply carry). `server.*` keys also run
+/// this process's listener and tunnel hooks, and `identity.provider` a
+/// re-key task. Relabel (with fixtures) once stage D has the work run in
+/// the request (or hands it to the owner) and the event revision is the
+/// document's revision. Their rollbacks are ready:
+/// `settings_guarded_restores_are_request_writes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_writes_stay_owner_work() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("settings-owner");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    for (method, params, landed) in [
+        (
+            "settings.update",
+            json!({ "changes": [{ "path": DOCUMENT_KEY, "value": "scoped/" }] }),
+            Some(json!("scoped/")),
+        ),
+        ("settings.reset", json!({ "path": DOCUMENT_KEY }), None),
+    ] {
+        assert_eq!(
+            request_role::label(method),
+            Some(RequestLabel::OwnerOnly),
+            "{method}"
+        );
+        let (reply, counts) = scoped_call(&api, method, params).await;
+        result(&reply);
+        assert!(
+            counts.owner_local.contains(&"settings_tasks"),
+            "{method} no longer runs in a settings task: {counts:?}"
+        );
+        assert_eq!(
+            counts.writes_opened, 0,
+            "{method}'s writes now run in the scope: {counts:?}"
+        );
+        // The write did land in the document, as the owner.
+        let snapshot = settings_registry(&store).snapshot();
+        let set = (snapshot.origin(DOCUMENT_KEY) == Some(SettingOrigin::File))
+            .then(|| snapshot.get(DOCUMENT_KEY))
+            .flatten();
+        assert_eq!(set, landed, "{method}: the document holds its write");
+    }
+}
+
+/// Why `discussion.stopAgent` and `discussion.retryAgent` stay owner work:
+/// inside the scope each runs in a `delivery_tasks` task (outside the
+/// scope, pinned here). By inspection of `apply_discussion_control`, that
+/// task then takes this process's `discussion_control_gates` and
+/// `agent_queue_persist_gate`, and a stop drops the cancelled turn's
+/// entries from this process's `agent_queues`: agent runtime state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discussion_agent_controls_stay_owner_work() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("discussion-control");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    let ws = seed_workspace(&store).await;
+    let agent = seed_agent(&store, &ws).await;
+    let (conversation, message) = seed_discussion(&api, &store, &ws).await;
+    for method in ["discussion.stopAgent", "discussion.retryAgent"] {
+        assert_eq!(
+            request_role::label(method),
+            Some(RequestLabel::OwnerOnly),
+            "{method}"
+        );
+        let params = json!({
+            "workspaceId": ws, "conversationId": conversation, "messageId": message,
+            "agentId": agent, "attempt": 1,
+        });
+        let (_reply, counts) =
+            scoped_call_as(&api, primary_human(&store).await, method, params).await;
+        assert!(
+            counts.owner_local.contains(&"delivery_tasks"),
+            "{method} no longer runs in a delivery task: {counts:?}"
+        );
+    }
+}
+
+/// The accepted `home_setup_status` read is the one-row membership attach
+/// (the row a workspace write replies with): another reader of the setup
+/// status (`workspace.list`'s rows) still trips `home_setups` inside the
+/// scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_row_attach_accepts_the_home_setup_read() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("home-setup");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    let ws = seed_workspace(&store).await;
+    seed_home(&store, &ws).await;
+    let (reply, counts) = scoped_call(&api, "workspace.list", json!({})).await;
+    result(&reply);
+    assert!(counts.owner_local.contains(&"home_setups"), "{counts:?}");
+    assert!(
+        !counts.accepted.contains(&"home_setup_status"),
+        "{counts:?}"
+    );
+    let (reply, counts) = scoped_call(
+        &api,
+        "workspace.dismissAttention",
+        json!({ "workspaceId": ws }),
+    )
+    .await;
+    result(&reply);
+    assert!(counts.accepted.contains(&"home_setup_status"), "{counts:?}");
+    assert!(!counts.owner_local.contains(&"home_setups"), "{counts:?}");
 }

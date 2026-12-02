@@ -157,12 +157,22 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("desktop.revoke", OwnerOnly),
     ("desktop.setPermission", OwnerOnly),
     ("discussion.conversations", ReadOnly),
-    ("discussion.delete", OwnerOnly),
+    // delete, react and rename: one store write each, with the authority checks
+    // inside it (react reads the immutable conversation kind first). Their
+    // events are transient (no durable log to replay), so on a replica they
+    // reach only that process's subscribers until stage D's fabric
+    // (`event_fanout` in ACCEPTED_OWNER_LOCAL).
+    ("discussion.delete", RequestSafe),
     ("discussion.list", ReadOnly),
-    ("discussion.react", OwnerOnly),
+    ("discussion.react", RequestSafe),
     ("discussion.recipients", ReadOnly),
-    ("discussion.rename", OwnerOnly),
+    ("discussion.rename", RequestSafe),
+    // retryAgent and stopAgent stay owner work: they run in a delivery task
+    // under this process's control and queue gates, and a stop drops queued
+    // entries from its agent queues (`request_write_scope.rs`,
+    // `discussion_agent_controls_stay_owner_work`).
     ("discussion.retryAgent", OwnerOnly),
+    // Starts agent turns.
     ("discussion.send", OwnerOnly),
     ("discussion.stopAgent", OwnerOnly),
     ("event.agentActivity", ReadOnly),
@@ -406,6 +416,10 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("sentry.searchIssues", ReadOnly),
     ("settings.get", ReadOnly),
     ("settings.list", ReadOnly),
+    // reset and update stay owner work: the mutation runs in this process's
+    // settings task and worker, under its revision and secret gates, through
+    // its registry and event revision counter, with runtime hooks
+    // (`request_write_scope.rs`, `settings_writes_stay_owner_work`).
     ("settings.reset", OwnerOnly),
     ("settings.update", OwnerOnly),
     ("skill.list", ReadOnly),
@@ -789,6 +803,9 @@ mod tests {
                 "comment.delete",
                 "comment.resolveThread",
                 "comment.respond",
+                "discussion.delete",
+                "discussion.react",
+                "discussion.rename",
                 "note.add",
                 "note.create",
                 "note.delete",
@@ -830,6 +847,11 @@ mod tests {
         assert_eq!(label("workspace.members.remove"), Some(OwnerOnly));
         assert_eq!(label("workspace.members.leave"), Some(OwnerOnly));
         assert_eq!(label("host.invite.revoke"), Some(OwnerOnly));
+        assert_eq!(label("settings.update"), Some(OwnerOnly));
+        assert_eq!(label("settings.reset"), Some(OwnerOnly));
+        assert_eq!(label("discussion.stopAgent"), Some(OwnerOnly));
+        assert_eq!(label("discussion.retryAgent"), Some(OwnerOnly));
+        assert_eq!(label("discussion.send"), Some(OwnerOnly));
         assert_eq!(label("workspace.update"), Some(RequestSafe));
         assert_eq!(label("workspace.archive"), Some(OwnerOnly));
         assert_eq!(label("workspace.get"), Some(ReadOnly));
