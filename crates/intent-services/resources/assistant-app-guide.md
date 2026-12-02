@@ -2108,7 +2108,7 @@ keeps using the installed CLI.
 
 ## Restore workspace browser use
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{SetPrimaryClientConfirmDialog.svelte,driving-indicator.ts}; src/lib/components/workspace/sidebar/WorkspaceProgressCard.svelte; src/lib/components/browser/{BrowserStatusControl,BrowserViewerTabHeader,EmbeddedBrowser}.svelte; src/lib/components/layout/panel-system/PanelTabBar.svelte; src/features/layout/tab-types/BrowserTabType.svelte; src/features/events/daemon-events-bridge.client.ts; src/store/renderer/slices/browser-clients/{browser-clients-selectors,browser-clients-slice}.ts; src/store/renderer/slices/browser-clients/sagas/browser-clients-saga.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{SetPrimaryClientConfirmDialog.svelte,driving-indicator.ts}; src/lib/components/workspace/sidebar/WorkspaceProgressCard.svelte; src/lib/components/browser/{BrowserStatusControl,BrowserViewerTabHeader,EmbeddedBrowser}.svelte; src/lib/components/layout/panel-system/PanelTabBar.svelte; src/features/layout/tab-types/BrowserTabType.svelte; src/features/events/daemon-events-bridge.client.ts; src/store/renderer/slices/browser-clients/{browser-clients-selectors,browser-clients-slice}.ts; src/store/renderer/slices/browser-clients/sagas/browser-clients-saga.ts; src/store/renderer/slices/panel-layout/sagas/browser-tab-registry-saga.ts; messages/en.json. -->
 
 The workspace sidebar's menu shows **Primary client**: the client that runs this
 workspace's agent browser tabs and tunnels. When that client is offline, the menu
@@ -2142,6 +2142,11 @@ for host details. For an agent-owned tab, these details explain that cookies
 and page state stay on the other computer, so the page may differ from what the
 agent sees and its address can change on its own. The offline warning pauses navigation
 until that computer reconnects; click the status for details and **Close anyway**.
+Closing a tab that runs on another computer with its **×** closes it on that computer
+too, and it stays closed after Intent restarts; while that computer is offline the
+tab is closed everywhere. The **×** on an agent-owned tab from another computer only
+hides it in this app, and it stays hidden after a restart until you show it again.
+Older versions may differ.
 Page-error icons appear beside Reload; click one for the message and **Retry**.
 In test builds, page-load failures also show the same message and **Retry** directly
 in the preview. Test-build behavior pending its frontend release.
