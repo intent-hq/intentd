@@ -1010,15 +1010,39 @@ async fn prompt_turn_streams_events_and_accumulates() {
         json!("Hello world"),
         "terminal stream:end carries the final preview from the full turn text"
     );
-    // Normal `end_turn` endings stay metadata-free: no `finishReason` on the
-    // terminal stream:end and no metadata on the persisted assistant row.
+    // Normal `end_turn` endings carry no `finishReason`; the row carries only
+    // the turn's wall-clock window (PROTOCOL §7.4).
     assert!(
         end.data.get("finishReason").is_none(),
         "finishReason omitted on a normal end_turn ending"
     );
-    assert!(
-        messages[0].metadata.is_none(),
-        "no row metadata on a normal end_turn ending"
+    assert_turn_timing(&messages[0]);
+    let metadata = messages[0].metadata.as_ref().expect("row metadata");
+    assert_eq!(
+        metadata.as_object().map(serde_json::Map::len),
+        Some(2),
+        "only the turn timing on a normal end_turn ending: {metadata}"
+    );
+}
+
+/// The turn's wall-clock window (PROTOCOL §7.4): `turnStartedAt` ≤
+/// `turnEndedAt`, both RFC 3339, and the end is the row's own timestamp.
+fn assert_turn_timing(message: &intent_core::AgentMessage) {
+    let metadata = message.metadata.as_ref().expect("row metadata");
+    let parse = |key: &str| {
+        let raw = metadata[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{key} is a string: {metadata}"));
+        ::time::OffsetDateTime::parse(raw, &::time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|e| panic!("{key} is RFC 3339 ({raw}): {e}"))
+    };
+    let started = parse("turnStartedAt");
+    let ended = parse("turnEndedAt");
+    assert!(started <= ended, "turn starts before it ends: {metadata}");
+    assert_eq!(
+        metadata["turnEndedAt"],
+        json!(message.created_at),
+        "the turn ends when its row persists"
     );
 }
 
@@ -1072,6 +1096,7 @@ async fn abnormal_stop_reason_persists_finish_reason_on_row_and_stream_end() {
         messages[0].metadata.as_ref().expect("row metadata")["finishReason"],
         json!("refusal")
     );
+    assert_turn_timing(&messages[0]);
 
     // The terminal stream:end carries the same finishReason live.
     let end = events
@@ -9796,7 +9821,7 @@ async fn pinned_live_turn_survives_the_guard_drop_until_the_interrupt_flush_clea
     {
         // Mid-turn: the worker holds the guard, the slot carries the partial
         // content.
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services.set_live_turn(&agent_id, "m1", blocks.clone());
         // The teardown path pins the slot, then aborts the worker — which
         // drops the guard, as this scope end does.
@@ -9847,7 +9872,7 @@ async fn unpinned_live_turn_slot_still_clears_on_the_guard_drop() {
 
     let (_tmp, services, _bus, agent_id, _ws) = setup().await;
     {
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services.set_live_turn(&agent_id, "m1", partial_blocks());
         assert!(
             services.agent_live_turn(agent_id.clone()).is_some(),
@@ -9879,7 +9904,7 @@ async fn interrupt_flush_releases_the_pin_when_the_worker_already_persisted_the_
     ]);
 
     {
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services.set_live_turn(&agent_id, "m1", partial_blocks());
         assert!(
             services.live_turn(&agent_id).is_some(),
@@ -9948,7 +9973,7 @@ async fn interrupt_flush_persists_the_update_routed_after_the_pin() {
 
     {
         // Mid-turn: the worker holds the guard and streams the first chunk.
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         services
             .route_notification(
                 &chunk("I'll run "),
@@ -10025,7 +10050,7 @@ async fn zero_output_completion_in_the_abort_gap_still_flushes_a_marker_row() {
 
     {
         // Mid-turn: a slot is open but nothing has streamed into it yet.
-        let _guard = services.begin_live_turn(&agent_id, "m1");
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
         // The teardown path pins the slot…
         assert!(
             services.live_turn(&agent_id).is_some(),
@@ -10193,6 +10218,7 @@ async fn suspend_enrollment_flush_leaves_a_foreign_pin_to_its_teardown() {
         message_id: "m1".to_string(),
         blocks: partial_blocks(),
         final_text_block_open: false,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_emit: None,
         flush_pending: false,
@@ -10289,6 +10315,7 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
         message_id: "m1".to_string(),
         blocks,
         final_text_block_open: false,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_at: "2026-01-01T00:00:00Z".to_string(),
         last_activity_emit: None,
         flush_pending: false,
@@ -10326,6 +10353,48 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
     );
 }
 
+/// An interrupted turn's row keeps the turn's real start (when its live slot
+/// opened), not the flush time, so a stopped turn reports how long it ran
+/// (PROTOCOL §7.4).
+#[tokio::test]
+async fn interrupt_flush_stamps_the_turn_window_from_the_live_slot() {
+    let (_tmp, services, _bus, agent_id, _ws) = setup().await;
+    let live = super::LiveTurn {
+        message_id: "m1".to_string(),
+        blocks: partial_blocks(),
+        final_text_block_open: false,
+        started_at: "2026-01-01T00:00:00Z".to_string(),
+        last_activity_at: "2026-01-01T00:00:05Z".to_string(),
+        last_activity_emit: None,
+        flush_pending: false,
+        flush_failed: false,
+        tool_tally: super::ToolTallyCell::default(),
+    };
+    let flushed = services
+        .flush_partial_turn_on_interruption(
+            &agent_id,
+            live,
+            super::InterruptReason::UserStop,
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(
+        flushed,
+        super::InterruptFlushOutcome::Appended("m1".to_string())
+    );
+
+    let messages = services
+        .store
+        .get_agent_messages(&agent_id, None)
+        .await
+        .expect("read messages");
+    let metadata = messages[0].metadata.as_ref().expect("row metadata");
+    assert_eq!(metadata["interruptReason"], json!("user_stop"));
+    assert_eq!(metadata["turnStartedAt"], json!("2026-01-01T00:00:00Z"));
+    assert_turn_timing(&messages[0]);
+}
+
 /// The abandoned mark must not widen either pin-respecting clear
 /// ([`LiveTurn::flush_failed`]'s contract): the aborted worker's
 /// [`LiveTurnGuard`] drop can run AFTER the flush gave up — `worker.abort()`
@@ -10342,7 +10411,7 @@ async fn abandoned_slot_survives_guard_drop_and_turn_end_clear() {
     // store error that drives the give-up arm.
     let agent_id = AgentId::from("agent-abandoned");
 
-    let guard = services.begin_live_turn(&agent_id, "m-abandoned");
+    let guard = services.begin_live_turn(&agent_id, "m-abandoned", &now_iso());
     services.set_live_turn(&agent_id, "m-abandoned", partial_blocks());
     services.pin_live_turn(&agent_id);
     let flushed = services
