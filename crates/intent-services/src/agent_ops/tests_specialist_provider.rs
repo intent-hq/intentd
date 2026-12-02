@@ -466,7 +466,11 @@ async fn specialist_provider_invalid_pins_leave_no_creation_side_effects() {
             "pinned",
             &format!("codingAgent: {pin}\nmodel: pinned-model\naliases: [\"pin-alias\"]\n"),
         );
-        set(&svc, "providers.enabled", json!({"auggie": false}));
+        set(
+            &svc,
+            "providers.enabled",
+            json!({"auggie": false, "mock": true}),
+        );
         let sessions = svc.store().list_all_agent_sessions().await.unwrap().len();
         let workspaces = svc
             .store()

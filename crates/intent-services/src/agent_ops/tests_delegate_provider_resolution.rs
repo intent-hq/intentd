@@ -678,20 +678,25 @@ fn runnable_gate_reports_gate_reason() {
     );
 }
 
-/// `providers.enabled[id] == false` rejects with the distinct "not enabled"
+/// A provider that settings turn off rejects with the distinct "not enabled"
 /// message — including npx-only providers (claude-code), whose npx-based
-/// `installed` status must not bypass the disabled check. Absent maps,
-/// absent entries, and `true` entries stay enabled.
+/// `installed` status must not bypass the disabled check. The full rule is
+/// covered in `provider_enablement`.
 #[test]
-fn enabled_gate_rejects_explicitly_disabled_providers() {
+fn enabled_gate_rejects_disabled_providers() {
+    use crate::provider_enablement::ProviderEnablement;
     let disabled: std::collections::BTreeMap<String, bool> = [
         ("codex".to_string(), false),
         ("claude-code".to_string(), false),
     ]
     .into();
     for id in ["codex", "claude-code"] {
-        let err = super::ensure_provider_enabled("agent.delegate", id, Some(&disabled))
-            .expect_err("disabled provider must be rejected");
+        let err = super::ensure_provider_enabled(
+            "agent.delegate",
+            id,
+            ProviderEnablement::saved_for_test(&disabled, None),
+        )
+        .expect_err("disabled provider must be rejected");
         assert!(
             matches!(&err, intent_core::Error::InvalidParams(m)
                 if m.contains("not enabled") && m.contains("Settings > Providers")),
@@ -700,35 +705,27 @@ fn enabled_gate_rejects_explicitly_disabled_providers() {
     }
 
     let enabled: std::collections::BTreeMap<String, bool> = [("codex".to_string(), true)].into();
-    super::ensure_provider_enabled("agent.delegate", "codex", Some(&enabled))
-        .expect("explicitly enabled");
     super::ensure_provider_enabled(
         "agent.delegate",
         "codex",
-        Some(&std::collections::BTreeMap::default()),
+        ProviderEnablement::saved_for_test(&enabled, None),
     )
-    .expect("absent entry means enabled");
-    super::ensure_provider_enabled("agent.delegate", "codex", None)
+    .expect("explicitly enabled");
+    let empty = std::collections::BTreeMap::default();
+    super::ensure_provider_enabled(
+        "agent.delegate",
+        "codex",
+        ProviderEnablement::saved_for_test(&empty, Some("codex")),
+    )
+    .expect("an unset default provider is enabled");
+    super::ensure_provider_enabled(
+        "agent.delegate",
+        "cursor",
+        ProviderEnablement::saved_for_test(&empty, Some("codex")),
+    )
+    .expect_err("an unset provider is off once a map is saved");
+    super::ensure_provider_enabled("agent.delegate", "codex", ProviderEnablement::ALL_ON)
         .expect("absent map means enabled");
-}
-
-#[test]
-fn enabled_gate_preserves_non_disableable_provider_policy() {
-    // Every current registry entry can be disabled. Exercise the same predicate
-    // with a non-disableable config without changing the production registry.
-    let mut provider = *intent_providers::find_provider("codex").unwrap();
-    let disabled = [(provider.id.to_owned(), false)].into();
-    assert!(super::provider_config_is_disabled(
-        &provider,
-        Some(&disabled)
-    ));
-    provider.can_be_disabled = false;
-    assert!(!super::provider_config_is_disabled(
-        &provider,
-        Some(&disabled)
-    ));
-    assert!(!super::provider_config_is_disabled(&provider, None));
-    assert!(!super::provider_is_disabled("unknown", Some(&disabled)));
 }
 
 /// The turn-start re-home resolver (intent-hq/intent#5737): the

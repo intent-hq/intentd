@@ -294,7 +294,7 @@ impl Services {
         if let Err(error) = crate::agent_ops::ensure_provider_enabled(
             "agent.enhancePrompt",
             "auggie",
-            settings.providers.enabled.as_ref(),
+            crate::provider_enablement::ProviderEnablement::of(&settings),
         ) {
             return Ok(json!({ "available": false, "reason": error.to_string() }));
         }

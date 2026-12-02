@@ -1256,6 +1256,9 @@ pub(crate) struct LiveTurn {
     /// whether the `AgentLite` live-preview derivation clips the trailing
     /// partial line.
     pub(crate) final_text_block_open: bool,
+    /// RFC-3339 wall-clock start of the turn, stamped as `turnStartedAt` on
+    /// the row an interrupt flush persists (PROTOCOL §7.4).
+    pub(crate) started_at: String,
     /// RFC-3339 timestamp of the most recent stream event observed for this
     /// turn (STAB-125): set when the slot opens and refreshed on every
     /// [`update_live_turn`](Services::update_live_turn), so pollers can tell a
@@ -1658,6 +1661,12 @@ impl Drop for LiveTurnGuard<'_> {
             slots.remove(&self.agent_id);
         }
     }
+}
+
+/// The turn's wall-clock window, stamped on every assistant row a turn
+/// persists (PROTOCOL §7.4). `ended_at` is also the row's own timestamp.
+fn turn_timing_metadata(started_at: &str, ended_at: &str) -> Value {
+    json!({ "turnStartedAt": started_at, "turnEndedAt": ended_at })
 }
 
 /// Extract a `lastResponseSummary` for the `agent:idle` payload from the turn's
@@ -2406,8 +2415,9 @@ impl Services {
         &self,
         agent_id: &AgentId,
         message_id: &str,
+        started_at: &str,
     ) -> LiveTurnGuard<'_> {
-        self.set_live_turn(agent_id, message_id, Vec::new());
+        self.insert_live_turn(agent_id, message_id, Vec::new(), true, started_at);
         LiveTurnGuard {
             live_turns: &self.live_turns,
             agent_id: agent_id.clone(),
@@ -2422,7 +2432,7 @@ impl Services {
     /// to simulate a snapshot whose final text block was closed by a non-text
     /// block boundary.
     pub fn set_live_turn(&self, agent_id: &AgentId, message_id: &str, blocks: Vec<Value>) {
-        self.insert_live_turn(agent_id, message_id, blocks, true);
+        self.insert_live_turn(agent_id, message_id, blocks, true, &now_iso());
     }
 
     /// Test seam: [`set_live_turn`](Self::set_live_turn) with the final text
@@ -2435,7 +2445,7 @@ impl Services {
         message_id: &str,
         blocks: Vec<Value>,
     ) {
-        self.insert_live_turn(agent_id, message_id, blocks, false);
+        self.insert_live_turn(agent_id, message_id, blocks, false, &now_iso());
     }
 
     fn insert_live_turn(
@@ -2444,6 +2454,7 @@ impl Services {
         message_id: &str,
         blocks: Vec<Value>,
         final_text_block_open: bool,
+        started_at: &str,
     ) {
         if let Ok(mut slots) = self.live_turns.lock() {
             slots.insert(
@@ -2452,6 +2463,7 @@ impl Services {
                     message_id: message_id.to_string(),
                     blocks,
                     final_text_block_open,
+                    started_at: started_at.to_string(),
                     last_activity_at: now_iso(),
                     last_activity_emit: None,
                     flush_pending: false,
@@ -2925,12 +2937,12 @@ impl Services {
         // same stored-on-write pending-proposals recording as a normal turn
         // end (PROTOCOL §5.5).
         let proposal_ids = crate::tool_block::proposal_ids_in(&live.blocks);
-        let mut metadata = json!({
-            "interrupted": true,
-            "stopReason": "interrupted",
-            "status": "interrupted",
-            "interruptReason": reason.as_str(),
-        });
+        let ended_at = now_iso();
+        let mut metadata = turn_timing_metadata(&live.started_at, &ended_at);
+        metadata["interrupted"] = json!(true);
+        metadata["stopReason"] = json!("interrupted");
+        metadata["status"] = json!("interrupted");
+        metadata["interruptReason"] = json!(reason.as_str());
         // `interruptedBy` is defined ONLY for message preemption (wire
         // contract): the reason gate keeps a misusing caller from leaking
         // attribution onto other interruption reasons.
@@ -2952,7 +2964,7 @@ impl Services {
                 "assistant",
                 &Value::Array(live.blocks),
                 Some(&metadata),
-                &now_iso(),
+                &ended_at,
             )
             .await
         {
@@ -4179,11 +4191,12 @@ impl Services {
             .with_cursor_tool_names(self.is_cursor_session(agent_id).await);
         // Turn wall-clock start, for the global usage-stats longest-run MAX.
         let turn_started = std::time::Instant::now();
+        let turn_started_at = now_iso();
         // Publish the in-flight turn so a `chat.subscribe` arriving mid-turn can
         // reconstruct the partial message (CS-0 D5). The guard clears the slot on
         // ANY exit — including the interrupt/abort path that drops this worker
         // before `stream:end` — so subscribers never see a stale in-flight turn.
-        let _live_guard = self.begin_live_turn(agent_id, &message_id);
+        let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
         // Steer target (PROTOCOL §5.5, agent steer): marks this prompt turn
         // open so a concurrent-prompt steer can hand the turn over.
         let _steer_turn = self.agent_steer().begin_prompt_turn(agent_id, turn_id);
@@ -4737,6 +4750,7 @@ impl Services {
                     agent_id,
                     workspace_id,
                     message_id,
+                    turn_started_at,
                     blocks,
                     tool_tally,
                     turn_id,
@@ -4858,8 +4872,8 @@ impl Services {
         // non-`end_turn` stop reason (`refusal`, `max_tokens`,
         // `max_turn_requests`, …) is durably tagged on the assistant row so
         // clients can render the ending after a reload. Normal endings
-        // (`end_turn` / `stream_complete`) stay metadata-free — no noise on
-        // the common path. A zero-output abnormal turn still persists an
+        // (`end_turn` / `stream_complete`) carry only the §7.4 turn window.
+        // A zero-output abnormal turn still persists an
         // empty marker row (mirroring the §7.2 pre-first-token interrupt
         // marker): `agent:idle` / `agent:stream:end` are ephemeral, so the
         // row is the only durable record of the ending.
@@ -4869,9 +4883,11 @@ impl Services {
             .map(|stop| serde_json::to_value(stop).unwrap_or(Value::Null))
             .filter(|v| !matches!(v.as_str(), Some("end_turn" | "stream_complete") | None));
         if !spurious_cancel && (!blocks.is_empty() || abnormal_finish_reason.is_some()) {
-            let row_metadata = abnormal_finish_reason
-                .as_ref()
-                .map(|reason| json!({ "finishReason": reason }));
+            let ended_at = now_iso();
+            let mut row_metadata = turn_timing_metadata(&turn_started_at, &ended_at);
+            if let Some(reason) = &abnormal_finish_reason {
+                row_metadata["finishReason"] = reason.clone();
+            }
             // Prestaged variant (0109, intent-hq/intent#3884 part 2): heavy
             // tool bodies were staged mid-turn as their calls completed and
             // sit in the transcript as placeholders — the append adopts those
@@ -4884,8 +4900,8 @@ impl Services {
                     &message_id,
                     "assistant",
                     &Value::Array(blocks),
-                    row_metadata.as_ref(),
-                    &now_iso(),
+                    Some(&row_metadata),
+                    &ended_at,
                 )
                 .await;
             let message = match append {
@@ -5681,6 +5697,7 @@ impl Services {
         agent_id: &AgentId,
         workspace_id: &WorkspaceId,
         message_id: String,
+        started_at: String,
         blocks: Vec<Value>,
         tool_tally: ToolTallyCell,
         turn_id: Option<&str>,
@@ -5701,6 +5718,7 @@ impl Services {
             message_id,
             blocks,
             final_text_block_open: false,
+            started_at,
             last_activity_at: now_iso(),
             last_activity_emit: None,
             flush_pending: false,
@@ -5888,6 +5906,7 @@ impl Services {
         routes: Arc<CallbackToolRoutes>,
     ) -> HarnessWakeOutcome {
         let turn_started = Instant::now();
+        let turn_started_at = now_iso();
         let message_id = Uuid::now_v7().to_string();
         let mut transcript = Transcript::new(message_id.clone())
             .with_callback_routes(routes)
@@ -5896,7 +5915,7 @@ impl Services {
         // Live-turn slot + abort-safe guard, same contract as a prompt turn:
         // a `chat.subscribe` arriving mid-wake reconstructs the partial
         // message, and an abort (preempting prompt / stop) clears the slot.
-        let _live_guard = self.begin_live_turn(agent_id, &message_id);
+        let _live_guard = self.begin_live_turn(agent_id, &message_id, &turn_started_at);
         self.publish_agent_event(
             workspace_id,
             agent_id,
@@ -6012,6 +6031,7 @@ impl Services {
             // Prestaged variant (0109, intent-hq/intent#3884 part 2): wake
             // turns route through the same `route_notification` prestage as
             // prompt turns, so the append adopts any mid-turn staged rows.
+            let ended_at = now_iso();
             match self
                 .store
                 .append_agent_message_prestaged(
@@ -6019,8 +6039,8 @@ impl Services {
                     &message_id,
                     "assistant",
                     &Value::Array(blocks),
-                    None,
-                    &now_iso(),
+                    Some(&turn_timing_metadata(&turn_started_at, &ended_at)),
+                    &ended_at,
                 )
                 .await
             {

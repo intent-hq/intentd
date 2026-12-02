@@ -356,6 +356,17 @@ it off; a user who turned it off keeps it off.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns default); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. Test-build behavior pending its frontend release. -->
 
+In test builds with **Collapse intermediate output**, the setting is in **Settings →
+Appearance** and the chat pane's **More** menu, and it is off by default. When on, a
+finished turn's work (tool calls, thinking, and the agent's notes between them) folds
+into one **Worked for** row above the final reply, for example **Worked for 3m 12s**.
+Click the row to show the work, and click again to fold it. Turns that are still
+running, were stopped, or end without a written reply stay expanded. Chat search opens
+the row when a match is inside it. The time comes from the daemon; turns from an older
+daemon show **Worked** with no time. Apps without the setting show every step.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). Test-build behavior pending its frontend release. -->
+
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
 tool activity** to change the setting for chats on this device. It is on by default.
@@ -598,6 +609,14 @@ instead. If no usable default exists, re-enable the provider or choose another
 enabled provider/model. New agents and quick actions cannot run on a disabled
 provider; update their saved selections or re-enable it. Intent does not choose an
 arbitrary replacement for a disabled app default.
+
+**Providers you never turned on.** Once any provider choice is saved (the app saves
+one for your first provider), a provider you never turned on or off is off, except the
+default provider, which stays on until you disable it. Settings, every model picker
+and agent launches agree on this, so an agent cannot start a provider that Settings
+shows as off. A daemon with no saved choices, such as a fresh remote machine, runs every
+provider. Older versions may differ: they ran a provider unless it was explicitly
+disabled.
 
 <!-- Sources: packages/cloudlands-fe/src/features/onboarding/messages/{ProviderCard,ProviderTerminalButton}.svelte; packages/cloudlands-fe/src/features/providers/utils/provider-install-commands.ts; packages/cloudlands-fe/src/store/renderer/slices/agent-availability/sagas/provider-availability-saga.ts; packages/cloudlands-fe/src/features/terminal/TerminalAdapter.ts (handleLinkClick); packages/cloudlands-fe/src/main/open-external.ts (Intent OS in-app links). -->
 In onboarding, a card that is not installed shows **Install** when Intent knows the

@@ -152,11 +152,7 @@ impl TransferModelSelectionExt for intent_services::feature_api::Services {
                             if !local {
                                 return Ok(());
                             }
-                            self.ensure_provider_available_for(
-                                IMPORT_METHOD,
-                                provider,
-                                &settings.providers,
-                            )
+                            self.ensure_provider_available_for(IMPORT_METHOD, provider, &settings)
                         })
                         .map_err(|e| e.to_string())
                 })

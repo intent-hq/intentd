@@ -129,7 +129,7 @@ impl Services {
             .filter(|provider| {
                 !crate::agent_ops::provider_is_disabled(
                     provider.id,
-                    settings.providers.enabled.as_ref(),
+                    crate::provider_enablement::ProviderEnablement::of(&settings),
                 )
             })
             .map(|provider| ProviderCapability {
@@ -146,22 +146,13 @@ impl Services {
             .collect()
     }
 
-    /// The providers this build knows that this machine's own
-    /// `providers.enabled` switches off, in registry order: the
-    /// `disabledProviders` of its capabilities report.
+    /// The providers this build knows that this machine's own settings turn
+    /// off, in registry order: the `disabledProviders` of its capabilities
+    /// report.
     #[must_use]
     pub fn executor_disabled_providers(&self) -> Vec<String> {
-        let settings = self.effective_settings();
-        intent_providers::ACP_PROVIDERS
-            .iter()
-            .filter(|provider| {
-                crate::agent_ops::provider_is_disabled(
-                    provider.id,
-                    settings.providers.enabled.as_ref(),
-                )
-            })
-            .map(|provider| provider.id.to_owned())
-            .collect()
+        crate::provider_enablement::ProviderEnablement::of(&self.effective_settings())
+            .disabled_provider_ids()
     }
 
     /// Every enabled provider this build knows, with its status and (for a
@@ -183,7 +174,7 @@ impl Services {
         for provider in intent_providers::ACP_PROVIDERS {
             if crate::agent_ops::provider_is_disabled(
                 provider.id,
-                settings.providers.enabled.as_ref(),
+                crate::provider_enablement::ProviderEnablement::of(&settings),
             ) {
                 continue;
             }
@@ -430,7 +421,10 @@ mod tests {
             crate::SettingsRegistry::load(dir.path().join("config.toml")).unwrap(),
         );
         settings
-            .apply(&[("providers.enabled".into(), json!({ "codex": false }))])
+            .apply(&[(
+                "providers.enabled".into(),
+                json!({ "codex": false, "claude-code": true }),
+            )])
             .unwrap();
         let svc = Services::new(store).with_settings_registry(settings);
         let ids: Vec<_> = svc
@@ -442,9 +436,10 @@ mod tests {
         assert!(ids.iter().any(|id| id == "claude-code"), "{ids:?}");
     }
 
-    /// The providers switched off in this machine's own `providers.enabled`
-    /// are named, in registry order, so a backend can report them as
-    /// `disabled` rather than not installed; switching one back on drops it.
+    /// The providers this machine's own settings turn off are named, in
+    /// registry order, so a backend can report them as `disabled` rather than
+    /// not installed (PROTOCOL §5.12): none without a saved map; with one,
+    /// explicit `false` entries and unset providers other than the default.
     #[tokio::test]
     async fn disabled_providers_name_those_switched_off_and_follow_the_setting() {
         let dir = crate::test_support::test_tempdir("disabled-providers");
@@ -457,13 +452,25 @@ mod tests {
         let svc = Services::new(store).with_settings_registry(settings.clone());
         assert!(
             svc.executor_disabled_providers().is_empty(),
-            "every provider is enabled by default"
+            "every provider is enabled without a saved map"
         );
 
         settings
-            .apply(&[("providers.enabled".into(), json!({ "codex": false }))])
+            .apply(&[
+                ("model.defaultProvider".into(), json!("claude-code")),
+                ("providers.enabled".into(), json!({ "codex": false })),
+            ])
             .unwrap();
-        assert_eq!(svc.executor_disabled_providers(), ["codex"]);
+        let disabled = svc.executor_disabled_providers();
+        assert!(disabled.iter().any(|id| id == "codex"), "{disabled:?}");
+        assert!(
+            disabled.iter().any(|id| id == "cursor"),
+            "unset: {disabled:?}"
+        );
+        assert!(
+            !disabled.iter().any(|id| id == "claude-code"),
+            "default: {disabled:?}"
+        );
         let listed: Vec<_> = svc
             .executor_provider_launch_statuses()
             .into_iter()
@@ -474,7 +481,10 @@ mod tests {
         settings
             .apply(&[("providers.enabled".into(), json!({ "codex": true }))])
             .unwrap();
-        assert!(svc.executor_disabled_providers().is_empty());
+        assert!(!svc
+            .executor_disabled_providers()
+            .iter()
+            .any(|id| id == "codex"));
     }
 
     /// What the installation says applies to every launch, signed in or not.
