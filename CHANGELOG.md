@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.336] - 2026-12-02
+
+### 🚀 Features
+
+- *(agent-session)* Stamp the turn window on assistant rows ([#3978](https://github.com/intent-hq/intentd/pull/3978))
+
+
 ## [0.11.335] - 2026-12-02
 
 ### 📚 Documentation
