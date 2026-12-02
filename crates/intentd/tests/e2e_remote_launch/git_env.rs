@@ -24,7 +24,10 @@ fn a_credential_helper_in_the_runners_environment_never_reaches_a_machines_agent
     // A helper answers only HTTPS credential prompts, so another test
     // sharing this process (plain `cargo test`) is unaffected.
     let helper = format!("!f() {{ echo username=e2e; echo password={LEAKED}; }}; f");
-    std::env::set_var("GIT_CONFIG_PARAMETERS", format!("'credential.helper={helper}'"));
+    std::env::set_var(
+        "GIT_CONFIG_PARAMETERS",
+        format!("'credential.helper={helper}'"),
+    );
     std::env::set_var("GIT_CONFIG_COUNT", "1");
     std::env::set_var("GIT_CONFIG_KEY_0", "credential.helper");
     std::env::set_var("GIT_CONFIG_VALUE_0", &helper);
@@ -83,7 +86,11 @@ async fn scenario() {
     // A count: the agent's reply preview is too short for its whole `env`.
     let count = format!("env | grep -c {LEAKED}; true");
     let leaked = sh_ok(&mut rpc_ws, &mut events, agent, &count, 100).await;
-    assert_eq!(leaked.trim(), "0", "the runner's git config reached the agent");
+    assert_eq!(
+        leaked.trim(),
+        "0",
+        "the runner's git config reached the agent"
+    );
     let digest = sh_ok(&mut rpc_ws, &mut events, agent, CREDENTIAL_DIGEST, 200).await;
     assert_ne!(digest, sha_hex(LEAKED), "the runner's helper answered");
 }
