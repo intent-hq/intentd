@@ -11,6 +11,9 @@ use super::*;
 /// Distinctive, so the agent's environment cannot match it by accident.
 const LEAKED: &str = "inherited-helper-Vb7Qm2Zx";
 
+/// Set only in the child test process the parent starts.
+const CHILD: &str = "INTENTD_GIT_ENV_E2E_CHILD";
+
 #[test]
 fn a_credential_helper_in_the_runners_environment_never_reaches_a_machines_agent() {
     if intent_providers::resolve_on_path("node").is_none()
@@ -20,17 +23,36 @@ fn a_credential_helper_in_the_runners_environment_never_reaches_a_machines_agent
         eprintln!("skipping git env e2e: node, git or sha256sum not on PATH");
         return;
     }
-    // Both command-scope forms. nextest runs each test in its own process;
-    // under plain `cargo test` the helper reaches only subprocesses that do
-    // not clear it, and only for HTTP(S) credential prompts.
+    // The runner's environment is the child's, so this process's own
+    // environment never changes. Both command-scope forms.
     let helper = format!("!f() {{ echo username=e2e; echo password={LEAKED}; }}; f");
-    std::env::set_var(
-        "GIT_CONFIG_PARAMETERS",
-        format!("'credential.helper={helper}'"),
-    );
-    std::env::set_var("GIT_CONFIG_COUNT", "1");
-    std::env::set_var("GIT_CONFIG_KEY_0", "credential.helper");
-    std::env::set_var("GIT_CONFIG_VALUE_0", &helper);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &common::exact_test_name(module_path!(), "runner_with_a_credential_helper"),
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, "1")
+        .env(
+            "GIT_CONFIG_PARAMETERS",
+            format!("'credential.helper={helper}'"),
+        )
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "credential.helper")
+        .env("GIT_CONFIG_VALUE_0", &helper)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child's scenario failed: {status}");
+}
+
+/// The scenario, run by the parent test in a child whose environment has
+/// the helper; a no-op otherwise.
+#[test]
+fn runner_with_a_credential_helper() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
