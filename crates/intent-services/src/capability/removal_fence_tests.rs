@@ -38,7 +38,11 @@ async fn agent(f: &Fixture) -> AgentId {
         "createdAt": now_iso(), "updatedAt": now_iso()
     }))
     .unwrap();
-    f.services.store.insert_agent_session(&session).await.unwrap();
+    f.services
+        .store
+        .insert_agent_session(&session)
+        .await
+        .unwrap();
     id
 }
 
@@ -50,12 +54,11 @@ fn remove(f: &Fixture, how: Removal) -> tokio::task::JoinHandle<Result<()>> {
     let guest = f.caller(Role::Collaborator);
     tokio::spawn(async move {
         match how {
-            Removal::Remove => with_caller(
-                owner,
-                services.workspace_members_remove(ws, collaborator),
-            )
-            .await
-            .map(drop),
+            Removal::Remove => {
+                with_caller(owner, services.workspace_members_remove(ws, collaborator))
+                    .await
+                    .map(drop)
+            }
             Removal::Leave => with_caller(guest, services.workspace_members_leave(ws))
                 .await
                 .map(drop),
@@ -95,7 +98,12 @@ async fn contents(f: &Fixture, id: &AgentId) -> (Vec<String>, Vec<String>) {
         .unwrap()
         .into_iter()
         .filter(|row| &row.agent_id == id)
-        .map(|row| row.payload["content"].as_str().unwrap_or_default().to_owned())
+        .map(|row| {
+            row.payload["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
         .collect();
     (live, durable)
 }
@@ -122,14 +130,17 @@ async fn workspace_removal_sweeps_an_instruction_admitted_before_it() {
         let mut removal = remove(&f, how);
         // Removal may not finish while the admitted send is in flight. When
         // it does not fence, it finishes here and the send queues after it.
-        let early = tokio::time::timeout(test_timeout(Duration::from_millis(500)), &mut removal).await;
+        let early =
+            tokio::time::timeout(test_timeout(Duration::from_millis(500)), &mut removal).await;
         let _ = release.send(());
         let _ = send.await.unwrap();
         let removal = match early {
             Ok(done) => done,
             Err(_) => removal.await,
         };
-        removal.unwrap().unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+        removal
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
         let (live, durable) = contents(&f, &id).await;
         assert_eq!(live, ["owner survives"], "{how:?} in-memory queue");
         assert_eq!(durable, ["owner survives"], "{how:?} durable queue");
@@ -178,7 +189,9 @@ async fn drain_backstop_discards_instructions_of_a_removed_guest() {
     let f = fixture(&tmp).await;
     let id = agent(&f).await;
     queue(&f, &id, Role::Owner, "owner survives").await.unwrap();
-    queue(&f, &id, Role::Collaborator, "guest removed").await.unwrap();
+    queue(&f, &id, Role::Collaborator, "guest removed")
+        .await
+        .unwrap();
     // The commit without the sweep: what a late snapshot or another
     // process leaves behind.
     assert!(f
