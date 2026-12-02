@@ -611,28 +611,6 @@ const USER_ORIGIN_MESSAGE_ENTRY_POINTS: &[(&str, &str)] = &[
     ),
 ];
 
-// Every other catalog method writes no human-authored chat row or queue
-// entry. Notes for the methods a reader might question:
-// - `agent.replaceMessages` swaps the transcript wholesale (compaction /
-//   restore); it re-persists rows with the metadata they already carry and
-//   is not a human authoring event, so the Product Brief's entry-point set
-//   excludes it. Provenance is intentionally preserved verbatim there —
-//   including any `fromPrincipalId` on restored user rows — because it is an
-//   administrator-only historical restore/compaction operation: wave-3
-//   enforcement removes it from `COLLABORATOR_METHODS`, so collaborators
-//   cannot reach it and no non-owner caller can author a row through it.
-// - `agent.dismissQuestions` delivers a daemon-authored system notice
-//   (`type: questions_dismissed`, `source: system` — agent/automatic to
-//   the author projection), never a human row; `agent.respondPermission`
-//   and `agent.stop` drive turn control without appending a chat row
-//   (question answers travel as `agent.sendMessage` content).
-// - `agent.setGoal` (and a `/goal` command) appends only the daemon-authored
-//   `goal_command` system notice, never a human row.
-// - `discussion.*` uses its own human-only store, never the agent transcript.
-// - `note.*`, `comment.*`, `task.*`, `github.*` write notes, comments and
-//   forge objects — never the agent transcript; `accept-changes.*` and
-//   `file-tracking.*` drive the worktree / PR flow the same way.
-
 /// Router arms whose body reads a `messageMetadata` param, attributed to the
 /// arm's method name(s). Same single-line-arm assumption as
 /// [`extract_router_methods`].
@@ -817,9 +795,16 @@ fn collaborator_methods_are_canonical_and_cataloged() {
     }
 }
 
-/// A non-administrator may call only `COLLABORATOR_METHODS`: every other
-/// client-callable method is refused by default, so a new method needs no
-/// entry here.
+const ACCESS_GOLDEN_REL: &str = "tests/goldens/method_access.txt";
+const ACCESS_REGENERATE: &str = "INTENTD_UPDATE_GOLDENS=1 cargo test -p intent-transport --lib catalog::tests::method_access_matches_golden";
+
+/// One reviewed row per client-callable method: whether a guest
+/// (`collaborator_may_call`) and a workspace member (`member_may_call`) may
+/// call it, and whether it writes a human-authored chat row or queue entry
+/// (`USER_ORIGIN_MESSAGE_ENTRY_POINTS`, which must stamp the human principal).
+/// A new method lands as `guest=refused member=refused chat=none` and an
+/// allowlist change as a changed row, so each is a reviewed diff line written
+/// by `make update-method-goldens`.
 ///
 /// Owner-only families: `host.*` but the two display probes, `browser.*`,
 /// `forward.*`, `terminal.*`, script definition writes, `github.*`, `linear.*`, `sentry.*`,
@@ -837,17 +822,126 @@ fn collaborator_methods_are_canonical_and_cataloged() {
 /// `file-tracking.*` publishing flow (stages, commits, pushes and merges as
 /// the primary user; refused as a family pending a per-method decision),
 /// and every `app.*` method (the Intent apps library is owner-only, §5.60).
-#[test]
-fn collaborator_refuses_every_unlisted_client_method() {
-    let allowed: HashSet<&str> = COLLABORATOR_METHODS.iter().map(|(m, _)| *m).collect();
-    let leaked: Vec<String> = client_callable_universe()
-        .into_iter()
-        .filter(|m| !allowed.contains(m.as_str()) && collaborator_may_call(m))
+///
+/// `chat=none` notes for the methods a reader might question:
+/// - `agent.replaceMessages` swaps the transcript wholesale (compaction /
+///   restore); it re-persists rows with the metadata they already carry and
+///   is not a human authoring event, so the Product Brief's entry-point set
+///   excludes it. Provenance is intentionally preserved verbatim there —
+///   including any `fromPrincipalId` on restored user rows — because it is an
+///   administrator-only historical restore/compaction operation: wave-3
+///   enforcement removes it from `COLLABORATOR_METHODS`, so collaborators
+///   cannot reach it and no non-owner caller can author a row through it.
+/// - `agent.dismissQuestions` delivers a daemon-authored system notice
+///   (`type: questions_dismissed`, `source: system` — agent/automatic to
+///   the author projection), never a human row; `agent.respondPermission`
+///   and `agent.stop` drive turn control without appending a chat row
+///   (question answers travel as `agent.sendMessage` content).
+/// - `agent.setGoal` (and a `/goal` command) appends only the daemon-authored
+///   `goal_command` system notice, never a human row.
+/// - `discussion.*` uses its own human-only store, never the agent transcript.
+/// - `note.*`, `comment.*`, `task.*`, `github.*` write notes, comments and
+///   forge objects — never the agent transcript; `accept-changes.*` and
+///   `file-tracking.*` drive the worktree / PR flow the same way.
+fn render_access_golden(universe: &BTreeSet<String>) -> String {
+    let user_write: HashSet<&str> = USER_ORIGIN_MESSAGE_ENTRY_POINTS
+        .iter()
+        .map(|(m, _)| *m)
         .collect();
-    assert!(
-        leaked.is_empty(),
-        "collaborator_may_call allows methods missing from COLLABORATOR_METHODS: {leaked:?}"
+    let mut out = String::from(
+        "# Golden: who may call each client-callable method, and whether it writes a\n\
+         # human-authored chat row (chat=user-write stamps the human principal).\n\
+         # Generated from crates/intent-transport/src/catalog.rs COLLABORATOR_METHODS and\n\
+         # MEMBER_METHODS and USER_ORIGIN_MESSAGE_ENTRY_POINTS in catalog/tests.rs; do not\n\
+         # hand-edit. Review every changed row. Regenerate:\n",
     );
+    let _ = writeln!(out, "#   {ACCESS_REGENERATE}");
+    let class = |allowed: bool| if allowed { "allowed" } else { "refused" };
+    for method in universe {
+        let chat = if user_write.contains(method.as_str()) {
+            "user-write"
+        } else {
+            "none"
+        };
+        let _ = writeln!(
+            out,
+            "{method} guest={} member={} chat={chat}",
+            class(collaborator_may_call(method)),
+            class(super::member_may_call(method)),
+        );
+    }
+    out
+}
+
+/// The rows only in `expected` or only in `actual`, or `None` when equal.
+fn access_golden_drift(expected: &str, actual: &str) -> Option<String> {
+    let actual = actual.replace("\r\n", "\n");
+    if actual == expected {
+        return None;
+    }
+    let rows = |text: &str| -> BTreeSet<String> {
+        text.lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect()
+    };
+    let (want, have) = (rows(expected), rows(&actual));
+    let mut msg = format!(
+        "Method access drift: a method was added or removed, or its guest / member / chat \
+         class changed. Review each row, then regenerate {ACCESS_GOLDEN_REL}:\n  \
+         {ACCESS_REGENERATE}\nor: {UPDATE_ALL_METHOD_GOLDENS}\n"
+    );
+    for row in want.difference(&have) {
+        let _ = writeln!(msg, "  + {row}");
+    }
+    for row in have.difference(&want) {
+        let _ = writeln!(msg, "  - {row}");
+    }
+    Some(msg)
+}
+
+#[test]
+fn method_access_matches_golden() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(ACCESS_GOLDEN_REL);
+    let expected = render_access_golden(&client_callable_universe());
+    if std::env::var(UPDATE_GOLDENS_ENV).is_ok_and(|v| v == "1") {
+        std::fs::write(&path, &expected).expect("write method access golden");
+        return;
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {}: {e}. Generate it with:\n  {ACCESS_REGENERATE}",
+            path.display()
+        )
+    });
+    if let Some(msg) = access_golden_drift(&expected, &actual) {
+        panic!("{msg}");
+    }
+}
+
+/// Negative control for [`method_access_matches_golden`]: a new method with
+/// no `messageMetadata` param, and an allowlist change, each fail until the
+/// golden is regenerated.
+#[test]
+fn method_access_drift_reports_new_and_reclassified_methods() {
+    let universe = client_callable_universe();
+    let live = render_access_golden(&universe);
+    let mut grown = universe.clone();
+    grown.insert("agent.newHumanWrite".to_string());
+    let msg = access_golden_drift(&render_access_golden(&grown), &live).expect("new method drifts");
+    assert!(
+        msg.contains("+ agent.newHumanWrite guest=refused member=refused chat=none"),
+        "{msg}"
+    );
+    let widened = live.replace(
+        "host.exec guest=refused member=refused",
+        "host.exec guest=allowed member=allowed",
+    );
+    assert_ne!(widened, live, "host.exec row not found");
+    let msg = access_golden_drift(&live, &widened).expect("reclassified method drifts");
+    assert!(msg.contains("+ host.exec guest=refused"), "{msg}");
+    assert!(msg.contains("- host.exec guest=allowed"), "{msg}");
+    assert!(access_golden_drift(&live, &live.replace('\n', "\r\n")).is_none());
 }
 
 #[test]
@@ -955,8 +1049,8 @@ fn reverse_methods_are_never_on_the_collaborator_allowlist() {
     }
 }
 
-/// A workspace member may call `COLLABORATOR_METHODS` plus `MEMBER_METHODS`;
-/// every other method is refused by default.
+/// `MEMBER_METHODS` is canonical, sorted and disjoint from the guest list; the
+/// member class of every method is frozen in `tests/goldens/method_access.txt`.
 #[test]
 fn member_methods_and_administrator_remainder_are_classified() {
     let universe: BTreeSet<_> = ROUTER_METHODS
@@ -973,18 +1067,6 @@ fn member_methods_and_administrator_remainder_are_classified() {
         allowed.iter().copied().collect::<Vec<_>>(),
         super::MEMBER_METHODS
     );
-    let listed: BTreeSet<_> = allowed
-        .iter()
-        .copied()
-        .chain(COLLABORATOR_METHODS.iter().map(|(m, _)| *m))
-        .collect();
-    let refused: Vec<_> = universe
-        .iter()
-        .copied()
-        .filter(|m| !super::member_may_call(m))
-        .collect();
-    let unlisted: Vec<_> = universe.difference(&listed).copied().collect();
-    assert_eq!(refused, unlisted);
     for (alias, canonical) in METHOD_ALIASES {
         assert_eq!(
             super::member_may_call(alias),

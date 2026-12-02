@@ -5,7 +5,8 @@
 //! [`intent_app::compose`]; intent-transport must not depend on a feature crate.
 //!
 //! Every owner-only **router** method — `ROUTER_METHODS \ COLLABORATOR_METHODS`,
-//! the service-layer half of [`COLLABORATOR_REFUSED_METHODS`] — dispatched
+//! the service-layer half of the `guest=refused` rows in intent-transport's
+//! `tests/goldens/method_access.txt` — dispatched
 //! through the real router into a real `Services` with **no caller bound**
 //! must answer `-32003 Forbidden` from the capability gate — never a
 //! successful early return ahead of a gate (the `agent.respondPermission`
