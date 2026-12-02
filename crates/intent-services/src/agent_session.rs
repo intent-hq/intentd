@@ -5923,9 +5923,33 @@ impl Services {
         let mut last_update = tokio::time::Instant::now();
         let open_tool_timeout = Duration::from_millis(open_tool_call_terminal_ms());
         let mut failure = None;
+        // A live provider background task (a Claude command moved to the
+        // background, PROTOCOL §5.5b) is still work during silence: Claude
+        // sends the rest of a steered turn only when the task ends. The turn
+        // does not settle while one runs, and the settle window restarts
+        // when the last one ends so the reply that follows joins this turn.
+        let mut workers_were_live = false;
         loop {
             if settle.is_zero() || self.has_ready_to_send(agent_id) {
                 break;
+            }
+            let workers_live = self.agent_workers().has_running_workers(agent_id);
+            if workers_were_live && !workers_live {
+                last_update = tokio::time::Instant::now();
+            }
+            workers_were_live = workers_live;
+            if workers_live {
+                match tokio::time::timeout(Duration::from_millis(50), notifications.recv()).await {
+                    Ok(Some(note)) => {
+                        updates_applied |= self
+                            .route_notification(&note, agent_id, workspace_id, &mut transcript)
+                            .await;
+                        last_update = tokio::time::Instant::now();
+                    }
+                    Ok(None) => break,
+                    Err(_) => {}
+                }
+                continue;
             }
             let tool_open = transcript.open_tool_call_count() > 0;
             let quiet_window = if tool_open { open_tool_timeout } else { settle };
