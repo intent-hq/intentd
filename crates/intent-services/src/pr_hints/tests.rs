@@ -304,6 +304,31 @@ fn a_branch_its_remote_tracking_ref_already_contains_is_pushed() {
 }
 
 #[test]
+fn a_configured_upstream_wins_over_origin() {
+    // The branch tracks `fork`, which still has the old tip; `origin` happens
+    // to have the fix. The fix is not pushed where the PR reads from.
+    let (dir, git) = repo();
+    let old_head = commit(&git, "refs/heads/feat", &[], "base");
+    let fix = commit(&git, "refs/heads/feat", &[old_head], "fix");
+    git.remote("fork", "https://github.com/me/r").unwrap();
+    git.reference("refs/remotes/fork/feat", old_head, true, "fetch")
+        .unwrap();
+    git.reference("refs/remotes/origin/feat", fix, true, "push")
+        .unwrap();
+    git.find_branch("feat", git2::BranchType::Local)
+        .unwrap()
+        .set_upstream(Some("fork/feat"))
+        .unwrap();
+    assert_eq!(
+        lead(dir.path(), "feat", old_head),
+        Some(LocalBranchLead {
+            ahead: 1,
+            diverged: false
+        })
+    );
+}
+
+#[test]
 fn rebased_local_branch_reports_diverged() {
     let (dir, repo) = repo();
     let base = commit(&repo, "refs/heads/main", &[], "base");

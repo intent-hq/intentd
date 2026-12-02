@@ -191,7 +191,8 @@ pub(crate) fn local_branch_lead(
 }
 
 /// Whether the remote-tracking ref of `branch` (its configured upstream, or
-/// `origin/<branch>`) already contains the local tip `local`: the saved PR
+/// `origin/<branch>` only when it has none) already contains the local tip
+/// `local`: the saved PR
 /// head lags a push until the next forge read, so this keeps a just-pushed
 /// branch from reading as unpushed.
 fn pushed(repo: &git2::Repository, branch: &str, local: git2::Oid) -> bool {
@@ -200,14 +201,14 @@ fn pushed(repo: &git2::Repository, branch: &str, local: git2::Oid) -> bool {
         .ok()
         .and_then(|b| b.upstream().ok())
         .and_then(|u| u.get().target());
-    let origin = repo
-        .find_reference(&format!("refs/remotes/origin/{branch}"))
-        .ok()
-        .and_then(|r| r.target());
-    upstream
-        .into_iter()
-        .chain(origin)
-        .any(|remote| remote == local || repo.graph_descendant_of(remote, local).unwrap_or(false))
+    let tracking = upstream.or_else(|| {
+        repo.find_reference(&format!("refs/remotes/origin/{branch}"))
+            .ok()
+            .and_then(|r| r.target())
+    });
+    tracking.is_some_and(|remote| {
+        remote == local || repo.graph_descendant_of(remote, local).unwrap_or(false)
+    })
 }
 
 /// The workspace's local checkouts by repository: its worktree under the
