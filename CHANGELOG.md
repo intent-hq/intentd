@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.338] - 2026-12-02
+
+### 🚀 Features
+
+- *(remote)* Pick the least busy runner for unplaced agents ([#3972](https://github.com/intent-hq/intentd/pull/3972))
+- *(request-scope)* Request-safe note, task, comment and primitive writes ([#3944](https://github.com/intent-hq/intentd/pull/3944))
+- Workspace lineage with parent links and parent/child agent access ([#3976](https://github.com/intent-hq/intentd/pull/3976))
+
+### 🐛 Bug Fixes
+
+- *(executor)* Keep an agent's script runs on a plain stop ([#3988](https://github.com/intent-hq/intentd/pull/3988))
+
+### 📚 Documentation
+
+- *(guide)* Describe the unified workspace menu order ([#3979](https://github.com/intent-hq/intentd/pull/3979))
+- *(app-guide)* Describe Import a session as its own codebase picker step ([#3986](https://github.com/intent-hq/intentd/pull/3986))
+
+### 🧪 Testing
+
+- *(transport)* Let the hello capabilities fixture lead the daemon ([#3989](https://github.com/intent-hq/intentd/pull/3989))
+
+
 ## [0.11.337] - 2026-12-02
 
 ### 🔧 Refactor
