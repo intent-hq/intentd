@@ -23,10 +23,23 @@ SPEC.loader.exec_module(probe)
 
 def patch_process_budget(test):
     # RLIMIT_NPROC counts every thread of this UID on the host, so a fixed
-    # budget makes fork() fail in inert children on busy dev hosts. Keep the
-    # production shape (live count plus headroom) without its absolute cap.
+    # budget makes fork() fail in inert children on busy dev hosts. Recount at
+    # each launch; the headroom absorbs host threads started before the fork.
+    # ProcessBudgetTests covers the production cap this patch bypasses.
     budget = patch.object(probe, "process_limit", side_effect=lambda: probe.uid_threads() + 1024)
     budget.start(); test.addCleanup(budget.stop)
+
+class ProcessBudgetTests(unittest.TestCase):
+    def test_budget_is_live_uid_threads_plus_headroom_up_to_the_cap(self):
+        with patch.object(probe, "uid_threads", return_value=3968):
+            self.assertEqual(probe.process_limit(), 4096)
+        with patch.object(probe, "uid_threads", return_value=3969), self.assertRaises(probe.Refusal):
+            probe.process_limit()
+
+    def test_limits_apply_the_budget_as_rlimit_nproc(self):
+        with patch.object(probe.resource, "setrlimit") as setrlimit:
+            probe.limits(77)
+        setrlimit.assert_any_call(probe.resource.RLIMIT_NPROC, (77, 77))
 
 class ProbeTests(unittest.TestCase):
     def setUp(self):
