@@ -839,7 +839,7 @@ async fn background_task_keeps_one_implicit_turn_open_over_wss() {
         "response": "BG_TURN_REPLY",
         "agentInfo": claude_info(),
         "asyncTasks": {
-            "spawnOn": "RUN_BG", "command": "sleep 8",
+            "spawnOn": "RUN_BG", "command": "npm run build",
             "autoCompleteOn": "AUTO_DONE", "completeAfterMs": 10000,
             "tailText": "TAIL_START moved to the background. ", "tailDelayMs": 1500,
             "tailAfterText": "TAIL_END all done.",
