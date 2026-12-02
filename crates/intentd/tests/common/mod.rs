@@ -550,7 +550,7 @@ fn log_tail_section(path: &Path, max_lines: usize) -> String {
 /// it additionally dumps the log tail on timeout (monorepo#1051).
 #[cfg(unix)]
 pub async fn await_wss_status(socket: &Path) -> serde_json::Value {
-    await_wss_status_impl(socket, None).await
+    await_wss_status_impl(socket, None, daemon_startup_timeout()).await
 }
 
 /// [`await_wss_status`] variant that also surfaces the tail of the daemon
@@ -558,12 +558,23 @@ pub async fn await_wss_status(socket: &Path) -> serde_json::Value {
 /// attributable from the failure output alone (monorepo#1051).
 #[cfg(unix)]
 pub async fn await_wss_status_logged(socket: &Path, log_path: &Path) -> serde_json::Value {
-    await_wss_status_impl(socket, Some(log_path)).await
+    await_wss_status_impl(socket, Some(log_path), daemon_startup_timeout()).await
+}
+
+/// [`await_wss_status`] bounded by `budget` instead of
+/// [`daemon_startup_timeout`], for a suite that caps every wait below
+/// nextest's kill (180 s at the 3x coverage multiplier, as that timeout is).
+#[cfg(unix)]
+pub async fn await_wss_status_within(socket: &Path, budget: Duration) -> serde_json::Value {
+    await_wss_status_impl(socket, None, budget).await
 }
 
 #[cfg(unix)]
-async fn await_wss_status_impl(socket: &Path, log_path: Option<&Path>) -> serde_json::Value {
-    let budget = daemon_startup_timeout();
+async fn await_wss_status_impl(
+    socket: &Path,
+    log_path: Option<&Path>,
+    budget: Duration,
+) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + budget;
     let rpc_budget = test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);

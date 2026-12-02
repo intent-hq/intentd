@@ -166,7 +166,14 @@ fn step_budget_stays_under_nextest_kill() {
     );
     assert_eq!(step(Duration::from_secs(3600)), STEP_CEILING);
 
-    let scaled = concat!("test_", "timeout(");
+    // Built with concat! so these lines do not match themselves.
+    let unbounded = [
+        concat!("test_", "timeout("),
+        concat!("daemon_startup_", "timeout("),
+        concat!("rpc_read_", "timeout("),
+        concat!("await_wss_", "status("),
+        concat!("await_wss_", "status_logged("),
+    ];
     let helper = concat!("common::test_", "timeout(base).min(STEP_CEILING)");
     let tests = root.join("crates/intentd/tests");
     let mut files = vec![tests.join("e2e_remote_launch.rs")];
@@ -188,14 +195,15 @@ fn step_budget_stays_under_nextest_kill() {
     {
         let text = std::fs::read_to_string(file).unwrap();
         for (n, line) in text.lines().enumerate() {
-            if line.contains(scaled) && line.trim() != helper {
+            if unbounded.iter().any(|p| line.contains(p)) && line.trim() != helper {
                 offenders.push(format!("{}:{}", file.display(), n + 1));
             }
         }
     }
     assert!(
         offenders.is_empty(),
-        "scale budgets with step(), which caps them below nextest's kill: {offenders:?}"
+        "bound waits with step() (or a helper's budget-taking variant called with \
+         wait()), which caps them below nextest's kill: {offenders:?}"
     );
 }
 
@@ -445,7 +453,7 @@ async fn spawn_machine(dir: &Path, env: &[(&str, &str)]) -> (common::DaemonGuard
     let daemon = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn the machine's intentd serve"),
     );
-    let status = common::await_wss_status(&dir.join("intentd.sock")).await;
+    let status = common::await_wss_status_within(&dir.join("intentd.sock"), wait()).await;
     let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
     let fingerprint = status["result"]["fingerprint"].as_str().unwrap().to_owned();
     (daemon, port, fingerprint)
@@ -554,7 +562,7 @@ async fn remote_agent_launches_streams_stops_and_leaves_its_wip_ref() {
         common::spawn_guarded(&mut serve).expect("spawn intentd serve"),
     );
     let socket = data_dir.join("intentd.sock");
-    let status = common::await_wss_status(&socket).await;
+    let status = common::await_wss_status_within(&socket, wait()).await;
     let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
     let cfg = client_config(status["result"]["fingerprint"].as_str().unwrap());
 
@@ -1798,7 +1806,7 @@ async fn serve_backend(
     let guard = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn intentd serve"),
     );
-    let status = common::await_wss_status(&data_dir.join("intentd.sock")).await;
+    let status = common::await_wss_status_within(&data_dir.join("intentd.sock"), wait()).await;
     let port = u16::try_from(status["result"]["port"].as_u64().unwrap()).unwrap();
     let cfg = client_config(status["result"]["fingerprint"].as_str().unwrap());
     (guard, port, cfg)
