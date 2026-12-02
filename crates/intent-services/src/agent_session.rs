@@ -3044,8 +3044,15 @@ impl Services {
         let mut live = live;
         // A steer split that was storing its closed row when the turn was
         // stopped: store that row first, so the interrupted row follows it.
+        // If it cannot be stored, stop here and keep the slot (prefix and
+        // all) as the only copy, like any failed flush.
         if let Some(prefix) = live.pending_prefix.take() {
-            self.store_split_prefix(agent_id, prefix).await;
+            if !self.store_split_prefix(agent_id, prefix).await {
+                if owns_slot {
+                    self.mark_live_turn_flush_failed(agent_id);
+                }
+                return InterruptFlushOutcome::Failed;
+            }
         }
         let block_count = live.blocks.len();
         let tool_tally = live.tool_tally.clone();
@@ -7066,7 +7073,8 @@ impl Services {
 
     /// Store a steer split's closed row on the interrupt path. A row already
     /// stored under its id (the split's own write won) is left as it is.
-    async fn store_split_prefix(&self, agent_id: &AgentId, prefix: SplitPrefix) {
+    /// Returns whether the row is stored.
+    async fn store_split_prefix(&self, agent_id: &AgentId, prefix: SplitPrefix) -> bool {
         match self
             .store
             .append_agent_message_prestaged(
@@ -7090,12 +7098,17 @@ impl Services {
                     )
                     .await;
                 }
+                true
             }
             Err(e)
                 if e.to_string()
-                    .contains("UNIQUE constraint failed: agent_message.id") => {}
+                    .contains("UNIQUE constraint failed: agent_message.id") =>
+            {
+                true
+            }
             Err(e) => {
-                tracing::warn!(agent = %agent_id, message_id = %prefix.message_id, error = %e, "failed to store the output before a steer at interruption");
+                tracing::warn!(agent = %agent_id, message_id = %prefix.message_id, error = %e, "failed to store the output before a steer at interruption; keeping the live turn");
+                false
             }
         }
     }

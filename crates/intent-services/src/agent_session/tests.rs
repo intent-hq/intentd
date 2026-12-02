@@ -12942,3 +12942,37 @@ fn steer_split_restore_puts_the_turn_back() {
         .collect();
     assert_eq!(ids, ["before:0", "before:1"]);
 }
+
+/// A pending steer prefix that cannot be stored stops the interrupt flush:
+/// it reports `Failed` and the pinned slot keeps the prefix for a retry.
+#[tokio::test]
+async fn interrupt_flush_keeps_the_slot_when_the_steer_prefix_fails() {
+    let (_tmp, services, _bus, _seeded, _ws) = setup().await;
+    // No agent_session row: every append fails the foreign key, a genuine
+    // store error.
+    let agent_id = AgentId::from("agent-prefix-fails");
+    let prefix = super::SplitPrefix {
+        message_id: "a".to_string(),
+        blocks: vec![json!({ "id": "a:0", "type": "text", "text": "before" })],
+        metadata: json!({}),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+    };
+    assert!(!services.store_split_prefix(&agent_id, prefix.clone()).await);
+    services.set_live_turn(&agent_id, "b", partial_blocks());
+    services.pin_live_turn(&agent_id);
+    if let Ok(mut slots) = services.live_turns.lock() {
+        slots.get_mut(&agent_id).unwrap().pending_prefix = Some(prefix);
+    }
+    let flushed = services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("the pinned slot was there to flush");
+    assert_eq!(flushed.outcome, super::InterruptFlushOutcome::Failed);
+    let slot = services.live_turn(&agent_id).expect("slot kept");
+    assert!(slot.flush_pending && slot.flush_failed);
+    assert_eq!(
+        slot.pending_prefix.map(|p| p.message_id).as_deref(),
+        Some("a"),
+        "the prefix stays for the retry"
+    );
+}
