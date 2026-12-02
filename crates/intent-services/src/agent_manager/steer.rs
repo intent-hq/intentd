@@ -129,7 +129,7 @@ impl AgentManager {
             method,
             connection,
             session_id,
-            turn_id: prompt_turn.flatten(),
+            turn_id: prompt_turn.and_then(|turn| turn.turn_id),
         })
     }
 

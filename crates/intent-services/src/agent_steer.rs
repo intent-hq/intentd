@@ -189,14 +189,23 @@ impl AgentSteer {
         }
     }
 
-    /// `Some(turn id)` while a `session/prompt` turn is open.
-    pub(crate) fn prompt_turn(&self, agent_id: &AgentId) -> Option<Option<String>> {
+    /// The open `session/prompt` turn, if any.
+    pub(crate) fn prompt_turn(&self, agent_id: &AgentId) -> Option<OpenPromptTurn> {
         self.prompt_turns
             .lock()
             .unwrap()
             .get(agent_id)
-            .map(|(_, turn)| turn.clone())
+            .map(|(_, turn_id)| OpenPromptTurn {
+                turn_id: turn_id.clone(),
+            })
     }
+}
+
+/// An open `session/prompt` turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenPromptTurn {
+    /// The turn correlation id, when the caller gave one.
+    pub(crate) turn_id: Option<String>,
 }
 
 /// Closes the prompt-turn mark and drops handoffs nobody will await.
@@ -353,10 +362,13 @@ mod tests {
         let reg = AgentSteer::default();
         {
             let _g = reg.begin_prompt_turn(&agent(), Some("t1"));
-            assert_eq!(reg.prompt_turn(&agent()), Some(Some("t1".into())));
+            assert_eq!(
+                reg.prompt_turn(&agent()).and_then(|t| t.turn_id),
+                Some("t1".into())
+            );
             let _tx = reg.arm_handoff(&agent());
         }
-        assert_eq!(reg.prompt_turn(&agent()), None);
+        assert!(reg.prompt_turn(&agent()).is_none());
         assert!(reg.take_handoff(&agent()).is_none());
     }
 
