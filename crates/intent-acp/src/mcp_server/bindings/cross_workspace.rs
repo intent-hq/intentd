@@ -252,6 +252,19 @@ async fn send(
     let in_flight_id = message_id.clone();
     let in_flight_target = agent_id.clone();
     let delivery = async move {
+        // Authorize the lineage link (and the guest rule) before the
+        // pending-message guard reads the target's queue, so a refused
+        // caller never sees queue previews.
+        let target = api
+            .cross_workspace_lineage_target(ws.clone(), target_id.clone())
+            .await
+            .map_err(map_err)?;
+        if target.id == ws {
+            return Err(format!(
+                "workspace {} is not a parent or child of this workspace; ws.crossWorkspace lineage access covers only direct relatives (use ws.agent.send within this workspace)",
+                target.id.0
+            ));
+        }
         if let Some(refusal) =
             super::agent::pending_send_refusal(&api, &target_id, Some(&caller), &target_agent).await
         {
