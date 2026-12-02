@@ -163,19 +163,12 @@ jobs:
       # GitHub-hosted Ubuntu images ship both pkg-config and libssl-dev, so
       # this is normally a no-op — kept as an idempotent guard (ci.yml's
       # guard, extended to also cover a missing pkg-config; passwordless
-      # sudo is standard on GitHub-hosted runners). The apt lock hardening
-      # (monorepo#1515) is harmless here and kept for symmetry with ci.yml:
-      # DPkg::Lock::Timeout makes `install` wait for the dpkg locks, and the
-      # retry loop covers `update` (Debian bug #1069167).
+      # sudo is standard on GitHub-hosted runners). scripts/apt-retry.sh, as
+      # in ci.yml, rides out apt lock races and mirror syncs.
       - name: Install pkg-config/libssl-dev if missing
         run: |
           if ! command -v pkg-config >/dev/null || ! pkg-config --exists openssl; then
-            for i in 1 2 3; do
-              if sudo -n apt-get -o DPkg::Lock::Timeout=300 update -qq; then break; fi
-              if [ "$i" -eq 3 ]; then exit 1; fi
-              sleep $((i * 15))
-            done
-            sudo -n apt-get -o DPkg::Lock::Timeout=300 install -y -qq pkg-config libssl-dev
+            ./scripts/apt-retry.sh pkg-config libssl-dev
           fi
       - name: Resolve pinned Rust channel
         id: toolchain
