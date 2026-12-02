@@ -74,7 +74,7 @@ commands, change credentials, or manage sharing. Host membership retains its exi
 authority. Role downgrades apply to subsequent operations on open connections.
 
 A guest who joined a workspace by invite can leave it from the workspace sidebar's
-**…** menu → **Leave…** (shown where owners see **Share…**), or from **Settings →
+**…** menu → **Leave…** (at the bottom of the menu), or from **Settings →
 Collaboration** → **Leave** beside that workspace. Both ask for confirmation, remove
 access to that one workspace, and keep other workspaces on the same host. Rejoining
 needs a new invite. Access through host membership cannot be left per workspace; ask
@@ -1829,8 +1829,10 @@ in the HUD and Dock.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{home-workspace-menu.ts,HomeWorkspaceControls.svelte}; src/lib/components/modals/RetireWorkspaceConfirmDialog.svelte; src/lib/components/settings/GitWorkspaceSettings.svelte; messages/en.json. Daemon: workspace.archive, workspace.retire, workspace.update `autoArchiveDisabled`, packages/intentd/crates/intent-services/src/{archive_script,auto_archive,retire,auto_retire,local_work}.rs. -->
 
-In **Home → Workspaces**, right-click a workspace and choose **Archive**. To archive,
-purge or delete several at once, Cmd-click (Ctrl-click) them first (see
+In **Home → Workspaces**, right-click a workspace and choose **Archive Workspace**.
+A workspace's top tab, its card, and the workspace sidebar's **⋯** menu list the same
+actions in the same order. Older versions may differ. To archive, purge or delete
+several at once, Cmd-click (Ctrl-click) them first (see
 **Home Workspaces**).
 Archiving stops its agents, hooks and PR monitors and keeps its folder. Archived
 workspaces appear under the **Archived** filter. Choose **Unarchive**, or send an
@@ -1856,7 +1858,7 @@ count as unpushed, even after the merged branch is deleted on the remote; commit
 made after the merge still do.
 
 To keep one workspace from being archived automatically, right-click it in **Home →
-Workspaces** and turn off **Auto-archive**; turn it back on the same way. It is
+Workspaces** (or open the workspace sidebar's **⋯** menu) and turn off **Auto-archive**; turn it back on the same way. It is
 on for every workspace by default, only the workspace owner sees it, it appears only
 while **Archive idle workspaces** is on, and it does not stop you archiving the
 workspace yourself.
@@ -1928,7 +1930,8 @@ both list and board views. Matching smaller squares appear at the left of top
 workspace tabs, including pinned tabs. Numbers **1–6** identify the workspace's
 Micro key assignment. An unassigned workspace has no number.
 
-Right-click a workspace's list row, board card, or top tab and choose **Assign to
+Right-click a workspace's list row, board card, or top tab, or open the workspace
+sidebar's **⋯** menu, and choose **Assign to
 Micro Key**, then a key number. This also works for workspaces without a number;
 the workspace does not need to be selected. Archived, deleted, and Assistant
 workspaces cannot receive Micro assignments.
