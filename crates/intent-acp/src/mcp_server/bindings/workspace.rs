@@ -941,18 +941,20 @@ async fn details(api: &Arc<dyn WorkspaceApi>, ws: &WorkspaceId) -> Result<Value,
                     obj.remove("branch");
                 }
             }
-            // Workspace lineage (§5.1): `parent` and `children`, each row with
-            // agent-facing links. Fail-soft: a daemon that cannot answer
-            // leaves both keys out.
+            // Workspace lineage (§5.1): `parent`, `children` and `siblings`,
+            // each row with agent-facing links. Fail-soft: a daemon that
+            // cannot answer leaves the keys out.
             if let Ok(mut lineage) = api.workspace_lineage(ws.clone()).await {
                 if let Some(parent) = lineage.get_mut("parent") {
                     super::insert_workspace_links(parent);
                 }
-                if let Some(children) = lineage.get_mut("children").and_then(Value::as_array_mut) {
-                    children.iter_mut().for_each(super::insert_workspace_links);
+                for key in ["children", "siblings"] {
+                    if let Some(rows) = lineage.get_mut(key).and_then(Value::as_array_mut) {
+                        rows.iter_mut().for_each(super::insert_workspace_links);
+                    }
                 }
                 if let (Some(obj), Some(lineage)) = (out.as_object_mut(), lineage.as_object()) {
-                    for key in ["parent", "children"] {
+                    for key in ["parent", "children", "siblings"] {
                         if let Some(value) = lineage.get(key) {
                             obj.insert(key.to_string(), value.clone());
                         }

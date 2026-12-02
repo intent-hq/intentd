@@ -2,6 +2,8 @@
 //! access"): a workspace may record the workspace it started from. Direct
 //! relatives — a parent and its children — read each other's notes and
 //! agent conversations and message each other's agents, in any repository.
+//! Siblings — the other children of a visible parent — read each other the
+//! same way but do not message each other.
 
 use intent_core::{
     AgentId, AgentStatus, Error, Result, Workspace, WorkspaceApi, WorkspaceCreate, WorkspaceId,
@@ -16,6 +18,14 @@ pub(crate) fn are_relatives(a: &Workspace, b: &Workspace) -> bool {
     a.id != b.id
         && (a.parent_workspace_id.as_ref() == Some(&b.id)
             || b.parent_workspace_id.as_ref() == Some(&a.id))
+}
+
+/// Whether `a` and `b` are lineage siblings: different workspaces naming
+/// the same parent. Callers still check that the parent is visible.
+pub(crate) fn are_siblings(a: &Workspace, b: &Workspace) -> bool {
+    a.id != b.id
+        && a.parent_workspace_id.is_some()
+        && a.parent_workspace_id == b.parent_workspace_id
 }
 
 /// The agent-facing row for a relative in `ws.workspace.details()`.
@@ -43,7 +53,7 @@ pub(crate) async fn refuse_if_shared_with_guests(
     {
         return Err(Error::Forbidden(format!(
             "workspace {workspace_id} is shared with guests; ws.crossWorkspace \
-             lineage access to its parent and children is off while it has guest collaborators"
+             lineage access to its parent, children and siblings is off while it has guest collaborators"
         )));
     }
     Ok(())
@@ -52,7 +62,14 @@ pub(crate) async fn refuse_if_shared_with_guests(
 fn not_relative(target: &WorkspaceId) -> Error {
     Error::NotFound(format!(
         "workspace {target} is not a parent or child of this workspace; \
-         ws.crossWorkspace lineage access covers only direct relatives"
+         ws.crossWorkspace lineage messaging covers only direct relatives"
+    ))
+}
+
+fn not_readable_relative(target: &WorkspaceId) -> Error {
+    Error::NotFound(format!(
+        "workspace {target} is not a parent, child or sibling of this workspace; \
+         ws.crossWorkspace lineage reads cover only direct relatives and siblings"
     ))
 }
 
@@ -96,9 +113,10 @@ impl Services {
         Ok(())
     }
 
-    /// `{ parent, children }` for `ws.workspace.details()`: the visible
-    /// parent (or `null`) and the visible children, oldest first. Deleted
-    /// relatives are left out.
+    /// `{ parent, children, siblings }` for `ws.workspace.details()`: the
+    /// visible parent (or `null`), the visible children and the visible
+    /// siblings (the parent's other children; none without a visible
+    /// parent), oldest first. Deleted relatives are left out.
     pub(crate) async fn workspace_lineage_op(&self, workspace_id: WorkspaceId) -> Result<Value> {
         self.require_member(&workspace_id).await?;
         let current = self.store.get_workspace(&workspace_id).await?;
@@ -108,16 +126,25 @@ impl Services {
         };
         let mut children = self.store.list_workspace_children(&workspace_id).await?;
         self.retain_member_workspaces(&mut children).await?;
+        let mut siblings = match parent.as_ref() {
+            Some(parent) => self.store.list_workspace_children(&parent.id).await?,
+            None => Vec::new(),
+        };
+        siblings.retain(|ws| ws.id != workspace_id);
+        self.retain_member_workspaces(&mut siblings).await?;
         Ok(json!({
             "parent": parent.as_ref().map(relative_row),
             "children": children.iter().map(relative_row).collect::<Vec<_>>(),
+            "siblings": siblings.iter().map(relative_row).collect::<Vec<_>>(),
         }))
     }
 
     /// The target workspace when it is a direct relative of `workspace_id`
-    /// that the caller can see (or, with `allow_self`, `workspace_id`
-    /// itself); otherwise a not-found naming the rule. The reads allow self:
-    /// an agent can already read its own workspace's agents.
+    /// that the caller can see; otherwise a not-found naming the rule. The
+    /// reads pass `allow_self`, which also admits `workspace_id` itself (an
+    /// agent can already read its own workspace's agents) and its siblings
+    /// under a visible parent. Messaging passes `false`: parent and children
+    /// only.
     pub(crate) async fn lineage_relative_op(
         &self,
         workspace_id: WorkspaceId,
@@ -134,8 +161,14 @@ impl Services {
         if is_self {
             return Ok(target);
         }
-        if !are_relatives(&current, &target) {
-            return Err(not_relative(&target_workspace_id));
+        let related = are_relatives(&current, &target)
+            || (allow_self && self.are_visible_siblings(&current, &target).await?);
+        if !related {
+            return Err(if allow_self {
+                not_readable_relative(&target_workspace_id)
+            } else {
+                not_relative(&target_workspace_id)
+            });
         }
         refuse_if_shared_with_guests(&self.store, &workspace_id).await?;
         Ok(target)
@@ -224,6 +257,19 @@ impl Services {
             result.extend(outcome.clone());
         }
         Ok(result)
+    }
+
+    /// Whether `a` and `b` are siblings whose shared parent the caller can
+    /// see: not deleted, not the Assistant, not a home record, and the
+    /// caller is a member.
+    pub(crate) async fn are_visible_siblings(&self, a: &Workspace, b: &Workspace) -> Result<bool> {
+        if !are_siblings(a, b) {
+            return Ok(false);
+        }
+        match a.parent_workspace_id.as_ref() {
+            Some(parent) => Ok(self.visible_workspace(parent).await?.is_some()),
+            None => Ok(false),
+        }
     }
 
     /// `id`'s row when it exists and the caller is a member; `None` otherwise.

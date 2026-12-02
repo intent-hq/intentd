@@ -4,7 +4,8 @@
 //! discovery, sibling search (`search`, binding-only — no wire method),
 //! cross-workspace note reads, and the binding-only lineage methods
 //! `listAgents` / `readConversation` / `send` (§5.11 "Lineage access"),
-//! which accept only a direct parent or child workspace. The daemon already enforces the
+//! which accept a direct parent or child workspace (the reads also a
+//! lineage sibling: another child of the same parent). The daemon already enforces the
 //! "same repositoryPath" access rule and shapes the returned payload — the
 //! binding peels arguments and echoes the trait's `serde_json::Value`
 //! result, adding only agent-facing workspace links to sibling rows (reference parity with `buildCrossWorkspaceApi` in

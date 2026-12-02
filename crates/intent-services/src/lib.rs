@@ -13011,14 +13011,17 @@ async fn fetch_note_peer(
 
 /// Resolve a sibling workspace for the `crossWorkspace.*` reads, enforcing that
 /// the caller and target share a repository per [`workspaces_share_repository`]
-/// or are direct lineage relatives ([`workspace_lineage::are_relatives`]).
+/// or are lineage relatives: a direct parent or child
+/// ([`workspace_lineage::are_relatives`]) or a sibling under a visible parent
+/// ([`Services::are_visible_siblings`]).
 /// Mirrors the TS `getSiblingWorkspaceOrThrow` messages; all failures surface
 /// as [`Error::Internal`] (→ `-32603`) to match the TS handler.
 async fn sibling_workspace_or_throw(
-    store: &Store,
+    services: &Services,
     current_workspace_id: &WorkspaceId,
     target_workspace_id: &WorkspaceId,
 ) -> Result<Workspace> {
+    let store = &services.store;
     let current = match store.get_workspace(current_workspace_id).await {
         Ok(w) => w,
         Err(Error::NotFound(_)) => {
@@ -13035,12 +13038,16 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
-    // A same-repository sibling passes as before. A direct parent or child
-    // also passes in any repository, unless the caller's workspace has guest
-    // collaborators (§5.11 "Lineage access").
+    // A same-repository sibling passes as before. A direct parent or child,
+    // or a lineage sibling under a visible parent, also passes in any
+    // repository, unless the caller's workspace has guest collaborators
+    // (§5.11 "Lineage access").
     let same_repository =
         has_repository_identity(&current) && workspaces_share_repository(&current, &target);
-    if !same_repository && workspace_lineage::are_relatives(&current, &target) {
+    if !same_repository
+        && (workspace_lineage::are_relatives(&current, &target)
+            || services.are_visible_siblings(&current, &target).await?)
+    {
         workspace_lineage::refuse_if_shared_with_guests(store, current_workspace_id).await?;
         return Ok(target);
     }
@@ -22926,7 +22933,7 @@ impl WorkspaceApi for Services {
         Box::pin(async move {
             self.require_member(&workspace_id).await?;
             self.require_member(&target_workspace_id).await?;
-            sibling_workspace_or_throw(&store, &workspace_id, &target_workspace_id).await?;
+            sibling_workspace_or_throw(self, &workspace_id, &target_workspace_id).await?;
             let notes = store.list_notes(&target_workspace_id).await?;
             let out: Vec<serde_json::Value> = notes
                 .into_iter()
@@ -22956,7 +22963,7 @@ impl WorkspaceApi for Services {
             self.require_member(&workspace_id).await?;
             self.require_member(&target_workspace_id).await?;
             let target =
-                sibling_workspace_or_throw(&store, &workspace_id, &target_workspace_id).await?;
+                sibling_workspace_or_throw(self, &workspace_id, &target_workspace_id).await?;
             let note = match store.get_note(&target_workspace_id, &note_id).await {
                 Ok(n) => n,
                 Err(Error::NotFound(_)) => {
