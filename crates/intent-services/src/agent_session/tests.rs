@@ -6195,6 +6195,7 @@ async fn suspend_late_enrollment_persists_after_early_close() {
             &agent_id,
             &workspace_id,
             uuid::Uuid::new_v4().to_string(),
+            now_iso(),
             vec![json!({"type":"text","text":"retained partial"})],
             super::ToolTallyCell::default(),
             None,
