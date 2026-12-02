@@ -2059,3 +2059,164 @@ async fn a_backend_failure_stops_the_walk() {
     assert!(matches!(error, Error::Internal(_)), "{error:?}");
     assert_eq!(agent_count(&svc).await, before);
 }
+
+/// A create made by `parent` through its `workspace_api`, with `placement`.
+async fn sub_agent(
+    svc: &Services,
+    ws: &WorkspaceId,
+    parent: &AgentId,
+    placement: Option<AgentPlacement>,
+) -> intent_core::Result<Value> {
+    let caller = intent_core::Caller::Agent {
+        agent_id: parent.clone(),
+    };
+    intent_core::with_caller(caller, async {
+        svc.agent_create_op(
+            ws.clone(),
+            Some("Child".into()),
+            Some("sonnet4.5".into()),
+            None,
+            Some(parent.clone()),
+            None,
+            false,
+            AgentCreateExtra {
+                provider: Some("opencode".into()),
+                placement,
+                ..Default::default()
+            },
+        )
+        .await
+    })
+    .await
+}
+
+/// An OS this host is not, for a constraint the backend cannot meet.
+fn other_os() -> &'static str {
+    if std::env::consts::OS == "macos" {
+        "linux"
+    } else {
+        "macos"
+    }
+}
+
+/// A remote parent's open sub-agent stays on the parent's machine while it
+/// can take it, even when the list ranks another machine first.
+#[tokio::test]
+async fn a_remote_parents_sub_agent_prefers_its_machine() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let svc = svc.with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+    let before = remote.admitted.lock().unwrap().len();
+    sub_agent(&svc, &ws, &parent, None).await.unwrap();
+    let admitted = remote.admitted.lock().unwrap()[before..].to_vec();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-1"));
+}
+
+/// When the parent's machine refuses, the open sub-agent walks the list in
+/// the strategy's order instead of failing.
+#[tokio::test]
+async fn a_remote_parents_sub_agent_falls_back_to_the_list() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let parent = remote_agent(&svc.clone().with_remote_launch_port(remote), &ws).await;
+    let refusing = ordered_remote(vec![machine_key("node-2")], Some("node-1"));
+    let svc = svc.with_remote_launch_port(refusing.clone());
+    sub_agent(&svc, &ws, &parent, None).await.unwrap();
+    let admitted = refusing.admitted.lock().unwrap().clone();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-2"));
+}
+
+/// With nowhere else to go, the parent's machine's refusal comes back with
+/// the hint naming it, and nothing is created.
+#[tokio::test]
+async fn a_remote_parents_sub_agent_with_nowhere_to_go_gets_its_machines_refusal() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let parent = remote_agent(&svc.clone().with_remote_launch_port(remote), &ws).await;
+    let refusing = ordered_remote(vec![machine_key("node-1")], Some("node-1"));
+    let svc = svc.with_remote_launch_port(refusing);
+    let before = agent_count(&svc).await;
+    let error = sub_agent(&svc, &ws, &parent, None).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::PlacementUnavailable(_)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("because its parent runs there"),
+        "{error}"
+    );
+    assert_eq!(agent_count(&svc).await, before);
+}
+
+/// A local parent's sub-agent that asks for another platform walks the list
+/// (passing over "This computer"); one that asks for this host's platform
+/// stays here.
+#[tokio::test]
+async fn a_local_parents_sub_agent_for_another_platform_walks_the_list() {
+    use intent_core::machine_order::MachineOrderKey;
+    let (_t, svc, ws) = setup().await;
+    let parent = create(&svc, &ws, AgentCreateExtra::default())
+        .await
+        .unwrap();
+    let parent = AgentId::from(parent["agent"]["id"].as_str().unwrap());
+    let remote = ordered_remote(vec![MachineOrderKey::Local, machine_key("node-1")], None);
+    let svc = svc.with_remote_launch_port(remote.clone());
+
+    let elsewhere = sub_agent(
+        &svc,
+        &ws,
+        &parent,
+        Some(placement(json!({ "os": other_os() }))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(elsewhere["agent"]["nodeId"], "node-1", "{elsewhere}");
+    let admitted = remote.admitted.lock().unwrap().clone();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-1"));
+    assert_eq!(
+        serde_json::to_value(admitted[0].os).unwrap(),
+        json!(other_os()),
+        "the constraint reaches admission"
+    );
+
+    let host_os = if other_os() == "linux" {
+        "macos"
+    } else {
+        "linux"
+    };
+    let here = sub_agent(
+        &svc,
+        &ws,
+        &parent,
+        Some(placement(json!({ "os": host_os }))),
+    )
+    .await
+    .unwrap();
+    assert!(here["agent"].get("nodeId").is_none(), "{here}");
+    assert_eq!(remote.admitted.lock().unwrap().len(), 1, "no new admission");
+}
+
+/// An explicit machine is honored as given, even for a remote parent.
+#[tokio::test]
+async fn an_explicit_machine_is_honored_for_a_sub_agent() {
+    let (_t, svc, ws) = setup().await;
+    let remote = ordered_remote(vec![machine_key("node-2")], None);
+    let svc = svc.with_remote_launch_port(remote.clone());
+    let parent = remote_agent(&svc, &ws).await;
+    let before = remote.admitted.lock().unwrap().len();
+    sub_agent(
+        &svc,
+        &ws,
+        &parent,
+        Some(placement(json!({ "target": "remote", "nodeId": "node-3" }))),
+    )
+    .await
+    .unwrap();
+    let admitted = remote.admitted.lock().unwrap()[before..].to_vec();
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].node_id.as_deref(), Some("node-3"));
+}

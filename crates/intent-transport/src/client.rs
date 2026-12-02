@@ -210,6 +210,9 @@ pub(crate) fn with_runtime_capabilities(
                 // `remoteMachines.order` / `setOrder`: the user-ordered
                 // list that placements without a machine walk.
                 capabilities["machineOrder"] = json!(1);
+                // `remoteMachines.setStrategy`: the walk may rank the
+                // list by load (`leastBusy`).
+                capabilities["machineStrategy"] = json!(1);
                 // `agent.retrySetup`: a remote agent's failed setup runs
                 // again in its kept checkout (nodeProtocol 22).
                 capabilities["remoteSetupRetry"] = json!(1);

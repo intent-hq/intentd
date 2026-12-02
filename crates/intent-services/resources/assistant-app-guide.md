@@ -74,7 +74,7 @@ commands, change credentials, or manage sharing. Host membership retains its exi
 authority. Role downgrades apply to subsequent operations on open connections.
 
 A guest who joined a workspace by invite can leave it from the workspace sidebar's
-**…** menu → **Leave…** (shown where owners see **Share…**), or from **Settings →
+**…** menu → **Leave…** (at the bottom of the menu), or from **Settings →
 Collaboration** → **Leave** beside that workspace. Both ask for confirmation, remove
 access to that one workspace, and keep other workspaces on the same host. Rejoining
 needs a new invite. Access through host membership cannot be left per workspace; ask
@@ -901,8 +901,24 @@ run on it in total (**3 agents running**), counting other backends' agents and t
 own; hover the machine's name for the agent limit and the whole computer's CPU and memory use. The count
 updates within seconds of an agent starting or stopping; CPU and memory refresh when they
 move noticeably. Older machines show no CPU or memory. Newer agent sessions see the same figures when they choose a machine, so a coordinator can spread
-sub-agents onto the least busy one; nothing balances the load automatically. An agent started without a **Start on** choice runs on the first row that can run
-it; a sub-agent started by an agent on this computer stays here. A backend started as an
+sub-agents onto the least busy one. An agent started without a **Start on** choice runs on the first row that can run
+it. A sub-agent that an agent starts without naming a machine (or naming only a platform) runs
+where its parent runs when that place has the platform, provider, model and room for it;
+otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
+Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
+sub-agents on its machine even when it was full. Pending frontend release (not in
+current builds): above the list, the owner can set **Start new agents on** to **First available in
+order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
+choice tries the rows from the least loaded: connected machines and the host itself are compared by
+the busiest of their agent slots, memory and CPU load (load average where the system has one).
+Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
+starts a new sandbox), and last the rows that are nearly full or short of memory; rows with
+similar load keep the list's order. Each row is still
+checked as before, so a row that can't take the agent is skipped. With **Least busy**, the New
+Workspace **Runner** picker lists **Auto (least busy)** first and preselects it, unless a runner was
+chosen there before. **Start on** for a proposed workspace lists it too, but keeps the proposing
+agent's own place preselected when the proposal names one. Picking a specific runner always starts
+the agent there. Older versions may differ. A backend started as an
 orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on those
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
 the enable switches and profiles, with no **Test** button and no sign-in status. On an
@@ -1848,8 +1864,10 @@ in the HUD and Dock.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{home-workspace-menu.ts,HomeWorkspaceControls.svelte}; src/lib/components/modals/RetireWorkspaceConfirmDialog.svelte; src/lib/components/settings/GitWorkspaceSettings.svelte; messages/en.json. Daemon: workspace.archive, workspace.retire, workspace.update `autoArchiveDisabled`, packages/intentd/crates/intent-services/src/{archive_script,auto_archive,retire,auto_retire,local_work}.rs. -->
 
-In **Home → Workspaces**, right-click a workspace and choose **Archive**. To archive,
-purge or delete several at once, Cmd-click (Ctrl-click) them first (see
+In **Home → Workspaces**, right-click a workspace and choose **Archive Workspace**.
+A workspace's top tab, its card, and the workspace sidebar's **⋯** menu list the same
+actions in the same order. Older versions may differ. To archive, purge or delete
+several at once, Cmd-click (Ctrl-click) them first (see
 **Home Workspaces**).
 Archiving stops its agents, hooks and PR monitors and keeps its folder. Archived
 workspaces appear under the **Archived** filter. Choose **Unarchive**, or send an
@@ -1875,7 +1893,7 @@ count as unpushed, even after the merged branch is deleted on the remote; commit
 made after the merge still do.
 
 To keep one workspace from being archived automatically, right-click it in **Home →
-Workspaces** and turn off **Auto-archive**; turn it back on the same way. It is
+Workspaces** (or open the workspace sidebar's **⋯** menu) and turn off **Auto-archive**; turn it back on the same way. It is
 on for every workspace by default, only the workspace owner sees it, it appears only
 while **Archive idle workspaces** is on, and it does not stop you archiving the
 workspace yourself.
@@ -1947,7 +1965,8 @@ both list and board views. Matching smaller squares appear at the left of top
 workspace tabs, including pinned tabs. Numbers **1–6** identify the workspace's
 Micro key assignment. An unassigned workspace has no number.
 
-Right-click a workspace's list row, board card, or top tab and choose **Assign to
+Right-click a workspace's list row, board card, or top tab, or open the workspace
+sidebar's **⋯** menu, and choose **Assign to
 Micro Key**, then a key number. This also works for workspaces without a number;
 the workspace does not need to be selected. Archived, deleted, and Assistant
 workspaces cannot receive Micro assignments.

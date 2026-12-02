@@ -422,6 +422,14 @@ async fn remote_machines_are_owner_only_and_probe_before_saving_over_wss() {
     )
     .await;
     assert_eq!(reorder["error"]["code"], -32003, "{reorder}");
+    let restrategy = rpc(
+        &mut member,
+        25,
+        "remoteMachines.setStrategy",
+        json!({ "strategy": "leastBusy" }),
+    )
+    .await;
+    assert_eq!(restrategy["error"]["code"], -32003, "{restrategy}");
     let mut guest = connect_as(port, cfg.clone(), GUEST_TOKEN).await;
     for (id, method, params) in [
         (23, "remoteMachines.order", json!({})),

@@ -1436,6 +1436,11 @@ pub struct HostResources {
     pub memory_used_bytes: u64,
     /// Physical memory installed.
     pub memory_total_bytes: u64,
+    /// The 1-minute load average per logical CPU, × 100 (100 = one
+    /// runnable task per CPU; can pass 100). Absent where the platform has
+    /// none (Windows) and from older machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_average_percent: Option<u16>,
 }
 
 impl HostResources {
@@ -1450,8 +1455,9 @@ impl HostResources {
         u8::try_from(percent).unwrap_or(100)
     }
 
-    /// Whether `self` moved far enough from `reported` to push: CPU or
-    /// memory by `threshold` points or more, or CPU newly known.
+    /// Whether `self` moved far enough from `reported` to push: CPU, load
+    /// average or memory by `threshold` points or more, or CPU or load
+    /// average newly known.
     #[must_use]
     pub fn moved_from(&self, reported: Option<&Self>, threshold: u8) -> bool {
         let Some(reported) = reported else {
@@ -1462,7 +1468,12 @@ impl HostResources {
             (Some(_), None) => true,
             _ => false,
         };
-        cpu || self.memory_percent().abs_diff(reported.memory_percent()) >= threshold
+        let load = match (self.load_average_percent, reported.load_average_percent) {
+            (Some(now), Some(then)) => now.abs_diff(then) >= u16::from(threshold),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        cpu || load || self.memory_percent().abs_diff(reported.memory_percent()) >= threshold
     }
 }
 

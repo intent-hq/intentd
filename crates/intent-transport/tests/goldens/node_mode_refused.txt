@@ -365,6 +365,7 @@ remoteMachines.order
 remoteMachines.refresh
 remoteMachines.remove
 remoteMachines.setOrder
+remoteMachines.setStrategy
 repo.list
 repo.remove
 repo.warmCache

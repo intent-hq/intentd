@@ -339,6 +339,7 @@ fn host_at(cpu: Option<u8>, used_gib: u64) -> intent_core::node_link::HostResour
         cpu_percent: cpu,
         memory_used_bytes: used_gib << 30,
         memory_total_bytes: 32 << 30,
+        load_average_percent: None,
     }
 }
 
