@@ -24221,7 +24221,11 @@ mod disabled_provider_rehome_tests {
         let script = mock_agent_script();
         let _env = mock_env(&script);
         let (mgr, bus, _db, _cfg) = registry_manager().await;
-        set(&mgr, "providers.enabled", json!({ "codex": false }));
+        set(
+            &mgr,
+            "providers.enabled",
+            json!({ "codex": false, "mock": true }),
+        );
         set(&mgr, "model.defaultProvider", json!("codex"));
         let agent_id = AgentId::from("agent-5737-enabled");
         seed_session(&mgr, &agent_id, "mock", Some("m-1"), Some("low")).await;

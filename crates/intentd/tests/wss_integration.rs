@@ -9446,7 +9446,7 @@ async fn wss_agent_set_model_provider_id_param() {
             .contains("agent.setModel: provider \"grok\" (Grok Build) is not enabled"),
         "availability rejection must name the target provider: {rejected}"
     );
-    srv.set_setting("providers.enabled", serde_json::json!({}));
+    srv.set_setting("providers.enabled", serde_json::Value::Null);
 
     // All rejections left the session untouched.
     let get_frame = format!(

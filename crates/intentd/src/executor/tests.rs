@@ -2776,7 +2776,7 @@ fn the_machine_refuses_a_provider_disabled_in_its_own_settings() {
     settings
         .apply(&[(
             "providers.enabled".into(),
-            serde_json::json!({ "codex": false }),
+            serde_json::json!({ "codex": false, "claude-code": true }),
         )])
         .unwrap();
     let launch = SettingsLaunch(settings, true);
@@ -2788,6 +2788,11 @@ fn the_machine_refuses_a_provider_disabled_in_its_own_settings() {
         launch.resolve("claude-code").err().as_deref(),
         Some("unknown or disabled"),
         "an enabled provider is not refused as disabled"
+    );
+    assert_eq!(
+        launch.resolve("cursor").err().as_deref(),
+        Some("unknown or disabled"),
+        "an unset provider is off once a map is saved"
     );
 }
 
