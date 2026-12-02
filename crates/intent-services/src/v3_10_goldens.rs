@@ -64,28 +64,28 @@ const GOLDEN: &[(&str, usize, &str)] = &[
 const GOLDEN_V3_13: &[(&str, usize, &str)] = &[
     (
         "interactive",
-        41_029,
-        "1383d070df264ab3fef94de49e5fad74608f6eca66c4ac2947586e98e2f37eb6",
+        41_015,
+        "49290df1d56641463455a8dc97418cd34f32bff64f06646c0f9f5b854c561390",
     ),
     (
         "workspace",
-        41_029,
-        "1383d070df264ab3fef94de49e5fad74608f6eca66c4ac2947586e98e2f37eb6",
+        41_015,
+        "49290df1d56641463455a8dc97418cd34f32bff64f06646c0f9f5b854c561390",
     ),
     (
         "workspace-agent",
-        55_785,
-        "04e43b4529a80ce73b66fb4faf8095f770eae6b773904afead5490f857f06041",
+        55_771,
+        "0c8b7767efd0ca36c6d76587b7b6185f87edce32ab6c595c12f24a0eaba63fc7",
     ),
     (
         "task-breakdown",
-        75_152,
-        "3dfff186ef838c76ef87eaf9f2066b8b644e3d8cbdfceed2d8bef4c4f3806041",
+        75_138,
+        "6e6658d934f2c6c5649c5a54dd7aee2cc3b653cb89a670384dcfe47d8e482f06",
     ),
     (
         "chat",
-        42_525,
-        "7797f046d953815eb62b7c096dab895d0ab826278bb29a9923af154a5f3149f6",
+        42_511,
+        "8bbcddf15801f6400018c3f8e1c7d46546abe517db7077e598d2760a4547e2a4",
     ),
     (
         "code-review",
@@ -107,28 +107,28 @@ const CUT_HEADINGS: &[&str] = &[
 const GOLDEN_V3_12: &[(&str, usize, &str)] = &[
     (
         "interactive",
-        40_825,
-        "20309a977e493258a7458f74a0cdfcad7cb47edb872a12ccde0bfa14d2f5efb7",
+        40_811,
+        "9e3c7cb3d0f01fecd6cfda6f791842efd48f28ead353867b9c9fbc67c58d4260",
     ),
     (
         "workspace",
-        40_825,
-        "20309a977e493258a7458f74a0cdfcad7cb47edb872a12ccde0bfa14d2f5efb7",
+        40_811,
+        "9e3c7cb3d0f01fecd6cfda6f791842efd48f28ead353867b9c9fbc67c58d4260",
     ),
     (
         "workspace-agent",
-        55_581,
-        "4da9c7e761b91990f53bb3721f055b0cf80506c3596f442d607b0c7899a7ebf9",
+        55_567,
+        "7650b8d22de6e9c70e075ffd0f2a357e33d0853860e08ce7fd1ee68150195de2",
     ),
     (
         "task-breakdown",
-        74_948,
-        "d53b714646cd26a303a4e3e60804de837b2b849ff2dda25d0719e6b3c4dbecae",
+        74_934,
+        "e7aa8beab006e41daa7abae22e9a79913ad12d148182db3a3681cedebeb1b96d",
     ),
     (
         "chat",
-        42_321,
-        "b4584e6f896a3361cd2c0ee759cc680a095fde343e4075d21f389c6fc6005de4",
+        42_307,
+        "13c32eab29d36357301a6ad1ae5c4a714fa1fab60dfcdb77411acc8de339cef6",
     ),
     (
         "code-review",
