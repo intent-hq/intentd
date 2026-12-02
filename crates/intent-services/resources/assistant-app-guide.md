@@ -2079,7 +2079,9 @@ several queued messages, each message has its own controls; the header offers bu
 
 While an agent is working, **Steer** adds your message to its current response
 without stopping it. The agent reads the message and keeps working; no new
-response starts, and the message shows in the conversation as a steer. **Send
+response starts, and the message shows in the conversation where you sent it: the
+response so far stays above it and the rest of the response follows it (older
+versions may show it above the whole response). **Send
 now** still stops the current response and starts a new one. Steer shows next to
 **Send now** on a queued message and next to the send control while the agent
 works, only for agents that support it: Claude Code, Codex and Google
