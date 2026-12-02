@@ -818,7 +818,8 @@ async fn open_chat(
     )
     .await;
     assert!(sub["subscriptionId"].is_string(), "{sub}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(30));
     let snap = chat_push(&mut chat, deadline).await;
     assert_eq!(snap["params"]["kind"], "snapshot", "{snap}");
     let rows = snap["params"]["snapshot"]["messages"]
@@ -844,7 +845,8 @@ async fn steered_row_stays_between_the_output_before_and_after_it_over_wss() {
     let mut rig = start_rig(&script, &behavior).await;
     let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
     let (mut chat, mut rows) = open_chat(&rig).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(60));
 
     let first = wss_rpc(
         &mut rig.rpc,
