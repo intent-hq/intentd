@@ -153,10 +153,19 @@ impl Services {
     ) -> Result<Workspace> {
         self.require_member(&workspace_id).await?;
         let current = self.store.get_workspace(&workspace_id).await?;
+        // An unknown or invisible target gets the same refusal as a visible
+        // stranger, so the refusal never tells the two apart.
+        let refusal = || {
+            if allow_self {
+                not_readable_relative(&target_workspace_id)
+            } else {
+                not_relative(&target_workspace_id)
+            }
+        };
         let target = self
             .visible_workspace(&target_workspace_id)
             .await?
-            .ok_or_else(|| not_relative(&target_workspace_id))?;
+            .ok_or_else(refusal)?;
         let is_self = allow_self && current.id == target.id;
         if is_self {
             return Ok(target);
@@ -164,11 +173,7 @@ impl Services {
         let related = are_relatives(&current, &target)
             || (allow_self && self.are_visible_siblings(&current, &target).await?);
         if !related {
-            return Err(if allow_self {
-                not_readable_relative(&target_workspace_id)
-            } else {
-                not_relative(&target_workspace_id)
-            });
+            return Err(refusal());
         }
         refuse_if_shared_with_guests(&self.store, &workspace_id).await?;
         Ok(target)

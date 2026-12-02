@@ -255,14 +255,25 @@ async fn send(
     let delivery = async move {
         // Authorize the lineage link (and the guest rule) before the
         // pending-message guard reads the target's queue, so a refused
-        // caller never sees queue previews.
+        // caller never sees queue previews. The read gate also admits this
+        // workspace and lineage siblings, so keep only the parent and the
+        // children: siblings are read-only.
         let target = api
             .cross_workspace_lineage_target(ws.clone(), target_id.clone())
             .await
             .map_err(map_err)?;
-        if target.id == ws {
+        let is_child = target.id != ws && target.parent_workspace_id.as_ref() == Some(&ws);
+        let is_parent = target.id != ws
+            && api
+                .get_workspace(ws.clone())
+                .await
+                .map_err(map_err)?
+                .parent_workspace_id
+                .as_ref()
+                == Some(&target.id);
+        if !is_child && !is_parent {
             return Err(format!(
-                "workspace {} is not a parent or child of this workspace; ws.crossWorkspace lineage access covers only direct relatives (use ws.agent.send within this workspace)",
+                "workspace {} is not a parent or child of this workspace; ws.crossWorkspace lineage messaging covers only direct relatives (siblings are read-only; use ws.agent.send within this workspace)",
                 target.id.0
             ));
         }

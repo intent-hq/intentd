@@ -560,6 +560,18 @@ async fn siblings_read_each_other_but_do_not_message() {
         .expect("seed sibling conversation");
     let cousin_agent = new_agent(cousin_id.clone(), "Cousin coordinator").await;
     let my_agent = new_agent(me_id.clone(), "Sibling A coordinator").await;
+    // A pending entry from the caller in the sibling agent's queue: the
+    // refused sibling send must not reach the queue guard, which would echo
+    // the sibling's queue back.
+    let _ = services.enqueue_message_for_test(
+        &sibling_agent,
+        "SIBLING_QUEUE_SECRET".to_string(),
+        None,
+        None,
+        Some(serde_json::json!({ "fromAgentId": my_agent.0 })),
+        false,
+        intent_core::MessageOrigin::Automatic,
+    );
     let my_note = services
         .create_note(
             me_id.clone(),
@@ -612,7 +624,12 @@ async fn siblings_read_each_other_but_do_not_message() {
             if (error === null) fail(label + ' was not denied', null);
             if (!error.includes(expected)) fail(label + ' wrong error', error);
         }};
-        await denied('send to sibling', 'lineage', () => ws.crossWorkspace.send('{sibling}', '{sibling_agent}', 'nope'));
+        let sendError = null;
+        let sendResult = null;
+        try {{ sendResult = await ws.crossWorkspace.send('{sibling}', '{sibling_agent}', 'nope'); }} catch (e) {{ sendError = String(e); }}
+        if (sendResult !== null) fail('send to sibling was answered instead of refused', sendResult?.refused === true ? 'queue refusal' : 'result');
+        if (!sendError.includes('lineage')) fail('send to sibling wrong error', sendError);
+        if (sendError.includes('SIBLING_QUEUE_SECRET') || sendError.includes('pendingMessageId')) fail('send to sibling leaked the queue', null);
         await denied('cousin agents', 'lineage', () => ws.crossWorkspace.listAgents('{cousin}'));
         await denied('cousin note', 'same repository', () => ws.crossWorkspace.listNotes('{cousin}'));
         await denied('cousin conversation', 'lineage', () => ws.crossWorkspace.readConversation('{cousin}', '{cousin_agent}'));
@@ -722,6 +739,25 @@ async fn siblings_read_each_other_but_do_not_message() {
         .await
         .expect("parent lineage");
     assert_eq!(parent_lineage["siblings"], serde_json::json!([]));
+
+    // An unknown target gets the same read refusal as a visible stranger.
+    let unknown = WorkspaceId::new();
+    let unknown_refusal = services
+        .cross_workspace_lineage_target(me_id.clone(), unknown.clone())
+        .await
+        .expect_err("an unknown target is refused");
+    let stranger_refusal = services
+        .cross_workspace_lineage_target(me_id.clone(), cousin_id.clone())
+        .await
+        .expect_err("a cousin is refused");
+    match (&unknown_refusal, &stranger_refusal) {
+        (Error::NotFound(unknown_msg), Error::NotFound(stranger_msg)) => assert_eq!(
+            unknown_msg.replace(&unknown.0, "<id>"),
+            stranger_msg.replace(&cousin_id.0, "<id>"),
+            "reads must not tell an unknown workspace from an unrelated one"
+        ),
+        other => panic!("expected two NotFound refusals, got {other:?}"),
+    }
 
     // Siblings of a deleted parent are no longer related.
     let doomed_id = WorkspaceId::new();
