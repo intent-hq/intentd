@@ -2,7 +2,7 @@
 # Tests scripts/apt-retry.sh against a fake sudo + apt-get whose result per
 # call is scripted, with a stub sleep that records the waits. Covers the
 # intentd#3978 mirror-sync failure, lock races, a mid-sync install, the give-up
-# path, and that a real install error still fails at once.
+# path, and that errors that will not clear still fail at once.
 #
 # Run directly: ./scripts/test-apt-retry.sh
 set -euo pipefail
@@ -104,6 +104,20 @@ plan 2 100 "E: Unable to locate package no-such-pkg"
 run exec no-such-pkg
 expect_rc 100
 expect_calls "$update;$install no-such-pkg;"
+expect_sleeps ""
+
+scenario "an update failure that will not clear fails at once"
+plan 1 1 "sudo: a password is required"
+run exec libssl-dev
+expect_rc 1
+expect_calls "$update;"
+expect_sleeps ""
+
+scenario "an install lock error fails at once (apt already waited for the lock)"
+plan 2 100 "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 42 (apt-get)"
+run source libssl-dev
+expect_rc 100
+expect_calls "$update;$install libssl-dev;"
 expect_sleeps ""
 
 scenario "a mirror that never settles gives up after the window"
