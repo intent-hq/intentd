@@ -1267,6 +1267,7 @@ fn golden_setup_notice_bytes_and_envelope_slot() {
         setup_notice: Some("[System: setup]"),
         stdin_context: Some("ctx"),
         naming_nudge: None,
+        lineage_note: None,
         role_reminder: None,
         conversation_goal: None,
         body: "hello",

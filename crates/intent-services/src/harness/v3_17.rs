@@ -126,7 +126,64 @@ impl Harness for V3_17 {
         ))
     }
 
+    fn lineage_note(
+        &self,
+        parent: Option<(&str, &str)>,
+        children: &[(&str, &str)],
+        more_children: usize,
+    ) -> Option<String> {
+        if parent.is_none() && children.is_empty() {
+            return None;
+        }
+        let row = |(id, title): (&str, &str)| {
+            let title =
+                super::v1::single_line_name(Some(title)).unwrap_or_else(|| "Untitled".to_string());
+            format!("{id} \"{}\"", title.replace('"', "'"))
+        };
+        let mut parts = Vec::new();
+        if let Some(parent) = parent {
+            parts.push(format!(
+                "This workspace was started from workspace {} (its parent).",
+                row(parent)
+            ));
+        }
+        if !children.is_empty() {
+            let mut list = children
+                .iter()
+                .copied()
+                .map(row)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if more_children > 0 {
+                list.push_str(&format!(", and {more_children} more"));
+            }
+            parts.push(format!(
+                "Workspaces started from it (its children): {list}."
+            ));
+        }
+        Some(format!(
+            "[System: workspace lineage. {} If it helps this task, read their spec, notes and \
+             agent conversations with ws.crossWorkspace.* (readNote, listNotes, listAgents, \
+             readConversation) or message their agents with ws.crossWorkspace.send; \
+             ws.workspace.details() lists them. Not shown to the user.]",
+            parts.join(" ")
+        ))
+    }
+
     fn compose_turn_prompt(&self, params: &TurnEnvelopeParams<'_>) -> String {
+        // The lineage note sits with the naming nudge, outside the goal and
+        // role reminder.
+        if let Some(note) = params.lineage_note {
+            let merged = match params.naming_nudge {
+                Some(nudge) => format!("{note}\n\n{nudge}"),
+                None => note.to_string(),
+            };
+            return self.compose_turn_prompt(&TurnEnvelopeParams {
+                naming_nudge: Some(&merged),
+                lineage_note: None,
+                ..*params
+            });
+        }
         // 3.14's layering with the goal block between the role reminder and
         // the body: the inner layers are composed by 3.14 around a body that
         // already carries the goal.
@@ -422,10 +479,49 @@ mod tests {
             setup_notice: None,
             stdin_context: Some("ctx"),
             naming_nudge: Some("[NUDGE]"),
+            lineage_note: None,
             role_reminder,
             conversation_goal,
             body,
         }
+    }
+
+    #[test]
+    fn lineage_note_lists_relatives_and_counts_the_rest() {
+        assert_eq!(V3_17.lineage_note(None, &[], 0), None);
+        let note = V3_17
+            .lineage_note(
+                Some(("ws-p", "Parent \"one\"\nline")),
+                &[("ws-a", "A"), ("ws-b", "")],
+                3,
+            )
+            .expect("note");
+        assert!(note.starts_with("[System: workspace lineage."), "{note}");
+        assert!(
+            note.contains("ws-p \"Parent 'one' line\" (its parent)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("ws-a \"A\", ws-b \"Untitled\", and 3 more."),
+            "{note}"
+        );
+        let child_only = V3_17.lineage_note(None, &[("ws-a", "A")], 0).expect("note");
+        assert!(!child_only.contains("its parent"), "{child_only}");
+    }
+
+    #[test]
+    fn lineage_note_sits_before_the_naming_nudge() {
+        let mut p = params(None, None, "BODY");
+        p.lineage_note = Some("[LINEAGE]");
+        let out = V3_17.compose_turn_prompt(&p);
+        let lineage = out.find("[LINEAGE]").expect("lineage note");
+        let nudge = out.find("[NUDGE]").expect("nudge");
+        assert!(
+            lineage < nudge && nudge < out.find("BODY").unwrap(),
+            "{out}"
+        );
+        p.naming_nudge = None;
+        assert!(V3_17.compose_turn_prompt(&p).contains("[LINEAGE]"));
     }
 
     #[test]

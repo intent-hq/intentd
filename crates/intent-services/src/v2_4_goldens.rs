@@ -138,6 +138,7 @@ const COMPARED_SURFACES: &[&str] = &[
     "naming_nudge",
     "role_reminder_prefix",
     "conversation_goal_block",
+    "lineage_note",
     "setup_in_progress_notice",
     "setup_failed_notice",
     "compose_turn_prompt",
@@ -295,6 +296,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(naming_nudge(None, None));
     same!(role_reminder_prefix("Implementor", "Stay in scope."));
     same!(conversation_goal_block("Ship it.\nDone when green."));
+    same!(lineage_note(Some(("ws-p", "Parent")), &[("ws-c", "Child")], 1));
     same!(setup_in_progress_notice("Setup Script"));
     same!(setup_failed_notice(Some(3), "Setup Script"));
     same!(setup_failed_notice(None, "Setup Script"));
@@ -304,6 +306,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         setup_notice: Some("[System: setup]"),
         stdin_context: Some("ctx"),
         naming_nudge: Some("<system>name it</system>"),
+        lineage_note: None,
         role_reminder: Some("[Role Reminder: x]"),
         conversation_goal: None,
         body: "hello",
@@ -314,6 +317,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         setup_notice: None,
         stdin_context: None,
         naming_nudge: None,
+        lineage_note: None,
         role_reminder: None,
         conversation_goal: None,
         body: "hello",

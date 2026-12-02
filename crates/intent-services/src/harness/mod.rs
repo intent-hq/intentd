@@ -112,6 +112,10 @@ pub(crate) struct TurnEnvelopeParams<'a> {
     pub stdin_context: Option<&'a str>,
     /// Fire-once `<system>`-wrapped workspace-naming instruction.
     pub naming_nudge: Option<&'a str>,
+    /// Fire-once hidden workspace-lineage note (§5.1 "Workspace lineage"),
+    /// rendered by [`Harness::lineage_note`]: names the parent and children
+    /// on the agent's first turn. Composed next to the naming nudge.
+    pub lineage_note: Option<&'a str>,
     /// Per-turn `[Role Reminder: …]` prefix (specialist agents only).
     pub role_reminder: Option<&'a str>,
     /// Per-turn conversation goal block (PROTOCOL §5.5 "Conversation
@@ -222,6 +226,20 @@ pub(crate) trait Harness: Send + Sync {
     /// [`latest`], so pinned sessions still receive the block.
     fn conversation_goal_block(&self, goal: &str) -> Option<String> {
         let _ = goal;
+        None
+    }
+    /// Fire-once note naming this workspace's lineage relatives (§5.1
+    /// "Workspace lineage"), so the agent can choose to look them up. Each
+    /// relative is `(id, title)`; `more_children` counts children left out.
+    /// `None` on harnesses older than 3.17; the turn envelope renders it
+    /// with [`latest`], so pinned sessions still receive it.
+    fn lineage_note(
+        &self,
+        parent: Option<(&str, &str)>,
+        children: &[(&str, &str)],
+        more_children: usize,
+    ) -> Option<String> {
+        let _ = (parent, children, more_children);
         None
     }
     /// `[System: workspace setup is still running …]` notice for a turn that
