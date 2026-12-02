@@ -125,6 +125,15 @@ pub(crate) fn all_tools(is_chief: bool) -> &'static [ToolDef] {
 /// matching `bindings/<ns>.rs`, preventing silent drift when the description
 /// or the bindings change; `namespace_index_matches_documented_surface`
 /// keeps the index in lockstep with the API sections.
+///
+/// Frozen text: a session keeps the help text of the harness version it was
+/// stamped with. The intent-services goldens `session_surface_goldens` and
+/// `context_budget::context_budget_report` pin the bytes this file renders,
+/// and `make test-changed` runs them first when this file changes. Put a
+/// change in a new harness version (`make new-harness-version`) whose
+/// `ContextSurfaces.workspace_api` renders it, as harness 3.10 does with
+/// `WORKSPACE_API_DOCS_V3_10` in `workspace_api_docs.rs`; refresh the goldens
+/// only for a fix meant for every version (intentd#3997 reverted its edit).
 pub(crate) const WORKSPACE_API_DESCRIPTION: &str = r###"Execute JavaScript against the workspace API. Your code runs as an async function — use `return` to send results back.
 
 Rules:
@@ -425,7 +434,8 @@ Examples (the final one shows the N+1 pattern: list items first, then batch-read
 
 /// Chief-workspace variant of [`WORKSPACE_API_DESCRIPTION`]: includes the
 /// full `ws.app.*` surface, including Assistant chat and MCP configuration.
-/// Reference wording from `workspace-js-api-tool.ts` lines 58–78.
+/// Reference wording from `workspace-js-api-tool.ts` lines 58–78. Frozen
+/// like it: see "Frozen text" there.
 pub(crate) const WORKSPACE_API_DESCRIPTION_CHIEF: &str = r###"Execute JavaScript against the workspace API. Your code runs as an async function — use `return` to send results back.
 
 Rules:
