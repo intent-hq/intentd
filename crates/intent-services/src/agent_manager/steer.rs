@@ -220,6 +220,15 @@ impl AgentManager {
             SteerTarget::Live(live) => Some(live),
         };
         let Some(live) = live else {
+            // Same visibility rule as the send-now path: a gated caller sees
+            // only the live entries its `agent.getQueue` shows it.
+            if let Some(gate) = gate.as_ref() {
+                let live_entry = self
+                    .services
+                    .find_queued_message(&agent_id, &message_id)
+                    .ok_or_else(not_found)?;
+                gate.check(&live_entry)?;
+            }
             let entry = self
                 .services
                 .queue_snapshot(&agent_id)
