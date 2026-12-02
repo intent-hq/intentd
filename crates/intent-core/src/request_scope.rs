@@ -123,9 +123,13 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          still trips. The session is bound to the connection the call arrives on, so it is \
          in this process. An uninstall, revoke or bundle update in any process is caught \
          by the write's own grant check (the stored record must still approve the \
-         session's bundle), under the tenant writer lock. Stage D needs those changes \
-         to end the app's sessions in every process, so a replica's session stops \
-         reading and running too, not only writing",
+         session's bundle), under the tenant writer lock. The check binds the bundle \
+         and its approval, not the install or the granted features: a session survives \
+         a reinstall and re-approval of the same bundle, or an approval that narrows \
+         features or level, so a later request-safe app method that checks features must \
+         check them in its write too. Stage D needs those changes to end the app's \
+         sessions in every process, so a replica's session stops reading and running \
+         too, not only writing",
     ),
 ];
 
