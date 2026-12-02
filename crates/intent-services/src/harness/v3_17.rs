@@ -148,15 +148,11 @@ impl Harness for V3_17 {
             ));
         }
         if !children.is_empty() {
-            let mut list = children
-                .iter()
-                .copied()
-                .map(row)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut rows: Vec<String> = children.iter().copied().map(row).collect();
             if more_children > 0 {
-                list.push_str(&format!(", and {more_children} more"));
+                rows.push(format!("and {more_children} more"));
             }
+            let list = rows.join(", ");
             parts.push(format!(
                 "Workspaces started from it (its children): {list}."
             ));
