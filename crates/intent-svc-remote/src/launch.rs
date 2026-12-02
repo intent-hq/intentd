@@ -135,6 +135,27 @@ async fn forge_fetch_launch(
     .ok()?
 }
 
+/// The `forgeModules` of a launch whose `forge` names `remote_url`: those
+/// of `pins` whose submodule is on GitHub. Empty when none is, or when the
+/// workspace checkout cannot be read.
+async fn forge_modules(
+    svc: &Services,
+    workspace_id: &WorkspaceId,
+    remote_url: &str,
+    pins: Vec<SubmodulePin>,
+) -> Vec<ForgeFetchModule> {
+    let Ok(workspace) = svc.store().get_workspace(workspace_id).await else {
+        return Vec::new();
+    };
+    let Some(checkout) = checkout_path(&workspace) else {
+        return Vec::new();
+    };
+    let remote_url = remote_url.to_owned();
+    blocking(move || Ok(node_git::forge::modules(&checkout, &remote_url, &pins)))
+        .await
+        .unwrap_or_default()
+}
+
 /// The `launch.gitIdentity` for a workspace whose checkout is `checkout`:
 /// the identity a local agent's spawn there would get, or `None`.
 async fn git_identity(checkout: PathBuf) -> Option<Box<GitIdentity>> {
@@ -1473,11 +1494,35 @@ impl RemoteLaunchPort for RemoteLaunch {
             // from the workspace checkout's config at each start.
             let git_identity = git_identity(checkout_dir.clone()).await;
             let repo_key = blocking(move || node_git::repo_key(&checkout_dir)).await?;
-            // Only a top-level agent gets the workspace branch and `origin`.
-            let forge = if is_sub_agent || checkout_of.is_some() || home.is_some() {
+            // Only a top-level agent gets the workspace branch and `origin`:
+            // in its own checkout, or in the workspace's home (dropped by the
+            // connector on a link before nodeProtocol 23). With them, its
+            // checkout's GitHub submodules get their `origin`.
+            let forge = if is_sub_agent || checkout_of.is_some() {
                 None
             } else {
                 forge_launch(svc, &record.workspace_id).await
+            };
+            let forge_modules = match &forge {
+                Some(forge) => {
+                    let pins = if home.is_some() {
+                        checkout_base(svc, &record.workspace_id)
+                            .await
+                            .map(|base| base.submodules)
+                    } else {
+                        Ok(view.pins().to_vec())
+                    };
+                    match pins {
+                        Ok(pins) => {
+                            forge_modules(svc, &record.workspace_id, &forge.remote_url, pins).await
+                        }
+                        Err(error) => {
+                            tracing::warn!(agent = %agent_id, %error, "no submodule origins: the checkout's pins are unreadable");
+                            Vec::new()
+                        }
+                    }
+                }
+                None => Vec::new(),
             };
             // A first launch, or one on the machine of the last, says nothing.
             let new_machine = view
@@ -1562,6 +1607,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                         .or_else(|| checkout_of.map(Into::into))
                         .map(Box::new),
                     forge,
+                    forge_modules,
                     forge_fetch,
                     forge_fetch_modules,
                     git_identity,

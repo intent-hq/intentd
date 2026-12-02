@@ -951,7 +951,10 @@ to restore it on another machine from its last backup. Nothing on that computer 
 deleted. Older versions may differ. Homes are part of
 orchestrator mode: on an orchestrator a git workspace
 gets a **home**, a machine that holds its files, terminals and scripts, shown as
-**Home: <machine>** under the workspace title (hover it for the last backup). Right after
+**Home: <machine>** under the workspace title (hover it for the last backup). Agents placed
+on the home's machine work in the home; there a top-level agent can push the workspace branch
+to GitHub and open pull requests, also in submodules hosted on GitHub, while sub-agents only
+read from GitHub. Older versions may differ. Right after
 a workspace whose home is a paired machine is created, a banner shows **Setting up home on
 <machine>…** with its step (**Preparing checkout**, then **Running setup**) until the home
 is ready. **Couldn't set up home on <machine>** means the checkout failed (with the
@@ -976,7 +979,7 @@ was deleted while paused is rebuilt from its last backup at its next use, with a
 the workspace. While the home is unavailable, moving or starting, **Start** and **Restart**
 for scripts are off (hover one for the reason) and **Stop** still works; a file that could
 not open because of the home shows that reason and opens again once the home is back.
-<!-- Sources: packages/cloudlands-fe/src/features/workspace-home/{workspace-home.ts,workspace-home-copy.ts,workspace-home-saga.ts,components/MoveHomeDialog.svelte,components/WorkspaceHomeBanner.svelte,components/WorkspaceHomeBannerHost.svelte}; packages/cloudlands-fe/messages/en.json; packages/cloudlands-fe/src/features/layout/tab-types/FileTabType.svelte; packages/intentd/crates/intent-services/src/home_setup.rs; packages/intentd/crates/intent-svc-remote/src/{home_move.rs,cloud/home.rs,homes.rs}. -->
+<!-- Sources: packages/cloudlands-fe/src/features/workspace-home/{workspace-home.ts,workspace-home-copy.ts,workspace-home-saga.ts,components/MoveHomeDialog.svelte,components/WorkspaceHomeBanner.svelte,components/WorkspaceHomeBannerHost.svelte}; packages/cloudlands-fe/messages/en.json; packages/cloudlands-fe/src/features/layout/tab-types/FileTabType.svelte; packages/intentd/crates/intent-services/src/home_setup.rs; packages/intentd/crates/intent-svc-remote/src/{home_move.rs,cloud/home.rs,homes.rs,launch.rs}; packages/intentd/crates/intentd/src/executor/runner.rs (forge_notice). -->
 Agents see each machine's name and
 platform, and look up its providers, sign-in status and models when they need them.
 A Default with **Use on remote machines** turned on in **Settings → Providers** is

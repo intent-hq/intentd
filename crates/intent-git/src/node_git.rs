@@ -1614,6 +1614,63 @@ impl CheckoutCache {
                 .git(worktree, &["switch", "--quiet", "-C", local])
                 .await?;
         }
+        self.write_forge_config(worktree, local, remote_url, branch)
+            .await
+    }
+
+    /// Node side (nodeProtocol 23): [`Self::set_forge`] for a workspace
+    /// home's checkout, which its agents share. Only a detached `HEAD`,
+    /// with no rebase or merge in progress and no `local` branch yet, is
+    /// put on a new `local` at its commit; a checkout on another branch
+    /// stays on it, and an existing `local` is never reset. `local` tracks
+    /// `branch` on `remote_url` either way. Whether the checkout is on
+    /// `local` after.
+    ///
+    /// # Errors
+    ///
+    /// When a git step fails.
+    pub async fn set_home_forge(
+        &self,
+        worktree: &Path,
+        local: &str,
+        remote_url: &str,
+        branch: &str,
+    ) -> Result<bool> {
+        let _serial = self.lock.lock().await;
+        self.enable_worktree_config(worktree).await?;
+        let detached = self
+            .git
+            .git(worktree, &["symbolic-ref", "--quiet", "HEAD"])
+            .await
+            .is_err();
+        let local_ref = format!("refs/heads/{local}");
+        let exists = self
+            .git
+            .git(worktree, &["rev-parse", "--verify", "--quiet", &local_ref])
+            .await
+            .is_ok();
+        if detached && !exists && !self.operation_in_progress(worktree).await {
+            self.git
+                .git(worktree, &["switch", "--quiet", "-c", local])
+                .await?;
+        }
+        self.write_forge_config(worktree, local, remote_url, branch)
+            .await?;
+        Ok(self
+            .git
+            .git(worktree, &["symbolic-ref", "--quiet", "HEAD"])
+            .await
+            .is_ok_and(|head| head == local_ref))
+    }
+
+    /// The worktree-scoped `origin` and upstream of [`Self::set_forge`].
+    async fn write_forge_config(
+        &self,
+        worktree: &Path,
+        local: &str,
+        remote_url: &str,
+        branch: &str,
+    ) -> Result<()> {
         let merge = format!("refs/heads/{branch}");
         let branch_remote = format!("branch.{local}.remote");
         let branch_merge = format!("branch.{local}.merge");

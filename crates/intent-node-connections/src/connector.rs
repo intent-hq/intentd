@@ -29,8 +29,8 @@ use intent_core::node_link::{
     JournalBody, LaunchCommand, LinkFrame, LinkId, LinkOutcome, LinkRpcError, LinkWelcome,
     MachineCapabilities, MachineSkill, PushWipRequest, PushWipResult, SecretForget, SecretList,
     SecretOutcome, SecretPut, SecretReply, SetupState, SkillsQuery, StopId, StopOutcome,
-    FINAL_STOP_PROTOCOL, FORGE_FETCH_PROTOCOL, FORGE_TOKEN_PROTOCOL, SECRETS_PROTOCOL,
-    SKILLS_PROTOCOL,
+    FINAL_STOP_PROTOCOL, FORGE_FETCH_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOME_FORGE_PROTOCOL,
+    SECRETS_PROTOCOL, SKILLS_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::placement::{AgentPlatform, PlatformAvailability};
@@ -2610,6 +2610,18 @@ impl RemoteNode {
             command.forge = None;
             link
         };
+        // A machine before nodeProtocol 23 refuses `forge` into a home: the
+        // agent fetches through the backend there, as before.
+        let in_home = command
+            .checkout_of
+            .as_ref()
+            .is_some_and(|of| of.home().is_some());
+        if in_home && link.protocol() < HOME_FORGE_PROTOCOL {
+            command.forge = None;
+        }
+        if command.forge.is_none() {
+            command.forge_modules.clear();
+        }
         if link.protocol() < FORGE_FETCH_PROTOCOL || command.forge.is_some() {
             command.forge_fetch = None;
         }
