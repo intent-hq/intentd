@@ -2331,10 +2331,11 @@ asking the user to edit them in the app.
 The Spec shows a warning from 100 KB; above 200 KB it opens as plain text. To
 clean up, use the broom button (**Tidy up notes**) in the **Context** header, or
 **Tidy up** on these Spec warnings and on the truncated-Spec banner. Each starts
-one general agent named **Notes tidy-up** with its start date and time. It reviews
-the workspace notes and agents, asks before it deletes notes or rewrites the Spec
-(it may propose a new title), and retires itself when done. Access can hide these
-buttons. Older versions may differ.
+one general agent named **Notes tidy-up** (translated in other languages) with its
+start date and time. It reviews the workspace notes and agents, asks before it
+deletes notes or rewrites the Spec (it may propose a new title), and retires itself
+when done. These buttons are hidden where you cannot start agents, such as in a
+retired workspace or without agent access. Older versions may differ.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{MultiSelectTabbedSidebar,NoteWithComments}.svelte; src/features/layout/tab-types/TruncatedNoteView.svelte; src/store/renderer/slices/workspace-agents/sagas/agent-creation-saga.ts; messages/en.json. -->
 
