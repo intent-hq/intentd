@@ -157,7 +157,8 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("desktop.revoke", OwnerOnly),
     ("desktop.setPermission", OwnerOnly),
     ("discussion.conversations", ReadOnly),
-    // delete, react and rename: one store write each, checks inside it. Their
+    // delete, react and rename: one store write each, with the authority checks
+    // inside it (react reads the immutable conversation kind first). Their
     // events are transient (no durable log to replay), so on a replica they
     // reach only that process's subscribers until stage D's fabric
     // (`event_fanout` in ACCEPTED_OWNER_LOCAL).
