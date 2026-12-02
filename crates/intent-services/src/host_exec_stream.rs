@@ -26,7 +26,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::events::EventBus;
-use crate::host_exec::{self, build_command, HostExecArgs, HostExecError, INVALID_PARAMS};
+use crate::host_exec::{
+    self, build_command, HostExecArgs, HostExecError, HostExecErrorKind, INVALID_PARAMS,
+};
 use crate::system_actor;
 
 /// Grace period between SIGTERM and SIGKILL when reaping a cancelled / timed-out
@@ -105,6 +107,7 @@ pub fn parse_args(params: &Map<String, Value>) -> Result<HostExecStreamArgs, Hos
                     data: None,
                     code: INVALID_PARAMS,
                     message: "Invalid parameter: stdin must be a string".to_string(),
+                    kind: HostExecErrorKind::Failure,
                 });
             }
         },
@@ -115,6 +118,7 @@ pub fn parse_args(params: &Map<String, Value>) -> Result<HostExecStreamArgs, Hos
                     data: None,
                     code: INVALID_PARAMS,
                     message: "Invalid parameter: stdinBase64 must be a string".to_string(),
+                    kind: HostExecErrorKind::Failure,
                 });
             }
         },
@@ -124,6 +128,7 @@ pub fn parse_args(params: &Map<String, Value>) -> Result<HostExecStreamArgs, Hos
                 code: INVALID_PARAMS,
                 message: "Invalid parameter: pass either stdin or stdinBase64, not both"
                     .to_string(),
+                kind: HostExecErrorKind::Failure,
             });
         }
     };
@@ -143,6 +148,7 @@ fn decode_base64_field(s: &str, field: &str) -> Result<Vec<u8>, HostExecError> {
             data: None,
             code: INVALID_PARAMS,
             message: format!("Invalid parameter: {field} is not valid base64"),
+            kind: HostExecErrorKind::Failure,
         })
 }
 
@@ -227,6 +233,7 @@ impl HostExecStreamRegistry {
                 data: None,
                 code: -32603,
                 message: format!("host.execStream terminal writer failed: {error}"),
+                kind: HostExecErrorKind::Failure,
             })?;
         }
         Ok(())
@@ -281,6 +288,7 @@ impl HostExecStreamRegistry {
                     data: None,
                     code: -32603,
                     message: "daemon is shutting down".into(),
+                    kind: HostExecErrorKind::ShuttingDown,
                 });
             }
             map.streams.get(request_id).map(|h| h.stdin.clone())
@@ -289,6 +297,7 @@ impl HostExecStreamRegistry {
             data: None,
             code: -32603,
             message: format!("unknown host.execStream requestId: {request_id}"),
+            kind: HostExecErrorKind::Failure,
         })? {
             StreamStdin::Local(sender) => sender,
             StreamStdin::Home(control) => return write_home(&control, data, eof),
@@ -316,6 +325,7 @@ impl HostExecStreamRegistry {
                     data: None,
                     code: -32603,
                     message: format!("host.execStream {request_id} stdin closed"),
+                    kind: HostExecErrorKind::Failure,
                 })?;
             }
         }
@@ -402,6 +412,7 @@ pub async fn start_stream(
             data: None,
             code: -32603,
             message: "daemon is shutting down".into(),
+            kind: HostExecErrorKind::ShuttingDown,
         });
     }
     let HostExecStreamArgs {
@@ -439,6 +450,7 @@ pub async fn start_stream(
             data: None,
             code: -32603,
             message: "daemon is shutting down".into(),
+            kind: HostExecErrorKind::ShuttingDown,
         });
     }
     // A live ID owns its cancellation handle until terminal publication. Never
@@ -448,6 +460,7 @@ pub async fn start_stream(
             data: None,
             code: INVALID_PARAMS,
             message: "host.execStream requestId is already active".into(),
+            kind: HostExecErrorKind::Failure,
         });
     }
     // Spawn with piped stdin so follow-up writes reach the child.
@@ -458,6 +471,7 @@ pub async fn start_stream(
         data: None,
         code: -32603,
         message: format!("spawn failed: {}: {e}", common.command),
+        kind: HostExecErrorKind::Failure,
     })?;
 
     let pid = child.id();
@@ -835,6 +849,7 @@ fn write_home(
             message: format!(
                 "{HOME_EXEC_EOF_UNSUPPORTED}: the stdin of a process on the workspace's home cannot be closed; nothing was written"
             ),
+            kind: HostExecErrorKind::Failure,
         });
     }
     match data {
@@ -857,12 +872,14 @@ fn home_write_error(error: &std::io::Error) -> HostExecError {
             code: -32603,
             message: failure.message.clone(),
             data: Some(failure.data.clone()),
+            kind: HostExecErrorKind::Failure,
         };
     }
     HostExecError {
         data: None,
         code: -32603,
         message: error.to_string(),
+        kind: HostExecErrorKind::Failure,
     }
 }
 

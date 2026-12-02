@@ -80,6 +80,7 @@ pub mod request_scope;
 pub mod secrets;
 pub mod server_control;
 pub mod settings_file;
+pub mod shutdown;
 pub mod slug;
 pub mod startup;
 pub mod tailcat;
