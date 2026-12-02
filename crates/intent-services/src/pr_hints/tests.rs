@@ -7,7 +7,7 @@ use intent_core::RepoRef;
 
 use super::{
     annotate, info_block_reasons, local_branch_lead, monitor_block_reasons, monitor_group,
-    LocalBranchLead, LocalCheckouts, PrGroup,
+    LocalBranchLead, LocalCheckouts, PrBlockReason, PrGroup,
 };
 use crate::pr_monitor::PrMonitorSnapshot;
 
@@ -28,7 +28,7 @@ fn ready() -> PrMonitorSnapshot {
 fn labels(s: &PrMonitorSnapshot) -> Vec<&'static str> {
     monitor_block_reasons(s)
         .into_iter()
-        .map(|r| r.label())
+        .map(PrBlockReason::label)
         .collect()
 }
 
@@ -169,7 +169,7 @@ fn saved_mergeable_state_names_conflicts_and_behind_only() {
     let names = |state| {
         info_block_reasons(&info(state))
             .into_iter()
-            .map(|r| r.label())
+            .map(PrBlockReason::label)
             .collect::<Vec<_>>()
     };
     assert_eq!(names(Some("dirty")), ["conflicts"]);
@@ -181,7 +181,7 @@ fn saved_mergeable_state_names_conflicts_and_behind_only() {
 
 #[test]
 fn annotate_appends_reasons_and_local_lead() {
-    use super::PrBlockReason::{ChecksFailing, Conflicts};
+    use PrBlockReason::{ChecksFailing, Conflicts};
     assert_eq!(annotate("o/r#1".into(), &[], None), "o/r#1");
     assert_eq!(
         annotate("o/r#1".into(), &[Conflicts, ChecksFailing], None),
