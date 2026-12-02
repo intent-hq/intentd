@@ -66,6 +66,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("event_subscriptions", Local),
     ("event_bus", Part("EventBus")),
     ("agent_workers", Local),
+    ("agent_steer", Local),
     ("agent_queues", Local),
     ("queue_versions_shown", Local),
     ("queue_submission_order", Local),

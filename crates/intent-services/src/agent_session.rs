@@ -4184,6 +4184,9 @@ impl Services {
         // ANY exit — including the interrupt/abort path that drops this worker
         // before `stream:end` — so subscribers never see a stale in-flight turn.
         let _live_guard = self.begin_live_turn(agent_id, &message_id);
+        // Steer target (PROTOCOL §5.5, agent steer): marks this prompt turn
+        // open so a concurrent-prompt steer can hand the turn over.
+        let _steer_turn = self.agent_steer().begin_prompt_turn(agent_id, turn_id);
         // Pre-first-token turn-startup hint: the FE renders "Sent prompt…" next
         // to the spinner until the first `agent:stream:activity` clears it. Emitted
         // exactly once per turn immediately before dispatching `session/prompt`.
@@ -4316,7 +4319,7 @@ impl Services {
         let mut stall_emitted = false;
         let result = loop {
             let attempt_result = {
-                let prompt_fut = async {
+                let base_fut = async {
                     if let Some(input) = local.as_mut() {
                         if required {
                             let admission = input.required.take().ok_or_else(|| {
@@ -4348,6 +4351,14 @@ impl Services {
                     } else {
                         conn.prompt(acp_session_id, prompt.clone(), &activity).await
                     }
+                };
+                // An Antigravity steer resolves the running prompt at once and
+                // carries the rest of the turn on its own `session/prompt`:
+                // follow the handoffs so the Intent turn ends only when the
+                // last one resolves.
+                let prompt_fut = async {
+                    let first = base_fut.await;
+                    self.follow_steer_handoffs(agent_id, first).await
                 };
                 tokio::pin!(prompt_fut);
                 let attempt_result = loop {

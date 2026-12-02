@@ -108,6 +108,7 @@ impl OriginalTurn {
 
 mod monitor_wake;
 mod repository_origin;
+mod steer;
 mod turn_lifecycle;
 #[cfg(test)]
 mod turn_schedule;
@@ -3125,6 +3126,9 @@ struct AgentHandle {
     /// The per-agent idle-notification listener (monorepo#855), installed by
     /// `create_agent` after the handle lands; aborted when the handle drops.
     wake_listener: Option<JoinHandle<()>>,
+    /// The steer route of this child's handshake (PROTOCOL §5.5, agent
+    /// steer); dropping the handle clears it and reports `steerable: false`.
+    steer_lease: Option<crate::agent_steer::SteerLease>,
 }
 
 #[cfg(test)]
@@ -5031,6 +5035,7 @@ impl AgentManager {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Concurrency safety: fully reap any stale handle + child for this agent
         // BEFORE installing the new one, reusing the process-group teardown.
@@ -5552,6 +5557,15 @@ impl AgentManager {
                 }
             }
         }
+        boxed_await(|| {
+            self.install_steer_route(
+                agent_id,
+                &session_record.workspace_id,
+                provider,
+                handshake.initialize.meta.as_ref(),
+            )
+        })
+        .await;
 
         // Per the ACP schema, http/sse `McpServer` entries are only valid when
         // the agent advertised `mcpCapabilities.http`/`sse` in `initialize` —
@@ -13932,6 +13946,7 @@ impl AgentManager {
             confirmed_effort: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         // Same teardown fence as a local install: a stop or workspace
         // teardown that armed first wins, and the runtime is stopped.
@@ -23480,6 +23495,7 @@ mod dead_child_respawn_tests {
             session_open_filled_model: None,
             wake_gate: Arc::new(AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         }
     }
 

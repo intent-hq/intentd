@@ -4052,6 +4052,7 @@ pub const AGENT_LIST_ROW_KEYS: &[&str] = &[
     "waitingOnPrMonitors",
     "turnInFlight",
     "lastStreamActivityAt",
+    "steerable",
     "contextUsage",
     "createdAt",
     "updatedAt",
@@ -5372,6 +5373,12 @@ pub struct AgentLite {
     pub turn_in_flight: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stream_activity_at: Option<String>,
+    /// Agent steer (PROTOCOL §5.5 "Steering a running turn"): `true` while
+    /// the agent's live provider session can take a `priority: "steer"`
+    /// message. Stays `false` in [`AgentLite::from_session`] (no runtime
+    /// context) and is overlaid by the service projection.
+    #[serde(default)]
+    pub steerable: bool,
     /// Context-window occupancy from the latest ACP `usage_update`
     /// (intent-hq/intent#3797, additive): `{ used, size, updatedAt }` —
     /// latest-wins per live session, in-memory only (a daemon restart drops
@@ -5649,6 +5656,7 @@ impl AgentLite {
             waiting_on_pr_monitors: Vec::new(),
             waiting_on_script_monitors: Vec::new(),
             turn_in_flight: false,
+            steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
             stats: session.stats,

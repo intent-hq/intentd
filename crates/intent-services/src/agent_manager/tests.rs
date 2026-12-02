@@ -2715,6 +2715,7 @@ fn mock_handle() -> AgentHandle {
         confirmed_effort: None,
         wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         wake_listener: None,
+        steer_lease: None,
     }
 }
 
@@ -5937,6 +5938,7 @@ fn track_mock_agent_inner(
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -6099,6 +6101,7 @@ fn track_mock_agent_prompt_rpc_error_inner(
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -9956,6 +9959,7 @@ async fn interrupt_on_wedged_transport_still_emits_terminal_events() {
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         },
     );
     mgr.registry.register(id.clone(), mgr.make_kill(id.clone()));
@@ -24864,6 +24868,7 @@ mod harness_wake_tests {
             confirmed_effort: None,
             wake_gate: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             wake_listener: None,
+            steer_lease: None,
         };
         (handle, note_tx)
     }

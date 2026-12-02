@@ -135,6 +135,9 @@ pub(crate) fn server_json(
     // Conversation goal (§5.5): the `goal` session field, `agent.setGoal`,
     // `interpretCommands` on sends and `goal_command` notice rows.
     capabilities["conversationGoal"] = json!(1);
+    // Agent steer (§5.5 "Steering a running turn"): `steerable`,
+    // `priority: "steer"` and `agent.sendQueuedMessageNow { mode: "steer" }`.
+    capabilities["agentSteer"] = json!(1);
     // `script.output` `cursor: true` and positioned `script:output` (§5.8).
     capabilities["scriptOutputCursor"] = json!(1);
     // Per-agent CoW sandboxes are retired (protocol 16).
