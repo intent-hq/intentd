@@ -2001,6 +2001,23 @@ For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
 
+<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
+
+While an agent is working, **Steer** adds your message to its current response
+without stopping it. The agent reads the message and keeps working; no new
+response starts, and the message shows in the conversation as a steer. **Send
+now** still stops the current response and starts a new one. Steer shows next to
+**Send now** on a queued message and next to the send control while the agent
+works, only for agents that support it: Claude Code, Codex and Google
+Antigravity. Other agents show no Steer. A setting, **⌘Enter steers a running
+agent** (off by default), makes **⌘Enter** steer instead of interrupt when the
+agent supports it. If the agent finishes before the steer arrives, the message
+is queued and sent as the next message. Claude Code can move a running command
+to the background when you steer; the agent stays busy until that command ends.
+An agent messaging another agent steers a busy agent that supports it and
+otherwise interrupts it, unless it asks to queue. Apps without Steer show only
+**Send now**, and older daemons queue a steer like an ordinary message.
+
 Earlier failures appear in place as a quiet **Response failed** row. Expand it to
 inspect the saved errors and timestamps and use **Copy details**. Consecutive
 failures share one row; it does not count attempts or prove that they belong to
