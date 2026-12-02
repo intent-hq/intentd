@@ -94,6 +94,7 @@ pub mod host_resources;
 mod import_placement;
 mod link_traffic_ops;
 pub mod lock_order;
+mod workspace_lineage;
 pub use lock_order::{OrderedGate, OrderedGuard, RetirementGate, RetirementGuard};
 mod node_invite_ops;
 mod orchestrator_create;
@@ -13001,7 +13002,8 @@ async fn fetch_note_peer(
 }
 
 /// Resolve a sibling workspace for the `crossWorkspace.*` reads, enforcing that
-/// the caller and target share a repository per [`workspaces_share_repository`].
+/// the caller and target share a repository per [`workspaces_share_repository`]
+/// or are direct lineage relatives ([`workspace_lineage::are_relatives`]).
 /// Mirrors the TS `getSiblingWorkspaceOrThrow` messages; all failures surface
 /// as [`Error::Internal`] (→ `-32603`) to match the TS handler.
 async fn sibling_workspace_or_throw(
@@ -13016,11 +13018,6 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
-    if !has_repository_identity(&current) {
-        return Err(Error::Internal(
-            "Current workspace is not associated with a repository".to_string(),
-        ));
-    }
     let target = match store.get_workspace(target_workspace_id).await {
         Ok(w) => w,
         Err(Error::NotFound(_)) => {
@@ -13030,6 +13027,20 @@ async fn sibling_workspace_or_throw(
         }
         Err(e) => return Err(e),
     };
+    // A same-repository sibling passes as before. A direct parent or child
+    // also passes in any repository, unless the caller's workspace has guest
+    // collaborators (§5.11 "Lineage access").
+    let same_repository =
+        has_repository_identity(&current) && workspaces_share_repository(&current, &target);
+    if !same_repository && workspace_lineage::are_relatives(&current, &target) {
+        workspace_lineage::refuse_if_shared_with_guests(store, current_workspace_id).await?;
+        return Ok(target);
+    }
+    if !has_repository_identity(&current) {
+        return Err(Error::Internal(
+            "Current workspace is not associated with a repository".to_string(),
+        ));
+    }
     if !workspaces_share_repository(&current, &target) {
         return Err(Error::Internal(
             "Access denied: Can only access workspaces in the same repository".to_string(),
@@ -22860,6 +22871,42 @@ impl WorkspaceApi for Services {
         Box::pin(self.app_workspaces_search_op(workspace_id, search, repository))
     }
 
+    fn workspace_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.workspace_lineage_op(workspace_id))
+    }
+
+    fn cross_workspace_lineage_target(
+        &self,
+        workspace_id: WorkspaceId,
+        target_workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<Workspace>> {
+        Box::pin(self.lineage_relative_op(workspace_id, target_workspace_id, true))
+    }
+
+    fn cross_workspace_send(
+        &self,
+        workspace_id: WorkspaceId,
+        caller_agent_id: AgentId,
+        target_workspace_id: WorkspaceId,
+        target_agent_id: AgentId,
+        message: String,
+        priority: Option<String>,
+        message_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(self.cross_workspace_send_op(
+            workspace_id,
+            caller_agent_id,
+            target_workspace_id,
+            target_agent_id,
+            message,
+            priority,
+            message_id,
+        ))
+    }
+
     fn cross_workspace_list_notes(
         &self,
         workspace_id: WorkspaceId,
@@ -23510,6 +23557,10 @@ impl WorkspaceApi for Services {
                     let store = op_store;
                     let now = now_iso();
                     let mut input = input;
+                    // Workspace lineage (§5.1): validated here, inside the
+                    // idempotent op and before any side effect, so a replay
+                    // returns its stored result even once the parent is gone.
+                    boxed_await(|| services.validate_create_parent(&mut input)).await?;
                     let create_origin = input.origin.take();
                     // Request-shape `-32602`s run here, BEFORE any state
                     // change (row / metadata file / event / spec note /
@@ -24562,6 +24613,10 @@ impl WorkspaceApi for Services {
                         // as absent so the wire shape omits it (§5.1).
                         context_links: input.context_links.filter(|l| !l.is_empty()),
                         plain_folder: plain_target.is_some(),
+                        parent_workspace_id: input
+                            .parent_workspace_id
+                            .take()
+                            .map(WorkspaceId::from_string),
                         // `activity` is derived (§9.9) and the card aggregates
                         // are computed on the list/get emit path only.
                         ..Default::default()

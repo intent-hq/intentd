@@ -142,6 +142,16 @@ pub const AGENT_EGRESS_CALLS: &[EgressCall] = &[
         "return await ws.event.workspaceSummary();",
     ),
     call(
+        "ws.crossWorkspace.listAgents",
+        EgressServer::Workspace,
+        "return await ws.crossWorkspace.listAgents('{workspace}', { includeCompleted: true });",
+    ),
+    call(
+        "ws.crossWorkspace.readConversation",
+        EgressServer::Workspace,
+        "return await ws.crossWorkspace.readConversation('{workspace}', '{target}', { lastN: 10, includeToolCalls: true });",
+    ),
+    call(
         "ws.app.agents.list",
         EgressServer::Chief,
         "return await ws.app.agents.list();",

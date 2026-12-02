@@ -7690,6 +7690,10 @@ mod workspace_api_tool_tests {
         assert_eq!(params["repositoryName"], "intentd");
         assert_eq!(params["baseRef"], "main");
         assert_eq!(params["baseRef"], create["branch"]);
+        assert_eq!(
+            params["parentWorkspaceId"], "amber-forest",
+            "applying the card records the proposer as the parent"
+        );
         assert_eq!(params["initialAgent"]["prompt"], create["initialPrompt"]);
         assert_eq!(params["initialAgent"]["specialist"], "implementor");
         assert_eq!(params["initialAgent"]["metadata"]["isInitialAgent"], true);

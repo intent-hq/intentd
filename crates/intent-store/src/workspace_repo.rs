@@ -30,7 +30,7 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "id, title, branch, base_ref, base_co
     pr_url, pr_status, active_pull_request, pull_requests, context_links, archived, archived_at, \
     tags, created_at, updated_at, last_activity, token_usage, setup_script, checkout_mode, \
     browser_client_id, last_content_activity, retired_at, label, auto_archive_disabled, plain_folder, \
-    work_done";
+    work_done, parent_workspace_id";
 
 // Shared with deletion query-cost regressions so they exercise the exact
 // production statements, including their candidate-selection work.
@@ -188,6 +188,17 @@ impl Store {
         dispatch!(self, backend => backend.get_workspace(id).await)
     }
 
+    /// Every workspace whose `parent_workspace_id` names `parent` (§5.1
+    /// "Workspace lineage"), oldest first, in any status. Home records and
+    /// the Assistant workspace are never children.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn list_workspace_children(&self, parent: &WorkspaceId) -> Result<Vec<Workspace>> {
+        dispatch!(self, backend => backend.list_workspace_children(parent).await)
+    }
+
     /// Update an existing workspace, preserving `branch`, `id`, the
     /// guarded `last_activity` and archive lifecycle columns, or return
     /// `NotFound`. Returns the stored branch.
@@ -217,7 +228,8 @@ impl Store {
     /// Likewise `auto_archive_disabled` moves only through
     /// [`Self::set_workspace_auto_archive_disabled`].
     /// `plain_folder` is insert-only: no update path ever writes it (§5.1
-    /// "Plain-folder workspaces").
+    /// "Plain-folder workspaces"). So is `parent_workspace_id` (§5.1
+    /// "Workspace lineage").
     ///
     /// # Errors
     ///
@@ -1071,7 +1083,7 @@ impl crate::SqliteStore {
         }
         let sql = format!(
             "INSERT INTO workspace ({WORKSPACE_COLUMNS}, auto_commit_enabled) VALUES \
-             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+             (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         );
         let query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(&ws.id.0)
@@ -1114,6 +1126,7 @@ impl crate::SqliteStore {
             .bind(i64::from(ws.auto_archive_disabled))
             .bind(i64::from(ws.plain_folder))
             .bind(i64::from(ws.work_done))
+            .bind(ws.parent_workspace_id.as_ref().map(WorkspaceId::as_str))
             .bind(auto_commit.map(i64::from));
         lifecycle.begin(&[crate::RepositoryLifecycleKey::Workspace(ws.id.clone())])?;
         if let Some(admission) = admission {
@@ -1134,6 +1147,20 @@ impl crate::SqliteStore {
         }
         lifecycle.settle_after_retirement().await?;
         Ok(())
+    }
+
+    pub async fn list_workspace_children(&self, parent: &WorkspaceId) -> Result<Vec<Workspace>> {
+        let sql = format!(
+            "SELECT {WORKSPACE_COLUMNS} FROM workspace WHERE parent_workspace_id = ? \
+             AND id <> ? AND {NOT_HOME_RECORD} ORDER BY created_at, rowid"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(&parent.0)
+            .bind(CHIEF_WORKSPACE_ID)
+            .fetch_all(self.read_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("list workspace children failed: {e}")))?;
+        rows.iter().map(map_workspace_row).collect()
     }
 
     pub async fn get_workspace(&self, id: &WorkspaceId) -> Result<Workspace> {
@@ -2617,6 +2644,8 @@ fn map_workspace_row(row: &SqliteRow) -> Result<Workspace> {
         auto_archive_disabled: col::<i64>(row, "auto_archive_disabled")? != 0,
         plain_folder: col::<i64>(row, "plain_folder")? != 0,
         work_done: col::<i64>(row, "work_done")? != 0,
+        parent_workspace_id: col::<Option<String>>(row, "parent_workspace_id")?
+            .map(WorkspaceId::from_string),
         // The remaining fields are never persisted: `activity` is derived
         // (§9.9), the emit-only fields (card aggregates, `displayStatus`, the
         // wait/script/background flags, `diskUsage`,

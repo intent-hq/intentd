@@ -427,6 +427,18 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: Some(json!({ "code": "plain-folder-unsupported", "operation": operation })),
         },
+        // Workspace lineage (§5.1): -32602 with `data = { code:
+        // "parent-workspace-not-found", parentWorkspaceId }`.
+        ref e @ Error::ParentWorkspaceNotFound {
+            ref parent_workspace_id,
+        } => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({
+                "code": "parent-workspace-not-found",
+                "parentWorkspaceId": parent_workspace_id,
+            })),
+        },
         // Retired per-agent CoW isolation (`methods/nodes.md` "Errors and
         // retirement gates"): -32602 with `data = { code: "isolation-removed" }`.
         ref e @ Error::IsolationRemoved => RpcErr {
