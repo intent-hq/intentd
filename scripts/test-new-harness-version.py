@@ -63,7 +63,7 @@ class RealTree(unittest.TestCase):
             self.assertTrue(all(len(line) <= bump.MAX_WIDTH for line in block.split("\n")), name)
 
         breakdown = self.read(bump.BREAKDOWN)
-        self.assertRegex(breakdown, rf'matches!\([^)]*{re.escape(old)} \| {re.escape(new)}\s*\)')
+        self.assertRegex(breakdown, rf'matches!\([^)]*{re.escape(old)}\s+\|\s+{re.escape(new)}\s*\)')
         self.assertIn(f"assert!(harness_records_prompt_breakdown({old}));\n"
                       f"        assert!(harness_records_prompt_breakdown({new}));", breakdown)
         negatives = re.search(r"for version in \[(.*?)\]", breakdown, re.S).group(1)
