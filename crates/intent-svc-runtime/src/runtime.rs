@@ -25,6 +25,7 @@ use crate::browser_tabs::BrowserTabOpsExt;
 use crate::browser_tabs::BrowserTabRoutingExt;
 use crate::hook_manager::HookServicesExt;
 use crate::host_execution::HostExecutionExt;
+use crate::repo_cache_upkeep::RepoCacheUpkeepExt;
 use crate::script_monitor::ScriptMonitorExt;
 use crate::script_output_cleanup::ScriptOutputCleanupExt;
 use crate::{
@@ -122,6 +123,10 @@ pub trait RuntimeServicesExt {
     /// Start the periodic script output retention sweep.
     fn spawn_script_output_sweep_loop(&self) -> tokio::task::JoinHandle<()>;
 
+    /// Start the hourly repo cache upkeep (warm and evict cached repos); a
+    /// finished no-op task on an orchestrator or a node.
+    fn spawn_repo_cache_upkeep_loop(&self) -> tokio::task::JoinHandle<()>;
+
     /// Start the loop that republishes the host execution context when its
     /// inputs change.
     fn spawn_execution_context_loop(&self) -> tokio::task::JoinHandle<()>;
@@ -139,6 +144,10 @@ impl RuntimeServicesExt for Services {
 
     fn spawn_script_output_sweep_loop(&self) -> tokio::task::JoinHandle<()> {
         ScriptOutputCleanupExt::spawn_script_output_sweep_loop(self)
+    }
+
+    fn spawn_repo_cache_upkeep_loop(&self) -> tokio::task::JoinHandle<()> {
+        RepoCacheUpkeepExt::spawn_repo_cache_upkeep_loop(self)
     }
 
     fn spawn_execution_context_loop(&self) -> tokio::task::JoinHandle<()> {

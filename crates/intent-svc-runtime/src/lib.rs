@@ -18,6 +18,7 @@ mod browser_tabs;
 mod hook_manager;
 mod host_execution;
 mod remote_scripts;
+mod repo_cache_upkeep;
 mod runtime;
 mod script_monitor;
 mod script_ops;

@@ -87,6 +87,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "workspace.autoArchiveIdleAfterDays",
     "workspace.purgeArchivedAfterDays",
     "workspace.autoRetireArchivedAfterDays",
+    "workspace.repoCacheRefreshHours",
     "git.autoCommit",
     "mcp.enableUserServers",
     "mcp.disabledServers",

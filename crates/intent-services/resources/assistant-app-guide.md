@@ -1963,6 +1963,33 @@ CoW or Direct workspace, on the remote), and the agents are told the folder was
 purged. A CoW or Direct workspace is recreated from Intent's repository cache; if
 the cache is gone, create a new workspace instead.
 
+## Prepare new workspaces faster with a warm script
+
+<!-- Sources: packages/intentd/crates/intent-svc-runtime/src/repo_cache_upkeep.rs; packages/intentd/crates/intent-git/src/repo_cache/upkeep.rs; packages/intentd/crates/intent-core/src/settings_file.rs. -->
+
+When you create a workspace from a GitHub or GitLab repository, Intent copies it
+from a cached clone of the repository on the computer. On a filesystem that supports
+copy-on-write (APFS, btrfs, XFS), the copy also brings untracked files, such as
+downloaded dependencies and build output.
+
+To fill the cache with those files, set `cacheWarmScript` in the repository's
+`.intent/config.json` (for example `"cacheWarmScript": "pnpm install && cargo build"`).
+About once a day, Intent makes a fresh clone of each cached repository that has at
+least one workspace that is not archived, runs the script in that clone, and then
+replaces the cached copy with it. New workspaces then start with the script's output,
+so their setup and first build are faster. Intent reads the script from the
+repository's default branch. The script runs in the clone's root folder with
+`INTENT_REPO_CACHE_WARM=1` set, and it has 1 hour. If it fails, Intent keeps the
+previous cached copy and tries again after the next interval. To change the interval,
+set `repoCacheRefreshHours` under `[workspace]` in `config.toml` (default `24`, `0`
+turns it off).
+
+Intent also deletes a cached repository when no workspace that is not archived uses
+it. The next workspace for that repository makes a new clone. A workspace whose folder
+was purged can still be restored: Intent clones the repository cache again.
+
+This does not happen on an orchestrator or on a remote machine.
+
 ## Home workspace status icons
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{HomeWorkspaceStatus.svelte,home-attention.ts,home-model.ts}; src/lib/components/workspace/utils/workspace-status-presentation.ts; messages/en.json. Backend source: packages/intentd/crates/intent-services/src/workspace_status.rs (workspace_is_waiting, derivation_task_stats). -->

@@ -521,6 +521,7 @@ mod tests {
             instructions: Some("Use TypeScript strict mode".to_string()),
             run_script: Some("pnpm dev".to_string()),
             archive_script: Some("docker compose down".to_string()),
+            cache_warm_script: Some("pnpm install && pnpm build".to_string()),
             scripts: Some(vec![
                 RepoScript {
                     name: "dev".to_string(),
@@ -554,6 +555,7 @@ mod tests {
         assert_eq!(read_config.instructions, config.instructions);
         assert_eq!(read_config.run_script, config.run_script);
         assert_eq!(read_config.archive_script, config.archive_script);
+        assert_eq!(read_config.cache_warm_script, config.cache_warm_script);
         assert_eq!(read_config.scripts, config.scripts);
     }
 
