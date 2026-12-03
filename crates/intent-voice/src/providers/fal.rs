@@ -78,7 +78,9 @@ impl VoiceEngine for FalEngine {
             if self.model == SCRIBE_V2 && !request.keyterms.is_empty() {
                 input["keyterms"] = json!(request.keyterms);
             }
-        } else if matches!(self.model.as_str(), COHERE_TRANSCRIBE | WIZPER) {
+        } else if self.model == WIZPER {
+            input["language"] = json!(request.language);
+        } else if self.model == COHERE_TRANSCRIBE {
             if let Some(language) = request.language {
                 input["language"] = json!(language);
             }
