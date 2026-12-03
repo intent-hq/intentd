@@ -150,6 +150,9 @@ pub(crate) fn server_json(
     // `workspace.create { parentWorkspaceId }` and lineage access for
     // `ws.crossWorkspace.*`.
     capabilities["workspaceLineage"] = json!(1);
+    // Only daemon-composed sends carry a cross-workspace sender
+    // (`lineage_message` / `chief_message`, `fromWorkspaceId`; §5.17).
+    capabilities["lineageSenderVerified"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,
