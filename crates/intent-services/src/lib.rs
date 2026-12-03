@@ -518,6 +518,14 @@ pub(crate) struct DeliveryGuards {
     /// path's reduced-stack guard has no room for that.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) identity: IdentityParks,
+    /// Test seam: parks an unversioned note metadata write (task status,
+    /// relations, assignees, title and tags) on its first attempt, after its
+    /// read and checks and right before the store write, so a test can
+    /// commit another process's write of the same note in that window.
+    /// Unset in production. Kept here for the same stack reason as
+    /// `identity`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) note_metadata_write: OnceLock<Arc<intentd_test_support::PausePoint>>,
     /// Drain retries already made per agent after failed queue claim writes
     /// (`Services::schedule_queue_claim_retry`); a successful claim clears
     /// the agent's count.
@@ -3848,6 +3856,30 @@ impl Services {
     pub(crate) fn with_invite_mint_park(self, park: Arc<intentd_test_support::PausePoint>) -> Self {
         let _ = self.delivery_guards.identity.mint.set(park);
         self
+    }
+
+    /// Test seam: park the first attempt of an unversioned note metadata
+    /// write right before its store write.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_note_metadata_write_park(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        let _ = self.delivery_guards.note_metadata_write.set(park);
+        self
+    }
+
+    /// Park an unversioned note metadata write's first attempt when the
+    /// test seam is armed; a no-op in production and on retries.
+    async fn park_note_metadata_write(&self, attempt: usize) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if attempt == 1 {
+            if let Some(park) = self.delivery_guards.note_metadata_write.get() {
+                park.pause().await;
+            }
+        }
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = attempt;
     }
 
     /// Test seam: park a primary identity apply right before its write.
@@ -12800,6 +12832,7 @@ impl Services {
                 });
             }
         } else {
+            self.park_note_metadata_write(1).await;
             store
                 .update_note_metadata_versioned(&write_lane, &note, expected_version)
                 .await?;
@@ -27391,6 +27424,7 @@ impl WorkspaceApi for Services {
             } else {
                 // Metadata-scoped: never rewrites the stored content, and
                 // the lane keeps any text writer out until the re-fetch.
+                self.park_note_metadata_write(1).await;
                 store
                     .update_note_metadata_versioned(&write_lane, &note, expected_version)
                     .await?;
@@ -27813,6 +27847,7 @@ impl WorkspaceApi for Services {
                 });
             }
             note.updated_at = now_iso();
+            self.park_note_metadata_write(1).await;
             store
                 .update_note_metadata_versioned(&write_lane, &note, expected_version)
                 .await?;
@@ -28795,6 +28830,7 @@ impl WorkspaceApi for Services {
                 }
             }
             note.updated_at = now.clone();
+            self.park_note_metadata_write(1).await;
             store.update_note_metadata(&write_lane, &note).await?;
             drop(write_lane);
             // A markAsTask that crosses the complete boundary records/removes
@@ -28988,6 +29024,7 @@ impl WorkspaceApi for Services {
             }
             note.metadata.task = Some(task);
             note.updated_at = now_iso();
+            self.park_note_metadata_write(1).await;
             store.update_note_metadata(&write_lane, &note).await?;
             drop(write_lane);
             // Metadata changed → subscribers refetch the note (§6.5), same as
@@ -29193,6 +29230,7 @@ impl WorkspaceApi for Services {
             }
             note.metadata.task = Some(task);
             note.updated_at = now.clone();
+            self.park_note_metadata_write(1).await;
             store.update_note_metadata(&write_lane, &note).await?;
             drop(write_lane);
             // TS parity (`assignAgentToTask`): the assignment write routes

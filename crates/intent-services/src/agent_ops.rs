@@ -19418,6 +19418,7 @@ impl Services {
                 task.assigned_agent_ids.retain(|a| !stale.contains(a));
             }
             note.updated_at = now_iso();
+            self.park_note_metadata_write(1).await;
             self.store.update_note_metadata(&write_lane, &note).await?;
             drop(write_lane);
             updated.push(note);

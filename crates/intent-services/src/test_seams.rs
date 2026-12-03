@@ -149,6 +149,15 @@ impl Services {
         self.with_invite_mint_park(park)
     }
 
+    /// Test seam: `with_note_metadata_write_park`.
+    #[must_use]
+    pub fn with_note_metadata_write_park_for_test(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_note_metadata_write_park(park)
+    }
+
     /// Test seam: `with_identity_write_park`.
     #[must_use]
     pub fn with_identity_write_park_for_test(
