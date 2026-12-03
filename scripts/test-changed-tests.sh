@@ -1922,6 +1922,75 @@ run_script --instrumented --base HEAD
 expect_ok
 expect_cov "-p gamma --lib --bins --tests"
 
+# --print-lints lists the same source lints, every one (also those of a crate
+# the change selects whole), as "<crate>\t<test target>" lines with nothing
+# else on stdout, and runs nothing: `make test-select` adds them to its
+# filterset (intentd#4018 failed CI twice on lints a test-select run skipped).
+all_lints=$'intent-core\tfixed_sleep_lint\nintent-core\tqueue_entry_egress_lint\nintent-services\tnote_write_path_lint\nintentd\ttmp_hygiene_lint'
+
+case_name="--print-lints lists every source lint for a crates/ change and runs nothing"
+reset_repo
+lint_fixture
+edit crates/intent-services/src/lib.rs
+run_script --print-lints --base HEAD
+expect_ok
+[[ "$stdout" == "$all_lints" ]] || fail "$case_name: printed"$'\n'"$stdout"
+[[ -z "$cargo_log" && -z "$runner_log" ]] || fail "$case_name ran tests: $cargo_log$runner_log"
+
+case_name="--print-lints counts an uncommitted test-only edit and BASE from the environment"
+reset_repo
+lint_fixture
+edit crates/alpha/tests/one.rs
+BASE=HEAD run_script --print-lints
+expect_ok
+[[ "$stdout" == "$all_lints" ]] || fail "$case_name: printed"$'\n'"$stdout"
+
+case_name="--print-lints still lists the lints beside a build-wide change"
+reset_repo
+lint_fixture
+edit crates/gamma/src/lib.rs
+edit Cargo.lock
+run_script --print-lints --base=HEAD
+expect_ok
+[[ "$stdout" == "$all_lints" ]] || fail "$case_name: printed"$'\n'"$stdout"
+
+# A build-wide change sends test-changed to the full suite, which runs every
+# lint, and lints read crates/*/Cargo.toml (test target registration, sqlx).
+case_name="--print-lints lists every source lint for a build-wide change alone"
+for path in crates/beta/Cargo.toml Cargo.lock scripts/tool.sh; do
+  reset_repo
+  lint_fixture
+  edit "$path"
+  run_script --print-lints --base HEAD
+  expect_ok
+  [[ "$stdout" == "$all_lints" ]] || fail "$case_name ($path): printed"$'\n'"$stdout"
+done
+
+case_name="--print-lints prints nothing for ignored and inert paths"
+for path in crates/alpha/benches/bench.rs docs/guide.md README.md; do
+  reset_repo
+  lint_fixture
+  edit "$path"
+  run_script --print-lints --base HEAD
+  expect_ok
+  [[ -z "$stdout" && -z "$cargo_log" ]] || fail "$case_name ($path): printed '$stdout', cargo '$cargo_log'"
+done
+
+case_name="--print-lints takes only --base"
+for flags in "--instrumented" "--dry-run" "--check-map" "--print-edges" "--features x" "--plan-json p.json" "--runner r"; do
+  reset_repo
+  # shellcheck disable=SC2086 # each case is a flag and its value
+  run_script --print-lints $flags
+  [[ "$status" -eq 2 && "$stderr" == *Usage:* ]] || fail "$case_name ($flags): exited $status: $stderr"
+done
+
+case_name="--print-lints exits 4 when BASE is unknown"
+reset_repo
+lint_fixture
+edit crates/gamma/src/lib.rs
+run_script --print-lints --base origin/nope
+[[ "$status" -eq 4 && -z "$stdout" ]] || fail "$case_name: exited $status, printed '$stdout'"
+
 # --features LIST (make test-changed / coverage-changed FEATURES=...) reaches
 # the plans of the crates that have each feature. A selection whose every test
 # target is cfg-gated on a feature that is off would build empty binaries and
