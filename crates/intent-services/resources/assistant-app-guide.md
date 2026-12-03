@@ -2550,7 +2550,9 @@ For a separately installed `intentd` launcher on Windows, macOS, or Linux, use
 `intentd stop` to confirm shutdown (including a supervisor still starting or recovering;
 already stopped succeeds), and `intentd restart` to replace the supervised daemon
 or start it if stopped. These commands act on the
-host where they run; stopping the daemon disconnects its clients.
+host where they run; stopping the daemon disconnects its clients. The supervisor
+restarts the daemon whenever it exits for any other reason, including a signal sent to
+the daemon alone; older versions may differ.
 
 Startup-aware launchers keep waiting while fresh startup status arrives, with a
 60-second budget for silence. Older launchers can return once the daemon is alive

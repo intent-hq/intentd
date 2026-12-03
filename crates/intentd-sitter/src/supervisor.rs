@@ -41,8 +41,9 @@
 //!    found: the periodic check forces the same graceful stop + respawn.
 //!    Stable takes a found version through the idle handshake instead
 //!    (item 11)
-//! 5. unexpected child exit (non-zero or signal) → respawn the same version
-//!    with exponential backoff — but not forever:
+//! 5. any child exit the sitter did not request (non-zero, signal, or a
+//!    clean exit 0, e.g. a stray SIGTERM sent to the daemon alone) → respawn
+//!    the same version with exponential backoff — but not forever:
 //!    [`SupervisorConfig::give_up_after_failures`] consecutive failed
 //!    starts, none of which stayed up for
 //!    [`SupervisorConfig::backoff_reset_after`] (spawn errors count too),
@@ -52,8 +53,11 @@
 //!    a clean exit actually stops a daemon that can never start. Any start
 //!    that lasts `backoff_reset_after`, an installed update, and a SIGHUP
 //!    restart each clear the counter alongside the backoff, so healthy and
-//!    transiently-failing daemons are supervised exactly as before. Clean
-//!    exit 0 → sitter exits 0; sitter-initiated stops never respawn. Only a
+//!    transiently-failing daemons are supervised exactly as before. Only
+//!    stopping the sitter itself (item 7, or `intentd stop` through its
+//!    private stop endpoint) ends supervision; a stop that reaches the
+//!    sitter together with the child (Ctrl-C, a service manager signalling
+//!    the whole group) counts as one. Only a
 //!    `serve` invocation is babysat this way: one-shot subcommands
 //!    (`status`, `stop`, `doctor`, `call`, …) legitimately exit non-zero, so
 //!    they run exactly once and their exit status passes through
@@ -185,9 +189,8 @@ pub const EXACT_UPDATE_ENV: &str = "INTENTD_SITTER_EXACT_UPDATE";
 
 /// Exit code by which a supervised daemon asks to be respawned on the
 /// `state.json` version (its answer to SIGUSR2 once idle). Outside 0/1/2
-/// and the `128 + signal` range; mirrored in intentd. Neither a crash (no
-/// backoff, no failed-start re-check) nor a clean exit (the sitter keeps
-/// running).
+/// and the `128 + signal` range; mirrored in intentd. Not a crash: no
+/// backoff, no failed-start re-check.
 pub const RESTART_FOR_UPDATE_EXIT_CODE: i32 = 75;
 
 /// Test-only env overrides (integer milliseconds) for the timing knobs in
@@ -935,7 +938,6 @@ impl Supervisor {
                         // both scripts and the `install_log_contract_*` tests
                         // in tests/supervisor_e2e.rs.
                         let what = match status {
-                            Ok(status) if status.success() => return 0,
                             Ok(status) if !supervised => return exit_code(status),
                             // The daemon's answer to SIGUSR2 (idle now):
                             // respawn on the state.json version at once —
@@ -950,10 +952,20 @@ impl Supervisor {
                                 failures = 0;
                                 break; // respawn (possibly a new version)
                             }
-                            Ok(status) => format!(
-                                "intentd {current_version} exited unexpectedly ({})",
-                                describe_exit(status)
-                            ),
+                            // A stop that reached the sitter with the child
+                            // (Ctrl-C, a service manager signalling the whole
+                            // group) is a stop. Any other exit, clean ones
+                            // included, is respawned: a stray SIGTERM to the
+                            // daemon alone must not take the service down.
+                            Ok(status) => {
+                                if pending_shutdown(&mut signals).await {
+                                    return signals.finish_stop(exit_code(status));
+                                }
+                                format!(
+                                    "intentd {current_version} exited unexpectedly ({})",
+                                    describe_exit(status)
+                                )
+                            }
                             Err(e) if !supervised => {
                                 eprintln!(
                                     "intentd-sitter: failed waiting on intentd {current_version}: {e}"
@@ -2013,6 +2025,17 @@ impl Signals {
                 () = tokio::time::sleep(Duration::from_millis(25)) => {},
             }
         }
+    }
+}
+
+/// Whether a shutdown request has already arrived, without waiting for one.
+/// Called after the child exits, so a restart or update-check request read
+/// here is dropped: the caller respawns anyway.
+async fn pending_shutdown(signals: &mut Signals) -> bool {
+    tokio::select! {
+        biased;
+        event = signals.recv() => matches!(event, SignalEvent::Shutdown(_)),
+        () = std::future::ready(()) => false,
     }
 }
 
