@@ -2594,8 +2594,8 @@ database was copied or restored by hand, every new chat message fails to save (t
 shows "failed to persist user message" or a constraint error): doctor then reports the
 chat message search index as out of step. Older versions hit this after any dump and
 restore. The first start after updating to a current version rebuilds the chat message
-index once: about 15 seconds per million messages, so a large history can take a minute or
-more before the app finishes starting.
+index once: about 15–30 seconds per million messages, so a large history can take a minute
+or more before the app finishes starting.
 
 <!-- Sources: packages/intentd/README.md (Start, status, stop, and restart; Repairing a damaged search index); packages/intentd/crates/intentd-sitter/src/{cli.rs,main.rs,startup.rs,supervisor.rs,paths.rs,readiness.rs}; packages/intentd/crates/intentd/src/main.rs (Serve, Status, Agents, Stop, Doctor, RepairIndexes); packages/intentd/crates/intentd/src/agents_cmd.rs; packages/intentd/crates/intentd/src/db_repair.rs; packages/intentd/crates/intent-store/src/derived_index.rs; packages/intentd/crates/intent-sourcecontrol/src/github_transport.rs. -->
 
