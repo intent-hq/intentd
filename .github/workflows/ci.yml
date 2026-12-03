@@ -575,6 +575,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # openssl-sys needs the OpenSSL headers. GitHub-hosted and intent-cache images
       # ship libssl-dev, so this is normally a no-op; the install path needs
       # passwordless sudo, which intent-cache slots do not have.
@@ -986,6 +988,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`) and the
       # target's C compiler. Retries cover concurrent apt runs (see `check`).
       - name: Install MinGW-w64 and libssl-dev if missing
@@ -1068,6 +1072,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`); the
       # stub compiler needs the host cc, and openssl-src's build perl and make.
       - name: Install libssl-dev if missing
@@ -1302,6 +1308,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Resolve pinned Rust channel
         if: needs.release-fast-path.outputs.fast_path != 'true'
         id: toolchain
@@ -1569,6 +1577,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # Persistent target dir outside the work dir on the single-slot
       # self-hosted runner (see the `check` job's comment). Under Git Bash
       # $HOME is an MSYS-style path cargo (spawned from the default pwsh
@@ -1685,6 +1695,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # See the `check` job's comment on the OpenSSL headers.
       - name: Install libssl-dev if missing
         run: |
@@ -1847,6 +1859,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # See the `check` job's comment on the OpenSSL headers.
       - name: Install libssl-dev if missing
         run: |
@@ -1998,6 +2012,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # PRs check out GitHub's synthetic merge commit: its second parent is
       # the PR head and its first parent the base tip it merged against —
       # never pull_request.base.sha, which is not guaranteed to be that
@@ -2596,6 +2612,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # Job-private, unmanaged install: keeps cargo-dist out of a home
       # directory that a persistent runner may share between jobs. Cached by
       # the dist config; install-cargo-dist.sh checks the version and builds
@@ -2876,6 +2894,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Resolve pinned Rust channel
         id: toolchain
         shell: bash
