@@ -21,6 +21,7 @@ pub use context::{
 pub use control::{
     FileWatchStatus, IdleUpdateCheckStatus, RemoteLinks, SystemControl, SystemStatus,
 };
+pub use drafts::handle_frame as drafts_fast_path;
 pub use host_env::{
     detect_has_display, detect_host_environment, local_hostname, pretty_hostname, HostEnvironment,
 };
@@ -99,6 +100,7 @@ pub mod request_role;
 mod retired_gate;
 pub use private_output::OutboundFrame;
 mod protocol;
+pub mod replica_gate;
 pub mod reverse;
 pub mod router;
 pub(crate) mod rpc_limit;

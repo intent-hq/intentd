@@ -637,6 +637,24 @@ pub fn request_safe_call(
             }))
 }
 
+/// The connection fast-path methods (outside the router) that are
+/// request-safe writes: each writes only store rows through gates that hold
+/// across processes (`drafts.*`: the anonymous connection's placeholder
+/// `client` row and the draft row, an upsert or delete keyed by workspace,
+/// agent and client; its `draft:changed` goes through the accepted event
+/// bus). The orchestrator's `draft_writes_touch_only_shared_gates` drives
+/// each through the fast path inside the scope. The connection runs them in
+/// a request-write scope when the switch is on, as the router does its
+/// request-safe methods, and always on a replica.
+pub const REQUEST_SAFE_FAST_PATHS: &[&str] = &["drafts.clear", "drafts.set"];
+
+/// The scope log a fast-path method runs under off a replica: `Some` only
+/// when the switch is on and `method` is in [`REQUEST_SAFE_FAST_PATHS`].
+pub(crate) fn fast_path_write_scope(method: &str) -> Option<ScopeLog> {
+    (request_write_scope_enabled() && REQUEST_SAFE_FAST_PATHS.contains(&method))
+        .then(ScopeLog::default)
+}
+
 /// The scope log to dispatch a call under: `Some` only when the switch is
 /// on and the call is [`request_safe_call`].
 pub(crate) fn request_write_scope(

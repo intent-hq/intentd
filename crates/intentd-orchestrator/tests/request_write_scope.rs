@@ -3060,3 +3060,225 @@ async fn app_storage_writes_after_a_revoke_or_update_elsewhere_are_refused() {
         }
     }
 }
+
+/// A second process's `Services` over a request store handle of `tenant`,
+/// served as a replica (stage D) of the lease `holder` holds: empty owner
+/// memory, no agent manager.
+async fn replica_services(pool: &PgPool, tenant: &str, process: &str, holder: &str) -> Services {
+    let store = Store::open_postgres_request_as_process(
+        pool.clone(),
+        TenantId::new(tenant).unwrap(),
+        PostgresOptions::default(),
+        process,
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open a request handle");
+    let (_holder, watching) = tokio::sync::watch::channel(Some(holder.to_owned()));
+    services(&store).with_replica(intent_services::replica::ReplicaState::new(watching))
+}
+
+/// The accepted gates a request-safe write may still reach on a replica:
+/// the per-process event bus (request-reply only).
+const REPLICA_ACCEPTED_EVENT_GATES: &[&str] = &["event_writer", "event_fanout"];
+
+/// One `drafts.*` frame through the connection's fast path, inside a fresh
+/// request-write scope, with what the scope logged.
+async fn scoped_draft_frame(
+    api: &Services,
+    client: &mut Option<intent_core::ClientId>,
+    method: &str,
+    params: Value,
+) -> (Value, ScopeCounts) {
+    let frame =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    let log = ScopeLog::default();
+    let reply = scope(
+        log.clone(),
+        with_caller(
+            Caller::Daemon,
+            intent_transport::drafts_fast_path(api, client, &frame),
+        ),
+    )
+    .await
+    .expect("a reply");
+    (
+        serde_json::from_str(&reply).expect("a JSON reply"),
+        log.counts(),
+    )
+}
+
+/// `drafts.set` and `drafts.clear` are request-safe fast-path writes
+/// (`request_role::REQUEST_SAFE_FAST_PATHS`): driven through the fast path
+/// inside the scope, on an owner and on a replica, each opens a write
+/// (the anonymous connection's placeholder client row, then the draft),
+/// reaches no owner-only store work and no process-local gate, hands work
+/// only to the event bus, and stores (or clears) the draft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn draft_writes_touch_only_shared_gates() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("drafts");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let owner = services(&store);
+    let replica = replica_services(&pool, &tenant, "replica", "owner").await;
+    for (who, api) in [("owner", &owner), ("replica", &replica)] {
+        let ws = seed_workspace(&store).await;
+        let agent = seed_agent(&store, &ws).await;
+        let mut client = None;
+        for (method, params) in [
+            (
+                "drafts.set",
+                json!({ "workspaceId": ws, "agentId": agent, "text": "half a thought",
+                        "attachments": [{ "name": "a.png" }] }),
+            ),
+            (
+                "drafts.set",
+                json!({ "workspaceId": ws, "agentId": agent, "text": "a whole thought" }),
+            ),
+            (
+                "drafts.clear",
+                json!({ "workspaceId": ws, "agentId": agent }),
+            ),
+        ] {
+            let (reply, counts) = scoped_draft_frame(api, &mut client, method, params).await;
+            assert_eq!(reply["result"]["ok"], true, "{who} {method}: {reply}");
+            assert!(counts.writes_opened >= 1, "{who} {method}: {counts:?}");
+            assert!(counts.owner_writes.is_empty(), "{who} {method}: {counts:?}");
+            assert!(counts.owner_local.is_empty(), "{who} {method}: {counts:?}");
+            for gate in &counts.accepted {
+                assert!(
+                    REPLICA_ACCEPTED_EVENT_GATES.contains(gate),
+                    "{who} {method}: {gate}: {counts:?}"
+                );
+            }
+            let stored = store
+                .get_draft(&ws, &agent, client.as_ref().expect("a minted client"))
+                .await
+                .expect("read the draft");
+            match method {
+                "drafts.clear" => assert!(stored.is_none(), "{who}: cleared"),
+                _ => {
+                    let draft = stored.expect("stored");
+                    let text = draft.text.clone();
+                    assert!(
+                        text == "half a thought" || text == "a whole thought",
+                        "{who}: {text}"
+                    );
+                    if text == "half a thought" {
+                        assert_eq!(draft.attachments, Some(json!([{ "name": "a.png" }])));
+                    } else {
+                        assert_eq!(draft.attachments, None, "{who}: replaced");
+                    }
+                }
+            }
+        }
+    }
+    let totals = replica.replica().expect("a replica").scope_totals();
+    assert_eq!(totals.owner_local(), 0);
+    assert_eq!(totals.owner_writes(), 0);
+}
+
+/// Process 1 serves `drafts.set` through the fast path inside the scope and
+/// is held right after the scope opens; process 2 takes the tenant over;
+/// on release, process 1's draft write is refused with `NotOwner` and the
+/// stored draft is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scoped_draft_write_is_refused_after_a_takeover() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("draft-takeover");
+    let (store_1, _lease_1) = open_owned(&pool, &tenant, "process-1", SHORT_TTL).await;
+    let ws = seed_workspace(&store_1).await;
+    let agent = seed_agent(&store_1, &ws).await;
+    let api_1 = services(&store_1);
+    let mut client = None;
+    let (reply, _) = scoped_draft_frame(
+        &api_1,
+        &mut client,
+        "drafts.set",
+        json!({ "workspaceId": ws, "agentId": agent, "text": "before" }),
+    )
+    .await;
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    let client = client.expect("a minted client");
+
+    let park = PausePoint::new("scoped drafts.set");
+    let mut write = tokio::spawn({
+        let (park, ws, agent, client) = (park.clone(), ws.clone(), agent.clone(), client.clone());
+        async move {
+            park.pause().await;
+            let mut client = Some(client);
+            scoped_draft_frame(
+                &api_1,
+                &mut client,
+                "drafts.set",
+                json!({ "workspaceId": ws, "agentId": agent, "text": "after" }),
+            )
+            .await
+        }
+    });
+    assert!(park.reached(&mut write).await.is_none());
+
+    wait_for_expiry(&pool, &tenant).await;
+    let (store_2, _lease_2) = open_owned(&pool, &tenant, "process-2", LONG_TTL).await;
+    park.release();
+    let (reply, counts) = write.await.expect("the write task");
+
+    assert_eq!(
+        reply["error"]["code"],
+        json!(-32603),
+        "refused as NotOwner: {reply}"
+    );
+    assert!(counts.writes_opened >= 1, "{counts:?}");
+    assert!(counts.owner_writes.is_empty(), "{counts:?}");
+    assert!(store_1
+        .tenant_fence()
+        .expect("process 1's claim")
+        .is_fenced());
+    let stored = store_2
+        .get_draft(&ws, &agent, &client)
+        .await
+        .expect("read the draft")
+        .expect("the draft is still there");
+    assert_eq!(stored.text, "before", "the stored draft is unchanged");
+}
+
+/// Every read a replica serves (`replica_gate::REPLICA_READS`), run through
+/// the router on a replica `Services` inside the scope, succeeds and reads
+/// only the store: it opens no write and reaches no owner-only store work,
+/// no process-local gate and no accepted owner-local state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replica_reads_touch_only_the_store() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("replica-reads");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let seed = seed_reads(&services(&store), &store).await;
+    let replica = replica_services(&pool, &tenant, "replica", "owner").await;
+
+    let mut failures = Vec::new();
+    for (method, _) in intent_transport::replica_gate::REPLICA_READS {
+        let (caller, params) = read_call(method, &seed);
+        let caller = match caller {
+            ReadCaller::Daemon => Caller::Daemon,
+            ReadCaller::Human => primary_human(&store).await,
+            ReadCaller::App => app_caller(&replica, READ_APP).await,
+        };
+        let (reply, counts) = scoped_call_as(&replica, caller, method, params).await;
+        let mut problems = Vec::new();
+        if reply.get("error").is_some() {
+            problems.push(format!("error reply {reply}"));
+        }
+        if counts.writes_opened > 0 || !counts.owner_writes.is_empty() {
+            problems.push("wrote".to_owned());
+        }
+        if !counts.owner_local.is_empty() || !counts.accepted.is_empty() {
+            problems.push("read owner-local state".to_owned());
+        }
+        if !problems.is_empty() {
+            failures.push(format!("{method}: {}; {counts:?}", problems.join("; ")));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let totals = replica.replica().expect("a replica").scope_totals();
+    assert_eq!(totals.owner_local(), 0);
+    assert_eq!(totals.owner_writes(), 0);
+}

@@ -866,9 +866,22 @@ pub(crate) async fn prepare_message(
     let profile_span = span.clone();
     async move {
         // On a replica every step runs inside its request-write scope: the
-        // gates, home routing and dispatch alike (`WorkspaceApi::replica_scope`).
-        // Boxed off this frame, so it cannot grow the request future.
-        let result = match api.replica_scope() {
+        // replica gate, the gates, home routing and dispatch alike
+        // (`WorkspaceApi::replica_scope`), except a call already inside a
+        // scope (it keeps that one) and the reads of state that is per
+        // process by decision (`ReplicaDecision::LocalUnscoped`). Boxed off
+        // this frame, so it cannot grow the request future.
+        let replica = api.is_replica();
+        let replica_log = if replica
+            && !intent_core::request_scope::is_set()
+            && crate::replica_gate::call_decision(method, &params, false)
+                != crate::replica_gate::ReplicaDecision::LocalUnscoped
+        {
+            api.replica_scope()
+        } else {
+            None
+        };
+        let result = match replica_log {
             Some(log) => {
                 crate::stack_frame::boxed_await(|| {
                     intent_core::request_scope::scope(
@@ -878,7 +891,7 @@ pub(crate) async fn prepare_message(
                 })
                 .await
             }
-            None => gated_dispatch(api, method, &params, false).await,
+            None => gated_dispatch(api, method, &params, replica).await,
         };
         let kind = if result.is_ok() {
             intent_core::repository_request::RepositoryReadReplyKind::Result
@@ -1365,6 +1378,22 @@ async fn gated_dispatch(
     params: &Map<String, Value>,
     scoped: bool,
 ) -> Result<Value, RpcErr> {
+    // Replica mode (stage D): a method this process does not serve is
+    // refused before the retired and plain-folder gates and before home
+    // routing, whose machine links only the lease holder has
+    // (`replica_gate`).
+    if api.is_replica()
+        && crate::replica_gate::call_decision(method, params, false)
+            == crate::replica_gate::ReplicaDecision::Refuse
+    {
+        let (code, message, data) =
+            crate::replica_gate::refusal(method, api.replica_lease_holder().as_deref());
+        return Err(RpcErr {
+            code,
+            message,
+            data: Some(data),
+        });
+    }
     // Retired workspaces are read-only and plain-folder workspaces have
     // no git or forge (§5.1): refuse gated writes before any handler runs.
     let gate = match crate::retired_gate::check(api, method, params).await {

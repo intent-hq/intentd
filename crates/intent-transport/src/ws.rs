@@ -1364,6 +1364,25 @@ impl WsInner {
                         };
                         match crate::invite::classify(&value) {
                             Some(req) if req.method.on_invite_endpoint() => {
+                                // A replica refuses the invite flow before
+                                // any throttle or store work (`replica_gate`):
+                                // its nonce and flow caps live in one process.
+                                if self.api.is_replica() {
+                                    if req.id_present {
+                                        let method = value
+                                            .get("method")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default();
+                                        let (code, message, data) = crate::replica_gate::refusal(
+                                            method,
+                                            self.api.replica_lease_holder().as_deref(),
+                                        );
+                                        let frame = crate::events::error_frame_with_data(
+                                            &req.id_echo, code, &message, &data);
+                                        if sink.send(Message::Text(frame.into())).await.is_err() { break; }
+                                    }
+                                    continue;
+                                }
                                 if let Err(refusal) = crate::invite::admit_redeem(
                                     &req, &self.redeem_throttle, Instant::now())
                                 {

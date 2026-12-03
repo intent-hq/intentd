@@ -20559,6 +20559,22 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn replica_credential_current(
+        &self,
+        principal_id: intent_core::PrincipalId,
+        token_hash: String,
+    ) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            Ok(self
+                .store
+                .lookup_principal_credential(&token_hash)
+                .await?
+                .is_some_and(|credential| {
+                    credential.principal_id == principal_id && credential.revoked_at.is_none()
+                }))
+        })
+    }
+
     fn daemon_mode(&self) -> intent_core::settings_file::DaemonMode {
         use intent_core::settings_file::DaemonMode;
         if self.node_mode {

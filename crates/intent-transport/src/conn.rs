@@ -608,6 +608,13 @@ async fn process_captured_frame(
             if crate::context::is_non_administrator_caller() {
                 return refuse_forbidden(&method, rpc_id, out_tx).await;
             }
+            // A replica opens no app session (`replica_gate`).
+            if api.is_replica() {
+                if !crate::replica_gate::credential_current(api.as_ref()).await {
+                    return false;
+                }
+                return refuse_owner_required(api.as_ref(), &method, rpc_id, out_tx).await;
+            }
             return crate::app_conn::handle_attach(
                 value,
                 rpc_id,
@@ -681,6 +688,14 @@ async fn process_captured_frame(
         if names_home_record(value) {
             return refuse_home_record(rpc_id, out_tx).await;
         }
+        // Replica mode (stage D): the owner closes a revoked principal's
+        // connections through its in-process revocation feed, which a
+        // replica does not receive. Each frame on a replica first checks
+        // that the connection's per-principal credential is still active;
+        // when it is not, the frame runs nothing and the connection closes.
+        if api.is_replica() && !crate::replica_gate::credential_current(api.as_ref()).await {
+            return false;
+        }
         // Multiplayer w3 — default-deny allowlist for non-administrator
         // connections. Runs before every classify and dispatch path (control,
         // server/pairing, provider setup, host, browser, client,
@@ -695,6 +710,25 @@ async fn process_captured_frame(
             let member = crate::context::may_manage_workspaces(api.as_ref()).await;
             if !member || !catalog::member_may_call(&method) {
                 return refuse_forbidden(&method, rpc_id, out_tx).await;
+            }
+        }
+        // Replica mode (stage D): a tenant served without its lease runs
+        // only the methods `replica_gate` serves and refuses every other
+        // one with `owner-required`, before every classify and dispatch
+        // path below (control, server and pairing, invite links, host,
+        // browser, client, drafts, presence, subscription channels, events
+        // and the router). After the collaborator allowlist, so a guest
+        // still gets its refusal without `data` first.
+        if !method.is_empty() && api.is_replica() {
+            let channel = subscriptions::classify(value).is_some();
+            let decision = match value.get("params").and_then(Value::as_object) {
+                Some(params) => crate::replica_gate::call_decision(&method, params, channel),
+                None => {
+                    crate::replica_gate::call_decision(&method, &serde_json::Map::new(), channel)
+                }
+            };
+            if decision == crate::replica_gate::ReplicaDecision::Refuse {
+                return refuse_owner_required(api.as_ref(), &method, rpc_id, out_tx).await;
             }
         }
         // `app.session.open` (§5.60) answers on the read loop so the session
@@ -747,7 +781,19 @@ async fn process_captured_frame(
                 let frame = panic_guard::guard_frame(
                     &method,
                     rpc_id.clone(),
-                    control::handle(req, control.as_ref(), is_local, is_uds, is_administrator),
+                    crate::stack_frame::boxed_await(|| {
+                        fast_path_scoped(
+                            api.as_ref(),
+                            &method,
+                            control::handle(
+                                req,
+                                control.as_ref(),
+                                is_local,
+                                is_uds,
+                                is_administrator,
+                            ),
+                        )
+                    }),
                 )
                 .await;
                 return match frame {
@@ -1021,19 +1067,28 @@ async fn process_captured_frame(
             }
             let mut bound = None;
             let frame = panic_guard::guard_frame(&method, rpc_id.clone(), async {
-                let outcome = client::handle(
-                    req,
-                    api.as_ref(),
-                    client_id,
-                    is_local,
-                    hello_version(control),
-                    // Mark the resolved id active before the hello persists
-                    // its client row (intent-hq/intent#8045), and for the
-                    // connection's life once it succeeds: a concurrent
-                    // superseded-id rehome then never moves this host,
-                    // whether it binds now or after a later role change.
-                    |id| reverse_guard.claim_hello(id),
-                )
+                // On a replica the hello's client row is a request write,
+                // in its scope; the presence connect below stays outside
+                // it (presence is per process by decision).
+                let outcome = crate::stack_frame::boxed_await(|| {
+                    fast_path_scoped(
+                        api.as_ref(),
+                        &method,
+                        client::handle(
+                            req,
+                            api.as_ref(),
+                            client_id,
+                            is_local,
+                            hello_version(control),
+                            // Mark the resolved id active before the hello persists
+                            // its client row (intent-hq/intent#8045), and for the
+                            // connection's life once it succeeds: a concurrent
+                            // superseded-id rehome then never moves this host,
+                            // whether it binds now or after a later role change.
+                            |id| reverse_guard.claim_hello(id),
+                        ),
+                    )
+                })
                 .await;
                 bound = outcome.bound;
                 client::with_runtime_capabilities(
@@ -1124,7 +1179,13 @@ async fn process_captured_frame(
             let frame = panic_guard::guard_frame(
                 &method,
                 rpc_id.clone(),
-                drafts::handle(req, api.as_ref(), client_id),
+                crate::stack_frame::boxed_await(|| {
+                    fast_path_scoped(
+                        api.as_ref(),
+                        &method,
+                        drafts::handle(req, api.as_ref(), client_id),
+                    )
+                }),
             )
             .await;
             return match frame {
@@ -1177,7 +1238,13 @@ async fn process_captured_frame(
                 &method,
                 rpc_id.clone(),
                 out_tx,
-                handle_fast_path(fast_path, api, bus, out_tx, subs),
+                crate::stack_frame::boxed_await(|| {
+                    fast_path_scoped(
+                        api.as_ref(),
+                        &method,
+                        handle_fast_path(fast_path, api, bus, out_tx, subs),
+                    )
+                }),
             )
             .await;
         }
@@ -1564,6 +1631,53 @@ async fn refuse_home_record(rpc_id: Option<Value>, out_tx: &OutboundSender) -> b
 /// node mode: a request echoes `-32003` with `data.code: "node-mode"`, a
 /// notification is dropped without a response. Returns `false` only when the
 /// outbound channel is closed.
+/// Run a connection fast path's handler in the scope it belongs in: on a
+/// replica, every method `replica_gate` serves as `Local` runs inside the
+/// replica's request-write scope, as the router's calls do (the
+/// `LocalUnscoped` ones, presence and stream registration, run as they
+/// are); off a replica, the request-safe fast-path writes
+/// (`request_role::REQUEST_SAFE_FAST_PATHS`) run in a request-write scope
+/// when the switch is on. Elsewhere `f` runs as is.
+async fn fast_path_scoped<F: Future>(api: &dyn WorkspaceApi, method: &str, f: F) -> F::Output {
+    let log = if api.is_replica() {
+        let local = crate::replica_gate::call_decision(method, &serde_json::Map::new(), false)
+            == crate::replica_gate::ReplicaDecision::Local;
+        local.then(|| api.replica_scope()).flatten()
+    } else {
+        crate::request_role::fast_path_write_scope(method)
+    };
+    match log {
+        Some(log) => intent_core::request_scope::scope(log, f).await,
+        None => f.await,
+    }
+}
+
+/// Refuse a method a replica does not serve (`replica_gate`): `-32003`
+/// `owner-required` naming the lease holder; nothing ran. A notification
+/// gets no frame.
+async fn refuse_owner_required(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    rpc_id: Option<Value>,
+    out_tx: &OutboundSender,
+) -> bool {
+    tracing::debug!(
+        method,
+        "replica: refusing a method only the lease holder runs"
+    );
+    match rpc_id {
+        Some(id) => {
+            let (code, message, data) =
+                crate::replica_gate::refusal(method, api.replica_lease_holder().as_deref());
+            out_tx
+                .send_priority(events::error_frame_with_data(&id, code, &message, &data))
+                .await
+                .is_ok()
+        }
+        None => !out_tx.is_closed(),
+    }
+}
+
 async fn refuse_node_mode(method: &str, rpc_id: Option<Value>, out_tx: &OutboundSender) -> bool {
     tracing::debug!(method, "refusing RPC: not on the node-mode list");
     match rpc_id {
@@ -3359,6 +3473,9 @@ mod monitor_event_tests;
 
 #[cfg(test)]
 mod app_chokepoint_tests;
+
+#[cfg(test)]
+mod replica_gate_tests;
 
 #[cfg(test)]
 mod tests {
