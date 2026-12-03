@@ -759,15 +759,28 @@ impl Services {
         workspace_id: &WorkspaceId,
         principal_id: &PrincipalId,
     ) -> Result<bool> {
-        let added = match self
-            .store
-            .add_workspace_collaborator_within_cap(
-                workspace_id,
-                principal_id,
-                self.members_add_guest_cap(),
-            )
-            .await?
-        {
+        // A tenant whose settings document is in the store (an orchestrator
+        // tenant: its replicas included) reads the cap from it inside the
+        // add's write; a daemon whose settings are its `config.toml` (one
+        // process) reads its own snapshot.
+        let outcome = if self.store.keeps_tenant_settings() {
+            self.store
+                .add_workspace_collaborator_reading_cap(
+                    workspace_id,
+                    principal_id,
+                    &crate::settings_registry::stored_guest_cap,
+                )
+                .await?
+        } else {
+            self.store
+                .add_workspace_collaborator_within_cap(
+                    workspace_id,
+                    principal_id,
+                    self.members_add_guest_cap(),
+                )
+                .await?
+        };
+        let added = match outcome {
             CollaboratorAddOutcome::Added => true,
             CollaboratorAddOutcome::AlreadyMember => false,
             CollaboratorAddOutcome::NoActiveCredential => {

@@ -1917,12 +1917,17 @@ impl Services {
                     ws.home = home.map(|mut home| {
                         // The one request-safe read of the setup status
                         // (the row a workspace write replies with); every
-                        // other access still trips `home_setups`.
-                        intent_core::request_scope::ProcessLocal::accepted_read(
-                            &self.home_setups,
-                            "home_setup_status",
-                        )
-                        .attach(&ws.id, &mut home, false);
+                        // other access still trips `home_setups`. A replica
+                        // opens no home, so its row carries no setup in
+                        // progress (`home_setup_status`): the owner's
+                        // events carry it.
+                        if !self.is_replica() {
+                            intent_core::request_scope::ProcessLocal::accepted_read(
+                                &self.home_setups,
+                                "home_setup_status",
+                            )
+                            .attach(&ws.id, &mut home, false);
+                        }
                         Box::new(home)
                     });
                 }

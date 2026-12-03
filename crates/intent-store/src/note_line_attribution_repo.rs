@@ -19,6 +19,25 @@ impl Store {
         dispatch!(self, backend => backend.upsert_note_line_attribution(data).await)
     }
 
+    /// [`Self::upsert_note_line_attribution`] for an attribution computed
+    /// from the note at revision `rev`: written only while the note is still
+    /// at `rev`, checked in the same statement. Two processes may each
+    /// recompute a note after their own edits; a recompute that read an
+    /// older revision then writes nothing, so it never replaces the
+    /// attribution of a newer edit (whose own recompute writes it). Returns
+    /// whether it wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn upsert_note_line_attribution_at_rev(
+        &self,
+        data: &LineAttributionData,
+        rev: i64,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.upsert_note_line_attribution_at_rev(data, rev).await)
+    }
+
     /// Load the persisted attribution snapshot for a note, or `None` if never
     /// computed. `workspace_id` scopes the lookup so a cross-workspace note-id
     /// collision surfaces as a miss rather than a cross-workspace leak.
@@ -61,6 +80,42 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("upsert note_line_attribution failed: {e}")))?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn upsert_note_line_attribution_at_rev(
+        &self,
+        data: &LineAttributionData,
+        rev: i64,
+    ) -> Result<bool> {
+        let attributions_json = serde_json::to_string(&data.attributions).map_err(|e| {
+            Error::Internal(format!(
+                "encode note_line_attribution attributions failed: {e}"
+            ))
+        })?;
+        crate::with_write_txn_retry(|| async {
+            // One statement: the revision check and the write are atomic.
+            let written = sqlx::query(
+                "INSERT INTO note_line_attribution (note_id, workspace_id, computed_at, attributions_json) \
+                 SELECT ?, ?, ?, ? WHERE EXISTS \
+                   (SELECT 1 FROM note WHERE workspace_id = ? AND id = ? AND rev = ?) \
+                 ON CONFLICT(workspace_id, note_id) DO UPDATE SET \
+                   computed_at = excluded.computed_at, \
+                   attributions_json = excluded.attributions_json",
+            )
+            .bind(data.note_id.as_str())
+            .bind(data.workspace_id.as_str())
+            .bind(&data.computed_at)
+            .bind(&attributions_json)
+            .bind(data.workspace_id.as_str())
+            .bind(data.note_id.as_str())
+            .bind(rev)
+            .execute(self.write_pool())
+            .await
+            .map_err(|e| Error::Internal(format!("upsert note_line_attribution failed: {e}")))?
+            .rows_affected();
+            Ok(written > 0)
         })
         .await
     }

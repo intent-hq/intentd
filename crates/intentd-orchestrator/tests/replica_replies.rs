@@ -66,9 +66,8 @@ fn keyring() -> Arc<SecretKeyring> {
 /// tenant's: its own event bus, the tenant's settings document (its own
 /// registry) and the tenant's secret rows.
 fn services(store: &Store) -> Services {
-    let registry =
-        SettingsRegistry::load_from_store(Arc::new(TenantSettings::new(store).unwrap()))
-            .expect("load the tenant settings");
+    let registry = SettingsRegistry::load_from_store(Arc::new(TenantSettings::new(store).unwrap()))
+        .expect("load the tenant settings");
     Services::new_isolated(store.clone())
         .with_event_bus(EventBus::new(store.clone()))
         .with_settings_registry(Arc::new(registry))
@@ -287,7 +286,11 @@ async fn a_replica_emits_no_display_status_transition() {
     let owner = owner(&pool, &tenant).await;
     let replica = replica(&pool, &tenant).await;
 
-    for (api, emits) in [(&replica.api, false), (&owner.api, true)] {
+    // Each process recomputes after a change the other one made.
+    for (api, other, emits) in [
+        (&replica.api, &owner.api, false),
+        (&owner.api, &replica.api, true),
+    ] {
         let ws = seed_workspace(&owner.store).await;
         seed_agent(&owner.store, &ws).await;
         // A baseline, then a change that moves the derivation (the
@@ -295,7 +298,7 @@ async fn a_replica_emits_no_display_status_transition() {
         api.maybe_emit_display_status_changed(&ws).await;
         result(
             &call(
-                &owner.api,
+                other,
                 "workspace.update",
                 json!({ "workspaceId": ws, "attention": "review_required" }),
             )
@@ -306,12 +309,7 @@ async fn a_replica_emits_no_display_status_transition() {
         // The event writer appends asynchronously.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let emitted = display_status_events(&owner.store, &ws).await - before;
-        assert_eq!(
-            emitted,
-            usize::from(emits),
-            "replica: {}",
-            api.is_replica()
-        );
+        assert_eq!(emitted, usize::from(emits), "replica: {}", api.is_replica());
     }
 }
 
@@ -383,7 +381,10 @@ async fn a_replica_members_add_reads_the_guest_cap_in_its_write() {
         json!({ "workspaceId": ws, "principalId": next }),
     )
     .await;
-    assert!(reply.get("error").is_some(), "the cap of 1 is full: {reply}");
+    assert!(
+        reply.get("error").is_some(),
+        "the cap of 1 is full: {reply}"
+    );
     assert_replica_safe(&replica, &counts);
     let role = owner
         .store

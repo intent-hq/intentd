@@ -1553,7 +1553,11 @@ async fn request_safe_methods_run_on_a_replica() {
         }
     }
     let totals = replica.replica().expect("a replica").scope_totals();
-    assert_eq!(totals.owner_local(), 0, "process-local gates on the replica");
+    assert_eq!(
+        totals.owner_local(),
+        0,
+        "process-local gates on the replica"
+    );
     assert_eq!(totals.owner_writes(), 0, "owner-only work on the replica");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -264,8 +264,8 @@ pub use pr_monitor_repo::{
     PreparedMonitorWrite, QualifiedPrMonitor, WorkspacePrMonitorReads, PR_MONITOR_PAUSE_MARKER,
 };
 pub use principal_repo::{
-    ArchivedGuestSweep, CollaboratorAddOutcome, EffectiveWorkspaceMember, InviteInsertOutcome,
-    InviteJoinOutcome, WorkspaceAuthorFallback, WorkspaceGuestCount,
+    ArchivedGuestSweep, CollaboratorAddOutcome, EffectiveWorkspaceMember, GuestCapFromSettings,
+    InviteInsertOutcome, InviteJoinOutcome, WorkspaceAuthorFallback, WorkspaceGuestCount,
 };
 pub use quota::QuotaWrite;
 pub use repository_authority_repo::{

@@ -203,5 +203,8 @@ async fn a_stale_recompute_does_not_overwrite_a_newer_attribution() {
         "the stale attribution of line 1 replaced the newer one: {:?}",
         stored.attributions
     );
-    assert_eq!(stored.attributions["2"].author.as_ref().unwrap().id, ws.as_str());
+    assert_eq!(
+        stored.attributions["2"].author.as_ref().unwrap().id,
+        ws.as_str()
+    );
 }

@@ -367,8 +367,11 @@ impl Services {
                 Some(snapshot) => snapshot.waiting,
                 None => self.workspace_is_waiting(&ws.id).await,
             };
-            self.last_waiting_statuses
-                .seed(&ws.id, waiting, waiting_generation);
+            // A replica keeps no transition baseline: the owner emits.
+            if !self.is_replica() {
+                self.last_waiting_statuses
+                    .seed(&ws.id, waiting, waiting_generation);
+            }
             waiting
         };
         // `scriptsRunning` reads the in-memory script registry directly (no
@@ -451,8 +454,10 @@ impl Services {
                 .map(|stats| derivation_task_stats(stats, ws.work_done))
                 .as_ref(),
         );
-        self.last_display_statuses
-            .seed(&ws.id, display_status, generation);
+        if !self.is_replica() {
+            self.last_display_statuses
+                .seed(&ws.id, display_status, generation);
+        }
         ws.display_status = Some(display_status);
     }
 
@@ -554,6 +559,12 @@ impl Services {
     /// insert have no await between them, so the window is negligible and
     /// self-heals on the next transition.
     pub async fn maybe_emit_display_status_changed(&self, workspace_id: &WorkspaceId) {
+        // The owner runs the agents and holds the baseline, so it is the one
+        // process that emits transitions (`display_status_cache`); a
+        // replica's write is caught by the owner's next compute.
+        if self.is_replica() {
+            return;
+        }
         // Pre-read generation snapshot: an eviction (workspace.delete)
         // landing between the store reads below and the cache write must
         // drop this compute rather than re-insert a baseline for the
@@ -628,6 +639,10 @@ impl Services {
     /// baseline absorbs: a transient flap emits at most one pair of
     /// transitions, and the next recompute converges on truth.
     pub async fn maybe_emit_waiting_changed(&self, workspace_id: &WorkspaceId) {
+        // As for displayStatus: only the owner emits transitions.
+        if self.is_replica() {
+            return;
+        }
         // Chief is a fixed virtual workspace synthesized on read
         // (`workspace.get` returns `chief_workspace()` before enrichment and
         // `workspace.list` excludes it), so its rows can never carry
@@ -727,7 +742,11 @@ impl Services {
         let cache = &self.scripts_running_state.gate(flag).cache;
         let generation = cache.generation();
         let running = self.read_running_flag(workspace_id, flag);
-        cache.seed(workspace_id, running, generation);
+        // A replica runs no scripts or workers, so it replies `false` and
+        // keeps no baseline: the owner emits.
+        if !self.is_replica() {
+            cache.seed(workspace_id, running, generation);
+        }
         running
     }
 
@@ -764,7 +783,7 @@ impl Services {
     /// and re-read after the store await below, so a recompute that observed
     /// an older state can never publish (or record) it after a newer one.
     async fn maybe_emit_running_flag_changed(&self, workspace_id: &WorkspaceId, flag: RunningFlag) {
-        if workspace_id.is_chief() {
+        if workspace_id.is_chief() || self.is_replica() {
             return;
         }
         let state = self.scripts_running_state.gate(flag);
@@ -966,7 +985,9 @@ impl Services {
         // in-memory pending requests, so it ends when the request is answered
         // or lost on restart, and a card dropped with a cancelled turn never
         // strands the workspace.
-        if !signals.needs_attention {
+        // A replica runs no agents, so no secret request waits in it: its
+        // derivation leaves them out (`agent_attention`, documented).
+        if !signals.needs_attention && !self.is_replica() {
             if let Some(first) = top_level.first() {
                 // Accepted owner-local read for stage C (`request_scope`).
                 let awaiting = intent_core::request_scope::ProcessLocal::accepted_read(

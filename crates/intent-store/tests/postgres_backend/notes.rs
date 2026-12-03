@@ -759,6 +759,53 @@ parity_test!(line_attribution_round_trip, |store, tenant| {
     );
 });
 
+parity_test!(
+    line_attribution_write_is_guarded_by_the_read_rev,
+    |store, tenant| {
+        store
+            .insert_note(&note("lr", "Lines", "a", "2026-07-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let rev = store.get_note(&ws(), &nid("lr")).await.unwrap().rev;
+        let at = |computed_at: String| LineAttributionData {
+            note_id: nid("lr"),
+            workspace_id: ws(),
+            computed_at,
+            attributions: std::collections::BTreeMap::new(),
+        };
+        let current = at(format!("current-{tenant}"));
+        assert!(store
+            .upsert_note_line_attribution_at_rev(&current, rev)
+            .await
+            .unwrap());
+        // Computed from a revision the note has since left: nothing written.
+        assert!(!store
+            .upsert_note_line_attribution_at_rev(&at("stale".into()), rev - 1)
+            .await
+            .unwrap());
+        assert!(!store
+            .upsert_note_line_attribution_at_rev(&at("ahead".into()), rev + 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            store
+                .get_note_line_attribution(&ws(), &nid("lr"))
+                .await
+                .unwrap(),
+            Some(current)
+        );
+        // A note that is gone gets no row.
+        let missing = LineAttributionData {
+            note_id: nid("gone"),
+            ..at("gone".into())
+        };
+        assert!(!store
+            .upsert_note_line_attribution_at_rev(&missing, rev)
+            .await
+            .unwrap());
+    }
+);
+
 parity_test!(retired_note_paging_cleanup_finishes, |store| {
     let outcome = store
         .run_retired_note_paging_cleanup(NotePagingCleanupPolicy {

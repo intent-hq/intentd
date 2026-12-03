@@ -4416,6 +4416,12 @@ impl Services {
     /// `AgentRunning` until the debounce fires, ensuring list/get/update responses
     /// and the event stream agree on the derived state.
     pub(crate) fn workspace_activity(&self, workspace_id: &WorkspaceId) -> WorkspaceActivity {
+        // A replica runs no agents: its maps are empty, and reading them
+        // would only say idle. Its replies read the stored sessions instead
+        // ([`Services::reply_activity`]).
+        if self.is_replica() {
+            return WorkspaceActivity::Idle;
+        }
         // A read replies make: accepted owner-local state for stage C
         // (`request_scope`); writes to either map still trip.
         let map = ProcessLocal::accepted_read(&self.agent_activity, "agent_activity")
@@ -4432,6 +4438,38 @@ impl Services {
                         return WorkspaceActivity::AgentRunning;
                     }
                 }
+                WorkspaceActivity::Idle
+            }
+        }
+    }
+
+    /// The [`WorkspaceActivity`] a reply carries. The owner reads its live
+    /// in-flight count ([`Services::workspace_activity`]). A replica runs no
+    /// agents, so it reads the session state the owner's agent runtime
+    /// stores at each turn's start (`active`, in flight) and end: the
+    /// workspace runs an agent while any session is in flight there. That
+    /// is coarser than the owner's answer: it has no idle grace window, and
+    /// it lags a turn's start or end by the store write. A failed read
+    /// replies `idle`, as the owner's empty map would.
+    pub(crate) async fn reply_activity(&self, workspace_id: &WorkspaceId) -> WorkspaceActivity {
+        if !self.is_replica() {
+            return self.workspace_activity(workspace_id);
+        }
+        match self.store.list_agent_session_summaries(workspace_id).await {
+            Ok(sessions)
+                if sessions
+                    .iter()
+                    .any(|session| session.is_active && session.status.is_running_turn()) =>
+            {
+                WorkspaceActivity::AgentRunning
+            }
+            Ok(_) => WorkspaceActivity::Idle,
+            Err(error) => {
+                tracing::warn!(
+                    workspace = %workspace_id,
+                    %error,
+                    "stored agent activity unavailable; replying idle"
+                );
                 WorkspaceActivity::Idle
             }
         }
@@ -5984,6 +6022,12 @@ impl Services {
     /// `displayStatus` stays `in_progress` until the requests actually
     /// surface.
     pub(crate) fn attention_surfacing_deferred(&self, agent_id: &AgentId) -> bool {
+        // A replica parks no attention (it runs no agents): its derivation
+        // ignores deferred attention, a documented omission
+        // (`agent_attention`); the stored attention rows still count.
+        if self.is_replica() {
+            return false;
+        }
         // A read the displayStatus derivation makes: accepted owner-local
         // state for stage C (`request_scope`); writes still trip.
         match ProcessLocal::accepted_read(&self.deferred_attention, "agent_attention").lock() {
@@ -12653,7 +12697,17 @@ impl Services {
             attributions: map,
         };
         self.park_write_step("line_attribution_persist").await;
-        self.store.upsert_note_line_attribution(&data).await?;
+        // Guarded by the revision read above: the owner and a replica each
+        // recompute after their own edits, and a recompute that read an
+        // older revision must not replace a newer edit's attribution (that
+        // edit's own recompute writes it). It writes and announces nothing.
+        if !self
+            .store
+            .upsert_note_line_attribution_at_rev(&data, note.rev)
+            .await?
+        {
+            return Ok(data);
+        }
         publish_event_transient(
             self.event_bus.as_ref(),
             &line_attribution_updated_event(&data),
@@ -26253,7 +26307,7 @@ impl WorkspaceApi for Services {
                 // Derive `activity` from live agent state (§9.9) so the mutation
                 // response carries `agent_running` when agents are in-flight,
                 // not the stale default `idle` from the synthesized row.
-                ws.activity = this.workspace_activity(&ws.id);
+                ws.activity = this.reply_activity(&ws.id).await;
             } else {
                 ws.branch = store
                     .update_workspace_with_branch(&ws, branch_update.as_deref())
@@ -26290,7 +26344,7 @@ impl WorkspaceApi for Services {
                     // Derive `activity` from live agent state (§9.9) so the mutation
                     // response carries `agent_running` when agents are in-flight,
                     // not the stale default `idle` from the persisted row.
-                    ws.activity = this.workspace_activity(&ws.id);
+                    ws.activity = this.reply_activity(&ws.id).await;
                 }
                 if repository_path_changed {
                     this.spawn_repository_owner_backfill(std::slice::from_ref(&ws));
@@ -26639,7 +26693,7 @@ impl WorkspaceApi for Services {
             // Derive `activity` from live agent state (§9.9) so the mutation
             // response carries `agent_running` when agents are in-flight,
             // not the stale default `idle` from the persisted row.
-            ws.activity = this.workspace_activity(&ws.id);
+            ws.activity = this.reply_activity(&ws.id).await;
             this.attach_workspace_membership(&mut ws).await;
             Ok(ws)
         })
@@ -26723,7 +26777,7 @@ impl WorkspaceApi for Services {
             // Derive `activity` from live agent state (§9.9) so the mutation
             // response carries `agent_running` when agents are in-flight,
             // not the stale default `idle` from the persisted row.
-            ws.activity = this.workspace_activity(&ws.id);
+            ws.activity = this.reply_activity(&ws.id).await;
             this.attach_workspace_membership(&mut ws).await;
             Ok(ws)
         })
