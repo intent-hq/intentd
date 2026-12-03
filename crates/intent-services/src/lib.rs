@@ -32750,8 +32750,8 @@ impl WorkspaceApi for Services {
             #[cfg(test)]
             self.instruction_admitted_pause.pause().await;
             // A `user` row is model-facing on the next turn, so it carries
-            // its full sender; any other role only has a client-supplied
-            // stamp stripped.
+            // its full sender; any other role has a client-supplied stamp
+            // and any composed-sender fields stripped.
             let metadata = if role == "user" {
                 self.attribute_turn_sender(
                     &TurnSender::current(),
@@ -32761,7 +32761,7 @@ impl WorkspaceApi for Services {
                 )
                 .await?
             } else {
-                crate::principal_ops::strip_principal_attribution(metadata)
+                crate::principal_ops::strip_appended_attribution(metadata)
             };
             self.agent_append_message_op(agent_id, role, content, metadata)
                 .await

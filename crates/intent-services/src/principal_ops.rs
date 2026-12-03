@@ -336,6 +336,16 @@ pub(crate) fn carries_principal_stamp(message_metadata: Option<&Value>) -> bool 
 /// Strip a client-supplied [`FROM_PRINCIPAL_ID_KEY`] without stamping — for
 /// payloads that are not human-authored regardless of who submitted them
 /// (a non-user-origin send, a non-`user` transcript row).
+/// Metadata a caller appends as a non-`user` row: no person stamp and none of
+/// the sender fields only a composed send may carry.
+pub(crate) fn strip_appended_attribution(message_metadata: Option<Value>) -> Option<Value> {
+    let mut metadata = strip_principal_attribution(message_metadata);
+    if let Some(Value::Object(obj)) = metadata.as_mut() {
+        drop_composed_sender_fields(obj, None);
+    }
+    metadata
+}
+
 pub(crate) fn strip_principal_attribution(message_metadata: Option<Value>) -> Option<Value> {
     match message_metadata {
         Some(Value::Object(mut obj)) => {
@@ -2229,6 +2239,18 @@ mod tests {
             assert!(person.get("type").is_none(), "{kind}: {person}");
             assert!(person.get("fromWorkspaceId").is_none(), "{kind}: {person}");
             assert!(person.get("senderVerified").is_none(), "{kind}: {person}");
+
+            let appended = strip_appended_attribution(Some(forged(kind))).expect("metadata");
+            assert!(appended.get("type").is_none(), "{kind}: {appended}");
+            assert!(
+                appended.get("fromWorkspaceId").is_none(),
+                "{kind}: {appended}"
+            );
+            assert!(
+                appended.get("senderVerified").is_none(),
+                "{kind}: {appended}"
+            );
+            assert_eq!(appended["keep"], json!(1));
         }
 
         let composed = with_caller(

@@ -1732,12 +1732,46 @@ impl PgStore {
         if !imported_agent_ids.is_empty() {
             self.materialize_imported_usage(&mut tx, &imported_agent_ids)
                 .await?;
+            self.drop_imported_sender_markers(&mut tx, &imported_agent_ids)
+                .await?;
         }
         tx.commit()
             .await
             .map_err(|e| Error::Internal(format!("transfer import commit failed: {e}")))?;
         lifecycle.settle_after_retirement().await?;
         Ok(inserted)
+    }
+
+    /// `senderVerified` is daemon-only provenance (PROTOCOL §5.17 "Lineage
+    /// sender capability"); an archive cannot vouch for it, so imported
+    /// messages and queued sends lose it, as on the local store.
+    async fn drop_imported_sender_markers(
+        &self,
+        tx: &mut WriteTx,
+        agent_ids: &[&str],
+    ) -> Result<()> {
+        for sql in [
+            "UPDATE agent_message SET metadata = (metadata::jsonb - 'senderVerified')::text \
+             WHERE tenant_id = $1 AND agent_id = ANY($2) AND metadata LIKE '%senderVerified%' \
+             AND CASE WHEN sqlite_json_valid(metadata) \
+               THEN CASE WHEN jsonb_typeof(metadata::jsonb) = 'object' \
+                 THEN (metadata::jsonb) ? 'senderVerified' ELSE false END \
+               ELSE false END",
+            "UPDATE agent_queue SET payload = (payload::jsonb #- '{messageMetadata,senderVerified}')::text \
+             WHERE tenant_id = $1 AND agent_id = ANY($2) AND payload LIKE '%senderVerified%' \
+             AND CASE WHEN sqlite_json_valid(payload) \
+               THEN CASE WHEN jsonb_typeof(payload::jsonb -> 'messageMetadata') = 'object' \
+                 THEN (payload::jsonb -> 'messageMetadata') ? 'senderVerified' ELSE false END \
+               ELSE false END",
+        ] {
+            sqlx::query(sql)
+                .bind(self.tenant())
+                .bind(agent_ids)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| Error::Internal(format!("drop imported sender markers failed: {e}")))?;
+        }
+        Ok(())
     }
 
     /// The import's usage provenance and per-model usage cells, from the
