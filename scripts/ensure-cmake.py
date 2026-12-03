@@ -11,6 +11,7 @@ appended to $GITHUB_PATH for the following steps.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import platform
 import shutil
@@ -23,6 +24,10 @@ import urllib.request
 from pathlib import Path
 
 VERSION = "3.31.6"
+
+_spec = importlib.util.spec_from_file_location("download_retry", Path(__file__).with_name("download_retry.py"))
+download_retry = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(download_retry)
 
 
 def export_path(bindir: Path) -> None:
@@ -61,7 +66,11 @@ def via_archive() -> Path | None:
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         archive = Path(tmp) / "cmake.tar.gz"
-        urllib.request.urlretrieve(url, archive)  # noqa: S310 - fixed https URL
+        download_retry.retrying(
+            lambda: urllib.request.urlretrieve(url, archive),  # noqa: S310 - fixed https URL
+            "CMake download",
+            cleanup=lambda: archive.unlink(missing_ok=True),
+        )
         with tarfile.open(archive) as tar:
             try:
                 tar.extractall(tmp, filter="data")

@@ -222,6 +222,8 @@ jobs:
       if: runner.os == 'Linux'
       shell: bash
       run: ./scripts/build-intent-passkey.sh "${{ join(matrix.targets, ' ') }}"
+    - name: Ensure CMake (whisper.cpp build)
+      run: python3 scripts/ensure-cmake.py
     - name: Install dist (Unix)
       if: runner.os != 'Windows'
       shell: bash
@@ -243,8 +245,6 @@ jobs:
         INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
         INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
       run: python3 scripts/setup-sccache.py
-    - name: Ensure CMake (whisper.cpp build)
-      run: python3 scripts/ensure-cmake.py
     - name: Build cache inputs
       shell: bash
       run: |
@@ -309,8 +309,6 @@ jobs:
         INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
         INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
       run: python3 scripts/setup-sccache.py
-    - name: Ensure CMake (whisper.cpp build)
-      run: python3 scripts/ensure-cmake.py
     - name: Build (cargo)
       if: ${{ !matrix.zigbuild }}
       shell: bash
