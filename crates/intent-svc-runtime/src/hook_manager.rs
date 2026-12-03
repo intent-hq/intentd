@@ -88,6 +88,10 @@ pub(crate) const MAX_CRON_HOOK_TTL_MS: i64 = 7 * 86_400_000;
 /// and an explicit `ttlMs` is rejected at schedule time.
 pub(crate) const RUN_AT_GRACE_MS: i64 = 3_600_000;
 
+/// Shortest first run `hook.schedule` accepts when the calling eval bounds
+/// it: below this, a compile error would surface as a timeout.
+const MIN_FIRST_RUN_BUDGET: Duration = Duration::from_secs(1);
+
 /// Maximum hook name length (spec: name > 50 chars fails validation).
 pub(crate) const MAX_HOOK_NAME_LEN: usize = 50;
 /// Largest `cron` expression `hook.schedule` stores, in UTF-8 bytes. A valid
@@ -219,7 +223,12 @@ pub(crate) enum RunOutcome {
         exec_error: Option<String>,
     },
     /// Throw or timeout — evict, persist the error, wake the owner.
-    Failed { error: String, logs: RunLogs },
+    /// `timed_out` marks a run stopped by its wall-clock budget.
+    Failed {
+        error: String,
+        logs: RunLogs,
+        timed_out: bool,
+    },
     /// The run failed because a call inside it hit daemon shutdown
     /// ([`intent_core::Error::ShuttingDown`]): not a hook failure, so the
     /// hook is rescheduled as boot resumes an interrupted run.
@@ -764,16 +773,19 @@ fn run_outcome(result: std::result::Result<Value, intent_js::JsError>) -> RunOut
                         .unwrap_or("(unknown script error)")
                         .to_string(),
                     logs: RunLogs::Captured(logs),
+                    timed_out: false,
                 },
                 _ => RunOutcome::Failed {
                     error: "engine: unexpected hook eval envelope".to_string(),
                     logs: RunLogs::Lost,
+                    timed_out: false,
                 },
             }
         }
         // Timeout or engine failure: the eval died before the envelope (and
         // its console capture) could be returned — the logs are lost.
         Err(e) => RunOutcome::Failed {
+            timed_out: matches!(e, intent_js::JsError::Timeout { .. }),
             error: e.to_string(),
             logs: RunLogs::Lost,
         },
@@ -1177,18 +1189,66 @@ impl HookServicesExt for Services {
         // persists. Failure rejects the schedule (nothing is persisted and no
         // lifecycle event fires — the error surfaces on the call itself); a
         // dispatch wakes the owner immediately and the hook never schedules.
+        // The run must also end before the calling eval's deadline, or the
+        // call times out with nothing persisted (intent-hq/intent#10618):
+        // stopped by that shorter budget, the hook still schedules.
+        let hook_timeout = self.feature_hook_eval_timeout();
+        let call_budget = params
+            .get(intent_core::HOOK_VALIDATION_BUDGET_PARAM)
+            .and_then(Value::as_u64)
+            .map(Duration::from_millis)
+            .filter(|budget| *budget < hook_timeout);
+        // Too little time to even compile the script: an engine timeout
+        // would hide a syntax error behind `firstRunTimedOut`.
+        if let Some(budget) = call_budget.filter(|b| *b < MIN_FIRST_RUN_BUDGET) {
+            return Err(Error::InvalidParams(format!(
+                "hook.schedule: only {} ms of this call's budget is left for the first run \
+                 (at least {} ms is needed); schedule the hook in a new workspace_api call",
+                budget.as_millis(),
+                MIN_FIRST_RUN_BUDGET.as_millis()
+            )));
+        }
         let api: Arc<dyn WorkspaceApi> = Arc::new(self.clone());
         let is_sub_agent = self.hook_owner_is_sub_agent(agent_id).await;
         let outcome = run_hook_script(
             api,
             &hook,
-            self.feature_hook_eval_timeout(),
+            call_budget.unwrap_or(hook_timeout),
             &agent_features,
             is_sub_agent,
             (HOOK_EVAL_DEPTH.try_with(|depth| *depth).unwrap_or(0) > 0)
                 .then(|| self.feature_delivery_tasks().cancellation_flag()),
         )
         .await;
+        let first_run_timed_out = matches!(
+            (&outcome, call_budget),
+            (
+                RunOutcome::Failed {
+                    timed_out: true,
+                    ..
+                },
+                Some(_)
+            )
+        );
+        let outcome = match (outcome, call_budget) {
+            (
+                RunOutcome::Failed {
+                    timed_out: true, ..
+                },
+                Some(budget),
+            ) => RunOutcome::Continue {
+                logs: None,
+                state: StateUpdate::Keep,
+                exec_error: Some(format!(
+                    "first run stopped after {} ms so ws.hook.schedule could return within its \
+                     workspace_api call budget; the hook is scheduled and later runs get the \
+                     full {} s budget",
+                    budget.as_millis(),
+                    hook_timeout.as_secs()
+                )),
+            },
+            (outcome, _) => outcome,
+        };
         // A failed validation has no durable outcome or notification to own.
         // Preserve its original error, including pre-closed JS cancellation.
         if matches!(outcome, RunOutcome::Failed { .. } | RunOutcome::Interrupted) {
@@ -1208,9 +1268,15 @@ impl HookServicesExt for Services {
                 let _ = finished.send(outcome);
             })
             .ok_or_else(|| Error::Internal("daemon is shutting down".into()))?;
-        result
+        let committed = result
             .await
-            .map_err(|_| Error::Internal("hook validation commit task failed".into()))?
+            .map_err(|_| Error::Internal("hook validation commit task failed".into()))?;
+        committed.map(|mut value| {
+            if first_run_timed_out {
+                value["firstRunTimedOut"] = Value::Bool(true);
+            }
+            value
+        })
     }
 
     async fn commit_hook_validation(
@@ -2241,7 +2307,7 @@ impl HookServicesExt for Services {
                     .await;
                 Ok(Some(next_delay))
             }
-            RunOutcome::Failed { error, logs } => {
+            RunOutcome::Failed { error, logs, .. } => {
                 let run_at = last_run_at.as_str();
                 self.hook_store_retry(id, "update_hook_run", move || {
                     store.update_hook_run(id, run_at, None)
@@ -3084,6 +3150,113 @@ mod tests {
         wait_for_task_exit(&svc, &current.hook_id).await;
     }
 
+    /// Schedules `code` through the `ws.hook.schedule` binding the way a
+    /// `workspace_api` eval with `budget` does, failing if the call outlives
+    /// that budget (the transport's eval timeout).
+    async fn schedule_within_call_budget(
+        svc: &Services,
+        ws: &WorkspaceId,
+        owner: &AgentId,
+        budget: Duration,
+        code: &str,
+    ) -> std::result::Result<Value, String> {
+        let features = hook_agent_features(svc.effective_settings().agent_features);
+        let api: Arc<dyn WorkspaceApi> = Arc::new(svc.clone());
+        let host = intent_acp::make_workspace_host_for_bridge(
+            api,
+            ws.clone(),
+            owner.clone(),
+            None,
+            features,
+            false,
+            budget,
+        );
+        let frame = json!({
+            "method": "hook.schedule",
+            "args": { "name": "release wait", "delayMs": 600_000, "code": code },
+        });
+        tokio::time::timeout(budget, host(frame))
+            .await
+            .expect("ws.hook.schedule returned within the workspace_api call budget")
+    }
+
+    /// intent-hq/intent#10618: a first run slower than the calling
+    /// `workspace_api` budget timed the call out before anything persisted,
+    /// so the agent was left with no hook and no error naming why.
+    #[tokio::test]
+    async fn slow_first_run_is_scheduled_within_the_call_budget() {
+        let (_db, _root, svc, ws, owner) = setup().await;
+        let out = schedule_within_call_budget(
+            &svc,
+            &ws,
+            &owner,
+            Duration::from_secs(8),
+            "await new Promise(() => {}); return {dispatch: false, state: {armed: true}};",
+        )
+        .await
+        .expect("slow first run is scheduled, not rejected");
+        assert_eq!(out["firstRunTimedOut"], json!(true), "{out}");
+        assert_eq!(out["dispatched"], json!(false), "{out}");
+        let hooks = svc.store().list_hooks_by_agent(&owner).await.unwrap();
+        assert_eq!(hooks.len(), 1);
+        let hook = &hooks[0];
+        assert_eq!(hook.state, HookState::Scheduled);
+        assert_eq!(hook.last_state, None, "the next run starts unarmed");
+        assert!(
+            hook.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("workspace_api call budget")),
+            "{:?}",
+            hook.last_error
+        );
+        svc.hook_cancel_op(&ws, &hook.hook_id, Some(&owner))
+            .await
+            .unwrap();
+        wait_for_task_exit(&svc, &hook.hook_id).await;
+    }
+
+    #[tokio::test]
+    async fn throwing_first_run_is_still_rejected_under_a_call_budget() {
+        let (_db, _root, svc, ws, owner) = setup().await;
+        let out = schedule_within_call_budget(
+            &svc,
+            &ws,
+            &owner,
+            Duration::from_secs(8),
+            "throw new Error('boom');",
+        )
+        .await
+        .expect_err("a throwing first run rejects the call");
+        assert!(out.contains("first run failed"), "{out}");
+        assert!(svc
+            .store()
+            .list_hooks_by_agent(&owner)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_run_without_time_to_compile_is_rejected() {
+        let (_db, _root, svc, ws, owner) = setup().await;
+        let out = schedule_within_call_budget(
+            &svc,
+            &ws,
+            &owner,
+            Duration::from_millis(5_500),
+            "return {dispatch:",
+        )
+        .await
+        .expect_err("a first run with under 1 s left is rejected");
+        assert!(out.contains("of this call's budget is left"), "{out}");
+        assert!(svc
+            .store()
+            .list_hooks_by_agent(&owner)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn shutdown_cancels_nested_inline_validation_before_poll() {
         let (_db, _root, svc, ws, owner) = setup().await;
@@ -3120,7 +3293,9 @@ mod tests {
     async fn shutdown_cancels_nested_hook_validation_hot_loop() {
         use intent_services::feature_api::agent_manager::{AgentManager, BusEventSink};
         let (_db, _root, svc, ws, owner) = setup().await;
-        let svc = svc.with_hook_eval_timeout(Duration::from_secs(5));
+        // The child's first run gets the parent's remaining budget less the
+        // 5 s reply reserve, so the parent budget must leave room to spin.
+        let svc = svc.with_hook_eval_timeout(Duration::from_secs(20));
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
             Arc::new(BusEventSink::new(svc.feature_event_bus().cloned().unwrap())),
@@ -3178,7 +3353,7 @@ mod tests {
         mgr.shutdown().await;
         assert!(
             timely,
-            "nested validation must observe scheduled hook shutdown, not its five-second budget"
+            "nested validation must observe scheduled hook shutdown, not its budget"
         );
         let hooks = svc.store().list_hooks_by_agent(&owner).await.unwrap();
         assert_eq!(
