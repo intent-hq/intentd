@@ -20563,15 +20563,17 @@ impl WorkspaceApi for Services {
         &self,
         principal_id: intent_core::PrincipalId,
         token_hash: String,
+        admitted_role: intent_core::HostRole,
     ) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async move {
-            Ok(self
+            let active = self
                 .store
                 .lookup_principal_credential(&token_hash)
                 .await?
                 .is_some_and(|credential| {
                     credential.principal_id == principal_id && credential.revoked_at.is_none()
-                }))
+                });
+            Ok(active && self.store.get_host_role(&principal_id).await? == admitted_role)
         })
     }
 

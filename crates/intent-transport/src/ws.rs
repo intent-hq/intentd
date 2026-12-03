@@ -1088,6 +1088,12 @@ impl WsInner {
         if principal_credential && caller.is_none() {
             return reject(&mut stream, 401, "Unauthorized").await;
         }
+        // A replica (stage D) opens no tunnel: it reaches loopback ports of
+        // the host this process runs on, which is the lease holder's reach,
+        // and a tunnel is not a frame loop the replica gate sees.
+        if path == "/tunnel" && self.api.is_replica() {
+            return reject(&mut stream, 403, "Forbidden").await;
+        }
         // Members have the owner's loopback preview reach. Workspace guests
         // remain refused; hello fields cannot alter credential-derived authority.
         if path == "/tunnel"
@@ -1637,6 +1643,18 @@ impl WsInner {
         if revoked_principal.is_none() {
             revocations = None;
         }
+        // Replica mode (stage D): the owner's revocation feed and rotation
+        // watch are process-local, so a replica re-checks this connection's
+        // credential on a timer too, closing a connection that only listens
+        // (`replica_gate::credential_valid`).
+        let mut replica_recheck =
+            (self.api.is_replica() && credential_binding.is_some()).then(|| {
+                let period = crate::replica_gate::CREDENTIAL_RECHECK;
+                let mut interval =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval
+            });
         let connection = async {
             loop {
                 // Only revocation has priority; keep ordinary traffic fair so
@@ -1649,6 +1667,12 @@ impl WsInner {
                         biased;
                         () = crate::auth::await_rotation(&mut rotation) => Input::Revoked(Err(())),
                         revoked = recv_revocation(&mut revocations) => Input::Revoked(revoked),
+                        () = replica_credential_lost(
+                            self.api.as_ref(),
+                            &mut replica_recheck,
+                            credential_binding.as_ref(),
+                            caller.as_ref(),
+                        ) => Input::Revoked(Err(())),
                         () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
                         input = async {
                             tokio::select! {
@@ -1920,6 +1944,25 @@ impl WsInner {
             let _ = sink.close().await;
         }
         self.deregister(id);
+    }
+}
+
+/// Resolves once a replica's periodic re-check finds the connection's
+/// credential no longer valid; never without a re-check timer.
+async fn replica_credential_lost(
+    api: &dyn WorkspaceApi,
+    recheck: &mut Option<tokio::time::Interval>,
+    credential: Option<&intent_core::caller::WireCredential>,
+    caller: Option<&Caller>,
+) {
+    let Some(interval) = recheck else {
+        return std::future::pending().await;
+    };
+    loop {
+        interval.tick().await;
+        if !crate::replica_gate::credential_valid(api, credential, caller).await {
+            return;
+        }
     }
 }
 

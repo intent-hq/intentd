@@ -31,6 +31,9 @@ struct ReplicaStub {
     live_credentials: Mutex<Vec<(PrincipalId, String)>>,
     /// Credential checks made.
     credential_checks: Mutex<u32>,
+    /// The principals' host role as the store has it now (`None`: as
+    /// admitted).
+    role_now: Mutex<Option<HostRole>>,
     /// Off a replica: the same stub as an owner.
     owner: bool,
 }
@@ -68,6 +71,7 @@ impl WorkspaceApi for ReplicaStub {
         &self,
         principal_id: PrincipalId,
         token_hash: String,
+        admitted_role: HostRole,
     ) -> BoxFuture<'_, Result<bool>> {
         *self.credential_checks.lock().unwrap() += 1;
         let live = self
@@ -76,7 +80,12 @@ impl WorkspaceApi for ReplicaStub {
             .unwrap()
             .iter()
             .any(|(p, h)| *p == principal_id && *h == token_hash);
-        Box::pin(async move { Ok(live) })
+        let same_role = self
+            .role_now
+            .lock()
+            .unwrap()
+            .is_none_or(|now| now == admitted_role);
+        Box::pin(async move { Ok(live && same_role) })
     }
 
     fn home_route<'a>(
@@ -518,8 +527,7 @@ async fn local_fast_paths_run_in_the_replica_scope() {
 }
 
 /// A per-principal connection on a replica is checked on every frame: once
-/// its credential no longer resolves (revoked, or its principal removed
-/// from the host), the frame runs nothing and the connection closes, as
+/// its credential no longer resolves (revoked), the frame runs nothing and the connection closes, as
 /// the owner's revocation feed closes it in the owner's process.
 #[tokio::test]
 async fn a_revoked_credential_closes_the_replica_connection() {
@@ -553,10 +561,9 @@ async fn a_revoked_credential_closes_the_replica_connection() {
     assert!(conn.rx.priority.try_recv().is_err(), "no reply");
 }
 
-/// The legacy token (the administrator) and local sockets carry no
-/// per-principal credential: nothing is checked for them.
+/// Local sockets carry no wire credential: nothing is checked for them.
 #[tokio::test]
-async fn connections_without_a_principal_credential_are_not_checked() {
+async fn connections_without_a_wire_credential_are_not_checked() {
     let mut conn = Conn::replica(HostRole::Owner).await;
     let reply = conn
         .call(
@@ -566,4 +573,77 @@ async fn connections_without_a_principal_credential_are_not_checked() {
         .await;
     assert_eq!(reply["result"]["ok"], true, "{reply}");
     assert_eq!(*conn.stub.credential_checks.lock().unwrap(), 0);
+}
+
+/// A legacy-token authority whose token may have been rotated elsewhere.
+struct Rotatable(Arc<std::sync::atomic::AtomicBool>);
+
+impl intent_core::caller::LegacyCredentialAuthority for Rotatable {
+    fn authorize(&self) -> BoxFuture<'_, Result<intent_core::caller::CredentialLease>> {
+        let rotated = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if rotated {
+                Err(intent_core::Error::Forbidden("rotated".into()))
+            } else {
+                Ok(Box::new(()) as intent_core::caller::CredentialLease)
+            }
+        })
+    }
+}
+
+/// An administrator connection admitted with the legacy token is closed on
+/// its next frame once the token was rotated (in the owner's process, whose
+/// rotation watch a replica does not share).
+#[tokio::test]
+async fn a_rotated_admin_token_closes_the_replica_connection() {
+    let mut conn = Conn::replica(HostRole::Owner).await;
+    let rotated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    conn.credential = Some(WireCredential::Legacy {
+        principal_id: conn.caller.principal_id().unwrap().clone(),
+        authority: Arc::new(Rotatable(rotated.clone())),
+    });
+    let reply = conn
+        .call(
+            "drafts.clear",
+            json!({ "workspaceId": "w", "agentId": "a" }),
+        )
+        .await;
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    rotated.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = conn.stub.reached().len();
+    let open = conn
+        .feed(r#"{"jsonrpc":"2.0","id":9,"method":"drafts.clear","params":{"workspaceId":"w","agentId":"a"}}"#)
+        .await;
+    assert!(!open, "the connection closes");
+    assert_eq!(conn.stub.reached().len(), before, "the frame ran nothing");
+}
+
+/// A member removed from the host (its credential still active) is closed
+/// on its next frame: its host role is no longer the one it was admitted
+/// with, as the owner's revocation feed closes it on removal.
+#[tokio::test]
+async fn a_removed_member_is_closed_on_its_next_frame() {
+    let mut conn = Conn::replica(HostRole::Member).await;
+    let principal = conn.caller.principal_id().unwrap().clone();
+    conn.credential = Some(WireCredential::Principal {
+        principal_id: principal.clone(),
+        token_hash: "h1".into(),
+    });
+    conn.stub
+        .live_credentials
+        .lock()
+        .unwrap()
+        .push((principal, "h1".into()));
+    let reply = conn
+        .call(
+            "drafts.clear",
+            json!({ "workspaceId": "w", "agentId": "a" }),
+        )
+        .await;
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    *conn.stub.role_now.lock().unwrap() = Some(HostRole::Guest);
+    let open = conn
+        .feed(r#"{"jsonrpc":"2.0","id":9,"method":"drafts.clear","params":{"workspaceId":"w","agentId":"a"}}"#)
+        .await;
+    assert!(!open, "the connection closes");
 }

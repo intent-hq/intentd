@@ -200,6 +200,15 @@ async fn a_replica_socket_serves_its_methods_and_refuses_the_rest() {
         ("browser.listTabs", json!({ "workspaceId": ws })),
         ("app.storage.set", json!({ "key": "k", "value": 1 })),
         ("workspace.subscribe", json!({})),
+        // The listener wires the control, server and pairing fast paths:
+        // refused before their classifiers.
+        (
+            "system.gitCredential",
+            json!({ "operation": "get", "input": "" }),
+        ),
+        ("system.requestUpdate", json!({})),
+        ("server.pairingInfo", json!({})),
+        ("pairing.getInfo", json!({})),
     ] {
         id += 1;
         let reply = uds.rpc(id, method, params).await;
@@ -246,6 +255,16 @@ async fn a_replica_socket_serves_its_methods_and_refuses_the_rest() {
         )
         .await;
     let note = result(&created)["note"]["id"].as_str().unwrap().to_owned();
+    // The replica's write reaches the shared event log (request-reply only:
+    // other processes read the durable row).
+    let created_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event WHERE tenant_id = $1 AND event_type = 'note:created'",
+    )
+    .bind(&tenant)
+    .fetch_one(&pool)
+    .await
+    .expect("count the note:created rows");
+    assert_eq!(created_rows, 1, "the replica's note:created is in the log");
     no_gate("note.create");
     id += 1;
     let read = uds
@@ -477,5 +496,145 @@ async fn a_replica_invite_endpoint_refuses_the_invite_flow() {
         assert_eq!(reply["id"], id, "{reply}");
         assert_owner_required(&reply, method, Some(&owner));
     }
+    served.shutdown().await;
+}
+
+/// A principal with its own credential, seated on `ws` as a collaborator,
+/// and the token it connects with; a host member too when `member`.
+async fn seed_credentialed(
+    pool: &PgPool,
+    tenant: &str,
+    store: &Store,
+    ws: &WorkspaceId,
+    member: bool,
+) -> (PrincipalId, String) {
+    let principal = intent_core::Principal {
+        id: PrincipalId::new(),
+        identity: None,
+        github_user_id: None,
+        login: Some("someone".into()),
+        display_name: Some("Someone".into()),
+        avatar_url: None,
+        is_primary: false,
+        created_at: intent_core::now_iso(),
+        updated_at: intent_core::now_iso(),
+    };
+    store.upsert_principal(&principal).await.unwrap();
+    store
+        .add_workspace_member(ws, &principal.id, intent_core::WorkspaceRole::Collaborator)
+        .await
+        .unwrap();
+    if member {
+        // Under the tenant writer lock, as every store write takes it.
+        let mut tx = pool.begin().await.unwrap();
+        let long = Duration::from_secs(60);
+        let limits = postgres::WriterLimits {
+            wait_budget: long,
+            lock_attempt: long,
+            statement_timeout: long,
+            idle_in_transaction_timeout: long,
+        };
+        postgres::lock_tenant_writer(&mut tx, tenant, long, &limits)
+            .await
+            .expect("take the writer lock");
+        sqlx::query(
+            "INSERT INTO host_member (tenant_id, principal_id, added_at) VALUES ($1, $2, $3)",
+        )
+        .bind(tenant)
+        .bind(&principal.id.0)
+        .bind(intent_core::now_iso())
+        .execute(&mut *tx)
+        .await
+        .expect("seat the host member");
+        tx.commit().await.unwrap();
+    }
+    let token = format!("token-{}", uuid::Uuid::new_v4().simple());
+    store
+        .insert_principal_credential(&principal.id, &intent_transport::auth::hash_token(&token))
+        .await
+        .unwrap();
+    (principal.id, token)
+}
+
+/// A connection to a replica that only listens (an event subscription, no
+/// further frames) is closed once its credential is revoked in another
+/// process, and once its principal is removed from the host there: the
+/// replica re-checks each such connection on a timer, as the owner's
+/// revocation feed closes its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_connection_is_closed_after_revocation_or_removal() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-silent-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let ws = seed_workspace(&owner_store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = listen(&served, dir.path()).await;
+    let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
+    let primary = owner_store.get_primary_principal().await.unwrap().id;
+
+    for change in ["revoke", "remove"] {
+        let (principal, token) =
+            seed_credentialed(&pool, &tenant, &owner_store, &ws, change == "remove").await;
+        let mut conn = wss(listeners.ws_port(), &fingerprint, Some(&token))
+            .await
+            .expect("connects to the replica");
+        result(
+            &ws_rpc(
+                &mut conn,
+                1,
+                "events.subscribe",
+                json!({ "eventTypes": ["note:*"], "workspaceId": ws }),
+            )
+            .await,
+        );
+        match change {
+            "revoke" => {
+                owner_store
+                    .revoke_all_principal_credentials(&principal)
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                owner_store
+                    .remove_host_member_by_owner(&primary, &principal)
+                    .await
+                    .expect("remove the host member");
+            }
+        }
+        // No frame from the client: only the replica's own re-check can
+        // close it.
+        ws_ends(&mut conn).await;
+    }
+    served.shutdown().await;
+}
+
+/// A replica refuses the `/tunnel` upgrade: the tunnel reaches loopback
+/// ports of the host it runs on, which is the owner's reach only, and its
+/// connection is not a frame loop the replica gate sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_refuses_the_tunnel() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-tunnel-{run}");
+    let (_owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = served
+        .listen(&ListenConfig {
+            socket_path: dir.path().join("replica.sock"),
+            bind_addresses: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+            ws_port: 0,
+            tls_dir: dir.path().join("tls"),
+            insecure: true,
+        })
+        .await
+        .expect("the replica listens");
+    let refused =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/tunnel", listeners.ws_port()))
+            .await
+            .expect_err("a replica opens no tunnel");
+    assert_eq!(common::refused_status(&refused), Some(403), "{refused:?}");
     served.shutdown().await;
 }

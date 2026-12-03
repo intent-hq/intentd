@@ -330,41 +330,83 @@ pub fn refusal(method: &str, lease_holder: Option<&str>) -> (i32, String, Value)
     )
 }
 
-/// Whether a connection on a replica may still send frames: a connection
-/// admitted with a per-principal credential needs that credential still
-/// active (the owner's revocation feed, which closes revoked connections,
-/// runs only in the owner's process). The legacy token and local sockets
-/// carry none. A failed read counts as revoked: the connection closes and
-/// the client reconnects through admission.
-pub(crate) async fn credential_current(api: &dyn intent_core::WorkspaceApi) -> bool {
-    let Some(intent_core::caller::WireCredential::Principal {
-        principal_id,
-        token_hash,
-    }) = intent_core::caller::current_wire_credential()
-    else {
+/// How often a replica re-checks the credential of a WSS connection that
+/// sends no frames ([`credential_valid`]), so a revoked or removed
+/// principal's streams stop within this long.
+pub(crate) const CREDENTIAL_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a replica may keep serving a connection admitted with
+/// `credential` as `caller`. The owner closes such connections through its
+/// in-process revocation feed and its token-rotation watch, which a replica
+/// does not receive, so a replica checks before each frame and, on WSS, on a
+/// timer ([`CREDENTIAL_RECHECK`]):
+/// - a per-principal credential must still be active, and the principal
+///   must still have the host role it was admitted with (a host-member
+///   removal does not revoke the credential, but the owner closes the
+///   removed member's connections);
+/// - the legacy token must still be the tenant's token (a rotation on the
+///   owner; seen once this process's token cache expires).
+///
+/// Local sockets carry no wire credential. A failed read counts as invalid:
+/// the connection closes and the client reconnects through admission.
+pub(crate) async fn credential_valid(
+    api: &dyn intent_core::WorkspaceApi,
+    credential: Option<&intent_core::caller::WireCredential>,
+    caller: Option<&intent_core::Caller>,
+) -> bool {
+    use intent_core::caller::WireCredential;
+    let Some(credential) = credential else {
         return true;
     };
-    match api
-        .replica_credential_current(principal_id.clone(), token_hash)
-        .await
-    {
+    let (principal, valid) = match credential {
+        WireCredential::Legacy {
+            principal_id,
+            authority,
+        } => (principal_id, authority.authorize().await.map(|_lease| true)),
+        WireCredential::Principal {
+            principal_id,
+            token_hash,
+        } => {
+            let Some(intent_core::Caller::Wire { host_role, .. }) = caller else {
+                return false;
+            };
+            (
+                principal_id,
+                api.replica_credential_current(
+                    principal_id.clone(),
+                    token_hash.clone(),
+                    *host_role,
+                )
+                .await,
+            )
+        }
+    };
+    match valid {
         Ok(true) => true,
         Ok(false) => {
             tracing::info!(
-                principal = %principal_id,
-                "replica: the connection's credential was revoked; closing it"
+                principal = %principal,
+                "replica: the connection's credential was revoked or its host role changed; closing it"
             );
             false
         }
         Err(error) => {
             tracing::warn!(
-                principal = %principal_id,
+                principal = %principal,
                 %error,
                 "replica: the connection's credential could not be checked; closing it"
             );
             false
         }
     }
+}
+
+/// [`credential_valid`] for the frame being processed (its task-local
+/// credential and caller).
+pub(crate) async fn credential_current(api: &dyn intent_core::WorkspaceApi) -> bool {
+    let credential = intent_core::caller::current_wire_credential();
+    let caller = crate::context::current_caller();
+    credential_valid(api, credential.as_ref(), caller.as_ref()).await
 }
 
 #[cfg(test)]
