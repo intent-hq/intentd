@@ -10,7 +10,7 @@ pprof = { path = "vendor/pprof" }
 
 [workspace.package]
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.96"
 repository = "https://github.com/intent-hq/intentd"
 homepage = "https://github.com/intent-hq/intentd"
 license = "Apache-2.0"
@@ -31,6 +31,9 @@ allow_attributes = "warn"
 too_many_lines = "allow"
 # PERMANENT: fixing means boxing futures broadly; a perf/architecture decision, out of scope.
 large_futures = "allow"
+# TEMPORARY: unlocked by raising rust-version to 1.96 (Duration::from_mins/from_hours
+# are 1.91+); about 800 mechanical from_secs/from_millis rewrites for a later chore.
+duration_suboptimal_units = "allow"
 
 [workspace.dependencies]
 # Internal crates. Members inherit these with `workspace = true` (adding their
@@ -42,27 +45,27 @@ large_futures = "allow"
 # dev-dependencies (test support, dev cycles) stay in the member manifest:
 # cargo package strips them, and releases never touch them. intentd-sitter
 # stays in crates/intentd/Cargo.toml for its major-only requirement.
-intent-acp = { path = "crates/intent-acp", version = "0.11.343" }
-intent-app = { path = "crates/intent-app", version = "0.11.343" }
-intent-context = { path = "crates/intent-context", version = "0.11.343" }
-intent-core = { path = "crates/intent-core", version = "0.11.343" }
-intent-git = { path = "crates/intent-git", version = "0.11.343" }
-intent-js = { path = "crates/intent-js", version = "0.11.343" }
-intent-linear = { path = "crates/intent-linear", version = "0.11.343" }
-intent-node-connections = { path = "crates/intent-node-connections", version = "0.11.343" }
-intent-node-link = { path = "crates/intent-node-link", version = "0.11.343" }
-intent-nodes = { path = "crates/intent-nodes", version = "0.11.343" }
-intent-providers = { path = "crates/intent-providers", version = "0.11.343" }
-intent-pty = { path = "crates/intent-pty", version = "0.11.343" }
-intent-search = { path = "crates/intent-search", version = "0.11.343" }
-intent-sentry = { path = "crates/intent-sentry", version = "0.11.343" }
-intent-services = { path = "crates/intent-services", version = "0.11.343" }
-intent-sourcecontrol = { path = "crates/intent-sourcecontrol", version = "0.11.343" }
-intent-store = { path = "crates/intent-store", version = "0.11.343" }
-intent-svc-remote = { path = "crates/intent-svc-remote", version = "0.11.343" }
-intent-svc-runtime = { path = "crates/intent-svc-runtime", version = "0.11.343" }
-intent-svc-transfer = { path = "crates/intent-svc-transfer", version = "0.11.343" }
-intent-transport = { path = "crates/intent-transport", version = "0.11.343" }
+intent-acp = { path = "crates/intent-acp", version = "0.11.345" }
+intent-app = { path = "crates/intent-app", version = "0.11.345" }
+intent-context = { path = "crates/intent-context", version = "0.11.345" }
+intent-core = { path = "crates/intent-core", version = "0.11.345" }
+intent-git = { path = "crates/intent-git", version = "0.11.345" }
+intent-js = { path = "crates/intent-js", version = "0.11.345" }
+intent-linear = { path = "crates/intent-linear", version = "0.11.345" }
+intent-node-connections = { path = "crates/intent-node-connections", version = "0.11.345" }
+intent-node-link = { path = "crates/intent-node-link", version = "0.11.345" }
+intent-nodes = { path = "crates/intent-nodes", version = "0.11.345" }
+intent-providers = { path = "crates/intent-providers", version = "0.11.345" }
+intent-pty = { path = "crates/intent-pty", version = "0.11.345" }
+intent-search = { path = "crates/intent-search", version = "0.11.345" }
+intent-sentry = { path = "crates/intent-sentry", version = "0.11.345" }
+intent-services = { path = "crates/intent-services", version = "0.11.345" }
+intent-sourcecontrol = { path = "crates/intent-sourcecontrol", version = "0.11.345" }
+intent-store = { path = "crates/intent-store", version = "0.11.345" }
+intent-svc-remote = { path = "crates/intent-svc-remote", version = "0.11.345" }
+intent-svc-runtime = { path = "crates/intent-svc-runtime", version = "0.11.345" }
+intent-svc-transfer = { path = "crates/intent-svc-transfer", version = "0.11.345" }
+intent-transport = { path = "crates/intent-transport", version = "0.11.345" }
 intent-voice = { path = "crates/intent-voice", version = "0.4.1" }
 
 # Terminal column widths for `intentd agents` (already locked through miette).
@@ -124,7 +127,7 @@ thiserror = "2"
 anyhow = "1"
 toml = "1.1"
 directories = "6"
-nix = { version = "0.31", features = ["signal", "process", "poll"] }
+nix = { version = "0.32", features = ["signal", "process", "poll"] }
 libc = "0.2"
 portable-pty = "0.9"
 grep = "0.4"

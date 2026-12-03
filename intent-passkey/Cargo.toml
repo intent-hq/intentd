@@ -8,7 +8,7 @@
 name = "intent-passkey"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.96"
 license = "Apache-2.0"
 repository = "https://github.com/intent-hq/intentd"
 description = "WebAuthn sidecar for the Intent browser panel (phone QR, USB security keys and device passkeys)"
@@ -21,6 +21,8 @@ unsafe_code = "forbid"
 pedantic = { level = "warn", priority = -1 }
 # Same permanent allow as the daemon workspace.
 too_many_lines = "allow"
+# TEMPORARY, as in the daemon workspace: unlocked by rust-version 1.96.
+duration_suboptimal_units = "allow"
 
 [dependencies]
 base64 = "0.22"

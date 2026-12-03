@@ -1224,7 +1224,8 @@ A workspace with a parent or children shows a **Related** section in its sidebar
 the parent, the current workspace and its children, then the parent's other children
 (its siblings, without their own children) as a tree. Siblings show only while the
 parent is shown. Older versions may not list siblings. Click a row to open
-that workspace; **+** starts a new child and the search box filters the rows.
+that workspace, which also opens **Related** in its sidebar so you can move back and
+forth; **+** starts a new child and the search box filters the rows.
 Archived and purged workspaces keep their Home pill; deleted ones are left out.
 
 **Home → Workspaces** also has a **Lineage** view, next to the list and board views,
@@ -1315,11 +1316,13 @@ cannot retire itself while it is the workspace's last top-level agent. Delegated
 agents can always be retired.
 
 Where available, **Replace Agent** on a top-level agent opens a dialog with a hand-off
-instruction you can edit. For an agent on this machine, it also has a model picker that
-starts on the agent's current model. **Request handoff** sends the instruction as a
-chat message. It asks the agent to start a fresh replacement with the same name (on the
-model in the picker, when shown), hand over its work, and then retire. Older versions
-may differ.
+instruction you can edit and a model picker that starts on the agent's current model.
+With remote agents (Labs) on, an agent on another machine gets that machine's models in
+the picker, and its replacement starts on the same machine. Cloud agents, and remote
+agents when the backend cannot switch their model, get no picker.
+**Request handoff** sends the instruction as a chat message. It asks the agent to start
+a fresh replacement with the same name on the model in the picker, hand over its work,
+and then retire. Older versions may differ.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/modals/ReplaceAgentModal.svelte; src/shared/utils/{replace-agent-handoff,replace-agent-eligibility}.ts; src/features/remote-machines/agent-location.ts; messages/en.json. -->
 
@@ -1961,7 +1964,9 @@ Remote workspaces and workspaces opened on your own folder cannot be purged. A
 workspace whose folder is its own copy of the repository (CoW or Direct) can be
 purged only when nothing in it is missing from a remote: no uncommitted or untracked
 files, no stash, and no commits on any branch, submodule or nested repository that
-were not pushed (commits Intent saw merged in a pull request count as pushed).
+were not pushed (commits on a branch or tag of an HTTPS remote, such as a release
+tag, and commits Intent saw merged in a pull request count as pushed; older versions
+may treat tag-only commits as unpushed).
 When a purge is refused, the error says why; older versions show only that the
 purge failed.
 <!-- Labs (remote agents): describe only when the user asks about remote agents,

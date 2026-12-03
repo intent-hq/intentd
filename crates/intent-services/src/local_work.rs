@@ -25,9 +25,10 @@
 //!   `direct` checkout, whose folder IS the repository: its branches exist
 //!   nowhere else. It does not read `workspace.localChanges`: a deep scan of
 //!   the whole workspace folder ([`intent_git::standalone_work`]) blocks on
-//!   uncommitted changes, a commit on `HEAD` or any local branch that no
-//!   remote ref reaches (a merged PR covering `HEAD` lifts the commits `HEAD`
-//!   reaches), a stash, or a linked worktree outside the folder — in every
+//!   uncommitted changes, a commit on `HEAD` or any local ref that the
+//!   remotes do not hold — neither a remote-tracking ref nor a ref the remote
+//!   advertises (an HTTPS remote's branch or tag) reaches it; a merged PR covering
+//!   `HEAD` lifts the commits `HEAD` reaches — a stash, or a linked worktree outside the folder — in every
 //!   repository the folder holds, nested and unregistered ones included.
 //!   Remote agents push work refs into the folder too: retire drains them
 //!   first ([`Services::drain_remote_agents_for_purge`]), so the scan sees
@@ -215,8 +216,17 @@ impl Services {
             .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(ws.id.as_str())))
             .map_or_else(|| checkout.clone(), Path::to_path_buf);
         let heads = self.merged_pr_heads(ws).await;
+        let registry = (*self.settings_registry).clone();
+        let secrets = self.secret_source();
+        let runtime = tokio::runtime::Handle::current();
         let scan = tokio::task::spawn_blocking(move || {
-            intent_git::standalone_work::standalone_work(&scan_root, &heads)
+            let github_token =
+                || runtime.block_on(crate::github_backend_token(registry.as_deref(), &secrets));
+            let remote = intent_git::standalone_work::RemoteLookup::new(
+                intent_git::standalone_work::RemoteRefCache::shared(),
+                &github_token,
+            );
+            intent_git::standalone_work::standalone_work(&scan_root, &heads, &remote)
         })
         .await;
         match scan {

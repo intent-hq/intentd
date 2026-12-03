@@ -1,6 +1,6 @@
 [package]
 name = "intent-services"
-version = "0.11.343"
+version = "0.11.345"
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -93,8 +93,7 @@ security-framework-sys = "2.17"
 
 [target."cfg(target_os = \"linux\")".dependencies]
 # App secrets in the Secret Service (PROTOCOL §5.60 "Secret storage"): pure
-# Rust D-Bus, so the musl release builds link no libdbus. zbus 6 needs Rust
-# 1.89, above the workspace rust-version.
+# Rust D-Bus, so the musl release builds link no libdbus.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [target."cfg(windows)".dependencies]
