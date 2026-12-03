@@ -28,8 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use intent_core::{Error, RepoRef, Result};
 
 use super::{
-    cache_path_for, clone, is_fresh, is_real_dir_entry, lock_for, mark_fresh, remove_cache_path,
-    validate_segment, with_cache_lock_blocking,
+    cache_fetch_timeout, cache_path_for, clone, default_branch, is_fresh, is_real_dir_entry,
+    lock_for, mark_fresh, remove_cache_path, run_git, validate_segment, with_cache_lock_blocking,
 };
 
 const STAGING_DIR_NAME: &str = ".staging";
@@ -50,6 +50,17 @@ impl CacheSlot {
     #[must_use]
     pub fn identity(&self) -> RepoRef {
         RepoRef::new(self.owner.as_str(), self.repo.as_str())
+    }
+
+    /// The key `ensure_cached_repo` and checkout provisioning lock and mark
+    /// fresh: the case-folded slot path, which can differ from the on-disk
+    /// path of a slot made before the key was folded (a case-insensitive
+    /// filesystem never renames it).
+    fn lock_key(&self) -> PathBuf {
+        self.path.parent().and_then(Path::parent).map_or_else(
+            || self.path.clone(),
+            |root| cache_path_for(root, &self.owner, &self.repo),
+        )
     }
 
     /// The URL the slot was cloned from (its `origin` remote).
@@ -121,6 +132,54 @@ pub fn list_cache_slots(cache_root: &Path) -> Vec<CacheSlot> {
     slots
 }
 
+/// Fetch `slot` from its `origin` and read `rel_path` at the tip of the
+/// remote's default branch: the file as the next fresh clone will see it,
+/// whatever the cached work tree holds. `None` when the file is absent or
+/// not UTF-8. Runs under the per-repo lock; only remote-tracking refs move,
+/// the work tree is left for the next refresh.
+///
+/// # Errors
+///
+/// `Error::Internal` when the fetch fails or the default branch cannot be
+/// resolved.
+pub async fn read_default_branch_file(
+    slot: &CacheSlot,
+    rel_path: &str,
+    token: Option<&str>,
+) -> Result<Option<String>> {
+    let path = slot.path.clone();
+    let rel_path = rel_path.to_string();
+    let token = token.map(str::to_owned);
+    with_cache_lock_blocking(&slot.lock_key(), move || {
+        run_git(
+            &path,
+            &["fetch", "--prune", "origin"],
+            token.as_deref(),
+            cache_fetch_timeout(),
+        )?;
+        run_git(
+            &path,
+            &["remote", "set-head", "origin", "--auto"],
+            token.as_deref(),
+            cache_fetch_timeout(),
+        )?;
+        let repo = git2::Repository::open(&path).map_err(crate::map_git_err)?;
+        let branch = default_branch(&repo)?;
+        let tree = repo
+            .find_reference(&format!("refs/remotes/origin/{branch}"))
+            .and_then(|r| r.peel_to_tree())
+            .map_err(crate::map_git_err)?;
+        let Ok(entry) = tree.get_path(Path::new(&rel_path)) else {
+            return Ok(None);
+        };
+        let Ok(blob) = repo.find_blob(entry.id()) else {
+            return Ok(None);
+        };
+        Ok(std::str::from_utf8(blob.content()).ok().map(str::to_owned))
+    })
+    .await
+}
+
 /// Delete the staging and trash folders a stopped daemon left behind. Call
 /// before the first upkeep pass, never while a warm is running.
 pub fn remove_upkeep_leftovers(cache_root: &Path) {
@@ -160,11 +219,12 @@ pub async fn evict_cached_repo(
     slot: &CacheSlot,
     grace: Duration,
 ) -> Result<EvictOutcome> {
-    let lock = lock_for(&slot.path);
+    let key = slot.lock_key();
+    let lock = lock_for(&key);
     let Ok(guard) = lock.try_lock_owned() else {
         return Ok(EvictOutcome::Busy);
     };
-    if is_fresh(&slot.path, grace) {
+    if is_fresh(&key, grace) {
         return Ok(EvictOutcome::RecentlyUsed);
     }
     let root = cache_root.to_path_buf();
@@ -303,10 +363,16 @@ pub async fn publish_staged_clone(mut staged: StagedClone) -> Result<()> {
         result
     })
     .await?;
+    // The swap is done: a trash that cannot be deleted now (read-only
+    // files, say) is logged and left to [`remove_upkeep_leftovers`].
     if let Some(trashed) = trashed {
-        tokio::task::spawn_blocking(move || remove_cache_path(&trashed))
-            .await
-            .map_err(|e| Error::Internal(format!("repo cache trash task failed: {e}")))??;
+        let removed = tokio::task::spawn_blocking(move || remove_cache_path(&trashed)).await;
+        if let Err(error) = removed
+            .map_err(|e| Error::Internal(format!("repo cache trash task failed: {e}")))
+            .and_then(|r| r)
+        {
+            tracing::warn!(%error, "repo cache upkeep: old slot not deleted after the swap");
+        }
     }
     Ok(())
 }

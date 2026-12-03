@@ -145,12 +145,20 @@ async fn upkeep_warms_live_repos_evicts_unused_ones_and_keeps_a_copy_when_a_warm
         UpkeepReport::default()
     );
 
-    // A day later the script fails: the warmed copy stays in place.
+    // A day later the script fails: the warmed copy stays in place. The
+    // gadget repository added a script since its cache was cloned: the
+    // upkeep reads the default branch, not the cached copy, and warms it.
     set_warm_script(&widget_origin, Some("exit 3"));
+    set_warm_script(&gadget_origin, Some(WARM));
     let report = services
         .run_repo_cache_upkeep(now + Duration::from_secs(25 * 3600))
         .await;
     assert_eq!(report.warm_failed, ["acme/widget"]);
+    assert_eq!(report.warmed, ["acme/gadget"]);
+    assert_eq!(
+        std::fs::read_to_string(gadget.join("target/artifact")).unwrap(),
+        "warm 1\n"
+    );
     assert_eq!(
         std::fs::read_to_string(widget.join("target/artifact")).unwrap(),
         "warm 1\n"
@@ -166,11 +174,23 @@ async fn upkeep_warms_live_repos_evicts_unused_ones_and_keeps_a_copy_when_a_warm
     let report = services
         .run_repo_cache_upkeep(now + Duration::from_secs(50 * 3600))
         .await;
-    assert_eq!(report.warmed, ["acme/widget"]);
+    assert_eq!(report.warmed, ["acme/gadget", "acme/widget"]);
     assert_eq!(
         std::fs::read_to_string(widget.join("target/artifact")).unwrap(),
         "two\n"
     );
+
+    // The script is removed: the slot no longer counts as warmed, so the
+    // next create-path refresh drops the stale output again.
+    set_warm_script(&widget_origin, None);
+    let report = services
+        .run_repo_cache_upkeep(now + Duration::from_secs(75 * 3600))
+        .await;
+    assert!(
+        !report.warmed.contains(&"acme/widget".to_string()),
+        "{report:?}"
+    );
+    assert!(upkeep::read_warm_state(&cache_root, "acme", "widget").is_some_and(|s| !s.holds_output));
 }
 
 #[tokio::test]
@@ -224,4 +244,57 @@ async fn an_orchestrator_never_touches_the_cache() {
         .spawn_repo_cache_upkeep_loop()
         .await
         .expect("the orchestrator's upkeep task is a finished no-op");
+}
+
+/// Dropping a running warm (the daemon stops mid-build) kills the script's
+/// whole process group, not only its shell, before the clone is deleted.
+#[tokio::test]
+async fn a_dropped_warm_kills_the_whole_process_tree() {
+    let dir = test_tempdir("repo-cache-upkeep-kill-");
+    let pid_file = dir.path().join("child.pid");
+    let script = format!("sleep 600 & echo $! > '{}'; wait", pid_file.display());
+    let work = dir.path().to_path_buf();
+    let run = tokio::spawn(async move { run_warm_script("acme/widget", &work, &script).await });
+    let pid = tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("the script starts its background child");
+    run.abort();
+    let _ = run.await;
+    let alive =
+        || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok() && !is_zombie(pid);
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(10)),
+        async {
+            while alive() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+    )
+    .await
+    .expect("the background build process is killed with the warm");
+}
+
+/// A killed child stays a zombie until its parent (here `init`, once the
+/// shell is gone) reaps it; it no longer runs.
+fn is_zombie(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
 }

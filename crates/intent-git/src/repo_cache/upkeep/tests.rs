@@ -244,3 +244,66 @@ fn leftovers_are_removed() {
     assert!(!root.path().join(".trash").exists());
     assert!(root.path().join("acme/widget").exists());
 }
+
+/// A slot made before the cache key was case-folded keeps its on-disk
+/// casing; eviction must still see the folded lock a create holds.
+#[tokio::test]
+async fn evict_uses_the_folded_lock_of_a_case_variant_slot() {
+    let origin = origin_with_ignored_target("upkeep-case");
+    let root = tempfile::tempdir().unwrap();
+    let on_disk = root.path().join("Acme").join("Widget");
+    std::fs::create_dir_all(on_disk.parent().unwrap()).unwrap();
+    git2::Repository::clone(&file_url(origin.path()), &on_disk).unwrap();
+    let slot = list_cache_slots(root.path()).remove(0);
+    assert_eq!(slot.path, on_disk);
+
+    let folded = crate::repo_cache::cache_path_for(root.path(), "Acme", "Widget");
+    let lock = lock_for(&folded);
+    let held = lock.lock().await;
+    assert_eq!(
+        evict_cached_repo(root.path(), &slot, Duration::from_secs(3600))
+            .await
+            .unwrap(),
+        EvictOutcome::Busy
+    );
+    drop(held);
+    assert!(on_disk.exists());
+}
+
+/// Once the swap is done, an old slot that cannot be deleted does not turn
+/// the warm into a failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn publish_succeeds_when_the_old_slot_cannot_be_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let origin = origin_with_ignored_target("upkeep-trash");
+    let root = tempfile::tempdir().unwrap();
+    let url = file_url(origin.path());
+    let slot = ensure_cached_repo(root.path(), &url, "acme", "widget", None)
+        .await
+        .unwrap();
+    let locked = slot.join("target/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("file"), "x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let staged = stage_fresh_clone(root.path(), "acme", "widget", &url, None)
+        .await
+        .unwrap();
+    let result = publish_staged_clone(staged).await;
+    for dir in std::fs::read_dir(root.path().join(".trash"))
+        .unwrap()
+        .flatten()
+    {
+        let _ = std::fs::set_permissions(
+            dir.path().join("target/locked"),
+            std::fs::Permissions::from_mode(0o700),
+        );
+    }
+    result.expect("the swap succeeded");
+    assert!(read_warm_state(root.path(), "acme", "widget").is_some_and(|s| s.holds_output));
+    assert!(
+        !slot.join("target/locked").exists(),
+        "the new clone is in place"
+    );
+}

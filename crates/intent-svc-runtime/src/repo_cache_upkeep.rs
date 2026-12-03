@@ -44,6 +44,9 @@ const EVICT_GRACE: Duration = Duration::from_secs(3600);
 /// How much of a failed warm script's output its log line carries.
 const OUTPUT_TAIL_BYTES: usize = 4096;
 
+/// The repository config, relative to the repository root.
+const REPO_CONFIG_PATH: &str = ".intent/config.json";
+
 /// Set in the warm script's environment, so a script can tell a cache warm
 /// from a workspace setup.
 const WARM_ENV: &str = "INTENT_REPO_CACHE_WARM";
@@ -207,8 +210,11 @@ enum WarmOutcome {
     Failed,
 }
 
-/// Replace `slot` with a fresh warmed clone when its repository sets
-/// `cacheWarmScript` and the last attempt is at least `interval` old.
+/// Once the last check is at least `interval` old, read `cacheWarmScript`
+/// from the tip of the repository's default branch (so a script added after
+/// the cache was cloned is found), and when it is set, replace `slot` with a
+/// fresh warmed clone. Every check is recorded, so a repository without a
+/// script is fetched once per interval.
 async fn warm_slot(
     services: &Services,
     root: &Path,
@@ -216,9 +222,6 @@ async fn warm_slot(
     interval: Duration,
     now: SystemTime,
 ) -> WarmOutcome {
-    if read_warm_script(&slot.path).await.is_none() {
-        return WarmOutcome::Skipped;
-    }
     let previous = upkeep::read_warm_state(root, &slot.owner, &slot.repo);
     if previous.is_some_and(|state| !state.is_older_than(interval, now)) {
         return WarmOutcome::Skipped;
@@ -234,6 +237,20 @@ async fn warm_slot(
         return fail("the cached copy has no origin remote");
     };
     let token = services.feature_git_token_for_url(&url).await;
+    let config =
+        match upkeep::read_default_branch_file(slot, REPO_CONFIG_PATH, token.as_deref()).await {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::warn!(repo = %name, %error, "repo cache warm: fetch failed");
+                return fail("fetch failed");
+            }
+        };
+    // No script (or it was removed): the slot holds no warm output any
+    // more, so the next refresh cleans ignored files again.
+    if config.as_deref().and_then(warm_script_in).is_none() {
+        upkeep::write_warm_state(root, &slot.owner, &slot.repo, false);
+        return WarmOutcome::Skipped;
+    }
     let staged = match upkeep::stage_fresh_clone(
         root,
         &slot.owner,
@@ -252,7 +269,7 @@ async fn warm_slot(
     // The fresh clone's config wins: the default branch may have changed or
     // dropped the script since the cached copy was refreshed.
     let Some(script) = read_warm_script(staged.path()).await else {
-        upkeep::write_warm_state(root, &slot.owner, &slot.repo, keep_output);
+        upkeep::write_warm_state(root, &slot.owner, &slot.repo, false);
         return WarmOutcome::Skipped;
     };
     tracing::info!(repo = %name, script_length = script.len(), "executing repo cache warm script");
@@ -269,6 +286,14 @@ async fn warm_slot(
             fail("swap failed")
         }
     }
+}
+
+/// The non-blank `cacheWarmScript` of a `.intent/config.json` text.
+fn warm_script_in(config: &str) -> Option<String> {
+    serde_json::from_str::<intent_core::RepoConfig>(config)
+        .ok()?
+        .cache_warm_script
+        .filter(|script| !script.trim().is_empty())
 }
 
 /// The non-blank `cacheWarmScript` of the checkout at `path`.
@@ -359,7 +384,11 @@ async fn run_warm_script(name: &str, dir: &Path, script: &str) -> bool {
             return false;
         }
     };
-    let pid = child.id();
+    // Kills the whole group when the run ends, and when this future is
+    // dropped mid-run (the daemon stops): `kill_on_drop` alone reaches only
+    // the shell, and a leftover build would keep writing to the clone the
+    // caller swaps in or deletes.
+    let _group = ProcessGroupGuard(child.id());
     let (succeeded, exit_code) = match tokio::time::timeout(WARM_SCRIPT_TIMEOUT, child.wait()).await
     {
         Ok(Ok(status)) => (status.success(), status.code()),
@@ -368,7 +397,7 @@ async fn run_warm_script(name: &str, dir: &Path, script: &str) -> bool {
             (false, None)
         }
         Err(_) => {
-            kill_process_group(pid);
+            kill_process_group(child.id());
             let _ = child.kill().await;
             tracing::warn!(repo = %name, "repo cache warm script timed out");
             (false, None)
@@ -381,6 +410,15 @@ async fn run_warm_script(name: &str, dir: &Path, script: &str) -> bool {
         tracing::warn!(repo = %name, exit_code = ?exit_code, output = %output, "repo cache warm script failed");
     }
     succeeded
+}
+
+/// SIGKILLs the warm script's process group on drop.
+struct ProcessGroupGuard(Option<u32>);
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        kill_process_group(self.0);
+    }
 }
 
 #[cfg(unix)]

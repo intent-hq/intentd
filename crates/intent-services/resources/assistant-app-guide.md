@@ -1988,7 +1988,9 @@ Intent also deletes a cached repository when no workspace that is not archived u
 it. The next workspace for that repository makes a new clone. A workspace whose folder
 was purged can still be restored: Intent clones the repository cache again.
 
-This does not happen on an orchestrator or on a remote machine.
+An orchestrator and a machine that only runs agents for another Intent (node mode) do
+neither. The warm script runs unattended with the same access as the setup script, from
+whatever the repository's default branch holds.
 
 ## Home workspace status icons
 

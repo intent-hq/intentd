@@ -264,11 +264,6 @@ pub fn start_background(
     // `scripts.outputRetentionHours` (read live; `0` disables), keeping the
     // current run of any running script. Aborted on clean shutdown.
     let script_output_sweep = orchestration.spawn(|| services.spawn_script_output_sweep_loop());
-    // Repo cache upkeep: hourly, delete cached repos no live workspace uses,
-    // and re-clone + warm (`cacheWarmScript`) the rest every
-    // `workspace.repoCacheRefreshHours`. A no-op on an orchestrator, whose
-    // workspaces never copy a local cache. Aborted on clean shutdown.
-    let repo_cache_upkeep = orchestration.spawn(|| services.spawn_repo_cache_upkeep_loop());
     // Automatic purge (PROTOCOL §5.1): shortly after startup and then
     // hourly, retire (purge the folders of) workspaces archived longer than
     // `workspace.purgeArchivedAfterDays` (read live; absent = off).
@@ -294,7 +289,6 @@ pub fn start_background(
             agent_locks_loop,
             tracked_changes_sweep,
             script_output_sweep,
-            repo_cache_upkeep,
             auto_retire_loop,
             auto_archive_loop,
             execution_context_loop,
