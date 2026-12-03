@@ -135,7 +135,12 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
 
 /// The log one scope writes; clones share it.
 #[derive(Debug, Clone, Default)]
-pub struct ScopeLog(Arc<Mutex<ScopeCounts>>);
+pub struct ScopeLog {
+    counts: Arc<Mutex<ScopeCounts>>,
+    /// Record without warning: the inner log of an [`accepted_handoff`],
+    /// whose declared bookkeeping is part of the hand-off.
+    quiet: bool,
+}
 
 impl ScopeLog {
     /// What the scope did so far.
@@ -146,7 +151,7 @@ impl ScopeLog {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ScopeCounts> {
         // Only counters are written under the lock: a poisoned one is safe.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -205,11 +210,18 @@ pub fn accepted_owner_local(gate: &'static str) {
 /// The tripwire: `gate` is process-local (it orders work only inside this
 /// process), so a request write that reaches it is not yet safe across
 /// processes. Under a scope, record it and warn the first time this
-/// process sees `gate` hit; outside a scope, do nothing.
+/// process sees `gate` hit (not for the declared bookkeeping of an
+/// [`accepted_handoff`]); outside a scope, do nothing.
 pub fn owner_local(gate: &'static str) {
-    let Ok(()) = REQUEST_WRITE.try_with(|log| log.lock().owner_local.push(gate)) else {
+    let Ok(quiet) = REQUEST_WRITE.try_with(|log| {
+        log.lock().owner_local.push(gate);
+        log.quiet
+    }) else {
         return;
     };
+    if quiet {
+        return;
+    }
     let first = WARNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -242,7 +254,12 @@ pub fn accepted_handoff<R>(
         return f();
     };
     accepted_owner_local(gate);
-    let inner = ScopeLog::default();
+    // Quiet: a declared gate must not warn; an undeclared one warns below,
+    // when it is recorded as the request's own hit.
+    let inner = ScopeLog {
+        quiet: true,
+        ..ScopeLog::default()
+    };
     let out = REQUEST_WRITE.sync_scope(inner.clone(), f);
     let inner = inner.counts();
     let undeclared: Vec<_> = inner
@@ -266,7 +283,14 @@ pub fn accepted_handoff<R>(
 /// awaits (the store's commit task), so that work still runs, and logs, as
 /// the request. Outside a scope it is `f` as is.
 pub fn carry<F: Future>(f: F) -> impl Future<Output = F::Output> {
-    let log = REQUEST_WRITE.try_with(Clone::clone).ok();
+    // Not quiet: work carried out of an accepted hand-off is not its
+    // bookkeeping, so a gate it reaches later warns.
+    let log = REQUEST_WRITE
+        .try_with(|log| ScopeLog {
+            quiet: false,
+            ..log.clone()
+        })
+        .ok();
     async move {
         match log {
             Some(log) => REQUEST_WRITE.scope(log, f).await,
@@ -559,5 +583,48 @@ mod tests {
         let counts = log.counts();
         assert_eq!(counts.owner_local, vec!["a_cache"], "{counts:?}");
         assert_eq!(counts.accepted, vec!["line_attribution_recompute"]);
+    }
+
+    /// The tripwire warns (once per gate, in production logs) only for a
+    /// gate the request itself reaches: the declared bookkeeping of an
+    /// accepted hand-off is part of the hand-off, so it must not warn, while
+    /// an undeclared gate inside the hand-off still does.
+    #[tokio::test]
+    async fn an_accepted_handoff_warns_only_for_an_undeclared_gate() {
+        let declared = ProcessLocal::new("handoff_quiet_bookkeeping", 0_u32);
+        let other = ProcessLocal::new("handoff_loud_cache", 0_u32);
+        scope(ScopeLog::default(), async {
+            accepted_handoff(
+                "line_attribution_recompute",
+                &["handoff_quiet_bookkeeping"],
+                || {
+                    let _ = *declared;
+                    let _ = *other;
+                },
+            );
+        })
+        .await;
+        let warned = WARNED.lock().unwrap().clone();
+        assert!(
+            !warned.contains("handoff_quiet_bookkeeping"),
+            "declared bookkeeping warned: {warned:?}"
+        );
+        assert!(warned.contains("handoff_loud_cache"), "{warned:?}");
+    }
+
+    /// Work a hand-off carries into a task of its own (`carry`) is not the
+    /// hand-off's bookkeeping: a gate it reaches later still warns.
+    #[tokio::test]
+    async fn work_carried_out_of_a_handoff_still_warns() {
+        let carried = REQUEST_WRITE.sync_scope(ScopeLog::default(), || {
+            accepted_handoff(
+                "line_attribution_recompute",
+                &["handoff_carried_gate"],
+                || carry(async { owner_local("handoff_carried_gate") }),
+            )
+        });
+        carried.await;
+        let warned = WARNED.lock().unwrap().clone();
+        assert!(warned.contains("handoff_carried_gate"), "{warned:?}");
     }
 }

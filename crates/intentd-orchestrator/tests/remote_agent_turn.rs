@@ -415,6 +415,7 @@ impl RunningTurn {
         if !config.is_empty() {
             seed_tenant_settings(&pool, tenant, config).await;
         }
+        crate::common::request_writes_from_env();
         let served = serve_tenant(
             pool,
             tenant,
@@ -763,6 +764,7 @@ async fn claim(
     intentd_orchestrator::listen::ClientListeners,
     Uds,
 ) {
+    crate::common::request_writes_from_env();
     let served = serve_tenant(
         pool.clone(),
         tenant,
@@ -1285,6 +1287,7 @@ async fn serve_with_client(
     intentd_orchestrator::listen::ClientListeners,
     Uds,
 ) {
+    crate::common::request_writes_from_env();
     let served = serve_tenant(
         pool,
         tenant,

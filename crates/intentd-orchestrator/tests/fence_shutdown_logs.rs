@@ -80,6 +80,7 @@ async fn a_clean_stop_logs_no_error_for_the_fences_own_refusals() {
     let Some(pool) = pool().await else { return };
     let dir = tempfile::tempdir().unwrap();
     let tenant = format!("fence-logs-{}", uuid::Uuid::new_v4().simple());
+    crate::common::request_writes_from_env();
     let mut served = serve_tenant(
         pool.clone(),
         &tenant,

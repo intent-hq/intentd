@@ -281,6 +281,7 @@ mod postgres {
         let Some(pool) = pool().await else { return };
         let dir = tempfile::tempdir().unwrap();
         let tenant = format!("rpc-{}", uuid::Uuid::new_v4().simple());
+        crate::common::request_writes_from_env();
         let mut served = serve_tenant(
             pool.clone(),
             &tenant,

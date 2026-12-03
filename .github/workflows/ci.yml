@@ -2910,6 +2910,26 @@ jobs:
         run: cargo clippy -p intentd-orchestrator --features postgres --all-targets --no-deps -- -D warnings
       - name: Orchestrator tests
         run: cargo nextest run -p intentd-orchestrator --features postgres
+      # Stage C's request-write switch (INTENTD_ORCHESTRATOR_REQUEST_WRITES,
+      # off by default in production) on: the suites that serve a tenant's
+      # clients through the router in process turn it on from the env
+      # (tests/common), so their request-safe RPCs run in the request-write
+      # scope and fail on a NotOwner refusal or an error reply. They do not
+      # read the tripwire; request_writes_e2e (step above) fails on any
+      # tripwire warning in the binary's log. The binary-spawning suites
+      # (lease_wait, clean_shutdown, process_startup) make no client RPCs:
+      # they only prove the binary starts and stops with the switch on.
+      # No rebuild (same features); about 30 s. The two-process gate suites
+      # call Services directly, not the router, so the switch would not
+      # change them.
+      - name: Orchestrator tests (request writes on)
+        env:
+          INTENTD_ORCHESTRATOR_REQUEST_WRITES: '1'
+        run: >-
+          cargo nextest run -p intentd-orchestrator --features postgres
+          -E 'binary(client_listener) | binary(status_extras) | binary(tenant_settings)
+          | binary(remote_agent_turn) | binary(fence_shutdown_logs) | binary(lease_wait)
+          | binary(clean_shutdown) | binary(process_startup)'
 
 
   # intent-passkey (the WebAuthn sidecar, its own Cargo workspace under
