@@ -9,12 +9,14 @@
 //! `agent:stream:end` is emitted per turn — `complete` and `error` both map to it
 //! (PROTOCOL §7).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use intent_acp::callback_registration::{CallbackClient, CallbackQuery, CallbackToolRoutes};
+use intent_acp::control_marker::LeadingDirectiveFilter;
 use intent_acp::session::{
     self, ContentBlock, InitializeResponse, MappedToolCall, MappedUpdate, McpServer, Meta,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
@@ -521,6 +523,9 @@ struct Transcript {
     /// [`message_id`](Self::message_id) (0109): such a block cannot move to
     /// another row at a steer split.
     prestaged: BTreeSet<usize>,
+    /// Holds the start of each assistant text block until it is known not
+    /// to be a Codex `::browser-complete{…}` directive (intent#10267).
+    leading_directive: LeadingDirectiveFilter,
 }
 
 /// Tool calls that reached a terminal status in one turn (§5.36): `total`
@@ -640,6 +645,7 @@ impl Transcript {
             succeeded_tool_calls: HashSet::new(),
             tool_tally: ToolTallyCell::default(),
             prestaged: BTreeSet::new(),
+            leading_directive: LeadingDirectiveFilter::default(),
         }
     }
 
@@ -751,13 +757,36 @@ impl Transcript {
     /// every consecutive chunk of the same kind, so they share one block id. A
     /// thought↔text switch (either direction) flushes the open block first, so
     /// the returned index names the freshly opened one.
-    fn push_chunk(&mut self, t: &str, thought: bool) -> usize {
+    ///
+    /// Assistant text first passes the leading-directive filter: the returned
+    /// text is what was appended (and must be streamed), `None` while the
+    /// block start is held back.
+    fn push_chunk<'a>(&mut self, t: &'a str, thought: bool) -> (usize, Option<Cow<'a, str>>) {
         if thought != self.pending_thought {
             self.flush_text();
             self.pending_thought = thought;
         }
-        self.text.push_str(t);
-        self.blocks.len()
+        let visible = if thought {
+            Some(Cow::Borrowed(t))
+        } else {
+            self.leading_directive.push(t)
+        };
+        if let Some(visible) = &visible {
+            self.text.push_str(visible);
+        }
+        (self.blocks.len(), visible)
+    }
+
+    /// Release text the leading-directive filter still holds (a block
+    /// boundary or the turn end is next) into the pending buffer. Returns the
+    /// released text so the caller can stream it.
+    fn release_held_text(&mut self) -> Option<String> {
+        if self.pending_thought || !self.leading_directive.is_holding() {
+            return None;
+        }
+        let released = self.leading_directive.finish()?;
+        self.text.push_str(&released);
+        Some(released)
     }
 
     /// Push a non-text passthrough content block, stamping its id; returns its
@@ -787,6 +816,8 @@ impl Transcript {
     /// [`probe_new_images`](Self::probe_new_images) resolved for it (§7.1),
     /// omitted when nothing resolved — and the per-block scan state resets.
     fn flush_text(&mut self) {
+        self.release_held_text();
+        self.leading_directive.reset();
         if !self.text.is_empty() {
             let index = self.blocks.len();
             let id = self.block_id(index);
@@ -1337,6 +1368,16 @@ pub(crate) fn replay_to_messages(notes: &[IncomingNotification]) -> Vec<Replayed
 /// `session/prompt` turn streams so a `chat.subscribe` arriving mid-turn can
 /// reconstruct the in-flight message; cleared (by [`LiveTurnGuard`] and on the
 /// happy path before `stream:end`) once the turn's message is persisted.
+/// One streamed chunk as [`Services::publish_chunk_events`] publishes it.
+struct ChunkEvent<'a> {
+    content: Value,
+    /// The accumulated text, for `textOffset`; `None` for non-text blocks.
+    text: Option<&'a str>,
+    block_index: usize,
+    block_type: &'a str,
+    media: Option<Map<String, Value>>,
+}
+
 /// [`Transcript`] index state saved across a steer split's write.
 struct SplitState {
     tool_use_index: HashMap<String, usize>,
@@ -4760,6 +4801,8 @@ impl Services {
         // on the error path too — the registry must not leak; the interrupt/
         // abort path (worker dropped) is covered by the next turn's drain +
         // the registry TTL.
+        self.publish_held_text(workspace_id, agent_id, &mut transcript)
+            .await;
         let drained_attachments = self.turn_attachments.finish_turn(agent_id);
         let trailing_count = drained_attachments.len();
         for attachment in drained_attachments {
@@ -6167,6 +6210,8 @@ impl Services {
         // A wake turn records no run, but its terminal tool calls still
         // count toward usage stats (§5.36).
         self.flush_tool_tally_detached(agent_id, workspace_id, transcript.tool_tally.claim());
+        self.publish_held_text(workspace_id, agent_id, &mut transcript)
+            .await;
         let blocks = transcript.into_blocks();
         let block_count = blocks.len();
         let preview_text_blocks = text_block_strings(&blocks);
@@ -6967,6 +7012,8 @@ impl Services {
         transcript: &mut Transcript,
         segment_started_at: &mut String,
     ) -> bool {
+        self.publish_held_text(workspace_id, agent_id, transcript)
+            .await;
         let Some(at) = transcript.split_point() else {
             tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
             return false;
@@ -7156,6 +7203,88 @@ impl Services {
         }
     }
 
+    /// Publish one accumulated chunk: the internal `chat:stream:delta` (§7.1)
+    /// and the throttled external `agent:stream:activity` (§7).
+    async fn publish_chunk_events(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        transcript: &Transcript,
+        chunk: ChunkEvent<'_>,
+    ) {
+        let message_id = &transcript.message_id;
+        // Internal chat-channel delta (§7.1): the full content-bearing
+        // payload the per-agent `chat.subscribe` forwarder accumulates
+        // into block deltas (D4 block identity kept).
+        let mut delta = json!({
+            "agentId": agent_id.0,
+            "content": chunk.content,
+            "messageId": message_id,
+            "blockIndex": chunk.block_index,
+            "blockId": transcript.block_id(chunk.block_index),
+            "blockType": chunk.block_type,
+        });
+        if let Some(t) = chunk.text {
+            // UTF-8 byte position within this block, not the turn.
+            // A recovery snapshot can already contain this chunk by
+            // the time a standing subscriber consumes its event.
+            delta["textOffset"] = json!(transcript.text.len() - t.len());
+        }
+        if let Some(media) = chunk.media {
+            delta["media"] = Value::Object(media);
+        }
+        self.publish_agent_event(workspace_id, agent_id, CHAT_STREAM_DELTA, delta)
+            .await;
+        // External activity signal (§7): leading-edge throttled per
+        // agent — the first chunk of a turn emits immediately
+        // (preserves the FE's pre-first-token status-hint clearing
+        // latency), then at most one per second. Carries the
+        // server-derived live preview (`lastAgentResponse` / `digest`
+        // from the streamed-so-far text) so watched-agent rows update
+        // push-style without a refetch.
+        if self.should_emit_activity(agent_id) {
+            let mut activity_data = json!({
+                "agentId": agent_id.0,
+                "messageId": message_id,
+            });
+            stamp_live_preview_fields(
+                &mut activity_data,
+                &transcript.text_block_strings(),
+                transcript.final_text_block_open(),
+            );
+            self.publish_agent_event(workspace_id, agent_id, AGENT_STREAM_ACTIVITY, activity_data)
+                .await;
+        }
+    }
+
+    /// Stream the text block start the leading-directive filter held back
+    /// (intent#10267) before a block boundary or the turn end persists it.
+    async fn publish_held_text(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        transcript: &mut Transcript,
+    ) {
+        let Some(released) = transcript.release_held_text() else {
+            return;
+        };
+        let block_index = transcript.blocks.len();
+        let media = transcript.probe_new_images();
+        self.publish_chunk_events(
+            workspace_id,
+            agent_id,
+            transcript,
+            ChunkEvent {
+                content: Value::String(released.clone()),
+                text: Some(&released),
+                block_index,
+                block_type: "text",
+                media,
+            },
+        )
+        .await;
+    }
+
     /// Map one `session/update` notification and publish/accumulate its
     /// effects. Returns whether the notification mapped to a turn update
     /// (`true` even when a dropped tool update published no event) — the
@@ -7213,65 +7342,61 @@ impl Services {
                 // also carries the reference's header-probed dimensions as
                 // `media` (§7.1 sidecar) — only the entries this chunk
                 // resolved; the persisted block carries the union.
-                let (block_index, block_type, media) = if let Some(t) = &text {
-                    let index = transcript.push_chunk(t, thought);
+                let (block_index, block_type, media, content, text) = if let Some(t) = &text {
+                    if thought {
+                        self.publish_held_text(workspace_id, agent_id, transcript)
+                            .await;
+                    }
+                    let (index, visible) = transcript.push_chunk(t, thought);
+                    // Held back: the block start may be a Codex control
+                    // directive (intent#10267); it streams once decided.
+                    let Some(visible) = visible else {
+                        return true;
+                    };
+                    let (content, visible) = match visible {
+                        Cow::Borrowed(_) => (content, t.clone()),
+                        Cow::Owned(v) => (Value::String(v.clone()), v),
+                    };
                     let block_type = if thought { "thinking" } else { "text" };
-                    (index, block_type.to_string(), transcript.probe_new_images())
+                    let media = transcript.probe_new_images();
+                    (index, block_type, media, content, Some(visible))
                 } else {
+                    self.publish_held_text(workspace_id, agent_id, transcript)
+                        .await;
                     let block_type = content
                         .get("type")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_string();
-                    (transcript.push_block(content.clone()), block_type, None)
-                };
-                // Internal chat-channel delta (§7.1): the full content-bearing
-                // payload the per-agent `chat.subscribe` forwarder accumulates
-                // into block deltas (D4 block identity kept).
-                let mut delta = json!({
-                    "agentId": agent_id.0,
-                    "content": content,
-                    "messageId": message_id,
-                    "blockIndex": block_index,
-                    "blockId": transcript.block_id(block_index),
-                    "blockType": block_type,
-                });
-                if let Some(t) = &text {
-                    // UTF-8 byte position within this block, not the turn.
-                    // A recovery snapshot can already contain this chunk by
-                    // the time a standing subscriber consumes its event.
-                    delta["textOffset"] = json!(transcript.text.len() - t.len());
-                }
-                if let Some(media) = media {
-                    delta["media"] = Value::Object(media);
-                }
-                self.publish_agent_event(workspace_id, agent_id, CHAT_STREAM_DELTA, delta)
-                    .await;
-                // External activity signal (§7): leading-edge throttled per
-                // agent — the first chunk of a turn emits immediately
-                // (preserves the FE's pre-first-token status-hint clearing
-                // latency), then at most one per second. Carries the
-                // server-derived live preview (`lastAgentResponse` / `digest`
-                // from the streamed-so-far text) so watched-agent rows update
-                // push-style without a refetch.
-                if self.should_emit_activity(agent_id) {
-                    let mut activity_data = json!({
-                        "agentId": agent_id.0,
-                        "messageId": message_id,
-                    });
-                    stamp_live_preview_fields(
-                        &mut activity_data,
-                        &transcript.text_block_strings(),
-                        transcript.final_text_block_open(),
-                    );
-                    self.publish_agent_event(
+                    let index = transcript.push_block(content.clone());
+                    self.publish_chunk_events(
                         workspace_id,
                         agent_id,
-                        AGENT_STREAM_ACTIVITY,
-                        activity_data,
+                        transcript,
+                        ChunkEvent {
+                            content,
+                            text: None,
+                            block_index: index,
+                            block_type: &block_type,
+                            media: None,
+                        },
                     )
                     .await;
-                }
+                    return true;
+                };
+                self.publish_chunk_events(
+                    workspace_id,
+                    agent_id,
+                    transcript,
+                    ChunkEvent {
+                        content,
+                        text: text.as_deref(),
+                        block_index,
+                        block_type,
+                        media,
+                    },
+                )
+                .await;
             }
             MappedUpdate::Notice(notice) => {
                 log_provider_notice(
@@ -7303,6 +7428,8 @@ impl Services {
                 return false;
             }
             MappedUpdate::ToolCall(mut tc) => {
+                self.publish_held_text(workspace_id, agent_id, transcript)
+                    .await;
                 // §5.5b: a backgrounded marker without an explicit status
                 // keeps the tool's recorded status (never reopens it).
                 if tc.keeps_status {

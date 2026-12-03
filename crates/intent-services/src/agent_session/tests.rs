@@ -12976,3 +12976,106 @@ async fn interrupt_flush_keeps_the_slot_when_the_steer_prefix_fails() {
         "the prefix stays for the retry"
     );
 }
+
+/// intent-hq/intent#10267: a Codex `::browser-complete{…}` directive that
+/// opens a text block is neither streamed nor stored, even when it arrives
+/// split across chunks; a held block start that is not the directive is
+/// streamed before the next block, and text after the start is untouched.
+#[tokio::test]
+async fn leading_browser_complete_directive_is_not_streamed_or_stored() {
+    fn text_chunk(text: &str) -> IncomingNotification {
+        tool_call_notification(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": text }
+        }))
+    }
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let mut transcript = super::Transcript::new("m1".into());
+    let notes = [
+        text_chunk("::browser-com"),
+        text_chunk("plete{title=\"Played the recording\"}"),
+        text_chunk("\nWatch the demo. "),
+        text_chunk("Then ::browser-complete{} stays."),
+        tool_call_notification(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read file",
+            "kind": "read", "status": "in_progress", "rawInput": {}
+        })),
+        text_chunk("::browser-comp"),
+        tool_call_notification(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Read file",
+            "kind": "read", "status": "in_progress", "rawInput": {}
+        })),
+        text_chunk("::browser-complete{title=\"only\"}"),
+    ];
+    for note in &notes {
+        assert!(
+            services
+                .route_notification(note, &agent_id, &workspace_id, &mut transcript)
+                .await
+        );
+    }
+    let blocks = transcript.into_blocks();
+    let mut streamed: Vec<(String, String)> = Vec::new();
+    while let Ok(Some(events)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await
+    {
+        for event in events {
+            if event.event_type == super::CHAT_STREAM_DELTA && event.data["blockType"] == "text" {
+                let id = event.data["blockId"].as_str().unwrap().to_string();
+                let text = event.data["content"].as_str().unwrap_or("").to_string();
+                match streamed.last_mut() {
+                    Some((last, acc)) if *last == id => acc.push_str(&text),
+                    _ => streamed.push((id, text)),
+                }
+            }
+        }
+    }
+    let texts: Vec<(String, String)> = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| {
+            (
+                b["id"].as_str().unwrap().into(),
+                b["text"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            (
+                "m1:0".into(),
+                "Watch the demo. Then ::browser-complete{} stays.".into()
+            ),
+            ("m1:2".into(), "::browser-comp".into()),
+        ]
+    );
+    assert_eq!(
+        streamed, texts,
+        "the stream carries exactly the stored text"
+    );
+    assert_eq!(
+        blocks.len(),
+        4,
+        "directive-only block is dropped: {blocks:?}"
+    );
+}
+
+/// intent-hq/intent#10267: an imported session drops the directive too.
+#[test]
+fn replayed_session_drops_leading_browser_complete_directive() {
+    let notes = [tool_call_notification(&json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "::browser-complete{title=\"x\"}Done." }
+    }))];
+    let messages = super::replay_to_messages(&notes);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].blocks,
+        vec![json!({ "type": "text", "text": "Done." })]
+    );
+}
