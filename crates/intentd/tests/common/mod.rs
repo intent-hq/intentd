@@ -545,6 +545,7 @@ fn log_tail_section(path: &Path, max_lines: usize) -> String {
 /// whole-test deadline of its own, so a stall after setup can reach this
 /// bound before its capped step fails; the log tail shows the last step.
 #[cfg(unix)]
+#[track_caller]
 fn nested_run_timed_out(test_name: &str, log_path: &Path) -> ! {
     panic!(
         "isolated run of {test_name} still running after {:?}; it is killed now{}",
