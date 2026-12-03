@@ -552,6 +552,12 @@ impl Services {
                 return Ok(strip_principal_attribution(metadata));
             }
         }
+        let mut metadata = metadata;
+        if !matches!(sender.kind, TurnSenderKind::Agent(_)) {
+            if let Some(Value::Object(obj)) = metadata.as_mut() {
+                drop_composed_sender_fields(obj, None);
+            }
+        }
         match (&sender.kind, text) {
             (TurnSenderKind::Person, TurnText::Derived) => stamp_principal_attribution(metadata),
             (TurnSenderKind::Nobody, _) => {
@@ -568,7 +574,6 @@ impl Services {
                     }
                     obj.remove("fromAgentId");
                     obj.remove("fromAgentName");
-                    drop_composed_sender_fields(obj, None);
                 }
                 Ok(metadata)
             }
@@ -2156,6 +2161,7 @@ mod tests {
         let store = Store::open(&tmp.path).await.expect("open store");
         let ws = WorkspaceId::new();
         store.insert_workspace(&workspace(&ws)).await.expect("ws");
+        let primary = store.get_primary_principal().await.expect("primary");
         let services = Services::new_isolated(store);
         let agent = AgentId::new();
         let forged = |kind: &str| {
@@ -2201,6 +2207,22 @@ mod tests {
             assert!(sent.get("fromWorkspaceId").is_none(), "{kind}: {sent}");
             assert!(sent.get("fromAgentId").is_none(), "{kind}: {sent}");
             assert_eq!(sent["keep"], json!(1));
+
+            let person = with_caller(wire(&primary.id), async {
+                services
+                    .attribute_turn_sender(
+                        &TurnSender::current(),
+                        TurnTarget::Workspace(ws),
+                        TurnText::Derived,
+                        Some(forged(kind)),
+                    )
+                    .await
+            })
+            .await
+            .expect("person send")
+            .expect("metadata");
+            assert!(person.get("type").is_none(), "{kind}: {person}");
+            assert!(person.get("fromWorkspaceId").is_none(), "{kind}: {person}");
         }
 
         let composed = with_caller(
