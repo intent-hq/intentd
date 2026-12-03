@@ -32740,7 +32740,12 @@ impl WorkspaceApi for Services {
         mut content: serde_json::Value,
         metadata: Option<serde_json::Value>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        Box::pin(async move {
+        // Under the instruction admission, like `agent.queueMessage`: a
+        // removal waits for a row that passed its member check, so it never
+        // lands after the removal commits (intent-hq/intent#10578). Every
+        // role is admitted; only `user` rows are model-facing instructions,
+        // but the guard is cheap and the op is short.
+        Box::pin(self.instruction_admission(async move {
             self.require_agent_member(&agent_id).await?;
             #[cfg(test)]
             self.instruction_admitted_pause.pause().await;
@@ -32760,7 +32765,7 @@ impl WorkspaceApi for Services {
             };
             self.agent_append_message_op(agent_id, role, content, metadata)
                 .await
-        })
+        }))
     }
 
     fn agent_replace_messages(
