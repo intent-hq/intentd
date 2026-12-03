@@ -10,9 +10,10 @@ This makes that drift visible before the ejections start.
 For each job of the workflow with an integer `timeout-minutes`, it reads the
 jobs of the last N completed runs (every attempt, so a timed-out job that was
 re-run still counts) and reports p50, p90 and the longest run. A cancelled job
-that ran to within 30 seconds of its limit, or one GitHub concludes
-`timed_out`, is a timeout; earlier cancellations (superseded or ejected
-queue entries) are ignored.
+whose check-run annotation says it exceeded the maximum execution time (or,
+for offline job lists, that ran to within 30 seconds of its limit), or one
+GitHub concludes `timed_out`, is a timeout; other cancellations (superseded
+or ejected queue entries) are ignored.
 
 Levels: `fail` on any timeout or p90 >= --fail of the limit, `warn` on
 p90 >= --warn, `few` under --min-samples finished runs. Exit 1 on any
@@ -34,6 +35,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMEOUT_SLACK_MINUTES = 0.5
+# GitHub concludes a job that hit timeout-minutes `cancelled` and says why only
+# in its check-run annotation; fetch() records it under this key.
+EXCEEDED = "exceeded_time_limit"
+EXCEEDED_MESSAGE = "exceeded the maximum execution time"
+ANNOTATE_AFTER_MINUTES = 5
 
 
 @dataclass(frozen=True)
@@ -124,7 +130,8 @@ def assess(limits, jobs, *, warn=0.75, fail=0.85, min_samples=5):
             continue
         name = job["name"]
         conclusion = job.get("conclusion")
-        timed_out = conclusion == "timed_out" or (conclusion == "cancelled" and took >= limit.minutes - TIMEOUT_SLACK_MINUTES)
+        timed_out = conclusion == "timed_out" or (conclusion == "cancelled" and (
+            job.get(EXCEEDED) or took >= limit.minutes - TIMEOUT_SLACK_MINUTES))
         if conclusion not in ("success", "failure") and not timed_out:
             continue
         owners[name] = limit
@@ -176,6 +183,13 @@ def fetch(repo, workflow, event, runs):
     for run in listing:
         # filter=all keeps earlier attempts, so a timed-out job that was re-run still counts.
         jobs.extend(pages(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all", "jobs"))
+    # A timeout from before a limit was raised is not near the current limit,
+    # so ask GitHub why each cancelled job of some length stopped.
+    for job in jobs:
+        took = minutes(job)
+        if job.get("conclusion") == "cancelled" and job.get("id") and took and took >= ANNOTATE_AFTER_MINUTES:
+            notes = gh_json(f"repos/{repo}/check-runs/{job['id']}/annotations")
+            job[EXCEEDED] = any(EXCEEDED_MESSAGE in str(note.get("message", "")) for note in notes)
     return jobs
 
 

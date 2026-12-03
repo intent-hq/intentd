@@ -136,6 +136,15 @@ class AssessTests(unittest.TestCase):
         row = self.assess(jobs)["check"]
         self.assertEqual((row.timeouts, row.samples, row.level), (1, 10, "fail"))
 
+    def test_annotated_timeout_counts_after_the_limit_is_raised(self):
+        # GitHub concludes a timeout `cancelled`. After a limit is raised (check
+        # went 40 -> 45 with run 47054288483 still in the window) the earlier
+        # timeouts are no longer near the current limit; the annotation still
+        # marks them. Here: a 30-minute timeout against today's 40.
+        timed_out = {**job("check", 30.2, "cancelled"), budget.EXCEEDED: True}
+        row = self.assess([job("check", 25)] * 9 + [timed_out])["check"]
+        self.assertEqual((row.limit, row.timeouts, row.samples, row.level), (40, 1, 10, "fail"))
+
     def test_early_cancellation_is_not_a_timeout(self):
         # A superseded or ejected queue entry cancels its jobs early.
         jobs = [job("check", 20)] * 9 + [job("check", 21.3, "cancelled")]
@@ -246,8 +255,11 @@ class CliTests(unittest.TestCase):
             f"echo \"$*\" >> {log}\n"
             "case \"$*\" in\n"
             "  *workflows/ci.yml/runs*) echo '{\"workflow_runs\": [{\"id\": 7}]}' ;;\n"
-            "  *runs/7/jobs*) echo '{\"jobs\": [{\"name\": \"check\", \"conclusion\": \"cancelled\", "
-            "\"started_at\": \"2026-12-03T06:59:00Z\", \"completed_at\": \"2026-12-03T07:39:12Z\"}]}' ;;\n"
+            "  *runs/7/jobs*) echo '{\"jobs\": [{\"id\": 70, \"name\": \"check\", \"conclusion\": \"cancelled\", "
+            "\"started_at\": \"2026-12-03T06:59:00Z\", \"completed_at\": \"2026-12-03T07:39:12Z\"}, "
+            "{\"id\": 71, \"name\": \"route\", \"conclusion\": \"cancelled\", "
+            "\"started_at\": \"2026-12-03T06:59:00Z\", \"completed_at\": \"2026-12-03T06:59:30Z\"}]}' ;;\n"
+            "  *check-runs/70/annotations*) echo '[{\"message\": \"The job has exceeded the maximum execution time of 40m0s\"}]' ;;\n"
             "  *) exit 9 ;;\n"
             "esac\n"
         )
@@ -259,6 +271,9 @@ class CliTests(unittest.TestCase):
         self.assertIn("status=completed", calls)
         self.assertIn("per_page=5", calls)
         self.assertIn("filter=all", calls)
+        # Annotations are read only for cancelled jobs long enough to be a timeout.
+        self.assertIn("check-runs/70/annotations", calls)
+        self.assertNotIn("check-runs/71/annotations", calls)
 
 
     def test_fetch_pages_through_runs_and_jobs(self):
