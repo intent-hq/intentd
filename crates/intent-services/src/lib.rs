@@ -501,6 +501,12 @@ pub(crate) struct IdentityParks {
 /// note in that window.
 const NOTE_METADATA_WRITE_STEP: &str = "note_metadata_write";
 
+/// Write step ([`Services::park_write_step`]) that parks an unversioned
+/// whole-row note write (`note.restoreVersion`, and the `note.update`
+/// content arm) on its first attempt, after its read and right before the
+/// store write.
+const NOTE_CONTENT_WRITE_STEP: &str = "note_content_write";
+
 /// Shared state of lease-guarded delivery (`Services::delivery_guards`).
 #[derive(Default)]
 pub(crate) struct DeliveryGuards {
@@ -3910,11 +3916,31 @@ impl Services {
         self.with_write_step_park(NOTE_METADATA_WRITE_STEP, park)
     }
 
+    /// Test seam: park the first attempt of an unversioned whole-row note
+    /// write right before its store write (write step
+    /// `"note_content_write"`, a plain `Services` field like
+    /// [`Services::with_note_metadata_write_park`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_note_content_write_park(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_write_step_park(NOTE_CONTENT_WRITE_STEP, park)
+    }
+
     /// Park an unversioned note metadata write's first attempt when the
     /// test seam is armed; a no-op in production and on retries.
     async fn park_note_metadata_write(&self, attempt: usize) {
         if attempt == 1 {
             self.park_write_step(NOTE_METADATA_WRITE_STEP).await;
+        }
+    }
+
+    /// Park an unversioned whole-row note write's first attempt when the
+    /// test seam is armed; a no-op in production and on retries.
+    async fn park_note_content_write(&self, attempt: usize) {
+        if attempt == 1 {
+            self.park_write_step(NOTE_CONTENT_WRITE_STEP).await;
         }
     }
 
@@ -3958,8 +3984,10 @@ impl Services {
     /// `"queue_adopt"` (a queue refresh between the store's read and the
     /// adoption of the stored rows), [`NOTE_METADATA_WRITE_STEP`] (an
     /// unversioned note metadata write's first attempt, after its read and
-    /// checks and right before the store write), `"line_attribution_persist"`
-    /// (a line-attribution recompute between its note read and its write).
+    /// checks and right before the store write), [`NOTE_CONTENT_WRITE_STEP`]
+    /// (the same for an unversioned whole-row note write),
+    /// `"line_attribution_persist"` (a line-attribution recompute between its
+    /// note read and its write).
     #[doc(hidden)]
     #[cfg_attr(
         not(any(test, feature = "test-hooks")),
@@ -27529,6 +27557,7 @@ impl WorkspaceApi for Services {
             }
             note.updated_at = now_iso();
             if content_changed {
+                self.park_note_content_write(1).await;
                 // FE-only `note.update`: no caller-agent context on this arm
                 // (transport router path), so the version author is the user.
                 match persist_note_content(
@@ -28356,6 +28385,7 @@ impl WorkspaceApi for Services {
                 reanchor_note_comments(&store, &workspace_id, &note_id, version.content).await?;
             note.content = std::mem::take(&mut plan.content);
             note.updated_at = now_iso();
+            self.park_note_content_write(1).await;
             let new_v =
                 persist_note_content_new_version(&store, &write_lane, &note, &author).await?;
             plan.apply_orphaned(&store, &workspace_id).await?;

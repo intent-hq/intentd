@@ -2175,6 +2175,10 @@ async fn adopt_stray_spec_with_dependents_commits_cleanly() {
         .await
         .expect("child");
     assert_eq!(child_now.parent_id, Some(spec_id.clone()));
+    // The reparent bumps the child's rev, so a writer holding the child as
+    // read before the adoption fails its compare instead of writing the
+    // stray parent back.
+    assert_eq!(child_now.rev, child.rev + 1);
     let versions = store
         .list_note_versions(&ws_id, &spec_id)
         .await
