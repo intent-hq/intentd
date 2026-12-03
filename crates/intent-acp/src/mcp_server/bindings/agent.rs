@@ -662,6 +662,7 @@ async fn create(
         "name": agent_name,
         "subscriptionId": subscription_id,
     });
+    super::insert_agent_links(ws.as_str(), &mut out);
     remote_fields(&created, &mut out);
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
@@ -873,6 +874,7 @@ async fn create_top_level(
         "name": agent_name,
         "sponsorAgentId": caller.as_str(),
     });
+    super::insert_agent_links(ws.as_str(), &mut out);
     remote_fields(&created, &mut out);
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
@@ -933,6 +935,12 @@ async fn delegate(
         .await
         .map_err(map_err)?;
     let mut out = merge_ok(v);
+    super::insert_agent_links(ws.as_str(), &mut out);
+    if let Some(tasks) = out.get_mut("tasks").and_then(Value::as_array_mut) {
+        for task in tasks {
+            super::insert_agent_links(ws.as_str(), task);
+        }
+    }
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
 }
@@ -1458,7 +1466,13 @@ async fn list(
         .into_iter()
         .filter(|r| filter.retains(r.status, r.parent_agent_id.as_ref().map(AgentId::as_str)))
         .collect();
-    serde_json::to_value(rows).map_err(|e| e.to_string())
+    let mut out = serde_json::to_value(rows).map_err(|e| e.to_string())?;
+    if let Some(items) = out.as_array_mut() {
+        for item in items {
+            super::insert_agent_links(ws.as_str(), item);
+        }
+    }
+    Ok(out)
 }
 
 /// `ws.agent.listSpecialists`: the current specialist catalog projected to a
@@ -1616,6 +1630,7 @@ async fn status(
             );
         }
     }
+    super::insert_agent_links(ws.as_str(), &mut out);
     Ok(out)
 }
 
@@ -1775,6 +1790,7 @@ async fn wake_or_create(
     if let Some(obj) = out.as_object_mut() {
         obj.insert("taskNoteId".to_string(), json!(task_note_id));
     }
+    super::insert_agent_links(ws.as_str(), &mut out);
     add_runs_on(api, ws, &mut out).await;
     Ok(out)
 }

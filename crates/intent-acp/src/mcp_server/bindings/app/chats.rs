@@ -6,7 +6,7 @@ use intent_core::{AgentId, AgentLite, AgentStatus, WorkspaceApi, WorkspaceId};
 use serde_json::{json, Value};
 
 use super::agents;
-use crate::mcp_server::bindings::{map_err, req_str, strip_agent_hidden_fields};
+use crate::mcp_server::bindings::{agent_links, map_err, req_str, strip_agent_hidden_fields};
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -127,6 +127,11 @@ async fn list(
         .into_iter()
         .filter(|agent| agent.workspace_id.is_chief() && agent.status != AgentStatus::Deleted)
         .map(|agent| {
+            let (link, markdown_link) = agent_links(
+                WorkspaceId::chief().as_str(),
+                agent.id.as_str(),
+                &agent.name,
+            );
             let mut row = json!({
                 "agentId": agent.id,
                 "agentName": agent.name,
@@ -136,6 +141,8 @@ async fn list(
                 "updatedAt": agent.updated_at,
                 "lastActivity": agent.last_activity.as_ref().unwrap_or(&agent.updated_at),
                 "isCurrent": caller_agent_id == Some(&agent.id),
+                "link": link,
+                "markdownLink": markdown_link,
             });
             if let Some(delete_at) = agent.pending_delete_at {
                 row["pendingDeleteAt"] = json!(delete_at);
@@ -453,6 +460,14 @@ mod tests {
         assert_eq!(first["nextCursor"], 1);
         assert_eq!(first["chats"][0]["agentId"], CALLER);
         assert_eq!(first["chats"][0]["isCurrent"], true);
+        assert_eq!(
+            first["chats"][0]["link"],
+            format!("intent://local/__chief__/agent/{CALLER}")
+        );
+        assert_eq!(
+            first["chats"][0]["markdownLink"],
+            format!("[{CALLER}](intent://local/__chief__/agent/{CALLER})")
+        );
         assert!(first["chats"][0].get("pendingDeleteAt").is_none());
         let second = call(
             &api,
@@ -463,6 +478,10 @@ mod tests {
         .unwrap();
         assert_eq!(second["chats"][0]["agentId"], TARGET);
         assert_eq!(second["chats"][0]["isCurrent"], false);
+        assert_eq!(
+            second["chats"][0]["link"],
+            format!("intent://local/__chief__/agent/{TARGET}")
+        );
         assert_eq!(second["chats"][0]["pendingDeleteAt"], DEADLINE);
         assert!(second.get("nextCursor").is_none());
         assert!(!second.to_string().contains("notificationsMuted"));

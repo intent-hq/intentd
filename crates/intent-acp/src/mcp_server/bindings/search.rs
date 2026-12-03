@@ -88,7 +88,7 @@ async fn search(
             )
             .await
             .map_err(map_err)?;
-        let (rows, more) = shape(&reply, args.limit, message_row);
+        let (rows, more) = shape(&reply, args.limit, |m| message_row(ws, m));
         truncated |= more;
         out.insert("messages".into(), Value::Array(rows));
     }
@@ -115,12 +115,7 @@ fn shape(reply: &Value, limit: usize, row: impl Fn(&Value) -> Value) -> (Vec<Val
 fn note_row(ws: &WorkspaceId, m: &Value) -> Value {
     let note_id = m.get("noteId").and_then(Value::as_str).unwrap_or_default();
     let title = m.get("title").and_then(Value::as_str).unwrap_or_default();
-    let link = format!("intent://local/{}/note/{note_id}", ws.as_str());
-    let label = if title.trim().is_empty() {
-        "Untitled"
-    } else {
-        title
-    };
+    let (link, markdown_link) = super::note_links(ws.as_str(), note_id, title);
     json!({
         "noteId": note_id,
         "title": title,
@@ -128,19 +123,36 @@ fn note_row(ws: &WorkspaceId, m: &Value) -> Value {
         "updatedAt": m.get("updatedAt"),
         "isArchived": m.get("isArchived"),
         "link": link,
-        "markdownLink": super::markdown_link(label, &link),
+        "markdownLink": markdown_link,
     })
 }
 
-fn message_row(m: &Value) -> Value {
-    json!({
+fn message_row(ws: &WorkspaceId, m: &Value) -> Value {
+    let mut row = json!({
         "agentId": m.get("agentId"),
         "agentName": m.get("agentName"),
         "messageId": m.get("messageId"),
         "role": m.get("role"),
         "timestamp": m.get("timestamp"),
         "preview": m.get("preview"),
-    })
+    });
+    if let (Some(agent_id), Some(message_id)) = (
+        m.get("agentId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty()),
+        m.get("messageId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty()),
+    ) {
+        let agent_name = m.get("agentName").and_then(Value::as_str).unwrap_or("");
+        let (link, markdown_link) =
+            super::message_links(ws.as_str(), agent_id, message_id, agent_name);
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("link".to_string(), Value::String(link));
+            obj.insert("markdownLink".to_string(), Value::String(markdown_link));
+        }
+    }
+    row
 }
 
 fn parse_args(args: &Value) -> Result<SearchArgs, String> {
@@ -243,18 +255,63 @@ mod tests {
 
     #[test]
     fn shape_cuts_to_limit_and_flags_more() {
+        let ws = WorkspaceId::from("ws-1");
         let reply = json!({ "matches": [{ "messageId": "1" }, { "messageId": "2" }, { "messageId": "3" }] });
-        let (rows, more) = shape(&reply, 2, message_row);
+        let (rows, more) = shape(&reply, 2, |m| message_row(&ws, m));
         assert_eq!(rows.len(), 2);
         assert!(more);
-        let (rows, more) = shape(&reply, 3, message_row);
+        assert!(rows[0].get("link").is_none());
+        let (rows, more) = shape(&reply, 3, |m| message_row(&ws, m));
         assert_eq!(rows.len(), 3);
         assert!(!more);
-        let (_, more) = shape(&json!({ "matches": [], "truncated": true }), 3, message_row);
+        let (_, more) = shape(&json!({ "matches": [], "truncated": true }), 3, |m| {
+            message_row(&ws, m)
+        });
         assert!(more);
-        let (_, more) = shape(&json!({ "matches": [], "nextToken": "t" }), 3, message_row);
+        let (_, more) = shape(&json!({ "matches": [], "nextToken": "t" }), 3, |m| {
+            message_row(&ws, m)
+        });
         assert!(more);
-        let (_, more) = shape(&json!({ "matches": [], "nextToken": null }), 3, message_row);
+        let (_, more) = shape(&json!({ "matches": [], "nextToken": null }), 3, |m| {
+            message_row(&ws, m)
+        });
         assert!(!more);
+    }
+
+    #[test]
+    fn message_row_attaches_workspace_qualified_links() {
+        let ws = WorkspaceId::from("amber-forest");
+        let row = message_row(
+            &ws,
+            &json!({
+                "agentId": "agent-1",
+                "agentName": "Backend [Lead]",
+                "messageId": "msg-42",
+                "role": "assistant",
+                "timestamp": "2026-12-02T00:00:00Z",
+                "preview": "hello",
+            }),
+        );
+        assert_eq!(
+            row["link"],
+            "intent://local/amber-forest/agent/agent-1/message/msg-42"
+        );
+        assert_eq!(
+            row["markdownLink"],
+            r"[Backend \[Lead\]](intent://local/amber-forest/agent/agent-1/message/msg-42)"
+        );
+
+        let blank_name = message_row(
+            &ws,
+            &json!({
+                "agentId": "agent-2",
+                "agentName": "   ",
+                "messageId": "msg-43",
+            }),
+        );
+        assert_eq!(
+            blank_name["markdownLink"],
+            "[Agent](intent://local/amber-forest/agent/agent-2/message/msg-43)"
+        );
     }
 }

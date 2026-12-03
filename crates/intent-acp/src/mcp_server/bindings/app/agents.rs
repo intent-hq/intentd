@@ -12,7 +12,9 @@ use std::sync::Arc;
 use intent_core::{AgentId, AgentLite, AgentStatus, Workspace, WorkspaceApi, WorkspaceId};
 use serde_json::{json, Value};
 
-use crate::mcp_server::bindings::{map_err, opt_bool, opt_i64, opt_str, strip_agent_hidden_fields};
+use crate::mcp_server::bindings::{
+    agent_links, map_err, opt_bool, opt_i64, opt_str, strip_agent_hidden_fields,
+};
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -185,6 +187,7 @@ async fn list(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String
 
             // Build thread info (metadata-only, no transcript)
             let task_note_id = agent.metadata.task_note_id.as_ref().map(|id| id.0.clone());
+            let (link, markdown_link) = agent_links(ws.id.as_str(), agent.id.as_str(), &agent.name);
             threads.push(json!({
                 "workspaceId": ws.id.0,
                 "workspaceTitle": &ws.title,
@@ -197,6 +200,8 @@ async fn list(api: &Arc<dyn WorkspaceApi>, args: &Value) -> Result<Value, String
                 "createdAt": agent.created_at,
                 "updatedAt": agent.updated_at,
                 "lastActivity": agent.last_activity,
+                "link": link,
+                "markdownLink": markdown_link,
             }));
         }
     }
@@ -984,6 +989,16 @@ mod tests {
         assert_eq!(result.get("returned").unwrap().as_u64().unwrap(), 50); // default limit
         let threads = result.get("threads").unwrap().as_array().unwrap();
         assert_eq!(threads.len(), 50);
+        let first_id = threads[0]["agentId"].as_str().unwrap();
+        let first_name = threads[0]["agentName"].as_str().unwrap();
+        assert_eq!(
+            threads[0]["link"],
+            format!("intent://local/ws-1/agent/{first_id}")
+        );
+        assert_eq!(
+            threads[0]["markdownLink"],
+            format!("[{first_name}](intent://local/ws-1/agent/{first_id})")
+        );
     }
 
     #[tokio::test]
