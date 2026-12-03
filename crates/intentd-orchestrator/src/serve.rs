@@ -18,7 +18,7 @@ use intent_services::{
     StartupResumeCandidates,
 };
 use intent_store::postgres::{
-    LeaseHeld, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLeaseKeeper,
+    LeaseHeld, OpenClaim, PgPool, PostgresOptions, SecretKeyring, TenantId, TenantLeaseKeeper,
     LEASE_FENCE_MARGIN, LEASE_TTL,
 };
 use intent_store::{OrchestratorOnly, Store, TenantState, TenantStateMove};
@@ -170,12 +170,22 @@ pub async fn serve_tenant_with(
         sweeps,
         keyring,
         orchestrator,
+        ClaimMode::Start,
     )
     .await?
     {
-        Serving::Served(served) => Ok(*served),
-        Serving::Held(held) => Err(held.into_error()),
+        Claimed::Served(served) => Ok(*served),
+        Claimed::Held(held) => Err(held.into_error()),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
     }
+}
+
+/// A start never refuses a tenant's state (it reopens it): an internal
+/// error if one did.
+fn not_open(tenant: &str, state: TenantState) -> Error {
+    Error::Internal(format!(
+        "tenant {tenant}: a start refused the {state} tenant"
+    ))
 }
 
 /// What [`try_serve_tenant`] found.
@@ -211,8 +221,52 @@ pub async fn try_serve_tenant(
         TenantSweepTiming::default(),
         keyring,
         orchestrator,
+        ClaimMode::Start,
     )
     .await
+    .and_then(|claimed| match claimed {
+        Claimed::Served(served) => Ok(Serving::Served(served)),
+        Claimed::Held(held) => Ok(Serving::Held(held)),
+        Claimed::NotOpen(state) => Err(not_open(tenant, state)),
+    })
+}
+
+/// How [`try_serve_tenant_with`] claims the tenant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimMode {
+    /// A start: claim and open the tenant
+    /// (`Store::try_open_postgres_owned`), reopening a closed one.
+    Start,
+    /// A replica's claim of a lease it saw free
+    /// (`Store::try_reclaim_postgres_owned`): claim only an open tenant,
+    /// never moving its state.
+    Reclaim,
+}
+
+/// What [`try_serve_tenant_with`] found: [`Serving`], plus a refused
+/// reclaim.
+enum Claimed {
+    Served(Box<ServedTenant>),
+    Held(LeaseHeld),
+    /// A reclaim found the tenant not open: nothing was claimed, written or
+    /// started.
+    NotOpen(TenantState),
+}
+
+/// Fire `fence` and give the lease back, when an open fails after the
+/// claim and before the tenant's work started: another instance can claim
+/// the tenant at once instead of after the TTL. `error`, for the caller.
+async fn give_back(
+    tenant: &str,
+    fence: &TenantFence,
+    lease: &TenantLeaseKeeper,
+    error: Error,
+) -> Error {
+    fence.fire(format!("the tenant did not open: {error}"));
+    if let Err(release) = lease.release().await {
+        tracing::warn!(tenant, %release, "could not release the tenant lease");
+    }
+    error
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -225,7 +279,8 @@ async fn try_serve_tenant_with(
     sweeps: TenantSweepTiming,
     keyring: Arc<SecretKeyring>,
     orchestrator: OrchestratorOnly,
-) -> Result<Serving> {
+    mode: ClaimMode,
+) -> Result<Claimed> {
     let id = TenantId::new(tenant)?;
     // The tenant's secret store blocks on the multi-thread runtime; refuse
     // any other before the lease is claimed, so nothing is set up.
@@ -243,32 +298,58 @@ async fn try_serve_tenant_with(
     // claim, so a failure claims nothing.
     install_receive_hooks(data_dir)
         .map_err(|e| Error::Internal(format!("tenant {tenant}: node git receive hooks: {e}")))?;
-    let (store, lease) = match Store::try_open_postgres_owned(
-        pool,
-        id,
-        PostgresOptions::default(),
-        instance,
-        timing.ttl,
-        orchestrator,
-    )
-    .await?
-    {
-        Ok(opened) => opened,
-        Err(held) => return Ok(Serving::Held(held)),
+    let (store, lease) = match mode {
+        ClaimMode::Start => match Store::try_open_postgres_owned(
+            pool,
+            id,
+            PostgresOptions::default(),
+            instance,
+            timing.ttl,
+            orchestrator,
+        )
+        .await?
+        {
+            Ok(opened) => opened,
+            Err(held) => return Ok(Claimed::Held(held)),
+        },
+        ClaimMode::Reclaim => match Store::try_reclaim_postgres_owned(
+            pool,
+            id,
+            PostgresOptions::default(),
+            instance,
+            timing.ttl,
+            orchestrator,
+        )
+        .await?
+        {
+            OpenClaim::Owned(store, lease) => (store, lease),
+            OpenClaim::Held(held) => return Ok(Claimed::Held(held)),
+            OpenClaim::NotOpen(state) => return Ok(Claimed::NotOpen(state)),
+        },
     };
     let epoch = lease.epoch;
     let lease = TenantLeaseKeeper::spawn_with_margin(store.clone(), lease, timing.margin);
     let fence = lease.fence();
     let dir = crate::tenant_dir(data_dir, tenant);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display())))?;
+    // Until the tenant's work starts, a failure gives the lease back.
+    macro_rules! or_give_back {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => return Err(give_back(tenant, &fence, &lease, error).await),
+            }
+        };
+    }
+    or_give_back!(std::fs::create_dir_all(&dir)
+        .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display()))));
     crate::process::probe_cow(dir.join("workspaces"));
     let bus = EventBus::new(store.clone());
     let reverse = Arc::new(PrimaryReverseRegistry::new());
-    let secrets = Arc::new(crate::secrets::TenantSecrets::new(&store, keyring)?);
-    let settings = Arc::new(SettingsRegistry::load_from_store(Arc::new(
-        crate::settings::TenantSettings::new(&store)?,
-    ))?);
+    let secrets = Arc::new(or_give_back!(crate::secrets::TenantSecrets::new(
+        &store, keyring
+    )));
+    let settings = Arc::new(or_give_back!(crate::settings::TenantSettings::new(&store)
+        .and_then(|settings| SettingsRegistry::load_from_store(Arc::new(settings)))));
     let services = tenant_services(
         store,
         bus.clone(),
@@ -279,9 +360,11 @@ async fn try_serve_tenant_with(
         None,
     );
     let settings_follower = follow_settings(&services, &fence);
-    let mut runner = intent_services::self_fence::tenant_self_fence(services.clone())
-        .ok_or_else(|| Error::Internal(format!("tenant {tenant}: the store has no fence")))?
-        .with_step_budget(timing.step_budget);
+    let mut runner = or_give_back!(intent_services::self_fence::tenant_self_fence(
+        services.clone()
+    )
+    .ok_or_else(|| Error::Internal(format!("tenant {tenant}: the store has no fence"))))
+    .with_step_budget(timing.step_budget);
     let admission = Unfenced(fence.clone());
     let recovered = match recover_tenant(&services, &bus, &dir, &fence).await {
         Ok(recovered) => recovered,
@@ -337,7 +420,7 @@ async fn try_serve_tenant_with(
         runtime.resume_interrupted(&services, candidates);
     }
     tracing::info!(tenant, instance, epoch, "serving the tenant");
-    Ok(Serving::Served(Box::new(ServedTenant {
+    Ok(Claimed::Served(Box::new(ServedTenant {
         tenant: tenant.to_owned(),
         dir,
         services,
@@ -789,7 +872,8 @@ pub async fn serve_replica_with(
 }
 
 /// The replica's lease watcher: every `poll`, read the tenant lease's live
-/// holder, then the tenant state, and publish each change, the state first.
+/// holder, then the tenant state, and publish each change, the state first;
+/// a holder read whose state read failed is not published.
 /// A clean stop of the owner closes the tenant before it releases the
 /// lease, so a holder of `None` is never published ahead of the `Closed`
 /// read with it ([`ServedReplica::lease_freed`] relies on that). A failed
@@ -805,8 +889,9 @@ async fn watch_lease(
     loop {
         tokio::time::sleep(poll).await;
         let read_holder = store.tenant_lease_holder().await;
-        match store.tenant_state().await {
-            Ok(now) => {
+        let read_state = store.tenant_state().await;
+        match &read_state {
+            &Ok(now) => {
                 state.send_if_modified(|was| {
                     if *was == now {
                         return false;
@@ -821,6 +906,9 @@ async fn watch_lease(
             }
         }
         match read_holder {
+            // Never a holder without the state read with it: a free lease
+            // with a stale `Open` would read as a crashed owner's.
+            Ok(_) if read_state.is_err() => {}
             Ok(now) => {
                 holder.send_if_modified(|was| {
                     if *was == now {
@@ -855,9 +943,15 @@ pub enum Reclaim {
     /// The open failed before this process claimed anything: keep serving
     /// as a replica and try again later.
     Retry(Error),
+    /// The tenant is not open: its owner closed it on purpose (a clean
+    /// stop) after the lease watcher's read. Nothing was claimed, written
+    /// or started, and the tenant stays as it is: stop the replica, as a
+    /// closed tenant does.
+    NotOpen(TenantState),
     /// The open failed after this process claimed the tenant. The claim's
-    /// fence fired, and the replica's request handle shares the claim, so
-    /// it can no longer write: stop the replica.
+    /// fence fired and the lease was given back (or, when the release
+    /// failed, lapses after its TTL). The replica's request handle shares
+    /// the fired claim, so it can no longer write: stop the replica.
     Failed(Error),
 }
 
@@ -869,6 +963,7 @@ impl Reclaim {
             Self::Owner(owner) => format!("claimed: serving {} as its owner", owner.tenant()),
             Self::Held(held) => format!("held by {} until {}", held.owner, held.expires_at),
             Self::Retry(error) => format!("not claimed: {error}"),
+            Self::NotOpen(state) => format!("not claimed: the tenant is {state}"),
             Self::Failed(error) => format!("claimed, then failed: {error}"),
         }
     }
@@ -931,22 +1026,23 @@ impl ServedReplica {
     /// while it is not closed: its owner crashed or lost the lease and left
     /// the tenant open, so this replica may claim it ([`Self::try_claim`]).
     /// A closed tenant (a clean stop of its owner) is never reported free:
-    /// [`Self::closed`] stops the replica instead. Pending once the lease
-    /// watcher stopped.
+    /// [`Self::closed`] stops the replica instead. Also resolves once the
+    /// lease watcher stopped (the replica stopped): the caller then finds
+    /// no replica to claim for.
     pub fn lease_freed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let mut holder = self.holder.clone();
         let state = self.state.clone();
         async move {
             loop {
                 if holder.wait_for(Option::is_none).await.is_err() {
-                    return std::future::pending().await;
+                    return;
                 }
                 // The watcher publishes the state before the holder.
                 if *state.borrow() != TenantState::Closed {
                     return;
                 }
                 if holder.changed().await.is_err() {
-                    return std::future::pending().await;
+                    return;
                 }
             }
         }
@@ -973,18 +1069,20 @@ impl ServedReplica {
             instance,
             "the tenant lease is free: claiming it"
         );
-        match try_serve_tenant(
+        match try_serve_tenant_with(
             pool,
             &self.tenant,
             data_dir,
             instance,
             timing,
+            TenantSweepTiming::default(),
             keyring,
             orchestrator,
+            ClaimMode::Reclaim,
         )
         .await
         {
-            Ok(Serving::Served(owner)) => {
+            Ok(Claimed::Served(owner)) => {
                 tracing::info!(
                     tenant = self.tenant,
                     instance,
@@ -992,13 +1090,21 @@ impl ServedReplica {
                 );
                 Reclaim::Owner(owner)
             }
-            Ok(Serving::Held(held)) => {
+            Ok(Claimed::Held(held)) => {
                 tracing::info!(
                     tenant = self.tenant,
                     owner = %held.owner,
                     "another instance claimed the tenant first: still a replica"
                 );
                 Reclaim::Held(held)
+            }
+            Ok(Claimed::NotOpen(state)) => {
+                tracing::warn!(
+                    tenant = self.tenant,
+                    %state,
+                    "the tenant is not open: the replica claims nothing and stops serving it"
+                );
+                Reclaim::NotOpen(state)
             }
             // The claim slot is the process's: set only by a claim.
             Err(error) if self.services.store().tenant_fence().is_some() => {

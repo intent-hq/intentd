@@ -474,14 +474,43 @@ async fn two_replicas_race_for_a_freed_lease_and_exactly_one_becomes_the_owner()
     assert!(b_child.try_wait().unwrap().is_none(), "b keeps running");
     assert!(c_child.try_wait().unwrap().is_none(), "c keeps running");
 
-    // The loser keeps serving beside the new owner until both stop cleanly.
-    sigterm(&b_child);
-    sigterm(&c_child);
-    assert_eq!(exit_code(&mut b_child).await, Some(0));
-    assert_eq!(exit_code(&mut c_child).await, Some(0));
-    for log in [&b_log, &c_log] {
-        let text = std::fs::read_to_string(log).unwrap();
-        assert!(!text.contains(" ERROR "), "{text}");
-    }
-    assert_eq!(leases_held_by(&pool, &tenant, loser).await, 0);
+    // The winner crashes: its lease lapses (no release, the tenant still
+    // open). The loser, still armed, claims it in turn.
+    let (win_child, lose_child) = if winner == b {
+        (&mut b_child, &mut c_child)
+    } else {
+        (&mut c_child, &mut b_child)
+    };
+    let killed = Command::new("kill")
+        .args(["-KILL", &win_child.id().to_string()])
+        .status()
+        .expect("send SIGKILL");
+    assert!(killed.success());
+    exit_code(win_child).await;
+    let lapsed = sqlx::query(
+        "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(&tenant)
+    .execute(&pool)
+    .await
+    .expect("lapse the winner's lease")
+    .rows_affected();
+    assert_eq!(lapsed, 1);
+    logged(
+        lose_log,
+        "the replica claimed the tenant: serving it as its owner",
+    )
+    .await;
+    assert_eq!(
+        tenant_holder(&pool, &tenant).await.as_deref(),
+        Some(loser.as_str())
+    );
+
+    sigterm(lose_child);
+    assert_eq!(exit_code(lose_child).await, Some(0));
+    let text = std::fs::read_to_string(lose_log).unwrap();
+    assert!(!text.contains(" ERROR "), "{text}");
+    // Its clean stop released the lease.
+    assert_eq!(tenant_holder(&pool, &tenant).await.as_deref(), Some(""));
 }

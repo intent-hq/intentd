@@ -275,16 +275,23 @@ async fn a_replica_claims_a_freed_lease_and_its_old_handle_then_compares_the_own
 }
 
 /// The lease watcher reports a released lease as free only while the
-/// tenant is open: a clean stop closes the tenant before it releases, and
-/// a closed tenant stops its replicas instead.
+/// tenant is open: a clean stop closes the tenant before it releases, the
+/// watcher publishes the state before the holder, and a closed tenant
+/// stops its replicas instead. A claim on it anyway (a close that landed
+/// after the watcher's read) claims nothing and leaves it closed: the
+/// reclaim checks the state under the writer lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_closed_tenant_is_never_reported_free() {
+async fn a_closed_tenant_is_never_reported_free_or_reopened() {
     let Some(pool) = pool().await else { return };
     let run = run_id();
     let tenant = format!("reclaim-closed-{run}");
+    let b = format!("orch-b-{run}");
     let (owner_store, lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
     let dir = tempfile::tempdir().unwrap();
-    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let served = replica(&pool, &tenant, dir.path(), &b).await;
+    // Watching from before the stop, so a holder published ahead of the
+    // close would resolve it.
+    let freed = tokio::spawn(served.lease_freed());
     for state in [
         intent_store::TenantState::Closing,
         intent_store::TenantState::Closed,
@@ -299,12 +306,116 @@ async fn a_closed_tenant_is_never_reported_free() {
         served.lease_holder().is_none()
     })
     .await;
+    // timing-guard: a few watcher polls, for a wrong report to arrive
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), served.lease_freed())
-            .await
-            .is_err(),
+        !freed.is_finished(),
         "a closed tenant's lease is not reported free"
     );
+
+    match served
+        .try_claim(
+            pool.clone(),
+            dir.path(),
+            &b,
+            lease_timing(),
+            keyring(),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+    {
+        Reclaim::NotOpen(state) => assert_eq!(state, intent_store::TenantState::Closed),
+        other => panic!("a closed tenant is not claimed: {}", other.describe()),
+    }
+    assert_eq!(leases_held_by(&pool, &tenant, &b).await, 0);
+    assert_eq!(
+        owner_store.tenant_state().await.unwrap(),
+        intent_store::TenantState::Closed,
+        "the claim did not reopen the tenant"
+    );
+    assert!(served.services().store().tenant_fence().is_none());
+    freed.abort();
+    served.shutdown().await;
+}
+
+/// A claim that fails before it claims anything (here, the database is
+/// unreachable) leaves the replica serving: it retries later. One that
+/// fails after the claim (here, the tenant's directory cannot be made)
+/// fires the claim's fence and gives the lease back at once, so another
+/// instance can claim the tenant; the replica's handle shares the fired
+/// claim and writes nothing more, so the replica must stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_claim_retries_and_a_failure_after_the_claim_gives_the_lease_back() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("reclaim-failed-{run}");
+    let (b, c) = (format!("orch-b-{run}"), format!("orch-c-{run}"));
+    let (owner_store, lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let (ws, _agent) = seed(&owner_store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &b).await;
+    let old = served.services().clone();
+    free(&owner_store, &lease).await;
+
+    // Before the claim: an unreachable database.
+    let unreachable = postgres::connect(&std::env::var("INTENT_STORE_TEST_PG_URL").unwrap(), 1)
+        .await
+        .expect("connect");
+    unreachable.close().await;
+    match served
+        .try_claim(
+            unreachable,
+            dir.path(),
+            &b,
+            lease_timing(),
+            keyring(),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+    {
+        Reclaim::Retry(_) => {}
+        other => panic!("a failure before the claim retries: {}", other.describe()),
+    }
+    assert_eq!(leases_held_by(&pool, &tenant, &b).await, 0);
+    assert!(old.store().tenant_fence().is_none());
+    result(&call(&old, "note.create", create_note(&ws, "after a retry")).await);
+
+    // After the claim: the tenant's directory is a file.
+    let blocked = tempfile::tempdir().unwrap();
+    let tenant_dir = intentd_orchestrator::tenant_dir(blocked.path(), &tenant);
+    std::fs::create_dir_all(tenant_dir.parent().unwrap()).unwrap();
+    std::fs::write(&tenant_dir, b"not a directory").unwrap();
+    match served
+        .try_claim(
+            pool.clone(),
+            blocked.path(),
+            &b,
+            lease_timing(),
+            keyring(),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+    {
+        Reclaim::Failed(_) => {}
+        other => panic!("a failure after the claim fails: {}", other.describe()),
+    }
+    assert!(
+        old.store()
+            .tenant_fence()
+            .is_some_and(|fence| fence.is_fenced()),
+        "the claim's fence fired"
+    );
+    assert_eq!(
+        Store::postgres_lease_expires_in(pool.clone(), TenantId::new(&tenant).unwrap())
+            .await
+            .unwrap(),
+        Some(Duration::ZERO),
+        "the lease was given back"
+    );
+    let refused = call(&old, "note.create", create_note(&ws, "after the failure")).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+    // Another instance claims at once, without waiting out a TTL.
+    let (_next, _next_lease) = claim_as(&pool, &tenant, &c, LONG_TTL).await;
     served.shutdown().await;
 }
 

@@ -231,6 +231,10 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     let (closed_tx, mut replica_closed) = tokio::sync::mpsc::unbounded_channel::<String>();
     // And a channel each one's free lease fires (`arm_reclaim`).
     let (freed_tx, mut replica_freed) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Each replica's failed claims in a row (`Reclaim::Retry`), for the
+    // backoff before its next try.
+    let mut claim_failures: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::new();
     // A live lease on a tenant (an instance that just crashed, or one still
     // running) is waited out, all tenants together within one claim wait.
     let waiting_until = tokio::time::Instant::now()
@@ -380,6 +384,9 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 let replica = replicas.swap_remove(at);
                 // The claim, then the owner's build, races the stop signal
                 // as a startup open does: on a signal it gets OPEN_GRACE.
+                // Like a startup open, it holds this loop until it ends:
+                // the other tenants' messages wait in their channels, and
+                // an overrun fence still exits at once (`on_stopped`).
                 let mut stopping = false;
                 let reclaim = {
                     let claiming = replica.try_claim(
@@ -402,6 +409,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 };
                 match reclaim {
                     Some(Reclaim::Owner(owner)) => {
+                        claim_failures.remove(&tenant);
                         // The replica's clients reconnect to the owner: its
                         // listeners go first, so the owner can bind.
                         #[cfg(unix)]
@@ -414,6 +422,9 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                         let mut owner = *owner;
                         watch(&mut owner, &stopped_tx);
                         served.push(owner);
+                        // A rebind that fails stops every tenant, as at
+                        // startup: a supervisor restarts the process, and
+                        // the claim it gave back goes to the next instance.
                         #[cfg(unix)]
                         if !stopping && tenant == DEFAULT_TENANT {
                             listeners = match listen_for_default_tenant(&served, &replicas, &data_dir).await {
@@ -425,7 +436,8 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                             };
                         }
                     }
-                    Some(Reclaim::Failed(_)) => {
+                    Some(Reclaim::Failed(_) | Reclaim::NotOpen(_)) => {
+                        claim_failures.remove(&tenant);
                         #[cfg(unix)]
                         if tenant == DEFAULT_TENANT {
                             if let Some(old) = listeners.take() {
@@ -434,8 +446,17 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                         }
                         stop_replica(replica).await;
                     }
-                    Some(Reclaim::Held(_) | Reclaim::Retry(_)) | None => {
-                        arm_reclaim(&replica, CLAIM_POLL, &freed_tx);
+                    Some(Reclaim::Retry(_)) => {
+                        let failures = claim_failures.entry(tenant.clone()).or_default();
+                        *failures = failures.saturating_add(1);
+                        arm_reclaim(&replica, claim_backoff(*failures), &freed_tx);
+                        replicas.push(replica);
+                    }
+                    // Lost the race: look again once the watcher has read
+                    // the winner.
+                    Some(Reclaim::Held(_)) | None => {
+                        claim_failures.remove(&tenant);
+                        arm_reclaim(&replica, 2 * CLAIM_POLL, &freed_tx);
                         replicas.push(replica);
                     }
                 }
@@ -469,6 +490,18 @@ fn arm_reclaim(
         let _ = tx.send(name);
     });
 }
+
+/// The wait before a replica tries to claim again after `failures` failed
+/// claims in a row (`Reclaim::Retry`): [`CLAIM_POLL`], doubling, at most
+/// [`MAX_CLAIM_BACKOFF`].
+fn claim_backoff(failures: u32) -> std::time::Duration {
+    CLAIM_POLL
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(MAX_CLAIM_BACKOFF)
+}
+
+/// The longest wait between a replica's failed claims.
+const MAX_CLAIM_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Stop `replica` within [`REPLICA_STOP_BUDGET`]: bounded, because the main
 /// loop must keep handling stop signals and the owned tenants' fence

@@ -369,12 +369,37 @@ fn no_lease_on_sqlite() -> Error {
 impl PgStore {
     /// See [`Store::claim_tenant`](crate::Store::claim_tenant).
     pub(crate) async fn claim_lease(&self, instance: &str, ttl: Duration) -> Result<TenantClaim> {
+        match self.claim_lease_when(instance, ttl, false).await? {
+            Ok(claim) => Ok(claim),
+            Err(state) => Err(Error::Internal(format!(
+                "tenant {}: a claim refused the {state} tenant without being asked to",
+                self.tenant()
+            ))),
+        }
+    }
+
+    /// [`Self::claim_lease`]; with `only_open`, a tenant that is not
+    /// [`TenantState::Open`] under the writer lock is refused as
+    /// `Err(state)`, and nothing is claimed or written.
+    async fn claim_lease_when(
+        &self,
+        instance: &str,
+        ttl: Duration,
+        only_open: bool,
+    ) -> Result<std::result::Result<TenantClaim, TenantState>> {
         check_instance(instance)?;
         let ttl_ms = ttl_millis(ttl)?;
         let lease = Lease::new(TENANT_SCOPE, "", ttl, Instant::now());
         // The writer lock without the fence check: a claim is how the fence
         // moves. It orders this claim against every writer and claimant.
         let mut tx: WriteTx = self.begin_write_as(Fence::Skip).await?;
+        // Read under the same lock as the claim: a close that commits
+        // before it is seen here, and one after it meets the claim.
+        if only_open && tx.writer().state != TenantState::Open {
+            let state = tx.writer().state;
+            tx.rollback().await.map_err(db)?;
+            return Ok(Err(state));
+        }
         let taken: Option<(i64, i64)> = sqlx::query_as(TENANT_ACQUIRE_SQL)
             .bind(self.tenant())
             .bind(instance)
@@ -390,10 +415,10 @@ impl PgStore {
                 .await
                 .map_err(db)?;
             tx.rollback().await.map_err(db)?;
-            return Ok(TenantClaim::AlreadyOwned {
+            return Ok(Ok(TenantClaim::AlreadyOwned {
                 owner: owner.unwrap_or_default(),
                 expires_at: timestamp(expires_ms)?,
-            });
+            }));
         };
         // Record the claim before the writer slot is released: a writer of
         // this process queued behind the claim must see it, not compare the
@@ -406,12 +431,12 @@ impl PgStore {
             fence: TenantFence::guarding_writes(self.writer_slot.permit.clone()),
         });
         drop(slot);
-        Ok(TenantClaim::TenantOwned(TenantLease {
+        Ok(Ok(TenantClaim::TenantOwned(TenantLease {
             instance: instance.to_owned(),
             epoch,
             expires_at: timestamp(expires_ms)?,
             lease: lease.acquired(u64::try_from(epoch).unwrap_or_default()),
-        }))
+        })))
     }
 
     /// See [`Store::move_tenant_state`](crate::Store::move_tenant_state).
@@ -801,30 +826,103 @@ impl crate::Store {
         instance: &str,
         ttl: Duration,
     ) -> Result<OwnedOpen> {
+        match Self::open_claimed_keyed(pool, tenant, options, key, instance, ttl, false).await? {
+            OpenClaim::Owned(store, lease) => Ok(Ok((store, lease))),
+            OpenClaim::Held(held) => Ok(Err(held)),
+            OpenClaim::NotOpen(state) => Err(Error::Internal(format!(
+                "a startup open refused the {state} tenant without being asked to"
+            ))),
+        }
+    }
+
+    /// A replica's claim of a tenant whose lease it saw free: as
+    /// [`Self::try_open_postgres_owned`], except that it claims only a
+    /// tenant that is [`TenantState::Open`], read under the writer lock in
+    /// the claim's own transaction, and never moves the tenant's state. A
+    /// closed (or closing) tenant was stopped on purpose; a replica must not
+    /// reopen it. Its [`OpenClaim::NotOpen`] claimed and wrote nothing.
+    ///
+    /// # Errors
+    /// As [`Self::try_open_postgres_owned`].
+    pub async fn try_reclaim_postgres_owned(
+        pool: PgPool,
+        tenant: TenantId,
+        options: PostgresOptions,
+        instance: &str,
+        ttl: Duration,
+        _orchestrator: crate::OrchestratorOnly,
+    ) -> Result<OpenClaim> {
+        let key = super::tenant_registry::tenant_key(&pool, &tenant);
+        Self::open_claimed_keyed(pool, tenant, options, key, instance, ttl, true).await
+    }
+
+    async fn open_claimed_keyed(
+        pool: PgPool,
+        tenant: TenantId,
+        options: PostgresOptions,
+        key: String,
+        instance: &str,
+        ttl: Duration,
+        reclaim: bool,
+    ) -> Result<OpenClaim> {
         let store = PgStore::for_key(pool, tenant, options, key, super::WriteRole::Owner);
         super::check_schema(&store.pool).await?;
-        let lease = match store.claim_lease(instance, ttl).await? {
-            TenantClaim::TenantOwned(lease) => lease,
-            TenantClaim::AlreadyOwned { owner, expires_at } => {
-                return Ok(Err(LeaseHeld {
+        let lease = match store.claim_lease_when(instance, ttl, reclaim).await? {
+            Ok(TenantClaim::TenantOwned(lease)) => lease,
+            Ok(TenantClaim::AlreadyOwned { owner, expires_at }) => {
+                return Ok(OpenClaim::Held(LeaseHeld {
                     tenant: store.tenant().to_owned(),
                     owner,
                     expires_at,
                 }));
             }
+            Err(state) => return Ok(OpenClaim::NotOpen(state)),
         };
-        // Starting the tenant opens it: a stop that closed it (or crashed
-        // while closing it) left it refusing every write.
-        store.move_state(TenantState::Open).await?;
-        store.provision().await?;
-        store.allocate_queue_order_tag_once().await?;
-        Ok(Ok((
+        // Claimed: a failure from here on gives the lease back, so another
+        // instance claims the tenant at once instead of after the TTL.
+        if let Err(error) = store.open_claimed(reclaim).await {
+            if let Some(fence) = store.claim.fence() {
+                fence.fire(format!("the tenant's open failed after its claim: {error}"));
+            }
+            if let Err(release) = store.release_lease(lease.epoch).await {
+                tracing::warn!(tenant = store.tenant(), %release, "could not release the tenant lease");
+            }
+            return Err(error);
+        }
+        Ok(OpenClaim::Owned(
             Self {
                 backend: crate::Backend::Postgres(Box::new(store)),
             },
             lease,
-        )))
+        ))
     }
+}
+
+impl PgStore {
+    /// The startup open's writes once the tenant is claimed. A startup
+    /// opens the tenant (`TenantState::Open`): a stop that closed it (or
+    /// crashed while closing it) left it refusing every write. A reclaim
+    /// (`reclaim`) claimed an open tenant and leaves its state alone.
+    async fn open_claimed(&self, reclaim: bool) -> Result<()> {
+        if !reclaim {
+            self.move_state(TenantState::Open).await?;
+        }
+        self.provision().await?;
+        self.allocate_queue_order_tag_once().await?;
+        Ok(())
+    }
+}
+
+/// What [`Store::try_reclaim_postgres_owned`](crate::Store::try_reclaim_postgres_owned)
+/// found.
+pub enum OpenClaim {
+    /// Claimed and opened.
+    Owned(crate::Store, TenantLease),
+    /// Another instance holds a live lease: nothing was claimed or written.
+    Held(LeaseHeld),
+    /// The tenant is not open (closed or closing): nothing was claimed or
+    /// written.
+    NotOpen(TenantState),
 }
 
 /// Renews the tenant lease for a [`LeaseKeeper`]: through the claim
