@@ -736,7 +736,10 @@ mod tests {
             "{mapped:?}"
         );
         let mapped = map_voice_err(intent_voice::Error::InvalidAudio("needs WAV".into()));
-        assert!(matches!(&mapped, Error::InvalidParams(m) if m == "needs WAV"), "{mapped:?}");
+        assert!(
+            matches!(&mapped, Error::InvalidParams(m) if m == "needs WAV"),
+            "{mapped:?}"
+        );
     }
 
     #[test]
@@ -745,7 +748,10 @@ mod tests {
         let models = intent_voice::whisper::WhisperModels::new(dir.path());
         assert_eq!(whisper_spec(&models, "base.en").unwrap().id, "base.en");
         let err = whisper_spec(&models, "medium").unwrap_err();
-        assert!(matches!(&err, Error::InvalidParams(m) if m.contains("large-v3-turbo-q5_0")), "{err:?}");
+        assert!(
+            matches!(&err, Error::InvalidParams(m) if m.contains("large-v3-turbo-q5_0")),
+            "{err:?}"
+        );
         // A stored id outside the catalog and an undownloaded model both
         // surface as the structured model-missing error.
         for id in ["medium", "base"] {
@@ -753,7 +759,10 @@ mod tests {
                 panic!("{id} must not build an engine");
             };
             if intent_voice::whisper::BUILT {
-                assert!(matches!(&err, Error::VoiceModelMissing { detail } if detail.contains(id)), "{err:?}");
+                assert!(
+                    matches!(&err, Error::VoiceModelMissing { detail } if detail.contains(id)),
+                    "{err:?}"
+                );
             }
         }
     }

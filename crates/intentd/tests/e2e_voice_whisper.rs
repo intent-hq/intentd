@@ -103,7 +103,10 @@ async fn local_whisper_models_and_transcribe_over_the_wire() {
         json!({ "clientId": "whisper-e2e", "name": "E2E", "capabilities": {} }),
     )
     .await;
-    assert_eq!(hello["result"]["server"]["capabilities"]["localWhisper"], 1, "{hello}");
+    assert_eq!(
+        hello["result"]["server"]["capabilities"]["localWhisper"], 1,
+        "{hello}"
+    );
 
     let list = uds_rpc(&socket, 2, "voice.whisperModels.list", json!({})).await;
     assert_eq!(list["result"]["selected"], "base", "{list}");
@@ -130,7 +133,10 @@ async fn local_whisper_models_and_transcribe_over_the_wire() {
     // Selected model not downloaded → structured model-missing error.
     let reply = transcribe(&socket, 5, &silence_wav(), "audio/wav").await;
     assert_eq!(reply["error"]["code"], -32603, "{reply}");
-    assert_eq!(reply["error"]["data"]["code"], "voice-whisper-model-missing", "{reply}");
+    assert_eq!(
+        reply["error"]["data"]["code"], "voice-whisper-model-missing",
+        "{reply}"
+    );
 
     // A file of the catalog size counts as downloaded.
     std::fs::create_dir_all(&models_dir).unwrap();
@@ -149,7 +155,13 @@ async fn local_whisper_models_and_transcribe_over_the_wire() {
     assert_eq!(list["result"]["selected"], "tiny", "{list}");
     assert_eq!(row(&list, "tiny")["state"], "ready", "{list}");
     assert_eq!(row(&list, "tiny")["downloadedBytes"], TINY_SIZE);
-    let reply = uds_rpc(&socket, 8, "voice.whisperModels.download", json!({ "model": "tiny" })).await;
+    let reply = uds_rpc(
+        &socket,
+        8,
+        "voice.whisperModels.download",
+        json!({ "model": "tiny" }),
+    )
+    .await;
     assert_eq!(reply["result"]["state"], "ready", "{reply}");
 
     // Local Whisper reads WAV only.
@@ -161,9 +173,18 @@ async fn local_whisper_models_and_transcribe_over_the_wire() {
     let reply = transcribe(&socket, 10, &silence_wav(), "audio/wav").await;
     assert_eq!(reply["error"]["code"], -32603, "{reply}");
     assert!(reply["error"]["data"].is_string(), "{reply}");
-    assert!(reply.to_string().contains("cannot load Whisper model"), "{reply}");
+    assert!(
+        reply.to_string().contains("cannot load Whisper model"),
+        "{reply}"
+    );
 
-    let reply = uds_rpc(&socket, 11, "voice.whisperModels.delete", json!({ "model": "tiny" })).await;
+    let reply = uds_rpc(
+        &socket,
+        11,
+        "voice.whisperModels.delete",
+        json!({ "model": "tiny" }),
+    )
+    .await;
     assert_eq!(reply["result"]["deleted"], true, "{reply}");
     assert!(!models_dir.join(TINY_FILE).exists());
     let list = uds_rpc(&socket, 12, "voice.whisperModels.list", json!({})).await;

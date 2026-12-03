@@ -95,7 +95,12 @@ mod tests {
         assert!(spec("medium").is_none());
         for m in MODELS {
             assert_eq!(m.sha256.len(), 64, "{}", m.id);
-            assert_eq!(m.english_only, m.id.split('.').nth(1) == Some("en"), "{}", m.id);
+            assert_eq!(
+                m.english_only,
+                m.id.split('.').nth(1) == Some("en"),
+                "{}",
+                m.id
+            );
         }
     }
 }

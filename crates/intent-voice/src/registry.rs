@@ -162,7 +162,10 @@ mod tests {
             Some(VoiceProvider::ElevenLabs)
         );
         assert_eq!(VoiceProvider::parse("openai"), Some(VoiceProvider::OpenAi));
-        assert_eq!(VoiceProvider::parse("whisper"), Some(VoiceProvider::Whisper));
+        assert_eq!(
+            VoiceProvider::parse("whisper"),
+            Some(VoiceProvider::Whisper)
+        );
         assert_eq!(VoiceProvider::Whisper.as_str(), "whisper");
         assert_eq!(VoiceProvider::parse("local"), None);
         assert_eq!(VoiceProvider::default(), VoiceProvider::ElevenLabs);

@@ -77,7 +77,13 @@ impl VoiceEngine for WhisperEngine {
         let path = self.path.clone();
         let text = tokio::task::spawn_blocking(move || {
             let mut guard = guard;
-            run(&mut guard, &path, &samples, language.as_deref(), prompt.as_deref())
+            run(
+                &mut guard,
+                &path,
+                &samples,
+                language.as_deref(),
+                prompt.as_deref(),
+            )
         })
         .await
         .map_err(|e| Error::Local(format!("whisper task failed: {e}")))??;
@@ -110,8 +116,9 @@ fn run(
             let path_str = path
                 .to_str()
                 .ok_or_else(|| Error::Local("model path is not UTF-8".to_string()))?;
-            let ctx = WhisperContext::new_with_params(path_str, WhisperContextParameters::default())
-                .map_err(|e| Error::Local(format!("cannot load Whisper model: {e}")))?;
+            let ctx =
+                WhisperContext::new_with_params(path_str, WhisperContextParameters::default())
+                    .map_err(|e| Error::Local(format!("cannot load Whisper model: {e}")))?;
             let ctx = Arc::new(ctx);
             *loaded = Some(Loaded {
                 path: path.to_path_buf(),
@@ -144,7 +151,12 @@ fn run(
         .map_err(|e| Error::Local(format!("Whisper inference failed: {e}")))?;
     let segments: Vec<String> = state
         .as_iter()
-        .filter_map(|segment| segment.to_str_lossy().ok().map(std::borrow::Cow::into_owned))
+        .filter_map(|segment| {
+            segment
+                .to_str_lossy()
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+        })
         .collect();
     Ok(clean_transcript(&segments))
 }
@@ -168,7 +180,9 @@ fn clean_transcript(segments: &[String]) -> String {
 
 fn is_marker(segment: &str) -> bool {
     let bracketed = |open: char, close: char| {
-        segment.starts_with(open) && segment.ends_with(close) && !segment[1..segment.len() - 1].contains([open, close])
+        segment.starts_with(open)
+            && segment.ends_with(close)
+            && !segment[1..segment.len() - 1].contains([open, close])
     };
     bracketed('[', ']') || bracketed('(', ')')
 }
@@ -182,10 +196,17 @@ mod tests {
         let segs = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         assert_eq!(clean_transcript(&segs(&[" [BLANK_AUDIO]"])), "");
         assert_eq!(
-            clean_transcript(&segs(&[" Bump the submodule.", " (silence) ", " Then rerun CI."])),
+            clean_transcript(&segs(&[
+                " Bump the submodule.",
+                " (silence) ",
+                " Then rerun CI."
+            ])),
             "Bump the submodule. Then rerun CI."
         );
-        assert_eq!(clean_transcript(&segs(&[" Use foo(bar) here."])), "Use foo(bar) here.");
+        assert_eq!(
+            clean_transcript(&segs(&[" Use foo(bar) here."])),
+            "Use foo(bar) here."
+        );
     }
 
     #[test]
