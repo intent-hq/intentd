@@ -77,10 +77,10 @@ impl NoteWriteLanes {
     ///
     /// Inside one process the lane also makes a write with no expected
     /// version conflict-free. Across processes it does not: such a write can
-    /// get a `Conflict`, and the metadata writers that send no expected
+    /// get a `Conflict`, so the metadata writers that send no expected
     /// version (task status, task relations and assignees, note metadata)
-    /// do not retry. Stage C runs every request in the owner, so it cannot
-    /// happen yet; stage D needs those writers to re-read and retry.
+    /// re-read the note and retry (`retry_metadata_conflict` in
+    /// intent-services).
     pub(crate) async fn lock(self: &Arc<Self>, key: NoteKey) -> NoteWriteLock {
         let mutex = {
             let mut lanes = self

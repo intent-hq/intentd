@@ -290,7 +290,7 @@ mod request_role_inventory {
     const TENANT_STATE: &[(&str, Kind)] = &[
         (
             "note_write_lanes",
-            CrossProcess("queues this process's writers of one note; every write under the lock is the note rev CAS (exec_update_note), so another process's writer gets Conflict, never a lost update (stage D: unversioned metadata writers must then retry; see NoteWriteLanes::lock)"),
+            CrossProcess("queues this process's writers of one note; every write under the lock is the note rev CAS (exec_update_note), so another process's writer gets Conflict, never a lost update (unversioned metadata writers re-read and retry; see NoteWriteLanes::lock)"),
         ),
         (
             "task_event_baselines",
