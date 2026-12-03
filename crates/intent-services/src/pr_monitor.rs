@@ -452,6 +452,12 @@ pub(crate) fn select_due_pr_monitors(
 /// level network timeouts already bound — so it is deliberately not wrapped
 /// in this timeout.
 pub(crate) const PR_MONITOR_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on one sweep's informational open-PR files listing (the PR read
+/// itself keeps [`PR_MONITOR_FETCH_TIMEOUT`]).
+const OVERLAP_LISTING_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One sweep's open-PR files listing per repository (`None`: unreadable).
+type OverlapListings = HashMap<RepoRef, Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>>;
 
 /// Max-latency bound on the debounce hold, in debounce windows: a PR that
 /// never goes quiet (a long CI matrix flipping one check at a time, an active
@@ -669,6 +675,13 @@ pub(crate) struct PrMonitorSnapshot {
     /// as `has_conflicts_last_known`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_blocked_reason_last_known: Option<String>,
+    /// Every other open PR into the same base that edits this PR's files
+    /// ([`crate::pr_overlap`]), carried while the listing is unreadable.
+    /// The diff reports PRs that newly appear here. Absent until first
+    /// known (snapshots persisted before the field existed included).
+    /// Internal persisted evidence only; `ws.pr.snapshot` reads its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlapping_prs: Option<Vec<crate::pr_overlap::OverlapMark>>,
 }
 
 /// `baseline` (a serialized snapshot) with the last known values of `m`'s
@@ -829,6 +842,8 @@ pub struct SharedPrSnapshot {
     pub(crate) head_sha: Option<String>,
     /// The PR's head branch; materialized into [`PrMonitorSnapshot::head_ref`].
     pub(crate) head_ref: Option<String>,
+    /// The PR's base branch, which the overlapping-PR read compares against.
+    pub(crate) base_ref: Option<String>,
     /// The forge's `updatedAt` for the PR (`None` when the forge reported
     /// none); materialized into [`PrMonitorSnapshot::pr_updated_at`].
     pub(crate) pr_updated_at: Option<String>,
@@ -1015,6 +1030,7 @@ impl SharedPrSnapshot {
             merge_state_status_last_known: None,
             has_conflicts_last_known: false,
             merge_blocked_reason_last_known: None,
+            overlapping_prs: previous.and_then(|p| p.overlapping_prs.clone()),
         };
         // An unknown read keeps the last known value for the diff.
         snapshot.carry_last_known(previous);
@@ -1419,6 +1435,7 @@ async fn shared_snapshot_from_observation(
         url: observation.pr.url.clone(),
         head_sha: observation.pr.head_sha.clone(),
         head_ref: pr_head_ref(&observation.pr),
+        base_ref: Some(observation.pr.target_branch.clone()),
         pr_updated_at: forge_updated_at(&observation.pr),
         conversation_count: Some(observation.conversation_count),
         review_comment_count: read.review_comment_count,
@@ -1724,6 +1741,7 @@ async fn finish_shared_snapshot(
         url: pr.url.clone(),
         head_sha: pr.head_sha.clone(),
         head_ref: pr_head_ref(&pr),
+        base_ref: Some(pr.target_branch.clone()),
         pr_updated_at: forge_updated_at(&pr),
         conversation_count,
         review_comment_count: read.review_comment_count,
@@ -2368,6 +2386,10 @@ fn backfill_upgraded_anchor(
     fresh: &PrMonitorSnapshot,
     last_observed: Option<&PrMonitorSnapshot>,
 ) {
+    // Overlaps first known now are history, not news.
+    if s.overlapping_prs.is_none() {
+        s.overlapping_prs.clone_from(&fresh.overlapping_prs);
+    }
     // Freeze old combined evidence before adopting any fresh signals.
     // Both persisted anchors must retain their own original subset.
     if s.status_checks.is_none() {
@@ -3298,17 +3320,29 @@ impl Services {
         if self.sweeps_rate_limited() && self.maybe_lift_rate_limit_pause(sc).await.is_none() {
             return Ok(None);
         }
-        match self
-            .read_pr(repo_ref, pr_number, PrReadPolicy::REFRESH)
-            .await
-        {
+        // The baseline knows the current overlaps, so the first poll reports
+        // only PRs that start overlapping after registration.
+        let (read, listing) = tokio::join!(
+            self.read_pr(repo_ref, pr_number, PrReadPolicy::REFRESH),
+            crate::pr_overlap::listing(sc.as_ref(), repo_ref)
+        );
+        match read {
             Ok(entry) => {
                 // Seeds the feed baseline for a new PR; on a PR other monitors
                 // already watch, only the sweep may advance it (it polls every
                 // sibling), so this read is an observation.
                 self.seed_or_observe_pr_record(repo_ref, &entry.pr);
                 self.project_monitor_queue(repo_ref, &entry).await;
-                Ok(Some(entry.snapshot.materialize(None)))
+                let mut baseline = entry.snapshot.materialize(None);
+                if !matches!(baseline.requirements.state.as_str(), "merged" | "closed") {
+                    baseline.overlapping_prs = listing
+                        .as_deref()
+                        .and_then(|l| {
+                            crate::pr_overlap::compute(l, pr_number, &entry.pr.target_branch)
+                        })
+                        .map(|o| o.marks);
+                }
+                Ok(Some(baseline))
             }
             Err(Error::RateLimited(detail)) => {
                 self.pause_sweeps_for_rate_limit(sc, &detail).await;
@@ -4027,7 +4061,19 @@ impl Services {
         };
         // The poll itself can deliver the wake (the terminal final wake, or
         // a debounce window that had already elapsed).
-        if self.poll_one_pr_monitor(&monitor, &shared).await? {
+        let overlaps = self
+            .read_monitor_overlaps(
+                sc.as_ref(),
+                &repo_ref,
+                monitor.pr_number.cast_unsigned(),
+                &shared,
+                &mut OverlapListings::new(),
+            )
+            .await;
+        if self
+            .poll_one_pr_monitor(&monitor, &shared, overlaps.as_ref())
+            .await?
+        {
             return Ok(true);
         }
         // Otherwise flush the recomputed pending set (if any) immediately.
@@ -4346,6 +4392,7 @@ impl Services {
         };
         let mut shared: HashMap<PrKey, std::result::Result<SharedPrSnapshot, String>> =
             HashMap::new();
+        let mut listings = OverlapListings::new();
         let mut rate_limited = false;
         for monitor in monitors {
             let key = pr_key(&monitor);
@@ -4430,7 +4477,19 @@ impl Services {
                 };
                 match fetched {
                     Ok(snapshot) => {
-                        if let Err(e) = self.poll_one_pr_monitor(&monitor, &snapshot).await {
+                        let overlaps = self
+                            .read_monitor_overlaps(
+                                sc.as_ref(),
+                                &monitor.repo(),
+                                monitor.pr_number.cast_unsigned(),
+                                &snapshot,
+                                &mut listings,
+                            )
+                            .await;
+                        if let Err(e) = self
+                            .poll_one_pr_monitor(&monitor, &snapshot, overlaps.as_ref())
+                            .await
+                        {
                             tracing::warn!(
                                 monitor = %monitor.monitor_id.0,
                                 error = %e,
@@ -4602,6 +4661,40 @@ impl Services {
         )
     }
 
+    /// The open PRs overlapping a monitored PR. Each repository's listing
+    /// is read at most once per sweep (`listings`), on top of the shared
+    /// cache ([`intent_sourcecontrol::open_pr_files_cache`]), so a failing or
+    /// hanging listing costs one bounded attempt per sweep, not one per
+    /// monitor. `None` — unknown, so the monitor keeps its last known set —
+    /// for a PR that is no longer open, while the rate-limit pause is
+    /// closed, or on any failure.
+    async fn read_monitor_overlaps(
+        &self,
+        sc: &dyn SourceControl,
+        repo: &RepoRef,
+        number: u64,
+        shared: &SharedPrSnapshot,
+        listings: &mut OverlapListings,
+    ) -> Option<crate::pr_overlap::Overlaps> {
+        if matches!(shared.requirements.state.as_str(), "merged" | "closed")
+            || self.sweeps_rate_limited()
+        {
+            return None;
+        }
+        let base = shared.base_ref.as_deref()?;
+        if !listings.contains_key(repo) {
+            let listing = tokio::time::timeout(
+                OVERLAP_LISTING_TIMEOUT,
+                crate::pr_overlap::listing(sc, repo),
+            )
+            .await
+            .ok()
+            .flatten();
+            listings.insert(repo.clone(), listing);
+        }
+        crate::pr_overlap::compute(listings.get(repo)?.as_deref()?, number, base)
+    }
+
     /// Poll one monitor against the sweep's shared snapshot: RECOMPUTE the
     /// coalesced pending set against the persisted emit baseline, and either
     /// terminalize (PR merged/closed → immediate final wake) or evaluate the
@@ -4611,6 +4704,7 @@ impl Services {
         &self,
         monitor: &PrMonitor,
         shared: &SharedPrSnapshot,
+        overlaps: Option<&crate::pr_overlap::Overlaps>,
     ) -> Result<bool> {
         let mut previous: Option<PrMonitorSnapshot> = monitor
             .last_snapshot
@@ -4619,6 +4713,13 @@ impl Services {
         let now = now_iso();
         let mut fresh = shared.materialize(previous.as_ref());
         fresh.observed_at = Some(now.clone());
+        // An unreadable listing keeps the materialized last known set.
+        if let Some(overlaps) = overlaps {
+            fresh.overlapping_prs = Some(crate::pr_overlap::carry(
+                fresh.overlapping_prs.as_deref(),
+                overlaps,
+            ));
+        }
         // Older monitors may already have silently learned a passing name in
         // the last poll only. Recover that evidence before learning this poll's
         // values, which may have changed again in the meantime.
@@ -5885,6 +5986,7 @@ mod tests {
     mod implicit_repository;
     mod merge_queue_position;
     mod observation_feed_regression;
+    mod overlapping_prs;
     mod qualified_isolation;
     mod qualified_recovery;
     mod queued_wake_coalescing;
@@ -6004,6 +6106,10 @@ mod tests {
         /// The host's merge-queue entry (position, estimate) on the probe
         /// signals; `None` while not queued or not reported.
         merge_queue_entry: Option<intent_sourcecontrol::MergeQueueEntry>,
+        /// The repository's open-PR files listing (`None`: a host without one).
+        open_prs: Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>,
+        /// The open-PR files listing fails.
+        fail_open_prs: bool,
         /// Stands in for the forge's `updatedAt`: bumped by every
         /// [`StubForge::edit`] (as GitHub bumps it on reviews, comments,
         /// threads and pushes), left alone by [`StubForge::edit_quiet`] (as
@@ -6087,6 +6193,8 @@ mod tests {
                 folded: None,
                 in_merge_queue: None,
                 merge_queue_entry: None,
+                open_prs: None,
+                fail_open_prs: false,
             }
         }
     }
@@ -6447,6 +6555,20 @@ mod tests {
         ) -> intent_sourcecontrol::Result<BranchRules> {
             self.count_sub_fetch("branch_rules");
             Ok(stub_branch_rules())
+        }
+        async fn open_pr_files(
+            &self,
+            _: &RepoRef,
+        ) -> intent_sourcecontrol::Result<Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>>
+        {
+            self.count_sub_fetch("open_pr_files");
+            let s = self.state.lock().unwrap();
+            if s.fail_open_prs {
+                return Err(intent_sourcecontrol::Error::Api(
+                    "open PR listing down".into(),
+                ));
+            }
+            Ok(s.open_prs.clone())
         }
         async fn pr_observation(
             &self,
@@ -6919,6 +7041,7 @@ mod tests {
             merge_state_status_last_known: None,
             has_conflicts_last_known: false,
             merge_blocked_reason_last_known: None,
+            overlapping_prs: None,
         };
         f(&mut s);
         s
@@ -7534,6 +7657,7 @@ mod tests {
             url: s.url.clone(),
             head_sha: s.head_sha.clone(),
             head_ref: s.head_ref.clone(),
+            base_ref: Some("main".into()),
             pr_updated_at: s.pr_updated_at.clone(),
             conversation_count: Some(s.conversation_count),
             review_comment_count: s.review_comment_count,
@@ -9785,6 +9909,15 @@ mod tests {
             .into(),
             head_sha: Some(head.into()),
             head_ref: Some(pick(b, "feat", "feat-rebased").into()),
+            overlapping_prs: Some(
+                std::iter::once(7)
+                    .chain(b.then_some(8))
+                    .map(|number| crate::pr_overlap::OverlapMark {
+                        number,
+                        shared_files: 1,
+                    })
+                    .collect(),
+            ),
             conversation_count: pick(b, 1, 3),
             review_comment_count: pick(b, 2, 5),
             requirements: MergeRequirements {
@@ -14815,7 +14948,7 @@ mod tests {
 
         // The in-flight write-back lands against the pre-stamp image — and
         // keeps the annotation, since the gate is still closed.
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = svc
@@ -14912,7 +15045,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -14949,7 +15082,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
@@ -15859,7 +15992,7 @@ mod tests {
             svc.sweeps_rate_limited(),
             "the capture reads the gate closed"
         );
-        svc.poll_one_pr_monitor(&in_flight, &shared)
+        svc.poll_one_pr_monitor(&in_flight, &shared, None)
             .await
             .expect("the guarded write-back lands");
         let landed = read(&svc).await;
