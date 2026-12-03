@@ -25,7 +25,8 @@
 # `test_timeout` (one wait, at most STEP_CEILING) and `TestBudget` (a
 # whole-test deadline, TEST_BUDGET); `uncapped_test_timeout` is the marked
 # opt-out for values that are not waits and raised-kill tests
-# (shared_budget_lint). NEXTEST_KILL there
+# (shared_budget_lint). Exception: postgres_backend's override below kills at
+# 120s = STEP_CEILING, so a capped wait there can still race its kill. NEXTEST_KILL there
 # must equal period × terminate-after below, and an override that kills sooner
 # must name exact non-intentd binaries (ceilings_match_the_nextest_kill). Split
 # a test into independent arms when its steps cannot fit.

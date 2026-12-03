@@ -372,8 +372,7 @@ async fn a_writer_waiting_for_a_connection_is_busy_within_its_budget() {
     let pool = postgres::connect_with(
         &url,
         PoolSettings {
-            // uncapped-budget: allow — a pool acquire timeout that must outlast the writer budget under test
-            acquire_timeout: uncapped_test_timeout(Duration::from_secs(600)),
+            acquire_timeout: test_timeout(Duration::from_secs(600)),
             ..PoolSettings::new(1)
         },
     )
@@ -422,8 +421,7 @@ async fn connect_gives_up_after_its_connect_timeout() {
         &url,
         PoolSettings {
             connect_timeout: Duration::from_millis(200),
-            // uncapped-budget: allow — a pool acquire timeout that must outlast the writer budget under test
-            acquire_timeout: uncapped_test_timeout(Duration::from_secs(600)),
+            acquire_timeout: test_timeout(Duration::from_secs(600)),
             ..PoolSettings::new(1)
         },
     );

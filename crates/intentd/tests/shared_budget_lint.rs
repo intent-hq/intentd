@@ -10,8 +10,9 @@
 //!
 //! This lint keeps the uncapped stretch rare and explained. Across every
 //! `.rs` file under `crates/`, each use of `uncapped_test_timeout`,
-//! `scale_test_timeout`, `test_timeout_multiplier` or
-//! `intentd_test_support::timeout_multiplier` (imports aside) needs a
+//! `scale_test_timeout`, `test_timeout_multiplier`,
+//! `intentd_test_support::timeout_multiplier` (also under a renamed import)
+//! or a `std::env::var` read of the multiplier setting needs a
 //! standalone `// uncapped-budget: allow — <reason>` comment above it: on the
 //! line above, or above the first line of its expression (comment and blank
 //! lines in between are fine; a line ending in `;`, `{`, `}` or `,` ends the
@@ -20,13 +21,12 @@
 //! override that raises the kill).
 //!
 //! The shared helpers in `tests/common` and the suites listed below promise
-//! capped waits outright: there, `mul_f64` / `mul_f32`,
-//! `TIMEOUT_MULTIPLIER_ENV` and `std::env::var("INTENTD_TEST_TIMEOUT_MULTIPLIER")`
-//! fail too, with no marker (forwarding the variable to a child with
-//! `var_os` is fine).
+//! capped waits outright: there, all of the above fail even with a marker,
+//! and so do `mul_f64` / `mul_f32` and `TIMEOUT_MULTIPLIER_ENV` (forwarding
+//! the variable to a child with `var_os` is fine everywhere).
 //!
-//! Limits: a multiplier parsed by other means, or one of these functions
-//! reached through a renamed import, is not seen.
+//! Limits: a multiplier parsed without `std::env::var`, or one of these
+//! functions reached through a module alias, is not seen.
 
 use std::path::{Path, PathBuf};
 
@@ -75,40 +75,103 @@ fn findings(src: &str, strict: bool) -> Vec<(usize, &'static str)> {
     let blanked_lines: Vec<&str> = lexed.blanked.lines().collect();
     let markers = markers_by_line(src, &lexed.line_comments, TAG);
     let tokens = tokenize(&chars);
+    let in_use = use_statement_mask(&tokens);
+    let aliases = renamed_imports(&tokens, &in_use);
+    let mut hits: Vec<usize> = Vec::new();
     let mut out = Vec::new();
-    let mut in_use = false;
     for (i, token) in tokens.iter().enumerate() {
-        if token.is("use") {
-            in_use = true;
-        } else if in_use && token.is(";") {
-            in_use = false;
-        }
-        if in_use || !token.is_ident() {
+        if in_use[i] || !token.is_ident() {
             continue;
         }
         let name = token.text.as_str();
         let via_support =
             i >= 2 && tokens[i - 1].is("::") && tokens[i - 2].is("intentd_test_support");
-        if UNCAPPED.contains(&name) || (name == "timeout_multiplier" && via_support) {
-            match marker_above(&markers, &blanked_lines, token) {
-                Marker::WithReason => {}
-                Marker::Malformed => out.push((token.line, "malformed uncapped-budget marker")),
-                Marker::Absent => out.push((token.line, "uncapped stretch without a marker")),
-            }
+        if UNCAPPED.contains(&name)
+            || aliases.iter().any(|a| a == name)
+            || (name == "timeout_multiplier" && via_support)
+        {
+            hits.push(i);
         } else if strict && RAW.contains(&name) {
             out.push((token.line, "raw multiplier in a capped-only file"));
+        } else if name == "TIMEOUT_MULTIPLIER_ENV" && reads_env(&tokens, i) {
+            hits.push(i);
         }
     }
-    if strict {
-        for literal in lexed.literals.iter().filter(|l| l.text == MULTIPLIER_ENV) {
-            let before = tokens.partition_point(|t| t.end <= literal.offset);
-            if before >= 2 && tokens[before - 1].is("(") && tokens[before - 2].is("var") {
-                out.push((literal.line, "raw multiplier in a capped-only file"));
-            }
+    for literal in lexed.literals.iter().filter(|l| l.text == MULTIPLIER_ENV) {
+        let at = tokens.partition_point(|t| t.end <= literal.offset);
+        if at >= 2 && tokens[at - 1].is("(") && tokens[at - 2].is("var") {
+            hits.push(at - 2);
         }
+    }
+    for i in hits {
+        out.extend(judge(strict, &markers, &blanked_lines, &tokens[i]));
     }
     out.sort_unstable();
     out.dedup();
+    out
+}
+
+/// A use of the uncapped stretch at `token`: never allowed in a strict file,
+/// elsewhere only under a well-formed marker.
+fn judge(
+    strict: bool,
+    markers: &[Marker],
+    blanked_lines: &[&str],
+    token: &Token,
+) -> Option<(usize, &'static str)> {
+    if strict {
+        return Some((token.line, "uncapped stretch in a capped-only file"));
+    }
+    match marker_above(markers, blanked_lines, token) {
+        Marker::WithReason => None,
+        Marker::Malformed => Some((token.line, "malformed uncapped-budget marker")),
+        Marker::Absent => Some((token.line, "uncapped stretch without a marker")),
+    }
+}
+
+/// Whether the token at `i` is the argument of `std::env::var(` (possibly
+/// path-qualified), i.e. a read of the multiplier setting.
+fn reads_env(tokens: &[Token], i: usize) -> bool {
+    let mut j = i;
+    while j >= 2 && tokens[j - 1].is("::") && tokens[j - 2].is_ident() {
+        j -= 2;
+    }
+    j >= 2 && tokens[j - 1].is("(") && tokens[j - 2].is("var")
+}
+
+/// Which tokens sit inside a `use …;` statement.
+fn use_statement_mask(tokens: &[Token]) -> Vec<bool> {
+    let mut mask = vec![false; tokens.len()];
+    let mut inside = false;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.is("use") {
+            inside = true;
+        }
+        mask[i] = inside;
+        if inside && token.is(";") {
+            inside = false;
+        }
+    }
+    mask
+}
+
+/// Local names that stand for the uncapped stretch after an import: a
+/// renamed import (`uncapped_test_timeout as step`) and a bare imported
+/// `timeout_multiplier`.
+fn renamed_imports(tokens: &[Token], in_use: &[bool]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let name = token.text.as_str();
+        if !in_use[i] || !(UNCAPPED.contains(&name) || name == "timeout_multiplier") {
+            continue;
+        }
+        let renamed = tokens.get(i + 1).is_some_and(|t| t.is("as"));
+        match tokens.get(i + 2) {
+            Some(alias) if renamed && alias.is_ident() => out.push(alias.text.clone()),
+            _ if name == "timeout_multiplier" => out.push(name.to_owned()),
+            _ => {}
+        }
+    }
     out
 }
 
@@ -202,6 +265,11 @@ fn i() -> Duration { BASE.mul_f64(3.0) }
 fn j() -> Option<String> { std::env::var("INTENTD_TEST_TIMEOUT_MULTIPLIER").ok() }
 fn k(cmd: &mut Command) { cmd.env("INTENTD_TEST_TIMEOUT_MULTIPLIER", std::env::var_os("INTENTD_TEST_TIMEOUT_MULTIPLIER").unwrap()); }
 // "uncapped_test_timeout(x)" in a comment
+use intentd_test_support::uncapped_test_timeout as stretch;
+fn l() -> Duration { stretch(ONE) }
+use intentd_test_support::timeout_multiplier;
+fn m() -> f64 { timeout_multiplier(None) }
+fn n() -> Option<String> { std::env::var(intentd_test_support::TIMEOUT_MULTIPLIER_ENV).ok() }
 "#;
     let lines = |strict| {
         findings(src, strict)
@@ -209,8 +277,15 @@ fn k(cmd: &mut Command) { cmd.env("INTENTD_TEST_TIMEOUT_MULTIPLIER", std::env::v
             .map(|(line, _)| line)
             .collect::<Vec<_>>()
     };
-    assert_eq!(lines(false), vec![4, 19, 21, 22, 25]);
-    assert_eq!(lines(true), vec![4, 19, 21, 22, 25, 27, 28]);
+    assert_eq!(lines(false), vec![4, 19, 21, 22, 25, 28, 32, 34, 35]);
+    assert_eq!(
+        lines(true),
+        vec![4, 7, 14, 19, 21, 22, 25, 27, 28, 32, 34, 35]
+    );
+    assert_eq!(
+        findings(src, true)[1],
+        (7, "uncapped stretch in a capped-only file")
+    );
     assert_eq!(
         findings(src, false)[1].1,
         "malformed uncapped-budget marker"

@@ -218,13 +218,22 @@ async fn wss_event<S>(ws: &mut WebSocketStream<S>, secs: u64) -> Value
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    wss_event_within(
+        ws,
+        intentd_test_support::test_timeout(Duration::from_secs(secs)),
+    )
+    .await
+}
+
+/// [`wss_event`] with each frame bounded by `budget` as given.
+async fn wss_event_within<S>(ws: &mut WebSocketStream<S>, budget: Duration) -> Value
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     loop {
-        let next = timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(secs)),
-            ws.next(),
-        )
-        .await
-        .expect("wss event timed out");
+        let next = timeout(budget, ws.next())
+            .await
+            .expect("wss event timed out");
         match next {
             Some(Ok(Message::Text(text))) => {
                 let v: Value = serde_json::from_str(&text).expect("json frame");
@@ -1060,7 +1069,9 @@ async fn assistant_real_answers_over_wss() {
             intentd_test_support::uncapped_test_timeout(Duration::from_secs(240)),
             async {
                 loop {
-                    let frame = wss_event(&mut sub, 240).await;
+                    // uncapped-budget: allow — opt-in #[ignore] real-provider evaluation, run by hand
+                    let gap = intentd_test_support::uncapped_test_timeout(Duration::from_secs(240));
+                    let frame = wss_event_within(&mut sub, gap).await;
                     let ev = &frame["params"]["event"];
                     if ev["data"]["agentId"] == agent && ev["type"] == "agent:stream:end" {
                         break;

@@ -108,6 +108,7 @@ const _: () = assert!(
 #[cfg(test)]
 fn request_wait(base: Duration) -> Duration {
     static SETTING: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        // uncapped-budget: allow — feeds stretched_request_wait, bounded at REQUEST_WAIT_MAX_STRETCH × base
         std::env::var(intentd_test_support::TIMEOUT_MULTIPLIER_ENV).ok()
     });
     stretched_request_wait(base, SETTING.as_deref())
