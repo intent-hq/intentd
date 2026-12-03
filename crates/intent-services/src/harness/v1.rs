@@ -175,14 +175,6 @@ fn attention_verb(kind: &str) -> &str {
     }
 }
 
-/// Per-reviewer review changes (intentd#2605: a repeated `changes
-/// requested` left the decision and counts unchanged, so no wake fired).
-/// Reported only when BOTH snapshots carry `latestReviews`, so a baseline
-/// persisted before the field existed is adopted silently. Two lines:
-/// a reviewer's latest review identity moved ("new review"), and an
-/// approve / changes-requested review is now known to be on an older
-/// commit and was not already reported so ("older commit"; a baseline whose
-/// head was unknown counts as not yet reported).
 /// One line per open PR that newly edits this PR's files (most shared files
 /// first, at most [`super::review_wake::OVERLAPS_SHOWN`], then a count).
 /// Only PRs new against a known set report: an ending overlap is quiet.
@@ -217,6 +209,14 @@ fn diff_overlapping_prs(old: &PrMonitorSnapshot, new: &PrMonitorSnapshot) -> Vec
     lines
 }
 
+/// Per-reviewer review changes (intentd#2605: a repeated `changes
+/// requested` left the decision and counts unchanged, so no wake fired).
+/// Reported only when BOTH snapshots carry `latestReviews`, so a baseline
+/// persisted before the field existed is adopted silently. Two lines:
+/// a reviewer's latest review identity moved ("new review"), and an
+/// approve / changes-requested review is now known to be on an older
+/// commit and was not already reported so ("older commit"; a baseline whose
+/// head was unknown counts as not yet reported).
 fn diff_latest_reviews(old: &PrMonitorSnapshot, new: &PrMonitorSnapshot) -> Vec<String> {
     let (Some(before), Some(after)) = (
         old.requirements.approvals.latest_reviews.as_ref(),

@@ -48,6 +48,19 @@ pub(crate) struct Overlaps {
     /// Every overlapping PR, in report order.
     #[serde(skip)]
     pub marks: Vec<OverlapMark>,
+    /// PRs this read lists; at most one listing page.
+    #[serde(skip)]
+    pub listed: BTreeSet<u64>,
+    /// Listed PRs shown with every changed file, so their overlap state is
+    /// known.
+    #[serde(skip)]
+    pub settled: BTreeSet<u64>,
+    /// Every open PR is listed, so an unlisted PR is no longer open.
+    #[serde(skip)]
+    pub listing_complete: bool,
+    /// This PR's own file list is complete.
+    #[serde(skip)]
+    pub own_complete: bool,
 }
 
 fn cut_title(title: &str) -> String {
@@ -110,7 +123,41 @@ pub(crate) fn compute(listing: &OpenPrFilesListing, number: u64, base: &str) -> 
         total: found.len(),
         complete,
         marks,
+        listed: listing.prs.iter().map(|pr| pr.number).collect(),
+        settled: listing
+            .prs
+            .iter()
+            .filter(|pr| pr.files_complete)
+            .map(|pr| pr.number)
+            .collect(),
+        listing_complete: listing.complete,
+        own_complete: own.files_complete,
     })
+}
+
+/// The monitor's overlap set after this read: its overlaps, plus every
+/// previous one the read cannot rule out — a PR past the listing page or
+/// with a cut file list. Without the carry, an overlap that drops off the
+/// page and comes back would be reported as new.
+pub(crate) fn carry(previous: Option<&[OverlapMark]>, overlaps: &Overlaps) -> Vec<OverlapMark> {
+    let mut marks = overlaps.marks.clone();
+    for mark in previous.unwrap_or_default() {
+        let unknown = !overlaps.own_complete
+            || if overlaps.listed.contains(&mark.number) {
+                !overlaps.settled.contains(&mark.number)
+            } else {
+                !overlaps.listing_complete
+            };
+        if unknown && !marks.iter().any(|m| m.number == mark.number) {
+            marks.push(mark.clone());
+        }
+    }
+    marks.sort_by(|a, b| {
+        b.shared_files
+            .cmp(&a.shared_files)
+            .then(a.number.cmp(&b.number))
+    });
+    marks
 }
 
 /// The repository's open-PR files listing. Informational, so every failure,
@@ -124,16 +171,6 @@ pub(crate) async fn listing(
         tracing::warn!(%error, repo = %format!("{}/{}", repo.owner, repo.name), "open PR files unreadable; overlaps unknown");
         None
     })
-}
-
-/// [`compute`] over [`listing`].
-pub(crate) async fn read(
-    sc: &dyn SourceControl,
-    repo: &RepoRef,
-    number: u64,
-    base: &str,
-) -> Option<Overlaps> {
-    compute(&*listing(sc, repo).await?, number, base)
 }
 
 #[cfg(test)]
@@ -242,6 +279,41 @@ mod tests {
             ..open(8, "release", &[])
         });
         assert!(compute(&elsewhere, 42, "main").unwrap().complete);
+    }
+
+    #[test]
+    fn carry_keeps_only_overlaps_the_read_cannot_rule_out() {
+        let mark = |number| OverlapMark {
+            number,
+            shared_files: 1,
+        };
+        let previous = [mark(7), mark(8), mark(9)];
+        // #7 is past a cut page, #8 is listed in full without overlap, and
+        // #9 is listed with a cut file list.
+        let mut cut = listing(vec![
+            open(42, "main", &["a"]),
+            open(8, "main", &["b"]),
+            OpenPrFiles {
+                files_complete: false,
+                ..open(9, "main", &["c"])
+            },
+            open(10, "main", &["a"]),
+        ]);
+        cut.complete = false;
+        let read = compute(&cut, 42, "main").unwrap();
+        let numbers = |marks: Vec<OverlapMark>| marks.iter().map(|m| m.number).collect::<Vec<_>>();
+        assert_eq!(numbers(carry(Some(&previous), &read)), [7, 9, 10]);
+
+        // A complete page proves #7 is no longer open.
+        cut.complete = true;
+        let read = compute(&cut, 42, "main").unwrap();
+        assert_eq!(numbers(carry(Some(&previous), &read)), [9, 10]);
+
+        // With this PR's own files cut, nothing can be ruled out.
+        cut.prs[0].files_complete = false;
+        let read = compute(&cut, 42, "main").unwrap();
+        assert_eq!(numbers(carry(Some(&previous), &read)), [7, 8, 9, 10]);
+        assert_eq!(numbers(carry(None, &read)), [10]);
     }
 
     #[test]

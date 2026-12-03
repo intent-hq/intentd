@@ -167,6 +167,43 @@ async fn many_new_overlaps_are_capped_in_the_wake() {
     assert!(flush(&svc, &ws, &id).await);
 }
 
+/// The listing holds one page of open PRs; a known overlap that falls off a
+/// cut page is not known to have ended, so its return is not news.
+#[tokio::test]
+async fn an_overlap_past_a_cut_page_is_not_reported_again() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![open(7, "main", &["src/a.rs"])])));
+    let id = register(&svc, &ws, &owner).await.monitor_id;
+
+    let mut cut = (*listing(vec![])).clone();
+    cut.complete = false;
+    forge.edit_quiet(|s| s.open_prs = Some(Arc::new(cut)));
+    // An unrelated wake moves the emit baseline past the cut read.
+    forge.edit(|s| s.approvals.push("reviewer".into()));
+    svc.poll_pr_monitors().await;
+    assert!(flush(&svc, &ws, &id).await);
+
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![open(7, "main", &["src/a.rs"])])));
+    svc.poll_pr_monitors().await;
+    assert_eq!(pending(&svc, &id).await, Vec::<String>::new());
+}
+
+/// Every monitored PR in a repository shares one listing read per sweep,
+/// so a failing listing is not re-queried once per monitor.
+#[tokio::test]
+async fn a_failing_listing_is_read_once_per_sweep() {
+    let (_db, _root, svc, forge, ws, owner) = setup().await;
+    forge.edit_quiet(|s| s.fail_open_prs = true);
+    register(&svc, &ws, &owner).await;
+    svc.pr_monitor_register(&ws, &owner, "o", "r", 43)
+        .await
+        .unwrap();
+    let (reads, listings) = (forge.fetches(), forge.sub_fetches("open_pr_files"));
+    svc.poll_pr_monitors().await;
+    assert_eq!(forge.fetches() - reads, 2, "both PRs were polled");
+    assert_eq!(forge.sub_fetches("open_pr_files") - listings, 1);
+}
+
 #[intent_test_macros::daemon_test]
 async fn snapshot_lists_overlapping_open_prs() {
     use intent_core::WorkspaceApi;

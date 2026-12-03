@@ -6,7 +6,7 @@ mod qwen;
 
 use std::time::Duration;
 
-use intent_sourcecontrol::open_pr_files_cache::MAX_AGE;
+use intent_sourcecontrol::open_pr_files_cache::{FAILURE_MAX_AGE, MAX_AGE};
 use intent_sourcecontrol::{Error, RepoRef, SourceControl};
 use qwen::MockQwen;
 use serde_json::{json, Value};
@@ -125,13 +125,19 @@ async fn one_read_per_repo_is_reused_until_it_ages_out() {
 }
 
 #[tokio::test]
-async fn a_failed_read_is_not_reused() {
+async fn a_failed_read_is_reused_for_a_minute() {
     let _serial = SERIAL.lock().await;
     let mock = MockQwen::start(10978).await;
     let repo = RepoRef::new("failed", "r");
     let failed = mock.sc.open_pr_files(&repo).await;
     assert!(matches!(failed, Err(Error::Api(_))), "{failed:?}");
     mock.edit(|s| s.open_prs = listing(1, &[node(7, "main", 1, &["a"])]));
+    // Every reader in the window gets the failure without another query.
+    let again = mock.sc.open_pr_files(&repo).await;
+    assert!(matches!(again, Err(Error::Api(_))), "{again:?}");
+    assert_eq!(mock.calls(QUERY), 1);
+
+    advance(FAILURE_MAX_AGE).await;
     let read = mock.sc.open_pr_files(&repo).await.unwrap().unwrap();
     assert_eq!(read.prs[0].number, 7);
     assert_eq!(mock.calls(QUERY), 2);

@@ -1,7 +1,9 @@
 //! Process-wide reuse of one repository's open-PR files listing. Every
 //! snapshot and monitor poll of a PR in that repository asks for the same
 //! listing, so one read serves them all for [`MAX_AGE`]. Entries never cross
-//! authorization contexts, and a failed read is never reused by a later call.
+//! authorization contexts. A failed read is reused for [`FAILURE_MAX_AGE`],
+//! so an outage costs every PR in the repository one retry per minute, not
+//! one heavy query per reader.
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,8 +15,10 @@ use crate::cache_scope::CacheScope;
 use crate::traffic::{record_reuse, Operation, Reuse};
 use crate::{Error, OpenPrFilesListing, RepoRef, Result};
 
-/// Maximum age from the start of the read.
+/// Maximum age of a listing, from the start of the read.
 pub const MAX_AGE: Duration = Duration::from_secs(300);
+/// Maximum age of a failed read, from its start.
+pub const FAILURE_MAX_AGE: Duration = Duration::from_secs(60);
 /// Process-wide entry bound, including entries with a read in flight.
 const MAX_ENTRIES: usize = 64;
 
@@ -88,8 +92,12 @@ impl Cache {
         };
         current(&key.scope)?;
         if let Some(cached) = entry.as_ref() {
-            // A failure reaches only the readers that waited on that attempt.
-            if cached.started.elapsed() < MAX_AGE && (cached.result.is_ok() || joined) {
+            let max_age = if cached.result.is_ok() {
+                MAX_AGE
+            } else {
+                FAILURE_MAX_AGE
+            };
+            if cached.started.elapsed() < max_age {
                 record_reuse(
                     Operation::Discovery,
                     if joined {

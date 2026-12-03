@@ -452,6 +452,12 @@ pub(crate) fn select_due_pr_monitors(
 /// level network timeouts already bound — so it is deliberately not wrapped
 /// in this timeout.
 pub(crate) const PR_MONITOR_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on one sweep's informational open-PR files listing (the PR read
+/// itself keeps [`PR_MONITOR_FETCH_TIMEOUT`]).
+const OVERLAP_LISTING_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One sweep's open-PR files listing per repository (`None`: unreadable).
+type OverlapListings = HashMap<RepoRef, Option<Arc<intent_sourcecontrol::OpenPrFilesListing>>>;
 
 /// Max-latency bound on the debounce hold, in debounce windows: a PR that
 /// never goes quiet (a long CI matrix flipping one check at a time, an active
@@ -4061,6 +4067,7 @@ impl Services {
                 &repo_ref,
                 monitor.pr_number.cast_unsigned(),
                 &shared,
+                &mut OverlapListings::new(),
             )
             .await;
         if self
@@ -4385,6 +4392,7 @@ impl Services {
         };
         let mut shared: HashMap<PrKey, std::result::Result<SharedPrSnapshot, String>> =
             HashMap::new();
+        let mut listings = OverlapListings::new();
         let mut rate_limited = false;
         for monitor in monitors {
             let key = pr_key(&monitor);
@@ -4475,6 +4483,7 @@ impl Services {
                                 &monitor.repo(),
                                 monitor.pr_number.cast_unsigned(),
                                 &snapshot,
+                                &mut listings,
                             )
                             .await;
                         if let Err(e) = self
@@ -4652,18 +4661,20 @@ impl Services {
         )
     }
 
-    /// The open PRs overlapping a monitored PR, from the repository's shared
-    /// listing (one forge read per repository per
-    /// [`intent_sourcecontrol::open_pr_files_cache::MAX_AGE`]). `None` —
-    /// unknown, so the monitor keeps its last known set — for a PR that is
-    /// no longer open, while the rate-limit pause is closed, or on any
-    /// failure.
+    /// The open PRs overlapping a monitored PR. Each repository's listing
+    /// is read at most once per sweep (`listings`), on top of the shared
+    /// cache ([`intent_sourcecontrol::open_pr_files_cache`]), so a failing or
+    /// hanging listing costs one bounded attempt per sweep, not one per
+    /// monitor. `None` — unknown, so the monitor keeps its last known set —
+    /// for a PR that is no longer open, while the rate-limit pause is
+    /// closed, or on any failure.
     async fn read_monitor_overlaps(
         &self,
         sc: &dyn SourceControl,
         repo: &RepoRef,
         number: u64,
         shared: &SharedPrSnapshot,
+        listings: &mut OverlapListings,
     ) -> Option<crate::pr_overlap::Overlaps> {
         if matches!(shared.requirements.state.as_str(), "merged" | "closed")
             || self.sweeps_rate_limited()
@@ -4671,13 +4682,17 @@ impl Services {
             return None;
         }
         let base = shared.base_ref.as_deref()?;
-        tokio::time::timeout(
-            self.pr_monitor_fetch_timeout,
-            crate::pr_overlap::read(sc, repo, number, base),
-        )
-        .await
-        .ok()
-        .flatten()
+        if !listings.contains_key(repo) {
+            let listing = tokio::time::timeout(
+                OVERLAP_LISTING_TIMEOUT,
+                crate::pr_overlap::listing(sc, repo),
+            )
+            .await
+            .ok()
+            .flatten();
+            listings.insert(repo.clone(), listing);
+        }
+        crate::pr_overlap::compute(listings.get(repo)?.as_deref()?, number, base)
     }
 
     /// Poll one monitor against the sweep's shared snapshot: RECOMPUTE the
@@ -4700,7 +4715,10 @@ impl Services {
         fresh.observed_at = Some(now.clone());
         // An unreadable listing keeps the materialized last known set.
         if let Some(overlaps) = overlaps {
-            fresh.overlapping_prs = Some(overlaps.marks.clone());
+            fresh.overlapping_prs = Some(crate::pr_overlap::carry(
+                fresh.overlapping_prs.as_deref(),
+                overlaps,
+            ));
         }
         // Older monitors may already have silently learned a passing name in
         // the last poll only. Recover that evidence before learning this poll's
