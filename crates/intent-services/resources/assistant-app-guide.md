@@ -1221,9 +1221,10 @@ records the proposing workspace as its parent. The link is set when the workspac
 created and cannot be changed later. Older versions may not offer it.
 
 A workspace with a parent or children shows a **Related** section in its sidebar:
-the parent, the current workspace and its children, then the parent's other children
-(its siblings, without their own children) as a tree. Siblings show only while the
-parent is shown. Older versions may not list siblings. Click a row to open
+the parent, then all of its children oldest first as a tree: the current workspace, with
+its own children under it, and its siblings, without theirs. Siblings show only while the
+parent is shown. Older versions may not list siblings, or may list the current workspace
+first. Click a row to open
 that workspace, which also opens **Related** in its sidebar so you can move back and
 forth; **+** starts a new child and the search box filters the rows.
 Archived and purged workspaces keep their Home pill; deleted ones are left out.
