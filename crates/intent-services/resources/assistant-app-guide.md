@@ -1316,8 +1316,9 @@ agents can always be retired.
 
 Where available, **Replace Agent** on a top-level agent opens a dialog with a hand-off
 instruction you can edit and a model picker that starts on the agent's current model.
-For an agent on another machine, the picker lists that machine's models, and the
-replacement starts on the same machine (or in a new sandbox from the same cloud entry).
+With remote agents (Labs) on, an agent on another machine gets that machine's models in
+the picker, and its replacement starts on the same machine. Cloud agents, and remote
+agents when the backend cannot switch their model, get no picker.
 **Request handoff** sends the instruction as a chat message. It asks the agent to start
 a fresh replacement with the same name on the model in the picker, hand over its work,
 and then retire. Older versions may differ.
