@@ -611,39 +611,45 @@ async fn lease_rows(pool: &PgPool) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// Tables a refused call could write: each one's row count, and for the
-/// rows nothing else changes in this step a digest of their content, so an
-/// update fails the comparison as an insert does.
-const REFUSAL_TABLES: &[(&str, bool)] = &[
-    ("event", false),
-    ("agent_session", false),
-    ("agent_message", false),
-    ("workspace", true),
-    ("intent_app_storage", true),
-    ("note", true),
-    ("draft", true),
-    ("settings", true),
-    ("tenant_config", true),
-];
+/// What a refused call could have written: each table's row count, and a
+/// digest of the rows the refused calls target (`ws`'s row, the settings,
+/// app storage and drafts), so an update fails the comparison as an insert
+/// does. Owner background work could touch other rows, so they get counts
+/// only.
+const REFUSAL_COUNTED: &[&str] = &["event", "agent_session", "agent_message", "note"];
+const REFUSAL_DIGESTED: &[&str] = &["intent_app_storage", "draft", "settings", "tenant_config"];
 
-async fn row_fingerprints(pool: &PgPool) -> BTreeMap<&'static str, (i64, Option<String>)> {
+async fn row_fingerprints(pool: &PgPool, ws: &WorkspaceId) -> BTreeMap<String, Value> {
     let mut prints = BTreeMap::new();
-    for &(table, digest) in REFUSAL_TABLES {
-        let sql = if digest {
-            format!(
-                "SELECT count(*), md5(string_agg(t::text, ',' ORDER BY t::text)) \
-                 FROM {table} t WHERE tenant_id = $1"
-            )
-        } else {
-            format!("SELECT count(*), NULL::text FROM {table} WHERE tenant_id = $1")
-        };
-        let row: (i64, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    for table in REFUSAL_COUNTED {
+        let sql = format!("SELECT count(*) FROM {table} WHERE tenant_id = $1");
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(DEFAULT_TENANT)
             .fetch_one(pool)
             .await
-            .unwrap_or_else(|e| panic!("fingerprint {table}: {e}"));
-        prints.insert(table, row);
+            .unwrap_or_else(|e| panic!("count {table}: {e}"));
+        prints.insert((*table).to_owned(), json!(count));
     }
+    for table in REFUSAL_DIGESTED {
+        let sql = format!(
+            "SELECT count(*), md5(string_agg(t::text, ',' ORDER BY t::text)) \
+             FROM {table} t WHERE tenant_id = $1"
+        );
+        let (count, digest): (i64, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(DEFAULT_TENANT)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|e| panic!("digest {table}: {e}"));
+        prints.insert((*table).to_owned(), json!([count, digest]));
+    }
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT md5(t::text) FROM workspace t WHERE tenant_id = $1 AND id = $2")
+            .bind(DEFAULT_TENANT)
+            .bind(ws.as_str())
+            .fetch_optional(pool)
+            .await
+            .expect("digest the workspace row");
+    prints.insert("workspace row".to_owned(), json!(row));
     prints
 }
 
@@ -1260,7 +1266,7 @@ async fn refusals_open_no_write(
 ) -> Vec<&'static str> {
     let ws = s.ws().clone();
     let before_totals = b.totals_after_now().await;
-    let before = row_fingerprints(&s.pool).await;
+    let before = row_fingerprints(&s.pool, &ws).await;
     let mut refused = Vec::new();
     for (method, params) in [
         (
@@ -1287,7 +1293,7 @@ async fn refusals_open_no_write(
     }
     let after_totals = b.totals_after_now().await;
     assert_eq!(
-        row_fingerprints(&s.pool).await,
+        row_fingerprints(&s.pool, &ws).await,
         before,
         "the refusals wrote nothing"
     );
