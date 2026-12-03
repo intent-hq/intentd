@@ -815,3 +815,58 @@ impl ReanchorPlan {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod retry_metadata_conflict_tests {
+    use super::{retry_metadata_conflict, METADATA_WRITE_MAX_ATTEMPTS};
+    use intent_core::{Error, NoteId};
+
+    fn conflict() -> Error {
+        Error::Conflict {
+            current: serde_json::json!({ "rev": 2 }),
+        }
+    }
+
+    #[test]
+    fn an_unversioned_conflict_retries_until_the_last_attempt() {
+        let id = NoteId::from("n1");
+        for attempt in 1..METADATA_WRITE_MAX_ATTEMPTS {
+            assert!(retry_metadata_conflict(
+                &conflict(),
+                false,
+                attempt,
+                "op",
+                &id
+            ));
+        }
+        assert!(
+            !retry_metadata_conflict(&conflict(), false, METADATA_WRITE_MAX_ATTEMPTS, "op", &id),
+            "the last attempt's Conflict surfaces"
+        );
+    }
+
+    #[test]
+    fn a_caller_versioned_conflict_never_retries() {
+        let id = NoteId::from("n1");
+        assert!(!retry_metadata_conflict(&conflict(), true, 1, "op", &id));
+    }
+
+    #[test]
+    fn other_errors_never_retry() {
+        let id = NoteId::from("n1");
+        assert!(!retry_metadata_conflict(
+            &Error::NotFound("note n1".into()),
+            false,
+            1,
+            "op",
+            &id
+        ));
+        assert!(!retry_metadata_conflict(
+            &Error::Internal("boom".into()),
+            false,
+            1,
+            "op",
+            &id
+        ));
+    }
+}
