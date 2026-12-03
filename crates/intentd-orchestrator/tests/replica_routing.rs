@@ -685,11 +685,42 @@ async fn a_revoked_listener_is_closed_while_pushes_keep_coming() {
             }
         }
     });
+    // The listener does receive the pushes (else this is the silent case).
+    tokio::time::timeout(common::wait(), async {
+        use futures_util::StreamExt as _;
+        loop {
+            match conn.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["method"] == "events.event"
+                        && frame.to_string().contains("note:created")
+                    {
+                        return;
+                    }
+                }
+                // The connection ended before any push: fail now rather than
+                // spin on an ended stream.
+                None | Some(Err(_) | Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                    panic!("the listener's connection ended before any note:created push")
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the listener receives note:created pushes");
     owner_store
         .revoke_all_principal_credentials(&principal)
         .await
         .unwrap();
-    ws_ends(&mut conn).await;
+    // `ws_ends` waits afresh after each frame, and frames keep coming: bound
+    // the whole wait so a regression fails instead of hanging.
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(6)) + common::wait(),
+        ws_ends(&mut conn),
+    )
+    .await
+    .expect("the revoked listener is closed while pushes keep coming");
     writer.abort();
     served.shutdown().await;
 }
