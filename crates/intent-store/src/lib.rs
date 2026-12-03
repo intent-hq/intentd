@@ -810,9 +810,10 @@ impl Store {
         sqlite_only!(panic "read_pool", self, backend => backend.read_pool())
     }
 
-    /// Spawn a background task that periodically runs PRAGMA `wal_checkpoint(PASSIVE)`
-    /// to prevent unbounded WAL growth when continuous readers hold long-lived
-    /// transactions. Returns a handle that can be aborted to stop the task.
+    /// Spawn a background task that runs PRAGMA `wal_checkpoint(PASSIVE)` every
+    /// ~60s and forces a `wal_checkpoint(TRUNCATE)` once the WAL passes ~64 MiB,
+    /// so overlapping readers cannot keep the WAL from rewinding
+    /// (intent-hq/intent#10613). Returns a handle that can be aborted to stop the task.
     ///
     /// Call this after `open()` in the daemon composition root; the task will run
     /// every ~60s until the returned handle is dropped or aborted.
@@ -1038,14 +1039,18 @@ impl crate::SqliteStore {
         intent_core::spawn_detached(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut checkpointer =
+                WalCheckpointer::new(WAL_FORCE_CHECKPOINT_FRAMES, WAL_FORCE_BACKOFF_TICKS);
             loop {
                 interval.tick().await;
-                // Best-effort PASSIVE checkpoint (does not block writers/readers).
-                let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
-                    .execute(&write_pool)
-                    .await;
+                checkpointer.tick(&write_pool).await;
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wal_checkpoint_tick(&self, checkpointer: &mut WalCheckpointer) {
+        checkpointer.tick(&self.write_pool).await;
     }
 
     pub async fn freelist_count(&self) -> Result<i64> {
@@ -1299,6 +1304,121 @@ pub async fn connect_write(db_path: &Path) -> Result<SqlitePool> {
     connect_write_with_acquire_timeout(db_path, WRITE_ACQUIRE_TIMEOUT).await
 }
 
+/// WAL frames (about 64 MiB at 4 KiB pages) above which the periodic tick
+/// forces a TRUNCATE checkpoint (intent-hq/intent#10613).
+pub(crate) const WAL_FORCE_CHECKPOINT_FRAMES: i64 = 16_384;
+/// Bytes of WAL file kept after `SQLite` rewinds it (64 MiB). A macro so the
+/// owned pools' `after_connect` batch can `concat!` it.
+macro_rules! wal_journal_size_limit {
+    () => {
+        "67108864"
+    };
+}
+const WAL_JOURNAL_SIZE_LIMIT: &str = wal_journal_size_limit!();
+/// Ticks skipped after a forced checkpoint stays busy (a pinned reader).
+const WAL_FORCE_BACKOFF_TICKS: u32 = 10;
+
+/// Periodic WAL checkpoint policy (intent-hq/intent#10613).
+///
+/// A PASSIVE checkpoint copies frames only up to the oldest open reader, and
+/// `SQLite` rewinds the WAL only after a checkpoint copies every frame. Under
+/// steady load the read pool always has some reader open, so PASSIVE alone
+/// never rewinds it and the file grows for the daemon's lifetime. When the
+/// WAL passes `force_frames`, a TRUNCATE checkpoint waits briefly for the
+/// open readers (new readers no longer pin the WAL once it is fully copied),
+/// then rewinds and truncates the file.
+pub(crate) struct WalCheckpointer {
+    force_frames: i64,
+    backoff_ticks: u32,
+    skip_force_ticks: u32,
+}
+
+impl WalCheckpointer {
+    pub(crate) fn new(force_frames: i64, backoff_ticks: u32) -> Self {
+        Self {
+            force_frames,
+            backoff_ticks,
+            skip_force_ticks: 0,
+        }
+    }
+
+    async fn tick(&mut self, write_pool: &StorePool) {
+        let frames = match wal_checkpoint(write_pool, "PRAGMA wal_checkpoint(PASSIVE)").await {
+            Ok((_, frames, _)) => frames,
+            Err(e) => {
+                tracing::warn!(error = %e, "periodic WAL checkpoint failed");
+                return;
+            }
+        };
+        if frames <= self.force_frames {
+            return;
+        }
+        if self.skip_force_ticks > 0 {
+            self.skip_force_ticks -= 1;
+            return;
+        }
+        match force_wal_checkpoint(write_pool).await {
+            Ok((0, frames, checkpointed)) => {
+                tracing::info!(
+                    frames,
+                    checkpointed,
+                    "forced WAL checkpoint truncated the WAL"
+                );
+            }
+            Ok((busy, frames, checkpointed)) => {
+                self.skip_force_ticks = self.backoff_ticks;
+                tracing::warn!(
+                    busy,
+                    frames,
+                    checkpointed,
+                    "forced WAL checkpoint stayed busy; a long-lived read transaction is pinning the WAL"
+                );
+            }
+            Err(e) => {
+                self.skip_force_ticks = self.backoff_ticks;
+                tracing::warn!(error = %e, "forced WAL checkpoint failed");
+            }
+        }
+    }
+}
+
+/// A `PRAGMA wal_checkpoint` row as `(busy, log_frames, checkpointed_frames)`.
+async fn wal_checkpoint<'e, E>(executor: E, pragma: &'static str) -> sqlx::Result<(i64, i64, i64)>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row = sqlx::query(pragma).fetch_one(executor).await?;
+    Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+}
+
+async fn force_wal_checkpoint(write_pool: &StorePool) -> sqlx::Result<(i64, i64, i64)> {
+    // Hold the writer at most 1 s while open readers finish, then restore
+    // the write pool's 5 s busy timeout. Until the restore succeeds the guard
+    // closes the connection instead of pooling it (error or cancellation), so
+    // the pool reopens it with the normal timeout.
+    let mut guard = ShortBusyTimeoutGuard(Some(write_pool.acquire().await?));
+    let conn = guard.0.as_mut().expect("connection held until disarmed");
+    sqlx::query("PRAGMA busy_timeout = 1000")
+        .execute(&mut **conn)
+        .await?;
+    let result = wal_checkpoint(&mut **conn, "PRAGMA wal_checkpoint(TRUNCATE)").await;
+    sqlx::query("PRAGMA busy_timeout = 5000")
+        .execute(&mut **conn)
+        .await?;
+    guard.0.take();
+    result
+}
+
+struct ShortBusyTimeoutGuard(Option<sqlx::pool::PoolConnection<sqlx::Sqlite>>);
+
+impl Drop for ShortBusyTimeoutGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
 /// How long a writer waits at `pool.acquire()` / `pool.begin()` for the
 /// single write connection before sqlx reports `PoolTimedOut`.
 const WRITE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1332,6 +1452,7 @@ async fn connect_write_owned(
     let opts = if owner.is_none() {
         opts.journal_mode(SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .pragma("journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)
     } else {
         opts
     };
@@ -1456,6 +1577,7 @@ async fn connect_read_owned_timeout(
     let opts = if owner.is_none() {
         opts.journal_mode(SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .pragma("journal_size_limit", WAL_JOURNAL_SIZE_LIMIT)
     } else {
         opts
     };
@@ -1506,9 +1628,13 @@ fn retain_pool_owner(
                 // establishes it once (see `connect_write_owned`).
                 // Spaced like sqlx's own batch so intentd's rpc_profile
                 // marker (`PRAGMA journal_mode = `) recognizes it as setup.
-                sqlx::query("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL")
-                    .execute(connection)
-                    .await?;
+                sqlx::query(concat!(
+                    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ",
+                    "PRAGMA journal_size_limit = ",
+                    wal_journal_size_limit!()
+                ))
+                .execute(connection)
+                .await?;
                 Ok(())
             })
         }),
