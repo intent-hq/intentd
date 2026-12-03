@@ -53,7 +53,7 @@ WORKFLOW_LINT_STEPS = (
 )
 REQUIRED = {
     "pull_request": ALWAYS_REQUIRED | WINDOWS_LINT_JOBS | MACOS_LINT_JOBS | {"pr-static", "monorepo-consumer-checks", "check", "coverage-changed", "release-scripts", "store-postgres", "passkey"},
-    "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | {"cache-smoke", "daemon-lifecycle", "check", "build", "coverage-e2e", "coverage-all", "coverage-changed", "monorepo-consumer-checks", "store-postgres", "passkey"},
+    "merge_group": ALWAYS_REQUIRED | RUNTIME | WINDOWS_LINT_JOBS | {"cache-smoke", "daemon-lifecycle", "check", "gitlab-fixtures", "build", "coverage-e2e", "coverage-all", "coverage-changed", "monorepo-consumer-checks", "store-postgres", "passkey"},
     "push": ALWAYS_REQUIRED | RUNTIME | WINDOWS_JOBS | {"build"},
 }
 PR_METADATA = {"pr-title", "docs-pr-scope", "conflict-markers"}
@@ -111,6 +111,7 @@ WINDOWS_STEPS = {
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 
 
+GITLAB_JOB = "gitlab-fixtures"
 GITLAB_STEP = "GitLab auth, invitations and checkout over real sockets with explicit test transports"
 # e2e_wss_gitlab_auth is a standalone target; the invitation and checkout
 # files are modules of suite targets, selected by their module filter.
@@ -725,15 +726,19 @@ def native_errors(workflow):
 
 def gitlab_errors(workflow):
     errors = []
-    step = next((s for s in workflow["jobs"]["check"]["steps"] if s.get("name") == GITLAB_STEP), None)
+    job = workflow["jobs"].get(GITLAB_JOB, {})
+    step = next((s for s in job.get("steps", []) if s.get("name") == GITLAB_STEP), None)
     if not step:
         return ["missing GitLab feature suite"]
     for event in REQUIRED:
-        if condition(step.get("if", True), context(event)) != (event == "merge_group"):
+        selected = scheduled(workflow, event)[GITLAB_JOB] == "success" and condition(step.get("if", True), context(event))
+        if selected != (event == "merge_group"):
             errors.append(f"GitLab suite selected incorrectly on {event}")
+        if (GITLAB_JOB in REQUIRED[event]) != (event == "merge_group"):
+            errors.append(f"CI Gate must require the GitLab suite only in the merge queue ({event})")
     if step.get("run") != GITLAB_COMMAND:
         errors.append("GitLab targets, feature, lockfile and thread limit must be retained")
-    if step.get("continue-on-error") or workflow["jobs"]["check"].get("continue-on-error"):
+    if step.get("continue-on-error") or job.get("continue-on-error"):
         errors.append("GitLab failures must remain fatal")
     if step.get("env", {}).get("INTENTD_ASSERT_BOUND_CALLER") != "1":
         errors.append("GitLab caller policy must remain armed")
@@ -1180,17 +1185,22 @@ class RunnerAvailabilityTests(unittest.TestCase):
         def busy(labels):
             return {"status": "in_progress", "labels": labels, "created_at": "2099-01-01T00:00:00Z"}
         for xl_free, big_free, expected in (
-                (2, 2, {"coverage-all": XL, "coverage-e2e": XL, "check": BIG, "daemon-lifecycle-linux": BIG}),
-                (1, 2, {"coverage-all": XL, "coverage-e2e": BIG, "check": BIG, "daemon-lifecycle-linux": warp16}),
-                (0, 2, {"coverage-all": warp16, "coverage-e2e": BIG, "check": BIG, "daemon-lifecycle-linux": warp16}),
-                (2, 0, {"coverage-all": XL, "coverage-e2e": XL, "check": warp16, "daemon-lifecycle-linux": warp16}),
-                (0, 0, {"coverage-all": warp16, "coverage-e2e": warp16, "check": warp16, "daemon-lifecycle-linux": warp16})):
+                (2, 2, {"coverage-all": XL, "coverage-e2e": XL, "check": BIG, "daemon-lifecycle-linux": BIG, "gitlab-fixtures": warp16}),
+                (1, 2, {"coverage-all": XL, "coverage-e2e": BIG, "check": BIG, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (0, 2, {"coverage-all": warp16, "coverage-e2e": BIG, "check": BIG, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (2, 0, {"coverage-all": XL, "coverage-e2e": XL, "check": warp16, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16}),
+                (0, 0, {"coverage-all": warp16, "coverage-e2e": warp16, "check": warp16, "daemon-lifecycle-linux": warp16, "gitlab-fixtures": warp16})):
             with self.subTest(xl_free=xl_free, big_free=big_free):
                 jobs = [busy(XL)] * (2 - xl_free) + [busy(BIG)] * (2 - big_free)
                 result = run_route(self.workflow, org=fleet, eventName="merge_group", jobs=jobs, xlThreshold="2")
                 slots = json.loads(result["outputs"]["slots"])
                 self.assertEqual({key: slots[key] for key in expected}, expected)
                 self.assertEqual(slots["coverage-changed"], warp16)
+        # With a fifth slot free, the GitLab suite takes it last.
+        result = run_route(self.workflow, org=[xl_slot()] + fleet, eventName="merge_group", xlThreshold="3")
+        slots = json.loads(result["outputs"]["slots"])
+        self.assertEqual([slots[key] for key in ("coverage-all", "coverage-e2e", "check", "daemon-lifecycle-linux", "gitlab-fixtures")],
+                         [XL, XL, XL, BIG, BIG])
         # A queue run with only 12 GB heavy slots free never puts check there.
         result = run_route(self.workflow, org=[small_heavy_slot(), small_heavy_slot()], eventName="merge_group")
         self.assertEqual(json.loads(result["outputs"]["slots"])["check"], warp16)
@@ -1209,7 +1219,7 @@ class RunnerAvailabilityTests(unittest.TestCase):
                 result = run_route(self.workflow, org=fleet, eventName=event, payload=same_repo if event == "pull_request" else {},
                                    jobs=[busy_xl] * 2, xlThreshold="2")
                 slots = json.loads(result["outputs"]["slots"])
-                for key in ("check", "coverage-changed", "coverage-all", "coverage-e2e", "daemon-lifecycle-linux"):
+                for key in ("check", "coverage-changed", "coverage-all", "coverage-e2e", "daemon-lifecycle-linux", "gitlab-fixtures"):
                     self.assertEqual(slots[key], ["warp-ubuntu-2404-x64-16x"], key)
                 self.assertEqual(json.loads(result["outputs"]["linux_labels"]), ["warp-ubuntu-2404-x64-16x"])
                 # 8-core work still uses the small heavy slots.
@@ -1591,19 +1601,24 @@ class NativeRoutingTests(unittest.TestCase):
         self.assertEqual(gitlab_errors(self.workflow), [])
 
     def test_gitlab_mutations_cannot_drop_required_coverage(self):
-        for mutation in ("remove", "skip", "pr-only", "optional", "feature", "target", "threads", "caller"):
+        for mutation in ("remove", "skip", "job-skip", "pr-only", "optional", "job-optional", "feature", "target", "threads", "caller"):
             with self.subTest(mutation=mutation):
                 workflow = copy.deepcopy(self.workflow)
-                steps = workflow["jobs"]["check"]["steps"]
+                job = workflow["jobs"][GITLAB_JOB]
+                steps = job["steps"]
                 step = next(s for s in steps if s.get("name") == GITLAB_STEP)
                 if mutation == "remove":
                     steps.remove(step)
                 elif mutation == "skip":
                     step["if"] = False
+                elif mutation == "job-skip":
+                    job["if"] = False
                 elif mutation == "pr-only":
-                    step["if"] = "github.event_name == 'pull_request'"
+                    job["if"] = "github.event_name == 'pull_request'"
                 elif mutation == "optional":
                     step["continue-on-error"] = True
+                elif mutation == "job-optional":
+                    job["continue-on-error"] = True
                 elif mutation == "caller":
                     step["env"]["INTENTD_ASSERT_BOUND_CALLER"] = "0"
                 else:
@@ -1638,7 +1653,7 @@ class NativeRoutingTests(unittest.TestCase):
                 self.assertTrue(fixture_clippy_errors(workflow))
 
     def test_gitlab_child_failure_propagates(self):
-        step = next(s for s in self.workflow["jobs"]["check"]["steps"] if s.get("name") == GITLAB_STEP)
+        step = next(s for s in self.workflow["jobs"][GITLAB_JOB]["steps"] if s.get("name") == GITLAB_STEP)
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "cargo"
             stub.write_text("#!/bin/sh\nexit 29\n")

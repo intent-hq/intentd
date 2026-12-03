@@ -35,7 +35,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parent.parent
-JOBS = ("check", "build", "windows", "coverage-e2e", "coverage-all", "coverage-changed")
+JOBS = ("check", "gitlab-fixtures", "build", "windows", "coverage-e2e", "coverage-all", "coverage-changed")
 # These required steps launch through Python or a Bash array; scanning shell
 # command prefixes cannot discover their runtime children. Execute their real
 # workflow bodies with a stub rustup in test_indirect_workflow_child_environments.
@@ -564,7 +564,7 @@ REQUIRED_TEST_STEPS = {
     ("check", "Real Claude adapter utility-session contract"): 1,
     ("check", "Stack guards with the Postgres store compiled in"): 1,
     ("check", "Source lints"): 1,
-    ("check", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 2,
+    ("gitlab-fixtures", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 2,
     ("check", "No provider CLIs on the runner"): 1,
     ("check", "Coverage-skipped tests (STAB-40/43)"): 2,
     ("check", "Installer guard tests (install_ps1_*)"): 1,
@@ -1022,7 +1022,7 @@ NAMED_TEST_STEPS = {
     ("check", "Real Claude adapter utility-session contract"): 1,
     ("check", "Stack guards with the Postgres store compiled in"): 9,
     ("check", "Source lints"): 1,
-    ("check", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 5,
+    ("gitlab-fixtures", "GitLab auth, invitations and checkout over real sockets with explicit test transports"): 5,
     ("check", "No provider CLIs on the runner"): 1,
     ("check", "Coverage-skipped tests (STAB-40/43)"): 3,
     ("check", "Installer guard tests (install_ps1_*)"): 1,
