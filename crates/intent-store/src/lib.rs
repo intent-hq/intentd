@@ -1350,7 +1350,11 @@ impl WalCheckpointer {
         }
         match force_wal_checkpoint(write_pool).await {
             Ok((0, frames, checkpointed)) => {
-                tracing::info!(frames, checkpointed, "forced WAL checkpoint truncated the WAL");
+                tracing::info!(
+                    frames,
+                    checkpointed,
+                    "forced WAL checkpoint truncated the WAL"
+                );
             }
             Ok((busy, frames, checkpointed)) => {
                 self.skip_force_ticks = WAL_FORCE_BACKOFF_TICKS;
@@ -1374,9 +1378,7 @@ async fn wal_checkpoint<'e, E>(executor: E, pragma: &'static str) -> sqlx::Resul
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let row = sqlx::query(pragma)
-        .fetch_one(executor)
-        .await?;
+    let row = sqlx::query(pragma).fetch_one(executor).await?;
     Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
 }
 
@@ -1610,8 +1612,8 @@ fn retain_pool_owner(
                     "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
                      PRAGMA journal_size_limit = 67108864",
                 )
-                    .execute(connection)
-                    .await?;
+                .execute(connection)
+                .await?;
                 Ok(())
             })
         }),
