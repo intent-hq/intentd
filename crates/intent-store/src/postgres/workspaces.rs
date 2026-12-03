@@ -1602,6 +1602,11 @@ impl PgStore {
         items: &[ContextItem],
     ) -> Result<Vec<ContextItem>> {
         let mut tx = self.begin_write().await?;
+        // Under the tenant writer lock: a delete another process committed
+        // first is seen here as `NotFound`, not a foreign-key failure.
+        if !self.workspace_exists(&mut tx, workspace_id).await? {
+            return Err(not_found(workspace_id));
+        }
         sqlx::query(
             "DELETE FROM workspace_context_item WHERE tenant_id = $1 AND workspace_id = $2",
         )
@@ -1660,6 +1665,10 @@ impl PgStore {
         let payload = serde_json::to_string(ui_context)
             .map_err(|e| Error::Internal(format!("encode ui context failed: {e}")))?;
         let mut tx = self.begin_write().await?;
+        // As for the context items: a workspace deleted first is `NotFound`.
+        if !self.workspace_exists(&mut tx, workspace_id).await? {
+            return Err(not_found(workspace_id));
+        }
         sqlx::query(
             "INSERT INTO workspace_ui_context (tenant_id, workspace_id, payload) \
              VALUES ($1, $2, $3) \

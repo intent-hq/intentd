@@ -502,10 +502,13 @@ impl Services {
     }
 
     /// [`Self::max_guests_per_workspace`] for the request-safe
-    /// `workspace.members.add` only, as an accepted owner-local read for
-    /// stage C (`request_scope`, gate `settings_snapshot`): it reads the cap
-    /// from this process's settings snapshot, then enforces it in its own
-    /// write. Every other reader keeps tripping `settings_registry`.
+    /// `workspace.members.add` on a daemon whose settings are its
+    /// `config.toml` only, as an accepted owner-local read
+    /// (`request_scope`, gate `settings_snapshot`): it reads the cap from
+    /// this process's settings snapshot, then enforces it in its own write.
+    /// A store that keeps the tenant's settings document reads the cap in
+    /// the write instead. Every other reader keeps tripping
+    /// `settings_registry`.
     pub(crate) fn members_add_guest_cap(&self) -> u32 {
         intent_core::request_scope::ProcessLocal::accepted_read(
             &self.settings_registry,

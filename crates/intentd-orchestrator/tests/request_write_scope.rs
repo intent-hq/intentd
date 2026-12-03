@@ -1456,6 +1456,112 @@ async fn request_safe_methods_touch_only_shared_gates() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The request-safe methods a replica refuses (method routing on a
+/// replica): `app.storage.*` needs an app session, and a replica opens
+/// none.
+const REPLICA_REFUSED: &[&str] = &["app.storage.set", "app.storage.delete"];
+
+/// The accepted gates a request-safe method may still reach on a replica,
+/// each annotated replica-safe in `ACCEPTED_OWNER_LOCAL`: the per-process
+/// event bus (request-reply only) and the replica's own line-attribution
+/// recompute (guarded by the note content it read).
+const REPLICA_ACCEPTED: &[&str] = &["event_writer", "event_fanout", "line_attribution_recompute"];
+
+/// Every request-safe fixture again, called on a replica (stage D): a
+/// second process's `Services` over a request store handle, with empty
+/// owner memory and no agent manager, dispatching inside its replica scope.
+/// The fixture is set up through the owner and its effect read back from
+/// the owner's store. Each call succeeds and has its effect, reaches no
+/// owner-only store work and no process-local gate, hands work only to the
+/// replica-safe accepted gates, and its durable events reach the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_safe_methods_run_on_a_replica() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("request-safe-replica");
+    let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
+    let api = services(&store);
+    let replica_store = Store::open_postgres_request_as_process(
+        pool.clone(),
+        TenantId::new(&tenant).unwrap(),
+        PostgresOptions::default(),
+        "replica",
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open a request handle");
+    let (_holder, watching) = tokio::sync::watch::channel(Some("owner".to_owned()));
+    let replica = services(&replica_store)
+        .with_replica(intent_services::replica::ReplicaState::new(watching));
+
+    let mut failures = Vec::new();
+    let methods = request_role::methods_labelled(RequestLabel::RequestSafe)
+        .filter(|method| !REPLICA_REFUSED.contains(method));
+    for name in methods.chain(VARIANTS.iter().copied()) {
+        let method = name.split_once('#').map_or(name, |(method, _)| method);
+        let ws = seed_workspace(&store).await;
+        seed_agent(&store, &ws).await;
+        seed_home(&store, &ws).await;
+        let fixture = fixture(name, &api, &store, &ws).await;
+        let before = event_types(&store, &ws).await;
+
+        let caller = fixture_caller(method, &api, &store).await;
+        // The replica's router dispatches the call inside its own scope
+        // (`WorkspaceApi::replica_scope`); what that scope logged is the
+        // change in the replica's totals.
+        let totals = replica.replica().expect("a replica").scope_totals();
+        let before_call = totals.snapshot();
+        let reply = call_as(&replica, caller, method, fixture.params).await;
+        let counts = totals.snapshot().since(&before_call);
+        let mut problems = Vec::new();
+        if reply.get("error").is_some() {
+            problems.push(format!("error reply {reply}"));
+        }
+        if counts.dispatches != 1 {
+            problems.push("not dispatched in one replica scope".to_owned());
+        }
+        if counts.owner_writes > 0 {
+            problems.push("reached owner-only store work".to_owned());
+        }
+        if counts.owner_local > 0 {
+            problems.push("reached a process-local gate (or spawned a daemon task)".to_owned());
+        }
+        for gate in counts.accepted.keys() {
+            if !REPLICA_ACCEPTED.contains(gate) {
+                problems.push(format!("{gate} reads owner memory on a replica"));
+            }
+        }
+        if counts.writes_opened == 0 {
+            problems.push("opened no write, so the fixture proves nothing".to_owned());
+        }
+        // `publish` returns once the writer appended the row.
+        let after = event_types(&store, &ws).await;
+        let added = &after[before.len()..];
+        let missing: Vec<&str> = fixture
+            .events
+            .iter()
+            .copied()
+            .filter(|expected| !added.iter().any(|seen| seen == expected))
+            .collect();
+        for expected in missing {
+            problems.push(format!("no {expected} event"));
+        }
+        if let Err(effect) = check_effect(fixture.effect, &reply, &api, &store, &ws).await {
+            problems.push(format!("effect: {effect}"));
+        }
+        if !problems.is_empty() {
+            failures.push(format!("{name}: {}; {counts:?}", problems.join("; ")));
+        }
+    }
+    let totals = replica.replica().expect("a replica").scope_totals();
+    assert_eq!(
+        totals.owner_local(),
+        0,
+        "process-local gates on the replica"
+    );
+    assert_eq!(totals.owner_writes(), 0, "owner-only work on the replica");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Concurrent first `note.list` calls on a workspace without a spec, each
 /// in the scope as a separate process would run them, all succeed and seed
 /// one spec: the seed is an insert-if-absent, so a loser writes and

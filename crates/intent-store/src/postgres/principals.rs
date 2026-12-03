@@ -953,6 +953,34 @@ impl PgStore {
         principal_id: &PrincipalId,
         max_guests: u32,
     ) -> Result<CollaboratorAddOutcome> {
+        self.add_workspace_collaborator_capped(
+            workspace_id,
+            principal_id,
+            &|_| Ok(max_guests),
+            false,
+        )
+        .await
+    }
+
+    pub async fn add_workspace_collaborator_reading_cap(
+        &self,
+        workspace_id: &WorkspaceId,
+        principal_id: &PrincipalId,
+        cap: crate::GuestCapFromSettings<'_>,
+    ) -> Result<CollaboratorAddOutcome> {
+        self.add_workspace_collaborator_capped(workspace_id, principal_id, cap, true)
+            .await
+    }
+
+    /// The capped add; `cap` maps the tenant settings document (read in this
+    /// write when `read_settings`, else `None`) to the cap.
+    async fn add_workspace_collaborator_capped(
+        &self,
+        workspace_id: &WorkspaceId,
+        principal_id: &PrincipalId,
+        cap: crate::GuestCapFromSettings<'_>,
+        read_settings: bool,
+    ) -> Result<CollaboratorAddOutcome> {
         let tenant = self.tenant();
         let mut tx = self.begin_write().await?;
         if workspace_id.as_str() != CHIEF_WORKSPACE_ID
@@ -988,6 +1016,18 @@ impl PgStore {
             &now_iso(),
         )
         .await?;
+        // Read under the tenant writer lock, which a settings write also
+        // takes: no cap change lands between this read and the commit.
+        let settings: Option<String> = if read_settings {
+            sqlx::query_scalar("SELECT body FROM tenant_config WHERE tenant_id = $1")
+                .bind(tenant)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?
+        } else {
+            None
+        };
+        let max_guests = cap(settings.as_deref())?;
         if committed_seats(&mut tx, tenant, workspace_id).await? >= u64::from(max_guests) {
             return Ok(CollaboratorAddOutcome::WorkspaceFull);
         }

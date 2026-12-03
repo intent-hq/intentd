@@ -1131,18 +1131,7 @@ impl SettingsRegistry {
         revision: Option<u64>,
         expected: Arc<SettingsSnapshot>,
     ) -> Result<PreparedRepositorySettings> {
-        let mut doc: DocumentMut = text
-            .parse()
-            .map_err(|e| Error::InvalidInput(format!("invalid config.toml: {e}")))?;
-        // An older client or editor may restore the retired batching key
-        // after boot stripped it. Ignore it without relaxing other keys.
-        let file = if doc_has_path(&doc, "agents.flushQueuedMessages") {
-            let mut supported = doc.clone();
-            doc_remove(&mut supported, "agents.flushQueuedMessages");
-            SettingsFile::parse_str(&supported.to_string())?
-        } else {
-            SettingsFile::parse_str(text)?
-        };
+        let (mut doc, file) = parse_document(text)?;
         sync_normalized_compounds(&mut doc, &file)?;
         let inner = self.inner.lock().expect("settings registry lock poisoned");
         // A watcher captures this identity before reading the file. Preparing
@@ -1273,6 +1262,42 @@ impl SettingsRegistry {
 /// Build the read snapshot: file JSON ⊕ pins, typed re-parse, and per-key
 /// origins (`flag` if pinned, `file` if present in the document, else
 /// `default`).
+/// Parse a settings document's text as a reload does: the TOML document
+/// and its typed settings.
+fn parse_document(text: &str) -> Result<(DocumentMut, SettingsFile)> {
+    let doc: DocumentMut = text
+        .parse()
+        .map_err(|e| Error::InvalidInput(format!("invalid config.toml: {e}")))?;
+    // An older client or editor may restore the retired batching key
+    // after boot stripped it. Ignore it without relaxing other keys.
+    let file = if doc_has_path(&doc, "agents.flushQueuedMessages") {
+        let mut supported = doc.clone();
+        doc_remove(&mut supported, "agents.flushQueuedMessages");
+        SettingsFile::parse_str(&supported.to_string())?
+    } else {
+        SettingsFile::parse_str(text)?
+    };
+    Ok((doc, file))
+}
+
+/// The guest cap (`sharing.maxGuestsPerWorkspace`) a stored settings
+/// document sets, for a write that reads the document itself
+/// (`workspace.members.add` on an orchestrator tenant): the default before
+/// the first write. No startup pin sets it, so the document alone decides.
+///
+/// # Errors
+/// When the stored document does not parse.
+pub(crate) fn stored_guest_cap(text: Option<&str>) -> Result<u32> {
+    match text {
+        None => Ok(SettingsFile::default().sharing.max_guests_per_workspace),
+        // As the registry loads a stored document: legacy keys tolerated.
+        Some(text) => Ok(SettingsFile::parse_str_with_legacy(text)?
+            .0
+            .sharing
+            .max_guests_per_workspace),
+    }
+}
+
 fn build_snapshot(inner: &Inner) -> Result<SettingsSnapshot> {
     let mut json = file_json(&inner.file)?;
     for (path, pin) in &inner.pins {

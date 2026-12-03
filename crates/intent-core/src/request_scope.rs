@@ -29,7 +29,7 @@
 //! raw spawns out of `intent-services` and `intent-store`.
 //! See `docs/ARCHITECTURE.md` (monorepo), "Owner work vs request writes".
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -51,70 +51,85 @@ pub struct ScopeCounts {
     pub accepted: Vec<&'static str>,
 }
 
-/// Owner-local state that request-safe methods may still reach in stage C,
-/// with why it is correct now and what stage D needs instead. Stage C runs
-/// every request in the owner process, so this state still sees every
-/// request; a replica would not. Each entry is listed, never silent.
+/// Owner-local state that request-safe methods may still reach, with why
+/// it is correct and what a replica (stage D: a process serving the tenant
+/// without its lease, `Services::is_replica`) does instead. On the owner,
+/// every agent runs and every setup opens in this process, so this state
+/// sees all of it. Each entry is listed, never silent; the replica's own
+/// rerun of every request-safe fixture (`request_safe_methods_run_on_a_replica`)
+/// allows only `event_writer`, `event_fanout` and `line_attribution_recompute`
+/// there.
 pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
     (
         "event_writer",
         "the event bus hands a durable event to its writer task, which appends it as the \
-         owner outside the scope; stage D needs the append in the request's own write \
-         (or a cross-process event writer)",
+         owner outside the scope (on a replica, as a request write of that process). \
+         Replica-safe: the row reaches the shared log either way. Moving the append into \
+         the request's own write waits for the cross-process event fabric",
     ),
     (
         "event_fanout",
         "the event bus fans an event out to this process's subscribers (and the machine's \
-         home relay) only; stage D needs a cross-process fabric so the clients of other \
-         processes see it",
+         home relay) only. Replica-safe with a limit (events are request-reply only): a \
+         replica's clients see that replica's events, other processes' clients read the \
+         durable rows (`event.query`, `events_after`); transient events (discussions, \
+         presence) are not replayed. A cross-process fabric lifts the limit",
     ),
     (
         "agent_activity",
-        "replies read the live agent activity (running agents and the idle grace window) \
-         through `workspace_activity` (`ProcessLocal::accepted_read`); writes to it still \
-         trip. Stage D needs it shared or read from the process that runs the agents",
+        "on the owner, replies read the live agent activity (running agents and the idle \
+         grace window) through `workspace_activity` (`ProcessLocal::accepted_read`); writes \
+         to it still trip. A replica runs no agents and never reads it: its replies \
+         (`Services::reply_activity`) derive activity from the stored session state the \
+         owner's runtime writes at each turn's start and end, which has no grace window \
+         and lags by that write",
     ),
     (
         "display_status_cache",
         "the derived-status caches (displayStatus, waiting, running) decide whether a \
-         transition event is emitted from this process's last observation; stage D needs \
-         a shared baseline",
+         transition event is emitted from this process's last observation. Only the \
+         owner, which runs the agents, keeps them: a replica neither seeds nor records a \
+         baseline and emits no transition, and the owner's next compute catches its \
+         writes up (accepted lag). A replica's rows reply `scriptsRunning` and \
+         `backgroundTasksRunning` false (it runs neither)",
     ),
     (
         "line_attribution_recompute",
         "a note content write schedules this process's debounced recompute of the note's \
          line attribution (derived data; the recompute is store-only, like the request-safe \
          `note.lineAttribution.computeNow`). The debounce and the shutdown drain are per \
-         process; stage D needs the replica to schedule its own recompute, or the recompute \
-         driven by `note:updated` in one process",
+         process. Replica-safe: a replica recomputes after its own writes, and the write \
+         is guarded by the note content the recompute read \
+         (`upsert_note_line_attribution_if_content`), so of two processes' recomputes an \
+         older one never replaces a newer edit's attribution",
     ),
     (
         "agent_attention",
-        "the displayStatus derivation reads this process's parked attention surfacings \
-         (`deferred_attention`) and the agents waiting on a secret request \
+        "on the owner, the displayStatus derivation reads this process's parked attention \
+         surfacings (`deferred_attention`) and the agents waiting on a secret request \
          (`secret_vault`), through `ProcessLocal::accepted_read`; writes to either still \
-         trip. Stage C runs every agent in the owner, so it sees them all; stage D needs \
-         both shared, or the derivation run in the process that runs the agents",
+         trip. A replica runs no agents and reads neither: its derivation leaves both out \
+         (documented), while the stored attention rows and question markers still count",
     ),
     (
         "settings_snapshot",
-        "`workspace.members.add` reads the guest cap (`sharing.maxGuestsPerWorkspace`) \
+        "on a daemon whose settings are its `config.toml` (one process), \
+         `workspace.members.add` reads the guest cap (`sharing.maxGuestsPerWorkspace`) \
          from this process's settings snapshot (`members_add_guest_cap`, a \
          `ProcessLocal::accepted_read` on `settings_registry`); every other access to the \
-         registry, other readers of the cap included, still trips. The cap \
-         is then enforced inside the add's own write, under the tenant writer lock. On \
-         an orchestrator tenant the snapshot follows the Postgres settings document, so \
-         a replica may enforce a cap one follower lag old; stage D needs the cap read \
-         from the document in the write, or that lag accepted",
+         registry, other readers of the cap included, still trips. On a store that keeps \
+         the tenant's settings document (an orchestrator tenant, owner and replicas \
+         alike) the add reads the cap from the document inside its own write, under the \
+         tenant writer lock a settings write also takes, and never reaches this gate",
     ),
     (
         "home_setup_status",
-        "the workspace row a request-safe workspace write replies with carries its home's \
-         setup status from this process's `home_setups` (`attach_workspace_membership`, a \
-         `ProcessLocal::accepted_read`); every other access, the setup's own updates \
-         included, still trips. The status is in memory in the process that opened the \
-         home; stage D needs it shared (or the row's `setup` left to that process), or a \
-         replica replies without a setup in progress",
+        "on the owner, the workspace row a request-safe workspace write replies with \
+         carries its home's setup status from this process's `home_setups` \
+         (`attach_workspace_membership`, a `ProcessLocal::accepted_read`); every other \
+         access, the setup's own updates included, still trips. A replica opens no home \
+         and never reads it: its rows carry no setup in progress (documented); the \
+         owner's events carry it",
     ),
     (
         "app_session",
@@ -128,9 +143,9 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          and its approval, not the install or the granted features: a session survives \
          a reinstall and re-approval of the same bundle, or an approval that narrows \
          features or level, so a later request-safe app method that checks features must \
-         check them in its write too. Stage D needs those changes to end the app's \
-         sessions in every process, so a replica's session stops reading and running \
-         too, not only writing",
+         check them in its write too. A replica opens no app session and refuses both \
+         methods (method routing); ending sessions in every process waits until replicas \
+         can open sessions",
     ),
 ];
 
@@ -158,9 +173,75 @@ pub struct ReplicaScopeTotals {
     writes_opened: AtomicU64,
     owner_writes: AtomicU64,
     owner_local: AtomicU64,
+    accepted: Mutex<BTreeMap<&'static str, u64>>,
+}
+
+/// A point-in-time copy of a replica's [`ReplicaScopeTotals`]; two of them
+/// subtract ([`ReplicaScopeSnapshot::since`]) into what the calls between
+/// them did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplicaScopeSnapshot {
+    /// Calls dispatched inside a replica scope.
+    pub dispatches: u64,
+    /// Store write transactions they opened (or attempted).
+    pub writes_opened: u64,
+    /// Owner-only store work they reached (each refused with `NotOwner`).
+    pub owner_writes: u64,
+    /// Process-local gates they reached ([`owner_local`]).
+    pub owner_local: u64,
+    /// The accepted owner-local gates they handed work to
+    /// ([`accepted_owner_local`]), with how often; gates never reached are
+    /// absent.
+    pub accepted: BTreeMap<&'static str, u64>,
+}
+
+impl ReplicaScopeSnapshot {
+    /// What happened between `earlier` and this snapshot of the same
+    /// replica's totals.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        let accepted = self
+            .accepted
+            .iter()
+            .filter_map(|(gate, count)| {
+                let before = earlier.accepted.get(gate).copied().unwrap_or(0);
+                let added = count.saturating_sub(before);
+                (added > 0).then_some((*gate, added))
+            })
+            .collect();
+        Self {
+            dispatches: self.dispatches.saturating_sub(earlier.dispatches),
+            writes_opened: self.writes_opened.saturating_sub(earlier.writes_opened),
+            owner_writes: self.owner_writes.saturating_sub(earlier.owner_writes),
+            owner_local: self.owner_local.saturating_sub(earlier.owner_local),
+            accepted,
+        }
+    }
 }
 
 impl ReplicaScopeTotals {
+    /// A copy of every total, for a difference across calls
+    /// ([`ReplicaScopeSnapshot::since`]).
+    #[must_use]
+    pub fn snapshot(&self) -> ReplicaScopeSnapshot {
+        ReplicaScopeSnapshot {
+            dispatches: self.dispatches(),
+            writes_opened: self.writes_opened(),
+            owner_writes: self.owner_writes(),
+            owner_local: self.owner_local(),
+            accepted: self.accepted(),
+        }
+    }
+
+    /// The accepted owner-local gates they handed work to, with how often.
+    #[must_use]
+    pub fn accepted(&self) -> BTreeMap<&'static str, u64> {
+        self.accepted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Calls dispatched inside a replica scope.
     #[must_use]
     pub fn dispatches(&self) -> u64 {
@@ -275,7 +356,17 @@ pub fn accepted_owner_local(gate: &'static str) {
         ACCEPTED_OWNER_LOCAL.iter().any(|(name, _)| *name == gate),
         "{gate} is not in ACCEPTED_OWNER_LOCAL"
     );
-    let _ = REQUEST_WRITE.try_with(|log| log.lock().accepted.push(gate));
+    let _ = REQUEST_WRITE.try_with(|log| {
+        log.lock().accepted.push(gate);
+        if let Some(totals) = &log.replica {
+            *totals
+                .accepted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(gate)
+                .or_default() += 1;
+        }
+    });
 }
 
 /// The tripwire: `gate` is process-local (it orders work only inside this
@@ -729,10 +820,29 @@ mod tests {
             });
         })
         .await;
+        let after_first = totals.snapshot();
         let second = ScopeLog::for_replica(totals.clone());
-        scope(second.clone(), async { record_write_opened() }).await;
+        scope(second.clone(), async {
+            record_write_opened();
+            accepted_owner_local("event_fanout");
+        })
+        .await;
 
         assert_eq!(totals.dispatches(), 2);
+        assert_eq!(
+            totals.accepted(),
+            BTreeMap::from([("event_writer", 1), ("event_fanout", 1)])
+        );
+        assert_eq!(
+            totals.snapshot().since(&after_first),
+            ReplicaScopeSnapshot {
+                dispatches: 1,
+                writes_opened: 1,
+                accepted: BTreeMap::from([("event_fanout", 1)]),
+                ..ReplicaScopeSnapshot::default()
+            },
+            "the difference is the second call alone"
+        );
         assert_eq!(totals.writes_opened(), 4);
         assert_eq!(totals.owner_local(), 1, "declared bookkeeping is not a hit");
         assert_eq!(totals.owner_writes(), 1);
