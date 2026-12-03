@@ -142,12 +142,13 @@ pub(crate) fn compute(listing: &OpenPrFilesListing, number: u64, base: &str) -> 
 pub(crate) fn carry(previous: Option<&[OverlapMark]>, overlaps: &Overlaps) -> Vec<OverlapMark> {
     let mut marks = overlaps.marks.clone();
     for mark in previous.unwrap_or_default() {
-        let unknown = !overlaps.own_complete
-            || if overlaps.listed.contains(&mark.number) {
-                !overlaps.settled.contains(&mark.number)
-            } else {
-                !overlaps.listing_complete
-            };
+        // Absence from a complete listing proves the PR closed, whatever
+        // else the read could not see.
+        let unknown = if overlaps.listed.contains(&mark.number) {
+            !overlaps.own_complete || !overlaps.settled.contains(&mark.number)
+        } else {
+            !overlaps.listing_complete
+        };
         if unknown && !marks.iter().any(|m| m.number == mark.number) {
             marks.push(mark.clone());
         }
@@ -309,8 +310,12 @@ mod tests {
         let read = compute(&cut, 42, "main").unwrap();
         assert_eq!(numbers(carry(Some(&previous), &read)), [9, 10]);
 
-        // With this PR's own files cut, nothing can be ruled out.
+        // With this PR's own files cut, no listed PR can be ruled out, but
+        // the complete page still proves #7 closed.
         cut.prs[0].files_complete = false;
+        let read = compute(&cut, 42, "main").unwrap();
+        assert_eq!(numbers(carry(Some(&previous), &read)), [8, 9, 10]);
+        cut.complete = false;
         let read = compute(&cut, 42, "main").unwrap();
         assert_eq!(numbers(carry(Some(&previous), &read)), [7, 8, 9, 10]);
         assert_eq!(numbers(carry(None, &read)), [10]);
