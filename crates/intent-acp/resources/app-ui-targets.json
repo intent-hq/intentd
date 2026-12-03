@@ -184,6 +184,19 @@
     "category": "settings"
   },
   {
+    "id": "voice",
+    "tab": "input",
+    "hashAliases": [
+      "voice"
+    ],
+    "scrollSelector": "#voice",
+    "highlightSelector": "[data-highlight-id=\"voice\"]",
+    "label": "Settings: Voice Dictation",
+    "route": "/settings?tab=input#voice",
+    "description": "Voice dictation: provider, API keys, Local Whisper models, language and vocabulary.",
+    "category": "settings"
+  },
+  {
     "id": "autocomplete",
     "tab": "input",
     "hashAliases": [
