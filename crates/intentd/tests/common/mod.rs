@@ -719,6 +719,9 @@ pub fn hermetic_serve_command_fixed_port(data_dir: &Path) -> std::process::Comma
 /// `env_remove` or an inherited host value does not). Every daemon fixture
 /// passes through here — `serve_spawn_lint.rs` requires it — so no restart
 /// can quietly resume an interrupted turn on a headless CI runner.
+///
+/// Drops the runner's command-scope git configuration with the same
+/// caller-wins rule ([`clear_inherited_git_config`]).
 pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Path) {
     let resume_is_caller_owned = cmd.get_envs().any(|(key, value)| {
         key == std::ffi::OsStr::new(RESUME_ON_START_TEST_DEFAULT_ENV) && value.is_some()
@@ -727,6 +730,7 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
         cmd.env(RESUME_ON_START_TEST_DEFAULT_ENV, "off");
     }
     intentd_test_support::apply_test_egress(cmd);
+    clear_inherited_git_config(cmd);
     let gh_config_dir = data_dir.join("gh-config");
     match std::fs::create_dir(&gh_config_dir) {
         Ok(()) => {}
@@ -778,9 +782,10 @@ pub fn hermetic_fixture_identity(cmd: &mut std::process::Command, data_dir: &Pat
 /// `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`. Inside an Intent agent these
 /// carry Intent's own GitHub credential helpers, which CI never has
 /// (intentd#3992). A value the command already sets is the test's and stays,
-/// so call order does not matter. A test that sets `GIT_CONFIG_COUNT` sets
-/// its `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` pairs too.
-pub fn clear_inherited_git_config(cmd: &mut std::process::Command) {
+/// so a repeat [`hermetic_fixture_identity`] after overrides keeps it. A test
+/// that sets `GIT_CONFIG_COUNT` sets its `GIT_CONFIG_KEY_<n>` /
+/// `GIT_CONFIG_VALUE_<n>` pairs too.
+fn clear_inherited_git_config(cmd: &mut std::process::Command) {
     let inherited = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
         .filter(|key| key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_"));
@@ -835,7 +840,8 @@ pub fn mock_github_token(cmd: &mut std::process::Command, data_dir: &Path, token
 /// `portable_pty` snapshots the environment at construction; `env_remove` deletes
 /// inherited entries from that snapshot as well as explicit overrides. The
 /// snapshot cannot tell an inherited resume-on-start value from an explicit
-/// one, so PTY daemons always take the constructor's `off` pin.
+/// one, so PTY daemons always take the constructor's `off` pin. Git config
+/// is the same: a PTY test sets its own `GIT_CONFIG_*` after this call.
 pub fn hermetic_pty_fixture_identity(cmd: &mut portable_pty::CommandBuilder, data_dir: &Path) {
     let isolated = hermetic_serve_command(data_dir);
     for (key, value) in isolated.get_envs() {

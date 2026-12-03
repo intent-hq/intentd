@@ -594,7 +594,6 @@ impl FakeE2b {
             .stdout(log.try_clone().unwrap())
             .stderr(log);
         common::hermetic_fixture_identity(&mut serve, &dir);
-        common::clear_inherited_git_config(&mut serve);
         group.join(&mut serve);
         let mut child = tokio::process::Command::from(serve).spawn().unwrap();
         tokio::spawn(async move { child.wait().await });
