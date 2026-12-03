@@ -659,6 +659,10 @@ pub struct ServedReplica {
     state: tokio::sync::watch::Receiver<TenantState>,
     /// The lease watcher; aborted by [`ServedReplica::shutdown`] and on drop.
     watcher: tokio::task::AbortHandle,
+    /// The client listeners [`ServedReplica::listen`] started, stopped
+    /// first by [`ServedReplica::shutdown`].
+    #[cfg(unix)]
+    listeners: Arc<std::sync::Mutex<Vec<crate::listen::ListenersStop>>>,
 }
 
 impl Drop for ServedReplica {
@@ -693,7 +697,8 @@ pub async fn serve_replica(
 
 /// Serve tenant `tenant` as a replica (stage D; the orchestrator's
 /// `INTENTD_ORCHESTRATOR_REPLICA`): another instance holds its lease, and
-/// this process serves its clients beside it. It opens a request store
+/// this process serves its clients beside it, dispatching every router call
+/// inside the request-write scope. It opens a request store
 /// handle (`Store::open_postgres_request`: no claim, and owner-only store
 /// work refuses it), and builds the tenant's `Services` as
 /// [`serve_tenant`] does, marked as a replica, with an adopt-only settings
@@ -778,12 +783,15 @@ pub async fn serve_replica_with(
         holder: holder_rx,
         state: state_rx,
         watcher,
+        #[cfg(unix)]
+        listeners: Arc::default(),
     })
 }
 
 /// The replica's lease watcher: every `poll`, read the tenant lease's live
 /// holder and the tenant state and publish each change. A failed read is
-/// logged and keeps the last value. Ends once nobody watches.
+/// logged and keeps the last value. Runs until the replica aborts it
+/// ([`ServedReplica::shutdown`], or its drop).
 async fn watch_lease(
     store: Store,
     tenant: String,
@@ -791,7 +799,7 @@ async fn watch_lease(
     holder: tokio::sync::watch::Sender<Option<String>>,
     state: tokio::sync::watch::Sender<TenantState>,
 ) {
-    while !holder.is_closed() || !state.is_closed() {
+    loop {
         tokio::time::sleep(poll).await;
         match store.tenant_lease_holder().await {
             Ok(now) => {
@@ -924,6 +932,10 @@ impl ServedReplica {
         .await?;
         let closed = self.closed();
         let stop = listeners.stopper();
+        self.listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(stop.clone());
         let connections = self.connections.clone();
         let tenant = self.tenant.clone();
         tokio::spawn(async move {
@@ -939,16 +951,29 @@ impl ServedReplica {
         Ok(listeners)
     }
 
-    /// Stop the replica: close its client connections, stop its settings
-    /// follower and lease watcher, end its PTYs and host commands, then
-    /// drain its store writers. There is no lease to release.
+    /// Stop the replica: stop its client listeners and close their
+    /// connections, stop its settings follower and lease watcher, end its
+    /// PTYs and host commands, then drain its store writers. There is no
+    /// lease to release.
     pub fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        #[cfg(unix)]
+        let listeners: Vec<_> = self
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
         let tenant = self.tenant.clone();
         let services = self.services.clone();
         let connections = self.connections.clone();
         let follower = self.settings_follower.clone();
         let watcher = self.watcher.clone();
         async move {
+            // No new client once the drain starts.
+            #[cfg(unix)]
+            for stop in listeners {
+                stop.stop().await;
+            }
             let closed = connections.close_all();
             follower.stop().await;
             watcher.abort();
@@ -1532,6 +1557,54 @@ mod tests {
         .await
         .unwrap_err();
         assert!(refused.to_string().contains("max 1"), "{refused}");
+    }
+
+    /// Every owner starter does nothing on a replica's `Services`: it
+    /// counts the call, and nothing starts (no agent manager, no loops).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_owner_starter_does_nothing_on_a_replica() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("db.sqlite")).await.unwrap();
+        let bus = EventBus::new(store.clone());
+        let secrets = Arc::new(intent_core::FileSecretStore::with_path(
+            dir.join("secrets.json"),
+        ));
+        let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
+        let (_holder, watching) = tokio::sync::watch::channel(Some("orch-a".to_owned()));
+        let services = tenant_services(
+            store,
+            bus.clone(),
+            &dir,
+            Arc::new(PrimaryReverseRegistry::new()),
+            secrets,
+            settings,
+            Some(ReplicaState::new(watching)),
+        );
+        let state = services.replica().expect("a replica").clone();
+        let fence = TenantFence::new();
+        let admission = Unfenced(fence.clone());
+        let mut runner = intent_core::tenant_fence::SelfFence::new(fence.clone());
+
+        let recovered = recover_tenant(&services, &bus, &dir, &fence).await;
+        assert!(recovered.is_err_and(|failed| failed.agents.is_none()));
+        assert!(prepare_resume(&services, &fence).await.is_none());
+        crate::tenant_watch::restore_repository_binding(&services).await;
+        crate::tenant_watch::start(&services, &bus, &admission, &mut runner);
+        crate::mcp::start_tenant_mcp(&services, &mut runner);
+        let runtime =
+            TenantRuntime::start(&services, &dir, &admission, &admission, &mut runner).await;
+        assert_eq!(runtime.loops_running(), 0);
+        assert_eq!(runtime.tasks_running(), 0);
+        assert_eq!(
+            intent_app::agents::restore_startup_queues(&services)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(state.refused_starts(), 7);
+        assert!(services.agent_manager().is_none());
     }
 
     /// The default claim wait outlasts a crashed instance's lease twice over.

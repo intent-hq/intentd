@@ -96,11 +96,13 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
 /// Set to `1` (or `true`) to serve a tenant whose lease another instance
 /// holds as a **replica** (`serve::serve_replica`) instead of waiting for
 /// that lease: the process claims nothing, starts none of the tenant's
-/// owner work and dispatches every client call inside the request-write
-/// scope. Off when unset, empty, `0` or `false`; read once at start. Needs
+/// owner work and dispatches every router call inside the request-write
+/// scope (which methods it serves at all is the router's replica gate).
+/// Off when unset, empty, `0` or `false`; read once at start. Needs
 /// [`REQUEST_WRITES_ENV`] on ([`replica_from_env`]). A free lease is still
-/// claimed, so the first instance to start owns the tenant. Test
-/// deployments only.
+/// claimed (the first instance to start owns the tenant), and a lease held
+/// under this instance's own id (a restart within its TTL) is waited out
+/// and claimed, never served as a replica. Test deployments only.
 pub const REPLICA_ENV: &str = "INTENTD_ORCHESTRATOR_REPLICA";
 
 /// Whether [`REPLICA_ENV`]'s value turns replica mode on, given whether

@@ -268,7 +268,10 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 Ok(Serving::Held(held)) => held,
                 Err(error) => break Err(format!("tenant {tenant}: {error}")),
             };
-            if replica {
+            // Never a replica of this instance's own lease (a restart within
+            // its TTL, under a stable instance id): that lease has no live
+            // owner behind it, so wait it out and claim, as before.
+            if replica && held.owner != instance {
                 // Serve it beside the holder instead of waiting: nothing is
                 // claimed, so a signal from here on releases nothing of it.
                 tracing::info!(tenant, owner = %held.owner, "the tenant lease is held: serving as a replica");
@@ -354,7 +357,16 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             Some(tenant) = replica_closed.recv() => {
                 tracing::warn!(tenant, "the tenant is closed: this replica stops serving it");
                 if let Some(at) = replicas.iter().position(|replica| replica.tenant() == tenant) {
-                    replicas.swap_remove(at).shutdown().await;
+                    let stopping = replicas.swap_remove(at).shutdown();
+                    // Bounded: this loop must keep handling stop signals and
+                    // the owned tenants' fence reports.
+                    if tokio::time::timeout(REPLICA_STOP_BUDGET, stopping).await.is_err() {
+                        tracing::error!(
+                            tenant,
+                            budget_ms = REPLICA_STOP_BUDGET.as_millis(),
+                            "stopping the closed tenant's replica timed out"
+                        );
+                    }
                 }
             }
             () = &mut shutdown => {

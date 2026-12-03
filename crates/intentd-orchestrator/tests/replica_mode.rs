@@ -261,6 +261,14 @@ async fn every_dispatch_on_a_replica_runs_in_the_request_scope() {
     // refused or recorded, never written as the owner.
     let _ = call(services, "workspace.archive", json!({ "workspaceId": ws })).await;
     assert_eq!(totals.dispatches(), 3, "an owner-only method is scoped too");
+    let workspace = owner_store
+        .get_workspace(&ws)
+        .await
+        .expect("read the workspace");
+    assert!(
+        !workspace.archived,
+        "nothing archived the workspace from the replica"
+    );
 
     // The note is in the tenant's rows: the owner reads it.
     let stored = owner_store
@@ -366,15 +374,16 @@ async fn a_burst_of_requests_leaves_no_task_behind_on_a_replica() {
             .metrics()
             .num_alive_tasks()
     };
-    let mut baseline = alive();
-    until("the replica to settle", || {
+    // Settled: the same count on 10 reads in a row.
+    let (mut last, mut same) = (alive(), 0);
+    until("the replica's task count to settle", || {
         let now = alive();
-        let settled = now <= baseline;
-        baseline = baseline.min(now);
-        settled
+        same = if now == last { same + 1 } else { 0 };
+        last = now;
+        same >= 10
     })
     .await;
-    let baseline = alive();
+    let baseline = last;
 
     for i in 0..20 {
         let note = create_note(&services, &ws, &format!("burst {i}")).await;
@@ -471,6 +480,12 @@ async fn a_replica_adopts_settings_without_the_owner_hooks() {
     .await;
     wait_for_setting(served.services(), "identity.provider", &json!("gitlab")).await;
     wait_for_setting(owner.services(), "identity.provider", &json!("gitlab")).await;
+    // A follower adopts one revision at a time, hooks included, before it
+    // polls again: once each has adopted a later write, the hooks of the
+    // `identity.provider` adoption have run (or were skipped).
+    write_settings(&pool, &tenant, "writer", "git.autoCommit", json!(false)).await;
+    wait_for_setting(served.services(), "git.autoCommit", &json!(false)).await;
+    wait_for_setting(owner.services(), "git.autoCommit", &json!(false)).await;
     until("the owner's re-key to start", || {
         owner.services().identity_rekeys_started() > before_owner
     })

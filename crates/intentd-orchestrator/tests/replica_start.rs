@@ -299,3 +299,80 @@ async fn a_replica_without_request_writes_does_not_start() {
         assert_eq!(tenant_holder(&pool, &tenant).await, None, "{extra:?}");
     }
 }
+
+/// A restart of the lease holder itself (the same instance id, back within
+/// the lease's TTL) never becomes a replica of its own lease: it waits for
+/// that lease as before, so the tenant gets an owner again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_of_the_holder_waits_for_its_own_lease_instead_of_replicating() {
+    let Some(url) = url() else { return };
+    let pool = connect(&url).await;
+    let run = run_id();
+    let (tenant, instance) = (format!("replica-self-{run}"), format!("a-{run}"));
+    // The holder's previous life: its lease is still live.
+    let (_store, keeper) = hold(&pool, &tenant, &instance).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("a.log");
+    let mut child = start(
+        &url,
+        &tenant,
+        &instance,
+        &dir.path().join("a"),
+        &log,
+        &[
+            (REPLICA_ENV, "1"),
+            (REQUEST_WRITES_ENV, "1"),
+            (CLAIM_WAIT_ENV, "0"),
+        ],
+    );
+    assert_eq!(exit_code(&mut child).await, Some(1));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("waiting for the tenant lease"), "{text}");
+    assert!(!text.contains("serving the tenant as a replica"), "{text}");
+    drop(keeper);
+}
+
+/// Once the tenant is closed, a replica stops serving it; with nothing
+/// else served, the process exits 1 ("every tenant stopped").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_stops_once_the_tenant_is_closed() {
+    let Some(url) = url() else { return };
+    let pool = connect(&url).await;
+    let run = run_id();
+    let (tenant, owner, replica) = (
+        format!("replica-close-{run}"),
+        format!("a-{run}"),
+        format!("b-{run}"),
+    );
+    let (store, keeper) = hold(&pool, &tenant, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("b.log");
+    let mut child = start(
+        &url,
+        &tenant,
+        &replica,
+        &dir.path().join("b"),
+        &log,
+        &[
+            (REPLICA_ENV, "1"),
+            (REQUEST_WRITES_ENV, "1"),
+            (CLAIM_WAIT_ENV, "0"),
+        ],
+    );
+    logged(&log, "serving the tenant as a replica").await;
+    for state in [
+        intent_store::TenantState::Closing,
+        intent_store::TenantState::Closed,
+    ] {
+        store.move_tenant_state(state).await.unwrap();
+    }
+    assert_eq!(exit_code(&mut child).await, Some(1));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("stopped serving the tenant as a replica"),
+        "{text}"
+    );
+    assert!(text.contains("every tenant stopped"), "{text}");
+    assert_eq!(leases_held_by(&pool, &tenant, &replica).await, 0);
+    drop(keeper);
+}
