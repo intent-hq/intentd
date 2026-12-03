@@ -118,7 +118,9 @@ impl IntegrityReport {
     }
 }
 
-/// Run `PRAGMA integrity_check` and attribute each problem. Read-only.
+/// Run `PRAGMA integrity_check` and attribute each problem. When it is clean,
+/// also check for drift between the message search tables and
+/// `agent_message`, which the pragma cannot see. Read-only.
 ///
 /// # Errors
 ///
@@ -140,7 +142,18 @@ pub async fn check_integrity(pool: &SqlitePool) -> Result<IntegrityReport> {
             });
         }
     }
-    problems.extend(message_search_drift(pool).await?);
+    // Damaged pages can make the drift query fail too; keep the pragma's
+    // attribution alone then, and never let the drift check fail the report.
+    if problems.is_empty() {
+        match message_search_drift(pool).await {
+            Ok(drift) => problems.extend(drift),
+            Err(e) => problems.push(IntegrityProblem {
+                message: format!("message search drift check could not run: {e}"),
+                table: None,
+                repairable: None,
+            }),
+        }
+    }
     Ok(IntegrityReport { problems })
 }
 
@@ -150,6 +163,8 @@ pub async fn check_integrity(pool: &SqlitePool) -> Result<IntegrityReport> {
 /// (intent-hq/intent#10613). New messages then collide with stale
 /// `agent_message_search_ctx` rows and fail to persist. Both tables are
 /// rebuilt together, so a mismatch in the context table stands for both.
+/// A renumbering that lands each stale row on a message with the same agent
+/// and role is not seen, but it also cannot cause an insert collision.
 async fn message_search_drift(pool: &SqlitePool) -> Result<Option<IntegrityProblem>> {
     let has_ctx: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema \

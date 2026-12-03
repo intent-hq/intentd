@@ -8559,8 +8559,8 @@ fn check_data_dir_writable(config: &Config) -> anyhow::Result<()> {
 
 /// Report database health metrics for diagnostics (STAB-15 observability).
 /// Runs read-only integrity and space queries; never checkpoints the WAL.
-/// Returns false when `PRAGMA integrity_check` reports any problem or cannot
-/// run, so doctor exits non-zero: a damaged search index blocks writes until
+/// Returns false when `PRAGMA integrity_check` or the message search drift
+/// check reports any problem or cannot run, so doctor exits non-zero: a damaged search index blocks writes until
 /// `intentd repair-indexes` rebuilds it (intent-hq/intent#8592). The space
 /// and pool metrics stay informational.
 async fn report_db_health(
