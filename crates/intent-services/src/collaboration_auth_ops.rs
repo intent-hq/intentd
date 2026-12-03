@@ -2945,7 +2945,9 @@ mod tests {
             user_code: "saved-code".into(),
             verification_uri: "https://github.com/login/device".into(),
             interval: 60,
-            deadline: Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(900)),
+            // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
+            deadline: Instant::now()
+                + intentd_test_support::uncapped_test_timeout(Duration::from_secs(900)),
             phase: FlowPhase::Pending,
         });
         if final_close {

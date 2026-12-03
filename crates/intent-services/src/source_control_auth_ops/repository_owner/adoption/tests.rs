@@ -1067,7 +1067,8 @@ async fn attached_same_account_refresh_preserves_real_ticket_quota_and_rejects_o
         .directory
         .record_backoff(
             ticket.dispatch_stamp(),
-            Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(3600))
+            // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
+            Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(3600))
         )
         .unwrap());
     assert!(f

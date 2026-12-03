@@ -14,7 +14,8 @@ const NPM_VERSION_ENV: &str = "INTENT_NPM_SMOKE_VERSION";
 
 /// A cold download of a package with a native binary on a slow runner.
 fn download_budget() -> Duration {
-    intentd_test_support::test_timeout(Duration::from_secs(300))
+    // uncapped-budget: allow — #[ignore] npm download smoke, run by scripts/npm-provider-smoke.sh
+    intentd_test_support::uncapped_test_timeout(Duration::from_secs(300))
 }
 
 /// The output of a CLI whose install script never ran (`opencode-ai`,

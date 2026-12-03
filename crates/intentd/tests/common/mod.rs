@@ -127,23 +127,22 @@ fn force_hermetic_root_guard() {
     intentd_test_support::block_test_egress();
 }
 
-/// Apply the timeout multiplier from the environment for coverage
-/// instrumentation: delegates to [`intentd_test_support::test_timeout`]
-/// (`INTENTD_TEST_TIMEOUT_MULTIPLIER`, defaults to 1.0, never below 1.0,
-/// capped at 20x, saturating to `Duration::MAX`).
+/// [`intentd_test_support::test_timeout`]: `base` stretched by
+/// `INTENTD_TEST_TIMEOUT_MULTIPLIER` (3 under coverage) and capped at
+/// [`intentd_test_support::STEP_CEILING`], below nextest's kill.
 pub fn test_timeout(base: Duration) -> Duration {
     intentd_test_support::test_timeout(base)
 }
 
 /// Shared budget for waiting on daemon startup (UDS/socket ready): 60s base,
 /// scaled by `INTENTD_TEST_TIMEOUT_MULTIPLIER` and capped below nextest's
-/// kill ([`intentd_test_support::capped_test_timeout`]). The generous budget
+/// kill ([`intentd_test_support::test_timeout`]). The generous budget
 /// absorbs coverage-instrumented startup on oversubscribed CI runners; the
 /// cap makes a daemon that never comes up fail with this helper's message
 /// instead of a bare nextest "timed out" (intentd#3972). Every scaled budget
 /// in `common` is capped the same way (`shared_budget_lint`).
 pub fn daemon_startup_timeout() -> Duration {
-    intentd_test_support::capped_test_timeout(Duration::from_secs(60))
+    intentd_test_support::test_timeout(Duration::from_secs(60))
 }
 
 /// Shared budget for one RPC/frame read against a live daemon — UDS
@@ -540,13 +539,13 @@ fn log_tail_section(path: &Path, max_lines: usize) -> String {
     )
 }
 
-/// Panic for a nested single-test run (`claude_npx`, `codex_npx`) still
-/// running at [`intentd_test_support::TEST_BUDGET`]. The nested run has no
-/// whole-test deadline of its own, so a stall after setup can reach this
-/// bound before its capped step fails; the log tail shows the last step.
-#[cfg(unix)]
+/// Panic for a nested single-test run (`claude_npx`, `codex_npx`, the
+/// `wss_integration` import test) still running at
+/// [`intentd_test_support::TEST_BUDGET`]. The nested run has no whole-test
+/// deadline of its own, so a stall after setup can reach this bound before
+/// its capped step fails; the log tail shows the last step.
 #[track_caller]
-fn nested_run_timed_out(test_name: &str, log_path: &Path) -> ! {
+pub fn nested_run_timed_out(test_name: &str, log_path: &Path) -> ! {
     panic!(
         "isolated run of {test_name} still running after {:?}; it is killed now{}",
         intentd_test_support::TEST_BUDGET,
@@ -586,7 +585,7 @@ async fn await_wss_status_impl(
     budget: Duration,
 ) -> serde_json::Value {
     let deadline = tokio::time::Instant::now() + budget;
-    let rpc_budget = intentd_test_support::capped_test_timeout(Duration::from_secs(5));
+    let rpc_budget = intentd_test_support::test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);
     let mut attempts: u32 = 0;
     let mut last: String;
@@ -647,7 +646,7 @@ pub async fn await_wss_stopped_logged(socket: &Path, log_path: &Path) {
 async fn await_wss_stopped_impl(socket: &Path, log_path: Option<&Path>) {
     let budget = daemon_startup_timeout();
     let deadline = tokio::time::Instant::now() + budget;
-    let rpc_budget = intentd_test_support::capped_test_timeout(Duration::from_secs(5));
+    let rpc_budget = intentd_test_support::test_timeout(Duration::from_secs(5));
     let mut backoff = Duration::from_millis(25);
     let mut attempts: u32 = 0;
     let mut last: String;
@@ -1012,7 +1011,7 @@ const CONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 /// Per-phase budget for one connection attempt, scaled by
 /// `INTENTD_TEST_TIMEOUT_MULTIPLIER` and capped like every shared budget.
 fn connect_phase_timeout() -> Duration {
-    intentd_test_support::capped_test_timeout(Duration::from_secs(5))
+    intentd_test_support::test_timeout(Duration::from_secs(5))
 }
 
 /// One failed connection-establishment phase. `transient` marks the
@@ -1394,6 +1393,16 @@ mod tests {
     use std::process::{Command, Stdio};
 
     #[test]
+    fn test_timeout_never_reaches_the_nextest_kill() {
+        // Duration::MAX saturates at any multiplier, so only the cap bounds it.
+        assert_eq!(
+            test_timeout(Duration::MAX),
+            intentd_test_support::STEP_CEILING
+        );
+        assert!(intentd_test_support::STEP_CEILING < intentd_test_support::NEXTEST_KILL);
+    }
+
+    #[test]
     fn guard_kills_process_on_drop() {
         // Spawn a sleep process. Detach all three stdio streams so the child
         // never inherits nextest's stdout/stderr capture pipes — an inherited
@@ -1476,15 +1485,11 @@ mod tests {
                     caught_panic();
                     ready_tx.send((original, retained, owner)).expect("ready");
                     release_rx
-                        .recv_timeout(intentd_test_support::capped_test_timeout(
-                            Duration::from_secs(5),
-                        ))
+                        .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
                         .expect("release");
                 });
                 let (failed_original, failed_retained, failed_owner) = ready_rx
-                    .recv_timeout(intentd_test_support::capped_test_timeout(
-                        Duration::from_secs(5),
-                    ))
+                    .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(5)))
                     .expect("retained");
                 // KEEP_TMP intentionally leaves the original occupied, so name
                 // reuse only applies to the ordinary rename-on-panic policy.

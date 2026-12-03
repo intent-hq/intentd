@@ -21294,26 +21294,23 @@ async fn wss_workspace_import_lifecycle() {
         let mut child = intentd_test_support::GuardedChild::spawn(&mut cmd).unwrap();
         #[cfg(unix)]
         let status = child
-            .wait_with_timeout(common::test_timeout(std::time::Duration::from_secs(180)))
+            .wait_with_timeout(intentd_test_support::TEST_BUDGET)
             .unwrap()
-            .expect("isolated import test timed out");
+            .unwrap_or_else(|| common::nested_run_timed_out(TEST, &log_path));
         #[cfg(not(unix))]
         let mut child = common::DaemonGuard::process_only(cmd.spawn().unwrap());
         #[cfg(not(unix))]
-        let status = tokio::time::timeout(
-            common::test_timeout(std::time::Duration::from_secs(180)),
-            async {
-                loop {
-                    if let Some(status) = child.child_mut().try_wait().unwrap() {
-                        break status;
-                    }
-                    // timing-guard: poll the owned test child's exit within the bounded wait.
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let status = tokio::time::timeout(intentd_test_support::TEST_BUDGET, async {
+            loop {
+                if let Some(status) = child.child_mut().try_wait().unwrap() {
+                    break status;
                 }
-            },
-        )
+                // timing-guard: poll the owned test child's exit within the bounded wait.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect("isolated import test timed out");
+        .unwrap_or_else(|_| common::nested_run_timed_out(TEST, &log_path));
         assert!(
             status.success(),
             "{TEST}: {}",

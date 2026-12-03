@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use intentd_test_support::test_timeout;
+use intentd_test_support::uncapped_test_timeout;
 
 use intent_core::{ContentType, Note, NoteId, NoteMetadata, NoteVisibility, WorkspaceId};
 use intent_store::postgres::{PgPool, PostgresOptions, TenantId, WriterLimits};
@@ -173,7 +174,8 @@ async fn writers_of_two_opens_of_one_tenant_share_one_writer_slot() {
     };
     let patient = PostgresOptions {
         writer: WriterLimits {
-            wait_budget: test_timeout(Duration::from_secs(60)),
+            // uncapped-budget: allow — a writer budget that must outlast this test's capped waits
+            wait_budget: uncapped_test_timeout(Duration::from_secs(60)),
             ..WriterLimits::default()
         },
         ..PostgresOptions::default()

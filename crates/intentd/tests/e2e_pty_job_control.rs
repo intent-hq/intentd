@@ -613,7 +613,7 @@ async fn daemon_in_background_pty_process_group_never_stops_the_session() {
     let started = Instant::now();
     let budget_end = started + TEST_BUDGET;
     let window_end =
-        (started + intentd_test_support::capped_test_timeout(INVARIANT_WINDOW)).min(budget_end);
+        (started + intentd_test_support::test_timeout(INVARIANT_WINDOW)).min(budget_end);
     let setup_deadline = (started + common::daemon_startup_timeout()).min(budget_end);
 
     let mut h = spawn_driver(common::test_tempdir_in("/tmp", "itd-pty-jc-"), fixture);
@@ -826,8 +826,7 @@ mod helper_tests {
 
     #[track_caller]
     fn poll_until(what: &str, mut ok: impl FnMut() -> bool) {
-        let deadline =
-            Instant::now() + intentd_test_support::capped_test_timeout(Duration::from_secs(10));
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         while !ok() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(SCAN_INTERVAL);

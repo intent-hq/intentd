@@ -12,7 +12,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use intent_core::{AgentId, Caller, WorkspaceApi, WorkspaceId};
@@ -119,7 +118,7 @@ fn run_imports(root: &Path, contract: &Value, fault: &str) -> Result<Value, Stri
     }
     let mut child = GuardedChild::spawn(&mut command).unwrap();
     let status = child
-        .wait_with_timeout(intentd_test_support::test_timeout(Duration::from_secs(180)))
+        .wait_with_timeout(intentd_test_support::TEST_BUDGET)
         .unwrap();
     if !status.is_some_and(|status| status.success()) {
         return Err(format!(

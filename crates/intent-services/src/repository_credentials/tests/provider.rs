@@ -1198,7 +1198,9 @@ async fn http_admission_429_during_refresh_keeps_original_quota_and_longest_dead
         .await
         .unwrap()
         .stamp;
-    let floor = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(300));
+    // uncapped-budget: allow — a backoff floor handed to the code under test, not a wait
+    let floor =
+        Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(300));
     *server.handler.lock().unwrap() = Box::new(move |_, _| {
         test.directory.record_backoff(&prior, floor).unwrap();
         let ticket = test

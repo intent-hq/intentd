@@ -16,8 +16,16 @@
 //! ([`NEXTEST_KILL`]), and that kill does not scale. A wait stretched past it
 //! never fires, so a hung daemon is reported as a bare "timed out" instead of
 //! the step that stalled (intentd#3972: a 60 s startup wait reached 180 s at
-//! the 3x multiplier). [`capped_test_timeout`] and [`TestBudget`] keep every
-//! wait under the kill; `ceilings_match_the_nextest_kill` reads the config.
+//! the 3x multiplier). [`test_timeout`] therefore caps every stretched wait
+//! at [`STEP_CEILING`], and [`TestBudget`] bounds a whole multi-step test;
+//! `ceilings_match_the_nextest_kill` reads the config.
+//!
+//! [`uncapped_test_timeout`] is the opt-out, for a duration that is not a
+//! wait (a backoff instant, a production budget that must outlast the
+//! test's waits, two far-future deadlines whose order matters), a manual
+//! `#[ignore]` fixture, or a test whose nextest override raises the kill.
+//! `shared_budget_lint` requires a `// uncapped-budget: allow — <reason>` line above
+//! every use of it and of the raw multiplier.
 
 use std::time::Duration;
 
@@ -37,7 +45,7 @@ const NEXTEST_KILL_SECS: u64 = 180;
 /// the config changes without this.
 pub const NEXTEST_KILL: Duration = Duration::from_secs(NEXTEST_KILL_SECS);
 
-/// Longest single wait [`capped_test_timeout`] returns: two thirds of
+/// Longest single wait [`test_timeout`] returns: two thirds of
 /// [`NEXTEST_KILL`], so the steps before a stalled one have a third left.
 pub const STEP_CEILING: Duration = Duration::from_secs(NEXTEST_KILL_SECS * 2 / 3);
 
@@ -54,25 +62,25 @@ const _: () = assert!(STEP_CEILING.as_secs() <= TEST_BUDGET.as_secs());
 const _: () = assert!(TEARDOWN_MARGIN.as_secs() >= 20);
 
 /// `base` stretched by `INTENTD_TEST_TIMEOUT_MULTIPLIER` (see
-/// [`scale_test_timeout`] for the rules). Wrap every hang-guard budget in a
-/// test — `tokio::time::timeout(test_timeout(Duration::from_secs(5)), …)`,
+/// [`scale_test_timeout`] for the rules) and capped at [`STEP_CEILING`], so
+/// the wait fails with its own message before nextest kills the test. Wrap
+/// every hang-guard budget in a test —
+/// `tokio::time::timeout(test_timeout(Duration::from_secs(5)), …)`,
 /// `Instant::now() + test_timeout(…)` — so slow coverage runs get more time
 /// while ordinary runs keep the base.
 #[must_use]
 pub fn test_timeout(base: Duration) -> Duration {
     let multiplier = std::env::var(TIMEOUT_MULTIPLIER_ENV).ok();
-    scale_test_timeout(base, multiplier.as_deref())
+    cap_test_timeout(base, multiplier.as_deref())
 }
 
-/// [`test_timeout`] capped at [`STEP_CEILING`]: the budget for a wait that
-/// must fail with its own message before nextest kills the test. Shared
-/// helpers that wait on a daemon (startup, one RPC, one connect phase) use
-/// this, never the uncapped stretch (`shared_budget_lint` in
-/// `crates/intentd/tests`).
+/// [`test_timeout`] without the [`STEP_CEILING`] cap (see the module doc for
+/// when). Every use needs a `// uncapped-budget: allow — <reason>` line above it
+/// (`shared_budget_lint`).
 #[must_use]
-pub fn capped_test_timeout(base: Duration) -> Duration {
+pub fn uncapped_test_timeout(base: Duration) -> Duration {
     let multiplier = std::env::var(TIMEOUT_MULTIPLIER_ENV).ok();
-    cap_test_timeout(base, multiplier.as_deref())
+    scale_test_timeout(base, multiplier.as_deref())
 }
 
 /// [`scale_test_timeout`] capped at [`STEP_CEILING`].
@@ -98,11 +106,11 @@ impl TestBudget {
         }
     }
 
-    /// Deadline for one step: [`capped_test_timeout`]`(base)` from now, or
-    /// the whole-test deadline if that comes first.
+    /// Deadline for one step: [`test_timeout`]`(base)` from now, or the
+    /// whole-test deadline if that comes first.
     #[must_use]
     pub fn step(&self, base: Duration) -> tokio::time::Instant {
-        (tokio::time::Instant::now() + capped_test_timeout(base)).min(self.end)
+        (tokio::time::Instant::now() + test_timeout(base)).min(self.end)
     }
 
     /// The whole-test deadline.
@@ -113,8 +121,9 @@ impl TestBudget {
 }
 
 /// The stretch factor `INTENTD_TEST_TIMEOUT_MULTIPLIER` currently asks for,
-/// under the rules of [`timeout_multiplier`] — for a test that scales a
-/// budget itself (`base.mul_f64(test_timeout_multiplier())`).
+/// under the rules of [`timeout_multiplier`]. Not capped: prefer
+/// [`test_timeout`]; a use needs a `// uncapped-budget: allow — <reason>` line above
+/// it (`shared_budget_lint`).
 #[must_use]
 pub fn test_timeout_multiplier() -> f64 {
     timeout_multiplier(std::env::var(TIMEOUT_MULTIPLIER_ENV).ok().as_deref())

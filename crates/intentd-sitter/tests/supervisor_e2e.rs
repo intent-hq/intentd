@@ -742,6 +742,7 @@ fn wait_exit_giving_up_kills_the_fake_daemon_too() {
 #[test]
 #[ignore = "run by wait_helpers_stretch_with_the_timeout_multiplier at the maximum multiplier"]
 fn wait_helpers_scale_probe() {
+    // uncapped-budget: allow — reads the multiplier to skip outside the probe run, not a budget
     if intentd_test_support::test_timeout_multiplier() < 4.0 {
         eprintln!("skipped: run through wait_helpers_stretch_with_the_timeout_multiplier");
         return;

@@ -1055,8 +1055,9 @@ async fn assistant_real_answers_over_wss() {
             }),
         )
         .await;
+        // uncapped-budget: allow — opt-in #[ignore] real-provider evaluation, run by hand
         timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(240)),
+            intentd_test_support::uncapped_test_timeout(Duration::from_secs(240)),
             async {
                 loop {
                     let frame = wss_event(&mut sub, 240).await;

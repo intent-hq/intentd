@@ -125,6 +125,7 @@ fn request_wait(base: Duration) -> Duration {
 const REQUEST_WAIT_MAX_STRETCH: u32 = 4;
 #[cfg(test)]
 fn stretched_request_wait(base: Duration, multiplier: Option<&str>) -> Duration {
+    // uncapped-budget: allow — bounded by REQUEST_WAIT_MAX_STRETCH × base instead
     intentd_test_support::scale_test_timeout(base, multiplier)
         .min(base.saturating_mul(REQUEST_WAIT_MAX_STRETCH))
 }
