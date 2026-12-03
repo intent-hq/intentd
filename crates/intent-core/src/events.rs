@@ -501,6 +501,11 @@ pub const MCP_SERVERS_STATUS_CHANGED: &str = "mcp.servers:status-changed";
 // in sync without leaking secrets.
 pub const SETTINGS_CHANGED: &str = "settings:changed";
 
+// Storage monitoring and cleanup events (PROTOCOL §5.61/§6.5). Global (empty
+// workspace id) and administrator-only.
+pub const STORAGE_UPDATED: &str = "storage:updated";
+pub const STORAGE_CLEANUP_COMPLETED: &str = "storage:cleanup-completed";
+
 // Provider profile events (PROTOCOL §5.54/§6.5). Emitted once per committed
 // `providers.profiles.*` mutation (exactly one profile each); global like
 // `settings:changed` (empty workspace id) and administrator-only. The payload
@@ -796,6 +801,8 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     MCP_NOTIFICATION,
     MCP_SERVERS_STATUS_CHANGED,
     SETTINGS_CHANGED,
+    STORAGE_UPDATED,
+    STORAGE_CLEANUP_COMPLETED,
     PROVIDERS_PROFILES_CHANGED,
     GITHUB_AUTH_CHANGED,
     SOURCE_CONTROL_AUTH_CHANGED,

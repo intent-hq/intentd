@@ -2914,6 +2914,7 @@ async fn cmd_serve_owned(
         use intent_app::RuntimeServicesExt as _;
         services.spawn_repo_cache_upkeep_loop()
     });
+    let storage_monitor_task = orchestration.spawn(|| services.spawn_storage_monitor_loop());
     // External MCP servers (§18.3): the health monitor (periodic ping +
     // auto-restart pushing `mcp.servers:status-changed`) starts immediately;
     // starting the enabled servers themselves is deferred to the background
@@ -3626,6 +3627,8 @@ async fn cmd_serve_owned(
     let _ = idempotency_reap_task.await;
     repo_cache_upkeep_task.abort();
     let _ = repo_cache_upkeep_task.await;
+    storage_monitor_task.abort();
+    let _ = storage_monitor_task.await;
     // Stop watcher lifecycle admission and flush its finite publishers, then
     // finish any admitted git-status branch reconciliation.
     let _ = stop_watchers.send(());

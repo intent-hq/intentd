@@ -169,6 +169,8 @@ pub use script_monitor_repo::ScriptNotificationJob;
 mod script_list_repo;
 mod script_repo;
 mod settings_repo;
+mod storage_repo;
+pub use storage_repo::DiskSpaceSampleRow;
 mod sharing_projection;
 mod stop_redelivery_repo;
 mod subscription_agent_repo;

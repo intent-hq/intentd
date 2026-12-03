@@ -466,6 +466,10 @@ specialist.get guest=allowed member=allowed chat=none
 specialist.list guest=allowed member=allowed chat=none
 stats.getRateHistory guest=allowed member=allowed chat=none
 stats.getUsage guest=allowed member=allowed chat=none
+storage.delete guest=refused member=refused chat=none
+storage.runCleanup guest=refused member=refused chat=none
+storage.scan guest=refused member=refused chat=none
+storage.status guest=refused member=refused chat=none
 system.capabilities guest=allowed member=allowed chat=none
 system.gitCredential guest=refused member=refused chat=none
 system.requestUpdate guest=refused member=refused chat=none

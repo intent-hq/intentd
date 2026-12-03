@@ -104,6 +104,7 @@ mod script_monitors;
 mod scripts;
 mod secrets;
 mod settings;
+mod storage;
 mod task_projection;
 mod tenant_config;
 mod tenant_registry;

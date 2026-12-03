@@ -78,6 +78,7 @@ pub mod repository_request;
 pub mod repository_resource_pages;
 pub mod request_scope;
 pub mod secrets;
+pub mod storage;
 pub mod server_control;
 pub mod settings_file;
 pub mod shutdown;

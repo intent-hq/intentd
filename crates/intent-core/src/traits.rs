@@ -7769,6 +7769,55 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `storage.status`: read-only snapshot of volume space, consumption rate,
+    /// downsampled disk-space history, cached prioritized reclaimable
+    /// inventory, and recent cleanup audit entries (§5.61).
+    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = range_hours;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_status not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.scan`: trigger a single-flight background scan of Intent-managed
+    /// directories using the parallel `gdu`-strategy walker (§5.61).
+    fn storage_scan(&self, force: bool) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = force;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_scan not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.delete`: delete one or more items from the cached prioritized
+    /// inventory by opaque id after re-verifying all safety guards (§5.61).
+    fn storage_delete(&self, item_ids: Vec<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = item_ids;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_delete not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `storage.runCleanup`: execute one immediate pass of the proactive
+    /// cleanup algorithm (or dry-run preview) (§5.61).
+    fn storage_run_cleanup(
+        &self,
+        dry_run: bool,
+        include_archived_workspaces: Option<bool>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (dry_run, include_archived_workspaces);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::storage_run_cleanup not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `agent.memoryUsage`: daemon-wide per-agent memory attribution from the
     /// descendant-tree sampler (§5.5) — `{ sampledAt, totalBytes, agents:
     /// [{ agentId, agentName, workspaceId, provider, model?, rootPid,

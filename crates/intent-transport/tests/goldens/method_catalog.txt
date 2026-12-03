@@ -472,6 +472,10 @@ router specialist.get
 router specialist.list
 router stats.getRateHistory
 router stats.getUsage
+router storage.delete
+router storage.runCleanup
+router storage.scan
+router storage.status
 router system.capabilities
 router task.assignAgent
 router task.convertBlocks

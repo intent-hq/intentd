@@ -1730,6 +1730,30 @@ CREATE TABLE IF NOT EXISTS usage_rate_minutely (
     PRIMARY KEY (tenant_id, bucket_utc)
 );
 
+CREATE TABLE IF NOT EXISTS disk_space_sample (
+    tenant_id text NOT NULL,
+    sampled_at text NOT NULL,
+    available_bytes bigint NOT NULL,
+    total_bytes bigint NOT NULL,
+    mount_point text,
+    PRIMARY KEY (tenant_id, sampled_at)
+);
+
+CREATE TABLE IF NOT EXISTS storage_cleanup_log (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    deleted_at text NOT NULL,
+    path text NOT NULL,
+    category text NOT NULL,
+    tier bigint NOT NULL,
+    bytes_freed bigint NOT NULL,
+    trigger text NOT NULL,
+    PRIMARY KEY (tenant_id, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_storage_cleanup_log_deleted_at
+    ON storage_cleanup_log (tenant_id, deleted_at DESC);
+
 CREATE TABLE IF NOT EXISTS usage_stats_hourly (
     tenant_id text NOT NULL,
     bucket_utc text NOT NULL,

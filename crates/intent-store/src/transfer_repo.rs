@@ -312,6 +312,14 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
         "daemon-global usage-rate accounting, not workspace-scoped",
     ),
     (
+        "disk_space_sample",
+        "daemon-global host disk-space telemetry, not workspace-scoped",
+    ),
+    (
+        "storage_cleanup_log",
+        "daemon-global host cleanup audit log, not workspace-scoped",
+    ),
+    (
         "agent_stop_redelivery",
         "write-through mirror of transient in-memory stop-redelivery runtime state; \
          an armed payload is deliberately dropped on transfer (it is derivable from \

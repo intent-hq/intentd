@@ -449,6 +449,10 @@ specialist.get
 specialist.list
 stats.getRateHistory
 stats.getUsage
+storage.delete
+storage.runCleanup
+storage.scan
+storage.status
 system.capabilities
 system.gitCredential
 task.assignAgent
