@@ -1531,17 +1531,15 @@ async fn request_safe_methods_run_on_a_replica() {
         if counts.writes_opened == 0 {
             problems.push("opened no write, so the fixture proves nothing".to_owned());
         }
-        // The replica's event writer appends asynchronously: wait for it.
-        let mut missing: Vec<&str> = fixture.events.to_vec();
-        for _ in 0..50 {
-            let after = event_types(&store, &ws).await;
-            let added = &after[before.len()..];
-            missing.retain(|expected| !added.iter().any(|seen| seen == expected));
-            if missing.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        // `publish` returns once the writer appended the row.
+        let after = event_types(&store, &ws).await;
+        let added = &after[before.len()..];
+        let missing: Vec<&str> = fixture
+            .events
+            .iter()
+            .copied()
+            .filter(|expected| !added.iter().any(|seen| seen == expected))
+            .collect();
         for expected in missing {
             problems.push(format!("no {expected} event"));
         }

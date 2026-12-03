@@ -306,8 +306,6 @@ async fn a_replica_emits_no_display_status_transition() {
         );
         let before = display_status_events(&owner.store, &ws).await;
         api.maybe_emit_display_status_changed(&ws).await;
-        // The event writer appends asynchronously.
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let emitted = display_status_events(&owner.store, &ws).await - before;
         assert_eq!(emitted, usize::from(emits), "replica: {}", api.is_replica());
     }
