@@ -401,6 +401,7 @@ async fn child_reads_and_messages_its_parent_and_lineage_is_persisted() {
     assert_eq!(metadata["type"], "lineage_message");
     assert_eq!(metadata["fromAgentId"], child_agent.0);
     assert_eq!(metadata["fromWorkspaceId"], child_id.0);
+    assert_eq!(metadata["senderVerified"], true);
     let header = format!(
         "[MESSAGE FROM AGENT Child coordinator, workspace {} \\\"Child follow-up\\\" ({})]",
         child_id.0, child_agent.0

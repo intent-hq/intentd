@@ -232,6 +232,9 @@ impl Services {
                 caller.name, workspace_id.0
             ),
             "fromWorkspaceId": workspace_id.0,
+            // Per-message provenance: only composed sends keep it
+            // (`principal_ops::drop_composed_sender_fields`).
+            "senderVerified": true,
         });
         // The daemon composed this sender (the caller's name and workspace)
         // after checking it, so the send is not re-attributed.

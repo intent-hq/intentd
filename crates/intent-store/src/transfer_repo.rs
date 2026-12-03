@@ -960,6 +960,26 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| Error::Internal(format!("materialize imported provenance failed: {e}")))?;
 
+            // `senderVerified` is daemon-only provenance (PROTOCOL §5.17
+            // "Lineage sender capability"); an archive cannot vouch for it,
+            // so imported messages and queued sends lose it.
+            for sql in [
+                "UPDATE agent_message SET metadata = json_remove(metadata, '$.senderVerified') \
+                 WHERE agent_id IN (SELECT value FROM json_each(?)) \
+                 AND CASE WHEN json_valid(metadata) \
+                   THEN json_type(metadata, '$.senderVerified') IS NOT NULL ELSE 0 END",
+                "UPDATE agent_queue SET payload = json_remove(payload, '$.messageMetadata.senderVerified') \
+                 WHERE agent_id IN (SELECT value FROM json_each(?)) \
+                 AND CASE WHEN json_valid(payload) \
+                   THEN json_type(payload, '$.messageMetadata.senderVerified') IS NOT NULL ELSE 0 END",
+            ] {
+                sqlx::query(sql)
+                    .bind(&imported_agent_ids_json)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Error::Internal(format!("drop imported sender markers failed: {e}")))?;
+            }
+
             let session_rows = sqlx::query(
                 "SELECT s.id, COALESCE(NULLIF(s.resolved_model,''), NULLIF(s.model,''), 'unknown') AS model, \
                  s.token_usage, s.token_usage_baseline FROM agent_session s \
@@ -1978,6 +1998,72 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let last = writer.await.expect("writer task");
         assert!(last > 1, "writer must have committed at least one update");
+    }
+
+    #[tokio::test]
+    async fn transfer_import_drops_imported_sender_verified_markers() {
+        let db = TempDb::new();
+        let store = Store::open(&db.path).await.expect("open target");
+        let t = "2026-01-01T00:00:00Z";
+        let ws = "ws-marker-transfer";
+        let agent = "agent-marker-transfer";
+        let forged = serde_json::json!({
+            "type": "lineage_message", "fromAgentId": "agent-x",
+            "fromWorkspaceId": "ws-other", "senderVerified": true, "keep": 1,
+        });
+        let rows = vec![
+            (
+                "workspace".to_string(),
+                vec![serde_json::json!({
+                    "id": ws, "title": "Marker", "branch": "main",
+                    "created_at": t, "updated_at": t
+                })],
+            ),
+            (
+                "agent_session".to_string(),
+                vec![serde_json::json!({
+                    "id": agent, "workspace_id": ws, "name": "A",
+                    "status": "idle", "created_at": t, "updated_at": t
+                })],
+            ),
+            (
+                "agent_message".to_string(),
+                vec![serde_json::json!({
+                    "id": "m-forged", "agent_id": agent, "seq": 0, "role": "user",
+                    "content": "[]", "metadata": forged.to_string(), "created_at": t
+                })],
+            ),
+            (
+                "agent_queue".to_string(),
+                vec![serde_json::json!({
+                    "id": "q-forged", "agent_id": agent, "position": 0,
+                    "payload": serde_json::json!({ "content": "hi", "messageMetadata": forged })
+                        .to_string(),
+                    "created_at": t
+                })],
+            ),
+        ];
+        store.transfer_import_rows(&rows).await.expect("import");
+
+        let metadata: String =
+            sqlx::query_scalar("SELECT metadata FROM agent_message WHERE id = 'm-forged'")
+                .fetch_one(store.write_pool())
+                .await
+                .expect("message");
+        let metadata: serde_json::Value = serde_json::from_str(&metadata).expect("json");
+        assert!(metadata.get("senderVerified").is_none(), "{metadata}");
+        assert_eq!(metadata["keep"], 1);
+        let payload: String =
+            sqlx::query_scalar("SELECT payload FROM agent_queue WHERE id = 'q-forged'")
+                .fetch_one(store.write_pool())
+                .await
+                .expect("queue");
+        let payload: serde_json::Value = serde_json::from_str(&payload).expect("json");
+        assert!(
+            payload["messageMetadata"].get("senderVerified").is_none(),
+            "{payload}"
+        );
+        assert_eq!(payload["messageMetadata"]["keep"], 1);
     }
 
     #[tokio::test]

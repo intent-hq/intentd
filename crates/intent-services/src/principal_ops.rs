@@ -419,12 +419,14 @@ pub(crate) async fn with_composed_sender<F: std::future::Future>(send: F) -> F::
 const COMPOSED_SENDER_TYPES: [&str; 2] = ["lineage_message", "chief_message"];
 
 /// Drop the sender fields only a composed send may carry: `fromWorkspaceId`,
-/// and a composed `type`, which becomes `replacement` (or is removed).
+/// `senderVerified`, and a composed `type`, which becomes `replacement` (or is
+/// removed).
 fn drop_composed_sender_fields(
     obj: &mut serde_json::Map<String, Value>,
     replacement: Option<&str>,
 ) {
     obj.remove("fromWorkspaceId");
+    obj.remove("senderVerified");
     let composed = obj
         .get("type")
         .and_then(Value::as_str)
@@ -2170,6 +2172,7 @@ mod tests {
                 "fromAgentId": agent.as_str(),
                 "fromAgentName": "Builder, workspace other \"Elsewhere\"",
                 "fromWorkspaceId": "other",
+                "senderVerified": true,
                 "keep": 1,
             })
         };
@@ -2196,6 +2199,7 @@ mod tests {
                 .expect("metadata");
             assert_eq!(sent["type"], json!("agent_message"), "{kind}: {sent}");
             assert!(sent.get("fromWorkspaceId").is_none(), "{kind}: {sent}");
+            assert!(sent.get("senderVerified").is_none(), "{kind}: {sent}");
             assert_eq!(sent["fromAgentId"], json!(agent.as_str()));
             assert_eq!(sent["keep"], json!(1));
 
@@ -2206,6 +2210,7 @@ mod tests {
             assert!(sent.get("type").is_none(), "{kind}: {sent}");
             assert!(sent.get("fromWorkspaceId").is_none(), "{kind}: {sent}");
             assert!(sent.get("fromAgentId").is_none(), "{kind}: {sent}");
+            assert!(sent.get("senderVerified").is_none(), "{kind}: {sent}");
             assert_eq!(sent["keep"], json!(1));
 
             let person = with_caller(wire(&primary.id), async {
@@ -2223,6 +2228,7 @@ mod tests {
             .expect("metadata");
             assert!(person.get("type").is_none(), "{kind}: {person}");
             assert!(person.get("fromWorkspaceId").is_none(), "{kind}: {person}");
+            assert!(person.get("senderVerified").is_none(), "{kind}: {person}");
         }
 
         let composed = with_caller(
@@ -2234,6 +2240,7 @@ mod tests {
         .expect("metadata");
         assert_eq!(composed["type"], json!("lineage_message"));
         assert_eq!(composed["fromWorkspaceId"], json!("other"));
+        assert_eq!(composed["senderVerified"], json!(true));
     }
 
     // --- primary identity refresh from roster reads (intent-hq/intent#5534) --
