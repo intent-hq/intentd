@@ -7091,7 +7091,15 @@ async fn periodic_wal_checkpoint_bounds_wal_under_overlapping_readers() {
         .await
         .unwrap();
 
-    let mut checkpointer = crate::WalCheckpointer::new(256);
+    for pool in [store.write_pool(), store.read_pool()] {
+        let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(limit, 64 * 1024 * 1024, "journal_size_limit on every pool");
+    }
+
+    let mut checkpointer = crate::WalCheckpointer::new(256, 0);
     let body = vec![7_u8; 256 * 1024];
     let mut peak_wal = 0_u64;
     for round in 0..60_i64 {
