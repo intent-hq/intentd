@@ -2323,9 +2323,12 @@ tab to open its default
 content: **Agents** opens the main agent, **Context** the Spec, **Changes** the
 changes list, and **Files** a root README (otherwise the first root file, then a
 file inside a folder). **Browsers** opens the first browser in its list; **Shells**
-opens the first terminal, creating one when none exists. A grey dot on **Browsers**
-means the workspace has open browser tabs; on **Shells**, open terminals or a running
-script. A click in the collapsed
+opens the first terminal, creating one when none exists. Like **Related**, these two
+show only when they have something to list: **Browsers** while the workspace has a
+browser tab or a running script serves a page, **Shells** while it has a terminal or a
+script, or its scripts are still loading or failed to load. Open a new browser or
+terminal from the **File** menu, the command palette, or a panel's new-tab menu. A grey dot on **Shells** means open terminals or a
+running script. Older versions may differ. A click in the collapsed
 rail opens the section's default content immediately. With one pane selected,
 arrow keys select a section without opening main content. With multiple panes
 selected, arrow keys move focus without changing the selection. The focus ring
