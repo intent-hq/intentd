@@ -252,33 +252,64 @@ mod tests {
         }
     }
 
-    /// The `|`-separated terms of a nextest filter, outside parentheses.
-    fn disjuncts(filter: &str) -> Vec<&str> {
-        let mut out = Vec::new();
-        let (mut depth, mut start) = (0i32, 0);
-        for (i, c) in filter.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                '|' if depth == 0 => {
-                    out.push(&filter[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
+    /// `filter` with each predicate call replaced by `#`, and the calls as
+    /// `(name, argument)` in source order; `None` for an unclosed call.
+    fn predicates(filter: &str) -> Option<(String, Vec<(&str, &str)>)> {
+        let (mut skeleton, mut calls, mut rest) = (String::new(), Vec::new(), filter);
+        while let Some(open) = rest.find('(') {
+            let head = &rest[..open];
+            let name_at = head
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map_or(0, |i| i + 1);
+            if name_at == open {
+                skeleton.push_str(&rest[..=open]);
+                rest = &rest[open + 1..];
+                continue;
             }
+            let close = open + rest[open..].find(')')?;
+            skeleton.push_str(&head[..name_at]);
+            skeleton.push('#');
+            calls.push((&head[name_at..], &rest[open + 1..close]));
+            rest = &rest[close + 1..];
         }
-        out.push(&filter[start..]);
-        out
+        skeleton.push_str(rest);
+        Some((skeleton, calls))
     }
 
     /// Whether every term of `filter` is confined to one exact binary outside
-    /// the intentd crate, whose e2e suites share the capped budgets.
+    /// the intentd crate, whose e2e suites share the capped budgets. Fails
+    /// closed: only `|` unions of `&`/`and` intersections parse, so a
+    /// negation, difference, or `or`/`+` spelling never counts as spared.
     fn spares_intentd(filter: &str) -> bool {
-        disjuncts(filter).iter().all(|term| {
-            term.split("binary_id(=")
-                .nth(1)
-                .and_then(|rest| rest.split(')').next())
-                .is_some_and(|binary| !binary.starts_with("intentd::"))
+        let Some((skeleton, calls)) = predicates(filter) else {
+            return false;
+        };
+        let plain = skeleton
+            .split(|c: char| "#&|()".contains(c) || c.is_whitespace())
+            .all(|word| word.is_empty() || word == "and");
+        if !plain || skeleton.matches('(').count() != skeleton.matches(')').count() {
+            return false;
+        }
+        let mut calls = calls.into_iter();
+        let (mut depth, mut term) = (0i32, Vec::new());
+        let mut terms = Vec::new();
+        for c in skeleton.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                '#' => term.push(calls.next().expect("one call per #")),
+                '|' if depth == 0 => terms.push(std::mem::take(&mut term)),
+                _ => {}
+            }
+        }
+        terms.push(term);
+        terms.iter().all(|term| {
+            term.iter().any(|&(name, arg)| {
+                name == "binary_id"
+                    && arg.strip_prefix('=').is_some_and(|binary| {
+                        !binary.is_empty() && binary.split("::").next() != Some("intentd")
+                    })
+            })
         })
     }
 
@@ -288,9 +319,23 @@ mod tests {
         assert!(spares_intentd(
             "binary_id(=intentd-test-support::hanging_fixture) & (test(=a) | test(=b))"
         ));
+        assert!(spares_intentd(
+            "binary_id(=intent-store::a) | (binary_id(=intent-app::b) and test(=c))"
+        ));
         assert!(!spares_intentd("binary_id(=intentd::suite_e2e)"));
+        assert!(!spares_intentd("binary_id(=intentd)"));
         assert!(!spares_intentd("test(/watcher::/)"));
         assert!(!spares_intentd("binary_id(=intent-app::x) | test(=y)"));
+        assert!(!spares_intentd("!binary_id(=intent-store::x)"));
+        assert!(!spares_intentd("not binary_id(=intent-store::x)"));
+        assert!(!spares_intentd(
+            "binary_id(=intent-store::x) or test(/e2e/)"
+        ));
+        assert!(!spares_intentd("binary_id(=intent-store::x) + test(/e2e/)"));
+        assert!(!spares_intentd("all() - binary_id(=intent-store::x)"));
+        assert!(!spares_intentd("binary_id(intent-store::*)"));
+        assert!(!spares_intentd("binary_id(=intent-store::x"));
+        assert!(!spares_intentd(""));
         assert_eq!(parse_period("90s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_period("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_period("1.5s"), None);

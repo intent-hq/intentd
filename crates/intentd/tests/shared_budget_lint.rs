@@ -9,21 +9,33 @@
 //! `intentd_test_support::capped_test_timeout` or `TestBudget`.
 //!
 //! This lint fails, naming `file:line`, on any use of the uncapped stretch
-//! (`test_timeout`, `scale_test_timeout`, `test_timeout_multiplier`) in those
-//! files. The one exception is the `common::test_timeout` re-export itself,
-//! which other suites call. There is no opt-out marker: a wait that must be
-//! longer than `STEP_CEILING` cannot fit in nextest's kill anyway.
+//! in those files: the stretch functions, `TIMEOUT_MULTIPLIER_ENV`,
+//! `mul_f64`/`mul_f32`, and `std::env::var("INTENTD_TEST_TIMEOUT_MULTIPLIER")`
+//! (forwarding the variable with `var_os` to a child is fine). The one
+//! exception is the `common::test_timeout` re-export itself, which other
+//! suites call. There is no opt-out marker: a wait that must be longer than
+//! `STEP_CEILING` cannot fit in nextest's kill anyway.
+//!
+//! Limits: it scans only the files below, so a new suite that promises
+//! capped waits must be added to `FILES`, and it cannot see a multiplier
+//! parsed by other means.
 
 use std::path::{Path, PathBuf};
 
 use intentd_test_support::source_lint::{lex, matching_close, tokenize, workspace_root, Token};
 
-/// The uncapped stretch functions.
+/// Identifiers that stretch a budget without the cap.
 const UNCAPPED: &[&str] = &[
     "test_timeout",
     "scale_test_timeout",
     "test_timeout_multiplier",
+    "timeout_multiplier",
+    "TIMEOUT_MULTIPLIER_ENV",
+    "mul_f64",
+    "mul_f32",
 ];
+
+const MULTIPLIER_ENV: &str = "INTENTD_TEST_TIMEOUT_MULTIPLIER";
 
 /// Directories scanned recursively, relative to the workspace root.
 const DIRS: &[&str] = &[
@@ -33,6 +45,7 @@ const DIRS: &[&str] = &[
 
 /// Single files scanned, relative to the workspace root.
 const FILES: &[&str] = &[
+    "crates/intentd/tests/e2e_pty_job_control.rs",
     "crates/intentd/tests/e2e_remote_launch.rs",
     "crates/intentd/tests/e2e_wss_agent_watch.rs",
     "crates/intentd/tests/e2e_wss_archive_parks_wakes.rs",
@@ -42,7 +55,8 @@ const FILES: &[&str] = &[
 /// 1-based lines of `src` that use an uncapped stretch, outside the body of
 /// a `fn test_timeout` (the re-export) and outside comments and literals.
 fn uncapped_uses(src: &str) -> Vec<usize> {
-    let chars: Vec<char> = lex(src).blanked.chars().collect();
+    let lexed = lex(src);
+    let chars: Vec<char> = lexed.blanked.chars().collect();
     let tokens = tokenize(&chars);
     let mut lines = Vec::new();
     let mut i = 0;
@@ -56,6 +70,13 @@ fn uncapped_uses(src: &str) -> Vec<usize> {
         }
         i += 1;
     }
+    for literal in lexed.literals.iter().filter(|l| l.text == MULTIPLIER_ENV) {
+        let before = tokens.partition_point(|t| t.end <= literal.offset);
+        if before >= 2 && tokens[before - 1].is("(") && tokens[before - 2].is("var") {
+            lines.push(literal.line);
+        }
+    }
+    lines.sort_unstable();
     lines.dedup();
     lines
 }
@@ -120,6 +141,10 @@ fn c() -> Duration { common::test_timeout(Duration::from_secs(60)) }
 fn d() -> f64 { intentd_test_support::test_timeout_multiplier() }
 use intentd_test_support::scale_test_timeout as stretch;
 fn e() -> Duration { test_timeout(Duration::from_secs(1)).min(CAP) + test_timeout(ONE) }
+fn f() -> Duration { BASE.mul_f64(3.0) }
+fn g() -> Option<String> { std::env::var("INTENTD_TEST_TIMEOUT_MULTIPLIER").ok() }
+fn h(cmd: &mut Command) { cmd.env("INTENTD_TEST_TIMEOUT_MULTIPLIER", std::env::var_os("INTENTD_TEST_TIMEOUT_MULTIPLIER").unwrap()); }
+fn i() -> Option<String> { std::env::var(intentd_test_support::TIMEOUT_MULTIPLIER_ENV).ok() }
 "#;
-    assert_eq!(uncapped_uses(src), vec![8, 9, 10, 11]);
+    assert_eq!(uncapped_uses(src), vec![8, 9, 10, 11, 12, 13, 15]);
 }

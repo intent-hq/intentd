@@ -68,11 +68,9 @@ pub fn in_subprocess(test_name: &str) -> bool {
         .stderr(Stdio::from(log));
     let mut child = GuardedChild::spawn(&mut cmd).expect("spawn isolated WSS test");
     let status = child
-        // The nested run's own waits are capped at STEP_CEILING, so its panic
-        // lands in the log before this whole-test bound (and nextest's kill).
         .wait_with_timeout(intentd_test_support::TEST_BUDGET)
         .expect("wait for isolated WSS test")
-        .expect("isolated WSS test timed out");
+        .unwrap_or_else(|| super::nested_run_timed_out(test_name, &log_path));
     assert!(
         status.success(),
         "{test_name} failed: {}",

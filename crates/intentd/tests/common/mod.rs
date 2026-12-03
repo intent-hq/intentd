@@ -540,6 +540,19 @@ fn log_tail_section(path: &Path, max_lines: usize) -> String {
     )
 }
 
+/// Panic for a nested single-test run (`claude_npx`, `codex_npx`) still
+/// running at [`intentd_test_support::TEST_BUDGET`]. The nested run has no
+/// whole-test deadline of its own, so a stall after setup can reach this
+/// bound before its capped step fails; the log tail shows the last step.
+#[cfg(unix)]
+fn nested_run_timed_out(test_name: &str, log_path: &Path) -> ! {
+    panic!(
+        "isolated run of {test_name} still running after {:?}; it is killed now{}",
+        intentd_test_support::TEST_BUDGET,
+        log_tail_section(log_path, RETAINED_LOG_TAIL_LINES)
+    )
+}
+
 /// Poll `system.status` over the daemon's UDS control socket until the WSS
 /// listener is bound — i.e. the response carries `result.port` — and return
 /// that full JSON-RPC response (intent-hq/monorepo#559). The UDS socket can
