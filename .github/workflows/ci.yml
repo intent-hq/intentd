@@ -2363,7 +2363,8 @@ jobs:
   # harness for the repo-root Makefile (every gate target forwards to the
   # monorepo root make with its command-line variables; a standalone clone or
   # an unrelated parent Makefile gets the exit-2 refusal). It also rejects
-  # tracked Python bytecode (scripts/check-no-python-cache.sh). Seconds-long
+  # tracked Python bytecode (scripts/check-no-python-cache.sh) and a declared
+  # rust-version that differs from rust-toolchain.toml. Seconds-long
   # like the other utility jobs, it uses the shared self-hosted-first route.
   release-scripts:
     needs: [route, release-fast-path]
@@ -2442,6 +2443,12 @@ jobs:
         run: ./scripts/check-no-python-cache.sh
       - name: Test the tracked Python bytecode check
         run: ./scripts/test-check-no-python-cache.sh
+      # Cargo refuses a dependency newer than rustc, so a declaration equal
+      # to the pinned toolchain covers the dependency graph without an MSRV job.
+      - name: Check the declared rust-version matches the pinned toolchain
+        run: python3 -I -B scripts/check-rust-version.py
+      - name: Test the rust-version check
+        run: python3 -I -B scripts/test-check-rust-version.py
       - name: Test release metadata and auto-cut guards (offline)
         run: |
           python3 -S scripts/test-release-pr-fast-path.py
