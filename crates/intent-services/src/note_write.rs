@@ -309,7 +309,7 @@ pub(crate) const METADATA_WRITE_MAX_ATTEMPTS: usize = 8;
 /// business: the writer re-reads, re-derives its change from the new row
 /// and writes again, up to [`METADATA_WRITE_MAX_ATTEMPTS`] attempts. A
 /// caller's `expectedVersion` (or another caller-supplied compare-and-swap)
-/// is never retried. On SQLite a write with no expected version has no
+/// is never retried. On the desktop store a write with no expected version has no
 /// `rev` gate, so this never fires there.
 pub(crate) fn retry_metadata_conflict(
     err: &Error,
