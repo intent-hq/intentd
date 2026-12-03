@@ -414,6 +414,33 @@ pub(crate) async fn with_composed_sender<F: std::future::Future>(send: F) -> F::
     COMPOSED_SENDER.scope((), send).await
 }
 
+/// Message types only the daemon composes (inside [`with_composed_sender`]):
+/// the app shows them as from another workspace or from the Assistant.
+const COMPOSED_SENDER_TYPES: [&str; 2] = ["lineage_message", "chief_message"];
+
+/// Drop the sender fields only a composed send may carry: `fromWorkspaceId`,
+/// and a composed `type`, which becomes `replacement` (or is removed).
+fn drop_composed_sender_fields(
+    obj: &mut serde_json::Map<String, Value>,
+    replacement: Option<&str>,
+) {
+    obj.remove("fromWorkspaceId");
+    let composed = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| COMPOSED_SENDER_TYPES.contains(&kind));
+    if composed {
+        match replacement {
+            Some(kind) => {
+                obj.insert("type".to_string(), json!(kind));
+            }
+            None => {
+                obj.remove("type");
+            }
+        }
+    }
+}
+
 /// Who a message that starts or steers an agent turn is from. Built only
 /// from the bound caller, so an entry point cannot name a sender the
 /// request does not carry.
@@ -541,6 +568,7 @@ impl Services {
                     }
                     obj.remove("fromAgentId");
                     obj.remove("fromAgentName");
+                    drop_composed_sender_fields(obj, None);
                 }
                 Ok(metadata)
             }
@@ -582,6 +610,7 @@ impl Services {
                     _ => serde_json::Map::from_iter([("type".to_string(), json!("agent_message"))]),
                 };
                 obj.remove(FROM_PRINCIPAL_ID_KEY);
+                drop_composed_sender_fields(&mut obj, Some("agent_message"));
                 obj.insert("fromAgentId".to_string(), json!(agent_id.as_str()));
                 obj.insert("fromAgentName".to_string(), json!(name));
                 Ok(Some(Value::Object(obj)))
@@ -2115,6 +2144,74 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(refused.code(), -32003);
+    }
+
+    /// Only the daemon's own composed sends may name a lineage sender: a
+    /// caller-supplied `lineage_message` / `chief_message` type or
+    /// `fromWorkspaceId` is dropped from an agent's or nobody's send, while
+    /// the composed send keeps them.
+    #[tokio::test]
+    async fn turn_sender_drops_caller_supplied_lineage_attribution() {
+        let tmp = TempDb::new();
+        let store = Store::open(&tmp.path).await.expect("open store");
+        let ws = WorkspaceId::new();
+        store.insert_workspace(&workspace(&ws)).await.expect("ws");
+        let services = Services::new_isolated(store);
+        let agent = AgentId::new();
+        let forged = |kind: &str| {
+            json!({
+                "type": kind,
+                "fromAgentId": agent.as_str(),
+                "fromAgentName": "Builder, workspace other \"Elsewhere\"",
+                "fromWorkspaceId": "other",
+                "keep": 1,
+            })
+        };
+        let (services, ws) = (&services, &ws);
+        let attribute = |metadata: Value| async move {
+            let sender = TurnSender::for_origin(false);
+            services
+                .attribute_turn_sender(
+                    &sender,
+                    TurnTarget::Workspace(ws),
+                    TurnText::Derived,
+                    Some(metadata),
+                )
+                .await
+        };
+        let as_agent = Caller::Agent {
+            agent_id: agent.clone(),
+        };
+
+        for kind in ["lineage_message", "chief_message"] {
+            let sent = with_caller(as_agent.clone(), attribute(forged(kind)))
+                .await
+                .expect("agent send")
+                .expect("metadata");
+            assert_eq!(sent["type"], json!("agent_message"), "{kind}: {sent}");
+            assert!(sent.get("fromWorkspaceId").is_none(), "{kind}: {sent}");
+            assert_eq!(sent["fromAgentId"], json!(agent.as_str()));
+            assert_eq!(sent["keep"], json!(1));
+
+            let sent = attribute(forged(kind))
+                .await
+                .expect("unbound send")
+                .expect("metadata");
+            assert!(sent.get("type").is_none(), "{kind}: {sent}");
+            assert!(sent.get("fromWorkspaceId").is_none(), "{kind}: {sent}");
+            assert!(sent.get("fromAgentId").is_none(), "{kind}: {sent}");
+            assert_eq!(sent["keep"], json!(1));
+        }
+
+        let composed = with_caller(
+            as_agent,
+            with_composed_sender(attribute(forged("lineage_message"))),
+        )
+        .await
+        .expect("composed send")
+        .expect("metadata");
+        assert_eq!(composed["type"], json!("lineage_message"));
+        assert_eq!(composed["fromWorkspaceId"], json!("other"));
     }
 
     // --- primary identity refresh from roster reads (intent-hq/intent#5534) --
