@@ -9963,6 +9963,14 @@ mod wsapi3_bindings_tests {
         let arr = v.as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["id"], json!("n-1"));
+        assert_eq!(
+            arr[0]["link"],
+            json!("intent://local/amber-forest/note/n-1")
+        );
+        assert!(arr[0]["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with("](intent://local/amber-forest/note/n-1)"));
 
         let resp = call(&srv, "return await ws.note.list('blue');").await;
         let arr = body(&resp);
@@ -9980,6 +9988,9 @@ mod wsapi3_bindings_tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["lineNumber"], json!(3));
         assert_eq!(arr[0]["status"], json!("todo"));
+        // Plain checkbox without a linked task note gets no link fields.
+        assert!(arr[0].get("link").is_none());
+        assert!(arr[0].get("markdownLink").is_none());
     }
 
     #[tokio::test]
@@ -10254,6 +10265,15 @@ mod wsapi3_bindings_tests {
         )
         .await;
         assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(
+            v["link"],
+            json!("intent://local/amber-forest/task/prereq-1")
+        );
+        assert_eq!(
+            v["markdownLink"],
+            json!("[Prereq](intent://local/amber-forest/task/prereq-1)")
+        );
         let calls = api.create_prereq_calls.lock().unwrap();
         assert_eq!(calls[0].2.as_deref(), Some("body"));
         assert_eq!(calls[0].3.as_deref(), Some("not_started"));
@@ -10879,6 +10899,11 @@ mod wsapi6_bindings_tests {
         let v = body(&resp);
         assert!(v.is_array());
         assert_eq!(v[0]["id"], json!("n-1"));
+        assert_eq!(v[0]["link"], json!("intent://local/sibling-1/note/n-1"));
+        assert!(v[0]["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with("](intent://local/sibling-1/note/n-1)"));
         assert_eq!(
             *api.cross_list_notes_calls.lock().unwrap(),
             vec!["sibling-1".to_string()]
@@ -12513,6 +12538,11 @@ mod wsapi4_bindings_tests {
         assert_eq!(resp["result"]["isError"], json!(false));
         let v = body(&resp);
         assert_eq!(v["id"], json!("a-42"));
+        assert_eq!(v["link"], json!("intent://local/amber-forest/agent/a-42"));
+        assert!(v["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with("](intent://local/amber-forest/agent/a-42)"));
         assert_eq!(api.agent_get_calls.lock().unwrap()[0], "a-42");
         // The status result carries the merged (empty) queue view.
         assert_eq!(v["queueLength"], json!(0));
@@ -14158,9 +14188,70 @@ mod wsapi4_bindings_tests {
         )
         .await;
         assert_eq!(resp["result"]["isError"], json!(false));
+        let v = body(&resp);
+        assert_eq!(
+            v["link"],
+            json!("intent://local/amber-forest/agent/child-1")
+        );
+        assert_eq!(
+            v["markdownLink"],
+            json!("[child](intent://local/amber-forest/agent/child-1)")
+        );
         let calls = api.agent_delegate_calls.lock().unwrap();
         assert_eq!(calls[0].0.as_deref(), Some("after_all"));
         assert_eq!(calls[0].1.as_deref(), Some("coord-1"));
+    }
+
+    #[tokio::test]
+    async fn agent_create_batch_delegate_wake_and_list_include_links() {
+        let (srv, _api) = server_with_caller("coord-1");
+
+        let created = body(&call(&srv, "return await ws.agent.create('Worker', 'do it');").await);
+        let created_id = created["agentId"].as_str().unwrap();
+        assert_eq!(
+            created["link"],
+            format!("intent://local/amber-forest/agent/{created_id}")
+        );
+        assert!(created["markdownLink"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "](intent://local/amber-forest/agent/{created_id})"
+            )));
+
+        let batch = body(&call(&srv, "return await ws.agent.delegate({ tasks: ['t-1'] });").await);
+        assert!(batch.get("link").is_none());
+        assert_eq!(
+            batch["tasks"][0]["link"],
+            json!("intent://local/amber-forest/agent/child-1")
+        );
+        assert_eq!(
+            batch["tasks"][0]["markdownLink"],
+            json!("[Agent](intent://local/amber-forest/agent/child-1)")
+        );
+
+        let woken = body(&call(&srv, "return await ws.agent.wakeOrCreate('tn-1', 'go');").await);
+        assert_eq!(
+            woken["link"],
+            json!("intent://local/amber-forest/agent/agent-woken")
+        );
+        assert_eq!(
+            woken["markdownLink"],
+            json!("[Agent](intent://local/amber-forest/agent/agent-woken)")
+        );
+
+        let list = body(&call(&srv, "return await ws.agent.list();").await);
+        for row in list.as_array().unwrap() {
+            let id = row["id"].as_str().unwrap();
+            assert_eq!(
+                row["link"],
+                format!("intent://local/amber-forest/agent/{id}")
+            );
+            assert!(row["markdownLink"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("](intent://local/amber-forest/agent/{id})")));
+        }
     }
 
     #[tokio::test]

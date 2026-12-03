@@ -122,9 +122,16 @@ async fn list_notes(
 ) -> Result<Value, String> {
     let target =
         req_str(args, "targetWorkspaceId").map_err(|_| "workspaceId is required".to_string())?;
-    api.cross_workspace_list_notes(ws.clone(), WorkspaceId::from_string(target))
+    let mut notes = api
+        .cross_workspace_list_notes(ws.clone(), WorkspaceId::from_string(target.clone()))
         .await
-        .map_err(map_err)
+        .map_err(map_err)?;
+    if let Some(rows) = notes.as_array_mut() {
+        for row in rows {
+            super::insert_note_links(&target, row);
+        }
+    }
+    Ok(notes)
 }
 
 fn strip_hidden(mut value: Value) -> Value {
@@ -165,11 +172,15 @@ async fn list_agents(
     let rows: Vec<Value> = agents
         .iter()
         .map(|agent| {
+            let (link, markdown_link) =
+                super::agent_links(target.id.as_str(), agent.id.as_str(), &agent.name);
             let mut row = json!({
                 "id": agent.id.0,
                 "name": agent.name,
                 "status": agent.status,
                 "lastActivity": agent.last_activity.as_deref().unwrap_or(&agent.updated_at),
+                "link": link,
+                "markdownLink": markdown_link,
             });
             if let Some(parent) = &agent.parent_agent_id {
                 row["parentAgentId"] = json!(parent.0);
@@ -415,5 +426,96 @@ mod tests {
             let err = parse_search(&args).unwrap_err();
             assert!(err.contains(want), "{args}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn list_agents_and_notes_attach_target_workspace_links() {
+        use intent_core::{AgentLite, BoxFuture, Result, Workspace};
+
+        struct FakeLineageApi;
+        impl WorkspaceApi for FakeLineageApi {
+            fn cross_workspace_list_notes(
+                &self,
+                _ws: WorkspaceId,
+                _target: WorkspaceId,
+            ) -> BoxFuture<'_, Result<Value>> {
+                Box::pin(async {
+                    Ok(json!([
+                        { "id": "spec", "title": "Spec [v2]", "createdAt": "t", "updatedAt": "t" }
+                    ]))
+                })
+            }
+
+            fn cross_workspace_lineage_target(
+                &self,
+                _ws: WorkspaceId,
+                target: WorkspaceId,
+            ) -> BoxFuture<'_, Result<Workspace>> {
+                Box::pin(async move {
+                    Ok(serde_json::from_value(json!({
+                        "id": target,
+                        "title": "Parent Workspace",
+                        "branch": "main",
+                        "status": "Active",
+                        "activity": "idle",
+                        "attention": "none",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "updatedAt": "2026-12-01T00:00:00Z",
+                        "tags": [],
+                        "skipWorktree": false,
+                        "isRemote": false,
+                        "archived": false,
+                    }))
+                    .unwrap())
+                })
+            }
+
+            fn agent_list(&self, ws: WorkspaceId) -> BoxFuture<'_, Result<Vec<AgentLite>>> {
+                Box::pin(async move {
+                    Ok(vec![serde_json::from_value(json!({
+                        "id": "agent-parent",
+                        "workspaceId": ws,
+                        "name": "Lead [1]",
+                        "status": "idle",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "updatedAt": "2026-12-01T00:00:00Z",
+                        "messageCount": 1,
+                        "metadata": { "isBackground": false },
+                    }))
+                    .unwrap()])
+                })
+            }
+        }
+
+        let api: Arc<dyn WorkspaceApi> = Arc::new(FakeLineageApi);
+        let caller_ws = WorkspaceId::from("child-ws");
+        let notes = list_notes(
+            &api,
+            &caller_ws,
+            &json!({ "targetWorkspaceId": "parent-ws" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(notes[0]["link"], "intent://local/parent-ws/note/spec");
+        assert_eq!(
+            notes[0]["markdownLink"],
+            r"[Spec \[v2\]](intent://local/parent-ws/note/spec)"
+        );
+
+        let agents = list_agents(
+            &api,
+            &caller_ws,
+            &json!({ "targetWorkspaceId": "parent-ws" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            agents["agents"][0]["link"],
+            "intent://local/parent-ws/agent/agent-parent"
+        );
+        assert_eq!(
+            agents["agents"][0]["markdownLink"],
+            r"[Lead \[1\]](intent://local/parent-ws/agent/agent-parent)"
+        );
     }
 }

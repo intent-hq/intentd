@@ -321,8 +321,7 @@ async fn create(
         .await
         .map_err(map_err)?;
     let note = result.note;
-    let link = format!("intent://local/{}/note/{}", ws.as_str(), note.id.as_str());
-    let markdown_link = super::markdown_link(&note.title, &link);
+    let (link, markdown_link) = super::note_links(ws.as_str(), note.id.as_str(), &note.title);
     Ok(json!({
         "id": note.id.as_str(),
         "title": note.title,
@@ -350,12 +349,15 @@ async fn list(
             None => true,
         })
         .map(|n| {
+            let (link, markdown_link) = super::note_links(ws.as_str(), n.id.as_str(), &n.title);
             json!({
                 "id": n.id.as_str(),
                 "title": n.title,
                 "tags": n.tags,
                 "createdAt": n.created_at,
                 "updatedAt": n.updated_at,
+                "link": link,
+                "markdownLink": markdown_link,
             })
         })
         .collect();
@@ -372,7 +374,20 @@ async fn list_tasks(
         .list_note_tasks(ws.clone(), NoteId::from_string(&id))
         .await
         .map_err(map_err)?;
-    serde_json::to_value(rows).map_err(|e| e.to_string())
+    let mut out = serde_json::to_value(&rows).map_err(|e| e.to_string())?;
+    if let Some(items) = out.as_array_mut() {
+        for (item, row) in items.iter_mut().zip(&rows) {
+            if let Some(task_note_id) = row.task_note_id.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                let (link, markdown_link) = super::task_links(ws.as_str(), task_note_id, &row.text);
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("link".to_string(), Value::String(link));
+                    obj.insert("markdownLink".to_string(), Value::String(markdown_link));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn read_asset(
@@ -595,4 +610,61 @@ async fn delete(
         .await
         .map_err(map_err)?;
     serde_json::to_value(r).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use intent_core::{BoxFuture, NoteTaskRow, Result};
+
+    struct FakeTasksApi;
+
+    impl WorkspaceApi for FakeTasksApi {
+        fn list_note_tasks(
+            &self,
+            _ws: WorkspaceId,
+            _note_id: NoteId,
+        ) -> BoxFuture<'_, Result<Vec<NoteTaskRow>>> {
+            Box::pin(async {
+                Ok(vec![
+                    NoteTaskRow {
+                        line_number: 1,
+                        text: "Plain checkbox".to_string(),
+                        status: "todo".to_string(),
+                        task_note_id: None,
+                        linked_task_note_id: None,
+                        depends_on: Vec::new(),
+                        conflicts_with: Vec::new(),
+                        unmet_depends_on: Vec::new(),
+                    },
+                    NoteTaskRow {
+                        line_number: 2,
+                        text: "Ship [backend]".to_string(),
+                        status: "in-progress".to_string(),
+                        task_note_id: Some("task-42".to_string()),
+                        linked_task_note_id: Some("task-42".to_string()),
+                        depends_on: Vec::new(),
+                        conflicts_with: Vec::new(),
+                        unmet_depends_on: Vec::new(),
+                    },
+                ])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn list_tasks_attaches_links_only_for_linked_task_notes() {
+        let api: Arc<dyn WorkspaceApi> = Arc::new(FakeTasksApi);
+        let ws = WorkspaceId::from("amber-forest");
+        let rows = list_tasks(&api, &ws, &json!({ "id": "spec" }))
+            .await
+            .unwrap();
+        assert!(rows[0].get("link").is_none());
+        assert!(rows[0].get("markdownLink").is_none());
+        assert_eq!(rows[1]["link"], "intent://local/amber-forest/task/task-42");
+        assert_eq!(
+            rows[1]["markdownLink"],
+            r"[Ship \[backend\]](intent://local/amber-forest/task/task-42)"
+        );
+    }
 }

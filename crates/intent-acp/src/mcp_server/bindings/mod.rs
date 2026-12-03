@@ -771,6 +771,116 @@ pub(crate) fn insert_workspace_links(row: &mut Value) {
     obj.insert("markdownLink".to_string(), Value::String(markdown_link));
 }
 
+/// Canonical workspace-qualified agent link plus a Markdown link labelled with
+/// the agent's name (`Agent` when blank): `(intent://local/{ws}/agent/{id},
+/// [Name](intent://local/{ws}/agent/{id}))`.
+pub(crate) fn agent_links(workspace_id: &str, agent_id: &str, name: &str) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/agent/{agent_id}");
+    let label = if name.trim().is_empty() {
+        "Agent"
+    } else {
+        name
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
+/// Add `link` and `markdownLink` (see [`agent_links`]) to a JSON object that
+/// carries a non-blank `agentId` or `id` field; label prefers `agentName` then
+/// `name` (falling back to `"Agent"`). Non-objects and objects without an
+/// agent ID are left untouched.
+pub(crate) fn insert_agent_links(workspace_id: &str, row: &mut Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    let nested_agent = obj.get("agent").and_then(Value::as_object);
+    let Some(agent_id) = obj
+        .get("agentId")
+        .or_else(|| obj.get("id"))
+        .or_else(|| nested_agent.and_then(|a| a.get("id")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let name = obj
+        .get("agentName")
+        .or_else(|| obj.get("name"))
+        .or_else(|| nested_agent.and_then(|a| a.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (link, markdown_link) = agent_links(workspace_id, agent_id, name);
+    obj.insert("link".to_string(), Value::String(link));
+    obj.insert("markdownLink".to_string(), Value::String(markdown_link));
+}
+
+/// Canonical workspace-qualified message link plus a Markdown link labelled
+/// with the agent's name (`Agent` when blank):
+/// `(intent://local/{ws}/agent/{agent_id}/message/{message_id}, ...)`.
+pub(crate) fn message_links(
+    workspace_id: &str,
+    agent_id: &str,
+    message_id: &str,
+    agent_name: &str,
+) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/agent/{agent_id}/message/{message_id}");
+    let label = if agent_name.trim().is_empty() {
+        "Agent"
+    } else {
+        agent_name
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
+/// Canonical workspace-qualified note link plus a Markdown link labelled with
+/// the note's title (`Untitled` when blank): `(intent://local/{ws}/note/{id},
+/// [Title](intent://local/{ws}/note/{id}))`.
+pub(crate) fn note_links(workspace_id: &str, note_id: &str, title: &str) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/note/{note_id}");
+    let label = if title.trim().is_empty() {
+        "Untitled"
+    } else {
+        title
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
+/// Add `link` and `markdownLink` (see [`note_links`]) to a JSON object with a
+/// non-blank string `id` field; label uses `title` (falling back to
+/// `"Untitled"`).
+pub(crate) fn insert_note_links(workspace_id: &str, row: &mut Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    let Some(note_id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let title = obj.get("title").and_then(Value::as_str).unwrap_or("");
+    let (link, markdown_link) = note_links(workspace_id, note_id, title);
+    obj.insert("link".to_string(), Value::String(link));
+    obj.insert("markdownLink".to_string(), Value::String(markdown_link));
+}
+
+/// Canonical workspace-qualified task link plus a Markdown link labelled with
+/// the task's title (`Untitled` when blank): `(intent://local/{ws}/task/{id},
+/// [Title](intent://local/{ws}/task/{id}))`.
+pub(crate) fn task_links(workspace_id: &str, task_note_id: &str, title: &str) -> (String, String) {
+    let link = format!("intent://local/{workspace_id}/task/{task_note_id}");
+    let label = if title.trim().is_empty() {
+        "Untitled"
+    } else {
+        title
+    };
+    let markdown_link = markdown_link(label, &link);
+    (link, markdown_link)
+}
+
 /// Per-session fields the agent must never learn about
 /// (`intent_core::model::AGENT_HIDDEN_FIELDS`): stripped from every
 /// `ws.agent.*` and `ws.event.*` result (however deeply nested) before it
@@ -815,6 +925,106 @@ mod workspace_link_tests {
             insert_workspace_links(&mut other);
             assert_eq!(other, before);
         }
+    }
+
+    #[test]
+    fn agent_message_note_and_task_links_format_escape_and_fallback() {
+        assert_eq!(
+            agent_links("amber-forest", "agent-1", "Backend [v2] \\ Lead"),
+            (
+                "intent://local/amber-forest/agent/agent-1".to_string(),
+                r"[Backend \[v2\] \\ Lead](intent://local/amber-forest/agent/agent-1)".to_string(),
+            )
+        );
+        assert_eq!(
+            agent_links("__chief__", "chat-1", "  "),
+            (
+                "intent://local/__chief__/agent/chat-1".to_string(),
+                "[Agent](intent://local/__chief__/agent/chat-1)".to_string(),
+            )
+        );
+        assert_eq!(
+            message_links("amber-forest", "agent-1", "msg-9", "Code [Reviewer]"),
+            (
+                "intent://local/amber-forest/agent/agent-1/message/msg-9".to_string(),
+                r"[Code \[Reviewer\]](intent://local/amber-forest/agent/agent-1/message/msg-9)"
+                    .to_string(),
+            )
+        );
+        assert_eq!(
+            message_links("amber-forest", "agent-1", "msg-9", ""),
+            (
+                "intent://local/amber-forest/agent/agent-1/message/msg-9".to_string(),
+                "[Agent](intent://local/amber-forest/agent/agent-1/message/msg-9)".to_string(),
+            )
+        );
+        assert_eq!(
+            note_links("amber-forest", "spec", "Spec [Draft]"),
+            (
+                "intent://local/amber-forest/note/spec".to_string(),
+                r"[Spec \[Draft\]](intent://local/amber-forest/note/spec)".to_string(),
+            )
+        );
+        assert_eq!(
+            note_links("amber-forest", "n-1", "   ").1,
+            "[Untitled](intent://local/amber-forest/note/n-1)"
+        );
+        assert_eq!(
+            task_links("amber-forest", "t-1", "Ship [PR]"),
+            (
+                "intent://local/amber-forest/task/t-1".to_string(),
+                r"[Ship \[PR\]](intent://local/amber-forest/task/t-1)".to_string(),
+            )
+        );
+        assert_eq!(
+            task_links("amber-forest", "t-1", "").1,
+            "[Untitled](intent://local/amber-forest/task/t-1)"
+        );
+    }
+
+    #[test]
+    fn insert_agent_and_note_links_handle_shapes_and_skip_missing_ids() {
+        let mut by_id = json!({ "id": "agent-1", "name": "Planner" });
+        insert_agent_links("ws-1", &mut by_id);
+        assert_eq!(by_id["link"], "intent://local/ws-1/agent/agent-1");
+        assert_eq!(
+            by_id["markdownLink"],
+            "[Planner](intent://local/ws-1/agent/agent-1)"
+        );
+
+        let mut by_agent_id = json!({ "agentId": "agent-2", "agentName": "  " });
+        insert_agent_links("ws-1", &mut by_agent_id);
+        assert_eq!(by_agent_id["link"], "intent://local/ws-1/agent/agent-2");
+        assert_eq!(
+            by_agent_id["markdownLink"],
+            "[Agent](intent://local/ws-1/agent/agent-2)"
+        );
+
+        for mut skipped in [
+            json!({ "taskNoteId": "t-1", "disposition": "held:blocked-on-deps" }),
+            json!({ "agentId": "   ", "agentName": "Blank" }),
+            json!({ "id": "" }),
+            json!("not-an-object"),
+        ] {
+            let before = skipped.clone();
+            insert_agent_links("ws-1", &mut skipped);
+            assert_eq!(skipped, before);
+        }
+
+        let mut note = json!({ "id": "n-1", "title": "Design" });
+        insert_note_links("ws-2", &mut note);
+        assert_eq!(note["link"], "intent://local/ws-2/note/n-1");
+        assert_eq!(
+            note["markdownLink"],
+            "[Design](intent://local/ws-2/note/n-1)"
+        );
+
+        let mut untitled = json!({ "id": "n-2" });
+        insert_note_links("ws-2", &mut untitled);
+        assert_eq!(
+            untitled["markdownLink"],
+            "[Untitled](intent://local/ws-2/note/n-2)"
+        );
     }
 }
 

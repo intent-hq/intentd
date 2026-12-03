@@ -278,7 +278,14 @@ async fn create_prerequisite(
         )
         .await
         .map_err(map_err)?;
-    serde_json::to_value(r).map_err(|e| e.to_string())
+    let (link, markdown_link) =
+        super::task_links(ws.as_str(), r.prerequisite_note_id.as_str(), &r.title);
+    let mut out = serde_json::to_value(r).map_err(|e| e.to_string())?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("link".to_string(), Value::String(link));
+        obj.insert("markdownLink".to_string(), Value::String(markdown_link));
+    }
+    Ok(out)
 }
 
 async fn assign_agent(

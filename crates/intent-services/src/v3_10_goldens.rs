@@ -1,6 +1,7 @@
-//! Harness 3.10, 3.12 and 3.13 doctrine goldens: the composed bundled rules are
-//! pinned per agent type and feature/plain-folder variant, the cut sections
-//! stay out, and every feature gate and plain-folder rewrite still bites.
+//! Harness 3.10, 3.12, 3.13 and 3.20 doctrine goldens: the composed bundled
+//! rules are pinned per agent type and feature/plain-folder variant, the cut
+//! sections stay out, and every feature gate and plain-folder rewrite still
+//! bites.
 //!
 //! Refresh every table here after a deliberate change with
 //! `INTENTD_UPDATE_GOLDENS=1 make test-select E='test(v3_10_goldens)'`.
@@ -86,6 +87,42 @@ const GOLDEN_V3_13: &[(&str, usize, &str)] = &[
         "chat",
         42_511,
         "8bbcddf15801f6400018c3f8e1c7d46546abe517db7077e598d2760a4547e2a4",
+    ),
+    (
+        "code-review",
+        14_393,
+        "c530af1e49d099ffd8e067fb97edd8aa2e0f3b114bb68e063ec6a81ab709b45f",
+    ),
+];
+
+/// 3.20's composed doctrine (3.13's with the Link other agents section in
+/// `common.md`), in the same layout as [`GOLDEN`]. Change it only through a new
+/// harness version once released.
+const GOLDEN_V3_20: &[(&str, usize, &str)] = &[
+    (
+        "interactive",
+        42_507,
+        "4871fbcaad4da9401f4421be31e8030ee01fc3191543ba9cdb9da467f556059d",
+    ),
+    (
+        "workspace",
+        42_507,
+        "4871fbcaad4da9401f4421be31e8030ee01fc3191543ba9cdb9da467f556059d",
+    ),
+    (
+        "workspace-agent",
+        57_263,
+        "094fa2928d642db14e15abe10a93c3581d8e256b0e7fc0c7f089fd5c3efdd284",
+    ),
+    (
+        "task-breakdown",
+        76_630,
+        "52cdd08e2098b022fe1e522f6fb3f05cc4223569c86928b165205989b4925cb2",
+    ),
+    (
+        "chat",
+        44_003,
+        "a5409d1a1606c160b43192dcc00544ec44518bfa5d73e7646b78c4f72b24bc07",
     ),
     (
         "code-review",
@@ -365,6 +402,17 @@ fn golden_v3_13_composed_doctrine() {
     }
 }
 
+#[test]
+fn golden_v3_20_composed_doctrine() {
+    if let Some(diff) = check_table("GOLDEN_V3_20", GOLDEN_V3_20, &crate::instructions::V3_20) {
+        panic!(
+            "harness 3.20 doctrine differs ({diff}). Gate the change on a new harness \
+             version, or for a deliberate all-session fix refresh the rows with:\n\
+             {UPDATE_COMMAND}"
+        );
+    }
+}
+
 /// The update command rewrites the tables in rustfmt's layout: rebuilding
 /// each table from its own rows leaves this file byte-identical. An update
 /// run rewrites the file under the compiled tables, so it skips this check.
@@ -379,6 +427,7 @@ fn tables_regenerate_in_rustfmt_layout() {
         ("GOLDEN", GOLDEN),
         ("GOLDEN_V3_12", GOLDEN_V3_12),
         ("GOLDEN_V3_13", GOLDEN_V3_13),
+        ("GOLDEN_V3_20", GOLDEN_V3_20),
     ] {
         let body = table_source(table.iter().copied());
         assert_eq!(
