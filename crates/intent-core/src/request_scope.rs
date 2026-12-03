@@ -283,7 +283,14 @@ pub fn accepted_handoff<R>(
 /// awaits (the store's commit task), so that work still runs, and logs, as
 /// the request. Outside a scope it is `f` as is.
 pub fn carry<F: Future>(f: F) -> impl Future<Output = F::Output> {
-    let log = REQUEST_WRITE.try_with(Clone::clone).ok();
+    // Not quiet: work carried out of an accepted hand-off is not its
+    // bookkeeping, so a gate it reaches later warns.
+    let log = REQUEST_WRITE
+        .try_with(|log| ScopeLog {
+            quiet: false,
+            ..log.clone()
+        })
+        .ok();
     async move {
         match log {
             Some(log) => REQUEST_WRITE.scope(log, f).await,
@@ -603,5 +610,21 @@ mod tests {
             "declared bookkeeping warned: {warned:?}"
         );
         assert!(warned.contains("handoff_loud_cache"), "{warned:?}");
+    }
+
+    /// Work a hand-off carries into a task of its own (`carry`) is not the
+    /// hand-off's bookkeeping: a gate it reaches later still warns.
+    #[tokio::test]
+    async fn work_carried_out_of_a_handoff_still_warns() {
+        let carried = REQUEST_WRITE.sync_scope(ScopeLog::default(), || {
+            accepted_handoff(
+                "line_attribution_recompute",
+                &["handoff_carried_gate"],
+                || carry(async { owner_local("handoff_carried_gate") }),
+            )
+        });
+        carried.await;
+        let warned = WARNED.lock().unwrap().clone();
+        assert!(warned.contains("handoff_carried_gate"), "{warned:?}");
     }
 }

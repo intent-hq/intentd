@@ -78,9 +78,9 @@ async fn serve_when_free(
     instance: &str,
     timing: LeaseTiming,
 ) -> ServedTenant {
+    crate::common::request_writes_from_env();
     tokio::time::timeout(common::wait(), async {
         loop {
-            crate::common::request_writes_from_env();
             match serve_tenant(
                 pool.clone(),
                 tenant,

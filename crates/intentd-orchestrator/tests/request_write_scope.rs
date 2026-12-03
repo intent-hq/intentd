@@ -2073,7 +2073,9 @@ const READ_ONLY_OWNER_LOCAL_READS: &[(&str, &[&str])] = &[
 
 /// Every read-only method, run through the router inside the scope on an
 /// owner store, opens no write and reaches no owner-only store work. Each
-/// gets a fresh `Services` (so per-process once-guards fire for each), and
+/// gets a fresh `Services` (so the services' own once-guards fire for each;
+/// the store and process statics are shared, so a once-guard there is
+/// attributed to the first method in label order that reaches it), and
 /// the owner-local state it reads or hands work to is pinned in
 /// [`READ_ONLY_HANDOFFS`] and [`READ_ONLY_OWNER_LOCAL_READS`]; those it
 /// cannot run here are in [`READ_ONLY_UNRUN`] with the reason.

@@ -255,8 +255,9 @@ pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
 /// `INTENTD_ORCHESTRATOR_REQUEST_WRITES` says so, as the orchestrator's
 /// start does: the store-postgres CI job reruns the suites that serve a
 /// tenant's clients with it on, so their request-safe RPCs run in the
-/// request-write scope. The binary's own tripwire log is checked by
-/// `request_writes_e2e`.
+/// request-write scope and fail on a refusal or error. These suites do not
+/// read the tripwire; `request_writes_e2e` fails on any tripwire warning in
+/// the binary's log.
 pub fn request_writes_from_env() {
     let raw = std::env::var(intentd_orchestrator::REQUEST_WRITES_ENV).ok();
     if intentd_orchestrator::request_writes_from_env(raw.as_deref())

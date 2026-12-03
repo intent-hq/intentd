@@ -156,8 +156,11 @@ impl Client {
         serde_json::from_str(&line).unwrap()
     }
 
-    /// Call `method`, keeping any event read meanwhile; the result.
+    /// Call `method`, keeping any event read meanwhile; the result. Events
+    /// buffered before the call are dropped, so a later [`Client::saw`]
+    /// cannot be satisfied by an earlier call's extra event.
     async fn call(&mut self, method: &str, params: Value) -> Value {
+        self.events.clear();
         self.next_id += 1;
         let id = self.next_id;
         let mut frame =
@@ -183,8 +186,13 @@ impl Client {
     /// Read until an event of `ws` with type `event_type` arrived (or had).
     async fn saw(&mut self, ws: &WorkspaceId, event_type: &str) {
         let matches = |e: &Value| e["type"] == event_type && e["workspaceId"] == ws.as_str();
+        // One deadline for the whole wait: other events keep resetting the
+        // per-frame one.
+        let deadline = tokio::time::Instant::now() + wait();
         while !self.events.iter().any(matches) {
-            let value = self.read_frame(event_type).await;
+            let value = tokio::time::timeout_at(deadline, self.read_frame(event_type))
+                .await
+                .unwrap_or_else(|_| panic!("no {event_type} event"));
             if value["method"] == "events.event" {
                 self.events.push(value["params"]["event"].clone());
             }
