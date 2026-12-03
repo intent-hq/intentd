@@ -1961,7 +1961,9 @@ Remote workspaces and workspaces opened on your own folder cannot be purged. A
 workspace whose folder is its own copy of the repository (CoW or Direct) can be
 purged only when nothing in it is missing from a remote: no uncommitted or untracked
 files, no stash, and no commits on any branch, submodule or nested repository that
-were not pushed (commits Intent saw merged in a pull request count as pushed).
+were not pushed (commits a remote branch or tag holds, such as a release tag, and
+commits Intent saw merged in a pull request count as pushed; older versions may
+treat tag-only commits as unpushed).
 To purge automatically, turn on **Workspaces → Free disk space for
 archived workspaces** and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an

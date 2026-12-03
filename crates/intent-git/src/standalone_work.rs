@@ -14,10 +14,16 @@
 //!   is evaluated as a repository of its own, and a staged gitlink must name
 //!   a commit some remote ref reaches;
 //! - a commit reachable from `HEAD` or any local ref — branches, tags,
-//!   notes, a remote agent's `refs/intent/...` work refs — but from no
-//!   `refs/remotes/*` ref ([`StandaloneWorkKind::Unpushed`]). A merged PR
-//!   head covering `HEAD` ([`crate::head_reached_by`]) lifts the commits
-//!   `HEAD` reaches, never those only another ref reaches;
+//!   notes, a remote agent's `refs/intent/...` work refs — that the remotes
+//!   do not hold ([`StandaloneWorkKind::Unpushed`]). A commit a
+//!   `refs/remotes/*` ref reaches is held; when one is not, each configured
+//!   remote's advertised refs ([`RemoteLookup`], `git ls-remote`) are
+//!   consulted too, because git keeps no remote-tracking refs for tags: a
+//!   release tag fetched from origin would otherwise block forever
+//!   (intent-hq/intent#10665). A remote that cannot be read, or whose local
+//!   path is inside the folder, holds nothing. A
+//!   merged PR head covering `HEAD` ([`crate::head_reached_by`]) lifts the
+//!   commits `HEAD` reaches, never those only another ref reaches;
 //! - a stash ([`StandaloneWorkKind::Stash`]);
 //! - a linked worktree registered in a repository of the folder that lives
 //!   outside it ([`StandaloneWorkKind::ExternalWorktree`]): removing the
@@ -31,8 +37,11 @@
 //! folder, as with any purge. Anything it cannot read or evaluate is an
 //! error, which the caller treats as blocking.
 
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use git2::{Oid, Repository, StatusOptions};
 use intent_core::{Error, Result};
@@ -76,9 +85,140 @@ pub struct StandaloneWork {
     pub repo: PathBuf,
 }
 
+/// How long [`RemoteRefCache::shared`] keeps a remote's advertised objects:
+/// one hourly purge sweep evaluates hundreds of workspaces that share the
+/// same remotes, and reads each remote once.
+const REMOTE_REFS_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// A remote's advertised objects and when they were read.
+type CachedObjects = Option<(Instant, Arc<Vec<Oid>>)>;
+
+/// Objects each remote advertises, per remote URL, kept for a while. A read
+/// that failed is kept too (it holds nothing), so an unreachable remote is
+/// not retried for every workspace.
+#[derive(Default)]
+pub struct RemoteRefCache {
+    ttl: Duration,
+    entries: Mutex<HashMap<String, Arc<Mutex<CachedObjects>>>>,
+}
+
+impl RemoteRefCache {
+    /// The daemon-wide cache.
+    pub fn shared() -> &'static Self {
+        static SHARED: OnceLock<RemoteRefCache> = OnceLock::new();
+        SHARED.get_or_init(|| Self {
+            ttl: REMOTE_REFS_TTL,
+            entries: Mutex::default(),
+        })
+    }
+
+    /// What `url` (a remote of the repository at `git_dir`) advertises.
+    /// Concurrent readers of one URL share a single `git ls-remote`. A
+    /// relative URL names a different remote per repository and is not
+    /// cached.
+    fn objects(&self, url: &str, git_dir: &Path, token: Option<&str>) -> Arc<Vec<Oid>> {
+        let read = || {
+            Arc::new(
+                crate::ls_remote::ls_remote_objects_blocking(url, git_dir, token)
+                    .unwrap_or_else(|e| {
+                        tracing::debug!(repo = %git_dir.display(), error = %e, "remote refs unavailable");
+                        Vec::new()
+                    }),
+            )
+        };
+        if url.starts_with('.') {
+            return read();
+        }
+        let slot = Arc::clone(
+            self.entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(url.to_string())
+                .or_default(),
+        );
+        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, objects)) = slot.as_ref() {
+            if at.elapsed() < self.ttl {
+                return Arc::clone(objects);
+            }
+        }
+        let objects = read();
+        *slot = Some((Instant::now(), Arc::clone(&objects)));
+        objects
+    }
+}
+
+/// How a scan reads the remotes: the advertised-objects cache and the
+/// daemon's GitHub token, resolved at most once per scan and only for an
+/// HTTPS github.com remote.
+pub struct RemoteLookup<'a> {
+    cache: &'a RemoteRefCache,
+    github_token: &'a dyn Fn() -> Option<String>,
+    token: OnceCell<Option<String>>,
+}
+
+impl<'a> RemoteLookup<'a> {
+    #[must_use]
+    pub fn new(cache: &'a RemoteRefCache, github_token: &'a dyn Fn() -> Option<String>) -> Self {
+        Self {
+            cache,
+            github_token,
+            token: OnceCell::new(),
+        }
+    }
+
+    /// Commits in `repo` that one of its remotes advertises (directly, or
+    /// as the target of an advertised tag). A remote in a folder under
+    /// `root` is removed with it and holds nothing.
+    fn held_commits(&self, repo: &Repository, root: &Path) -> Result<Vec<Oid>> {
+        let mut held = Vec::new();
+        for name in repo
+            .remotes()
+            .map_err(map_git_err)?
+            .iter()
+            .flatten()
+            .flatten()
+        {
+            let Ok(remote) = repo.find_remote(name) else {
+                continue;
+            };
+            let Ok(url) = remote.url() else {
+                continue;
+            };
+            if local_remote_path(url, repo.path()).is_some_and(|p| p.starts_with(root)) {
+                continue;
+            }
+            let token = if crate::auth::is_https_github_url(url) {
+                self.token.get_or_init(|| (self.github_token)()).as_deref()
+            } else {
+                None
+            };
+            for &oid in self.cache.objects(url, repo.path(), token).iter() {
+                if let Ok(commit) = repo.find_object(oid, None).and_then(|o| o.peel_to_commit()) {
+                    held.push(commit.id());
+                }
+            }
+        }
+        Ok(held)
+    }
+}
+
+/// The folder a local-path remote URL names (a path or `file://` URL,
+/// relative ones resolved against `git_dir`), when it exists.
+fn local_remote_path(url: &str, git_dir: &Path) -> Option<PathBuf> {
+    let path = match url.strip_prefix("file://") {
+        Some(path) => path,
+        None if url.contains("://") => return None,
+        None if !url.starts_with(['/', '.']) && url.contains(':') => return None,
+        None => url,
+    };
+    std::fs::canonicalize(git_dir.join(path)).ok()
+}
+
 /// Evaluate every git repository under `scan_root` (see the module docs).
-/// `merged_heads` are full commit ids of merged PR heads. `Ok(None)` when
-/// nothing would be lost, including when `scan_root` does not exist.
+/// `merged_heads` are full commit ids of merged PR heads; `remote` reads
+/// what the remotes advertise. `Ok(None)` when nothing would be lost,
+/// including when `scan_root` does not exist.
 ///
 /// # Errors
 ///
@@ -87,6 +227,7 @@ pub struct StandaloneWork {
 pub fn standalone_work(
     scan_root: &Path,
     merged_heads: &[String],
+    remote: &RemoteLookup<'_>,
 ) -> Result<Option<StandaloneWork>> {
     if matches!(scan_root.try_exists(), Ok(false)) {
         return Ok(None);
@@ -129,11 +270,11 @@ pub fn standalone_work(
             continue;
         }
         if has_git {
-            if let Some(work) = evaluate_repo(&dir, &root, merged_heads, false)? {
+            if let Some(work) = evaluate_repo(&dir, &root, merged_heads, remote, false)? {
                 return Ok(Some(work));
             }
         } else if head_file && objects_dir && refs_dir {
-            if let Some(work) = evaluate_repo(&dir, &root, merged_heads, true)? {
+            if let Some(work) = evaluate_repo(&dir, &root, merged_heads, remote, true)? {
                 return Ok(Some(work));
             }
             continue;
@@ -153,6 +294,7 @@ fn evaluate_repo(
     dir: &Path,
     root: &Path,
     merged_heads: &[String],
+    remote: &RemoteLookup<'_>,
     bare: bool,
 ) -> Result<Option<StandaloneWork>> {
     let repo = if bare {
@@ -167,13 +309,13 @@ fn evaluate_repo(
             repo: dir.to_path_buf(),
         }))
     };
-    if !bare && !repo.is_bare() && has_uncommitted(&repo, dir)? {
+    if !bare && !repo.is_bare() && has_uncommitted(&repo, dir, root, remote)? {
         return found(StandaloneWorkKind::Uncommitted);
     }
     if repo.find_reference("refs/stash").is_ok() {
         return found(StandaloneWorkKind::Stash);
     }
-    if has_unpushed(&repo, dir, merged_heads)? {
+    if has_unpushed(&repo, dir, root, merged_heads, remote)? {
         return found(StandaloneWorkKind::Unpushed);
     }
     if has_external_worktree(&repo, root)? {
@@ -184,7 +326,7 @@ fn evaluate_repo(
         && modules.is_dir()
         && std::fs::canonicalize(&modules).is_ok_and(|m| m.starts_with(root))
     {
-        return evaluate_module_gitdirs(&modules, root, merged_heads);
+        return evaluate_module_gitdirs(&modules, root, merged_heads, remote);
     }
     Ok(None)
 }
@@ -198,6 +340,7 @@ fn evaluate_module_gitdirs(
     dir: &Path,
     root: &Path,
     merged_heads: &[String],
+    remote: &RemoteLookup<'_>,
 ) -> Result<Option<StandaloneWork>> {
     for entry in std::fs::read_dir(dir).map_err(|e| io_err(dir, &e))? {
         let entry = entry.map_err(|e| io_err(dir, &e))?;
@@ -213,7 +356,7 @@ fn evaluate_module_gitdirs(
             && path.join("objects").is_dir()
             && path.join("refs").is_dir();
         if !gitdir {
-            if let Some(work) = evaluate_module_gitdirs(&path, root, merged_heads)? {
+            if let Some(work) = evaluate_module_gitdirs(&path, root, merged_heads, remote)? {
                 return Ok(Some(work));
             }
             continue;
@@ -222,7 +365,7 @@ fn evaluate_module_gitdirs(
             .map_err(|e| Error::Internal(format!("{}: {}", path.display(), e.message())))?;
         let kind = if repo.find_reference("refs/stash").is_ok() {
             Some(StandaloneWorkKind::Stash)
-        } else if has_unpushed(&repo, &path, merged_heads)? {
+        } else if has_unpushed(&repo, &path, root, merged_heads, remote)? {
             Some(StandaloneWorkKind::Unpushed)
         } else if has_external_worktree(&repo, root)? {
             Some(StandaloneWorkKind::ExternalWorktree)
@@ -234,7 +377,7 @@ fn evaluate_module_gitdirs(
         }
         let nested = path.join("modules");
         if nested.is_dir() {
-            if let Some(work) = evaluate_module_gitdirs(&nested, root, merged_heads)? {
+            if let Some(work) = evaluate_module_gitdirs(&nested, root, merged_heads, remote)? {
                 return Ok(Some(work));
             }
         }
@@ -244,7 +387,12 @@ fn evaluate_module_gitdirs(
 
 /// Uncommitted, staged or untracked changes, ignoring submodule entries
 /// whose change is only a moved gitlink (see [`gitlink_is_safe`]).
-fn has_uncommitted(repo: &Repository, dir: &Path) -> Result<bool> {
+fn has_uncommitted(
+    repo: &Repository,
+    dir: &Path,
+    root: &Path,
+    remote: &RemoteLookup<'_>,
+) -> Result<bool> {
     let submodules: HashSet<String> = repo
         .submodules()
         .map_err(map_git_err)?
@@ -265,7 +413,7 @@ fn has_uncommitted(repo: &Repository, dir: &Path) -> Result<bool> {
             .path()
             .map(|p| p.trim_end_matches('/').to_string())
             .map_err(|_| Error::Internal(format!("{}: non-UTF-8 path", dir.display())))?;
-        if submodules.contains(&path) && gitlink_is_safe(repo, dir, &path)? {
+        if submodules.contains(&path) && gitlink_is_safe(repo, dir, &path, root, remote)? {
             continue;
         }
         return Ok(true);
@@ -275,8 +423,14 @@ fn has_uncommitted(repo: &Repository, dir: &Path) -> Result<bool> {
 
 /// A changed submodule entry loses nothing when the submodule is checked
 /// out (the walk evaluates its own changes and commits) and any staged
-/// gitlink commit is reached by one of the submodule's remote refs.
-fn gitlink_is_safe(repo: &Repository, dir: &Path, path: &str) -> Result<bool> {
+/// gitlink commit is held by one of the submodule's remotes.
+fn gitlink_is_safe(
+    repo: &Repository,
+    dir: &Path,
+    path: &str,
+    root: &Path,
+    remote: &RemoteLookup<'_>,
+) -> Result<bool> {
     let sub_dir = dir.join(path);
     if !sub_dir.join(".git").exists() {
         return Ok(false);
@@ -297,18 +451,24 @@ fn gitlink_is_safe(repo: &Repository, dir: &Path, path: &str) -> Result<bool> {
             if sub.find_commit(oid).is_err() {
                 return Ok(false);
             }
-            Ok(count_unreached(&sub, &[oid], &[])? == 0)
+            Ok(!any_unheld(&sub, &[oid], &mut Vec::new(), root, remote)?)
         }
         _ => Ok(true),
     }
 }
 
 /// Commits reachable from `HEAD` or a local ref (anything outside
-/// `refs/remotes/`; the stash is checked on its own) that no remote ref
-/// reaches; a merged PR head covering `HEAD` lifts the commits `HEAD`
-/// reaches. A branch that does not resolve to a commit is an error; a tag
-/// or other ref on a non-commit object holds no commits and is skipped.
-fn has_unpushed(repo: &Repository, dir: &Path, merged_heads: &[String]) -> Result<bool> {
+/// `refs/remotes/`; the stash is checked on its own) that the remotes do not
+/// hold ([`any_unheld`]); a merged PR head covering `HEAD` lifts the commits
+/// `HEAD` reaches. A branch that does not resolve to a commit is an error; a
+/// tag or other ref on a non-commit object holds no commits and is skipped.
+fn has_unpushed(
+    repo: &Repository,
+    dir: &Path,
+    root: &Path,
+    merged_heads: &[String],
+    remote: &RemoteLookup<'_>,
+) -> Result<bool> {
     let head = repo
         .head()
         .ok()
@@ -327,16 +487,39 @@ fn has_unpushed(repo: &Repository, dir: &Path, merged_heads: &[String]) -> Resul
             Err(_) => {}
         }
     }
-    if count_unreached(repo, &tips, &[])? == 0 {
+    let mut covered = Vec::new();
+    if !any_unheld(repo, &tips, &mut covered, root, remote)? {
         return Ok(false);
     }
     let Some(head) = head else {
         return Ok(true);
     };
     if !repo.is_bare() && !merged_heads.is_empty() && crate::head_reached_by(dir, merged_heads)? {
-        return Ok(count_unreached(repo, &tips, &[head])? > 0);
+        covered.push(head);
+        return Ok(count_unreached(repo, &tips, &covered)? > 0);
     }
     Ok(true)
+}
+
+/// Whether `tips` reach a commit the remotes do not hold: first against the
+/// remote-tracking refs alone (offline), then, only if one is left, also
+/// against what the remotes advertise, which are added to `held`.
+fn any_unheld(
+    repo: &Repository,
+    tips: &[Oid],
+    held: &mut Vec<Oid>,
+    root: &Path,
+    remote: &RemoteLookup<'_>,
+) -> Result<bool> {
+    if count_unreached(repo, tips, held)? == 0 {
+        return Ok(false);
+    }
+    let advertised = remote.held_commits(repo, root)?;
+    if advertised.is_empty() {
+        return Ok(true);
+    }
+    held.extend(advertised);
+    Ok(count_unreached(repo, tips, held)? > 0)
 }
 
 /// Commits reachable from `tips` but from neither `also_hide` nor any
@@ -388,7 +571,9 @@ fn has_external_worktree(repo: &Repository, root: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{standalone_work, StandaloneWork, StandaloneWorkKind};
+    use super::{
+        standalone_work, RemoteLookup, RemoteRefCache, StandaloneWork, StandaloneWorkKind,
+    };
     use crate::testutil::{allow_file_submodules, init_repo, TempDir};
     use std::path::{Path, PathBuf};
 
@@ -444,8 +629,17 @@ mod tests {
         Layout { tmp, ws, repo }
     }
 
+    /// A scan with no merged PR heads and a fresh remote cache.
+    fn scan_with(
+        ws: &Path,
+        merged_heads: &[String],
+    ) -> intent_core::Result<Option<StandaloneWork>> {
+        let cache = RemoteRefCache::default();
+        standalone_work(ws, merged_heads, &RemoteLookup::new(&cache, &|| None))
+    }
+
     fn scan(l: &Layout) -> Option<StandaloneWork> {
-        standalone_work(&l.ws, &[]).expect("scan")
+        scan_with(&l.ws, &[]).expect("scan")
     }
 
     fn kind(l: &Layout) -> Option<StandaloneWorkKind> {
@@ -457,10 +651,7 @@ mod tests {
         let l = layout("standalone-clean");
         std::fs::create_dir_all(l.ws.join(".workspace")).unwrap();
         assert_eq!(scan(&l), None);
-        assert_eq!(
-            standalone_work(&l.tmp.path().join("gone"), &[]).unwrap(),
-            None
-        );
+        assert_eq!(scan_with(&l.tmp.path().join("gone"), &[]).unwrap(), None);
     }
 
     #[test]
@@ -558,15 +749,12 @@ mod tests {
         git(&l.repo, &["checkout", "-q", "-b", "feature"]);
         let head = commit(&l.repo, "feature.txt");
         assert_eq!(kind(&l), Some(StandaloneWorkKind::Unpushed));
-        assert_eq!(
-            standalone_work(&l.ws, std::slice::from_ref(&head)).unwrap(),
-            None
-        );
+        assert_eq!(scan_with(&l.ws, std::slice::from_ref(&head)).unwrap(), None);
         git(&l.repo, &["checkout", "-q", "-b", "other", "main"]);
         commit(&l.repo, "other.txt");
         git(&l.repo, &["checkout", "-q", "feature"]);
         assert_eq!(
-            standalone_work(&l.ws, &[head]).unwrap().map(|w| w.kind),
+            scan_with(&l.ws, &[head]).unwrap().map(|w| w.kind),
             Some(StandaloneWorkKind::Unpushed)
         );
     }
@@ -623,6 +811,75 @@ mod tests {
             git(&l.repo, &["update-ref", "-d", name]);
             assert_eq!(scan(&l), None, "{name} removed");
         }
+    }
+
+    /// Git keeps no remote-tracking refs for tags: a tag origin holds, on a
+    /// commit no remote branch reaches (an old release), was pushed and does
+    /// not block, whether it was pushed from here or fetched (#10665). The
+    /// same tags block while origin lacks them or cannot be read.
+    #[test]
+    fn a_tag_the_remote_holds_does_not_block() {
+        let l = layout("standalone-remote-tag");
+        git(&l.repo, &["checkout", "-q", "--detach"]);
+        commit(&l.repo, "release.txt");
+        git(&l.repo, &["tag", "v1"]);
+        git(&l.repo, &["tag", "-a", "-m", "v2", "v2"]);
+        git(&l.repo, &["checkout", "-q", "main"]);
+        assert_eq!(
+            kind(&l),
+            Some(StandaloneWorkKind::Unpushed),
+            "origin lacks the tags"
+        );
+        git(&l.repo, &["push", "-q", "origin", "v1", "v2"]);
+        assert_eq!(scan(&l), None, "tags pushed from here");
+
+        git(&l.repo, &["tag", "-d", "v1", "v2"]);
+        git(&l.ws, &["clone", "-q", "../origin.git", "fetched"]);
+        let fetched = l.ws.join("fetched");
+        assert_eq!(git(&fetched, &["tag", "--list"]), "v1\nv2");
+        assert_eq!(scan(&l), None, "tags fetched from origin");
+
+        let gone = l.tmp.path().join("gone.git");
+        git(
+            &fetched,
+            &["remote", "set-url", "origin", gone.to_str().unwrap()],
+        );
+        assert_eq!(
+            kind(&l),
+            Some(StandaloneWorkKind::Unpushed),
+            "a remote that cannot be read proves nothing"
+        );
+    }
+
+    /// A staged gitlink on a commit only a submodule remote's tag reaches is
+    /// on that remote.
+    #[test]
+    fn a_staged_gitlink_on_a_remote_tag_does_not_block() {
+        allow_file_submodules();
+        let l = layout("standalone-gitlink-tag");
+        let sub_src = l.tmp.path().join("sub-src");
+        std::fs::create_dir_all(&sub_src).unwrap();
+        git(&sub_src, &["init", "-q", "-b", "main"]);
+        commit(&sub_src, "a.txt");
+        git(&sub_src, &["checkout", "-q", "--detach"]);
+        commit(&sub_src, "release.txt");
+        git(&sub_src, &["tag", "v1"]);
+        git(&sub_src, &["checkout", "-q", "main"]);
+        git(
+            l.tmp.path(),
+            &["clone", "-q", "--bare", "sub-src", "sub.git"],
+        );
+        let sub_url = l.tmp.path().join("sub.git");
+        git(
+            &l.repo,
+            &["submodule", "add", "-q", sub_url.to_str().unwrap(), "sub"],
+        );
+        git(&l.repo, &["commit", "-q", "-m", "add sub"]);
+        git(&l.repo, &["push", "-q", "origin", "HEAD"]);
+        let sub = l.repo.join("sub");
+        git(&sub, &["checkout", "-q", "v1"]);
+        git(&l.repo, &["add", "sub"]);
+        assert_eq!(scan(&l), None, "the staged gitlink names a tagged commit");
     }
 
     /// A deinitialized submodule keeps its repository in `.git/modules`:

@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -169,10 +170,45 @@ fn flatten_internal(e: Error) -> String {
     }
 }
 
-/// Blocking body of [`ls_remote_branches`]: spawn, drain both pipes off-thread
-/// (an undrained pipe blocks the child forever), poll with a deadline kill.
+/// Blocking body of [`ls_remote_branches`].
 fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> {
+    run_ls_remote(
+        &["--symref", "--", url, "HEAD", "refs/heads/*"],
+        None,
+        token,
+    )
+    .map(|out| parse_ls_remote(&out))
+}
+
+/// Every object `url` advertises (`git ls-remote <url>`: `HEAD`, branches,
+/// tags with their peeled `^{}` commits, and any other ref), run in `cwd` so
+/// a relative URL and the repository's own credential config apply. Blocking.
+///
+/// # Errors
+///
+/// Returns `Error::Internal` if `git` cannot be spawned, or the ls-remote
+/// fails or times out.
+pub fn ls_remote_objects_blocking(
+    url: &str,
+    cwd: &Path,
+    token: Option<&str>,
+) -> Result<Vec<git2::Oid>> {
+    let out = run_ls_remote(&["--", url], Some(cwd), token)?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .filter_map(|oid| git2::Oid::from_str(oid).ok())
+        .collect())
+}
+
+/// Run `git ls-remote <args>` and return its stdout: spawn, drain both pipes
+/// off-thread (an undrained pipe blocks the child forever), poll with a
+/// deadline kill.
+fn run_ls_remote(args: &[&str], cwd: Option<&Path>, token: Option<&str>) -> Result<String> {
     let mut cmd = Command::new("git");
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.
@@ -181,7 +217,8 @@ fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> 
         cmd.env(TOKEN_ENV, token);
     }
     let mut child = cmd
-        .args(["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"])
+        .arg("ls-remote")
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -215,7 +252,7 @@ fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> 
                 let out = join(stdout);
                 let err = join(stderr);
                 if status.success() {
-                    return Ok(parse_ls_remote(&out));
+                    return Ok(out);
                 }
                 // Redact before embedding: git stderr routinely echoes the
                 // remote URL, which may carry userinfo credentials; this
