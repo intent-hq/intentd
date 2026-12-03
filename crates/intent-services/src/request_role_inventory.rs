@@ -127,6 +127,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("voice_engine", Wired("a transcription client")),
     ("autocomplete_upstream", Handle),
     ("workspace_vocabulary", Local),
+    ("whisper_models", Local),
     ("worktree_locks", Local),
     ("workspaces_root", Handle),
     ("base_refresh_timeout", Handle),

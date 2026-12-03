@@ -419,7 +419,7 @@ async fn invalid_audio_rejects_with_invalid_params() {
         &mut ws,
         3,
         "voice.transcribe",
-        json!({ "audio": b64(b"x"), "provider": "whisper" }),
+        json!({ "audio": b64(b"x"), "provider": "local" }),
     )
     .await;
     assert_eq!(bad_provider["error"]["code"], -32602, "{bad_provider}");

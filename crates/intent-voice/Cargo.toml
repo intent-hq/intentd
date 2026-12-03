@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "VoiceEngine + providers for the voice.* surface (speech-to-text over reqwest)"
+description = "VoiceEngine + providers for the voice.* surface (cloud speech-to-text over reqwest, local whisper.cpp)"
 
 [dependencies]
 base64 = { workspace = true }
@@ -17,8 +17,21 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = "0.1"
+sha2 = "0.11"
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
+
+# Metal acceleration for local Whisper on macOS (embedded shader library).
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend", "metal"] }
+
+[features]
+default = ["local-whisper"]
+# In-process whisper.cpp for the `whisper` provider. Without it the provider
+# reports `Unsupported` and the daemon does not advertise `localWhisper`.
+local-whisper = ["dep:whisper-rs"]
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true }
 serde_json = { workspace = true }
 

@@ -32,27 +32,32 @@ pub const OPENAI_SECRET_ACCOUNT: &str = "voice.openai.apiKey";
 /// Credential account for fal.ai dictation.
 pub const FAL_SECRET_ACCOUNT: &str = "voice.fal.apiKey";
 
-/// Secrets-store account (= sensitive setting path) for a provider's API key.
-pub(crate) fn secret_account(provider: VoiceProvider) -> &'static str {
+/// Secrets-store account (= sensitive setting path) for a provider's API
+/// key; `None` for the keyless local Whisper provider.
+pub(crate) fn secret_account(provider: VoiceProvider) -> Option<&'static str> {
     match provider {
-        VoiceProvider::ElevenLabs => ELEVENLABS_SECRET_ACCOUNT,
-        VoiceProvider::OpenAi => OPENAI_SECRET_ACCOUNT,
-        VoiceProvider::Fal => FAL_SECRET_ACCOUNT,
+        VoiceProvider::ElevenLabs => Some(ELEVENLABS_SECRET_ACCOUNT),
+        VoiceProvider::OpenAi => Some(OPENAI_SECRET_ACCOUNT),
+        VoiceProvider::Fal => Some(FAL_SECRET_ACCOUNT),
+        VoiceProvider::Whisper => None,
     }
 }
 
-/// Environment variable fallback for a provider's API key.
-pub(crate) fn env_var(provider: VoiceProvider) -> &'static str {
+/// Environment variable fallback for a provider's API key; `None` for the
+/// keyless local Whisper provider.
+pub(crate) fn env_var(provider: VoiceProvider) -> Option<&'static str> {
     match provider {
-        VoiceProvider::ElevenLabs => "ELEVENLABS_API_KEY",
-        VoiceProvider::OpenAi => "OPENAI_API_KEY",
-        VoiceProvider::Fal => "FAL_KEY",
+        VoiceProvider::ElevenLabs => Some("ELEVENLABS_API_KEY"),
+        VoiceProvider::OpenAi => Some("OPENAI_API_KEY"),
+        VoiceProvider::Fal => Some("FAL_KEY"),
+        VoiceProvider::Whisper => None,
     }
 }
 
 /// Resolve the API key for `provider`: secrets store first, then env.
-/// `None` when neither yields a non-empty value.
+/// `None` when neither yields a non-empty value (always for `whisper`).
 pub async fn resolve(provider: VoiceProvider, secrets: &SharedSecretStore) -> Option<String> {
+    secret_account(provider)?;
     match file_store_key(provider, secrets.clone()).await {
         Some(v) => Some(v),
         // An orchestrator tenant never borrows the host's provider keys.
@@ -66,7 +71,7 @@ pub async fn resolve(provider: VoiceProvider, secrets: &SharedSecretStore) -> Op
 /// blocking pool with a bounded timeout so a stalled backing store cannot
 /// wedge a tokio worker.
 async fn file_store_key(provider: VoiceProvider, secrets: SharedSecretStore) -> Option<String> {
-    let account = secret_account(provider);
+    let account = secret_account(provider)?;
     let handle = tokio::task::spawn_blocking(move || secrets.load(account));
     match timeout(SECRET_LOAD_TIMEOUT, handle).await {
         Ok(Ok(Ok(Some(v)))) => non_empty(&v),
@@ -91,7 +96,7 @@ async fn file_store_key(provider: VoiceProvider, secrets: SharedSecretStore) -> 
 
 /// Read the provider's env fallback.
 fn env_key(provider: VoiceProvider) -> Option<String> {
-    pick_env_key(std::env::var(env_var(provider)).ok().as_deref())
+    pick_env_key(std::env::var(env_var(provider)?).ok().as_deref())
 }
 
 /// Pure selection of the env key (testable), ignoring empty values.
@@ -117,11 +122,19 @@ mod tests {
     fn accounts_and_env_vars_per_provider() {
         assert_eq!(
             secret_account(VoiceProvider::ElevenLabs),
-            "voice.elevenlabs.apiKey"
+            Some("voice.elevenlabs.apiKey")
         );
-        assert_eq!(secret_account(VoiceProvider::OpenAi), "voice.openai.apiKey");
-        assert_eq!(env_var(VoiceProvider::ElevenLabs), "ELEVENLABS_API_KEY");
-        assert_eq!(env_var(VoiceProvider::OpenAi), "OPENAI_API_KEY");
+        assert_eq!(
+            secret_account(VoiceProvider::OpenAi),
+            Some("voice.openai.apiKey")
+        );
+        assert_eq!(secret_account(VoiceProvider::Whisper), None);
+        assert_eq!(
+            env_var(VoiceProvider::ElevenLabs),
+            Some("ELEVENLABS_API_KEY")
+        );
+        assert_eq!(env_var(VoiceProvider::OpenAi), Some("OPENAI_API_KEY"));
+        assert_eq!(env_var(VoiceProvider::Whisper), None);
     }
 
     #[test]

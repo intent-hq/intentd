@@ -1070,6 +1070,31 @@ fn runtime_capabilities_are_added_only_when_on() {
     );
 }
 
+/// `localWhisper: 1` is added only when on, and only to a successful hello.
+#[test]
+fn local_whisper_capability_is_added_only_when_on() {
+    let ok = json!({ "jsonrpc": "2.0", "id": 1, "result": {
+        "server": { "capabilities": { "liveState": true } } } })
+    .to_string();
+    let caps = |frame: Option<String>| -> Value {
+        serde_json::from_str::<Value>(&frame.unwrap()).unwrap()["result"]["server"]["capabilities"]
+            .clone()
+    };
+    assert_eq!(
+        caps(with_local_whisper(Some(ok.clone()), false)),
+        json!({ "liveState": true })
+    );
+    assert_eq!(
+        caps(with_local_whisper(Some(ok), true)),
+        json!({ "liveState": true, "localWhisper": 1 })
+    );
+    let error = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32600 } }).to_string();
+    assert_eq!(
+        with_local_whisper(Some(error.clone()), true).as_deref(),
+        Some(error.as_str())
+    );
+}
+
 /// `server.daemonMode` reports the running mode on every successful hello.
 #[test]
 fn hello_reports_the_daemon_mode() {

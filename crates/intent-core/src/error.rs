@@ -289,6 +289,13 @@ pub enum Error {
     #[error("internal error: {detail}")]
     VoiceNotConfigured { detail: String },
 
+    /// The selected local Whisper model is not downloaded. Surfaces like
+    /// [`Error::VoiceNotConfigured`] (`-32603`, "Internal error") with
+    /// `error.data = { code: "voice-whisper-model-missing", detail }`, so
+    /// clients offer the model download instead of a key prompt.
+    #[error("internal error: {detail}")]
+    VoiceModelMissing { detail: String },
+
     /// A `git.showFile` path resolves to a non-blob tree entry (a `160000`
     /// gitlink / submodule pin, or a `040000` tree), so there is no file
     /// content to return. Surfaces as `-32602` with machine-readable
@@ -1024,6 +1031,7 @@ impl Error {
             | Error::BaseRefreshFailed(_)
             | Error::GitAuthorization(_)
             | Error::VoiceNotConfigured { .. }
+            | Error::VoiceModelMissing { .. }
             | Error::ListenerDown
             | Error::TunnelDown
             | Error::WarmInFlight { .. }

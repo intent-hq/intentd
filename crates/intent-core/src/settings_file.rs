@@ -753,6 +753,8 @@ pub struct VoiceSettings {
     pub openai: VoiceOpenAiSettings,
     /// Hosted fal.ai model settings.
     pub fal: VoiceFalSettings,
+    /// `[voice.whisper]` — local Whisper provider tuning.
+    pub whisper: VoiceWhisperSettings,
     /// `[voice.workspaceVocabulary]` — auto-derived workspace vocabulary.
     pub workspace_vocabulary: VoiceWorkspaceVocabularySettings,
 }
@@ -765,6 +767,8 @@ pub enum VoiceProvider {
     Elevenlabs,
     Openai,
     Fal,
+    /// Local whisper.cpp on the daemon host (no API key).
+    Whisper,
 }
 
 /// Hosted fal.ai dictation settings.
@@ -773,6 +777,32 @@ pub enum VoiceProvider {
 pub struct VoiceFalSettings {
     /// Transcription model identifier.
     pub model: Option<String>,
+}
+
+/// `[voice.whisper]` — local Whisper tuning (`voice.whisper.*`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct VoiceWhisperSettings {
+    /// `voice.whisper.model` — downloaded ggml model used for transcription.
+    pub model: VoiceWhisperModel,
+}
+
+/// `voice.whisper.model` values (the intent-voice Whisper catalog).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceWhisperModel {
+    #[serde(rename = "tiny")]
+    Tiny,
+    #[default]
+    #[serde(rename = "base")]
+    Base,
+    #[serde(rename = "base.en")]
+    BaseEn,
+    #[serde(rename = "small")]
+    Small,
+    #[serde(rename = "small.en")]
+    SmallEn,
+    #[serde(rename = "large-v3-turbo-q5_0")]
+    LargeV3TurboQ5,
 }
 
 /// `[voice.openai]` — `OpenAI` speech-to-text tuning (`voice.openai.*`,
@@ -2212,9 +2242,9 @@ oauthClientId = ""
 # organization = "my-org"
 
 [voice]
-# Voice provider -- active speech-to-text provider: "elevenlabs", "openai", or "fal".
-# The API keys are secrets and live in .secrets.json (voice.elevenlabs.apiKey /
-# voice.openai.apiKey).
+# Voice provider -- active speech-to-text provider: "elevenlabs", "openai",
+# "fal", or "whisper" (local, no key). The API keys are secrets and live in
+# .secrets.json (voice.elevenlabs.apiKey / voice.openai.apiKey / voice.fal.apiKey).
 provider = "elevenlabs"
 # Voice language -- default transcription language hint (ISO-639-1 code)
 # used when a voice.transcribe call has no per-call language. Unset means
@@ -2225,6 +2255,12 @@ provider = "elevenlabs"
 # OpenAI voice model -- transcription model: "gpt-4o-transcribe",
 # "gpt-4o-mini-transcribe", or "whisper-1".
 model = "gpt-4o-transcribe"
+
+[voice.whisper]
+# Whisper model -- local model used by the "whisper" provider: "tiny",
+# "base", "base.en", "small", "small.en", or "large-v3-turbo-q5_0". Download it
+# in Settings first.
+model = "base"
 
 [voice.workspaceVocabulary]
 # Workspace vocabulary max terms -- cap on the auto-derived workspace
@@ -2584,6 +2620,7 @@ mod tests {
         assert_eq!(d.voice.provider, VoiceProvider::Elevenlabs);
         assert_eq!(d.voice.language, None);
         assert_eq!(d.voice.openai.model, VoiceOpenAiModel::Gpt4oTranscribe);
+        assert_eq!(d.voice.whisper.model, VoiceWhisperModel::Base);
         assert_eq!(
             d.voice.workspace_vocabulary.max_terms,
             DEFAULT_VOICE_WORKSPACE_VOCABULARY_MAX_TERMS

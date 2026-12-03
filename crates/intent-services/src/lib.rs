@@ -1076,6 +1076,10 @@ pub struct Services {
     /// `voice.getWorkspaceVocabulary`. Shared across clones so repeated calls
     /// hit the same content-hash cache.
     workspace_vocabulary: ProcessLocal<Arc<workspace_vocabulary::WorkspaceVocabularyCache>>,
+    /// Local Whisper model files and in-flight downloads
+    /// (`voice.whisperModels.*`) plus the loaded model `voice.transcribe`
+    /// reuses. Shared across clones so progress and the cache are one.
+    whisper_models: ProcessLocal<Arc<intent_voice::whisper::WhisperModels>>,
     /// Per-worktree async locks (`withGitWorktreeLock` parity, §9.5) so the
     /// `accept-changes.execute` commit/push path never races concurrent agents
     /// or operations on the same worktree.
@@ -2235,6 +2239,12 @@ impl Services {
             workspace_vocabulary: ProcessLocal::new(
                 "workspace_vocabulary",
                 Arc::new(workspace_vocabulary::WorkspaceVocabularyCache::new()),
+            ),
+            whisper_models: ProcessLocal::new(
+                "whisper_models",
+                Arc::new(intent_voice::whisper::WhisperModels::new(
+                    voice_ops::whisper_models_dir(),
+                )),
             ),
             worktree_locks: ProcessLocal::new(
                 "worktree_locks",
@@ -3784,6 +3794,36 @@ impl Services {
             .ok()
             .and_then(|v| v.get("value").cloned());
         workspace_vocabulary::parse_max_terms_value(value.as_ref())
+    }
+
+    /// The `voice.whisper.model` setting; an unset or unreadable value is
+    /// the catalog default.
+    async fn voice_whisper_model(&self) -> String {
+        self.settings_service()
+            .get(voice_ops::WHISPER_MODEL_SETTING_PATH)
+            .await
+            .ok()
+            .and_then(|v| v.get("value").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_else(|| intent_voice::whisper::DEFAULT_MODEL.to_string())
+    }
+
+    /// Local Whisper runs only where hello advertises `localWhisper`: a node
+    /// and an orchestrator refuse (tenants never run inference or store
+    /// models on the shared host), and a build without the engine is
+    /// `-32603`.
+    fn require_local_whisper(&self) -> Result<()> {
+        self.refuse_in_node_mode("local Whisper")?;
+        if self.orchestrator_mode() {
+            return Err(Error::OrchestratorMode(
+                "local Whisper is off: this backend does not run voice models".to_string(),
+            ));
+        }
+        if !intent_voice::whisper::BUILT {
+            return Err(voice_ops::map_voice_err(intent_voice::Error::Unsupported(
+                "this daemon was built without local Whisper".to_string(),
+            )));
+        }
+        Ok(())
     }
 
     /// Borrow the shared PTY host (composition root / ACP terminal-adapter use).
@@ -5998,6 +6038,14 @@ impl Services {
     #[must_use]
     pub fn with_voice_engine(mut self, voice_engine: Arc<dyn intent_voice::VoiceEngine>) -> Self {
         self.voice_engine = Some(voice_engine);
+        self
+    }
+
+    /// Replace the local Whisper model store (tests point it at a temp dir
+    /// and a mock model host).
+    #[must_use]
+    pub fn with_whisper_models(mut self, models: intent_voice::whisper::WhisperModels) -> Self {
+        self.whisper_models = ProcessLocal::renew(&self.whisper_models, Arc::new(models));
         self
     }
 
@@ -20642,6 +20690,11 @@ impl WorkspaceApi for Services {
 
     fn remote_machines_capability(&self) -> bool {
         !self.node_mode && self.ports.remote_launch().manages_machines()
+    }
+
+    fn local_whisper_capability(&self) -> bool {
+        intent_voice::whisper::BUILT
+            && self.daemon_mode() == intent_core::settings_file::DaemonMode::Regular
     }
 
     fn remote_link_traffic(
@@ -37875,7 +37928,7 @@ impl WorkspaceApi for Services {
             let model_path = match provider {
                 intent_voice::VoiceProvider::OpenAi => Some("voice.openai.model"),
                 intent_voice::VoiceProvider::Fal => Some("voice.fal.model"),
-                intent_voice::VoiceProvider::ElevenLabs => None,
+                intent_voice::VoiceProvider::ElevenLabs | intent_voice::VoiceProvider::Whisper => None,
             };
             let model = match model_path {
                 Some(path) => self
@@ -37915,8 +37968,14 @@ impl WorkspaceApi for Services {
                 }
                 None => Vec::new(),
             };
-            let engine =
-                voice_ops::resolve_engine(injected, provider, model, &self.secret_source()).await?;
+            let engine = if injected.is_none() && provider == intent_voice::VoiceProvider::Whisper {
+                self.require_local_whisper()?;
+                let whisper_model = self.voice_whisper_model().await;
+                voice_ops::whisper_engine(&self.whisper_models, &whisper_model)?
+            } else {
+                voice_ops::resolve_engine(injected, provider, model, &self.secret_source())
+                    .await?
+            };
             let request =
                 voice_ops::build_engine_request(&parsed, &vocabulary, &workspace_terms, language);
             let transcript = engine
@@ -37928,6 +37987,45 @@ impl WorkspaceApi for Services {
                 "provider": engine.provider_name(),
                 "durationMs": transcript.duration_ms,
             }))
+        })
+    }
+
+    fn voice_whisper_models_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_local_whisper()?;
+            let selected = self.voice_whisper_model().await;
+            Ok(serde_json::json!({
+                "models": self.whisper_models.list(),
+                "selected": selected,
+            }))
+        })
+    }
+
+    fn voice_whisper_models_download(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_local_whisper()?;
+            let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
+            let state = self.whisper_models.start_download(spec);
+            Ok(serde_json::json!({ "state": state }))
+        })
+    }
+
+    fn voice_whisper_models_delete(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_local_whisper()?;
+            let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
+            let deleted = self
+                .whisper_models
+                .delete(spec)
+                .await
+                .map_err(voice_ops::map_voice_err)?;
+            Ok(serde_json::json!({ "deleted": deleted }))
         })
     }
 

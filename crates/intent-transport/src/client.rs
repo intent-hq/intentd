@@ -234,6 +234,23 @@ pub(crate) fn with_runtime_capabilities(
     })
 }
 
+/// Add `localWhisper: 1` to a successful hello `frame` when the daemon runs
+/// Whisper in-process (`WorkspaceApi::local_whisper_capability`): it gates
+/// the `whisper` voice provider and `voice.whisperModels.*` (§5.41).
+pub(crate) fn with_local_whisper(frame: Option<String>, local_whisper: bool) -> Option<String> {
+    if !local_whisper {
+        return frame;
+    }
+    frame.map(|frame| {
+        let mut value: Value = serde_json::from_str(&frame).expect("encoded hello");
+        if value.get("result").is_none() {
+            return frame;
+        }
+        value["result"]["server"]["capabilities"]["localWhisper"] = json!(1);
+        value.to_string()
+    })
+}
+
 /// A deliberately compiled test host can exercise the real negotiation path.
 /// This signal supplies compatibility only, never source or recipient authority.
 fn connection_server_json(is_local: bool, version: &str) -> Value {

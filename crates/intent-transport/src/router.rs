@@ -383,6 +383,13 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: "Internal error".to_string(),
             data: Some(json!({ "code": "voice-no-api-key", "detail": detail })),
         },
+        // Local Whisper model not downloaded: the same envelope with its
+        // own data code, so clients offer the download, not a key prompt.
+        ref e @ Error::VoiceModelMissing { ref detail } => RpcErr {
+            code: e.code(),
+            message: "Internal error".to_string(),
+            data: Some(json!({ "code": "voice-whisper-model-missing", "detail": detail })),
+        },
         // `git.showFile` on a non-blob tree entry (gitlink / tree): -32602
         // with machine-readable `data = { code: "not-a-file", path, mode }`
         // so clients can route submodule pins to a dedicated presentation
@@ -6014,6 +6021,27 @@ async fn voice_methods(
             match api.voice_get_workspace_vocabulary(ws).await {
                 Ok(v) => Ok(v),
                 Err(Error::NotFound(_)) => Err(not_found("Workspace not found")),
+                Err(e) => Err(domain_to_rpc(e)),
+            }
+        }
+        // Local Whisper models (§5.41): the catalog with download state, a
+        // background SHA-256-verified download, and delete (which also
+        // cancels a running download). Owner-only; an unknown `model` and
+        // a missing `model` are -32602; orchestrators refuse with -32003.
+        "voice.whisperModels.list" => match api.voice_whisper_models_list().await {
+            Ok(v) => Ok(v),
+            Err(e) => Err(domain_to_rpc(e)),
+        },
+        "voice.whisperModels.download" | "voice.whisperModels.delete" => {
+            let model = require_str_param(params, "model")?;
+            let result = if method == "voice.whisperModels.download" {
+                api.voice_whisper_models_download(model).await
+            } else {
+                api.voice_whisper_models_delete(model).await
+            };
+            match result {
+                Ok(v) => Ok(v),
+                Err(Error::InvalidParams(m)) => Err(invalid_params(m)),
                 Err(e) => Err(domain_to_rpc(e)),
             }
         }

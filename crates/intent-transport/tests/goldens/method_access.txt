@@ -500,6 +500,9 @@ unsloth.status guest=refused member=refused chat=none
 unsloth.stop guest=refused member=refused chat=none
 voice.getWorkspaceVocabulary guest=refused member=allowed chat=none
 voice.transcribe guest=refused member=allowed chat=none
+voice.whisperModels.delete guest=refused member=allowed chat=none
+voice.whisperModels.download guest=refused member=allowed chat=none
+voice.whisperModels.list guest=refused member=allowed chat=none
 workspace.archive guest=refused member=allowed chat=none
 workspace.cancelDelete guest=refused member=allowed chat=none
 workspace.cleanup guest=refused member=allowed chat=none

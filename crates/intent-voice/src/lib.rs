@@ -7,7 +7,8 @@
 //! (`gpt-4o-transcribe` with `whisper-1` fallback, `prompt` biasing) — plus
 //! the vocabulary / context-merging helpers and a
 //! [`VoiceRegistry`] that builds the engine from settings with graceful
-//! `NotConfigured`.
+//! `NotConfigured`. [`whisper`] adds the keyless local provider: whisper.cpp
+//! in-process (feature `local-whisper`) plus its model store.
 //!
 //! No `voice.*` wire methods or routing live here — those map onto this
 //! engine in `intent-services` / `intent-transport`.
@@ -23,6 +24,7 @@ pub mod extract;
 pub mod providers;
 pub mod registry;
 pub mod token;
+pub mod whisper;
 
 pub use engine::{TranscribeRequest, Transcript, VoiceEngine};
 pub use error::{Error, Result};

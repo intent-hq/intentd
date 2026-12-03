@@ -41,6 +41,24 @@ pub enum Error {
     /// Response (de)serialization failure.
     #[error("voice decode error: {0}")]
     Decode(String),
+
+    /// The selected local Whisper model is not downloaded. Distinct from
+    /// [`Error::NotConfigured`] (a missing API key) so clients can offer a
+    /// model download instead of a key prompt.
+    #[error("voice model missing: {0}")]
+    ModelMissing(String),
+
+    /// This build has no local Whisper engine (`local-whisper` feature off).
+    #[error("voice provider unsupported: {0}")]
+    Unsupported(String),
+
+    /// The caller's audio cannot be used (e.g. not WAV for local Whisper).
+    #[error("{0}")]
+    InvalidAudio(String),
+
+    /// Local inference or model-file failure.
+    #[error("voice local engine error: {0}")]
+    Local(String),
 }
 
 /// Result alias used throughout the crate.
