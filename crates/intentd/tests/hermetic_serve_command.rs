@@ -414,3 +414,49 @@ fn pty_wrapper_always_pins_resume_off() {
         assert_eq!(cmd.get_env(RESUME), Some(OsStr::new("off")), "{preset:?}");
     }
 }
+
+const RUNNER_GIT_CONFIG: [&str; 2] = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+
+#[test]
+fn both_constructors_drop_the_runners_git_config() {
+    for fixed in [false, true] {
+        let dir = common::test_tempdir("serve-contract-git-config-");
+        let cmd = fixture_command(dir.path(), fixed);
+        for key in RUNNER_GIT_CONFIG {
+            assert_eq!(explicit_env(&cmd, key), EnvSetting::Removed, "{key}");
+        }
+    }
+}
+
+#[test]
+fn test_owned_git_config_survives_a_later_identity_reset() {
+    let dir = common::test_tempdir("serve-contract-git-config-owned-");
+    let mut cmd = fixture_command(dir.path(), false);
+    cmd.env("GIT_CONFIG_PARAMETERS", "'protocol.file.allow=always'")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "user.name")
+        .env("GIT_CONFIG_VALUE_0", "Fixture");
+    common::hermetic_fixture_identity(&mut cmd, dir.path());
+    for (key, value) in [
+        ("GIT_CONFIG_PARAMETERS", "'protocol.file.allow=always'"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "user.name"),
+        ("GIT_CONFIG_VALUE_0", "Fixture"),
+    ] {
+        assert_eq!(
+            explicit_env(&cmd, key),
+            EnvSetting::Set(OsStr::new(value)),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn pty_wrapper_drops_the_runners_git_config() {
+    let dir = common::test_tempdir("pty-git-config-contract-");
+    let mut cmd = portable_pty::CommandBuilder::new("never-executed");
+    common::hermetic_pty_fixture_identity(&mut cmd, dir.path());
+    for key in RUNNER_GIT_CONFIG {
+        assert_eq!(cmd.get_env(key), None, "{key}");
+    }
+}

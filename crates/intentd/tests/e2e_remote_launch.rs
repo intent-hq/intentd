@@ -452,7 +452,6 @@ async fn spawn_machine(dir: &Path, env: &[(&str, &str)]) -> (common::DaemonGuard
             std::fs::File::create(dir.join("machine.log")).unwrap(),
         ));
     common::hermetic_fixture_identity(&mut serve, dir);
-    common::clear_inherited_git_config(&mut serve);
     let daemon = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn the machine's intentd serve"),
     );
@@ -561,7 +560,6 @@ async fn remote_agent_launches_streams_stops_and_leaves_its_wip_ref() {
             std::fs::File::create(scratch.path().join("head.log")).unwrap(),
         ));
     common::hermetic_fixture_identity(&mut serve, &data_dir);
-    common::clear_inherited_git_config(&mut serve);
     let _head = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn intentd serve"),
     );
@@ -1807,7 +1805,6 @@ async fn serve_backend(
             std::fs::File::create(data_dir.join("head.log")).unwrap(),
         ));
     common::hermetic_fixture_identity(&mut serve, data_dir);
-    common::clear_inherited_git_config(&mut serve);
     let guard = common::DaemonGuard::process_only(
         common::spawn_guarded(&mut serve).expect("spawn intentd serve"),
     );
