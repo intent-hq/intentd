@@ -21,18 +21,6 @@ pub const MODELS: &[&str] = &[
     WIZPER,
 ];
 
-const SCRIBE_V1: &str = "fal-ai/elevenlabs/speech-to-text";
-const WIZPER: &str = "fal-ai/wizper";
-
-pub const MODELS: &[&str] = &[
-    SCRIBE_V2,
-    COHERE_TRANSCRIBE,
-    SCRIBE_V1,
-    "fal-ai/speech-to-text",
-    "fal-ai/speech-to-text/turbo",
-    WIZPER,
-];
-
 pub(crate) struct FalEngine {
     http: reqwest::Client,
     authorization: reqwest::header::HeaderValue,
