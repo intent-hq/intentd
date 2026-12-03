@@ -611,15 +611,20 @@ impl Services {
     /// ([`standalone_revive_cache`]), with `origin` set to the cache's
     /// upstream, on a new branch cut from the cache's default branch. A
     /// leftover standalone checkout at the path is renamed to trash first
-    /// (returned for removal). No cache refuses with `InvalidInput`; the
-    /// workspace stays retired.
+    /// (returned for removal). A cache the repo cache upkeep deleted is
+    /// cloned again from the URL it recorded. No cache refuses with
+    /// `InvalidInput`; the workspace stays retired.
     async fn provision_standalone_revive(
         &self,
         ws: &Workspace,
         wt: &Path,
         previous_branch: &str,
     ) -> Result<(String, String, Option<PathBuf>)> {
-        let cache = standalone_revive_cache(ws, wt).ok_or_else(|| {
+        let cache = match standalone_revive_cache(ws, wt) {
+            Some(cache) => Some(cache),
+            None => self.reclone_evicted_revive_cache(ws, wt).await,
+        };
+        let cache = cache.ok_or_else(|| {
             Error::InvalidInput(format!(
                 "workspace {} cannot be revived: its folder was its own repository and no \
                  repository cache holds that repository; create a new workspace instead",
@@ -683,6 +688,35 @@ impl Services {
                 .await
             })
             .await
+    }
+
+    /// Clone the revive cache again when the repo cache upkeep evicted it
+    /// (no live workspace used the repository), from the clone URL the
+    /// eviction recorded. `None` when there is no record or the clone fails.
+    async fn reclone_evicted_revive_cache(&self, ws: &Workspace, wt: &Path) -> Option<PathBuf> {
+        let (cache_root, owner, name) = standalone_revive_slot(ws, wt)?;
+        let url = intent_git::repo_cache::upkeep::evicted_origin_url(&cache_root, &owner, &name)?;
+        let token = crate::github_git_token_for_url(
+            self.settings_registry.as_deref(),
+            &url,
+            self.secret_source(),
+        )
+        .await;
+        match intent_git::repo_cache::ensure_cached_repo(
+            &cache_root,
+            &url,
+            &owner,
+            &name,
+            token.as_deref(),
+        )
+        .await
+        {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                tracing::warn!(workspace = %ws.id, %error, "revive: the evicted repository cache could not be cloned again");
+                None
+            }
+        }
     }
 
     /// Remove a retired workspace's worktree from disk: under the per-repo
@@ -914,6 +948,14 @@ pub(crate) fn is_standalone_checkout(ws: &Workspace) -> bool {
 /// from the row's repository owner and name, when that cache is a present
 /// repository. `None` without a usable owner / name or cache.
 fn standalone_revive_cache(ws: &Workspace, wt: &Path) -> Option<PathBuf> {
+    let (cache_root, owner, name) = standalone_revive_slot(ws, wt)?;
+    let cache = intent_git::repo_cache::cache_path_for(&cache_root, &owner, &name);
+    cache.join(".git").exists().then_some(cache)
+}
+
+/// `(cache_root, owner, name)` of the cache slot a standalone checkout at
+/// `wt` was hydrated from, from the row's repository owner and name.
+fn standalone_revive_slot(ws: &Workspace, wt: &Path) -> Option<(PathBuf, String, String)> {
     let segment = |s: Option<&str>| {
         s.filter(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains(['/', '\\']))
             .map(str::to_string)
@@ -921,12 +963,7 @@ fn standalone_revive_cache(ws: &Workspace, wt: &Path) -> Option<PathBuf> {
     let owner = segment(ws.repository_owner.as_deref())?;
     let name = segment(ws.repository_name.as_deref())?;
     let root = wt.parent()?.parent()?;
-    let cache = intent_git::repo_cache::cache_path_for(
-        &intent_git::repo_cache::cache_root_for(root),
-        &owner,
-        &name,
-    );
-    cache.join(".git").exists().then_some(cache)
+    Some((intent_git::repo_cache::cache_root_for(root), owner, name))
 }
 
 /// Whether `ws` is due for automatic retire at `cutoff`: archived, not

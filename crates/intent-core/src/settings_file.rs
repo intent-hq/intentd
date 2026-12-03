@@ -184,6 +184,13 @@ pub struct SpecialistsSettings {
 /// sweep is off until the user picks a number of days.
 pub const DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS: u32 = 0;
 
+/// Default `workspace.repoCacheRefreshHours`: re-clone and re-warm each
+/// cached repository once a day.
+pub const DEFAULT_REPO_CACHE_REFRESH_HOURS: u32 = 24;
+
+/// Upper bound accepted for `workspace.repoCacheRefreshHours` (30 days).
+pub const REPO_CACHE_REFRESH_HOURS_MAX: u32 = 720;
+
 /// `[workspace]` — workspace/git-adjacent knobs (`workspace.*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
@@ -210,6 +217,11 @@ pub struct WorkspaceSettings {
     /// loads; the boot migration rewrites it to the new key, and the purge
     /// sweep falls back to it while the new key is unset.
     pub auto_retire_archived_after_days: Option<u32>,
+    /// `workspace.repoCacheRefreshHours` — hours between fresh clones of a
+    /// cached repository that sets `cacheWarmScript` in its
+    /// `.intent/config.json`; the script runs in each fresh clone. `0` turns
+    /// the re-clone off. Defaults to [`DEFAULT_REPO_CACHE_REFRESH_HOURS`].
+    pub repo_cache_refresh_hours: u32,
 }
 
 impl Default for WorkspaceSettings {
@@ -222,6 +234,7 @@ impl Default for WorkspaceSettings {
             auto_archive_idle_after_days: DEFAULT_AUTO_ARCHIVE_IDLE_AFTER_DAYS,
             purge_archived_after_days: None,
             auto_retire_archived_after_days: None,
+            repo_cache_refresh_hours: DEFAULT_REPO_CACHE_REFRESH_HOURS,
         }
     }
 }
@@ -1821,6 +1834,15 @@ impl SettingsFile {
                 ),
             ));
         }
+        let cache_hours = self.workspace.repo_cache_refresh_hours;
+        if cache_hours > REPO_CACHE_REFRESH_HOURS_MAX {
+            return Err(bad(
+                "workspace.repoCacheRefreshHours",
+                &format!(
+                    "must be 0 (off) or between 1 and {REPO_CACHE_REFRESH_HOURS_MAX}, got {cache_hours}"
+                ),
+            ));
+        }
         let script_hours = self.scripts.output_retention_hours;
         if script_hours > SCRIPT_OUTPUT_RETENTION_HOURS_MAX {
             return Err(bad(
@@ -2039,6 +2061,10 @@ autoArchiveIdleAfterDays = 0
 # longer than this many days; conversations, notes and the git branch are
 # kept, and folders with uncommitted changes are skipped (absent = off).
 # purgeArchivedAfterDays = 7
+# Repo cache refresh hours -- hours between fresh clones of a cached repository
+# whose .intent/config.json sets cacheWarmScript; the script runs in each fresh
+# clone so new workspaces copy its output (0 = off, max 720; read live).
+repoCacheRefreshHours = 24
 
 [git]
 # Auto-commit -- allow agents to commit without explicit user request.
@@ -3134,6 +3160,29 @@ mod tests {
         let template = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
         assert_eq!(template.workspace.auto_archive_idle_after_days, 0);
         assert_eq!(template.workspace.purge_archived_after_days, None);
+    }
+
+    #[test]
+    fn repo_cache_refresh_hours_defaults_to_a_day_and_is_bounded() {
+        let absent = SettingsFile::parse_str("[workspace]\n").unwrap();
+        assert_eq!(absent.workspace.repo_cache_refresh_hours, 24);
+        let template = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).unwrap();
+        assert_eq!(template.workspace.repo_cache_refresh_hours, 24);
+        for legal in [0, 1, REPO_CACHE_REFRESH_HOURS_MAX] {
+            let parsed =
+                SettingsFile::parse_str(&format!("[workspace]\nrepoCacheRefreshHours = {legal}\n"))
+                    .unwrap();
+            assert_eq!(parsed.workspace.repo_cache_refresh_hours, legal);
+        }
+        let err = SettingsFile::parse_str(&format!(
+            "[workspace]\nrepoCacheRefreshHours = {}\n",
+            REPO_CACHE_REFRESH_HOURS_MAX + 1
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("workspace.repoCacheRefreshHours"),
+            "{err}"
+        );
     }
 
     #[test]

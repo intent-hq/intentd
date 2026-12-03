@@ -2028,6 +2028,64 @@ async fn revive_reclones_a_standalone_checkout_from_the_repo_cache() {
     );
 }
 
+/// The repo cache upkeep deletes a cache no live workspace uses and records
+/// its clone URL; reviving a purged standalone workspace of that repository
+/// clones the cache again from it.
+#[intent_test_macros::daemon_test]
+async fn revive_reclones_a_cache_the_upkeep_evicted() {
+    let f = fixture().await;
+    let s = insert_standalone(
+        &f,
+        "ws-direct-evicted",
+        intent_core::CheckoutMode::Direct,
+        false,
+    )
+    .await;
+    let cache_root = intent_git::repo_cache::cache_root_for(&f.root);
+    let cache = intent_git::repo_cache::cache_path_for(&cache_root, "o", "repo");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let origin = s.remotes.join("origin.git");
+    git(
+        cache.parent().unwrap(),
+        &["clone", "-q", origin.to_str().unwrap(), "repo"],
+    );
+    f.svc
+        .retire_workspace(s.ws.id.clone(), None)
+        .await
+        .expect("retire");
+    wait_gone(&f.root.join(s.ws.id.as_str())).await;
+
+    let slot = intent_git::repo_cache::upkeep::list_cache_slots(&cache_root)
+        .into_iter()
+        .find(|slot| slot.path == cache)
+        .expect("cache slot");
+    let evicted = intent_git::repo_cache::upkeep::evict_cached_repo(
+        &cache_root,
+        &slot,
+        std::time::Duration::from_secs(3600),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        evicted,
+        intent_git::repo_cache::upkeep::EvictOutcome::Evicted
+    );
+    assert!(!cache.exists());
+
+    let revived = f
+        .svc
+        .unarchive_workspace(s.ws.id.clone())
+        .await
+        .expect("revive clones the evicted cache again");
+    assert_eq!(revived.status, WorkspaceStatus::Active);
+    assert!(cache.join(".git").is_dir(), "the cache is back");
+    assert!(s.folder.join("README.md").is_file(), "fresh checkout");
+    assert_eq!(
+        git(&s.folder, &["remote", "get-url", "origin"]),
+        origin.to_string_lossy(),
+    );
+}
+
 /// A remote agent pushes its work refs into the workspace's own repository,
 /// which for a standalone checkout is the folder: while the workspace has a
 /// remote agent, neither the purge nor a manual retire removes it.

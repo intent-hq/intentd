@@ -125,6 +125,10 @@ const SITES: &[(&str, Class)] = &[
         Internal("the gh CLI"),
     ),
     ("crates/intent-svc-runtime/src/archive_runner.rs", Workload),
+    (
+        "crates/intent-svc-runtime/src/repo_cache_upkeep.rs",
+        Workload,
+    ),
     ("crates/intent-svc-runtime/src/runtime.rs", Workload),
     ("crates/intent-svc-runtime/src/script_ops.rs", Workload),
     ("crates/intent-svc-runtime/src/terminal_ops.rs", Workload),

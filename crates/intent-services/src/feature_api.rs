@@ -366,6 +366,40 @@ impl Services {
         &self.secrets
     }
 
+    /// The repo cache root new workspaces hydrate from: `.repo-cache` under
+    /// the workspaces parent `workspace.create` resolves now (the same
+    /// startup-pin and `workspace.worktreesLocation` precedence).
+    ///
+    /// # Errors
+    ///
+    /// A configured `workspace.worktreesLocation` that is not absolute or
+    /// cannot be created.
+    #[doc(hidden)]
+    pub fn feature_repo_cache_root(&self) -> intent_core::Result<std::path::PathBuf> {
+        let pinned = self
+            .settings_registry
+            .as_deref()
+            .and_then(|r| r.origin("workspaces.root"))
+            == Some(crate::SettingOrigin::Flag);
+        let location = crate::settings::worktrees_location(&self.effective_settings());
+        let parent =
+            crate::resolve_workspaces_parent(self.workspaces_root.clone(), pinned, &location)?;
+        Ok(intent_git::repo_cache::cache_root_for(&parent))
+    }
+
+    /// The GitHub token to offer git for a network operation against `url`
+    /// (`None` for a non-GitHub or non-HTTPS URL, or when none resolves).
+    /// Never logged.
+    #[doc(hidden)]
+    pub async fn feature_git_token_for_url(&self, url: &str) -> Option<String> {
+        crate::github_git_token_for_url(
+            self.settings_registry.as_deref(),
+            url,
+            self.secret_source(),
+        )
+        .await
+    }
+
     /// The configured source-control provider, if any.
     #[doc(hidden)]
     #[must_use]

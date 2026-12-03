@@ -1950,6 +1950,18 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             read_only: false,
             token_impact: None,
         },
+        // Whole hours; 0 turns the daily re-clone of warmed repo caches off.
+        number(
+            REPO_CACHE_REFRESH_HOURS_PATH,
+            "Repository cache refresh (hours)",
+            "How often Intent makes a fresh clone of a cached repository whose .intent/config.json sets cacheWarmScript and runs that script in it, so new workspaces start with its downloads and build output (0 = off; max 720; read live)",
+            "workspace",
+            Some(0.0),
+            Some(f64::from(
+                intent_core::settings_file::REPO_CACHE_REFRESH_HOURS_MAX,
+            )),
+            f64::from(intent_core::settings_file::DEFAULT_REPO_CACHE_REFRESH_HOURS),
+        ),
         // --- Group A: MCP ----------------------------------------------------
         boolean(
             "mcp.enableUserServers",
@@ -2988,6 +3000,9 @@ pub fn history_replay_tool_content_chars(settings: &SettingsFile) -> usize {
 
 /// Settings path of the idle auto-archive window (PROTOCOL §5.12).
 pub(crate) const AUTO_ARCHIVE_IDLE_AFTER_DAYS_PATH: &str = "workspace.autoArchiveIdleAfterDays";
+
+/// Settings path of the repo cache re-clone interval.
+pub(crate) const REPO_CACHE_REFRESH_HOURS_PATH: &str = "workspace.repoCacheRefreshHours";
 
 /// Settings path of the automatic purge window (PROTOCOL §5.12).
 pub(crate) const PURGE_ARCHIVED_AFTER_DAYS_PATH: &str = "workspace.purgeArchivedAfterDays";
@@ -4849,6 +4864,7 @@ mod tests {
             "git.autoCommit",
             "workspace.autoArchiveIdleAfterDays",
             "workspace.purgeArchivedAfterDays",
+            "workspace.repoCacheRefreshHours",
             "mcp.enableUserServers",
             "mcp.disabledServers",
             "notifications.enabled",

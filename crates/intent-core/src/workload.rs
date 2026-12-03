@@ -91,6 +91,9 @@ pub enum WorkloadKind {
     HostExec,
     /// A repository's own archive script.
     Archive,
+    /// A repository's own cache warm script, run in a fresh clone of the
+    /// daemon's repo cache.
+    CacheWarm,
 }
 
 /// `oom_score_adj` of agent-type workload roots.
@@ -111,6 +114,7 @@ impl WorkloadKind {
             Self::Terminal => "term",
             Self::HostExec => "exec",
             Self::Archive => "archive",
+            Self::CacheWarm => "cache-warm",
         }
     }
 
@@ -119,7 +123,9 @@ impl WorkloadKind {
     pub fn oom_score_adj(self) -> i32 {
         match self {
             Self::Agent | Self::Adapter | Self::Mcp | Self::ModelServer => AGENT_OOM_SCORE_ADJ,
-            Self::Script | Self::Terminal | Self::HostExec | Self::Archive => TASK_OOM_SCORE_ADJ,
+            Self::Script | Self::Terminal | Self::HostExec | Self::Archive | Self::CacheWarm => {
+                TASK_OOM_SCORE_ADJ
+            }
         }
     }
 

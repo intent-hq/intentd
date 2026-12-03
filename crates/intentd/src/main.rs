@@ -2902,6 +2902,16 @@ async fn cmd_serve_owned(
             intent_core::agent_logs_root(&config.data_dir),
         )
     });
+    // Repo cache upkeep: hourly, delete cached repos no live workspace uses
+    // and re-clone + warm (`cacheWarmScript`) the rest every
+    // `workspace.repoCacheRefreshHours`. Started here, never in the shared
+    // tenant startup, so the orchestrator binary (and its stateless replicas)
+    // never runs it; a finished no-op in orchestrator mode. Closed in node
+    // mode. Aborted on clean shutdown.
+    let repo_cache_upkeep_task = orchestration.spawn(|| {
+        use intent_app::RuntimeServicesExt as _;
+        services.spawn_repo_cache_upkeep_loop()
+    });
     // External MCP servers (§18.3): the health monitor (periodic ping +
     // auto-restart pushing `mcp.servers:status-changed`) starts immediately;
     // starting the enabled servers themselves is deferred to the background
@@ -3612,6 +3622,8 @@ async fn cmd_serve_owned(
     let _ = note_paging_cleanup_task.await;
     idempotency_reap_task.abort();
     let _ = idempotency_reap_task.await;
+    repo_cache_upkeep_task.abort();
+    let _ = repo_cache_upkeep_task.await;
     // Stop watcher lifecycle admission and flush its finite publishers, then
     // finish any admitted git-status branch reconciliation.
     let _ = stop_watchers.send(());

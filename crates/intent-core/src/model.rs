@@ -1371,6 +1371,12 @@ pub struct RepoConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive_script: Option<String>,
 
+    /// Command run in a fresh clone of the daemon's cached copy of this repo
+    /// (download deps, a baseline build) before the clone replaces the cache,
+    /// so copy-on-write workspace checkouts start with those files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_warm_script: Option<String>,
+
     /// Shared script definitions for this repo (bootstrap workspace scripts from config).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scripts: Option<Vec<RepoScript>>,
@@ -9175,6 +9181,7 @@ mod tests {
             instructions: Some("Use TypeScript strict mode".to_string()),
             run_script: Some("npm run dev".to_string()),
             archive_script: Some("docker compose down".to_string()),
+            cache_warm_script: Some("make warm-cache".to_string()),
             scripts: Some(vec![RepoScript {
                 name: "build".to_string(),
                 command: "npm run build".to_string(),
@@ -9196,6 +9203,7 @@ mod tests {
         assert_eq!(v["instructions"], "Use TypeScript strict mode");
         assert_eq!(v["runScript"], "npm run dev");
         assert_eq!(v["archiveScript"], "docker compose down");
+        assert_eq!(v["cacheWarmScript"], "make warm-cache");
         assert_eq!(v["scripts"][0]["name"], "build");
         assert_eq!(v["scripts"][0]["mode"], "command");
         assert_eq!(v["customKey"], "customValue");
