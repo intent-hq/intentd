@@ -2449,8 +2449,8 @@ pub struct NoteSetContentResult {
     pub rev: i64,
 }
 
-/// Result of `note.updateMetadata`. Either a normal title/tags update or a
-/// `skipped` response (spec title cannot be modified).
+/// Result of `note.updateMetadata`. `skipped`/`reason` are no longer set; they
+/// stay on the wire shape because older daemons skipped spec renames with them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteUpdateMetadataResult {

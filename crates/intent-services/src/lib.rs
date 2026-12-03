@@ -28055,27 +28055,12 @@ impl WorkspaceApi for Services {
             }
             // The lane covers this read through the write (see `note.update`).
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let is_spec = note_id.as_str() == "spec";
-            // Spec title cannot be modified (matches the TS peer).
-            let title = title.filter(|_| !is_spec);
-            let changed = title.is_some() || tags.is_some();
+            // The spec may be renamed: callers find it by its fixed id.
             let mut attempt = 0;
             loop {
                 attempt += 1;
                 let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
                 apply_title_and_tags(&mut note, title.as_ref(), tags.as_ref());
-                if !changed {
-                    return Ok(NoteUpdateMetadataResult {
-                        ok: true,
-                        note_id,
-                        title: None,
-                        tags: None,
-                        updated_at: None,
-                        skipped: Some(true),
-                        reason: Some("spec title cannot be modified".to_string()),
-                        rev: None,
-                    });
-                }
                 note.updated_at = now_iso();
                 self.park_note_metadata_write(attempt).await;
                 match store

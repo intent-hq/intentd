@@ -2428,6 +2428,11 @@ with a child count. Select the chevron to show or hide the children
 without opening the note; that choice is saved for the workspace. Searching shows
 the matching children of notes you have not expanded or collapsed.
 
+The Spec is the workspace's root note. Users and agents can rename it, for
+example to **Plan**; it stays the root note with its tasks, and it still cannot
+be deleted. Older versions may differ: an older daemon keeps the title **Spec**,
+and an older app can still show **Spec** in some places after a rename.
+
 With a supporting daemon, the desktop app shows a note over 500 KB truncated and
 render-only, with a banner, so the user cannot edit it there. Agents still read
 and write the full content; make large-note edits with note tools rather than

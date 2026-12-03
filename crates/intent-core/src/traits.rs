@@ -1617,7 +1617,7 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
-    /// `note.updateMetadata`: title/tags (spec title is skipped) (PROTOCOL §5.2).
+    /// `note.updateMetadata`: title/tags, including the spec title (PROTOCOL §5.2).
     /// `expected_version` gates the write on the current `rev` when `Some` (§5.6).
     ///
     /// `caller_agent_id` is accepted for uniformity with the other note-mutation
