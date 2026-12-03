@@ -19,7 +19,6 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -172,28 +171,19 @@ fn flatten_internal(e: Error) -> String {
 
 /// Blocking body of [`ls_remote_branches`].
 fn ls_remote_blocking(url: &str, token: Option<&str>) -> Result<RemoteBranches> {
-    run_ls_remote(
-        &["--symref", "--", url, "HEAD", "refs/heads/*"],
-        None,
-        token,
-    )
-    .map(|out| parse_ls_remote(&out))
+    run_ls_remote(&["--symref", "--", url, "HEAD", "refs/heads/*"], token)
+        .map(|out| parse_ls_remote(&out))
 }
 
-/// Every object `url` advertises (`git ls-remote <url>`: `HEAD`, branches,
-/// tags with their peeled `^{}` commits, and any other ref), run in `cwd` so
-/// a relative URL and the repository's own credential config apply. Blocking.
+/// The objects `url`'s branches and tags name (`git ls-remote`, annotated
+/// tags with their peeled `^{}` commits). Blocking.
 ///
 /// # Errors
 ///
 /// Returns `Error::Internal` if `git` cannot be spawned, or the ls-remote
 /// fails or times out.
-pub fn ls_remote_objects_blocking(
-    url: &str,
-    cwd: &Path,
-    token: Option<&str>,
-) -> Result<Vec<git2::Oid>> {
-    let out = run_ls_remote(&["--", url], Some(cwd), token)?;
+pub fn ls_remote_objects_blocking(url: &str, token: Option<&str>) -> Result<Vec<git2::Oid>> {
+    let out = run_ls_remote(&["--", url, "refs/heads/*", "refs/tags/*"], token)?;
     Ok(out
         .lines()
         .filter_map(|line| line.split('\t').next())
@@ -204,11 +194,8 @@ pub fn ls_remote_objects_blocking(
 /// Run `git ls-remote <args>` and return its stdout: spawn, drain both pipes
 /// off-thread (an undrained pipe blocks the child forever), poll with a
 /// deadline kill.
-fn run_ls_remote(args: &[&str], cwd: Option<&Path>, token: Option<&str>) -> Result<String> {
+fn run_ls_remote(args: &[&str], token: Option<&str>) -> Result<String> {
     let mut cmd = Command::new("git");
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
     // Offer the resolved token as an extra github.com-scoped credential
     // helper, appended after any configured helpers (see `crate::auth`). The
     // helper reads the secret from the environment — argv carries no token.

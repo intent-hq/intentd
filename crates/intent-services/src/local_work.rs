@@ -27,7 +27,7 @@
 //!   the whole workspace folder ([`intent_git::standalone_work`]) blocks on
 //!   uncommitted changes, a commit on `HEAD` or any local ref that the
 //!   remotes do not hold — neither a remote-tracking ref nor a ref the remote
-//!   advertises (such as a release tag) reaches it; a merged PR covering
+//!   advertises (an HTTPS remote's branch or tag) reaches it; a merged PR covering
 //!   `HEAD` lifts the commits `HEAD` reaches — a stash, or a linked worktree outside the folder — in every
 //!   repository the folder holds, nested and unregistered ones included —
 //!   and on any remote agent in the workspace (its machine pushes work refs

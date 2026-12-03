@@ -16,14 +16,15 @@
 //! - a commit reachable from `HEAD` or any local ref — branches, tags,
 //!   notes, a remote agent's `refs/intent/...` work refs — that the remotes
 //!   do not hold ([`StandaloneWorkKind::Unpushed`]). A commit a
-//!   `refs/remotes/*` ref reaches is held; when one is not, each configured
-//!   remote's advertised refs ([`RemoteLookup`], `git ls-remote`) are
-//!   consulted too, because git keeps no remote-tracking refs for tags: a
+//!   `refs/remotes/*` ref reaches is held; when one is not, the branches and
+//!   tags each HTTPS remote advertises ([`RemoteLookup`], `git ls-remote`)
+//!   are consulted too, because git keeps no remote-tracking refs for tags: a
 //!   release tag fetched from origin would otherwise block forever
-//!   (intent-hq/intent#10665). A remote that cannot be read, or whose local
-//!   path is inside the folder, holds nothing. A
-//!   merged PR head covering `HEAD` ([`crate::head_reached_by`]) lifts the
-//!   commits `HEAD` reaches, never those only another ref reaches;
+//!   (intent-hq/intent#10665). Other remotes are not read in the background
+//!   (a local path may be inside the folder, an SSH agent may prompt), and a
+//!   remote that cannot be read holds nothing. A merged PR head covering
+//!   `HEAD` ([`crate::head_reached_by`]) lifts the commits `HEAD` reaches,
+//!   never those only another ref reaches;
 //! - a stash ([`StandaloneWorkKind::Stash`]);
 //! - a linked worktree registered in a repository of the folder that lives
 //!   outside it ([`StandaloneWorkKind::ExternalWorktree`]): removing the
@@ -93,9 +94,10 @@ const REMOTE_REFS_TTL: Duration = Duration::from_secs(10 * 60);
 /// A remote's advertised objects and when they were read.
 type CachedObjects = Option<(Instant, Arc<Vec<Oid>>)>;
 
-/// Objects each remote advertises, per remote URL, kept for a while. A read
+/// Objects each remote advertises, per remote URL, kept for `ttl`. A read
 /// that failed is kept too (it holds nothing), so an unreachable remote is
-/// not retried for every workspace.
+/// not retried for every workspace. The read runs outside any repository,
+/// so it depends on the URL alone.
 #[derive(Default)]
 pub struct RemoteRefCache {
     ttl: Duration,
@@ -106,43 +108,41 @@ impl RemoteRefCache {
     /// The daemon-wide cache.
     pub fn shared() -> &'static Self {
         static SHARED: OnceLock<RemoteRefCache> = OnceLock::new();
-        SHARED.get_or_init(|| Self {
-            ttl: REMOTE_REFS_TTL,
-            entries: Mutex::default(),
-        })
+        SHARED.get_or_init(|| Self::new(REMOTE_REFS_TTL))
     }
 
-    /// What `url` (a remote of the repository at `git_dir`) advertises.
-    /// Concurrent readers of one URL share a single `git ls-remote`. A
-    /// relative URL names a different remote per repository and is not
-    /// cached.
-    fn objects(&self, url: &str, git_dir: &Path, token: Option<&str>) -> Arc<Vec<Oid>> {
-        let read = || {
-            Arc::new(
-                crate::ls_remote::ls_remote_objects_blocking(url, git_dir, token)
-                    .unwrap_or_else(|e| {
-                        tracing::debug!(repo = %git_dir.display(), error = %e, "remote refs unavailable");
-                        Vec::new()
-                    }),
-            )
-        };
-        if url.starts_with('.') {
-            return read();
+    #[must_use]
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: Mutex::default(),
         }
-        let slot = Arc::clone(
-            self.entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(url.to_string())
-                .or_default(),
-        );
+    }
+
+    /// What `url` advertises. Concurrent readers of one URL share a single
+    /// `git ls-remote`; expired entries no reader holds are dropped.
+    fn objects(&self, url: &str, token: Option<&str>) -> Arc<Vec<Oid>> {
+        let slot = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|_, slot| {
+                slot.try_lock().map_or(true, |s| {
+                    s.as_ref().is_some_and(|(at, _)| at.elapsed() < self.ttl)
+                })
+            });
+            Arc::clone(entries.entry(url.to_string()).or_default())
+        };
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, objects)) = slot.as_ref() {
             if at.elapsed() < self.ttl {
                 return Arc::clone(objects);
             }
         }
-        let objects = read();
+        let objects = Arc::new(
+            crate::ls_remote::ls_remote_objects_blocking(url, token).unwrap_or_else(|e| {
+                tracing::debug!(error = %e, "remote refs unavailable");
+                Vec::new()
+            }),
+        );
         *slot = Some((Instant::now(), Arc::clone(&objects)));
         objects
     }
@@ -155,6 +155,7 @@ pub struct RemoteLookup<'a> {
     cache: &'a RemoteRefCache,
     github_token: &'a dyn Fn() -> Option<String>,
     token: OnceCell<Option<String>>,
+    file_remotes: bool,
 }
 
 impl<'a> RemoteLookup<'a> {
@@ -164,13 +165,21 @@ impl<'a> RemoteLookup<'a> {
             cache,
             github_token,
             token: OnceCell::new(),
+            file_remotes: false,
         }
     }
 
-    /// Commits in `repo` that one of its remotes advertises (directly, or
-    /// as the target of an advertised tag). A remote in a folder under
-    /// `root` is removed with it and holds nothing.
-    fn held_commits(&self, repo: &Repository, root: &Path) -> Result<Vec<Oid>> {
+    /// Also read `file://` remotes: tests have no HTTPS server.
+    #[cfg(test)]
+    fn with_file_remotes(mut self) -> Self {
+        self.file_remotes = true;
+        self
+    }
+
+    /// Commits in `repo` that one of its HTTPS remotes advertises on a
+    /// branch or tag (directly, or as the target of an annotated tag). The
+    /// URL is libgit2's, with `insteadOf` rewrites applied.
+    fn held_commits(&self, repo: &Repository) -> Result<Vec<Oid>> {
         let mut held = Vec::new();
         for name in repo
             .remotes()
@@ -185,7 +194,8 @@ impl<'a> RemoteLookup<'a> {
             let Ok(url) = remote.url() else {
                 continue;
             };
-            if local_remote_path(url, repo.path()).is_some_and(|p| p.starts_with(root)) {
+            let file = self.file_remotes && url.starts_with("file://");
+            if !(file || url.starts_with("https://")) {
                 continue;
             }
             let token = if crate::auth::is_https_github_url(url) {
@@ -193,7 +203,7 @@ impl<'a> RemoteLookup<'a> {
             } else {
                 None
             };
-            for &oid in self.cache.objects(url, repo.path(), token).iter() {
+            for &oid in self.cache.objects(url, token).iter() {
                 if let Ok(commit) = repo.find_object(oid, None).and_then(|o| o.peel_to_commit()) {
                     held.push(commit.id());
                 }
@@ -201,18 +211,6 @@ impl<'a> RemoteLookup<'a> {
         }
         Ok(held)
     }
-}
-
-/// The folder a local-path remote URL names (a path or `file://` URL,
-/// relative ones resolved against `git_dir`), when it exists.
-fn local_remote_path(url: &str, git_dir: &Path) -> Option<PathBuf> {
-    let path = match url.strip_prefix("file://") {
-        Some(path) => path,
-        None if url.contains("://") => return None,
-        None if !url.starts_with(['/', '.']) && url.contains(':') => return None,
-        None => url,
-    };
-    std::fs::canonicalize(git_dir.join(path)).ok()
 }
 
 /// Evaluate every git repository under `scan_root` (see the module docs).
@@ -309,13 +307,13 @@ fn evaluate_repo(
             repo: dir.to_path_buf(),
         }))
     };
-    if !bare && !repo.is_bare() && has_uncommitted(&repo, dir, root, remote)? {
+    if !bare && !repo.is_bare() && has_uncommitted(&repo, dir, remote)? {
         return found(StandaloneWorkKind::Uncommitted);
     }
     if repo.find_reference("refs/stash").is_ok() {
         return found(StandaloneWorkKind::Stash);
     }
-    if has_unpushed(&repo, dir, root, merged_heads, remote)? {
+    if has_unpushed(&repo, dir, merged_heads, remote)? {
         return found(StandaloneWorkKind::Unpushed);
     }
     if has_external_worktree(&repo, root)? {
@@ -365,7 +363,7 @@ fn evaluate_module_gitdirs(
             .map_err(|e| Error::Internal(format!("{}: {}", path.display(), e.message())))?;
         let kind = if repo.find_reference("refs/stash").is_ok() {
             Some(StandaloneWorkKind::Stash)
-        } else if has_unpushed(&repo, &path, root, merged_heads, remote)? {
+        } else if has_unpushed(&repo, &path, merged_heads, remote)? {
             Some(StandaloneWorkKind::Unpushed)
         } else if has_external_worktree(&repo, root)? {
             Some(StandaloneWorkKind::ExternalWorktree)
@@ -387,12 +385,7 @@ fn evaluate_module_gitdirs(
 
 /// Uncommitted, staged or untracked changes, ignoring submodule entries
 /// whose change is only a moved gitlink (see [`gitlink_is_safe`]).
-fn has_uncommitted(
-    repo: &Repository,
-    dir: &Path,
-    root: &Path,
-    remote: &RemoteLookup<'_>,
-) -> Result<bool> {
+fn has_uncommitted(repo: &Repository, dir: &Path, remote: &RemoteLookup<'_>) -> Result<bool> {
     let submodules: HashSet<String> = repo
         .submodules()
         .map_err(map_git_err)?
@@ -413,7 +406,7 @@ fn has_uncommitted(
             .path()
             .map(|p| p.trim_end_matches('/').to_string())
             .map_err(|_| Error::Internal(format!("{}: non-UTF-8 path", dir.display())))?;
-        if submodules.contains(&path) && gitlink_is_safe(repo, dir, &path, root, remote)? {
+        if submodules.contains(&path) && gitlink_is_safe(repo, dir, &path, remote)? {
             continue;
         }
         return Ok(true);
@@ -428,7 +421,6 @@ fn gitlink_is_safe(
     repo: &Repository,
     dir: &Path,
     path: &str,
-    root: &Path,
     remote: &RemoteLookup<'_>,
 ) -> Result<bool> {
     let sub_dir = dir.join(path);
@@ -451,7 +443,7 @@ fn gitlink_is_safe(
             if sub.find_commit(oid).is_err() {
                 return Ok(false);
             }
-            Ok(!any_unheld(&sub, &[oid], &mut Vec::new(), root, remote)?)
+            Ok(!any_unheld(&sub, &[oid], &mut Vec::new(), remote)?)
         }
         _ => Ok(true),
     }
@@ -465,7 +457,6 @@ fn gitlink_is_safe(
 fn has_unpushed(
     repo: &Repository,
     dir: &Path,
-    root: &Path,
     merged_heads: &[String],
     remote: &RemoteLookup<'_>,
 ) -> Result<bool> {
@@ -488,7 +479,7 @@ fn has_unpushed(
         }
     }
     let mut covered = Vec::new();
-    if !any_unheld(repo, &tips, &mut covered, root, remote)? {
+    if !any_unheld(repo, &tips, &mut covered, remote)? {
         return Ok(false);
     }
     let Some(head) = head else {
@@ -508,13 +499,12 @@ fn any_unheld(
     repo: &Repository,
     tips: &[Oid],
     held: &mut Vec<Oid>,
-    root: &Path,
     remote: &RemoteLookup<'_>,
 ) -> Result<bool> {
     if count_unreached(repo, tips, held)? == 0 {
         return Ok(false);
     }
-    let advertised = remote.held_commits(repo, root)?;
+    let advertised = remote.held_commits(repo)?;
     if advertised.is_empty() {
         return Ok(true);
     }
@@ -576,6 +566,7 @@ mod tests {
     };
     use crate::testutil::{allow_file_submodules, init_repo, TempDir};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     #[track_caller]
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -635,7 +626,11 @@ mod tests {
         merged_heads: &[String],
     ) -> intent_core::Result<Option<StandaloneWork>> {
         let cache = RemoteRefCache::default();
-        standalone_work(ws, merged_heads, &RemoteLookup::new(&cache, &|| None))
+        standalone_work(
+            ws,
+            merged_heads,
+            &RemoteLookup::new(&cache, &|| None).with_file_remotes(),
+        )
     }
 
     fn scan(l: &Layout) -> Option<StandaloneWork> {
@@ -813,42 +808,82 @@ mod tests {
         }
     }
 
+    fn file_url(path: &Path) -> String {
+        format!("file://{}", path.display())
+    }
+
     /// Git keeps no remote-tracking refs for tags: a tag origin holds, on a
     /// commit no remote branch reaches (an old release), was pushed and does
     /// not block, whether it was pushed from here or fetched (#10665). The
-    /// same tags block while origin lacks them or cannot be read.
+    /// same tags block while origin lacks them or cannot be read, and a
+    /// plain-path remote (it may be inside the folder) is never read.
     #[test]
     fn a_tag_the_remote_holds_does_not_block() {
         let l = layout("standalone-remote-tag");
+        let origin = file_url(&l.tmp.path().join("origin.git"));
         git(&l.repo, &["checkout", "-q", "--detach"]);
         commit(&l.repo, "release.txt");
         git(&l.repo, &["tag", "v1"]);
         git(&l.repo, &["tag", "-a", "-m", "v2", "v2"]);
         git(&l.repo, &["checkout", "-q", "main"]);
+        git(&l.repo, &["push", "-q", "origin", "v1", "v2"]);
         assert_eq!(
             kind(&l),
             Some(StandaloneWorkKind::Unpushed),
-            "origin lacks the tags"
+            "a plain-path remote is not read"
         );
-        git(&l.repo, &["push", "-q", "origin", "v1", "v2"]);
+        git(&l.repo, &["remote", "set-url", "origin", &origin]);
         assert_eq!(scan(&l), None, "tags pushed from here");
+        git(&l.repo, &["checkout", "-q", "--detach"]);
+        commit(&l.repo, "local.txt");
+        git(&l.repo, &["tag", "v-local"]);
+        git(&l.repo, &["checkout", "-q", "main"]);
+        assert_eq!(
+            kind(&l),
+            Some(StandaloneWorkKind::Unpushed),
+            "origin lacks v-local"
+        );
 
-        git(&l.repo, &["tag", "-d", "v1", "v2"]);
-        git(&l.ws, &["clone", "-q", "../origin.git", "fetched"]);
+        git(&l.repo, &["tag", "-d", "v1", "v2", "v-local"]);
+        git(&l.ws, &["clone", "-q", &origin, "fetched"]);
         let fetched = l.ws.join("fetched");
         assert_eq!(git(&fetched, &["tag", "--list"]), "v1\nv2");
         assert_eq!(scan(&l), None, "tags fetched from origin");
 
-        let gone = l.tmp.path().join("gone.git");
-        git(
-            &fetched,
-            &["remote", "set-url", "origin", gone.to_str().unwrap()],
-        );
+        let gone = file_url(&l.tmp.path().join("gone.git"));
+        git(&fetched, &["remote", "set-url", "origin", &gone]);
         assert_eq!(
             kind(&l),
             Some(StandaloneWorkKind::Unpushed),
             "a remote that cannot be read proves nothing"
         );
+    }
+
+    /// The shared cache keeps a remote's answer for its TTL.
+    #[test]
+    fn a_remote_answer_is_cached_per_url() {
+        let l = layout("standalone-remote-cache");
+        let origin = file_url(&l.tmp.path().join("origin.git"));
+        git(&l.repo, &["remote", "set-url", "origin", &origin]);
+        git(&l.repo, &["checkout", "-q", "--detach"]);
+        commit(&l.repo, "release.txt");
+        git(&l.repo, &["tag", "v1"]);
+        git(&l.repo, &["checkout", "-q", "main"]);
+        let cache = RemoteRefCache::new(Duration::from_secs(3600));
+        let cached = || {
+            let lookup = RemoteLookup::new(&cache, &|| None).with_file_remotes();
+            standalone_work(&l.ws, &[], &lookup)
+                .unwrap()
+                .map(|w| w.kind)
+        };
+        assert_eq!(cached(), Some(StandaloneWorkKind::Unpushed));
+        git(&l.repo, &["push", "-q", "origin", "v1"]);
+        assert_eq!(
+            cached(),
+            Some(StandaloneWorkKind::Unpushed),
+            "the cached answer predates the push"
+        );
+        assert_eq!(scan(&l), None, "a fresh read sees the tag");
     }
 
     /// A staged gitlink on a commit only a submodule remote's tag reaches is
@@ -869,11 +904,8 @@ mod tests {
             l.tmp.path(),
             &["clone", "-q", "--bare", "sub-src", "sub.git"],
         );
-        let sub_url = l.tmp.path().join("sub.git");
-        git(
-            &l.repo,
-            &["submodule", "add", "-q", sub_url.to_str().unwrap(), "sub"],
-        );
+        let sub_url = file_url(&l.tmp.path().join("sub.git"));
+        git(&l.repo, &["submodule", "add", "-q", &sub_url, "sub"]);
         git(&l.repo, &["commit", "-q", "-m", "add sub"]);
         git(&l.repo, &["push", "-q", "origin", "HEAD"]);
         let sub = l.repo.join("sub");
