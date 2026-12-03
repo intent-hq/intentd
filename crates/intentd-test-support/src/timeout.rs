@@ -287,30 +287,58 @@ mod tests {
         let plain = skeleton
             .split(|c: char| "#&|()".contains(c) || c.is_whitespace())
             .all(|word| word.is_empty() || word == "and");
-        if !plain || skeleton.matches('(').count() != skeleton.matches(')').count() {
+        if !plain {
             return false;
         }
+        let mut chars = skeleton.chars().peekable();
         let mut calls = calls.into_iter();
-        let (mut depth, mut term) = (0i32, Vec::new());
-        let mut terms = Vec::new();
-        for c in skeleton.chars() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                '#' => term.push(calls.next().expect("one call per #")),
-                '|' if depth == 0 => terms.push(std::mem::take(&mut term)),
-                _ => {}
+        union_spares(&mut chars, &mut calls) && chars.next().is_none()
+    }
+
+    type Calls<'a> = std::vec::IntoIter<(&'a str, &'a str)>;
+
+    /// A `|` union spares intentd when every arm does.
+    fn union_spares(s: &mut std::iter::Peekable<std::str::Chars>, calls: &mut Calls) -> bool {
+        let mut all = true;
+        loop {
+            all &= intersection_spares(s, calls);
+            if s.next_if_eq(&'|').is_none() {
+                return all;
             }
         }
-        terms.push(term);
-        terms.iter().all(|term| {
-            term.iter().any(|&(name, arg)| {
-                name == "binary_id"
-                    && arg.strip_prefix('=').is_some_and(|binary| {
-                        !binary.is_empty() && binary.split("::").next() != Some("intentd")
-                    })
-            })
-        })
+    }
+
+    /// An `&`/`and` intersection spares intentd when any operand does: an
+    /// exact non-intentd `binary_id`, or a group whose union does.
+    fn intersection_spares(
+        s: &mut std::iter::Peekable<std::str::Chars>,
+        calls: &mut Calls,
+    ) -> bool {
+        let mut any = false;
+        while let Some(&c) = s.peek() {
+            match c {
+                '|' | ')' => break,
+                '#' => {
+                    s.next();
+                    let (name, arg) = calls.next().expect("one call per #");
+                    any |= name == "binary_id"
+                        && arg.strip_prefix('=').is_some_and(|binary| {
+                            !binary.is_empty() && binary.split("::").next() != Some("intentd")
+                        });
+                }
+                '(' => {
+                    s.next();
+                    any |= union_spares(s, calls);
+                    if s.next_if_eq(&')').is_none() {
+                        return false;
+                    }
+                }
+                _ => {
+                    s.next();
+                }
+            }
+        }
+        any
     }
 
     #[test]
@@ -321,6 +349,15 @@ mod tests {
         ));
         assert!(spares_intentd(
             "binary_id(=intent-store::a) | (binary_id(=intent-app::b) and test(=c))"
+        ));
+        assert!(spares_intentd(
+            "(binary_id(=intent-store::a) | binary_id(=intent-app::b)) & test(/x/)"
+        ));
+        assert!(!spares_intentd(
+            "(binary_id(=intent-store::postgres_backend) | binary_id(=intentd::suite_e2e))"
+        ));
+        assert!(!spares_intentd(
+            "(binary_id(=intent-store::a) | test(=b)) & test(=c)"
         ));
         assert!(!spares_intentd("binary_id(=intentd::suite_e2e)"));
         assert!(!spares_intentd("binary_id(=intentd)"));
