@@ -330,7 +330,7 @@ pub(crate) fn retry_metadata_conflict(
         note = %note_id.0,
         op,
         attempt,
-        "another process wrote the note; re-reading the metadata write"
+        "another process wrote the note; re-reading the note write"
     );
     true
 }

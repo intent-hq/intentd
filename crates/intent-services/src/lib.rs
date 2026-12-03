@@ -27593,8 +27593,9 @@ impl WorkspaceApi for Services {
                         }
                         // A guarded write the caller sent without
                         // `expectedVersion` that still lost the rev gate
-                        // after its retries reports a base mismatch, as
-                        // the contract describes a text that kept moving.
+                        // after its retries reports a base mismatch, as it
+                        // did before the retries: the base it measured kept
+                        // moving under it.
                         Err(Error::Conflict { current }) if caller_expected_version.is_none() => {
                             if let Some(base) = input.base_content_bytes {
                                 let resolved = current
@@ -28398,18 +28399,30 @@ impl WorkspaceApi for Services {
             // write of the note between this read and the write is re-read
             // and the restore applied on top (`retry_metadata_conflict`).
             let mut attempt = 0;
+            let mut version = None;
             let (note, new_v, plan) = loop {
                 attempt += 1;
                 let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
-                let version = store.get_note_version(&workspace_id, &note_id, v).await?;
-                note.title = version.title;
+                // Read once: a retry restores the same snapshot even if
+                // version pruning drops it meanwhile.
+                let version = match &version {
+                    Some(version) => version,
+                    None => {
+                        version.insert(store.get_note_version(&workspace_id, &note_id, v).await?)
+                    }
+                };
+                note.title.clone_from(&version.title);
                 // The restored text runs through the same comment-anchor pass
                 // as every other text write: a comment anchored after version
                 // `v` loses its markers and is flagged orphaned, and markers of
                 // a comment deleted since are scrubbed rather than brought back.
-                let mut plan =
-                    reanchor_note_comments(&store, &workspace_id, &note_id, version.content)
-                        .await?;
+                let mut plan = reanchor_note_comments(
+                    &store,
+                    &workspace_id,
+                    &note_id,
+                    version.content.clone(),
+                )
+                .await?;
                 note.content = std::mem::take(&mut plan.content);
                 note.updated_at = now_iso();
                 self.park_note_content_write(attempt).await;
