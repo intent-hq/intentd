@@ -6,8 +6,10 @@
 //! replay ran inside the write pool's first connect, so startup failed with
 //! "write pool exhausted (acquire timeout exceeded)" after 10 s.
 //!
-//! This binary installs a default `SQLite` VFS that stalls one WAL read past
-//! that deadline, which reproduces the slow replay without a multi-GB file.
+//! This binary installs a default `SQLite` VFS that stalls each WAL-header
+//! read past that deadline. Only a WAL index rebuild reads the header from
+//! the file, so this reproduces a slow replay without a multi-GB file and
+//! counts how many rebuilds an open runs.
 
 use std::ffi::{c_char, c_int, c_void};
 use std::path::Path;
@@ -20,10 +22,12 @@ use libsqlite3_sys as ffi;
 /// Longer than the write pool's 10 s acquire timeout.
 const STALL: Duration = Duration::from_secs(11);
 
-/// When set, the next read of a `-wal` file stalls for [`STALL`] once.
+/// While set, every read of a `-wal` file header stalls for [`STALL`].
 static STALL_WAL_READ: AtomicBool = AtomicBool::new(false);
-/// WAL reads that stalled.
+/// WAL-header reads that stalled: one per WAL index rebuild.
 static STALLS: AtomicU64 = AtomicU64::new(0);
+/// Serializes the tests: the VFS flag and the checkpoint threshold are process-global.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[repr(C)]
 struct ShimFile {
@@ -83,7 +87,7 @@ unsafe extern "C" fn shim_read(
     offset: ffi::sqlite3_int64,
 ) -> c_int {
     unsafe {
-        if (*file.cast::<ShimFile>()).wal && STALL_WAL_READ.swap(false, Ordering::SeqCst) {
+        if (*file.cast::<ShimFile>()).wal && offset == 0 && STALL_WAL_READ.load(Ordering::SeqCst) {
             STALLS.fetch_add(1, Ordering::SeqCst);
             // timing-guard: the stall IS the fixture — a WAL replay slower than the deadline.
             std::thread::sleep(STALL);
@@ -210,36 +214,80 @@ async fn crashed_store(dir: &Path) -> std::path::PathBuf {
     crashed
 }
 
-/// Regression (intent-hq/intent#10613 part 2): replaying a leftover WAL that
-/// takes longer than the write pool's acquire timeout must not fail startup,
-/// must keep the WAL's committed rows, and must shrink the WAL.
+/// Open the crashed store as the daemon does while every WAL index rebuild
+/// stalls past the write pool's acquire timeout. Returns the store and the
+/// number of rebuilds the open ran.
+async fn open_with_slow_replay(crashed: &Path) -> (intent_store::Store, u64) {
+    let before = STALLS.load(Ordering::SeqCst);
+    STALL_WAL_READ.store(true, Ordering::SeqCst);
+    let opened = intent_store::Store::open_for_daemon(crashed).await;
+    STALL_WAL_READ.store(false, Ordering::SeqCst);
+    let store = opened.unwrap_or_else(|error| panic!("open daemon store: {error}"));
+    (store, STALLS.load(Ordering::SeqCst) - before)
+}
+
+async fn fixture_rows(store: &intent_store::Store) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM wal_fixture")
+        .fetch_one(store.read_pool())
+        .await
+        .expect("count replayed rows")
+}
+
+/// Regression (intent-hq/intent#10613 part 2): a large leftover WAL whose
+/// replay takes longer than the write pool's acquire timeout must not fail
+/// startup, must keep the WAL's committed rows, and is truncated before the
+/// pools open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_open_survives_a_slow_leftover_wal_replay() {
+    let _serial = SERIAL.lock().await;
     install_shim();
     let dir = tempfile::tempdir().unwrap();
     let crashed = crashed_store(dir.path()).await;
     let grown = wal_len(&crashed);
     assert!(grown > 4 << 20, "fixture WAL is only {grown} bytes");
+    intent_store::set_pre_pool_checkpoint_wal_bytes_for_test(grown);
 
-    STALL_WAL_READ.store(true, Ordering::SeqCst);
-    let opened = intent_store::Store::open_for_daemon(&crashed).await;
-    STALL_WAL_READ.store(false, Ordering::SeqCst);
-    let store = opened.unwrap_or_else(|error| panic!("open daemon store: {error}"));
+    let (store, rebuilds) = open_with_slow_replay(&crashed).await;
     assert_eq!(
-        STALLS.load(Ordering::SeqCst),
-        1,
-        "the WAL replay never stalled"
+        rebuilds, 1,
+        "the open did not rebuild the WAL index exactly once"
     );
-
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM wal_fixture")
-        .fetch_one(store.read_pool())
-        .await
-        .expect("count replayed rows");
-    assert_eq!(rows, ROWS, "rows committed only in the WAL were lost");
+    assert_eq!(
+        fixture_rows(&store).await,
+        ROWS,
+        "rows committed only in the WAL were lost"
+    );
     let left = wal_len(&crashed);
     assert!(
         left < 1 << 20,
         "startup left a {left}-byte WAL (was {grown})"
+    );
+    store.close().await;
+}
+
+/// A leftover WAL below the checkpoint threshold is replayed once, outside
+/// the acquire deadline, and the pools reuse that index: no second rebuild,
+/// and no TRUNCATE copy slows the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_open_reuses_the_replayed_index_for_a_small_wal() {
+    let _serial = SERIAL.lock().await;
+    install_shim();
+    let dir = tempfile::tempdir().unwrap();
+    let crashed = crashed_store(dir.path()).await;
+    let grown = wal_len(&crashed);
+    intent_store::set_pre_pool_checkpoint_wal_bytes_for_test(grown + 1);
+
+    let (store, rebuilds) = open_with_slow_replay(&crashed).await;
+    assert_eq!(rebuilds, 1, "the pools rebuilt the WAL index again");
+    let left = wal_len(&crashed);
+    assert!(
+        left >= grown,
+        "a {grown}-byte WAL was checkpointed to {left} bytes before the pools opened"
+    );
+    assert_eq!(
+        fixture_rows(&store).await,
+        ROWS,
+        "rows committed only in the WAL were lost"
     );
     store.close().await;
 }
