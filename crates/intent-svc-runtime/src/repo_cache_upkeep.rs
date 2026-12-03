@@ -412,7 +412,9 @@ async fn run_warm_script(name: &str, dir: &Path, script: &str) -> bool {
     succeeded
 }
 
-/// SIGKILLs the warm script's process group on drop.
+/// Kills the warm script's process tree on drop (SIGKILL to its process
+/// group on Unix, `taskkill /T` on Windows). Declared after the `Child`, so
+/// it runs while the child handle is still open.
 struct ProcessGroupGuard(Option<u32>);
 
 impl Drop for ProcessGroupGuard {
@@ -431,7 +433,23 @@ fn kill_process_group(pid: Option<u32>) {
     }
 }
 
-#[cfg(not(unix))]
+/// Windows has no process groups: end the script's process tree with
+/// `taskkill /T`. Called while the `Child` (and so its process handle) is
+/// still alive, so the pid cannot name another process.
+#[cfg(windows)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // workload-spawn: allow — taskkill ends the warm script's own process tree; it runs no repository code
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_process_group(_pid: Option<u32>) {}
 
 #[cfg(all(test, unix))]
