@@ -1010,6 +1010,9 @@ impl Services {
 mod removal_fence_tests;
 
 #[cfg(test)]
+mod direct_instruction_fence_tests;
+
+#[cfg(test)]
 mod sharing_tests;
 
 #[cfg(test)]

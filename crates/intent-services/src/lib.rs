@@ -1549,8 +1549,8 @@ pub struct Services {
     member_removal_publication_pause: Arc<member_removal::MutationBarrier>,
     #[cfg(test)]
     queue_drain_commit_pause: Arc<member_removal::MutationBarrier>,
-    /// Parks `agent.queueMessage` after its member check, still under the
-    /// read admission.
+    /// Parks `agent.queueMessage` and `agent.appendMessage` after their
+    /// member check, still under the read admission.
     #[cfg(test)]
     instruction_admitted_pause: Arc<member_removal::MutationBarrier>,
     /// Ephemeral workspace / note presence table (multiplayer w5), shared
@@ -32742,6 +32742,8 @@ impl WorkspaceApi for Services {
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             self.require_agent_member(&agent_id).await?;
+            #[cfg(test)]
+            self.instruction_admitted_pause.pause().await;
             // A `user` row is model-facing on the next turn, so it carries
             // its full sender; any other role only has a client-supplied
             // stamp stripped.
