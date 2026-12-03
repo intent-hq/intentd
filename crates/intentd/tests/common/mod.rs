@@ -840,7 +840,8 @@ pub fn mock_github_token(cmd: &mut std::process::Command, data_dir: &Path, token
 /// `portable_pty` snapshots the environment at construction; `env_remove` deletes
 /// inherited entries from that snapshot as well as explicit overrides. The
 /// snapshot cannot tell an inherited resume-on-start value from an explicit
-/// one, so PTY daemons always take the constructor's `off` pin.
+/// one, so PTY daemons always take the constructor's `off` pin. Git config
+/// is the same: a PTY test sets its own `GIT_CONFIG_*` after this call.
 pub fn hermetic_pty_fixture_identity(cmd: &mut portable_pty::CommandBuilder, data_dir: &Path) {
     let isolated = hermetic_serve_command(data_dir);
     for (key, value) in isolated.get_envs() {
