@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.347] - 2026-12-03
+
+### 🚀 Features
+
+- *(pr-monitor)* Report open PRs that edit the same files as a watched PR ([#4045](https://github.com/intent-hq/intentd/pull/4045))
+- *(orchestrator)* Serve a held tenant as a replica behind a switch ([#4053](https://github.com/intent-hq/intentd/pull/4053))
+
+### 🐛 Bug Fixes
+
+- Retry unversioned note metadata writes after another process's write ([#4050](https://github.com/intent-hq/intentd/pull/4050))
+- *(lineage)* Mark composed lineage messages with senderVerified ([#4047](https://github.com/intent-hq/intentd/pull/4047))
+
+### 📚 Documentation
+
+- *(guide)* Related lists the parent's children oldest first ([#4049](https://github.com/intent-hq/intentd/pull/4049))
+- *(guide)* Describe the sender line on messages from another workspace ([#4030](https://github.com/intent-hq/intentd/pull/4030))
+
+
 ## [0.11.346] - 2026-12-03
 
 ### 🐛 Bug Fixes
