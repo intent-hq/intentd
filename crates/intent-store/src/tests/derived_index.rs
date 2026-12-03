@@ -607,3 +607,182 @@ async fn integrity_lines_are_split_and_attributed() {
     assert_eq!(word_after("no tree here", "Tree "), None);
     diagnostic.close().await;
 }
+
+/// Renumber `agent_message`'s implicit rowids densely from 1, the way a
+/// table-by-table copy, dump/restore or a `VACUUM` on some `SQLite`
+/// versions does. The rowid-keyed search tables are left as they were.
+async fn renumber_message_rowids(store: &Store) {
+    let mut conn = store.write_pool().acquire().await.unwrap();
+    for sql in [
+        "CREATE TEMP TABLE renumber AS \
+         SELECT rowid AS old, row_number() OVER (ORDER BY rowid) AS new FROM agent_message",
+        "UPDATE agent_message SET rowid = rowid + 1000000",
+        "UPDATE agent_message SET rowid = \
+         (SELECT new FROM renumber WHERE old = agent_message.rowid - 1000000)",
+        "DROP TABLE temp.renumber",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await.unwrap();
+    }
+}
+
+/// intent-hq/intent#10613 follow-up: after a recovery renumbered
+/// `agent_message` rowids, every new message collided with a stale
+/// `agent_message_search_ctx` row and failed to persist. `integrity_check`
+/// sees nothing wrong, so doctor must still name the message search index,
+/// and `intentd repair-indexes` must rebuild it.
+#[tokio::test]
+async fn renumbered_message_rowids_are_detected_and_repaired() {
+    let tmp = TempDb::new();
+    let (store, _, _) = seeded(&tmp).await;
+    let agent = AgentId::from("agent-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    let text = |word: &str| json!([{ "type": "text", "text": word }]);
+    for i in 0..6 {
+        store
+            .append_agent_message(&agent, "user", &text(&format!("kestrel{i}")), "t")
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM agent_message WHERE content LIKE '%zebrafinch%'")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    renumber_message_rowids(&store).await;
+
+    let err = store
+        .append_agent_message(&agent, "user", &text("osprey"), "t")
+        .await
+        .expect_err("a new message collides with a stale search row");
+    assert!(
+        err.to_string()
+            .contains("agent_message_search_ctx.message_rowid"),
+        "{err}"
+    );
+
+    let diagnostic = DiagnosticStore::open(&tmp.path).await.unwrap();
+    let report = diagnostic.integrity_report().await.unwrap();
+    diagnostic.close().await;
+    assert_eq!(
+        report.damaged_indexes(),
+        vec![DerivedIndex::MessageSearch],
+        "{report:?}"
+    );
+    assert!(!report.has_unrepairable(), "{report:?}");
+    store.close().await;
+    drop(store);
+
+    let backups = tempfile::tempdir().unwrap();
+    let (_, indexes, after) = rebuilt(
+        repair_derived_indexes(&tmp.path, backups.path(), false)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(indexes, vec![DerivedIndex::MessageSearch]);
+    assert!(after.is_ok(), "{after:?}");
+
+    let store = Store::open(&tmp.path).await.unwrap();
+    store
+        .append_agent_message(&agent, "user", &text("osprey"), "t")
+        .await
+        .unwrap();
+    for word in ["kestrel0", "kestrel5", "osprey"] {
+        let contents: Vec<String> = sqlx::query_scalar(
+            "SELECT m.content FROM agent_message_fts \
+             JOIN agent_message m ON m.rowid = agent_message_fts.rowid \
+             WHERE agent_message_fts MATCH ?",
+        )
+        .bind(word)
+        .fetch_all(store.read_pool())
+        .await
+        .unwrap();
+        assert_eq!(contents.len(), 1, "{word}: {contents:?}");
+        assert!(
+            contents[0].contains(word),
+            "{word} maps to its own row: {contents:?}"
+        );
+    }
+    assert_eq!(message_hits(&store, "zebrafinch").await, 0);
+}
+
+/// The drift check must stay quiet on a healthy store whatever the trigger
+/// paths did: unindexed roles, a role change, deleted messages and a deleted
+/// session.
+#[tokio::test]
+async fn message_search_drift_check_is_quiet_on_a_healthy_store() {
+    let tmp = TempDb::new();
+    let (store, ws, _) = seeded(&tmp).await;
+    let agent = AgentId::from("agent-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    let other = AgentId::from("agent-ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee");
+    store
+        .insert_agent_session(&sample_agent_session(&other, &ws))
+        .await
+        .unwrap();
+    for (who, role) in [
+        (&agent, "tool"),
+        (&agent, "system"),
+        (&agent, "user"),
+        (&other, "user"),
+        (&other, "assistant"),
+    ] {
+        store
+            .append_agent_message(who, role, &json!([{ "type": "text", "text": role }]), "t")
+            .await
+            .unwrap();
+    }
+    for sql in [
+        "UPDATE agent_message SET role = 'tool' WHERE content LIKE '%approved%'",
+        "UPDATE agent_message SET role = 'user' WHERE role = 'system'",
+        "DELETE FROM agent_message WHERE content LIKE '%please review%'",
+        "DELETE FROM agent_session WHERE id = 'agent-ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee'",
+    ] {
+        sqlx::query(sql).execute(store.write_pool()).await.unwrap();
+    }
+
+    let diagnostic = DiagnosticStore::open(&tmp.path).await.unwrap();
+    let report = diagnostic.integrity_report().await.unwrap();
+    diagnostic.close().await;
+    assert!(report.is_ok(), "{report:?}");
+}
+
+/// Review finding: a failing drift query must not turn the report into an
+/// error. With other damage the `integrity_check` attribution is kept as it
+/// was; on an otherwise clean database the failure is its own finding.
+#[tokio::test]
+async fn failing_drift_check_keeps_the_integrity_report() {
+    async fn break_drift_query(store: &Store) {
+        let mut conn = store.write_pool().acquire().await.unwrap();
+        for sql in ["PRAGMA foreign_keys = OFF", "DROP TABLE agent_session"] {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+    }
+    async fn report(tmp: &TempDb) -> crate::Result<IntegrityReport> {
+        let diagnostic = DiagnosticStore::open(&tmp.path).await.unwrap();
+        let report = diagnostic.integrity_report().await;
+        diagnostic.close().await;
+        report
+    }
+
+    let tmp = TempDb::new();
+    let (store, _, _) = seeded(&tmp).await;
+    damage(&store, "note_fts").await;
+    break_drift_query(&store).await;
+    let damaged = report(&tmp).await.expect("the report survives");
+    assert_eq!(
+        damaged.damaged_indexes(),
+        vec![DerivedIndex::NoteSearch],
+        "{damaged:?}"
+    );
+    assert!(!damaged.has_unrepairable(), "{damaged:?}");
+    store.close().await;
+
+    let tmp = TempDb::new();
+    let (store, _, _) = seeded(&tmp).await;
+    break_drift_query(&store).await;
+    let clean = report(&tmp).await.expect("the report survives");
+    assert!(
+        clean.problems.iter().any(|p| p.repairable.is_none()
+            && p.message
+                .starts_with("message search drift check could not run")),
+        "{clean:?}"
+    );
+    store.close().await;
+}

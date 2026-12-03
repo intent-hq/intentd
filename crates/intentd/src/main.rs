@@ -187,7 +187,9 @@ enum Command {
     },
     /// Offline repair of the derived search indexes (note and chat-message
     /// full-text search) that `intentd doctor` reports as damaged; a damaged
-    /// index makes writes fail with a database corruption error (code 267). Requires intentd to be stopped. Checks the database
+    /// index makes writes fail with a corruption error (code 267), or with a
+    /// UNIQUE constraint error after a copy or restore renumbered message
+    /// rows. Requires intentd to be stopped. Checks the database
     /// read-only first and changes nothing when its schema version differs
     /// from this build, when the check finds damage outside the search
     /// indexes, or when no index is damaged. Otherwise copies the database and
@@ -8557,8 +8559,8 @@ fn check_data_dir_writable(config: &Config) -> anyhow::Result<()> {
 
 /// Report database health metrics for diagnostics (STAB-15 observability).
 /// Runs read-only integrity and space queries; never checkpoints the WAL.
-/// Returns false when `PRAGMA integrity_check` reports any problem or cannot
-/// run, so doctor exits non-zero: a damaged search index blocks writes until
+/// Returns false when `PRAGMA integrity_check` or the message search drift
+/// check reports any problem or cannot run, so doctor exits non-zero: a damaged search index blocks writes until
 /// `intentd repair-indexes` rebuilds it (intent-hq/intent#8592). The space
 /// and pool metrics stay informational.
 async fn report_db_health(

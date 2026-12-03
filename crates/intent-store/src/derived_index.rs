@@ -118,7 +118,9 @@ impl IntegrityReport {
     }
 }
 
-/// Run `PRAGMA integrity_check` and attribute each problem. Read-only.
+/// Run `PRAGMA integrity_check` and attribute each problem. When it is clean,
+/// also check for drift between the message search tables and
+/// `agent_message`, which the pragma cannot see. Read-only.
 ///
 /// # Errors
 ///
@@ -129,20 +131,78 @@ pub async fn check_integrity(pool: &SqlitePool) -> Result<IntegrityReport> {
         .fetch_all(pool)
         .await
         .map_err(|e| Error::Internal(format!("integrity_check failed: {e}")))?;
-    if rows.len() == 1 && rows[0] == "ok" {
-        return Ok(IntegrityReport::default());
+    let mut problems = Vec::new();
+    if !(rows.len() == 1 && rows[0] == "ok") {
+        for message in problem_lines(&rows) {
+            let (table, repairable) = attribute(pool, &message).await;
+            problems.push(IntegrityProblem {
+                message,
+                table,
+                repairable,
+            });
+        }
     }
-    let lines = problem_lines(&rows);
-    let mut problems = Vec::with_capacity(lines.len());
-    for message in lines {
-        let (table, repairable) = attribute(pool, &message).await;
-        problems.push(IntegrityProblem {
-            message,
-            table,
-            repairable,
-        });
+    // Damaged pages can make the drift query fail too; keep the pragma's
+    // attribution alone then, and never let the drift check fail the report.
+    if problems.is_empty() {
+        match message_search_drift(pool).await {
+            Ok(drift) => problems.extend(drift),
+            Err(e) => problems.push(IntegrityProblem {
+                message: format!("message search drift check could not run: {e}"),
+                table: None,
+                repairable: None,
+            }),
+        }
     }
     Ok(IntegrityReport { problems })
+}
+
+/// `agent_message_fts` and `agent_message_search_ctx` are keyed on
+/// `agent_message`'s implicit rowid (TEXT primary key), which a table-by-table
+/// copy or dump/restore renumbers without `integrity_check` noticing
+/// (intent-hq/intent#10613). New messages then collide with stale
+/// `agent_message_search_ctx` rows and fail to persist. Both tables are
+/// rebuilt together, so a mismatch in the context table stands for both.
+/// A renumbering that lands each stale row on a message with the same agent
+/// and role is not seen, but it also cannot cause an insert collision.
+async fn message_search_drift(pool: &SqlitePool) -> Result<Option<IntegrityProblem>> {
+    let has_ctx: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema \
+          WHERE type = 'table' AND name = 'agent_message_search_ctx')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Error::Internal(format!("message search consistency check failed: {e}")))?;
+    if !has_ctx {
+        return Ok(None);
+    }
+    let (stale, missing): (i64, i64) = sqlx::query_as(
+        "SELECT \
+           (SELECT COUNT(*) FROM agent_message_search_ctx c \
+             WHERE NOT EXISTS (SELECT 1 FROM agent_message m \
+                                WHERE m.rowid = c.message_rowid \
+                                  AND m.agent_id = c.agent_id AND m.role = c.role)), \
+           (SELECT COUNT(*) FROM agent_message m \
+             WHERE m.role IN ('user', 'assistant') \
+               AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = m.agent_id) \
+               AND NOT EXISTS (SELECT 1 FROM agent_message_search_ctx c \
+                                WHERE c.message_rowid = m.rowid))",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Error::Internal(format!("message search consistency check failed: {e}")))?;
+    if stale == 0 && missing == 0 {
+        return Ok(None);
+    }
+    Ok(Some(IntegrityProblem {
+        message: format!(
+            "agent_message_search_ctx is out of step with agent_message ({stale} stale \
+             row(s), {missing} message(s) not indexed); message rowids were likely \
+             renumbered by a copy or restore"
+        ),
+        table: Some("agent_message_search_ctx".to_string()),
+        repairable: Some(DerivedIndex::MessageSearch),
+    }))
 }
 
 /// One problem per line. `SQLite` joins every B-tree error of a database
