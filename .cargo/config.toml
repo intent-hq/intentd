@@ -29,7 +29,10 @@ pprof = { path = "vendor/pprof" }
 # machine's CPU, so release binaries run elsewhere. x86_64 gets a fixed
 # Haswell-class (AVX2) baseline whether or not CMake thinks it is
 # cross-compiling (it drops all SIMD when it does); ARM builds ignore these.
+# whisper-rs-sys ships bindings for its pinned whisper.cpp; use them instead
+# of bindgen, which needs libclang on every builder.
 [env]
+WHISPER_DONT_GENERATE_BINDINGS = "1"
 GGML_NATIVE = "OFF"
 GGML_SSE42 = "ON"
 GGML_AVX = "ON"

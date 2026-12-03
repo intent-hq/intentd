@@ -1053,6 +1053,9 @@ jobs:
       CC_aarch64_apple_darwin: ${{ github.workspace }}/scripts/macos-lint-cc.sh
       CXX_aarch64_apple_darwin: ${{ github.workspace }}/scripts/macos-lint-cc.sh
       AR_aarch64_apple_darwin: ar
+      # Lint never links: skip whisper.cpp's C++ build, which needs the
+      # macOS SDK. Only whisper-rs-sys and whisper-rs read DOCS_RS.
+      DOCS_RS: 1
     steps:
       - uses: actions/setup-python@v6
         with:

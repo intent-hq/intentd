@@ -439,8 +439,9 @@ more accurate but slower, and models marked English only ignore the language
 setting. Progress shows while the model downloads; **Delete** removes it. Dictation
 with Local Whisper fails with a prompt to download the model until the selected one
 is ready. The first dictation after a restart takes a moment longer while the model
-loads. Local Whisper is not offered when Intent is connected to an orchestrator or
-an older background service; older versions may differ.
+loads. Local Whisper is available when Intent's background service runs on macOS or
+Linux; it is not offered on Windows, on an orchestrator, or with an older
+background service. Older versions may differ.
 
 ## Suggest as you type
 

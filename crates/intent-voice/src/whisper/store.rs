@@ -80,7 +80,7 @@ pub struct WhisperModels {
     catalog: &'static [WhisperModelSpec],
     http: reqwest::Client,
     slots: Arc<Mutex<HashMap<&'static str, Slot>>>,
-    #[cfg(feature = "local-whisper")]
+    #[cfg(all(feature = "local-whisper", unix))]
     runtime: Arc<super::engine::Runtime>,
 }
 
@@ -111,7 +111,7 @@ impl WhisperModels {
             catalog,
             http,
             slots: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(feature = "local-whisper")]
+            #[cfg(all(feature = "local-whisper", unix))]
             runtime: Arc::new(super::engine::Runtime::default()),
         }
     }
@@ -304,7 +304,7 @@ impl WhisperModels {
                 d.part
             })
         };
-        #[cfg(feature = "local-whisper")]
+        #[cfg(all(feature = "local-whisper", unix))]
         self.runtime.unload(&self.final_path(spec)).await;
         let removed = match tokio::fs::remove_file(self.final_path(spec)).await {
             Ok(()) => true,
@@ -342,7 +342,7 @@ impl WhisperModels {
                 "the Whisper model {id:?} is not downloaded (download it in Settings → Voice)"
             )));
         }
-        #[cfg(feature = "local-whisper")]
+        #[cfg(all(feature = "local-whisper", unix))]
         {
             Ok(Arc::new(super::engine::WhisperEngine::new(
                 self.runtime.clone(),
@@ -350,7 +350,7 @@ impl WhisperModels {
                 spec.english_only,
             )))
         }
-        #[cfg(not(feature = "local-whisper"))]
+        #[cfg(not(all(feature = "local-whisper", unix)))]
         {
             unreachable!("BUILT is false without local-whisper")
         }
