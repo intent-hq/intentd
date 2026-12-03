@@ -484,7 +484,11 @@ fn runner_with_numbered_git_config() {
     let mut cmd = fixture_command(dir.path(), false);
     cmd.env("GIT_CONFIG_KEY_1", "user.email");
     common::hermetic_fixture_identity(&mut cmd, dir.path());
-    for key in ["GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_VALUE_1"] {
+    for key in [
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "GIT_CONFIG_VALUE_1",
+    ] {
         assert_eq!(explicit_env(&cmd, key), EnvSetting::Removed, "{key}");
     }
     assert_eq!(
