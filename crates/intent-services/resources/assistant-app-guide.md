@@ -1313,12 +1313,13 @@ cannot retire itself while it is the workspace's last top-level agent. Delegated
 agents can always be retired.
 
 Where available, **Replace Agent** on a top-level agent opens a dialog with a hand-off
-instruction you can edit and a model picker that starts on the agent's current model.
-**Request handoff** sends the instruction as a chat message: the agent starts a fresh
-replacement with the same name, on the picked model, hands over its work, and then
-retires. Older versions may differ.
+instruction you can edit. For an agent on this machine, it also has a model picker that
+starts on the agent's current model. **Request handoff** sends the instruction as a
+chat message. It asks the agent to start a fresh replacement with the same name (on the
+model in the picker, when shown), hand over its work, and then retire. Older versions
+may differ.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/modals/ReplaceAgentModal.svelte; src/shared/utils/{replace-agent-handoff,replace-agent-eligibility}.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/modals/ReplaceAgentModal.svelte; src/shared/utils/{replace-agent-handoff,replace-agent-eligibility}.ts; src/features/remote-machines/agent-location.ts; messages/en.json. -->
 
 Grouped by status, Home sorts workspaces into **Needs you**, **Running**, **Waiting**,
 and **Done & idle**, in that priority order. **Running** covers an agent at work, a
