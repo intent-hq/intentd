@@ -59,9 +59,9 @@ mod tests {
         );
         assert!(follow_up.len() < follow_up_3_10.len());
         for kept in [
-            "ws.workspace.proposeSibling({ title, initialPrompt, specialist?, baseRef? })",
+            "ws.workspace.proposeSibling({ title, initialPrompt, specialist?, baseRef?, repository? })",
             "clearly separate from the current request",
-            "inherited and locked",
+            "GitHub repository URL",
             "the user must approve",
             "never say the workspace exists before Apply succeeds",
             "Delegated or background agents never call this",
