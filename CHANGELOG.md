@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.345] - 2026-12-03
+
+### 📚 Documentation
+
+- *(guide)* Related rows also open Related in the target sidebar ([#4026](https://github.com/intent-hq/intentd/pull/4026))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update Cargo.toml dependencies
+
+
 ## [0.11.344] - 2026-12-03
 
 ### 🚀 Features
