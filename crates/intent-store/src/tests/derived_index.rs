@@ -608,12 +608,27 @@ async fn integrity_lines_are_split_and_attributed() {
     diagnostic.close().await;
 }
 
+/// Contents of the messages whose full-text row matches `word`.
+async fn matched_contents(store: &Store, word: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT m.content FROM agent_message_fts \
+         JOIN agent_message_search_ctx c ON c.search_id = agent_message_fts.rowid \
+         JOIN agent_message m ON m.id = c.message_id \
+         WHERE agent_message_fts MATCH ?",
+    )
+    .bind(word)
+    .fetch_all(store.read_pool())
+    .await
+    .unwrap()
+}
+
 /// Message search is keyed on explicit search ids (0210), so a renumbering
 /// copy no longer desyncs it (see `tests::message_search_id`). A restore or
 /// copy that brings back only some of the search tables still can: here the
-/// context rows are lost while the full-text rows stay, so a new search id
-/// would land on a stale full-text row. `integrity_check` sees nothing
-/// wrong, so doctor must name the message search index, and
+/// context rows are lost while the full-text rows stay, so those messages
+/// drop out of search and a new search id lands on a stale full-text row
+/// (whose words must not attach to the new message). `integrity_check` sees
+/// nothing wrong, so doctor must name the message search index, and
 /// `intentd repair-indexes` must rebuild it.
 #[tokio::test]
 async fn message_search_tables_out_of_step_are_detected_and_repaired() {
@@ -635,6 +650,18 @@ async fn message_search_tables_out_of_step_are_detected_and_repaired() {
         .execute(store.write_pool())
         .await
         .unwrap();
+
+    // The next search id lands on the stale full-text row of `kestrel5`; it
+    // must not attach that word to the new message.
+    store
+        .append_agent_message(&agent, "user", &text("osprey"), "t")
+        .await
+        .unwrap();
+    assert!(
+        matched_contents(&store, "kestrel5").await.is_empty(),
+        "no ghost hit before the repair"
+    );
+    assert_eq!(matched_contents(&store, "osprey").await.len(), 1);
 
     let diagnostic = DiagnosticStore::open(&tmp.path).await.unwrap();
     let report = diagnostic.integrity_report().await.unwrap();
@@ -659,20 +686,11 @@ async fn message_search_tables_out_of_step_are_detected_and_repaired() {
 
     let store = Store::open(&tmp.path).await.unwrap();
     store
-        .append_agent_message(&agent, "user", &text("osprey"), "t")
+        .append_agent_message(&agent, "user", &text("plover"), "t")
         .await
         .unwrap();
-    for word in ["kestrel0", "kestrel5", "osprey"] {
-        let contents: Vec<String> = sqlx::query_scalar(
-            "SELECT m.content FROM agent_message_fts \
-             JOIN agent_message_search_ctx c ON c.search_id = agent_message_fts.rowid \
-             JOIN agent_message m ON m.id = c.message_id \
-             WHERE agent_message_fts MATCH ?",
-        )
-        .bind(word)
-        .fetch_all(store.read_pool())
-        .await
-        .unwrap();
+    for word in ["kestrel0", "kestrel5", "osprey", "plover"] {
+        let contents = matched_contents(&store, word).await;
         assert_eq!(contents.len(), 1, "{word}: {contents:?}");
         assert!(
             contents[0].contains(word),

@@ -161,8 +161,9 @@ pub async fn check_integrity(pool: &SqlitePool) -> Result<IntegrityReport> {
 /// `agent_message_fts`, which `integrity_check` cannot see. Since 0210 the
 /// search tables are keyed on an explicit `search_id`, so a renumbering copy
 /// or dump/restore no longer desyncs them (intent-hq/intent#10613); a copy
-/// or restore that brings back only some of these tables still does. Stale
-/// full-text rows then make new messages collide and fail to save. A store
+/// or restore that brings back only some of these tables still does: the
+/// affected messages drop out of search, and stale rows give wrong hits until
+/// a new message takes their search id. A store
 /// not yet on 0210 is skipped: the migration rebuilds both tables.
 async fn message_search_drift(pool: &SqlitePool) -> Result<Option<IntegrityProblem>> {
     let ctx_columns: Vec<String> =

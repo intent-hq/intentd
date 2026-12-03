@@ -18,6 +18,11 @@
 --
 -- The insert trigger first clears rows for the same message id: an
 -- `INSERT OR REPLACE` deletes the old row without firing delete triggers.
+-- Both insert paths also delete any full-text row already at the new search
+-- id before writing it: this FTS5 table silently merges a duplicate rowid,
+-- so a stale row left by a partial restore would otherwise attach its words
+-- to the new message. search_id has no AUTOINCREMENT, so the newest id is
+-- reused after a delete; the delete triggers clear its rows first.
 --
 -- The text expression is the one in 0074 and `agent_repo::MESSAGE_FTS_TEXT_SQL`;
 -- keep them in sync.
@@ -55,6 +60,8 @@ BEGIN
   SELECT new.id, new.agent_id, s.workspace_id, new.role
   FROM agent_session s
   WHERE s.id = new.agent_id AND new.role IN ('user', 'assistant');
+  DELETE FROM agent_message_fts WHERE rowid =
+    (SELECT search_id FROM agent_message_search_ctx WHERE message_id = new.id);
   INSERT INTO agent_message_fts(rowid, text)
   SELECT c.search_id,
     CASE
@@ -92,6 +99,8 @@ BEGIN
   FROM agent_session s
   WHERE s.id = new.agent_id AND new.role IN ('user', 'assistant')
     AND NOT EXISTS (SELECT 1 FROM agent_message_search_ctx WHERE message_id = new.id);
+  DELETE FROM agent_message_fts WHERE rowid =
+    (SELECT search_id FROM agent_message_search_ctx WHERE message_id = new.id);
   INSERT INTO agent_message_fts(rowid, text)
   SELECT c.search_id,
     CASE

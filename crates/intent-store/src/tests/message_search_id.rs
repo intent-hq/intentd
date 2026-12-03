@@ -231,6 +231,187 @@ async fn search_rows_follow_message_writes() {
     assert_eq!((ctx, fts), (0, 0));
 }
 
+/// Two workspaces with one agent each.
+async fn two_workspaces(tmp: &TempDb) -> (Store, [(WorkspaceId, AgentId); 2]) {
+    let store = Store::open(&tmp.path).await.unwrap();
+    let pairs = [
+        (WorkspaceId::from("ws-a"), AgentId::from(AGENT)),
+        (
+            WorkspaceId::from("ws-b"),
+            AgentId::from("agent-ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        ),
+    ];
+    for (ws, agent) in &pairs {
+        store
+            .insert_workspace(&sample_workspace(ws, ws.0.as_str(), false))
+            .await
+            .unwrap();
+        store
+            .insert_agent_session(&sample_agent_session(agent, ws))
+            .await
+            .unwrap();
+    }
+    (store, pairs)
+}
+
+async fn hits_in(store: &Store, word: &str, ws: &WorkspaceId) -> usize {
+    store
+        .search_agent_messages_fts(word, Some(ws), None, None, None, None)
+        .await
+        .unwrap()
+        .len()
+}
+
+async fn ctx_rows(store: &Store) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM agent_message_search_ctx")
+        .fetch_one(store.read_pool())
+        .await
+        .unwrap()
+}
+
+/// `INSERT OR REPLACE` deletes the old row without firing delete triggers;
+/// the insert trigger must still leave exactly the new row's search rows.
+#[tokio::test]
+async fn insert_or_replace_leaves_only_the_new_rows() {
+    let tmp = TempDb::new();
+    let (store, [(ws_a, agent_a), (ws_b, agent_b)]) = two_workspaces(&tmp).await;
+    let msg = store
+        .append_agent_message(&agent_a, "user", &text("lapwing"), "t")
+        .await
+        .unwrap();
+    let replace = |agent: &AgentId, role: &str, content: &str| {
+        sqlx::query(
+            "INSERT OR REPLACE INTO agent_message(id,agent_id,seq,role,content,created_at) \
+             VALUES (?,?,999,?,?,'t')",
+        )
+        .bind(msg.id.clone())
+        .bind(agent.0.clone())
+        .bind(role.to_string())
+        .bind(content.to_string())
+    };
+    replace(&agent_b, "assistant", "\"godwit\"")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    assert_eq!(hit_count(&store, "lapwing").await, 0);
+    assert_eq!(hits_in(&store, "godwit", &ws_b).await, 1);
+    assert_eq!(hits_in(&store, "godwit", &ws_a).await, 0);
+    assert_eq!(ctx_rows(&store).await, 1);
+
+    replace(&agent_b, "tool", "\"knot\"")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    assert_eq!(hit_count(&store, "godwit").await, 0);
+    assert_eq!(hit_count(&store, "knot").await, 0);
+    assert_eq!(ctx_rows(&store).await, 0);
+}
+
+/// Moving a message to another agent re-derives its workspace.
+#[tokio::test]
+async fn agent_change_moves_the_message_to_the_new_workspace() {
+    let tmp = TempDb::new();
+    let (store, [(ws_a, agent_a), (ws_b, agent_b)]) = two_workspaces(&tmp).await;
+    let msg = store
+        .append_agent_message(&agent_a, "user", &text("whimbrel"), "t")
+        .await
+        .unwrap();
+    assert_eq!(hits_in(&store, "whimbrel", &ws_a).await, 1);
+    sqlx::query("UPDATE agent_message SET agent_id = ? WHERE id = ?")
+        .bind(&agent_b.0)
+        .bind(&msg.id)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    assert_eq!(hits_in(&store, "whimbrel", &ws_a).await, 0);
+    assert_eq!(hits_in(&store, "whimbrel", &ws_b).await, 1);
+}
+
+/// The trigger text extraction in 0210 and the rebuild's
+/// `MESSAGE_FTS_TEXT_SQL` must index every content shape the same way.
+#[tokio::test]
+async fn trigger_and_rebuild_index_every_content_shape_alike() {
+    let tmp = TempDb::new();
+    let (store, [(_, agent), _]) = two_workspaces(&tmp).await;
+    for (seq, content) in [
+        "plain rawword not json",
+        "\"strword\"",
+        r#"{"k":"objword"}"#,
+        r#"[{"type":"text","text":"arrword one"},"barestring",{"type":"image"},{"text":5},{"type":"text","text":"arrtwo"}]"#,
+        "[]",
+        "42",
+    ]
+    .iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO agent_message(id,agent_id,seq,role,content,created_at) \
+             VALUES (?,?,?,'user',?,'t')",
+        )
+        .bind(format!("shape-{seq}"))
+        .bind(&agent.0)
+        .bind(i64::try_from(seq).unwrap())
+        .bind(*content)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+    }
+    let words = [
+        "rawword",
+        "strword",
+        "objword",
+        "k",
+        "arrword",
+        "one",
+        "arrtwo",
+        "barestring",
+        "image",
+        "text",
+        "42",
+    ];
+    let matches = || async {
+        let mut all = Vec::new();
+        for word in words {
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT c.message_id FROM agent_message_fts \
+                 JOIN agent_message_search_ctx c ON c.search_id = agent_message_fts.rowid \
+                 WHERE agent_message_fts MATCH ? ORDER BY c.message_id",
+            )
+            .bind(format!("\"{word}\""))
+            .fetch_all(store.read_pool())
+            .await
+            .unwrap();
+            all.push((word, ids));
+        }
+        all
+    };
+    let by_trigger = matches().await;
+    assert!(
+        by_trigger
+            .iter()
+            .any(|(w, ids)| *w == "arrtwo" && ids == &["shape-3"]),
+        "{by_trigger:?}"
+    );
+    assert!(
+        by_trigger
+            .iter()
+            .any(|(w, ids)| *w == "barestring" && ids.is_empty()),
+        "{by_trigger:?}"
+    );
+    {
+        let mut conn = store.write_pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        crate::agent_repo::rebuild_agent_message_search(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("COMMIT").execute(&mut *conn).await.unwrap();
+    }
+    assert_eq!(matches().await, by_trigger);
+}
+
 /// Manual benchmark for the 0210 migration on a large store. Run with
 /// `MESSAGES=1000000 cargo test -p intent-store --release
 /// bench_search_id_migration -- --ignored --nocapture`.
