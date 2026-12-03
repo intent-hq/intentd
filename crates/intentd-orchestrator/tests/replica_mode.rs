@@ -209,7 +209,11 @@ async fn owner_starters_do_nothing_on_a_replica() {
     let background = intent_app::tenant::start_background(services, dir.path(), &Open, &Open);
     assert_eq!(background.loops_running(), 0);
     assert_eq!(state.refused_starts(), 2);
-    let sweeps = intent_app::tenant::start_store_sweeps(services, &Open, Default::default());
+    let sweeps = intent_app::tenant::start_store_sweeps(
+        services,
+        &Open,
+        intent_services::retention::TenantSweepTiming::default(),
+    );
     assert!(sweeps.is_empty());
     assert_eq!(state.refused_starts(), 3);
     served.shutdown().await;

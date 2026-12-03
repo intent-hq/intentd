@@ -817,7 +817,7 @@ async fn watch_lease(
                 });
             }
             Err(error) => {
-                tracing::warn!(tenant, %error, "replica: could not read the tenant lease")
+                tracing::warn!(tenant, %error, "replica: could not read the tenant lease");
             }
         }
         match store.tenant_state().await {
@@ -832,7 +832,7 @@ async fn watch_lease(
                 });
             }
             Err(error) => {
-                tracing::warn!(tenant, %error, "replica: could not read the tenant state")
+                tracing::warn!(tenant, %error, "replica: could not read the tenant state");
             }
         }
     }

@@ -264,7 +264,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 }
             };
             let held = match opened {
-                Ok(Serving::Served(opened)) => break Ok(Opened::Owner(*opened)),
+                Ok(Serving::Served(opened)) => break Ok(Opened::Owner(opened)),
                 Ok(Serving::Held(held)) => held,
                 Err(error) => break Err(format!("tenant {tenant}: {error}")),
             };
@@ -291,7 +291,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     }
                 };
                 break opened
-                    .map(Opened::Replica)
+                    .map(|opened| Opened::Replica(Box::new(opened)))
                     .map_err(|error| format!("tenant {tenant}: {error}"));
             }
             // Only a refused claim waits: nothing of this tenant's was
@@ -315,11 +315,13 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             }
         };
         match opened {
-            Ok(Opened::Owner(mut opened)) => {
+            Ok(Opened::Owner(opened)) => {
+                let mut opened = *opened;
                 watch(&mut opened, &stopped_tx);
                 served.push(opened);
             }
             Ok(Opened::Replica(opened)) => {
+                let opened = *opened;
                 let closed = opened.closed();
                 let name = opened.tenant().to_owned();
                 let tx = closed_tx.clone();
@@ -439,8 +441,9 @@ async fn listen_for_default_tenant(
 /// What a tenant's start found: this process owns it, or serves it as a
 /// replica beside the lease holder.
 enum Opened {
-    Owner(ServedTenant),
-    Replica(ServedReplica),
+    // Boxed: both are large.
+    Owner(Box<ServedTenant>),
+    Replica(Box<ServedReplica>),
 }
 
 /// Stop every replica (each holds no lease, so this only closes its
