@@ -157,53 +157,60 @@ pub async fn check_integrity(pool: &SqlitePool) -> Result<IntegrityReport> {
     Ok(IntegrityReport { problems })
 }
 
-/// `agent_message_fts` and `agent_message_search_ctx` are keyed on
-/// `agent_message`'s implicit rowid (TEXT primary key), which a table-by-table
-/// copy or dump/restore renumbers without `integrity_check` noticing
-/// (intent-hq/intent#10613). New messages then collide with stale
-/// `agent_message_search_ctx` rows and fail to persist. Both tables are
-/// rebuilt together, so a mismatch in the context table stands for both.
-/// A renumbering that lands each stale row on a message with the same agent
-/// and role is not seen, but it also cannot cause an insert collision.
+/// Drift between `agent_message`, `agent_message_search_ctx` and
+/// `agent_message_fts`, which `integrity_check` cannot see. Since 0210 the
+/// search tables are keyed on an explicit `search_id`, so a renumbering copy
+/// or dump/restore no longer desyncs them (intent-hq/intent#10613); a copy
+/// or restore that brings back only some of these tables still does. Stale
+/// full-text rows then make new messages collide and fail to save. A store
+/// not yet on 0210 is skipped: the migration rebuilds both tables.
 async fn message_search_drift(pool: &SqlitePool) -> Result<Option<IntegrityProblem>> {
-    let has_ctx: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema \
-          WHERE type = 'table' AND name = 'agent_message_search_ctx')",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| Error::Internal(format!("message search consistency check failed: {e}")))?;
-    if !has_ctx {
+    let ctx_columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('agent_message_search_ctx')")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| {
+                Error::Internal(format!("message search consistency check failed: {e}"))
+            })?;
+    if !ctx_columns.iter().any(|c| c == "search_id") {
         return Ok(None);
     }
-    let (stale, missing): (i64, i64) = sqlx::query_as(
-        "SELECT \
-           (SELECT COUNT(*) FROM agent_message_search_ctx c \
-             WHERE NOT EXISTS (SELECT 1 FROM agent_message m \
-                                WHERE m.rowid = c.message_rowid \
-                                  AND m.agent_id = c.agent_id AND m.role = c.role)), \
-           (SELECT COUNT(*) FROM agent_message m \
-             WHERE m.role IN ('user', 'assistant') \
-               AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = m.agent_id) \
-               AND NOT EXISTS (SELECT 1 FROM agent_message_search_ctx c \
-                                WHERE c.message_rowid = m.rowid))",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| Error::Internal(format!("message search consistency check failed: {e}")))?;
-    if stale == 0 && missing == 0 {
+    let (stale, missing, fts): (i64, i64, i64) = sqlx::query_as(SEARCH_ID_DRIFT_SQL)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| Error::Internal(format!("message search consistency check failed: {e}")))?;
+    if stale == 0 && missing == 0 && fts == 0 {
         return Ok(None);
     }
     Ok(Some(IntegrityProblem {
         message: format!(
             "agent_message_search_ctx is out of step with agent_message ({stale} stale \
-             row(s), {missing} message(s) not indexed); message rowids were likely \
-             renumbered by a copy or restore"
+             row(s), {missing} message(s) not indexed, {fts} full-text row(s) without a \
+             match); the search tables were likely copied or restored separately"
         ),
         table: Some("agent_message_search_ctx".to_string()),
         repairable: Some(DerivedIndex::MessageSearch),
     }))
 }
+
+/// Stale context rows, indexed messages without a context row, and
+/// full-text rows without a context row (or the reverse).
+const SEARCH_ID_DRIFT_SQL: &str = "SELECT \
+       (SELECT COUNT(*) FROM agent_message_search_ctx c \
+         WHERE NOT EXISTS (SELECT 1 FROM agent_message m \
+                            WHERE m.id = c.message_id \
+                              AND m.agent_id = c.agent_id AND m.role = c.role)), \
+       (SELECT COUNT(*) FROM agent_message m \
+         WHERE m.role IN ('user', 'assistant') \
+           AND EXISTS (SELECT 1 FROM agent_session s WHERE s.id = m.agent_id) \
+           AND NOT EXISTS (SELECT 1 FROM agent_message_search_ctx c \
+                            WHERE c.message_id = m.id)), \
+       (SELECT COUNT(*) FROM agent_message_fts f \
+         WHERE NOT EXISTS (SELECT 1 FROM agent_message_search_ctx c \
+                            WHERE c.search_id = f.rowid)) \
+       + (SELECT COUNT(*) FROM agent_message_search_ctx c \
+           WHERE NOT EXISTS (SELECT 1 FROM agent_message_fts f \
+                              WHERE f.rowid = c.search_id))";
 
 /// One problem per line. `SQLite` joins every B-tree error of a database
 /// into a single row separated by newlines, headed by
