@@ -154,3 +154,54 @@ async fn newer_attribution_schedule_cancels_retry_without_cross_workspace_cancel
         "cancelled retry cannot emit stale attribution"
     );
 }
+
+/// Two processes recompute one note's attribution (stage D: a replica
+/// recomputes after its own writes, the owner after its own). A recompute
+/// that read the note before a newer edit, and writes after the newer
+/// edit's recompute, must not replace the newer attribution: the write is
+/// guarded by the note revision the recompute read.
+#[intent_test_macros::daemon_test]
+async fn a_stale_recompute_does_not_overwrite_a_newer_attribution() {
+    let (_tmp, services, bus, ws, _other_ws, id) = setup().await;
+    let park = intentd_test_support::PausePoint::new("line attribution persist");
+    let stale = Services::new_isolated(services.store.clone())
+        .with_event_bus(bus)
+        .with_write_step_park("line_attribution_persist", park.clone());
+    let mut first = Box::pin({
+        let (ws, id) = (ws.clone(), id.clone());
+        async move { stale.compute_and_persist_line_attribution(&ws, &id).await }
+    });
+    // The stale recompute read the note at its first revision ("old" on
+    // line 1) and holds before its write.
+    assert!(park.reached(&mut first).await.is_none());
+
+    // A newer edit, and its recompute, land meanwhile.
+    sqlx::query(
+        "UPDATE note SET content = 'new first line\nold', rev = rev + 1 \
+         WHERE workspace_id = ? AND id = ?",
+    )
+    .bind(ws.as_str())
+    .bind(id.as_str())
+    .execute(services.store.write_pool())
+    .await
+    .unwrap();
+    services
+        .compute_and_persist_line_attribution(&ws, &id)
+        .await
+        .expect("the newer recompute");
+
+    park.release();
+    let _ = first.await;
+    let stored = services
+        .store
+        .get_note_line_attribution(&ws, &id)
+        .await
+        .unwrap()
+        .expect("an attribution");
+    assert!(
+        !stored.attributions.contains_key("1"),
+        "the stale attribution of line 1 replaced the newer one: {:?}",
+        stored.attributions
+    );
+    assert_eq!(stored.attributions["2"].author.as_ref().unwrap().id, ws.as_str());
+}

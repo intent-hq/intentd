@@ -3958,7 +3958,8 @@ impl Services {
     /// `"queue_adopt"` (a queue refresh between the store's read and the
     /// adoption of the stored rows), [`NOTE_METADATA_WRITE_STEP`] (an
     /// unversioned note metadata write's first attempt, after its read and
-    /// checks and right before the store write).
+    /// checks and right before the store write), `"line_attribution_persist"`
+    /// (a line-attribution recompute between its note read and its write).
     #[doc(hidden)]
     #[cfg_attr(
         not(any(test, feature = "test-hooks")),
@@ -12651,6 +12652,7 @@ impl Services {
             computed_at: now_iso(),
             attributions: map,
         };
+        self.park_write_step("line_attribution_persist").await;
         self.store.upsert_note_line_attribution(&data).await?;
         publish_event_transient(
             self.event_bus.as_ref(),
