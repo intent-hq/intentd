@@ -207,6 +207,21 @@ pub(crate) async fn handle(
     frame(req.id_present, &req.id_echo, result)
 }
 
+/// One `drafts.*` frame as the connection's fast path handles it (the
+/// connection's `client_id` binding in `client_id`), without the scope the
+/// connection runs it in: the orchestrator's request-write fixtures call it
+/// inside their own scope. `None` for a frame that is not `drafts.*` or a
+/// notification.
+#[doc(hidden)]
+pub async fn handle_frame(
+    api: &dyn WorkspaceApi,
+    client_id: &mut Option<ClientId>,
+    frame: &str,
+) -> Option<String> {
+    let value: Value = serde_json::from_str(frame).ok()?;
+    handle(classify(&value)?, api, client_id).await
+}
+
 /// Build the response frame for a `drafts.*` result, or `None` for a
 /// notification (no `id`).
 fn frame(

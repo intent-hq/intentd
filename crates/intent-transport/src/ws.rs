@@ -1088,6 +1088,12 @@ impl WsInner {
         if principal_credential && caller.is_none() {
             return reject(&mut stream, 401, "Unauthorized").await;
         }
+        // A replica (stage D) opens no tunnel: it reaches loopback ports of
+        // the host this process runs on, which is the lease holder's reach,
+        // and a tunnel is not a frame loop the replica gate sees.
+        if path == "/tunnel" && self.api.is_replica() {
+            return reject(&mut stream, 403, "Forbidden").await;
+        }
         // Members have the owner's loopback preview reach. Workspace guests
         // remain refused; hello fields cannot alter credential-derived authority.
         if path == "/tunnel"
@@ -1364,6 +1370,25 @@ impl WsInner {
                         };
                         match crate::invite::classify(&value) {
                             Some(req) if req.method.on_invite_endpoint() => {
+                                // A replica refuses the invite flow before
+                                // any throttle or store work (`replica_gate`):
+                                // its nonce and flow caps live in one process.
+                                if self.api.is_replica() {
+                                    if req.id_present {
+                                        let method = value
+                                            .get("method")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default();
+                                        let (code, message, data) = crate::replica_gate::refusal(
+                                            method,
+                                            self.api.replica_lease_holder().as_deref(),
+                                        );
+                                        let frame = crate::events::error_frame_with_data(
+                                            &req.id_echo, code, &message, &data);
+                                        if sink.send(Message::Text(frame.into())).await.is_err() { break; }
+                                    }
+                                    continue;
+                                }
                                 if let Err(refusal) = crate::invite::admit_redeem(
                                     &req, &self.redeem_throttle, Instant::now())
                                 {
@@ -1618,6 +1643,23 @@ impl WsInner {
         if revoked_principal.is_none() {
             revocations = None;
         }
+        // Replica mode (stage D): the owner's revocation feed and rotation
+        // watch are process-local, so a replica re-checks this connection's
+        // credential on a timer too, closing a connection that only listens
+        // (`replica_gate::credential_valid`). The check runs in its own task,
+        // so this loop's traffic never cancels it half-way; dropping the
+        // guard ends it with the connection.
+        let (mut replica_lost, _replica_watch) =
+            if self.api.is_replica() && credential_binding.is_some() {
+                let (lost, guard) = crate::replica_gate::watch_credential(
+                    self.api.clone(),
+                    credential_binding.clone(),
+                    caller.clone(),
+                );
+                (Some(lost), Some(guard))
+            } else {
+                (None, None)
+            };
         let connection = async {
             loop {
                 // Only revocation has priority; keep ordinary traffic fair so
@@ -1630,6 +1672,13 @@ impl WsInner {
                         biased;
                         () = crate::auth::await_rotation(&mut rotation) => Input::Revoked(Err(())),
                         revoked = recv_revocation(&mut revocations) => Input::Revoked(revoked),
+                        () = async {
+                            match replica_lost.as_mut() {
+                                // The watcher ended (lost or gone): fail closed.
+                                Some(lost) => { let _ = lost.await; }
+                                None => std::future::pending().await,
+                            }
+                        } => Input::Revoked(Err(())),
                         () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
                         input = async {
                             tokio::select! {

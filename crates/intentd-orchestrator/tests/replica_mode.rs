@@ -261,10 +261,14 @@ async fn every_dispatch_on_a_replica_runs_in_the_request_scope() {
     );
     assert_eq!(totals.dispatches(), 2, "a read is scoped too");
 
-    // An owner-only method is scoped as well: whatever it reaches is
-    // refused or recorded, never written as the owner.
-    let _ = call(services, "workspace.archive", json!({ "workspaceId": ws })).await;
-    assert_eq!(totals.dispatches(), 3, "an owner-only method is scoped too");
+    // An owner-only method is refused (method routing), inside the scope
+    // as well: it runs nothing and writes nothing.
+    let refused = call(services, "workspace.archive", json!({ "workspaceId": ws })).await;
+    assert_eq!(
+        refused["error"]["data"]["code"], "owner-required",
+        "{refused}"
+    );
+    assert_eq!(totals.dispatches(), 3, "a refused method is scoped too");
     let workspace = owner_store
         .get_workspace(&ws)
         .await

@@ -116,6 +116,31 @@ pub trait WorkspaceApi: Send + Sync {
         None
     }
 
+    /// On a replica, whether a connection admitted with a per-principal
+    /// credential (`token_hash`, bound to `principal_id`, admitted with host
+    /// role `admitted_role`) may still be served: the credential is still
+    /// active and the principal still has that host role. Reads only (unlike
+    /// admission's resolve-and-touch). The owner closes a revoked or removed
+    /// principal's connections through its in-process revocation feed, which
+    /// a replica does not receive, so the transport checks this on a replica
+    /// before each frame and on a timer, and closes the connection when it is
+    /// `false` (or the read fails). Any host-role change closes the
+    /// connection (the client reconnects with its new role), where the owner
+    /// re-reads the role in place. Only called on a replica.
+    fn replica_credential_current(
+        &self,
+        principal_id: crate::PrincipalId,
+        token_hash: String,
+        admitted_role: crate::HostRole,
+    ) -> BoxFuture<'_, Result<bool>> {
+        let _ = (principal_id, token_hash, admitted_role);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::replica_credential_current not implemented".to_string(),
+            ))
+        })
+    }
+
     /// The running daemon's mode (`daemonMode` in `client.hello`,
     /// `host.status` and `pairing.getInfo`). Fixed for the process lifetime.
     fn daemon_mode(&self) -> crate::settings_file::DaemonMode {
