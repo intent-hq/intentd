@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.344] - 2026-12-03
+
+### 🚀 Features
+
+- Add canonical MCP agent/message/note links and harness v3.20 guidance ([#4019](https://github.com/intent-hq/intentd/pull/4019))
+- Warm and evict repo cache slots with cacheWarmScript ([#4024](https://github.com/intent-hq/intentd/pull/4024))
+
+### 🐛 Bug Fixes
+
+- Fence guest agent.appendMessage against member removal ([#4027](https://github.com/intent-hq/intentd/pull/4027))
+
+### 📚 Documentation
+
+- Describe the tidy-up and Replace Agent dialogs in the app guide ([#4023](https://github.com/intent-hq/intentd/pull/4023))
+
+### 🧪 Testing
+
+- *(e2e)* Cap shared daemon waits below nextest's kill ([#4018](https://github.com/intent-hq/intentd/pull/4018))
+
+
 ## [0.11.343] - 2026-12-03
 
 ### 🚀 Features
