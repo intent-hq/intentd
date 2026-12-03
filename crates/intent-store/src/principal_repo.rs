@@ -616,8 +616,10 @@ impl Store {
             }
             #[cfg(feature = "postgres")]
             crate::Backend::Postgres(pg) => {
-                pg.add_workspace_collaborator_reading_cap(workspace_id, principal_id, cap)
-                    .await
+                crate::postgres::boxed_call(|| {
+                    pg.add_workspace_collaborator_reading_cap(workspace_id, principal_id, cap)
+                })
+                .await
             }
         }
     }
