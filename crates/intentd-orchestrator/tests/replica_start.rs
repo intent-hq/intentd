@@ -413,8 +413,22 @@ async fn two_replicas_race_for_a_freed_lease_and_exactly_one_becomes_the_owner()
         (CLAIM_WAIT_ENV, "0"),
     ];
     let (b_log, c_log) = (dir.path().join("b.log"), dir.path().join("c.log"));
-    let mut b_child = start(&url, &tenant, &b, &dir.path().join("b"), &b_log, &replica_env);
-    let mut c_child = start(&url, &tenant, &c, &dir.path().join("c"), &c_log, &replica_env);
+    let mut b_child = start(
+        &url,
+        &tenant,
+        &b,
+        &dir.path().join("b"),
+        &b_log,
+        &replica_env,
+    );
+    let mut c_child = start(
+        &url,
+        &tenant,
+        &c,
+        &dir.path().join("c"),
+        &c_log,
+        &replica_env,
+    );
     for log in [&b_log, &c_log] {
         let text = logged(log, "serving the tenant as a replica").await;
         assert!(!text.contains("agent manager ready"), "{text}");
@@ -441,12 +455,18 @@ async fn two_replicas_race_for_a_freed_lease_and_exactly_one_becomes_the_owner()
         (&c_log, &b_log, &b)
     };
 
-    let text = logged(win_log, "the replica claimed the tenant: serving it as its owner").await;
+    let text = logged(
+        win_log,
+        "the replica claimed the tenant: serving it as its owner",
+    )
+    .await;
     assert!(
         at(&text, "the tenant lease is free: claiming it") < at(&text, "agent manager ready"),
         "the owner's work starts only after the claim: {text}"
     );
-    let text = logged(lose_log, &format!("lease_holder=\"{winner}\"")).await;
+    // The loser's watcher logs the new holder (quoted; the log is colored).
+    logged(lose_log, "the tenant lease holder changed").await;
+    let text = logged(lose_log, &format!("\"{winner}\"")).await;
     assert!(!text.contains("agent manager ready"), "{text}");
     assert!(!text.contains("serving it as its owner"), "{text}");
     assert_eq!(leases_held_by(&pool, &tenant, loser).await, 0);

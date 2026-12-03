@@ -789,9 +789,12 @@ pub async fn serve_replica_with(
 }
 
 /// The replica's lease watcher: every `poll`, read the tenant lease's live
-/// holder and the tenant state and publish each change. A failed read is
-/// logged and keeps the last value. Runs until the replica aborts it
-/// ([`ServedReplica::shutdown`], or its drop).
+/// holder, then the tenant state, and publish each change, the state first.
+/// A clean stop of the owner closes the tenant before it releases the
+/// lease, so a holder of `None` is never published ahead of the `Closed`
+/// read with it ([`ServedReplica::lease_freed`] relies on that). A failed
+/// read is logged and keeps the last value. Runs until the replica aborts
+/// it ([`ServedReplica::shutdown`], or its drop).
 async fn watch_lease(
     store: Store,
     tenant: String,
@@ -801,7 +804,23 @@ async fn watch_lease(
 ) {
     loop {
         tokio::time::sleep(poll).await;
-        match store.tenant_lease_holder().await {
+        let read_holder = store.tenant_lease_holder().await;
+        match store.tenant_state().await {
+            Ok(now) => {
+                state.send_if_modified(|was| {
+                    if *was == now {
+                        return false;
+                    }
+                    tracing::info!(tenant, state = %now, "replica: the tenant state changed");
+                    *was = now;
+                    true
+                });
+            }
+            Err(error) => {
+                tracing::warn!(tenant, %error, "replica: could not read the tenant state");
+            }
+        }
+        match read_holder {
             Ok(now) => {
                 holder.send_if_modified(|was| {
                     if *was == now {
@@ -820,20 +839,37 @@ async fn watch_lease(
                 tracing::warn!(tenant, %error, "replica: could not read the tenant lease");
             }
         }
-        match store.tenant_state().await {
-            Ok(now) => {
-                state.send_if_modified(|was| {
-                    if *was == now {
-                        return false;
-                    }
-                    tracing::info!(tenant, state = %now, "replica: the tenant state changed");
-                    *was = now;
-                    true
-                });
-            }
-            Err(error) => {
-                tracing::warn!(tenant, %error, "replica: could not read the tenant state");
-            }
+    }
+}
+
+/// What [`ServedReplica::try_claim`] did.
+pub enum Reclaim {
+    /// This process claimed the tenant and serves it as its owner (boxed:
+    /// it is large). The replica still serves: stop it
+    /// ([`ServedReplica::shutdown`], its listeners first), then start the
+    /// owner's listeners.
+    Owner(Box<ServedTenant>),
+    /// Another instance holds a live lease: nothing was claimed, written or
+    /// started. Keep serving as a replica.
+    Held(LeaseHeld),
+    /// The open failed before this process claimed anything: keep serving
+    /// as a replica and try again later.
+    Retry(Error),
+    /// The open failed after this process claimed the tenant. The claim's
+    /// fence fired, and the replica's request handle shares the claim, so
+    /// it can no longer write: stop the replica.
+    Failed(Error),
+}
+
+impl Reclaim {
+    /// One line for logs and test failures.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Owner(owner) => format!("claimed: serving {} as its owner", owner.tenant()),
+            Self::Held(held) => format!("held by {} until {}", held.owner, held.expires_at),
+            Self::Retry(error) => format!("not claimed: {error}"),
+            Self::Failed(error) => format!("claimed, then failed: {error}"),
         }
     }
 }
@@ -888,6 +924,99 @@ impl ServedReplica {
         let mut state = self.state.clone();
         async move {
             let _ = state.wait_for(|state| *state == TenantState::Closed).await;
+        }
+    }
+
+    /// Resolves once the lease watcher reads no live lease on the tenant
+    /// while it is not closed: its owner crashed or lost the lease and left
+    /// the tenant open, so this replica may claim it ([`Self::try_claim`]).
+    /// A closed tenant (a clean stop of its owner) is never reported free:
+    /// [`Self::closed`] stops the replica instead. Pending once the lease
+    /// watcher stopped.
+    pub fn lease_freed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut holder = self.holder.clone();
+        let state = self.state.clone();
+        async move {
+            loop {
+                if holder.wait_for(Option::is_none).await.is_err() {
+                    return std::future::pending().await;
+                }
+                // The watcher publishes the state before the holder.
+                if *state.borrow() != TenantState::Closed {
+                    return;
+                }
+                if holder.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        }
+    }
+
+    /// Try to claim the tenant ([`try_serve_tenant`]) once its lease is
+    /// free ([`Self::lease_freed`]) and, on a win, serve it as its owner,
+    /// built as a normal start builds it: the owner's work starts only
+    /// after the claim. The replica keeps serving meanwhile; its request
+    /// handle shares this process's claim, so from the claim on its writes
+    /// compare the owner, as the owner's do. See [`Reclaim`] for what the
+    /// caller does next.
+    pub async fn try_claim(
+        &self,
+        pool: PgPool,
+        data_dir: &Path,
+        instance: &str,
+        timing: LeaseTiming,
+        keyring: Arc<SecretKeyring>,
+        orchestrator: OrchestratorOnly,
+    ) -> Reclaim {
+        tracing::info!(
+            tenant = self.tenant,
+            instance,
+            "the tenant lease is free: claiming it"
+        );
+        match try_serve_tenant(
+            pool,
+            &self.tenant,
+            data_dir,
+            instance,
+            timing,
+            keyring,
+            orchestrator,
+        )
+        .await
+        {
+            Ok(Serving::Served(owner)) => {
+                tracing::info!(
+                    tenant = self.tenant,
+                    instance,
+                    "the replica claimed the tenant: serving it as its owner"
+                );
+                Reclaim::Owner(owner)
+            }
+            Ok(Serving::Held(held)) => {
+                tracing::info!(
+                    tenant = self.tenant,
+                    owner = %held.owner,
+                    "another instance claimed the tenant first: still a replica"
+                );
+                Reclaim::Held(held)
+            }
+            // The claim slot is the process's: set only by a claim.
+            Err(error) if self.services.store().tenant_fence().is_some() => {
+                tracing::error!(
+                    tenant = self.tenant,
+                    %error,
+                    "the claimed tenant did not open: the replica stops serving it"
+                );
+                Reclaim::Failed(error)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    tenant = self.tenant,
+                    %error,
+                    "could not claim the tenant: still a replica"
+                );
+                Reclaim::Retry(error)
+            }
         }
     }
 

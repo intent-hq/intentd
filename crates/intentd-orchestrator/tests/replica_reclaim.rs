@@ -119,14 +119,13 @@ async fn leases_held_by(pool: &PgPool, tenant: &str, holder: &str) -> i64 {
 /// startup recovery (`reset_all_active_flags`) clears every flag, so a set
 /// flag says no owner recovery ran.
 async fn session_active(pool: &PgPool, tenant: &str, agent: &AgentId) -> bool {
-    let active: i64 = sqlx::query_scalar(
-        "SELECT is_active FROM agent_session WHERE tenant_id = $1 AND id = $2",
-    )
-    .bind(tenant)
-    .bind(&agent.0)
-    .fetch_one(pool)
-    .await
-    .expect("read the session flag");
+    let active: i64 =
+        sqlx::query_scalar("SELECT is_active FROM agent_session WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(&agent.0)
+            .fetch_one(pool)
+            .await
+            .expect("read the session flag");
     active != 0
 }
 
@@ -307,4 +306,55 @@ async fn a_closed_tenant_is_never_reported_free() {
         "a closed tenant's lease is not reported free"
     );
     served.shutdown().await;
+}
+
+/// The other side of the closed case: an owner that crashed leaves the
+/// tenant open and its lease lapses (never released). The watcher reports
+/// it free, and the replica's claim wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lapsed_lease_on_an_open_tenant_is_reported_free_and_claimed() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("reclaim-lapsed-{run}");
+    let b = format!("orch-b-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &b).await;
+    // The owner crashed: no renewal, no release, no close.
+    owner_store
+        .tenant_fence()
+        .expect("claimed")
+        .fire("test: the owner crashed");
+    let lapsed = sqlx::query(
+        "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(&tenant)
+    .execute(&pool)
+    .await
+    .expect("lapse the owner's lease")
+    .rows_affected();
+    assert_eq!(lapsed, 1);
+    tokio::time::timeout(common::wait(), served.lease_freed())
+        .await
+        .expect("the replica sees the lapsed lease as free");
+    assert_eq!(served.tenant_state(), intent_store::TenantState::Open);
+    let mut owner = match served
+        .try_claim(
+            pool.clone(),
+            dir.path(),
+            &b,
+            lease_timing(),
+            keyring(),
+            OrchestratorOnly::for_tests(),
+        )
+        .await
+    {
+        Reclaim::Owner(owner) => owner,
+        other => panic!("a lapsed lease is claimed: {}", other.describe()),
+    };
+    assert_eq!(leases_held_by(&pool, &tenant, &b).await, 1);
+    served.shutdown().await;
+    owner.fence().fire("test: done");
+    owner.stopped().await;
 }
