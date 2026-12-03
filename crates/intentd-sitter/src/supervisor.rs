@@ -1690,8 +1690,17 @@ impl Supervisor {
                         return false;
                     }
                     if matches!(result, ProbeStatus::Ready(actual) if versions_match(&actual, version)) {
-                        if !matches!(child.try_wait(), Ok(None)) {
-                            return false;
+                        // Another daemon can answer while this child has
+                        // already exited but `child.wait()` has not woken yet
+                        // (Windows reports exits through a thread-pool wait).
+                        match child.try_wait() {
+                            Ok(None) => {}
+                            status => {
+                                eprintln!(
+                                    "intentd-sitter: daemon exited before startup readiness: {status:?}"
+                                );
+                                return false;
+                            }
                         }
                         #[cfg(windows)]
                         if !child.id().is_some_and(|pid| {
