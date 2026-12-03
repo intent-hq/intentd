@@ -31,6 +31,9 @@ allow_attributes = "warn"
 too_many_lines = "allow"
 # PERMANENT: fixing means boxing futures broadly; a perf/architecture decision, out of scope.
 large_futures = "allow"
+# TEMPORARY: unlocked by raising rust-version to 1.96 (Duration::from_mins/from_hours
+# are 1.91+); about 800 mechanical from_secs/from_millis rewrites for a later chore.
+duration_suboptimal_units = "allow"
 
 [workspace.dependencies]
 # Internal crates. Members inherit these with `workspace = true` (adding their
