@@ -15,11 +15,17 @@
 //! agent can recover a retired hook's script to re-arm it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use intent_core::{AgentId, HookId, WorkspaceApi, WorkspaceId};
+use intent_core::{AgentId, HookId, WorkspaceApi, WorkspaceId, HOOK_VALIDATION_BUDGET_PARAM};
 use serde_json::Value;
 
-use super::{map_err, opt_bool, req_str};
+use super::{map_err, opt_bool, req_str, EvalBudget};
+
+/// Held back from the calling eval's remaining budget when bounding a
+/// hook's first run, so the commit and this reply land before the eval's
+/// deadline (the same margin `ws.script.run` keeps).
+const FIRST_RUN_REPLY_RESERVE: Duration = Duration::from_secs(5);
 
 pub(crate) const PRELUDE: &str = r"
     globalThis.ws = globalThis.ws || {};
@@ -77,11 +83,12 @@ pub(crate) async fn dispatch(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     caller: Option<&AgentId>,
+    eval_budget: EvalBudget,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
     match method {
-        "schedule" => schedule(api, ws, caller, args).await,
+        "schedule" => schedule(api, ws, caller, eval_budget, args).await,
         "list" => list(api, ws, args).await,
         "get" => get(api, ws, args).await,
         "cancel" => cancel(api, ws, caller, args).await,
@@ -94,6 +101,7 @@ async fn schedule(
     api: &Arc<dyn WorkspaceApi>,
     ws: &WorkspaceId,
     caller: Option<&AgentId>,
+    eval_budget: EvalBudget,
     args: &Value,
 ) -> Result<Value, String> {
     // Hooks are agent-owned: the schedule call must carry an agent caller
@@ -103,8 +111,20 @@ async fn schedule(
             "hook.schedule requires an agent caller context to attribute ownership".to_string(),
         );
     };
+    // The first run happens inside this call, so it gets what is left of
+    // the calling eval's budget, less a reserve for the commit and reply.
+    let mut params = args.clone();
+    if let Some(object) = params.as_object_mut() {
+        let budget = eval_budget
+            .remaining()
+            .saturating_sub(FIRST_RUN_REPLY_RESERVE);
+        object.insert(
+            HOOK_VALIDATION_BUDGET_PARAM.to_string(),
+            Value::from(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)),
+        );
+    }
     let mut scheduled = api
-        .hook_schedule(ws.clone(), owner.clone(), args.clone())
+        .hook_schedule(ws.clone(), owner.clone(), params)
         .await
         .map_err(map_err)?;
     let code = args.get("code").and_then(Value::as_str).unwrap_or_default();
@@ -291,6 +311,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
+    fn budget() -> EvalBudget {
+        EvalBudget::starting_now(Duration::from_secs(30))
+    }
+
     /// `WorkspaceApi` that records whether the ownership-scoped hook methods
     /// were reached at all — the caller-context guards must reject before the
     /// service layer sees the call — and the `include_retired` flag `list`
@@ -395,6 +419,7 @@ mod tests {
                 &api,
                 &ws,
                 Some(&caller),
+                budget(),
                 "schedule",
                 &json!({ "name": "poll", "delayMs": 60_000, "code": code }),
             )
@@ -462,6 +487,7 @@ mod tests {
                 &api,
                 &WorkspaceId::from_string("ws-hook"),
                 Some(&AgentId::from("agent-parent")),
+                budget(),
                 "schedule",
                 &json!({ "name": "poll", "delayMs": 60_000, "code": "return await ws.pr.snapshot(1);" }),
             )
@@ -488,9 +514,16 @@ mod tests {
     #[tokio::test]
     async fn cancel_without_caller_context_is_rejected_and_never_reaches_the_service() {
         let (spy, api, ws) = spy();
-        let err = dispatch(&api, &ws, None, "cancel", &json!({ "hookId": "hook-1" }))
-            .await
-            .unwrap_err();
+        let err = dispatch(
+            &api,
+            &ws,
+            None,
+            budget(),
+            "cancel",
+            &json!({ "hookId": "hook-1" }),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.contains("requires an agent caller context"),
             "unexpected error: {err}"
@@ -509,6 +542,7 @@ mod tests {
             &api,
             &ws,
             Some(&caller),
+            budget(),
             "cancel",
             &json!({ "hookId": "hook-1" }),
         )
@@ -521,9 +555,16 @@ mod tests {
     #[tokio::test]
     async fn schedule_without_caller_context_is_rejected_and_never_reaches_the_service() {
         let (spy, api, ws) = spy();
-        let err = dispatch(&api, &ws, None, "schedule", &json!({ "name": "watch" }))
-            .await
-            .unwrap_err();
+        let err = dispatch(
+            &api,
+            &ws,
+            None,
+            budget(),
+            "schedule",
+            &json!({ "name": "watch" }),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.contains("requires an agent caller context"),
             "unexpected error: {err}"
@@ -540,9 +581,16 @@ mod tests {
     #[tokio::test]
     async fn get_without_caller_context_reaches_the_service_and_returns_the_row() {
         let (spy, api, ws) = spy();
-        let row = dispatch(&api, &ws, None, "get", &json!({ "hookId": "hook-1" }))
-            .await
-            .expect("get dispatched");
+        let row = dispatch(
+            &api,
+            &ws,
+            None,
+            budget(),
+            "get",
+            &json!({ "hookId": "hook-1" }),
+        )
+        .await
+        .expect("get dispatched");
         assert!(spy.get_called.load(Ordering::SeqCst));
         assert_eq!(row, json!({ "hookId": "hook-1", "code": "return;" }));
     }
@@ -550,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn get_without_hook_id_is_rejected_before_the_service() {
         let (spy, api, ws) = spy();
-        let err = dispatch(&api, &ws, None, "get", &json!({}))
+        let err = dispatch(&api, &ws, None, budget(), "get", &json!({}))
             .await
             .unwrap_err();
         assert!(
@@ -569,7 +617,7 @@ mod tests {
     #[tokio::test]
     async fn list_defaults_to_active_only() {
         let (spy, api, ws) = spy();
-        let rows = dispatch(&api, &ws, None, "list", &json!({}))
+        let rows = dispatch(&api, &ws, None, budget(), "list", &json!({}))
             .await
             .expect("list dispatched");
         assert_eq!(*spy.list_include_retired.lock().unwrap(), Some(false));
@@ -579,9 +627,16 @@ mod tests {
     #[tokio::test]
     async fn list_forwards_include_retired() {
         let (spy, api, ws) = spy();
-        dispatch(&api, &ws, None, "list", &json!({ "includeRetired": true }))
-            .await
-            .expect("list dispatched");
+        dispatch(
+            &api,
+            &ws,
+            None,
+            budget(),
+            "list",
+            &json!({ "includeRetired": true }),
+        )
+        .await
+        .expect("list dispatched");
         assert_eq!(*spy.list_include_retired.lock().unwrap(), Some(true));
     }
 }

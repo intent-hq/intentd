@@ -274,6 +274,7 @@ pub use traits::{
     EngineAvailability, GitDiffPage, PublishEvent, ResolvedClient, RetrieveRequest, RetrieveResult,
     RetrievedItem, ReverseClientConnections, ReverseConnectionInfo, ReverseConnectionSnapshot,
     ReverseDispatchError, ReverseLiveClient, ReverseRoute, ReverseTarget, WorkspaceApi,
+    HOOK_VALIDATION_BUDGET_PARAM,
 };
 pub use turn_attachments::{
     is_workspace_api_input, new_attachment_id, AttachmentPolicy, TurnAttachment,

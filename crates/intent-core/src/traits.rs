@@ -46,6 +46,11 @@ pub struct GitDiffPage {
     pub next_token: Option<String>,
 }
 
+/// `hook.schedule` param the `ws.hook.schedule` binding sets to the calling
+/// eval's remaining budget (ms, less a reply reserve): the first run is cut
+/// to it so the call cannot outlive its eval with nothing persisted.
+pub const HOOK_VALIDATION_BUDGET_PARAM: &str = "validationBudgetMs";
+
 /// The single shared service surface (§6.8, "one impl, two front doors"): the
 /// transport JSON-RPC router and the agent→BE MCP callback both dispatch to the
 /// same `WorkspaceApi`, so an agent calling `note.*`/`task.*`/`comment.*`/
@@ -10032,7 +10037,8 @@ pub trait WorkspaceApi: Send + Sync {
     /// `params` carries `{ name, code }` plus exactly one schedule kind —
     /// `delayMs` (fixed cadence), `cron` (recurring UTC expression), or
     /// `runAt` (one-shot RFC3339 fire time); `agent_id` is the owning
-    /// agent (the MCP caller). Returns the persisted hook on success.
+    /// agent (the MCP caller). The binding also sets
+    /// [`HOOK_VALIDATION_BUDGET_PARAM`]. Returns the persisted hook on success.
     fn hook_schedule(
         &self,
         workspace_id: WorkspaceId,

@@ -122,7 +122,19 @@ async fn hook_get_host_part_pages_and_rejects_bad_code_offsets() {
     let get = |args: Value| {
         let api = api.clone();
         let ws = ws.clone();
-        async move { crate::mcp_server::bindings::hook::dispatch(&api, &ws, None, "get", &args).await }
+        async move {
+            crate::mcp_server::bindings::hook::dispatch(
+                &api,
+                &ws,
+                None,
+                crate::mcp_server::bindings::EvalBudget::starting_now(
+                    std::time::Duration::from_secs(30),
+                ),
+                "get",
+                &args,
+            )
+            .await
+        }
     };
     for bad in [json!(2), json!(3), json!(9), json!(-1), json!("1")] {
         let err = get(json!({ "hookId": "h1", "codeOffset": bad }))
