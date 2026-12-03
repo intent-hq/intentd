@@ -63,6 +63,10 @@ pub async fn restore_registries(
     startup_work: &impl Admission,
     orchestration: &impl Admission,
 ) {
+    // A replica restores nothing: the lease holder owns these registries.
+    if services.refuse_owner_start("restore_registries") {
+        return;
+    }
     // Rehydrate persisted event subscriptions (monorepo#937) so `event.subscribe`
     // registrations survive daemon restarts; rows whose subscriber agent is
     // gone are pruned. Best-effort: a failure is logged but never aborts
@@ -134,6 +138,14 @@ pub fn start_background(
     startup_work: &impl Admission,
     orchestration: &impl Admission,
 ) -> Background {
+    // A replica starts no sweep or loop: the lease holder runs them.
+    if services.refuse_owner_start("start_background") {
+        return Background {
+            attachment_retention: intent_core::spawn_daemon(async {}),
+            sweeps: Vec::new(),
+            loops: Vec::new(),
+        };
+    }
     let mut sweeps = Vec::new();
     // Sweep orphaned `*.deleting-*` worktree trash dirs left behind when a
     // prior daemon crashed between the locked detach rename and the unlocked
@@ -308,6 +320,10 @@ pub fn start_store_sweeps(
     startup_work: &impl Admission,
     timing: TenantSweepTiming,
 ) -> Vec<JoinHandle<()>> {
+    // The lease holder runs the tenant's store sweeps, never a replica.
+    if services.refuse_owner_start("start_store_sweeps") {
+        return Vec::new();
+    }
     let retention_store = services.store().clone();
     let settings = services.settings_registry();
     let reap_store = services.store().clone();
@@ -590,6 +606,16 @@ impl TenantRuntime {
         runner: &mut SelfFence,
         sweeps: TenantSweepTiming,
     ) -> Self {
+        // A replica has no tenant runtime: it registers nothing on `runner`.
+        if services.refuse_owner_start("TenantRuntime::start") {
+            return Self {
+                connections: ClientConnections::default(),
+                tasks: Vec::new(),
+                loops: Vec::new(),
+                running: Loops::default(),
+                recovery: Recovery::default(),
+            };
+        }
         let connections = ClientConnections::default();
         let closing = connections.clone();
         runner.on_client_connections(move || async move {

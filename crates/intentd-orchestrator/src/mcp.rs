@@ -12,6 +12,9 @@ use intent_services::Services;
 /// servers as tasks of the tenant's self-fence `runner`. The fence cancels
 /// them, then its MCP step stops every server.
 pub(crate) fn start_tenant_mcp(services: &Services, runner: &mut SelfFence) {
+    if services.refuse_owner_start("start_tenant_mcp") {
+        return;
+    }
     runner.adopt_task(services.mcp_hub().spawn_health_monitor());
     let services = services.clone();
     runner.adopt_task(intent_core::spawn_daemon(async move {

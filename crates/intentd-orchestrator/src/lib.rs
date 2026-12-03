@@ -93,6 +93,42 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// Set to `1` (or `true`) to serve a tenant whose lease another instance
+/// holds as a **replica** (`serve::serve_replica`) instead of waiting for
+/// that lease: the process claims nothing, starts none of the tenant's
+/// owner work and dispatches every router call inside the request-write
+/// scope (which methods it serves at all is the router's replica gate).
+/// Off when unset, empty, `0` or `false`; read once at start. Needs
+/// [`REQUEST_WRITES_ENV`] on ([`replica_from_env`]). A free lease is still
+/// claimed (the first instance to start owns the tenant), and a lease held
+/// under this instance's own id (a restart within its TTL) is waited out
+/// and claimed, never served as a replica. Test deployments only.
+pub const REPLICA_ENV: &str = "INTENTD_ORCHESTRATOR_REPLICA";
+
+/// Whether [`REPLICA_ENV`]'s value turns replica mode on, given whether
+/// request writes are on ([`request_writes_from_env`]).
+///
+/// # Errors
+/// When a set value is not `1`/`true`/`0`/`false`, or when it is on and
+/// request writes are off: a replica must never dispatch outside the
+/// request-write scope.
+pub fn replica_from_env(raw: Option<&str>, request_writes: bool) -> Result<bool, String> {
+    let on = match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(other) => {
+            return Err(format!("{REPLICA_ENV}: {other:?} is not 1/true/0/false"));
+        }
+    };
+    if on && !request_writes {
+        return Err(format!(
+            "{REPLICA_ENV} is on, but {REQUEST_WRITES_ENV} is off: a replica dispatches every \
+             call as a request write, so turn {REQUEST_WRITES_ENV} on too"
+        ));
+    }
+    Ok(on)
+}
+
 /// The default [`CLAIM_WAIT_ENV`]: two lease TTLs (30 s each), so a
 /// restart right after a crash outlasts the dead instance's lease.
 pub const DEFAULT_CLAIM_WAIT: Duration = Duration::from_secs(60);
@@ -308,6 +344,24 @@ mod tests {
         }
         let error = request_writes_from_env(Some("yes")).unwrap_err();
         assert!(error.contains(REQUEST_WRITES_ENV), "{error}");
+    }
+
+    #[test]
+    fn the_replica_switch_is_off_by_default_and_needs_request_writes() {
+        for raw in [None, Some(""), Some(" "), Some("0"), Some("false")] {
+            assert_eq!(replica_from_env(raw, false), Ok(false), "{raw:?}");
+            assert_eq!(replica_from_env(raw, true), Ok(false), "{raw:?}");
+        }
+        for raw in ["1", "true", " 1 "] {
+            assert_eq!(replica_from_env(Some(raw), true), Ok(true), "{raw:?}");
+            let refused = replica_from_env(Some(raw), false).unwrap_err();
+            assert!(
+                refused.contains(REPLICA_ENV) && refused.contains(REQUEST_WRITES_ENV),
+                "{refused}"
+            );
+        }
+        let bad = replica_from_env(Some("yes"), true).unwrap_err();
+        assert!(bad.contains("is not 1/true/0/false"), "{bad}");
     }
 
     #[test]

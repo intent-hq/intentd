@@ -1439,6 +1439,15 @@ impl Services {
         Ok(choose_identity(setting.as_deref(), github, gitlab, current))
     }
 
+    /// How many identity re-keys `on_settings_applied` started in this
+    /// process (each bumps the re-key generation).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn identity_rekeys_started(&self) -> u64 {
+        self.identity_rekey_generation.load(Ordering::SeqCst)
+    }
+
     /// The `identity.provider` write hook: when an applied settings batch
     /// (`[{ path, value, .. }]`, as `settings:changed` carries it) moved the
     /// setting, re-key the primary principal per
@@ -1452,6 +1461,11 @@ impl Services {
             })
         }) {
             intent_sourcecontrol::cache_scope::invalidate_authorization();
+        }
+        // A replica adopts the setting; the lease holder re-keys the
+        // identity (two re-keys would race).
+        if self.is_replica() {
+            return;
         }
         let changed = applied
             .iter()

@@ -146,6 +146,29 @@ impl crate::Store {
         }
     }
 
+    /// The instance that holds this tenant's lease while it is live
+    /// (claimed, not released, not expired by the database clock); `None`
+    /// otherwise. One read of the lease row, without the writer lock and
+    /// claiming nothing: a replica's lease watcher polls it. `SQLite`: `None`
+    /// (one daemon owns the database; there is no lease).
+    ///
+    /// # Errors
+    /// `Error::StoreBusy` when no pool connection comes free;
+    /// `Error::Internal` when the read fails.
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(clippy::unused_async, reason = "SQLite: no lease")
+    )]
+    pub async fn tenant_lease_holder(&self) -> Result<Option<String>> {
+        match &self.backend {
+            #[cfg(feature = "postgres")]
+            crate::Backend::Postgres(store) => {
+                crate::postgres::boxed_call(|| store.live_lease_holder()).await
+            }
+            crate::Backend::Sqlite(_) => Ok(None),
+        }
+    }
+
     /// [`Self::move_tenant_state`] for Postgres tenant `tenant` without
     /// opening (or provisioning) a store: for a tool that stops, retires or
     /// migrates a tenant whichever process holds its lease. In a process

@@ -865,29 +865,20 @@ pub(crate) async fn prepare_message(
     );
     let profile_span = span.clone();
     async move {
-        // Retired workspaces are read-only and plain-folder workspaces have
-        // no git or forge (§5.1): refuse gated writes before any handler runs.
-        let gate = match crate::retired_gate::check(api, method, &params).await {
-            Ok(()) => crate::plain_folder_gate::check(api, method, &params).await,
-            Err(e) => Err(e),
-        };
-        let result = match gate {
-            Ok(()) => match api.home_route(method, &params).await {
-                // An allow-listed method, with the switch on, writes through
-                // the request role (`request_role`). The scoped arm is boxed
-                // off this frame, so it cannot grow the request future.
-                None => match crate::request_role::request_write_scope(method, &params) {
-                    Some(log) => {
-                        crate::stack_frame::boxed_await(|| {
-                            intent_core::request_scope::scope(log, dispatch(api, method, &params))
-                        })
-                        .await
-                    }
-                    None => dispatch(api, method, &params).await,
-                },
-                Some(routed) => routed.map_err(home_call_to_rpc),
-            },
-            Err(e) => Err(domain_to_rpc(e)),
+        // On a replica every step runs inside its request-write scope: the
+        // gates, home routing and dispatch alike (`WorkspaceApi::replica_scope`).
+        // Boxed off this frame, so it cannot grow the request future.
+        let result = match api.replica_scope() {
+            Some(log) => {
+                crate::stack_frame::boxed_await(|| {
+                    intent_core::request_scope::scope(
+                        log,
+                        gated_dispatch(api, method, &params, true),
+                    )
+                })
+                .await
+            }
+            None => gated_dispatch(api, method, &params, false).await,
         };
         let kind = if result.is_ok() {
             intent_core::repository_request::RepositoryReadReplyKind::Result
@@ -1362,6 +1353,43 @@ async fn guarded_note_set_content(
         .await
         .map_err(domain_to_rpc)?;
     to_result_value(&result)
+}
+
+/// The retired and plain-folder gates, home routing, then [`dispatch`]:
+/// inside a request-write scope for an allow-listed method with the switch
+/// on (`request_role`), unless the caller already runs it in one (a
+/// replica's, `scoped`).
+async fn gated_dispatch(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+    scoped: bool,
+) -> Result<Value, RpcErr> {
+    // Retired workspaces are read-only and plain-folder workspaces have
+    // no git or forge (§5.1): refuse gated writes before any handler runs.
+    let gate = match crate::retired_gate::check(api, method, params).await {
+        Ok(()) => crate::plain_folder_gate::check(api, method, params).await,
+        Err(e) => Err(e),
+    };
+    match gate {
+        Ok(()) => match api.home_route(method, params).await {
+            // The scoped arm is boxed off this frame, so it cannot grow the
+            // request future.
+            None => {
+                match crate::request_role::request_write_scope(method, params).filter(|_| !scoped) {
+                    Some(log) => {
+                        crate::stack_frame::boxed_await(|| {
+                            intent_core::request_scope::scope(log, dispatch(api, method, params))
+                        })
+                        .await
+                    }
+                    None => dispatch(api, method, params).await,
+                }
+            }
+            Some(routed) => routed.map_err(home_call_to_rpc),
+        },
+        Err(e) => Err(domain_to_rpc(e)),
+    }
 }
 
 /// Route `method` to its namespace's `*_methods` function (the text before
