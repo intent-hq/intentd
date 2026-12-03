@@ -1447,15 +1447,18 @@ async fn replay_leftover_wal(
             .await?;
         Ok::<_, sqlx::Error>(conn)
     };
-    let mut conn = match with_wal_progress(replay, wal_bytes, started, "replaying the SQLite WAL")
-        .await
-    {
-        Ok(conn) => conn,
-        Err(error) => {
-            tracing::warn!(wal_bytes, %error, "could not replay the leftover SQLite WAL before startup");
-            return None;
-        }
-    };
+    let mut conn =
+        match with_wal_progress(replay, wal_bytes, started, "replaying the SQLite WAL").await {
+            Ok(conn) => conn,
+            Err(error) => {
+                tracing::warn!(
+                    wal_bytes,
+                    %error,
+                    "could not replay the leftover SQLite WAL before startup"
+                );
+                return None;
+            }
+        };
     tracing::info!(
         wal_bytes,
         elapsed_ms = elapsed_ms(started),
@@ -1481,11 +1484,23 @@ async fn replay_leftover_wal(
                     "checkpointed the leftover SQLite WAL"
                 );
             } else {
-                tracing::warn!(wal_bytes, busy, log, checkpointed, elapsed_ms = elapsed_ms(started), "leftover SQLite WAL checkpoint was busy; another connection holds the database");
+                tracing::warn!(
+                    wal_bytes,
+                    busy,
+                    log,
+                    checkpointed,
+                    elapsed_ms = elapsed_ms(started),
+                    "leftover SQLite WAL checkpoint was busy; another connection holds the database"
+                );
             }
         }
         Err(error) => {
-            tracing::warn!(wal_bytes, elapsed_ms = elapsed_ms(started), %error, "could not checkpoint the leftover SQLite WAL before startup")
+            tracing::warn!(
+                wal_bytes,
+                elapsed_ms = elapsed_ms(started),
+                %error,
+                "could not checkpoint the leftover SQLite WAL before startup"
+            );
         }
     }
     Some(conn)
