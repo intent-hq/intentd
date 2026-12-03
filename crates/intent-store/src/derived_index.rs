@@ -1,7 +1,7 @@
 //! Detection and offline repair of derived search indexes
 //! (intent-hq/intent#8592).
 //!
-//! `note_fts` (0141) and `agent_message_fts` (0074) are contentless FTS5
+//! `note_fts` (0141) and `agent_message_fts` (0210) are contentless FTS5
 //! tables maintained by triggers on `note` / `agent_message`. When one is
 //! damaged, every write that fires its trigger fails with `(code: 267)`
 //! (`SQLITE_CORRUPT_VTAB`; "database disk image is malformed" before `SQLite`

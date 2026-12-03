@@ -2,3 +2,4 @@
 # postgres_tenant_schema_lint counts each line as covering its migration.
 0205_agent_session_prompt.sql Postgres stores values over ~2 KB out of line (TOAST), so agent_session.system_prompt never sits in front of the other columns; the SQLite-only overflow-chain fix has nothing to port
 0210_reserve_sender_verified.sql A one-time cleanup of senderVerified markers stored before the daemon reserved the field; the Postgres orchestrator is unreleased and holds no rows from before the reservation
+0210_agent_message_search_id.sql Postgres message search has no agent_message_fts or agent_message_search_ctx tables (no implicit rowid to re-key); the SQLite FTS re-key has nothing to port

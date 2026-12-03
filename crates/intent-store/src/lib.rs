@@ -1103,12 +1103,9 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("activation VACUUM failed: {e}")))?;
         }
-        // The full VACUUM may renumber `agent_message`'s implicit rowids
-        // (TEXT primary key), which key the rowid-mapped `agent_message_fts`
-        // index (0074) — rebuild it so the mapping stays correct.
-        self.rebuild_agent_message_fts().await?;
-        // note_fts (0141) uses note_search_ctx.search_id, an explicit INTEGER
-        // PRIMARY KEY preserved by VACUUM, so it needs no recovery/rebuild.
+        // note_fts (0141) and agent_message_fts (0210) are keyed on explicit
+        // INTEGER PRIMARY KEY search ids, which VACUUM preserves, so neither
+        // needs a rebuild.
         let duration = started.elapsed();
         let pages_after = self.page_count().await?;
         Ok(AutoVacuumActivation::Activated {
