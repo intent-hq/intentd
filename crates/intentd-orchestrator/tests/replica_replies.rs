@@ -264,6 +264,12 @@ async fn a_replica_reply_reads_agent_activity_from_stored_sessions() {
     );
     assert_replica_safe(&replica, &counts);
 
+    // A read the replica serves agrees with its writes.
+    let got = intent_core::WorkspaceApi::get_workspace(&replica.api, ws.clone())
+        .await
+        .expect("read the workspace on the replica");
+    assert_eq!(got.activity, intent_core::WorkspaceActivity::AgentRunning);
+
     set_turn(&owner.store, &ws, &agent, false).await;
     let (reply, counts) = replica_call(
         &replica,
@@ -379,8 +385,8 @@ async fn a_replica_members_add_reads_the_guest_cap_in_its_write() {
         json!({ "workspaceId": ws, "principalId": next }),
     )
     .await;
-    assert!(
-        reply.get("error").is_some(),
+    assert_eq!(
+        reply["error"]["data"]["code"], "guest-limit",
         "the cap of 1 is full: {reply}"
     );
     assert_replica_safe(&replica, &counts);
@@ -452,4 +458,40 @@ async fn a_context_write_after_a_delete_elsewhere_is_not_found() {
         matches!(got, Err(intent_core::Error::NotFound(_))),
         "{got:?}"
     );
+}
+
+/// The cap read in the write parses the stored document as the settings
+/// registry loads it: a legacy key the registry tolerates (here
+/// `[experimental]`) must not fail every member add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cap_read_in_the_write_tolerates_legacy_settings_keys() {
+    let Some(pool) = pool().await else { return };
+    let tenant = tenant("replica-cap-legacy");
+    let owner = owner(&pool, &tenant).await;
+    let document = TenantSettings::new(&owner.store).unwrap();
+    let current = intent_services::SettingsDocumentStore::load(&document)
+        .unwrap()
+        .map_or(0, |stored| stored.revision);
+    let written = intent_services::SettingsDocumentStore::compare_and_set(
+        &document,
+        current,
+        "[sharing]\nmaxGuestsPerWorkspace = 3\n\n[experimental]\nremoteAgents = true\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        written,
+        intent_services::SettingsWrite::Written(_)
+    ));
+    let replica = replica(&pool, &tenant).await;
+    let ws = seed_workspace(&owner.store).await;
+    let guest = seed_principal(&owner.store).await;
+
+    let (reply, counts) = replica_call(
+        &replica,
+        "workspace.members.add",
+        json!({ "workspaceId": ws, "principalId": guest }),
+    )
+    .await;
+    assert_eq!(result(&reply)["added"], true, "{reply}");
+    assert_replica_safe(&replica, &counts);
 }
