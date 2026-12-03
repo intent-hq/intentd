@@ -220,6 +220,8 @@ impl Services {
             // The automatic sweep already ran this scan; it re-runs under
             // the fence below.
             if archived_before.is_none() {
+                self.refuse_remote_caller_purge(&current, caller_agent_id.as_ref())
+                    .await?;
                 self.refuse_standalone_work(&current, false).await?;
             }
             // A workspace inside its delete grace window is on its way out:
@@ -431,6 +433,28 @@ impl Services {
         Ok(RetireAttempt::Retired(Box::new(ws)))
     }
 
+    /// A remote agent of a standalone checkout cannot purge its own
+    /// workspace: its machine pushes into the folder and it cannot be
+    /// stopped mid-call. Refused before anything changes; any other caller
+    /// or checkout passes.
+    async fn refuse_remote_caller_purge(
+        &self,
+        ws: &Workspace,
+        caller: Option<&AgentId>,
+    ) -> Result<()> {
+        let Some(caller) = caller.filter(|_| is_standalone_checkout(ws)) else {
+            return Ok(());
+        };
+        match self.store.get_remote_agent(caller).await? {
+            Some(record) if record.workspace_id == ws.id => Err(Error::InvalidInput(format!(
+                "workspace {} cannot be retired by its own remote agent {caller}: its machine \
+                 pushes into the folder; retire it from the app or another agent",
+                ws.id
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Before a standalone checkout's folder goes: its remote agents' machines
     /// push their work refs into it (it IS the workspace's repository), so
     /// each remote agent gets a final stop and the purge waits a bounded time
@@ -447,21 +471,6 @@ impl Services {
         ws: &Workspace,
         caller: Option<&AgentId>,
     ) -> Result<std::result::Result<Vec<AgentId>, intent_core::RetireRefusal>> {
-        // A remote agent purging its own standalone workspace pushes into
-        // the folder itself and cannot be stopped mid-call: refused before
-        // any other agent is stopped.
-        if let Some(caller) = caller {
-            if let Some(record) = self.store.get_remote_agent(caller).await? {
-                if record.workspace_id == ws.id {
-                    return Err(Error::InvalidInput(format!(
-                        "workspace {} cannot be retired by its own remote agent {caller}: \
-                         its machine pushes into the folder; retire it from the app or \
-                         another agent",
-                        ws.id
-                    )));
-                }
-            }
-        }
         let agents: Vec<AgentId> = self
             .store
             .list_agent_session_summaries(&ws.id)

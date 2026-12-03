@@ -2378,6 +2378,33 @@ async fn purge_keeps_the_folder_when_a_drained_agents_push_holds_unpushed_work()
     assert!(!f.store.get_workspace(&s.ws.id).await.unwrap().is_retired());
 }
 
+/// A remote agent cannot purge its own standalone workspace: its machine
+/// pushes into the folder and it cannot be stopped mid-call. The refusal
+/// comes before anything changes: an Active workspace stays Active and no
+/// agent is drained.
+#[intent_test_macros::daemon_test]
+async fn a_remote_agent_cannot_purge_its_own_standalone_workspace() {
+    let f = fixture().await;
+    let remote = std::sync::Arc::new(DrainingRemote::default());
+    let (s, agent, svc) =
+        standalone_with_remote_agent(&f, "ws-direct-remote-caller", remote.clone()).await;
+    assert!(f
+        .store
+        .unarchive_workspace_if_archived(&s.ws.id, &crate::now_iso())
+        .await
+        .unwrap());
+
+    let err = svc
+        .retire_workspace(s.ws.id.clone(), Some(agent))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    let row = f.store.get_workspace(&s.ws.id).await.unwrap();
+    assert!(!row.archived && !row.is_retired(), "still Active");
+    assert!(remote.drained.lock().unwrap().is_empty(), "nothing drained");
+    assert!(s.folder.join("README.md").is_file(), "folder kept");
+}
+
 /// A machine that has not confirmed the final stop (offline) may still push
 /// into the folder: a manual retire is refused naming the machine, and the
 /// automatic purge skips the workspace under its own count.

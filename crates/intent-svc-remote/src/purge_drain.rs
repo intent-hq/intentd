@@ -113,10 +113,12 @@ pub(crate) async fn drain(
 
     let connect_budget = feature.tuning().remove_timeout;
     let mut pending = tokio::task::JoinSet::new();
+    let mut task_machines: HashMap<tokio::task::Id, String> = HashMap::new();
     for (machine_id, (node, agents)) in &waits {
         let (machine_id, node, agents) = (machine_id.clone(), node.clone(), agents.clone());
+        let task_machine = machine_id.clone();
         // caller-binding: allow — waits on one machine's stop acks; touches no capability gate
-        pending.spawn(async move {
+        let task = pending.spawn(async move {
             let started = tokio::time::Instant::now();
             let connected = matches!(
                 tokio::time::timeout_at(started + connect_budget, node.connect()).await,
@@ -131,14 +133,27 @@ pub(crate) async fn drain(
             };
             (machine_id, unconfirmed)
         });
+        task_machines.insert(task.id(), task_machine);
     }
     // Unacknowledged stops hold the purge even without a durable record: a
     // final stop whose record could not be written is queued in memory only.
     let mut unconfirmed: Vec<(AgentId, String)> = Vec::new();
-    while let Some(joined) = pending.join_next().await {
-        if let Ok((machine_id, agents)) = joined {
-            unconfirmed.extend(agents.into_iter().map(|a| (a, machine_id.clone())));
-        }
+    while let Some(joined) = pending.join_next_with_id().await {
+        let (machine_id, agents) = match joined {
+            Ok((_, done)) => done,
+            // A wait that failed confirmed nothing: all its agents hold.
+            Err(error) => {
+                let Some(machine_id) = task_machines.get(&error.id()) else {
+                    continue;
+                };
+                let agents = waits
+                    .get(machine_id)
+                    .map(|(_, a)| a.clone())
+                    .unwrap_or_default();
+                (machine_id.clone(), agents)
+            }
+        };
+        unconfirmed.extend(agents.into_iter().map(|a| (a, machine_id.clone())));
     }
 
     let mut holds = Vec::new();
