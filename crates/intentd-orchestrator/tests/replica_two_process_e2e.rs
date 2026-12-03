@@ -1,0 +1,1510 @@
+//! Replica mode (stage D) end to end, with real orchestrator binaries on one
+//! Postgres tenant: `orch-a` holds the lease, `orch-b` serves the same
+//! tenant as a replica (`INTENTD_ORCHESTRATOR_REPLICA=1`).
+//!
+//! 1. A client of B runs one call of every request-safe family; each row is
+//!    read back through A, and B's events reach the shared log in the order
+//!    B emitted them.
+//! 2. A and B write one note 20 times each, concurrently (content and
+//!    metadata): no update is lost and neither client sees an error.
+//! 3. B refuses owner-only methods with `owner-required` naming `orch-a`,
+//!    and a refused call opens no store write.
+//! 4. B holds no lease row, runs no owner work, and its live tasks settle
+//!    back after a burst of calls.
+//! 5. A crashes (SIGKILL; its lease is lapsed by hand, standing in for the
+//!    TTL): B claims the tenant and serves it as its owner, and a third
+//!    replica `orch-c` names B. A process with the switch off does not
+//!    become a replica. A clean stop of B (the owner) closes the tenant, and
+//!    C exits.
+//!
+//! Events are request-reply only (stage D decision): each process's
+//! clients see that process's events, and every event reaches the shared
+//! log. The test checks the final rows, the events each writer emitted and
+//! their order within each process, not which event is last in the log.
+//!
+//! Writes a JSON report (steps, timings, counts) to
+//! `$INTENTD_REPLICA_E2E_REPORT`, or `replica_two_process_e2e.json` in
+//! Cargo's test tmpdir.
+//!
+//! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (the
+//! `store-postgres` CI job sets both); skipped without the URL unless
+//! `INTENT_STORE_REQUIRE_PG=1`.
+#![cfg(all(feature = "postgres", unix))]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use intent_core::{AgentId, Principal, PrincipalId, WorkspaceId, WorkspaceInvite, WorkspaceRole};
+use intent_services::test_support::fixtures;
+use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId};
+use intent_store::{OrchestratorOnly, Store};
+use intentd_orchestrator::serve::REPLICA_TOTALS_TARGET;
+use intentd_orchestrator::{CLAIM_WAIT_ENV, DEFAULT_TENANT, REPLICA_ENV, REQUEST_WRITES_ENV};
+use intentd_test_support::GuardedChild;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::UnixStream;
+
+/// One step's budget.
+fn wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(30))
+}
+
+#[track_caller]
+fn url() -> Option<String> {
+    let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
+        assert!(
+            std::env::var("INTENT_STORE_REQUIRE_PG").as_deref() != Ok("1"),
+            "INTENT_STORE_REQUIRE_PG=1 but INTENT_STORE_TEST_PG_URL is unset"
+        );
+        eprintln!("skipping: INTENT_STORE_TEST_PG_URL is unset");
+        return None;
+    };
+    Some(url)
+}
+
+// ---------------------------------------------------------------------------
+// A database of its own: the binary listens for the `default` tenant only.
+
+const DB_PREFIX: &str = "replica_e2e_";
+
+fn with_database(url: &str, name: &str) -> String {
+    let (head, query) = url
+        .split_once('?')
+        .map_or((url, None), |(h, q)| (h, Some(q)));
+    let base = head.rsplit_once('/').map_or(head, |(b, _)| b);
+    match query {
+        Some(q) => format!("{base}/{name}?{q}"),
+        None => format!("{base}/{name}"),
+    }
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+}
+
+async fn drop_database(server: &PgPool, name: &str) {
+    // The name is this test's own `DB_PREFIX<secs>_<uuid>`.
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+    )))
+    .execute(server)
+    .await;
+}
+
+/// A fresh database (dropping this test's leftovers older than an hour);
+/// its name and URL.
+async fn fresh_database(base: &str, run: &str) -> (String, String) {
+    let now = unix_secs();
+    let name = format!("{DB_PREFIX}{now}_{run}");
+    let server = postgres::connect(base, 1).await.expect("connect to server");
+    let leftovers: Vec<String> =
+        sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE $1")
+            .bind(format!("{DB_PREFIX}%"))
+            .fetch_all(&server)
+            .await
+            .expect("list leftover test databases");
+    for stale in leftovers {
+        let created = stale
+            .strip_prefix(DB_PREFIX)
+            .and_then(|rest| rest.split_once('_'))
+            .and_then(|(secs, _)| secs.parse::<u64>().ok());
+        if created.is_some_and(|secs| secs + 3600 < now) {
+            drop_database(&server, &stale).await;
+        }
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&server)
+        .await
+        .expect("create the test database");
+    server.close().await;
+    (name.clone(), with_database(base, &name))
+}
+
+// ---------------------------------------------------------------------------
+// The processes.
+
+/// One orchestrator binary: its instance id, socket, log and child.
+struct Orch {
+    instance: String,
+    socket: PathBuf,
+    log: PathBuf,
+    child: GuardedChild,
+}
+
+impl Orch {
+    fn start(url: &str, dir: &Path, instance: &str, extra: &[(&str, &str)]) -> Self {
+        let data = dir.join(instance);
+        std::fs::create_dir_all(&data).unwrap();
+        let socket = data.join("orchestrator.sock");
+        let log = dir.join(format!("{instance}.log"));
+        let out = std::fs::File::create(&log).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_intentd-orchestrator"));
+        command
+            .env("INTENTD_POSTGRES_URL", url)
+            .env_remove("INTENTD_POSTGRES_TENANTS")
+            .env("INTENTD_ORCHESTRATOR_INSTANCE", instance)
+            .env("INTENTD_ORCHESTRATOR_SOCKET", &socket)
+            .env("INTENTD_ORCHESTRATOR_WS_PORT", "0")
+            .env("INTENTD_DATA_DIR", &data)
+            .env("RUST_LOG", format!("info,{REPLICA_TOTALS_TARGET}=trace"))
+            .env("NO_COLOR", "1")
+            .env(
+                "INTENTD_SECRETS_KEY",
+                "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=",
+            )
+            .env("INTENTD_SECRETS_KEY_ID", "test")
+            .env_remove(REPLICA_ENV)
+            .env(REQUEST_WRITES_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out);
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        let child = GuardedChild::spawn(&mut command).expect("start the orchestrator");
+        Self {
+            instance: instance.to_owned(),
+            socket,
+            log,
+            child,
+        }
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Wait until the log has `line`; the log.
+    async fn logged(&self, line: &str) -> String {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let text = self.text();
+                if text.contains(line) {
+                    return text;
+                }
+                // timing-guard: poll interval while waiting for a log line
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} never logged {line:?}:\n{}", self.instance, self.text()))
+    }
+
+    #[track_caller]
+    fn signal(&self, signal: &str) {
+        let status = Command::new("kill")
+            .args([signal, &self.child.id().to_string()])
+            .status()
+            .expect("send a signal");
+        assert!(status.success());
+    }
+
+    async fn exit_code(&mut self) -> Option<i32> {
+        let child = &mut self.child;
+        tokio::time::timeout(wait(), async {
+            loop {
+                if let Some(status) = child.try_wait().expect("poll the orchestrator") {
+                    return status.code();
+                }
+                // timing-guard: poll interval while waiting for the process to exit
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} did not exit", self.instance))
+    }
+
+    /// The replica totals lines logged so far (`REPLICA_TOTALS_TARGET`).
+    fn totals(&self) -> Vec<Totals> {
+        self.text()
+            .lines()
+            .filter(|line| line.contains("replica totals"))
+            .map(Totals::parse)
+            .collect()
+    }
+
+    /// The first totals line logged after the `seen` lines already read.
+    async fn next_totals(&self, seen: usize) -> Totals {
+        tokio::time::timeout(wait(), async {
+            loop {
+                if let Some(next) = self.totals().into_iter().nth(seen) {
+                    return next;
+                }
+                // timing-guard: poll interval while waiting for the watcher's next poll
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} logged no totals:\n{}", self.instance, self.text()))
+    }
+
+    /// Totals read strictly after now: everything done before this call is
+    /// in them.
+    async fn totals_after_now(&self) -> Totals {
+        let seen = self.totals().len();
+        // The line being written now may predate the calls: skip it.
+        let _ = self.next_totals(seen).await;
+        self.next_totals(seen + 1).await
+    }
+}
+
+/// A replica's totals, as its lease watcher logged them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Totals {
+    dispatches: u64,
+    writes_opened: u64,
+    owner_writes: u64,
+    owner_local: u64,
+    refused_starts: u64,
+    alive_tasks: u64,
+}
+
+impl Totals {
+    fn json(self) -> Value {
+        json!({
+            "dispatches": self.dispatches,
+            "writesOpened": self.writes_opened,
+            "ownerWrites": self.owner_writes,
+            "ownerLocal": self.owner_local,
+            "refusedStarts": self.refused_starts,
+            "aliveTasks": self.alive_tasks,
+        })
+    }
+
+    fn parse(line: &str) -> Self {
+        let field = |name: &str| -> u64 {
+            let key = format!("{name}=");
+            let at = line
+                .find(&key)
+                .unwrap_or_else(|| panic!("no {name} in {line}"));
+            line[at + key.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap_or_else(|_| panic!("{name} in {line}"))
+        };
+        Self {
+            dispatches: field("dispatches"),
+            writes_opened: field("writes_opened"),
+            owner_writes: field("owner_writes"),
+            owner_local: field("owner_local"),
+            refused_starts: field("refused_starts"),
+            alive_tasks: field("alive_tasks"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A local-socket client that keeps the events it reads.
+
+struct Client {
+    name: String,
+    stream: BufReader<UnixStream>,
+    next_id: i64,
+    events: Vec<Value>,
+    /// Every event read, in arrival order (this process's emission order).
+    all: Vec<Value>,
+}
+
+impl Client {
+    async fn connect(name: &str, path: &Path) -> Self {
+        let stream = tokio::time::timeout(wait(), async {
+            loop {
+                if let Ok(stream) = UnixStream::connect(path).await {
+                    return stream;
+                }
+                // timing-guard: poll interval while the orchestrator binds its socket
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: nothing listens on {}", path.display()));
+        let mut client = Self {
+            name: name.to_owned(),
+            stream: BufReader::new(stream),
+            next_id: 0,
+            events: Vec::new(),
+            all: Vec::new(),
+        };
+        client
+            .ok(
+                "client.hello",
+                json!({ "clientId": format!("e2e-{name}-{}", uuid::Uuid::new_v4().simple()) }),
+            )
+            .await;
+        client
+    }
+
+    fn keep(&mut self, frame: &Value) {
+        let event = frame["params"]["event"].clone();
+        self.all.push(event.clone());
+        self.events.push(event);
+    }
+
+    async fn read_frame(&mut self, what: &str) -> Value {
+        let mut line = String::new();
+        let read = tokio::time::timeout(wait(), self.stream.read_line(&mut line))
+            .await
+            .unwrap_or_else(|_| panic!("{}: {what} timed out", self.name))
+            .unwrap();
+        assert_ne!(read, 0, "{}: {what}: the connection ended", self.name);
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Call `method`; the whole response. Events read meanwhile are kept.
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut frame =
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+        frame.push('\n');
+        self.stream
+            .get_mut()
+            .write_all(frame.as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let value = self.read_frame(method).await;
+            if value["id"] == json!(id) {
+                return value;
+            }
+            if value["method"] == "events.event" {
+                self.keep(&value);
+            }
+        }
+    }
+
+    /// Call `method`, failing on an error; the result.
+    async fn ok(&mut self, method: &str, params: Value) -> Value {
+        let reply = self.call(method, params).await;
+        assert!(
+            reply.get("error").is_none(),
+            "{}: {method}: {reply}",
+            self.name
+        );
+        reply["result"].clone()
+    }
+
+    /// Read until an event of type `event_type` arrived (or had); it is
+    /// taken off the buffer.
+    async fn saw(&mut self, event_type: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + wait();
+        loop {
+            if let Some(at) = self.events.iter().position(|e| e["type"] == event_type) {
+                return self.events.remove(at);
+            }
+            let value = tokio::time::timeout_at(deadline, self.read_frame(event_type))
+                .await
+                .unwrap_or_else(|_| panic!("{}: no {event_type} event", self.name));
+            if value["method"] == "events.event" {
+                self.keep(&value);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The report.
+
+#[derive(Default)]
+struct Report {
+    started: Option<Instant>,
+    steps: Vec<Value>,
+    last: Option<Instant>,
+    /// B's replica lines, read before B stops.
+    b_log_excerpt: Option<Vec<String>>,
+}
+
+impl Report {
+    fn begin(&mut self) {
+        let now = Instant::now();
+        self.started = Some(now);
+        self.last = Some(now);
+    }
+
+    fn step(&mut self, name: &str, details: Value) {
+        let now = Instant::now();
+        let ms = |since: Option<Instant>| since.map_or(0, |at| now.duration_since(at).as_millis());
+        eprintln!("step {name}: {} ms", ms(self.last));
+        let mut step = json!({ "step": name, "ms": ms(self.last), "atMs": ms(self.started) });
+        step["details"] = details;
+        self.steps.push(step);
+        self.last = Some(now);
+    }
+
+    fn write(&self, extra: Value) -> PathBuf {
+        let path = std::env::var_os("INTENTD_REPLICA_E2E_REPORT").map_or_else(
+            || Path::new(env!("CARGO_TARGET_TMPDIR")).join("replica_two_process_e2e.json"),
+            PathBuf::from,
+        );
+        let total = self
+            .started
+            .map_or(0, |at| Instant::now().duration_since(at).as_millis());
+        let mut report = json!({
+            "test": "replica_two_process_e2e",
+            "totalMs": total,
+            "steps": self.steps,
+        });
+        report["summary"] = extra;
+        std::fs::write(&path, serde_json::to_string_pretty(&report).unwrap())
+            .expect("write the report");
+        eprintln!("report: {}", path.display());
+        path
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures, seeded through the store before A starts (the owner-only
+// fixtures: an agent with unseen messages, principals, invites).
+
+struct Seeded {
+    ws: WorkspaceId,
+    agent: AgentId,
+    last_message: String,
+    guest: PrincipalId,
+    collaborator: PrincipalId,
+    invite: String,
+    host_invite: String,
+}
+
+async fn seed_principal(store: &Store, login: &str) -> PrincipalId {
+    let principal = Principal {
+        id: PrincipalId::new(),
+        identity: None,
+        github_user_id: None,
+        login: Some(login.into()),
+        display_name: Some(login.into()),
+        avatar_url: None,
+        is_primary: false,
+        created_at: intent_core::now_iso(),
+        updated_at: intent_core::now_iso(),
+    };
+    store
+        .upsert_principal(&principal)
+        .await
+        .expect("seed the principal");
+    store
+        .insert_principal_credential(&principal.id, &uuid::Uuid::new_v4().simple().to_string())
+        .await
+        .expect("seed a credential");
+    principal.id
+}
+
+async fn seed(store: &Store) -> Seeded {
+    let ws = WorkspaceId::new();
+    store
+        .insert_workspace(&fixtures::workspace(&ws))
+        .await
+        .expect("seed the workspace");
+    let agent = AgentId::from(format!("agent-{}", uuid::Uuid::new_v4().simple()).as_str());
+    store
+        .insert_agent_session(&fixtures::session(&agent, &ws))
+        .await
+        .expect("seed the agent");
+    for role in ["user", "assistant"] {
+        store
+            .append_agent_message(&agent, role, &json!("hi"), &intent_core::now_iso())
+            .await
+            .expect("seed a message");
+    }
+    let last_message = store
+        .get_agent_messages(&agent, Some(1))
+        .await
+        .expect("read the messages")
+        .pop()
+        .expect("the last message")
+        .id;
+    let guest = seed_principal(store, "guest").await;
+    let collaborator = seed_principal(store, "collaborator").await;
+    store
+        .add_workspace_member(&ws, &collaborator, WorkspaceRole::Collaborator)
+        .await
+        .expect("seat the collaborator");
+    let primary = store.get_primary_principal().await.expect("primary").id;
+    let invite = WorkspaceInvite {
+        id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: ws.clone(),
+        secret_hash: uuid::Uuid::new_v4().simple().to_string(),
+        secret: None,
+        created_by_principal_id: primary.clone(),
+        pin_identity: None,
+        pin_github_user_id: None,
+        pin_login: None,
+        created_at: intent_core::now_iso(),
+        expires_at: "2999-01-01T00:00:00.000Z".into(),
+        redeemed_at: None,
+        redeemed_by_principal_id: None,
+        revoked_at: None,
+        redemption_count: 0,
+    };
+    store
+        .insert_workspace_invite(&invite)
+        .await
+        .expect("seed the invite");
+    let host_invite = intent_core::HostInvite::new(
+        uuid::Uuid::new_v4().to_string(),
+        primary,
+        intent_core::PrincipalIdentity::github(
+            i64::try_from(uuid::Uuid::new_v4().as_u128() % 1_000_000_000).unwrap(),
+        ),
+        "invitee".into(),
+        uuid::Uuid::new_v4().simple().to_string(),
+        None,
+    )
+    .expect("a host invite");
+    store
+        .insert_host_invite(&host_invite)
+        .await
+        .expect("seed the host invite");
+    Seeded {
+        ws,
+        agent,
+        last_message,
+        guest,
+        collaborator,
+        invite: invite.id,
+        host_invite: host_invite.id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Database reads.
+
+async fn leases_held_by(pool: &PgPool, holder: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM lease WHERE tenant_id = $1 AND holder = $2")
+        .bind(DEFAULT_TENANT)
+        .bind(holder)
+        .fetch_one(pool)
+        .await
+        .expect("count the lease rows")
+}
+
+async fn tenant_holder(pool: &PgPool) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(holder, '') FROM lease \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(DEFAULT_TENANT)
+    .fetch_optional(pool)
+    .await
+    .expect("read the tenant lease")
+}
+
+async fn lease_rows(pool: &PgPool) -> Value {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT scope, lease_key, holder FROM lease WHERE tenant_id = $1 ORDER BY scope, lease_key",
+    )
+    .bind(DEFAULT_TENANT)
+    .fetch_all(pool)
+    .await
+    .expect("read the lease rows");
+    json!(rows
+        .into_iter()
+        .map(|(scope, key, holder)| json!({ "scope": scope, "key": key, "holder": holder }))
+        .collect::<Vec<_>>())
+}
+
+/// What a refused call could have written: each table's row count, and a
+/// digest of the rows the refused calls target (`ws`'s row, the settings,
+/// app storage and drafts), so an update fails the comparison as an insert
+/// does. Owner background work could touch other rows, so they get counts
+/// only.
+const REFUSAL_COUNTED: &[&str] = &["event", "agent_session", "agent_message", "note"];
+const REFUSAL_DIGESTED: &[&str] = &["intent_app_storage", "draft", "settings", "tenant_config"];
+
+async fn row_fingerprints(pool: &PgPool, ws: &WorkspaceId) -> BTreeMap<String, Value> {
+    let mut prints = BTreeMap::new();
+    for table in REFUSAL_COUNTED {
+        let sql = format!("SELECT count(*) FROM {table} WHERE tenant_id = $1");
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(DEFAULT_TENANT)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|e| panic!("count {table}: {e}"));
+        prints.insert((*table).to_owned(), json!(count));
+    }
+    for table in REFUSAL_DIGESTED {
+        let sql = format!(
+            "SELECT count(*), md5(string_agg(t::text, ',' ORDER BY t::text)) \
+             FROM {table} t WHERE tenant_id = $1"
+        );
+        let (count, digest): (i64, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(DEFAULT_TENANT)
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|e| panic!("digest {table}: {e}"));
+        prints.insert((*table).to_owned(), json!([count, digest]));
+    }
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT md5(t::text) FROM workspace t WHERE tenant_id = $1 AND id = $2")
+            .bind(DEFAULT_TENANT)
+            .bind(ws.as_str())
+            .fetch_optional(pool)
+            .await
+            .expect("digest the workspace row");
+    prints.insert("workspace row".to_owned(), json!(row));
+    prints
+}
+
+/// The `row_seq` of each event id that has a row.
+async fn row_seqs(pool: &PgPool, ids: &[String]) -> BTreeMap<String, i64> {
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT id, row_seq FROM event WHERE tenant_id = $1 AND id = ANY($2)")
+            .bind(DEFAULT_TENANT)
+            .bind(ids)
+            .fetch_all(pool)
+            .await
+            .expect("read the event rows");
+    rows.into_iter().collect()
+}
+
+/// Wait until every event in `required` has a row (the event writer
+/// appends after the reply). Then the rows of every event `who` streamed
+/// (`streamed`, in arrival order; transient events have none) are in the
+/// log in that order: one process appends in the order it emits. The
+/// `row_seq`s of `required`.
+async fn durable_in_order(
+    pool: &PgPool,
+    who: &str,
+    required: &[String],
+    streamed: &[Value],
+) -> (Vec<i64>, usize) {
+    tokio::time::timeout(wait(), async {
+        loop {
+            if row_seqs(pool, required).await.len() == required.len() {
+                return;
+            }
+            // timing-guard: poll interval while the event writer appends
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{who}: not every event reached the log"));
+    let ids: Vec<String> = streamed.iter().map(event_id).collect();
+    let seqs = row_seqs(pool, &ids).await;
+    let ordered: Vec<(&str, i64)> = streamed
+        .iter()
+        .zip(&ids)
+        .filter_map(|(event, id)| {
+            seqs.get(id)
+                .map(|seq| (event["type"].as_str().unwrap_or("?"), *seq))
+        })
+        .collect();
+    assert!(
+        ordered.windows(2).all(|pair| pair[0].1 < pair[1].1),
+        "{who}: its events are in the log in the order it emitted them: {ordered:?}"
+    );
+    (required.iter().map(|id| seqs[id]).collect(), ordered.len())
+}
+
+#[track_caller]
+fn assert_owner_required(reply: &Value, method: &str, holder: Option<&str>) {
+    assert_eq!(reply["error"]["code"], -32003, "{method}: {reply}");
+    assert_eq!(
+        reply["error"]["data"],
+        json!({ "code": "owner-required", "method": method, "leaseHolder": holder, "retryable": true }),
+        "{method}: {reply}"
+    );
+}
+
+#[track_caller]
+fn event_id(event: &Value) -> String {
+    event["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an event id: {event}"))
+        .to_owned()
+}
+
+/// Lines of `text` that start owner work, or serve the tenant as its owner.
+fn owner_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            line.contains("agent manager ready")
+                || line.contains("interrupted-agent resume decision")
+                || line.contains("re-armed stored delete deadlines")
+                || (line.contains("serving the tenant") && !line.contains("as a replica"))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+
+/// What every step shares: the database, a store handle for seeding and
+/// reads no RPC exposes, the processes' scratch folder and the report.
+struct Scenario {
+    url: String,
+    pool: PgPool,
+    store: Store,
+    dir: tempfile::TempDir,
+    seeded: Seeded,
+    report: Report,
+}
+
+impl Scenario {
+    fn ws(&self) -> &WorkspaceId {
+        &self.seeded.ws
+    }
+
+    fn start(&self, instance: &str, extra: &[(&str, &str)]) -> Orch {
+        Orch::start(&self.url, self.dir.path(), instance, extra)
+    }
+}
+
+const SUBSCRIBED: &[&str] = &[
+    "workspace:*",
+    "note:*",
+    "task:*",
+    "comment:*",
+    "discussion:*",
+    "agent:*",
+    "host:*",
+];
+
+/// Writes per process in the concurrent step.
+const WRITES: usize = 20;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_orchestrators_serve_one_tenant_as_owner_and_replica() {
+    let Some(base) = url() else { return };
+    let mut report = Report::default();
+    report.begin();
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let (database, url) = fresh_database(&base, &run).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let store = Store::open_postgres_as_process(
+        pool.clone(),
+        TenantId::new(DEFAULT_TENANT).unwrap(),
+        PostgresOptions::default(),
+        "seed",
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open the tenant");
+    let seeded = seed(&store).await;
+    report.step("seed", json!({ "database": database }));
+    let mut s = Scenario {
+        url,
+        pool,
+        store,
+        dir: {
+            let dir = tempfile::tempdir().unwrap();
+            intentd_test_support::record_test_tempdir(dir.path());
+            dir
+        },
+        seeded,
+        report,
+    };
+
+    let (mut a, b, mut on_a, mut on_b) = start_owner_and_replica(&mut s).await;
+    let _logs = LogOnPanic(vec![a.log.clone(), b.log.clone()]);
+    let (families, note) = request_safe_families_on_the_replica(&mut s, &mut on_a, &mut on_b).await;
+    let (on_a, mut on_b) = concurrent_writes_to_one_note(&mut s, on_a, on_b).await;
+    let refused = refusals_open_no_write(&mut s, &b, &mut on_b).await;
+    the_replica_runs_no_owner_work(&mut s, &b, &mut on_b, &note).await;
+    drop(on_a);
+    drop(on_b);
+    let mut c = the_replica_takes_over_a_crashed_owner(&mut s, &mut a, &b, &note).await;
+    let _logs = LogOnPanic(vec![b.log.clone(), c.log.clone()]);
+    the_switch_off_does_not_replicate(&mut s).await;
+    a_clean_owner_stop_stops_the_replicas(&mut s, b, &mut c).await;
+
+    let excerpt = s.report.b_log_excerpt.take();
+    let path = s.report.write(json!({
+        "families": families,
+        "refused": refused,
+        "concurrentWrites": 2 * WRITES,
+        "bLogExcerpt": excerpt,
+    }));
+    assert!(path.exists());
+
+    let Scenario { pool, store, .. } = s;
+    drop(store);
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+}
+
+/// Step 1: A claims the tenant; B, started with the switch on, serves it as a
+/// replica naming A. A client of each subscribes to the workspace.
+async fn start_owner_and_replica(s: &mut Scenario) -> (Orch, Orch, Client, Client) {
+    let a = s.start("orch-a", &[]);
+    a.logged("serving the tenant").await;
+    let mut on_a = Client::connect("client-a", &a.socket).await;
+    let b = s.start("orch-b", &[(REPLICA_ENV, "1"), (CLAIM_WAIT_ENV, "0")]);
+    let text = b.logged("serving the tenant as a replica").await;
+    assert!(text.contains("orch-a"), "B names the lease holder: {text}");
+    let mut on_b = Client::connect("client-b", &b.socket).await;
+    for client in [&mut on_a, &mut on_b] {
+        client
+            .ok(
+                "events.subscribe",
+                json!({ "workspaceId": s.ws(), "eventTypes": SUBSCRIBED }),
+            )
+            .await;
+    }
+    assert_eq!(tenant_holder(&s.pool).await.as_deref(), Some("orch-a"));
+    let leases = lease_rows(&s.pool).await;
+    s.report.step(
+        "start",
+        json!({ "owner": "orch-a", "replica": "orch-b", "leases": leases }),
+    );
+    (a, b, on_a, on_b)
+}
+
+/// Step 2: One call of every request-safe family on B, each read back on A;
+/// B's events reach the shared log in the order B emitted them. The
+/// families run and the note B created.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one call and one read-back per family"
+)]
+async fn request_safe_families_on_the_replica(
+    s: &mut Scenario,
+    on_a: &mut Client,
+    on_b: &mut Client,
+) -> (Vec<&'static str>, String) {
+    let ws = s.ws().clone();
+    let seeded = &s.seeded;
+    // A discussion needs the owner (discussion.send is owner-only).
+    let sent = on_a
+        .ok(
+            "discussion.send",
+            json!({
+                "workspaceId": ws,
+                "messageId": format!("msg-{}", uuid::Uuid::new_v4().simple()),
+                "body": "hello",
+                "createConversation": true,
+            }),
+        )
+        .await;
+    let conversation = sent["conversation"]["id"].as_str().unwrap().to_owned();
+    let message = sent["message"]["id"].as_str().unwrap().to_owned();
+    on_b.events.clear();
+    on_b.all.clear();
+
+    let mut b_events: Vec<Value> = Vec::new();
+    let mut families = Vec::new();
+    // Call `method` on B, then wait for each of the events it announces.
+    macro_rules! on_b {
+        ($method:expr, $params:expr, [$($event:expr),*]) => {{
+            // An earlier call's extra event must not stand for this one's.
+            on_b.events.clear();
+            let result = on_b.ok($method, $params).await;
+            $( b_events.push(on_b.saw($event).await); )*
+            families.push($method);
+            result
+        }};
+    }
+    on_b!(
+        "workspace.update",
+        json!({ "workspaceId": ws, "title": "Renamed on B" }),
+        ["workspace:updated"]
+    );
+    let created = on_b!(
+        "note.create",
+        json!({ "workspaceId": ws, "title": "From B", "content": "alpha\nanchor text" }),
+        ["note:created"]
+    );
+    let note = created["note"]["id"].as_str().unwrap().to_owned();
+    on_b!(
+        "note.add",
+        json!({ "workspaceId": ws, "noteId": note, "content": "added on B" }),
+        ["note:updated"]
+    );
+    on_b!(
+        "primitive.addCli",
+        json!({ "workspaceId": ws, "noteId": note, "command": "echo b", "description": "cli" }),
+        ["note:updated"]
+    );
+    on_b!(
+        "task.markAsTask",
+        json!({ "workspaceId": ws, "noteId": note, "status": "not_started" }),
+        ["note:updated"]
+    );
+    on_b!(
+        "task.updateNoteStatus",
+        json!({ "workspaceId": ws, "noteId": note, "status": "in_progress" }),
+        ["task:status-changed"]
+    );
+    let comment = on_b!(
+        "comment.add",
+        json!({
+            "workspaceId": ws, "noteId": note, "searchContext": "anchor text",
+            "commentTarget": "anchor", "comment": "from B",
+        }),
+        ["comment:added"]
+    );
+    let comment = comment["commentId"].as_str().unwrap().to_owned();
+    on_b!(
+        "workspace.updateContext",
+        json!({ "workspaceId": ws, "items": [{ "id": "ctx-b", "kind": "note", "label": "B" }] }),
+        ["workspace:context-changed"]
+    );
+    on_b!(
+        "workspace.members.add",
+        json!({ "workspaceId": ws, "principalId": seeded.guest }),
+        ["workspace:updated"]
+    );
+    on_b!(
+        "workspace.members.setRole",
+        json!({ "workspaceId": ws, "principalId": seeded.collaborator, "role": "manager" }),
+        ["workspace:updated"]
+    );
+    on_b!(
+        "workspace.invite.revoke",
+        json!({ "workspaceId": ws, "inviteId": seeded.invite }),
+        ["workspace:updated"]
+    );
+    on_b!(
+        "discussion.rename",
+        json!({ "workspaceId": ws, "conversationId": conversation, "name": "Renamed on B" }),
+        []
+    );
+    on_b!(
+        "discussion.react",
+        json!({
+            "workspaceId": ws, "conversationId": conversation, "messageId": message,
+            "reaction": "👍", "active": true,
+        }),
+        []
+    );
+    on_b!(
+        "host.invite.revoke",
+        json!({ "inviteId": seeded.host_invite }),
+        []
+    );
+    on_b!(
+        "agent.markSeen",
+        json!({ "workspaceId": ws, "agentId": seeded.agent, "messageId": seeded.last_message }),
+        ["agent:updated"]
+    );
+    // After agent.markSeen: marking the workspace seen also moves every
+    // agent's marker, which would leave agent.markSeen nothing to do.
+    on_b!("workspace.markSeen", json!({ "workspaceId": ws }), []);
+    on_b!(
+        "drafts.set",
+        json!({ "workspaceId": ws, "agentId": seeded.agent, "text": "draft on B" }),
+        []
+    );
+    let drafts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM draft WHERE tenant_id = $1 AND agent_id = $2 AND text = 'draft on B'",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(seeded.agent.as_str())
+    .fetch_one(&s.pool)
+    .await
+    .expect("read the draft");
+    assert_eq!(drafts, 1, "B stored the draft");
+    on_b!(
+        "drafts.clear",
+        json!({ "workspaceId": ws, "agentId": seeded.agent }),
+        []
+    );
+
+    // Read back on A.
+    let row = on_a.ok("workspace.get", json!({ "workspaceId": ws })).await;
+    assert_eq!(row["workspace"]["title"], "Renamed on B", "{row}");
+    let got = on_a
+        .ok("note.get", json!({ "workspaceId": ws, "noteId": note }))
+        .await;
+    let got_note = got.get("note").unwrap_or(&got).clone();
+    assert_eq!(got_note["title"], "From B");
+    assert!(
+        got_note["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("added on B") && c.contains("echo b")),
+        "{got_note}"
+    );
+    let task = on_a
+        .ok("task.get", json!({ "workspaceId": ws, "taskNoteId": note }))
+        .await;
+    assert_eq!(task["task"]["status"], "in_progress", "{task}");
+    let comments = on_a
+        .ok("comment.list", json!({ "workspaceId": ws, "noteId": note }))
+        .await;
+    assert!(comments.to_string().contains(&comment), "{comments}");
+    let ui_context = on_a
+        .ok("workspace.getContext", json!({ "workspaceId": ws }))
+        .await;
+    assert!(ui_context.to_string().contains("ctx-b"), "{ui_context}");
+    let members = on_a
+        .ok("workspace.members.list", json!({ "workspaceId": ws }))
+        .await;
+    let role = |principal: &PrincipalId| {
+        members["members"]
+            .as_array()
+            .and_then(|all| all.iter().find(|m| m["principalId"] == principal.as_str()))
+            .map(|m| m["role"].clone())
+    };
+    assert_eq!(
+        role(&seeded.guest),
+        Some(json!("collaborator")),
+        "{members}"
+    );
+    assert_eq!(
+        role(&seeded.collaborator),
+        Some(json!("manager")),
+        "{members}"
+    );
+    let invites = on_a
+        .ok("workspace.invite.list", json!({ "workspaceId": ws }))
+        .await;
+    assert!(
+        !invites.to_string().contains(&seeded.invite),
+        "revoked: {invites}"
+    );
+    let host_invites = on_a.ok("host.invite.list", json!({})).await;
+    assert!(
+        !host_invites.to_string().contains(&seeded.host_invite),
+        "revoked: {host_invites}"
+    );
+    let conversations = on_a
+        .ok("discussion.conversations", json!({ "workspaceId": ws }))
+        .await;
+    assert!(
+        conversations.to_string().contains("Renamed on B"),
+        "{conversations}"
+    );
+    let messages = on_a
+        .ok(
+            "discussion.list",
+            json!({ "workspaceId": ws, "conversationId": conversation }),
+        )
+        .await;
+    assert!(
+        messages.to_string().contains("👍"),
+        "B's reaction: {messages}"
+    );
+    // The seen marker (no read RPC exposes it): read from the store.
+    let session = s
+        .store
+        .get_agent_session_summary(&seeded.agent)
+        .await
+        .expect("read the session");
+    assert_eq!(
+        session.last_seen_message_id(),
+        Some(seeded.last_message.as_str()),
+        "B moved the seen marker"
+    );
+
+    let b_ids: Vec<String> = b_events.iter().map(event_id).collect();
+    let (_, b_durable) = durable_in_order(&s.pool, "orch-b", &b_ids, &on_b.all).await;
+    s.report.step(
+        "request-safe families on B, read on A",
+        json!({
+            "families": families, "bEventsChecked": b_ids.len(),
+            "bEventsStreamed": on_b.all.len(), "bEventsDurableInOrder": b_durable,
+        }),
+    );
+    (families, note)
+}
+
+/// Write `note` [`WRITES`] times through `client` (a line, then a tag, in
+/// turn); the client back and every error reply.
+async fn write_note(
+    mut client: Client,
+    who: &'static str,
+    ws: WorkspaceId,
+    note: String,
+) -> (Client, Vec<Value>) {
+    let mut errors = Vec::new();
+    for i in 0..WRITES {
+        let (method, params) = if i % 2 == 0 {
+            (
+                "note.add",
+                json!({ "workspaceId": ws, "noteId": note, "content": format!("{who}-{i}") }),
+            )
+        } else {
+            (
+                "note.updateMetadata",
+                json!({ "workspaceId": ws, "noteId": note, "tags": [format!("{who}-{i}")] }),
+            )
+        };
+        let reply = client.call(method, params).await;
+        if reply.get("error").is_some() {
+            errors.push(reply);
+        }
+    }
+    (client, errors)
+}
+
+/// Step 3: A and B write one note [`WRITES`] times each, at once: neither client
+/// sees an error, every line is kept, every write gets its own rev, and each
+/// process's events reach the log in the order it made them.
+async fn concurrent_writes_to_one_note(
+    s: &mut Scenario,
+    mut on_a: Client,
+    on_b: Client,
+) -> (Client, Client) {
+    let ws = s.ws().clone();
+    let created = on_a
+        .ok(
+            "note.create",
+            json!({ "workspaceId": ws, "title": "Shared", "content": "shared" }),
+        )
+        .await;
+    let shared = created["note"]["id"].as_str().unwrap().to_owned();
+    let note_rev = || {
+        sqlx::query_scalar::<_, i64>("SELECT rev FROM note WHERE tenant_id = $1 AND id = $2")
+            .bind(DEFAULT_TENANT)
+            .bind(&shared)
+            .fetch_one(&s.pool)
+    };
+    let created_rev = note_rev().await.expect("read the note's rev");
+    let mut on_b = on_b;
+    for client in [&mut on_a, &mut on_b] {
+        client.events.clear();
+        client.all.clear();
+    }
+    let started = Instant::now();
+    let (from_a, from_b) = tokio::join!(
+        tokio::spawn(write_note(on_a, "A", ws.clone(), shared.clone())),
+        tokio::spawn(write_note(on_b, "B", ws.clone(), shared.clone())),
+    );
+    let concurrent_ms = started.elapsed().as_millis();
+    let (mut on_a, a_errors) = from_a.unwrap();
+    let (mut on_b, b_errors) = from_b.unwrap();
+    assert!(
+        a_errors.is_empty(),
+        "no error reached A's client: {a_errors:?}"
+    );
+    assert!(
+        b_errors.is_empty(),
+        "no error reached B's client: {b_errors:?}"
+    );
+
+    let got = on_a
+        .ok("note.get", json!({ "workspaceId": ws, "noteId": shared }))
+        .await;
+    let got = got.get("note").unwrap_or(&got).clone();
+    let content = got["content"].as_str().unwrap();
+    for who in ["A", "B"] {
+        for i in (0..WRITES).step_by(2) {
+            assert!(
+                content.lines().any(|line| line == format!("{who}-{i}")),
+                "{who}-{i} was not lost: {content}"
+            );
+        }
+    }
+    let rev = note_rev().await.expect("read the note's rev");
+    let writes = 2 * i64::try_from(WRITES).unwrap();
+    // One rev per write: nothing was lost or merged.
+    assert_eq!(rev, created_rev + writes, "{got}");
+
+    // Each process's clients see that process's own writes' events, in the
+    // order it made them; all of them are in the log in that order.
+    let mut per_writer = BTreeMap::new();
+    let mut revs = Vec::new();
+    for (who, client) in [("orch-a", &mut on_a), ("orch-b", &mut on_b)] {
+        let mut ids = Vec::new();
+        let mut own = Vec::new();
+        while ids.len() < WRITES {
+            let event = client.saw("note:updated").await;
+            if event["data"]["noteId"] == shared.as_str() {
+                ids.push(event_id(&event));
+                own.push(
+                    event["data"]["note"]["rev"]
+                        .as_i64()
+                        .expect("the event's rev"),
+                );
+            }
+        }
+        assert!(
+            own.windows(2).all(|pair| pair[0] < pair[1]),
+            "{who}: its writes' revs rise in the order it made them: {own:?}"
+        );
+        revs.extend(own);
+        let (seqs, durable) = durable_in_order(&s.pool, who, &ids, &client.all).await;
+        per_writer.insert(
+            who,
+            json!({ "noteUpdated": ids.len(), "rowSeqs": seqs, "streamedDurableInOrder": durable }),
+        );
+    }
+    let durable: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM event WHERE tenant_id = $1 AND event_type = 'note:updated' \
+         AND data_json::jsonb ->> 'noteId' = $2",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(&shared)
+    .fetch_one(&s.pool)
+    .await
+    .expect("count the note's events");
+    assert_eq!(durable, writes);
+    revs.sort_unstable();
+    assert_eq!(
+        revs,
+        ((created_rev + 1)..=(created_rev + writes)).collect::<Vec<_>>(),
+        "every write got its own rev"
+    );
+    s.report.step(
+        "concurrent note writes",
+        json!({
+            "writesPerProcess": WRITES, "createdRev": created_rev, "finalRev": rev,
+            "durableNoteUpdated": durable, "perWriter": per_writer, "wallMs": concurrent_ms,
+        }),
+    );
+    (on_a, on_b)
+}
+
+/// Step 4: B refuses owner-only methods with `owner-required` naming A; the
+/// refusals write no row and open no store write. The methods refused.
+async fn refusals_open_no_write(
+    s: &mut Scenario,
+    b: &Orch,
+    on_b: &mut Client,
+) -> Vec<&'static str> {
+    let ws = s.ws().clone();
+    let before_totals = b.totals_after_now().await;
+    let before = row_fingerprints(&s.pool, &ws).await;
+    let mut refused = Vec::new();
+    for (method, params) in [
+        (
+            "settings.update",
+            json!({ "changes": { "git.autoCommit": false } }),
+        ),
+        (
+            "agent.sendMessage",
+            json!({ "workspaceId": ws, "agentId": s.seeded.agent, "message": "hi" }),
+        ),
+        ("workspace.archive", json!({ "workspaceId": ws })),
+        ("workspace.get", json!({ "workspaceId": ws })),
+        (
+            "file.read",
+            json!({ "workspaceId": ws, "path": "README.md" }),
+        ),
+        ("host.exec", json!({ "command": "true", "args": [] })),
+        ("browser.listTabs", json!({ "workspaceId": ws })),
+        ("app.storage.set", json!({ "key": "k", "value": 1 })),
+    ] {
+        let reply = on_b.call(method, params).await;
+        assert_owner_required(&reply, method, Some("orch-a"));
+        refused.push(method);
+    }
+    let after_totals = b.totals_after_now().await;
+    assert_eq!(
+        row_fingerprints(&s.pool, &ws).await,
+        before,
+        "the refusals wrote nothing"
+    );
+    assert_eq!(
+        after_totals.writes_opened, before_totals.writes_opened,
+        "a refused call opens no store write"
+    );
+    assert_eq!(
+        after_totals.dispatches, before_totals.dispatches,
+        "a refused call is not dispatched"
+    );
+    s.report.step(
+        "refusals on B",
+        json!({
+            "refused": refused, "leaseHolder": "orch-a",
+            "before": before_totals.json(), "after": after_totals.json(),
+        }),
+    );
+    refused
+}
+
+/// Step 5: B holds no lease row and logged no owner work; a burst of calls on
+/// it reaches no owner-only store work or process-local gate, and its live
+/// tasks settle back to where they were.
+async fn the_replica_runs_no_owner_work(s: &mut Scenario, b: &Orch, on_b: &mut Client, note: &str) {
+    assert_eq!(leases_held_by(&s.pool, "orch-b").await, 0);
+    let text = b.text();
+    assert!(
+        owner_lines(&text).is_empty(),
+        "owner work on B: {:?}",
+        owner_lines(&text)
+    );
+    let baseline = b.totals_after_now().await;
+    for i in 0..10 {
+        on_b.ok(
+            "note.update",
+            json!({
+                "workspaceId": s.ws(), "noteId": note,
+                "content": format!("burst {i}\nanchor text"),
+            }),
+        )
+        .await;
+    }
+    // From the first line computed after the burst (the line being written
+    // now may predate its last call), until the live tasks are back.
+    let mut seen = b.totals().len() + 1;
+    let mut last = None;
+    let settled = tokio::time::timeout(wait(), async {
+        loop {
+            let now = b.next_totals(seen).await;
+            seen += 1;
+            if now.alive_tasks <= baseline.alive_tasks {
+                return now;
+            }
+            last = Some(now);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("B's live tasks never settled back to {baseline:?}; last {last:?}"));
+    assert!(
+        settled.writes_opened > baseline.writes_opened,
+        "the burst ran on B: {settled:?}"
+    );
+    for totals in [baseline, settled] {
+        assert_eq!(totals.refused_starts, 0, "{totals:?}");
+        assert_eq!(totals.owner_writes, 0, "{totals:?}");
+        assert_eq!(totals.owner_local, 0, "{totals:?}");
+    }
+    let leases = lease_rows(&s.pool).await;
+    s.report.step(
+        "no lease or owner work on B",
+        json!({
+            "leasesHeldByB": 0, "leases": leases,
+            "baseline": baseline.json(), "afterBurst": settled.json(),
+        }),
+    );
+}
+
+/// Step 6: A crashes (SIGKILL; its lease lapsed by hand in place of the TTL): B
+/// claims the tenant and serves it as its owner on the same socket; a third
+/// replica C names B, and C's write is visible from B. C, started.
+async fn the_replica_takes_over_a_crashed_owner(
+    s: &mut Scenario,
+    a: &mut Orch,
+    b: &Orch,
+    note: &str,
+) -> Orch {
+    let ws = s.ws().clone();
+    a.signal("-KILL");
+    a.exit_code().await;
+    // Stands in for the lease's TTL (30 s): the crash released nothing.
+    let lapsed = sqlx::query(
+        "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = '' AND holder = 'orch-a'",
+    )
+    .bind(DEFAULT_TENANT)
+    .execute(&s.pool)
+    .await
+    .expect("lapse A's lease")
+    .rows_affected();
+    assert_eq!(lapsed, 1);
+    let lapsed_at = Instant::now();
+    let text = b
+        .logged("the replica claimed the tenant: serving it as its owner")
+        .await;
+    let claim_ms = lapsed_at.elapsed().as_millis();
+    assert_eq!(tenant_holder(&s.pool).await.as_deref(), Some("orch-b"));
+    assert!(!text.contains(" ERROR "), "{text}");
+    // B's clients reconnect; B serves the tenant as its owner now (an
+    // owner-only method runs).
+    let mut on_b = Client::connect("client-b-owner", &b.socket).await;
+    on_b.ok(
+        "note.add",
+        json!({ "workspaceId": ws, "noteId": note, "content": "after the takeover" }),
+    )
+    .await;
+    on_b.ok("workspace.get", json!({ "workspaceId": ws })).await;
+
+    let c = s.start("orch-c", &[(REPLICA_ENV, "1"), (CLAIM_WAIT_ENV, "0")]);
+    let text = c.logged("serving the tenant as a replica").await;
+    assert!(text.contains("orch-b"), "C names B: {text}");
+    let mut on_c = Client::connect("client-c", &c.socket).await;
+    let reply = on_c.call("settings.update", json!({ "changes": {} })).await;
+    assert_owner_required(&reply, "settings.update", Some("orch-b"));
+    let from_c = on_c
+        .ok(
+            "note.create",
+            json!({ "workspaceId": ws, "title": "From C", "content": "c" }),
+        )
+        .await["note"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let read = on_b
+        .ok("note.get", json!({ "workspaceId": ws, "noteId": from_c }))
+        .await;
+    assert_eq!(read.get("note").unwrap_or(&read)["title"], "From C");
+    assert_eq!(leases_held_by(&s.pool, "orch-c").await, 0);
+    let leases = lease_rows(&s.pool).await;
+    s.report.step(
+        "A crashes: B claims, C names B",
+        json!({ "claimMsAfterLapse": claim_ms, "leases": leases }),
+    );
+    s.report.b_log_excerpt = Some(
+        b.text()
+            .lines()
+            .filter(|l| l.contains("replica") && !l.contains("replica totals"))
+            .take(20)
+            .map(str::to_owned)
+            .collect(),
+    );
+    c
+}
+
+/// Step 7: With the switch off, a process that finds the lease held waits for it
+/// and, with no claim wait, exits 1: it never serves as a replica.
+async fn the_switch_off_does_not_replicate(s: &mut Scenario) {
+    let mut d = s.start("orch-d", &[(CLAIM_WAIT_ENV, "0")]);
+    let _log = LogOnPanic(vec![d.log.clone()]);
+    assert_eq!(d.exit_code().await, Some(1));
+    let text = d.text();
+    assert!(text.contains("waiting for the tenant lease"), "{text}");
+    assert!(!text.contains("as a replica"), "{text}");
+    assert_eq!(leases_held_by(&s.pool, "orch-d").await, 0);
+    s.report.step("switch off", json!({ "exit": 1 }));
+}
+
+/// Step 8: A clean stop of the owner (B) closes the tenant and releases the
+/// lease; replica C stops serving and exits 1, never claiming the closed
+/// tenant.
+async fn a_clean_owner_stop_stops_the_replicas(s: &mut Scenario, mut b: Orch, c: &mut Orch) {
+    b.signal("-TERM");
+    assert_eq!(b.exit_code().await, Some(0));
+    assert_eq!(c.exit_code().await, Some(1));
+    let text = c.text();
+    assert!(
+        text.contains("stopped serving the tenant as a replica"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("claiming it"),
+        "C never claims a closed tenant: {text}"
+    );
+    assert_eq!(
+        tenant_holder(&s.pool).await.as_deref(),
+        Some(""),
+        "B released the lease"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM tenant_writer WHERE tenant_id = $1")
+        .bind(DEFAULT_TENANT)
+        .fetch_one(&s.pool)
+        .await
+        .expect("read the tenant state");
+    assert_eq!(state, "closed", "B closed the tenant");
+    let leases = lease_rows(&s.pool).await;
+    s.report.step(
+        "clean owner stop",
+        json!({ "ownerExit": 0, "replicaExit": 1, "tenantState": state, "leases": leases }),
+    );
+}
+
+/// Prints the orchestrators' logs when the test fails.
+struct LogOnPanic(Vec<PathBuf>);
+
+impl Drop for LogOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for path in &self.0 {
+                let log = std::fs::read_to_string(path).unwrap_or_default();
+                eprintln!("--- {} ---\n{log}", path.display());
+            }
+        }
+    }
+}

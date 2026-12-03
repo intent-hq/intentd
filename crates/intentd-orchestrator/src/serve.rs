@@ -828,6 +828,7 @@ pub async fn serve_replica_with(
     ))?);
     let (holder_tx, holder_rx) = tokio::sync::watch::channel(holder.clone());
     let (state_tx, state_rx) = tokio::sync::watch::channel(state);
+    let replica = ReplicaState::new(holder_rx.clone());
     let services = tenant_services(
         store.clone(),
         bus.clone(),
@@ -835,7 +836,7 @@ pub async fn serve_replica_with(
         reverse.clone(),
         secrets.clone(),
         settings,
-        Some(ReplicaState::new(holder_rx.clone())),
+        Some(replica.clone()),
     );
     let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
         StoreSettingsFollower::start(services.clone(), DEFAULT_POLL_INTERVAL),
@@ -846,6 +847,7 @@ pub async fn serve_replica_with(
         timing.poll,
         holder_tx,
         state_tx,
+        replica,
     ))
     .abort_handle();
     tracing::info!(
@@ -879,15 +881,22 @@ pub async fn serve_replica_with(
 /// read with it ([`ServedReplica::lease_freed`] relies on that). A failed
 /// read is logged and keeps the last value. Runs until the replica aborts
 /// it ([`ServedReplica::shutdown`], or its drop).
+///
+/// Each poll also logs the replica's totals at TRACE (target
+/// [`REPLICA_TOTALS_TARGET`]): what its scopes did, its refused owner
+/// starts, and the runtime's live tasks. The two-process e2e reads them
+/// from outside the process; nothing else does.
 async fn watch_lease(
     store: Store,
     tenant: String,
     poll: Duration,
     holder: tokio::sync::watch::Sender<Option<String>>,
     state: tokio::sync::watch::Sender<TenantState>,
+    replica: ReplicaState,
 ) {
     loop {
         tokio::time::sleep(poll).await;
+        log_replica_totals(&tenant, &replica);
         let read_holder = store.tenant_lease_holder().await;
         let read_state = store.tenant_state().await;
         match &read_state {
@@ -928,6 +937,29 @@ async fn watch_lease(
             }
         }
     }
+}
+
+/// The tracing target of a replica's per-poll totals ([`watch_lease`]).
+pub const REPLICA_TOTALS_TARGET: &str = "intentd_orchestrator::replica_totals";
+
+/// Log `replica`'s totals at TRACE: off unless [`REPLICA_TOTALS_TARGET`] is
+/// enabled, so the reads below are skipped in production.
+fn log_replica_totals(tenant: &str, replica: &ReplicaState) {
+    if !tracing::enabled!(target: REPLICA_TOTALS_TARGET, tracing::Level::TRACE) {
+        return;
+    }
+    let totals = replica.scope_totals();
+    tracing::trace!(
+        target: REPLICA_TOTALS_TARGET,
+        tenant,
+        dispatches = totals.dispatches(),
+        writes_opened = totals.writes_opened(),
+        owner_writes = totals.owner_writes(),
+        owner_local = totals.owner_local(),
+        refused_starts = replica.refused_starts(),
+        alive_tasks = tokio::runtime::Handle::current().metrics().num_alive_tasks(),
+        "replica totals"
+    );
 }
 
 /// What [`ServedReplica::try_claim`] did.
