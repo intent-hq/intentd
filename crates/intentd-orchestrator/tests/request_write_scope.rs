@@ -1508,6 +1508,7 @@ struct ReadSeed {
 }
 
 /// Run `git args` in `dir`, isolated from the host's git config; stdout.
+#[track_caller]
 fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
