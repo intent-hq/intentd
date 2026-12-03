@@ -931,6 +931,7 @@ impl crate::SqliteStore {
         db_path: &Path,
         owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
     ) -> Result<Self> {
+        let wal_replay = replay_leftover_wal(db_path, owner.clone()).await;
         let write_pool = match &owner {
             Some(_) => connect_write_owned(db_path, WRITE_ACQUIRE_TIMEOUT, owner.clone()).await?,
             None => connect_write_with_acquire_timeout(db_path, WRITE_ACQUIRE_TIMEOUT).await?,
@@ -942,6 +943,12 @@ impl crate::SqliteStore {
             Some(_) => connect_read_owned(db_path, owner.clone()).await?,
             None => connect_read(db_path).await?,
         };
+        if let Some(conn) = wal_replay {
+            use sqlx::Connection;
+            if let Err(error) = conn.close().await {
+                tracing::warn!(%error, "closing the WAL replay connection failed");
+            }
+        }
         // Run migrations on the write pool (migrations are write operations).
         MIGRATOR.run(&write_pool).await.map_err(|e| match e {
             sqlx::migrate::MigrateError::VersionMissing(version) => Error::Internal(format!(
@@ -1468,6 +1475,156 @@ async fn connect_write_owned(
             }
             _ => Error::Internal(format!("failed to open write pool: {e}")),
         })
+}
+
+/// A leftover WAL at least this large is also checkpointed (TRUNCATE) before
+/// the pools open. The index rebuild is cheap next to that copy (473 MB: 0.2 s
+/// rebuild, 11.4 s copy), so smaller WALs skip it and the runtime checkpoint
+/// shrinks them; larger ones would hold the single writer that long while
+/// clients wait, so startup pays for them first.
+const PRE_POOL_CHECKPOINT_WAL_BYTES: u64 = 1 << 30;
+/// How often a long WAL replay logs that it is still running.
+const WAL_REPLAY_PROGRESS: Duration = Duration::from_secs(10);
+
+#[cfg(any(test, feature = "test-support"))]
+static PRE_POOL_CHECKPOINT_WAL_BYTES_OVERRIDE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(PRE_POOL_CHECKPOINT_WAL_BYTES);
+
+/// Lower the leftover-WAL size that triggers the pre-pool checkpoint, so a
+/// test can exercise it without a multi-GB file. Process-global.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_pre_pool_checkpoint_wal_bytes_for_test(bytes: u64) {
+    PRE_POOL_CHECKPOINT_WAL_BYTES_OVERRIDE.store(bytes, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn pre_pool_checkpoint_wal_bytes() -> u64 {
+    PRE_POOL_CHECKPOINT_WAL_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn pre_pool_checkpoint_wal_bytes() -> u64 {
+    PRE_POOL_CHECKPOINT_WAL_BYTES
+}
+
+/// Await `step`, logging every [`WAL_REPLAY_PROGRESS`] that it still runs.
+async fn with_wal_progress<T>(
+    step: impl std::future::Future<Output = T>,
+    wal_bytes: u64,
+    started: std::time::Instant,
+    what: &'static str,
+) -> T {
+    let mut step = std::pin::pin!(step);
+    loop {
+        if let Ok(output) = tokio::time::timeout(WAL_REPLAY_PROGRESS, &mut step).await {
+            return output;
+        }
+        tracing::info!(wal_bytes, elapsed_ms = elapsed_ms(started), "still {what}");
+    }
+}
+
+/// Rebuild the WAL index of a WAL left by a daemon that stopped without
+/// checkpointing, on a standalone connection before the pools exist.
+///
+/// The first connection to a database rebuilds the WAL index from the whole
+/// WAL. Inside the write pool's first connect that spent the acquire
+/// deadline, and startup failed with "write pool exhausted"
+/// (intent-hq/intent#10613). Here it runs with no deadline and logs
+/// progress. The caller keeps the returned connection open until the pools
+/// have connected: while it holds the `-shm` index, they reuse it instead of
+/// rebuilding. A WAL of at least [`PRE_POOL_CHECKPOINT_WAL_BYTES`] is also
+/// truncated here, before any client waits on the writer. Failures only
+/// warn: the pool open that follows reports them.
+async fn replay_leftover_wal(
+    db_path: &Path,
+    owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+) -> Option<sqlx::SqliteConnection> {
+    use sqlx::ConnectOptions;
+
+    let mut wal_path = db_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let wal_bytes = match tokio::fs::metadata(&wal_path).await {
+        Ok(meta) if meta.len() > 0 => meta.len(),
+        _ => return None,
+    };
+    let checkpoint = wal_bytes >= pre_pool_checkpoint_wal_bytes();
+    tracing::info!(
+        wal_bytes,
+        checkpoint,
+        "replaying the SQLite WAL left by the previous run before startup"
+    );
+    let started = std::time::Instant::now();
+    let opts = retain_owner(
+        SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5)),
+        owner,
+    );
+    let replay = async {
+        let mut conn = opts.connect().await?;
+        sqlx::query("PRAGMA schema_version")
+            .fetch_one(&mut conn)
+            .await?;
+        Ok::<_, sqlx::Error>(conn)
+    };
+    let mut conn =
+        match with_wal_progress(replay, wal_bytes, started, "replaying the SQLite WAL").await {
+            Ok(conn) => conn,
+            Err(error) => {
+                tracing::warn!(
+                    wal_bytes,
+                    %error,
+                    "could not replay the leftover SQLite WAL before startup"
+                );
+                return None;
+            }
+        };
+    tracing::info!(
+        wal_bytes,
+        elapsed_ms = elapsed_ms(started),
+        "replayed the leftover SQLite WAL"
+    );
+    if !checkpoint {
+        return Some(conn);
+    }
+    let truncate = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(&mut conn);
+    match with_wal_progress(truncate, wal_bytes, started, "checkpointing the SQLite WAL").await {
+        Ok(row) => {
+            let (busy, log, checkpointed) = (
+                row.get::<i64, _>(0),
+                row.get::<i64, _>(1),
+                row.get::<i64, _>(2),
+            );
+            if busy == 0 {
+                tracing::info!(
+                    wal_bytes,
+                    log,
+                    checkpointed,
+                    elapsed_ms = elapsed_ms(started),
+                    "checkpointed the leftover SQLite WAL"
+                );
+            } else {
+                tracing::warn!(
+                    wal_bytes,
+                    busy,
+                    log,
+                    checkpointed,
+                    elapsed_ms = elapsed_ms(started),
+                    "leftover SQLite WAL checkpoint was busy; another connection holds the database"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                wal_bytes,
+                elapsed_ms = elapsed_ms(started),
+                %error,
+                "could not checkpoint the leftover SQLite WAL before startup"
+            );
+        }
+    }
+    Some(conn)
 }
 
 /// Create a missing (or empty) database file in its final on-disk form —
