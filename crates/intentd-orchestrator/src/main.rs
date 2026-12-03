@@ -420,21 +420,38 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                         }
                         stop_replica(replica).await;
                         let mut owner = *owner;
-                        watch(&mut owner, &stopped_tx);
-                        served.push(owner);
-                        // A rebind that fails stops every tenant, as at
-                        // startup: a supervisor restarts the process, and
-                        // the claim it gave back goes to the next instance.
                         #[cfg(unix)]
                         if !stopping && tenant == DEFAULT_TENANT {
-                            listeners = match listen_for_default_tenant(&served, &replicas, &data_dir).await {
-                                Ok(listeners) => listeners,
+                            match listen_for_default_tenant(std::slice::from_ref(&owner), &[], &data_dir).await {
+                                Ok(started) => listeners = started,
                                 Err(error) => {
-                                    stop_everything(&mut served, &mut replicas, &mut stopped).await;
-                                    return Err(error);
+                                    // Stopped as a crash is, not closed: a
+                                    // close would stop every instance's
+                                    // replica of the tenant, and none of them
+                                    // claims a closed tenant. The lease goes
+                                    // back for the next replica to claim.
+                                    tracing::error!(
+                                        tenant,
+                                        %error,
+                                        "the claimed tenant's client listeners did not start: it stops without closing and gives its lease back"
+                                    );
+                                    owner.fence().fire("its client listeners did not start");
+                                    let report = owner.stopped().await;
+                                    if is_fatal(&report) {
+                                        tracing::error!(tenant, overran = ?report.overran, "a self-fence step overran: exiting so no work outlives the lease");
+                                        std::process::exit(FENCE_OVERRAN_EXIT);
+                                    }
+                                    match tokio::time::timeout(RELEASE_BUDGET, owner.lease().release()).await {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(error)) => tracing::warn!(tenant, %error, "could not release the tenant lease"),
+                                        Err(_) => tracing::warn!(tenant, "releasing the tenant lease timed out; it lapses after its TTL"),
+                                    }
+                                    continue;
                                 }
-                            };
+                            }
                         }
+                        watch(&mut owner, &stopped_tx);
+                        served.push(owner);
                     }
                     Some(Reclaim::Failed(_) | Reclaim::NotOpen(_)) => {
                         claim_failures.remove(&tenant);

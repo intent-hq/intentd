@@ -274,12 +274,14 @@ async fn a_replica_claims_a_freed_lease_and_its_old_handle_then_compares_the_own
     owner.stopped().await;
 }
 
-/// The lease watcher reports a released lease as free only while the
-/// tenant is open: a clean stop closes the tenant before it releases, the
-/// watcher publishes the state before the holder, and a closed tenant
-/// stops its replicas instead. A claim on it anyway (a close that landed
-/// after the watcher's read) claims nothing and leaves it closed: the
-/// reclaim checks the state under the writer lock.
+/// A clean stop closes the tenant before it releases the lease, and a
+/// closed tenant's released lease is not reported free (a closed tenant
+/// stops its replicas instead). This cannot pin the watcher's publish
+/// order (state, then holder) on its own: both land within one poll. What
+/// makes the order safe is the claim's own check, tested here too: a claim
+/// on a closed tenant (a close after the watcher's read) claims nothing and
+/// leaves it closed, because the reclaim reads the state under the writer
+/// lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_tenant_is_never_reported_free_or_reopened() {
     let Some(pool) = pool().await else { return };

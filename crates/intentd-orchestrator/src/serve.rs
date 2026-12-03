@@ -944,9 +944,11 @@ pub enum Reclaim {
     /// as a replica and try again later.
     Retry(Error),
     /// The tenant is not open: its owner closed it on purpose (a clean
-    /// stop) after the lease watcher's read. Nothing was claimed, written
-    /// or started, and the tenant stays as it is: stop the replica, as a
-    /// closed tenant does.
+    /// stop) after the lease watcher's read, or is closing it (`Closing`:
+    /// a stop that hung or crashed mid-close, its lease lapsed). Nothing was
+    /// claimed, written or started, and the tenant stays as it is: a
+    /// replica never moves the tenant's state. Stop the replica, as a closed
+    /// tenant does; a fresh start (a supervisor's restart) reopens it.
     NotOpen(TenantState),
     /// The open failed after this process claimed the tenant. The claim's
     /// fence fired and the lease was given back (or, when the release

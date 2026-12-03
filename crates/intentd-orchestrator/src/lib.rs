@@ -104,8 +104,10 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
 /// under this instance's own id (a restart within its TTL) is waited out
 /// and claimed, never served as a replica. A replica claims the tenant once
 /// its lease lapses or is released while the tenant is still open, and then
-/// serves it as its owner (`serve::ServedReplica::try_claim`); a closed
-/// tenant stops its replicas instead. Test deployments only.
+/// serves it as its owner (`serve::ServedReplica::try_claim`). A replica
+/// never moves the tenant's state: a closed or closing tenant (a clean
+/// stop, or one that hung mid-close) stops its replicas instead, and a
+/// fresh start reopens it. Test deployments only.
 pub const REPLICA_ENV: &str = "INTENTD_ORCHESTRATOR_REPLICA";
 
 /// Whether [`REPLICA_ENV`]'s value turns replica mode on, given whether
