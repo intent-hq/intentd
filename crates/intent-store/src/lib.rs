@@ -1103,7 +1103,7 @@ impl crate::SqliteStore {
                 .await
                 .map_err(|e| Error::Internal(format!("activation VACUUM failed: {e}")))?;
         }
-        // note_fts (0141) and agent_message_fts (0210) are keyed on explicit
+        // note_fts (0141) and agent_message_fts (0211) are keyed on explicit
         // INTEGER PRIMARY KEY search ids, which VACUUM preserves, so neither
         // needs a rebuild.
         let duration = started.elapsed();

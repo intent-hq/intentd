@@ -125,7 +125,7 @@ async fn migration_rebuilds_search_from_messages_even_after_a_renumbering() {
         migrations: std::borrow::Cow::Owned(
             crate::MIGRATOR
                 .iter()
-                .filter(|m| m.version <= 209)
+                .filter(|m| m.version <= 210)
                 .cloned()
                 .collect(),
         ),
@@ -327,7 +327,7 @@ async fn agent_change_moves_the_message_to_the_new_workspace() {
     assert_eq!(hits_in(&store, "whimbrel", &ws_b).await, 1);
 }
 
-/// The trigger text extraction in 0210 and the rebuild's
+/// The trigger text extraction in 0211 and the rebuild's
 /// `MESSAGE_FTS_TEXT_SQL` must index every content shape the same way.
 #[tokio::test]
 async fn trigger_and_rebuild_index_every_content_shape_alike() {
@@ -412,7 +412,7 @@ async fn trigger_and_rebuild_index_every_content_shape_alike() {
     assert_eq!(matches().await, by_trigger);
 }
 
-/// Manual benchmark for the 0210 migration on a large store. Run with
+/// Manual benchmark for the 0211 migration on a large store. Run with
 /// `MESSAGES=1000000 cargo test -p intent-store --release
 /// bench_search_id_migration -- --ignored --nocapture`.
 #[tokio::test]
@@ -428,7 +428,7 @@ async fn bench_search_id_migration() {
         migrations: std::borrow::Cow::Owned(
             crate::MIGRATOR
                 .iter()
-                .filter(|m| m.version <= 209)
+                .filter(|m| m.version <= 210)
                 .cloned()
                 .collect(),
         ),
@@ -475,7 +475,7 @@ async fn bench_search_id_migration() {
     let started = std::time::Instant::now();
     let store = Store::open(&tmp.path).await.unwrap();
     println!(
-        "Store::open with the 0210 migration: {:?}",
+        "Store::open with the 0211 migration: {:?}",
         started.elapsed()
     );
     let started = std::time::Instant::now();

@@ -1,7 +1,7 @@
 //! Detection and offline repair of derived search indexes
 //! (intent-hq/intent#8592).
 //!
-//! `note_fts` (0141) and `agent_message_fts` (0210) are contentless FTS5
+//! `note_fts` (0141) and `agent_message_fts` (0211) are contentless FTS5
 //! tables maintained by triggers on `note` / `agent_message`. When one is
 //! damaged, every write that fires its trigger fails with `(code: 267)`
 //! (`SQLITE_CORRUPT_VTAB`; "database disk image is malformed" before `SQLite`
@@ -158,13 +158,13 @@ pub async fn check_integrity(pool: &SqlitePool) -> Result<IntegrityReport> {
 }
 
 /// Drift between `agent_message`, `agent_message_search_ctx` and
-/// `agent_message_fts`, which `integrity_check` cannot see. Since 0210 the
+/// `agent_message_fts`, which `integrity_check` cannot see. Since 0211 the
 /// search tables are keyed on an explicit `search_id`, so a renumbering copy
 /// or dump/restore no longer desyncs them (intent-hq/intent#10613); a copy
 /// or restore that brings back only some of these tables still does: the
 /// affected messages drop out of search, and stale rows give wrong hits until
 /// a new message takes their search id. A store
-/// not yet on 0210 is skipped: the migration rebuilds both tables.
+/// not yet on 0211 is skipped: the migration rebuilds both tables.
 async fn message_search_drift(pool: &SqlitePool) -> Result<Option<IntegrityProblem>> {
     let ctx_columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('agent_message_search_ctx')")

@@ -622,7 +622,7 @@ async fn matched_contents(store: &Store, word: &str) -> Vec<String> {
     .unwrap()
 }
 
-/// Message search is keyed on explicit search ids (0210), so a renumbering
+/// Message search is keyed on explicit search ids (0211), so a renumbering
 /// copy no longer desyncs it (see `tests::message_search_id`). A restore or
 /// copy that brings back only some of the search tables still can: here the
 /// context rows are lost while the full-text rows stay, so those messages

@@ -6723,7 +6723,7 @@ async fn insert_payload_rows(
 /// index via aggregate `ORDER BY`, `SQLite` 3.44+), and any other shape falls
 /// back to its compact JSON encoding. The `json_valid` guard keeps non-JSON
 /// content (impossible from the store's serde-encoded write paths) from
-/// erroring the statement. The 0210 migration's triggers/backfill embed the
+/// erroring the statement. The 0211 migration's triggers/backfill embed the
 /// same expression; keep them in sync.
 const MESSAGE_FTS_TEXT_SQL: &str = "CASE \
     WHEN json_valid(m.content) = 0 THEN m.content \
@@ -6734,7 +6734,7 @@ const MESSAGE_FTS_TEXT_SQL: &str = "CASE \
           WHERE json_type(m.content, je.fullkey || '.text') = 'text'), '') \
     ELSE json(m.content) END";
 
-/// Rebuild `agent_message_search_ctx` and `agent_message_fts` (0210) from
+/// Rebuild `agent_message_search_ctx` and `agent_message_fts` (0211) from
 /// `agent_message` on `conn`, which must already be inside a write
 /// transaction: clear both, give every user/assistant message of an existing
 /// session a new search id, and index its text under that id. Used by the
@@ -6844,7 +6844,7 @@ impl Store {
     /// broad terms on a grown corpus breached the 1s budget again (#4127).
     /// The inner subquery now resolves the workspace scope filter and the
     /// prefer/archived rank adjustments from the dense `search_id`-keyed
-    /// `agent_message_search_ctx` table (0112, re-keyed in 0210; short TEXT
+    /// `agent_message_search_ctx` table (0112, re-keyed in 0211; short TEXT
     /// columns, many rows per page) plus the tiny `workspace` table,
     /// tiebreaks equal ranks by `search_id DESC` (insertion-order-newest),
     /// and applies the
@@ -21703,7 +21703,7 @@ mod tests {
 
     /// Direct `UPDATE agent_message SET role/agent_id` keeps the
     /// ranking-context table in sync via the
-    /// `agent_message_search_after_update` trigger (0210): role changes move
+    /// `agent_message_search_after_update` trigger (0211): role changes move
     /// rows in and out of the indexed subset together with the FTS index,
     /// and an `agent_id` re-parent refreshes the denormalized
     /// agent/workspace columns instead of stranding stale values.
@@ -21780,7 +21780,7 @@ mod tests {
 
     /// The one-time activation VACUUM (`activate_incremental_vacuum`) may
     /// renumber `agent_message`'s implicit rowids (TEXT primary key). Search
-    /// is keyed on the explicit search id (0210), so matches keep resolving
+    /// is keyed on the explicit search id (0211), so matches keep resolving
     /// to the correct message rows without a rebuild.
     #[tokio::test]
     async fn fts_survives_vacuum_activation() {
