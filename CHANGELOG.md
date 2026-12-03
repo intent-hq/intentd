@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.348] - 2026-12-03
+
+### 🚀 Features
+
+- *(services)* Request-safe replies on a replica read no owner memory ([#4051](https://github.com/intent-hq/intentd/pull/4051))
+
+### 🐛 Bug Fixes
+
+- *(store)* Key message search on an explicit search id ([#4052](https://github.com/intent-hq/intentd/pull/4052))
+
+
 ## [0.11.347] - 2026-12-03
 
 ### 🚀 Features
