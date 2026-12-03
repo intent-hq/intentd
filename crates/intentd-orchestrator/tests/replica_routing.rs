@@ -715,9 +715,12 @@ async fn a_revoked_listener_is_closed_while_pushes_keep_coming() {
         .unwrap();
     // `ws_ends` waits afresh after each frame, and frames keep coming: bound
     // the whole wait so a regression fails instead of hanging.
-    tokio::time::timeout(Duration::from_secs(6) + common::wait(), ws_ends(&mut conn))
-        .await
-        .expect("the revoked listener is closed while pushes keep coming");
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(Duration::from_secs(6)) + common::wait(),
+        ws_ends(&mut conn),
+    )
+    .await
+    .expect("the revoked listener is closed while pushes keep coming");
     writer.abort();
     served.shutdown().await;
 }
