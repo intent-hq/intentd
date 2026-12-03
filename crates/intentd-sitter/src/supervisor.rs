@@ -1692,7 +1692,7 @@ impl Supervisor {
                     if matches!(result, ProbeStatus::Ready(actual) if versions_match(&actual, version)) {
                         // Another daemon can answer while this child has
                         // already exited but `child.wait()` has not woken yet
-                        // (Windows reports exits through a thread-pool wait).
+                        // (exit notification is asynchronous on every platform).
                         match child.try_wait() {
                             Ok(None) => {}
                             status => {
