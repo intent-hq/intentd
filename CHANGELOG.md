@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.343] - 2026-12-03
+
+### 🚀 Features
+
+- *(request-scope)* Check every ReadOnly method and run the switch on in orchestrator CI ([#4016](https://github.com/intent-hq/intentd/pull/4016))
+- Allow follow-up workspace proposals in other repositories ([#4014](https://github.com/intent-hq/intentd/pull/4014))
+
+### 🐛 Bug Fixes
+
+- *(hooks)* Fit a hook's first run inside the scheduling call's budget ([#4021](https://github.com/intent-hq/intentd/pull/4021))
+
+### 📚 Documentation
+
+- Describe content-gated Browsers and Shells sidebar tabs in the app guide ([#4007](https://github.com/intent-hq/intentd/pull/4007))
+- *(guide)* List sibling workspaces in the Related tree ([#4017](https://github.com/intent-hq/intentd/pull/4017))
+
+### 🧪 Testing
+
+- *(fixtures)* Give every test daemon a clean git environment ([#4020](https://github.com/intent-hq/intentd/pull/4020))
+
+
 ## [0.11.342] - 2026-12-02
 
 ### 🚀 Features
