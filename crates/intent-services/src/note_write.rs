@@ -293,6 +293,46 @@ pub async fn persist_system_new_note(store: &Store, note: &Note) -> Result<i64> 
 /// last attempt's `Conflict` propagates unchanged.
 pub(crate) const SET_CONTENT_MAX_ATTEMPTS: usize = 5;
 
+/// Attempts of an unversioned note metadata write (task status, relations,
+/// assignees, title and tags) before a `Conflict` surfaces; see
+/// [`retry_metadata_conflict`].
+pub(crate) const METADATA_WRITE_MAX_ATTEMPTS: usize = 8;
+
+/// Whether a note metadata write that failed with `err` on `attempt`
+/// re-reads the note and runs again.
+///
+/// Every Postgres note write compares the `rev` the writer read, and the
+/// note's write lane orders the writers of one process only, so a write of
+/// the same note by another process between the read and the write fails
+/// with `Conflict`. When the caller sent no expected version
+/// (`caller_versioned` is false) that `Conflict` is not the caller's
+/// business: the writer re-reads, re-derives its change from the new row
+/// and writes again, up to [`METADATA_WRITE_MAX_ATTEMPTS`] attempts. A
+/// caller's `expectedVersion` (or another caller-supplied compare-and-swap)
+/// is never retried. On SQLite a write with no expected version has no
+/// `rev` gate, so this never fires there.
+pub(crate) fn retry_metadata_conflict(
+    err: &Error,
+    caller_versioned: bool,
+    attempt: usize,
+    op: &'static str,
+    note_id: &NoteId,
+) -> bool {
+    if caller_versioned
+        || attempt >= METADATA_WRITE_MAX_ATTEMPTS
+        || !matches!(err, Error::Conflict { .. })
+    {
+        return false;
+    }
+    tracing::debug!(
+        note = %note_id.0,
+        op,
+        attempt,
+        "another process wrote the note; re-reading the metadata write"
+    );
+    true
+}
+
 /// Text `note.setContent` persists for one attempt, plus the baseline the
 /// reduction guard is measured against.
 struct SetContentMerge {

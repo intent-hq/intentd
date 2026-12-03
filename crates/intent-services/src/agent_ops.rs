@@ -19406,22 +19406,39 @@ impl Services {
                 continue;
             }
             let write_lane = self.lock_note_content(workspace_id, &listed.id).await;
-            let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
-                Ok(note) => note,
-                Err(intent_core::Error::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            // Another process's write between the read and the write is
+            // re-read and the strip re-applied (`retry_metadata_conflict`).
+            let mut attempt = 0;
+            let note = loop {
+                attempt += 1;
+                let mut note = match self.store.get_note_metadata(workspace_id, &listed.id).await {
+                    Ok(note) => note,
+                    Err(intent_core::Error::NotFound(_)) => break None,
+                    Err(e) => return Err(e),
+                };
+                if !lists_stale(&note) {
+                    break None;
+                }
+                if let Some(task) = note.metadata.task.as_mut() {
+                    task.assigned_agent_ids.retain(|a| !stale.contains(a));
+                }
+                note.updated_at = now_iso();
+                self.park_note_metadata_write(attempt).await;
+                match self.store.update_note_metadata(&write_lane, &note).await {
+                    Ok(_) => break Some(note),
+                    Err(e)
+                        if crate::retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "task.removeAgentFromAllTasks",
+                            &listed.id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
             };
-            if !lists_stale(&note) {
-                continue;
-            }
-            if let Some(task) = note.metadata.task.as_mut() {
-                task.assigned_agent_ids.retain(|a| !stale.contains(a));
-            }
-            note.updated_at = now_iso();
-            self.park_note_metadata_write(1).await;
-            self.store.update_note_metadata(&write_lane, &note).await?;
             drop(write_lane);
-            updated.push(note);
+            updated.extend(note);
         }
         Ok(updated)
     }
