@@ -1316,11 +1316,13 @@ cannot retire itself while it is the workspace's last top-level agent. Delegated
 agents can always be retired.
 
 Where available, **Replace Agent** on a top-level agent opens a dialog with a hand-off
-instruction you can edit. For an agent on this machine, it also has a model picker that
-starts on the agent's current model. **Request handoff** sends the instruction as a
-chat message. It asks the agent to start a fresh replacement with the same name (on the
-model in the picker, when shown), hand over its work, and then retire. Older versions
-may differ.
+instruction you can edit and a model picker that starts on the agent's current model.
+With remote agents (Labs) on, an agent on another machine gets that machine's models in
+the picker, and its replacement starts on the same machine. Cloud agents, and remote
+agents when the backend cannot switch their model, get no picker.
+**Request handoff** sends the instruction as a chat message. It asks the agent to start
+a fresh replacement with the same name on the model in the picker, hand over its work,
+and then retire. Older versions may differ.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/modals/ReplaceAgentModal.svelte; src/shared/utils/{replace-agent-handoff,replace-agent-eligibility}.ts; src/features/remote-machines/agent-location.ts; messages/en.json. -->
 
