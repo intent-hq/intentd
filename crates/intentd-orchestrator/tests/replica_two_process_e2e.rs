@@ -220,10 +220,6 @@ impl Orch {
         .unwrap_or_else(|_| panic!("{} did not exit", self.instance))
     }
 
-    fn running(&mut self) -> bool {
-        self.child.try_wait().unwrap().is_none()
-    }
-
     /// The replica totals lines logged so far (`REPLICA_TOTALS_TARGET`).
     fn totals(&self) -> Vec<Totals> {
         self.text()
@@ -615,28 +611,40 @@ async fn lease_rows(pool: &PgPool) -> Value {
         .collect::<Vec<_>>())
 }
 
-/// Row counts of the tables a refused call could have written.
-async fn row_counts(pool: &PgPool) -> BTreeMap<&'static str, i64> {
-    let mut counts = BTreeMap::new();
-    for table in [
-        "event",
-        "workspace",
-        "agent_session",
-        "agent_message",
-        "intent_app_storage",
-        "note",
-        "draft",
-        "settings_document",
-    ] {
-        let sql = format!("SELECT count(*) FROM {table} WHERE tenant_id = $1");
-        let count = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+/// Tables a refused call could write: each one's row count, and for the
+/// rows nothing else changes in this step a digest of their content, so an
+/// update fails the comparison as an insert does.
+const REFUSAL_TABLES: &[(&str, bool)] = &[
+    ("event", false),
+    ("agent_session", false),
+    ("agent_message", false),
+    ("workspace", true),
+    ("intent_app_storage", true),
+    ("note", true),
+    ("draft", true),
+    ("settings", true),
+    ("tenant_config", true),
+];
+
+async fn row_fingerprints(pool: &PgPool) -> BTreeMap<&'static str, (i64, Option<String>)> {
+    let mut prints = BTreeMap::new();
+    for &(table, digest) in REFUSAL_TABLES {
+        let sql = if digest {
+            format!(
+                "SELECT count(*), md5(string_agg(t::text, ',' ORDER BY t::text)) \
+                 FROM {table} t WHERE tenant_id = $1"
+            )
+        } else {
+            format!("SELECT count(*), NULL::text FROM {table} WHERE tenant_id = $1")
+        };
+        let row: (i64, Option<String>) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(DEFAULT_TENANT)
             .fetch_one(pool)
             .await
-            .unwrap_or(-1);
-        counts.insert(table, count);
+            .unwrap_or_else(|e| panic!("fingerprint {table}: {e}"));
+        prints.insert(table, row);
     }
-    counts
+    prints
 }
 
 /// The `row_seq` of each event id that has a row.
@@ -780,7 +788,11 @@ async fn two_orchestrators_serve_one_tenant_as_owner_and_replica() {
         url,
         pool,
         store,
-        dir: tempfile::tempdir().unwrap(),
+        dir: {
+            let dir = tempfile::tempdir().unwrap();
+            intentd_test_support::record_test_tempdir(dir.path());
+            dir
+        },
         seeded,
         report,
     };
@@ -880,6 +892,8 @@ async fn request_safe_families_on_the_replica(
     // Call `method` on B, then wait for each of the events it announces.
     macro_rules! on_b {
         ($method:expr, $params:expr, [$($event:expr),*]) => {{
+            // An earlier call's extra event must not stand for this one's.
+            on_b.events.clear();
             let result = on_b.ok($method, $params).await;
             $( b_events.push(on_b.saw($event).await); )*
             families.push($method);
@@ -891,7 +905,6 @@ async fn request_safe_families_on_the_replica(
         json!({ "workspaceId": ws, "title": "Renamed on B" }),
         ["workspace:updated"]
     );
-    on_b!("workspace.markSeen", json!({ "workspaceId": ws }), []);
     let created = on_b!(
         "note.create",
         json!({ "workspaceId": ws, "title": "From B", "content": "alpha\nanchor text" }),
@@ -970,6 +983,9 @@ async fn request_safe_families_on_the_replica(
         json!({ "workspaceId": ws, "agentId": seeded.agent, "messageId": seeded.last_message }),
         ["agent:updated"]
     );
+    // After agent.markSeen: marking the workspace seen also moves every
+    // agent's marker, which would leave agent.markSeen nothing to do.
+    on_b!("workspace.markSeen", json!({ "workspaceId": ws }), []);
     on_b!(
         "drafts.set",
         json!({ "workspaceId": ws, "agentId": seeded.agent, "text": "draft on B" }),
@@ -1244,7 +1260,7 @@ async fn refusals_open_no_write(
 ) -> Vec<&'static str> {
     let ws = s.ws().clone();
     let before_totals = b.totals_after_now().await;
-    let before = row_counts(&s.pool).await;
+    let before = row_fingerprints(&s.pool).await;
     let mut refused = Vec::new();
     for (method, params) in [
         (
@@ -1271,7 +1287,7 @@ async fn refusals_open_no_write(
     }
     let after_totals = b.totals_after_now().await;
     assert_eq!(
-        row_counts(&s.pool).await,
+        row_fingerprints(&s.pool).await,
         before,
         "the refusals wrote nothing"
     );
@@ -1315,14 +1331,22 @@ async fn the_replica_runs_no_owner_work(s: &mut Scenario, b: &Orch, on_b: &mut C
         )
         .await;
     }
-    let mut seen = b.totals().len();
-    let settled = loop {
-        let now = b.next_totals(seen).await;
-        seen += 1;
-        if now.alive_tasks <= baseline.alive_tasks {
-            break now;
+    // From the first line computed after the burst (the line being written
+    // now may predate its last call), until the live tasks are back.
+    let mut seen = b.totals().len() + 1;
+    let mut last = None;
+    let settled = tokio::time::timeout(wait(), async {
+        loop {
+            let now = b.next_totals(seen).await;
+            seen += 1;
+            if now.alive_tasks <= baseline.alive_tasks {
+                return now;
+            }
+            last = Some(now);
         }
-    };
+    })
+    .await
+    .unwrap_or_else(|_| panic!("B's live tasks never settled back to {baseline:?}; last {last:?}"));
     assert!(
         settled.writes_opened > baseline.writes_opened,
         "the burst ran on B: {settled:?}"
@@ -1422,6 +1446,7 @@ async fn the_replica_takes_over_a_crashed_owner(
 /// and, with no claim wait, exits 1: it never serves as a replica.
 async fn the_switch_off_does_not_replicate(s: &mut Scenario) {
     let mut d = s.start("orch-d", &[(CLAIM_WAIT_ENV, "0")]);
+    let _log = LogOnPanic(vec![d.log.clone()]);
     assert_eq!(d.exit_code().await, Some(1));
     let text = d.text();
     assert!(text.contains("waiting for the tenant lease"), "{text}");
@@ -1446,11 +1471,21 @@ async fn a_clean_owner_stop_stops_the_replicas(s: &mut Scenario, mut b: Orch, c:
         !text.contains("claiming it"),
         "C never claims a closed tenant: {text}"
     );
-    assert!(!c.running());
+    assert_eq!(
+        tenant_holder(&s.pool).await.as_deref(),
+        Some(""),
+        "B released the lease"
+    );
+    let state: String = sqlx::query_scalar("SELECT state FROM tenant_writer WHERE tenant_id = $1")
+        .bind(DEFAULT_TENANT)
+        .fetch_one(&s.pool)
+        .await
+        .expect("read the tenant state");
+    assert_eq!(state, "closed", "B closed the tenant");
     let leases = lease_rows(&s.pool).await;
     s.report.step(
         "clean owner stop",
-        json!({ "ownerExit": 0, "replicaExit": 1, "leases": leases }),
+        json!({ "ownerExit": 0, "replicaExit": 1, "tenantState": state, "leases": leases }),
     );
 }
 
