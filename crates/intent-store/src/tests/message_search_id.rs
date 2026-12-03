@@ -185,16 +185,31 @@ async fn search_rows_follow_message_writes() {
         .unwrap();
     let first = search_id(&store, &msg.id).await.expect("indexed on append");
 
-    exec(&store, "UPDATE agent_message SET content = '\"dunlin\"' WHERE id = ?", &msg.id).await;
+    exec(
+        &store,
+        "UPDATE agent_message SET content = '\"dunlin\"' WHERE id = ?",
+        &msg.id,
+    )
+    .await;
     assert_eq!(search_id(&store, &msg.id).await, Some(first));
     assert_eq!(hit_count(&store, "lapwing").await, 0);
     assert_each_word_finds_its_message(&store, &["dunlin"]).await;
 
-    exec(&store, "UPDATE agent_message SET role = 'tool' WHERE id = ?", &msg.id).await;
+    exec(
+        &store,
+        "UPDATE agent_message SET role = 'tool' WHERE id = ?",
+        &msg.id,
+    )
+    .await;
     assert_eq!(search_id(&store, &msg.id).await, None);
     assert_eq!(hit_count(&store, "dunlin").await, 0);
 
-    exec(&store, "UPDATE agent_message SET role = 'assistant' WHERE id = ?", &msg.id).await;
+    exec(
+        &store,
+        "UPDATE agent_message SET role = 'assistant' WHERE id = ?",
+        &msg.id,
+    )
+    .await;
     assert_each_word_finds_its_message(&store, &["dunlin"]).await;
 
     exec(&store, "DELETE FROM agent_message WHERE id = ?", &msg.id).await;
@@ -278,13 +293,20 @@ async fn bench_search_id_migration() {
 
     let started = std::time::Instant::now();
     let store = Store::open(&tmp.path).await.unwrap();
-    println!("Store::open with the 0210 migration: {:?}", started.elapsed());
+    println!(
+        "Store::open with the 0210 migration: {:?}",
+        started.elapsed()
+    );
     let started = std::time::Instant::now();
     let hits = store
         .search_agent_messages_fts("deploy", None, None, None, None, Some(20))
         .await
         .unwrap();
-    println!("search after migration: {} hits in {:?}", hits.len(), started.elapsed());
+    println!(
+        "search after migration: {} hits in {:?}",
+        hits.len(),
+        started.elapsed()
+    );
     store.close().await;
     let started = std::time::Instant::now();
     let store = Store::open(&tmp.path).await.unwrap();
