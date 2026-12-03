@@ -461,13 +461,14 @@ database (`intentd.db`) and the socket (`intentd.sock`).
 Notes and chat messages are indexed for search by FTS5 tables (`note_fts`,
 `agent_message_fts`) that triggers update on every write. If one is damaged, writes that
 touch it fail with `database disk image is malformed` (code 267) although the notes and
-messages themselves are intact. The chat message index is also keyed on the
-implicit rowid of `agent_message`, so a copy or dump/restore that renumbers those
-rows makes every new message fail with `UNIQUE constraint failed:
-agent_message_search_ctx.message_rowid`; doctor reports that as an out-of-step chat
-message search index. `intentd doctor` attributes each `integrity_check` problem
-and names a damaged index; it exits non-zero while any integrity problem remains. To
-rebuild the index:
+messages themselves are intact. The chat message index is keyed on its own search ids,
+so a copy or dump/restore keeps it in step; a copy that brings back only some of its
+tables does not, and search then misses messages or returns wrong ones. Doctor reports
+that as an out-of-step chat message search index. Older versions keyed the index on the
+implicit rowid of `agent_message`, which a dump/restore renumbers, and then every new
+message failed to save. `intentd doctor` attributes each `integrity_check` problem and
+names a damaged index; it exits non-zero while any integrity problem remains. To rebuild
+the index:
 
 ```bash
 intentd stop             # quit the Intent app too; the repair needs exclusive ownership

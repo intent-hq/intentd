@@ -29,6 +29,7 @@ mod workspace_plain_folder;
 mod workspace_retired;
 
 mod derived_index;
+mod message_search_id;
 mod metadata_key_json;
 mod note_line_attribution;
 mod note_paging_removal;

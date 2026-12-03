@@ -2595,8 +2595,11 @@ If note or chat writes fail with a code 267 error ("database disk image is malfo
 without changing them. If doctor reports damage outside the search indexes, stop and
 copy the whole data folder before any recovery. The same repair applies when, after a
 database was copied or restored by hand, every new chat message fails to save (the log
-shows "failed to persist user message" or an `agent_message_search_ctx` UNIQUE constraint
-error): doctor then reports the chat message search index as out of step.
+shows "failed to persist user message" or a constraint error): doctor then reports the
+chat message search index as out of step. Older versions hit this after any dump and
+restore. The first start after updating to a current version rebuilds the chat message
+index once: about 15–30 seconds per million messages, so a large history can take a minute
+or more before the app finishes starting.
 
 <!-- Sources: packages/intentd/README.md (Start, status, stop, and restart; Repairing a damaged search index); packages/intentd/crates/intentd-sitter/src/{cli.rs,main.rs,startup.rs,supervisor.rs,paths.rs,readiness.rs}; packages/intentd/crates/intentd/src/main.rs (Serve, Status, Agents, Stop, Doctor, RepairIndexes); packages/intentd/crates/intentd/src/agents_cmd.rs; packages/intentd/crates/intentd/src/db_repair.rs; packages/intentd/crates/intent-store/src/derived_index.rs; packages/intentd/crates/intent-sourcecontrol/src/github_transport.rs. -->
 

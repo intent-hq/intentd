@@ -258,18 +258,18 @@ pub(crate) fn search_messages_fts_sql(
         "SELECT m.id AS message_id, m.agent_id, m.role, m.content, m.metadata, m.created_at, \
                 s.workspace_id, s.name AS agent_name, top.adjusted_rank \
          FROM ( \
-             SELECT agent_message_fts.rowid AS msg_rowid, \
+             SELECT c.search_id, c.message_id, \
                     bm25(agent_message_fts) \
                       - (CASE WHEN c.workspace_id = ? THEN ? ELSE 0.0 END) \
                       + (CASE WHEN w.archived <> 0 THEN ? ELSE 0.0 END) AS adjusted_rank \
              FROM agent_message_fts \
-             JOIN agent_message_search_ctx c ON c.message_rowid = agent_message_fts.rowid \
+             JOIN agent_message_search_ctx c ON c.search_id = agent_message_fts.rowid \
              JOIN workspace w ON w.id = c.workspace_id \
              WHERE agent_message_fts MATCH ?{filters} \
-             ORDER BY adjusted_rank ASC, msg_rowid DESC \
+             ORDER BY adjusted_rank ASC, c.search_id DESC \
              LIMIT ? \
          ) top \
-         JOIN agent_message m ON m.rowid = top.msg_rowid \
+         JOIN agent_message m ON m.id = top.message_id \
          JOIN agent_session s ON s.id = m.agent_id \
          ORDER BY top.adjusted_rank ASC, m.created_at DESC, m.id ASC"
     )
@@ -6723,7 +6723,7 @@ async fn insert_payload_rows(
 /// index via aggregate `ORDER BY`, `SQLite` 3.44+), and any other shape falls
 /// back to its compact JSON encoding. The `json_valid` guard keeps non-JSON
 /// content (impossible from the store's serde-encoded write paths) from
-/// erroring the statement. The 0074 migration's triggers/backfill embed the
+/// erroring the statement. The 0211 migration's triggers/backfill embed the
 /// same expression; keep them in sync.
 const MESSAGE_FTS_TEXT_SQL: &str = "CASE \
     WHEN json_valid(m.content) = 0 THEN m.content \
@@ -6734,38 +6734,38 @@ const MESSAGE_FTS_TEXT_SQL: &str = "CASE \
           WHERE json_type(m.content, je.fullkey || '.text') = 'text'), '') \
     ELSE json(m.content) END";
 
-/// Rebuild `agent_message_fts` (0074) and `agent_message_search_ctx` (0112)
-/// from `agent_message` on `conn`, which must already be inside a write
-/// transaction: delete-all, then re-insert every user/assistant row keyed by
-/// its current rowid. Shared by [`Store::rebuild_agent_message_fts`] and the
+/// Rebuild `agent_message_search_ctx` and `agent_message_fts` (0211) from
+/// `agent_message` on `conn`, which must already be inside a write
+/// transaction: clear both, give every user/assistant message of an existing
+/// session a new search id, and index its text under that id. Used by the
 /// offline derived-index repair (`crate::derived_index`).
 pub(crate) async fn rebuild_agent_message_search(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     sqlx::query("INSERT INTO agent_message_fts(agent_message_fts) VALUES('delete-all')")
         .execute(&mut *conn)
         .await
         .map_err(|e| Error::Internal(format!("fts rebuild delete-all failed: {e}")))?;
-    let backfill = format!(
-        "INSERT INTO agent_message_fts(rowid, text) \
-         SELECT m.rowid, {MESSAGE_FTS_TEXT_SQL} FROM agent_message m \
-         WHERE m.role IN ('user', 'assistant')"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(backfill.as_str()))
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| Error::Internal(format!("fts rebuild backfill failed: {e}")))?;
     sqlx::query("DELETE FROM agent_message_search_ctx")
         .execute(&mut *conn)
         .await
         .map_err(|e| Error::Internal(format!("search ctx rebuild clear failed: {e}")))?;
     sqlx::query(
-        "INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role) \
-         SELECT m.rowid, m.agent_id, s.workspace_id, m.role \
+        "INSERT INTO agent_message_search_ctx(message_id, agent_id, workspace_id, role) \
+         SELECT m.id, m.agent_id, s.workspace_id, m.role \
          FROM agent_message m JOIN agent_session s ON s.id = m.agent_id \
-         WHERE m.role IN ('user', 'assistant')",
+         WHERE m.role IN ('user', 'assistant') ORDER BY m.rowid",
     )
     .execute(&mut *conn)
     .await
     .map_err(|e| Error::Internal(format!("search ctx rebuild backfill failed: {e}")))?;
+    let backfill = format!(
+        "INSERT INTO agent_message_fts(rowid, text) \
+         SELECT c.search_id, {MESSAGE_FTS_TEXT_SQL} \
+         FROM agent_message_search_ctx c JOIN agent_message m ON m.id = c.message_id"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(backfill.as_str()))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| Error::Internal(format!("fts rebuild backfill failed: {e}")))?;
     Ok(())
 }
 
@@ -6843,10 +6843,11 @@ impl Store {
     /// read into a fat multi-KB-row table per matching row, O(matches), so
     /// broad terms on a grown corpus breached the 1s budget again (#4127).
     /// The inner subquery now resolves the workspace scope filter and the
-    /// prefer/archived rank adjustments from the dense rowid-keyed
-    /// `agent_message_search_ctx` table (0112; three short TEXT columns,
-    /// many rows per page) plus the tiny `workspace` table, tiebreaks equal
-    /// ranks by `rowid DESC` (insertion-order-newest), and applies the
+    /// prefer/archived rank adjustments from the dense `search_id`-keyed
+    /// `agent_message_search_ctx` table (0112, re-keyed in 0211; short TEXT
+    /// columns, many rows per page) plus the tiny `workspace` table,
+    /// tiebreaks equal ranks by `search_id DESC` (insertion-order-newest),
+    /// and applies the
     /// LIMIT; the outer query joins `content`, `created_at` and the session
     /// context back for just the returned rows and orders the final page by
     /// the documented `rank/created_at/id` key. The optional filters are
@@ -6855,11 +6856,12 @@ impl Store {
     ///
     /// Accepted trade-off: the selection-phase tiebreak is
     /// insertion-order-newest, which equals timestamp-newest only while
-    /// rowid order matches `created_at` order. Two write paths break that
-    /// alignment — [`Store::replace_agent_messages`] (delete + re-insert
-    /// gives the transcript fresh rowids with preserved timestamps) and
-    /// session import via [`Store::insert_agent_session_with_messages`]
-    /// (historical timestamps land at fresh rowids). For such rows, an
+    /// search-id order matches `created_at` order. Two write paths break
+    /// that alignment — [`Store::replace_agent_messages`] (delete +
+    /// re-insert gives the transcript fresh search ids with preserved
+    /// timestamps) and session import via
+    /// [`Store::insert_agent_session_with_messages`] (historical timestamps
+    /// land at fresh search ids). For such rows, an
     /// exact-rank tie straddling the LIMIT cutoff may select a different —
     /// equally-ranked — row than the timestamp tiebreak would (the final
     /// page's internal ordering is unaffected). Restoring exact timestamp
@@ -7637,34 +7639,6 @@ impl Store {
 }
 
 impl crate::SqliteStore {
-    /// Rebuild the `agent_message_fts` full-text index (0074) and its
-    /// companion `agent_message_search_ctx` ranking-context table (0112)
-    /// from scratch: delete-all, then re-insert the extracted text /
-    /// denormalized context of every user/assistant `agent_message` row
-    /// keyed by its current rowid.
-    ///
-    /// Both tables are trigger-maintained on every message write, so this is
-    /// only needed after an operation that renumbers `agent_message`'s
-    /// implicit rowids — in practice the one-time activation `VACUUM` in
-    /// [`Store::activate_incremental_vacuum`] (`agent_message` has a TEXT
-    /// primary key, so `VACUUM` may reassign its rowids and silently desync
-    /// the rowid-keyed tables). Runs in one write transaction.
-    pub(crate) async fn rebuild_agent_message_fts(&self) -> Result<()> {
-        let pool = self.write_pool();
-        crate::with_write_txn_retry(|| async {
-            let mut tx = pool
-                .begin()
-                .await
-                .map_err(|e| Error::Internal(format!("fts rebuild begin failed: {e}")))?;
-            rebuild_agent_message_search(&mut tx).await?;
-            tx.commit()
-                .await
-                .map_err(|e| Error::Internal(format!("fts rebuild commit failed: {e}")))?;
-            Ok(())
-        })
-        .await
-    }
-
     pub async fn search_agent_messages_fts(
         &self,
         match_expr: &str,
@@ -21477,14 +21451,14 @@ mod tests {
         );
     }
 
-    /// Message ids whose `agent_message_fts` (0074) row matches `query`,
-    /// joined back through the rowid mapping (the FTS table is contentless,
-    /// so text is never read back directly — matches are the observable).
+    /// Message ids whose `agent_message_fts` row matches `query`, joined
+    /// back through the search id (the FTS table is contentless, so text is
+    /// never read back directly — matches are the observable).
     async fn fts_match_ids(store: &Store, query: &str) -> Vec<String> {
         sqlx::query(
-            "SELECT m.id FROM agent_message_fts JOIN agent_message m \
-             ON m.rowid = agent_message_fts.rowid \
-             WHERE agent_message_fts MATCH ? ORDER BY m.id",
+            "SELECT c.message_id AS id FROM agent_message_fts \
+             JOIN agent_message_search_ctx c ON c.search_id = agent_message_fts.rowid \
+             WHERE agent_message_fts MATCH ? ORDER BY c.message_id",
         )
         .bind(query)
         .fetch_all(store.read_pool())
@@ -21504,7 +21478,7 @@ mod tests {
     }
 
     /// Assert the 0112 `agent_message_search_ctx` table exactly mirrors the
-    /// user/assistant subset of `agent_message`: same rowid set, and every
+    /// user/assistant subset of `agent_message`: same message set, and every
     /// ctx row's denormalized agent/workspace/role matches the joined source
     /// values. The trigger discipline is shared with the FTS index, so any
     /// drift here means the two trigger sets fell out of sync.
@@ -21513,7 +21487,7 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM agent_message m \
                       WHERE m.role IN ('user','assistant') \
                         AND NOT EXISTS (SELECT 1 FROM agent_message_search_ctx c \
-                                         WHERE c.message_rowid = m.rowid \
+                                         WHERE c.message_id = m.id \
                                            AND c.agent_id = m.agent_id \
                                            AND c.role = m.role \
                                            AND c.workspace_id = (SELECT s.workspace_id \
@@ -21521,7 +21495,7 @@ mod tests {
                                                                   WHERE s.id = m.agent_id))) \
                   + (SELECT COUNT(*) FROM agent_message_search_ctx c \
                       WHERE NOT EXISTS (SELECT 1 FROM agent_message m \
-                                         WHERE m.rowid = c.message_rowid \
+                                         WHERE m.id = c.message_id \
                                            AND m.role IN ('user','assistant'))) AS n",
         )
         .fetch_one(store.read_pool())
@@ -21727,14 +21701,12 @@ mod tests {
         );
     }
 
-    /// Direct `UPDATE agent_message SET role/agent_id` (the 0074-style
-    /// repair path) keeps the 0112 ranking-context table in sync via the
-    /// `agent_message_search_ctx_after_update` trigger: role changes move
-    /// rows in and out of the indexed subset exactly like the FTS index,
+    /// Direct `UPDATE agent_message SET role/agent_id` keeps the
+    /// ranking-context table in sync via the
+    /// `agent_message_search_after_update` trigger (0211): role changes move
+    /// rows in and out of the indexed subset together with the FTS index,
     /// and an `agent_id` re-parent refreshes the denormalized
-    /// agent/workspace columns instead of stranding stale values (ctx's
-    /// trigger fires on `agent_id` too because — unlike the FTS text — it
-    /// denormalizes session-derived context).
+    /// agent/workspace columns instead of stranding stale values.
     #[tokio::test]
     async fn search_ctx_synced_on_direct_role_and_agent_updates() {
         use intent_core::now_iso;
@@ -21806,146 +21778,12 @@ mod tests {
         assert_search_ctx_consistent(&store).await;
     }
 
-    /// The 0074 migration backfills pre-existing rows: raw-inserted messages
-    /// (triggers dropped to simulate a pre-0074 database) become searchable
-    /// after re-running the migration file verbatim, with the same role
-    /// filter and extraction semantics as the write-time triggers.
-    #[tokio::test]
-    async fn fts_migration_backfills_existing_rows() {
-        use intent_core::now_iso;
-        let tmp = TempDb::new("test-agent-repo");
-        let store = Store::open(&tmp).await.expect("create test store");
-        let ts = now_iso();
-        let ws_id = WorkspaceId("ws-fts-backfill".to_string());
-        store
-            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
-            .await
-            .expect("insert workspace");
-        let agent = AgentId("agent-fts-backfill".to_string());
-        store
-            .insert_agent_session(&baseline_test_session(&agent, &ws_id, &ts, None))
-            .await
-            .expect("insert session");
-
-        // Recreate the pre-0074 shape (no FTS table, no triggers), then
-        // raw-insert rows the way a pre-0074 daemon would have.
-        for stmt in [
-            "DROP TRIGGER agent_message_fts_after_insert",
-            "DROP TRIGGER agent_message_fts_after_delete",
-            "DROP TRIGGER agent_message_fts_after_update",
-            "DROP TABLE agent_message_fts",
-        ] {
-            sqlx::query(stmt)
-                .execute(store.write_pool())
-                .await
-                .expect("drop 0074 objects");
-        }
-        for (seq, (role, content)) in [
-            ("user", "[{\"type\":\"text\",\"text\":\"backfilledterm\"}]"),
-            (
-                "tool",
-                "[{\"type\":\"text\",\"text\":\"backfilltoolterm\"}]",
-            ),
-        ]
-        .iter()
-        .enumerate()
-        {
-            sqlx::query(
-                "INSERT INTO agent_message (id, agent_id, seq, role, content, created_at) \
-                 VALUES (?,?,?,?,?,?)",
-            )
-            .bind(Uuid::now_v7().to_string())
-            .bind(&agent.0)
-            .bind(i64::try_from(seq).expect("value fits in i64"))
-            .bind(*role)
-            .bind(*content)
-            .bind(&ts)
-            .execute(store.write_pool())
-            .await
-            .expect("insert raw pre-0074 row");
-        }
-
-        sqlx::raw_sql(include_str!("../migrations/0074_agent_message_fts.sql"))
-            .execute(store.write_pool())
-            .await
-            .expect("re-run 0074 migration");
-
-        assert_eq!(fts_match_ids(&store, "backfilledterm").await.len(), 1);
-        assert!(fts_match_ids(&store, "backfilltoolterm").await.is_empty());
-        assert_eq!(fts_row_count(&store).await, 1);
-    }
-
-    /// The 0112 migration backfills pre-existing rows: raw-inserted messages
-    /// (0112 triggers dropped to simulate a pre-0112 database) get their
-    /// ranking-context rows after re-running the migration file verbatim,
-    /// with the same user/assistant role filter as the write-time triggers.
-    #[tokio::test]
-    async fn search_ctx_migration_backfills_existing_rows() {
-        use intent_core::now_iso;
-        let tmp = TempDb::new("test-agent-repo");
-        let store = Store::open(&tmp).await.expect("create test store");
-        let ts = now_iso();
-        let ws_id = WorkspaceId("ws-ctx-backfill".to_string());
-        store
-            .insert_workspace(&baseline_test_workspace(&ws_id, &ts))
-            .await
-            .expect("insert workspace");
-        let agent = AgentId("agent-ctx-backfill".to_string());
-        store
-            .insert_agent_session(&baseline_test_session(&agent, &ws_id, &ts, None))
-            .await
-            .expect("insert session");
-
-        // Recreate the pre-0112 shape (no ctx table, no triggers), then
-        // insert rows the way a pre-0112 daemon would have (the 0074 FTS
-        // triggers stay in place, matching that daemon's schema).
-        for stmt in [
-            "DROP TRIGGER agent_message_search_ctx_after_insert",
-            "DROP TRIGGER agent_message_search_ctx_after_delete",
-            "DROP TRIGGER agent_message_search_ctx_after_update",
-            "DROP TABLE agent_message_search_ctx",
-        ] {
-            sqlx::query(stmt)
-                .execute(store.write_pool())
-                .await
-                .expect("drop 0112 objects");
-        }
-        for (role, text) in [("user", "ctxbackfilledterm"), ("tool", "ctxtoolterm")] {
-            store
-                .append_agent_message(
-                    &agent,
-                    role,
-                    &serde_json::json!([{"type": "text", "text": text}]),
-                    &ts,
-                )
-                .await
-                .expect("append pre-0112 row");
-        }
-
-        sqlx::raw_sql(include_str!(
-            "../migrations/0112_agent_message_search_ctx.sql"
-        ))
-        .execute(store.write_pool())
-        .await
-        .expect("re-run 0112 migration");
-
-        assert_eq!(ctx_row_count(&store).await, 1);
-        assert_search_ctx_consistent(&store).await;
-        // And the searched-through path resolves via the rebuilt ctx table.
-        let hits = store
-            .search_agent_messages_fts("ctxbackfilledterm", None, None, None, None, None)
-            .await
-            .expect("search via ctx");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].workspace_id, ws_id.0);
-    }
-
     /// The one-time activation VACUUM (`activate_incremental_vacuum`) may
-    /// renumber `agent_message`'s implicit rowids (TEXT primary key), so it
-    /// rebuilds the rowid-keyed FTS index afterwards: matches keep resolving
-    /// to the correct message rows even when rowids actually shifted.
+    /// renumber `agent_message`'s implicit rowids (TEXT primary key). Search
+    /// is keyed on the explicit search id (0211), so matches keep resolving
+    /// to the correct message rows without a rebuild.
     #[tokio::test]
-    async fn fts_rebuilt_after_vacuum_activation() {
+    async fn fts_survives_vacuum_activation() {
         use crate::AutoVacuumActivation;
         use intent_core::now_iso;
         let tmp = TempDb::new("test-agent-repo");
@@ -21978,8 +21816,8 @@ mod tests {
             .insert_agent_session(&baseline_test_session(&agent, &ws_id, &ts, None))
             .await
             .expect("insert session");
-        // A deleted low-rowid row leaves a gap, so the VACUUM renumbers the
-        // survivor's implicit rowid — the desync the rebuild guards against.
+        // A deleted low-rowid row leaves a gap, so the VACUUM may renumber
+        // the survivor's implicit rowid.
         let doomed = store
             .append_agent_message(
                 &agent,
@@ -22021,7 +21859,7 @@ mod tests {
             "post-VACUUM matches resolve to the correct message row"
         );
         assert_eq!(fts_row_count(&store).await, 1);
-        // And the rebuilt index keeps tracking subsequent writes.
+        // And the index keeps tracking subsequent writes.
         let after = store
             .append_agent_message(
                 &agent,
@@ -22030,13 +21868,12 @@ mod tests {
                 &ts,
             )
             .await
-            .expect("append after rebuild");
+            .expect("append after VACUUM");
         assert_eq!(
             fts_match_ids(&store, "postvacuumterm").await,
             vec![after.id]
         );
-        // The 0112 ranking-context table was rebuilt in the same pass and
-        // keeps tracking subsequent writes.
+        // The ranking-context table keeps tracking subsequent writes.
         assert_eq!(ctx_row_count(&store).await, 2);
         assert_search_ctx_consistent(&store).await;
     }
@@ -22591,7 +22428,8 @@ mod tests {
                       - (CASE WHEN s.workspace_id = ? THEN ? ELSE 0.0 END) \
                       + (CASE WHEN w.archived <> 0 THEN ? ELSE 0.0 END) AS adjusted_rank \
              FROM agent_message_fts \
-             JOIN agent_message m ON m.rowid = agent_message_fts.rowid \
+             JOIN agent_message_search_ctx c ON c.search_id = agent_message_fts.rowid \
+             JOIN agent_message m ON m.id = c.message_id \
              JOIN agent_session s ON s.id = m.agent_id \
              JOIN workspace w ON w.id = s.workspace_id \
              WHERE agent_message_fts MATCH ? \
