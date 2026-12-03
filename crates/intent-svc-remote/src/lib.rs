@@ -73,6 +73,7 @@ mod machine {
 }
 mod methods;
 pub mod order;
+pub(crate) mod purge_drain;
 mod quick_action;
 mod rpc;
 mod setup_retry;

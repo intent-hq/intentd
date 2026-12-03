@@ -1829,22 +1829,23 @@ impl PgStore {
         Ok(done > 0)
     }
 
-    pub async fn workspace_has_remote_agent_work(
+    pub async fn list_workspace_final_stops(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> Result<bool> {
+    ) -> Result<Vec<RemoteFinalStopRecord>> {
         let mut tx = self.begin().await?;
-        let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM remote_agent WHERE tenant_id = $1 AND workspace_id = $2) \
-             OR EXISTS (SELECT 1 FROM remote_final_stop WHERE tenant_id = $1 AND workspace_id = $2)",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {FINAL_STOP_COLUMNS} FROM remote_final_stop \
+             WHERE tenant_id = $1 AND workspace_id = $2 \
+             ORDER BY requested_at COLLATE \"C\", agent_id COLLATE \"C\""
+        )))
         .bind(self.tenant())
         .bind(workspace_id.as_str())
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(pending)
+        rows.iter().map(final_stop_row).collect()
     }
 
     pub async fn finish_final_stop(&self, agent_id: &AgentId, stop_id: &str) -> Result<bool> {

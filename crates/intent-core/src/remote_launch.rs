@@ -111,6 +111,28 @@ pub struct FinalStopSubmodule {
     pub git_dir: String,
 }
 
+/// What draining a workspace's remote agents before its folder is purged
+/// did: the agents given a final stop, and the agents whose machine may
+/// still push into the folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteDrain {
+    /// Agents that got a final stop from this drain.
+    pub stopped: Vec<AgentId>,
+    /// Final stops not acknowledged when the drain gave up waiting.
+    pub holds: Vec<RemoteDrainHold>,
+}
+
+/// One remote agent whose machine has not acknowledged its final stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDrainHold {
+    pub agent_id: AgentId,
+    pub machine_id: String,
+    /// The machine's display name, or its id when unknown.
+    pub machine_name: String,
+    /// Whether a link to the machine was up when the drain gave up.
+    pub online: bool,
+}
+
 /// How long head keeps an unacknowledged final stop before it drops the
 /// record anyway (the machine's next bind sweep removes the checkout).
 pub const FINAL_STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);

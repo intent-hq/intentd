@@ -1271,6 +1271,26 @@ impl RemoteLaunchPort for RemoteLaunch {
         })
     }
 
+    fn drain_for_purge<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<intent_core::remote_launch::RemoteDrain>> {
+        Box::pin(async move {
+            match svc.remote_feature() {
+                Some(feature) => {
+                    crate::purge_drain::drain(feature, svc, workspace_id, agent_ids).await
+                }
+                None => {
+                    intent_services::feature_api::feature_ports::UnavailableRemoteLaunch
+                        .drain_for_purge(svc, workspace_id, agent_ids)
+                        .await
+                }
+            }
+        })
+    }
+
     fn retry_setup<'a>(
         &'a self,
         svc: &'a Services,
@@ -1709,7 +1729,7 @@ const SELF_RETIRE_TURN_BOUND: std::time::Duration = std::time::Duration::from_se
 /// Send placed agent `agent_id` its final stop on `node`; the agent a cloud
 /// sandbox was started for also takes the sandbox with it, unless the
 /// sandbox holds a workspace's home.
-async fn final_stop_placed(
+pub(crate) async fn final_stop_placed(
     svc: &Services,
     node: &crate::Node,
     agent_id: &AgentId,

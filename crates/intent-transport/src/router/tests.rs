@@ -3766,6 +3766,69 @@ fn workspace_retired_error_maps_to_machine_readable_code() {
     );
 }
 
+/// A standalone checkout's retire refused for now (§5.1) surfaces as
+/// `-32602` with `error.data = { code: "retire-refused", reason, ... }` and
+/// the refusal sentence as the message, with no "invalid input" prefix.
+#[test]
+fn retire_refused_error_maps_to_machine_readable_code() {
+    let rpc = super::domain_to_rpc(Error::RetireRefused(Box::new(intent_core::RetireRefusal {
+        workspace_id: "ws-1".to_string(),
+        reason: intent_core::RetireRefusalReason::LocalWork {
+            work: intent_core::RetireLocalWork::Stash,
+        },
+    })));
+    assert_eq!(rpc.code, -32602);
+    assert_eq!(
+        rpc.data,
+        Some(
+            serde_json::json!({ "code": "retire-refused", "reason": "local-work", "work": "stash" })
+        )
+    );
+    assert_eq!(
+        rpc.message,
+        "workspace ws-1 cannot be retired: its folder is its own repository and still holds \
+         work no remote has (a stash); push or discard it first"
+    );
+
+    let rpc = super::domain_to_rpc(Error::RetireRefused(Box::new(intent_core::RetireRefusal {
+        workspace_id: "ws-1".to_string(),
+        reason: intent_core::RetireRefusalReason::RemoteAgents {
+            machines: vec![
+                intent_core::RetireRefusalMachine {
+                    machine_id: "m-1".into(),
+                    name: "Mac Studio".into(),
+                    online: false,
+                    agents: 2,
+                },
+                intent_core::RetireRefusalMachine {
+                    machine_id: "m-2".into(),
+                    name: "Build host".into(),
+                    online: true,
+                    agents: 1,
+                },
+            ],
+        },
+    })));
+    assert_eq!(rpc.code, -32602);
+    assert_eq!(
+        rpc.data,
+        Some(serde_json::json!({
+            "code": "retire-refused",
+            "reason": "remote-agents",
+            "machines": [
+                { "machineId": "m-1", "name": "Mac Studio", "online": false, "agents": 2 },
+                { "machineId": "m-2", "name": "Build host", "online": true, "agents": 1 },
+            ],
+        }))
+    );
+    assert_eq!(
+        rpc.message,
+        "workspace ws-1 cannot be retired yet: 2 remote agents on Mac Studio (offline), 1 remote \
+         agent on Build host have not confirmed saving their work into this folder. Retry once \
+         the machine is online, or remove the machine."
+    );
+}
+
 /// An operation needing git or a forge on a plain-folder workspace (§5.1)
 /// carries `plain-folder-unsupported` with the refused operation.
 #[test]
