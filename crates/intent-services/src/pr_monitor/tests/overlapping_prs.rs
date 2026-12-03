@@ -21,13 +21,13 @@ fn open(number: u64, base: &str, files: &[&str]) -> OpenPrFiles {
 
 /// The listing with this PR (#42 into `main`, editing `src/a.rs` and
 /// `src/b.rs`) plus `others`.
-fn listing(others: Vec<OpenPrFiles>) -> Option<Arc<OpenPrFilesListing>> {
+fn listing(others: Vec<OpenPrFiles>) -> Arc<OpenPrFilesListing> {
     let mut prs = vec![open(42, "main", &["src/a.rs", "src/b.rs"])];
     prs.extend(others);
-    Some(Arc::new(OpenPrFilesListing {
+    Arc::new(OpenPrFilesListing {
         prs,
         complete: true,
-    }))
+    })
 }
 
 fn line(number: u64, shared: usize) -> String {
@@ -52,16 +52,16 @@ async fn flush(svc: &Services, ws: &WorkspaceId, id: &PrMonitorId) -> bool {
 #[tokio::test]
 async fn a_new_overlapping_pr_wakes_once() {
     let (_db, _root, svc, forge, ws, owner) = setup().await;
-    forge.edit_quiet(|s| s.open_prs = listing(vec![]));
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![])));
     let id = register(&svc, &ws, &owner).await.monitor_id;
 
     // Another PR's push does not bump this PR's `updatedAt`.
     forge.edit_quiet(|s| {
-        s.open_prs = listing(vec![
+        s.open_prs = Some(listing(vec![
             open(7, "main", &["src/b.rs", "docs/x.md"]),
             open(8, "release", &["src/a.rs"]),
             open(9, "main", &["src/c.rs"]),
-        ]);
+        ]));
     });
     svc.poll_pr_monitors().await;
     assert_eq!(pending(&svc, &id).await, vec![line(7, 1)]);
@@ -75,13 +75,13 @@ async fn a_new_overlapping_pr_wakes_once() {
 
     // Still overlapping, or overlapping more: not news.
     forge.edit_quiet(|s| {
-        s.open_prs = listing(vec![open(7, "main", &["src/a.rs", "src/b.rs"])]);
+        s.open_prs = Some(listing(vec![open(7, "main", &["src/a.rs", "src/b.rs"])]));
     });
     svc.poll_pr_monitors().await;
     assert_eq!(pending(&svc, &id).await, Vec::<String>::new());
 
     // An overlap that ends (the other PR merged) is quiet too.
-    forge.edit_quiet(|s| s.open_prs = listing(vec![]));
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![])));
     svc.poll_pr_monitors().await;
     assert_eq!(pending(&svc, &id).await, Vec::<String>::new());
     assert!(!flush(&svc, &ws, &id).await);
@@ -90,7 +90,7 @@ async fn a_new_overlapping_pr_wakes_once() {
 #[tokio::test]
 async fn an_unreadable_listing_keeps_the_last_known_overlaps() {
     let (_db, _root, svc, forge, ws, owner) = setup().await;
-    forge.edit_quiet(|s| s.open_prs = listing(vec![open(7, "main", &["src/a.rs"])]));
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![open(7, "main", &["src/a.rs"])])));
     let id = register(&svc, &ws, &owner).await.monitor_id;
 
     forge.edit_quiet(|s| s.fail_open_prs = true);
@@ -100,10 +100,10 @@ async fn an_unreadable_listing_keeps_the_last_known_overlaps() {
     // Readable again: #7 was known all along, only #8 is new.
     forge.edit_quiet(|s| {
         s.fail_open_prs = false;
-        s.open_prs = listing(vec![
+        s.open_prs = Some(listing(vec![
             open(7, "main", &["src/a.rs"]),
             open(8, "main", &["src/a.rs", "src/b.rs"]),
-        ]);
+        ]));
     });
     svc.poll_pr_monitors().await;
     assert_eq!(pending(&svc, &id).await, vec![line(8, 2)]);
@@ -116,15 +116,15 @@ async fn overlaps_first_known_after_registration_are_adopted_silently() {
     // Unsupported at registration: nothing known to compare against.
     let id = register(&svc, &ws, &owner).await.monitor_id;
 
-    forge.edit_quiet(|s| s.open_prs = listing(vec![open(7, "main", &["src/a.rs"])]));
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![open(7, "main", &["src/a.rs"])])));
     svc.poll_pr_monitors().await;
     assert_eq!(pending(&svc, &id).await, Vec::<String>::new());
 
     forge.edit_quiet(|s| {
-        s.open_prs = listing(vec![
+        s.open_prs = Some(listing(vec![
             open(7, "main", &["src/a.rs"]),
             open(8, "main", &["src/b.rs"]),
-        ]);
+        ]));
     });
     svc.poll_pr_monitors().await;
     assert_eq!(pending(&svc, &id).await, vec![line(8, 1)]);
@@ -134,11 +134,11 @@ async fn overlaps_first_known_after_registration_are_adopted_silently() {
 #[tokio::test]
 async fn many_new_overlaps_are_capped_in_the_wake() {
     let (_db, _root, svc, forge, ws, owner) = setup().await;
-    forge.edit_quiet(|s| s.open_prs = listing(vec![]));
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![])));
     let id = register(&svc, &ws, &owner).await.monitor_id;
 
     forge.edit_quiet(|s| {
-        s.open_prs = listing(
+        s.open_prs = Some(listing(
             (1..=5)
                 .map(|n| {
                     open(
@@ -152,7 +152,7 @@ async fn many_new_overlaps_are_capped_in_the_wake() {
                     )
                 })
                 .collect(),
-        );
+        ));
     });
     svc.poll_pr_monitors().await;
     assert_eq!(
@@ -172,10 +172,10 @@ async fn snapshot_lists_overlapping_open_prs() {
     use intent_core::WorkspaceApi;
     let (_db, _root, svc, forge, ws, _owner) = setup().await;
     forge.edit_quiet(|s| {
-        s.open_prs = listing(vec![
+        s.open_prs = Some(listing(vec![
             open(7, "main", &["src/b.rs", "docs/x.md"]),
             open(8, "release", &["src/a.rs"]),
-        ]);
+        ]));
     });
     let snap = svc
         .pr_state(ws.clone(), 42, Some("o/r".into()))
@@ -197,7 +197,7 @@ async fn snapshot_lists_overlapping_open_prs() {
     );
 
     // No overlap: an empty, known answer.
-    forge.edit_quiet(|s| s.open_prs = listing(vec![open(9, "main", &["src/c.rs"])]));
+    forge.edit_quiet(|s| s.open_prs = Some(listing(vec![open(9, "main", &["src/c.rs"])])));
     let snap = svc
         .pr_state(ws.clone(), 42, Some("o/r".into()))
         .await

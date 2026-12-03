@@ -1621,8 +1621,15 @@ async fn traffic_attributes_real_monitor_http_pages_and_on_demand_cache_reuse() 
         c.rest_requests + c.graphql_requests - 1,
         "all requests after the failed observation belong to its fallback"
     );
+    // The PR read plus the poll's open-PR files listing (`Discovery`).
+    let monitor_requests: u64 = fallback_snapshot
+        .counts
+        .iter()
+        .filter(|((caller, _), _)| *caller == Caller::PrMonitor)
+        .map(|(_, c)| c.rest_requests + c.graphql_requests)
+        .sum();
     assert_eq!(
-        c.rest_requests + c.graphql_requests,
+        monitor_requests,
         (mock.calls("") - before) as u64,
         "service counts agree with actual server requests"
     );

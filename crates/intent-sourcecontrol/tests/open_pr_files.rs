@@ -40,7 +40,7 @@ fn node(number: u64, base: &str, changed: u64, files: &[&str]) -> Value {
     })
 }
 
-fn listing(total: u64, nodes: Vec<Value>) -> Value {
+fn listing(total: u64, nodes: &[Value]) -> Value {
     json!({"totalCount": total, "nodes": nodes})
 }
 
@@ -53,7 +53,7 @@ async fn maps_open_prs_with_their_files_and_completeness() {
     mock.edit(|s| {
         s.open_prs = listing(
             2,
-            vec![
+            &[
                 node(7, "main", 2, &["src/a.rs", "src/b.rs"]),
                 node(8, "release", 150, &many),
             ],
@@ -87,7 +87,7 @@ async fn maps_open_prs_with_their_files_and_completeness() {
 async fn more_open_prs_than_one_page_is_incomplete() {
     let _serial = SERIAL.lock().await;
     let mock = MockQwen::start(10978).await;
-    mock.edit(|s| s.open_prs = listing(101, vec![node(7, "main", 1, &["a"])]));
+    mock.edit(|s| s.open_prs = listing(101, &[node(7, "main", 1, &["a"])]));
     let read = mock
         .sc
         .open_pr_files(&RepoRef::new("paged", "r"))
@@ -103,10 +103,10 @@ async fn one_read_per_repo_is_reused_until_it_ages_out() {
     let _serial = SERIAL.lock().await;
     let mock = MockQwen::start(10978).await;
     let repo = RepoRef::new("reuse", "r");
-    mock.edit(|s| s.open_prs = listing(1, vec![node(7, "main", 1, &["a"])]));
+    mock.edit(|s| s.open_prs = listing(1, &[node(7, "main", 1, &["a"])]));
     let first = mock.sc.open_pr_files(&repo).await.unwrap().unwrap();
-    mock.edit(|s| s.open_prs = listing(1, vec![node(8, "main", 1, &["b"])]));
-    advance(MAX_AGE - Duration::from_secs(1)).await;
+    mock.edit(|s| s.open_prs = listing(1, &[node(8, "main", 1, &["b"])]));
+    advance(MAX_AGE.checked_sub(Duration::from_secs(1)).unwrap()).await;
     let reused = mock.sc.open_pr_files(&repo).await.unwrap().unwrap();
     assert_eq!(reused, first);
     assert_eq!(mock.calls(QUERY), 1);
@@ -131,7 +131,7 @@ async fn a_failed_read_is_not_reused() {
     let repo = RepoRef::new("failed", "r");
     let failed = mock.sc.open_pr_files(&repo).await;
     assert!(matches!(failed, Err(Error::Api(_))), "{failed:?}");
-    mock.edit(|s| s.open_prs = listing(1, vec![node(7, "main", 1, &["a"])]));
+    mock.edit(|s| s.open_prs = listing(1, &[node(7, "main", 1, &["a"])]));
     let read = mock.sc.open_pr_files(&repo).await.unwrap().unwrap();
     assert_eq!(read.prs[0].number, 7);
     assert_eq!(mock.calls(QUERY), 2);

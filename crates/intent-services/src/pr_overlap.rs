@@ -198,7 +198,9 @@ mod tests {
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
         let mut prs = vec![open(42, "main", &own)];
         // PR 100 + n shares n + 1 files; 99 ties with 111 on 12 files.
-        prs.extend((0..12).map(|n| open(100 + n, "main", &own[..=n as usize])));
+        prs.extend(
+            (0..12_usize).map(|n| open(100 + u64::try_from(n).unwrap(), "main", &own[..=n])),
+        );
         prs.push(open(99, "main", &own[..12]));
         let read = compute(&listing(prs), 42, "main").unwrap();
         assert_eq!(read.total, 13);

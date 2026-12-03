@@ -9891,7 +9891,15 @@ mod tests {
             .into(),
             head_sha: Some(head.into()),
             head_ref: Some(pick(b, "feat", "feat-rebased").into()),
-            overlapping_prs: None,
+            overlapping_prs: Some(
+                std::iter::once(7)
+                    .chain(b.then_some(8))
+                    .map(|number| crate::pr_overlap::OverlapMark {
+                        number,
+                        shared_files: 1,
+                    })
+                    .collect(),
+            ),
             conversation_count: pick(b, 1, 3),
             review_comment_count: pick(b, 2, 5),
             requirements: MergeRequirements {
