@@ -109,7 +109,7 @@ impl Rig {
 
     /// Run `op` on process A, park it right before its write, let B commit
     /// `change` to the same note, then release A and return its result.
-    async fn race<T: Send + 'static>(
+    async fn race<T: Send + std::fmt::Debug + 'static>(
         &self,
         id: &NoteId,
         op: impl Future<Output = intent_core::Result<T>> + Send + 'static,
