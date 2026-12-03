@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 
 pub fn in_subprocess(test_name: &str) -> bool {
+    use super::nested_run_timed_out;
     use intentd_test_support::GuardedChild;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     if std::env::var("INTENTD_CLAUDE_NPX_TEST").as_deref() == Ok(test_name) {
         return false;
@@ -66,9 +66,9 @@ pub fn in_subprocess(test_name: &str) -> bool {
     }
     let mut child = GuardedChild::spawn(&mut cmd).unwrap();
     let status = child
-        .wait_with_timeout(super::test_timeout(Duration::from_secs(180)))
+        .wait_with_timeout(intentd_test_support::TEST_BUDGET)
         .unwrap()
-        .expect("isolated Claude WSS test timed out");
+        .unwrap_or_else(|| nested_run_timed_out(test_name, &log_path));
     assert!(
         status.success(),
         "{test_name}: {}",

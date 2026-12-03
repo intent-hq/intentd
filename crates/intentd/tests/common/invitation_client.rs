@@ -96,7 +96,7 @@ pub(crate) async fn wss_rpc(ws: &mut Ws, id: i64, method: &str, params: Value) -
         .expect("send rpc frame");
     loop {
         let next = timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(30)),
+            intentd_test_support::capped_test_timeout(Duration::from_secs(30)),
             ws.next(),
         )
         .await
@@ -125,8 +125,8 @@ pub(crate) async fn await_workspace_updated(
     pred: impl Fn(&Value) -> bool,
 ) -> Value {
     eprintln!("await workspace:updated ({what})");
-    let deadline =
-        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(30));
+    let deadline = tokio::time::Instant::now()
+        + intentd_test_support::capped_test_timeout(Duration::from_secs(30));
     loop {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
