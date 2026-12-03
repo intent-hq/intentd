@@ -126,11 +126,11 @@ impl Rig {
     }
 }
 
-fn task(status: TaskStatus) -> Option<TaskMetadata> {
-    Some(TaskMetadata {
+fn task(status: TaskStatus) -> TaskMetadata {
+    TaskMetadata {
         status,
         ..TaskMetadata::default()
-    })
+    }
 }
 
 fn tag_b(note: &mut Note) {
@@ -149,7 +149,7 @@ fn status_of(note: &Note) -> TaskStatus {
 async fn task_status_retries_another_process_write() {
     let Some(pool) = pool().await else { return };
     let rig = rig(&pool, "meta-status").await;
-    let id = rig.insert("t1", task(TaskStatus::NotStarted)).await;
+    let id = rig.insert("t1", Some(task(TaskStatus::NotStarted))).await;
 
     let a = rig.a.clone();
     let (ws, note) = (rig.ws.clone(), id.clone());
@@ -176,7 +176,7 @@ async fn task_status_retries_another_process_write() {
 async fn task_status_with_expected_version_still_conflicts() {
     let Some(pool) = pool().await else { return };
     let rig = rig(&pool, "meta-status-cas").await;
-    let id = rig.insert("t1", task(TaskStatus::NotStarted)).await;
+    let id = rig.insert("t1", Some(task(TaskStatus::NotStarted))).await;
 
     let a = rig.a.clone();
     let (ws, note) = (rig.ws.clone(), id.clone());
@@ -257,7 +257,7 @@ async fn note_update_tags_retries_another_process_write() {
 async fn mark_as_task_retries_another_process_write() {
     let Some(pool) = pool().await else { return };
     let rig = rig(&pool, "meta-mark").await;
-    let id = rig.insert("t1", task(TaskStatus::NotStarted)).await;
+    let id = rig.insert("t1", Some(task(TaskStatus::NotStarted))).await;
 
     let a = rig.a.clone();
     let (ws, note) = (rig.ws.clone(), id.clone());
@@ -282,8 +282,8 @@ async fn mark_as_task_retries_another_process_write() {
 async fn set_relations_retries_another_process_write() {
     let Some(pool) = pool().await else { return };
     let rig = rig(&pool, "meta-relations").await;
-    let blocker = rig.insert("t0", task(TaskStatus::NotStarted)).await;
-    let id = rig.insert("t1", task(TaskStatus::NotStarted)).await;
+    let blocker = rig.insert("t0", Some(task(TaskStatus::NotStarted))).await;
+    let id = rig.insert("t1", Some(task(TaskStatus::NotStarted))).await;
 
     let a = rig.a.clone();
     let (ws, note, deps) = (rig.ws.clone(), id.clone(), vec![blocker.clone()]);
@@ -308,7 +308,7 @@ async fn set_relations_retries_another_process_write() {
 async fn assign_agent_retries_another_process_write() {
     let Some(pool) = pool().await else { return };
     let rig = rig(&pool, "meta-assign").await;
-    let id = rig.insert("t1", task(TaskStatus::NotStarted)).await;
+    let id = rig.insert("t1", Some(task(TaskStatus::NotStarted))).await;
     let agent = AgentId::from(format!("agent-{}", uuid::Uuid::new_v4()).as_str());
 
     let a = rig.a.clone();
