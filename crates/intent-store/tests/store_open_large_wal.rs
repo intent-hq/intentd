@@ -24,8 +24,6 @@ const STALL: Duration = Duration::from_secs(11);
 static STALL_WAL_READ: AtomicBool = AtomicBool::new(false);
 /// WAL reads that stalled.
 static STALLS: AtomicU64 = AtomicU64::new(0);
-/// Serializes the tests: the VFS and its counters are process-global.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[repr(C)]
 struct ShimFile {
