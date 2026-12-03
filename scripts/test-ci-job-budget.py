@@ -130,6 +130,12 @@ class AssessTests(unittest.TestCase):
         self.assertEqual(row.timeouts, 1)
         self.assertEqual(row.level, "fail")
 
+    def test_timed_out_conclusion_is_a_timeout(self):
+        # GitHub's job schema also reports an explicit `timed_out` conclusion.
+        jobs = [job("check", 25)] * 9 + [job("check", 40.1, "timed_out")]
+        row = self.assess(jobs)["check"]
+        self.assertEqual((row.timeouts, row.samples, row.level), (1, 10, "fail"))
+
     def test_early_cancellation_is_not_a_timeout(self):
         # A superseded or ejected queue entry cancels its jobs early.
         jobs = [job("check", 20)] * 9 + [job("check", 21.3, "cancelled")]
@@ -253,6 +259,43 @@ class CliTests(unittest.TestCase):
         self.assertIn("status=completed", calls)
         self.assertIn("per_page=5", calls)
         self.assertIn("filter=all", calls)
+
+
+    def test_fetch_pages_through_runs_and_jobs(self):
+        # A run with many re-run attempts lists over 100 jobs; the timeout is
+        # on the second page. --runs above 100 needs a second runs page.
+        pages = self.dir / "pages"
+        pages.mkdir()
+        filler = {"name": "route", "conclusion": "success", "started_at": "2026-12-03T06:59:00Z", "completed_at": "2026-12-03T07:00:00Z"}
+        timeout = {"name": "check", "conclusion": "cancelled", "started_at": "2026-12-03T06:59:00Z", "completed_at": "2026-12-03T07:39:12Z"}
+        (pages / "runs1").write_text(json.dumps({"workflow_runs": [{"id": n} for n in range(1, 101)]}))
+        (pages / "runs2").write_text(json.dumps({"workflow_runs": [{"id": 101}, {"id": 102}]}))
+        (pages / "jobs1").write_text(json.dumps({"jobs": [filler] * 100}))
+        (pages / "jobs2").write_text(json.dumps({"jobs": [timeout]}))
+        (pages / "empty").write_text(json.dumps({"jobs": []}))
+        bin_dir = self.dir / "bin"
+        bin_dir.mkdir()
+        log = self.dir / "gh.log"
+        gh = bin_dir / "gh"
+        gh.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> {log}\n"
+            "case \"$*\" in\n"
+            f"  *workflows/ci.yml/runs*\&page=1) cat {pages}/runs1 ;;\n"
+            f"  *workflows/ci.yml/runs*\&page=2) cat {pages}/runs2 ;;\n"
+            f"  *runs/102/jobs*\&page=1) cat {pages}/jobs1 ;;\n"
+            f"  *runs/102/jobs*\&page=2) cat {pages}/jobs2 ;;\n"
+            f"  *jobs*\&page=1) cat {pages}/empty ;;\n"
+            "  *) exit 9 ;;\n"
+            "esac\n"
+        )
+        gh.chmod(0o755)
+        result = self.run_cli("--repo", "intent-hq/intentd", "--runs", "102", env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("1 timeout", result.stdout)
+        calls = log.read_text()
+        self.assertIn("per_page=100&page=2", calls)
+        self.assertNotIn("runs/103", calls)
 
 
 if __name__ == "__main__":

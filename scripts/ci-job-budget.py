@@ -10,8 +10,9 @@ This makes that drift visible before the ejections start.
 For each job of the workflow with an integer `timeout-minutes`, it reads the
 jobs of the last N completed runs (every attempt, so a timed-out job that was
 re-run still counts) and reports p50, p90 and the longest run. A cancelled job
-that ran to within 30 seconds of its limit is a timeout; earlier
-cancellations (superseded or ejected queue entries) are ignored.
+that ran to within 30 seconds of its limit, or one GitHub concludes
+`timed_out`, is a timeout; earlier cancellations (superseded or ejected
+queue entries) are ignored.
 
 Levels: `fail` on any timeout or p90 >= --fail of the limit, `warn` on
 p90 >= --warn, `few` under --min-samples finished runs. Exit 1 on any
@@ -123,7 +124,7 @@ def assess(limits, jobs, *, warn=0.75, fail=0.85, min_samples=5):
             continue
         name = job["name"]
         conclusion = job.get("conclusion")
-        timed_out = conclusion == "cancelled" and took >= limit.minutes - TIMEOUT_SLACK_MINUTES
+        timed_out = conclusion == "timed_out" or (conclusion == "cancelled" and took >= limit.minutes - TIMEOUT_SLACK_MINUTES)
         if conclusion not in ("success", "failure") and not timed_out:
             continue
         owners[name] = limit
@@ -155,11 +156,26 @@ def gh_json(path):
     return json.loads(result.stdout)
 
 
+def pages(path, field, limit=None):
+    """Items of a paginated list endpoint, up to `limit` (all when None)."""
+    per_page = min(limit or 100, 100)
+    items = []
+    page = 1
+    while limit is None or len(items) < limit:
+        batch = gh_json(f"{path}&per_page={per_page}&page={page}").get(field, [])
+        items.extend(batch)
+        if len(batch) < per_page:
+            break
+        page += 1
+    return items[:limit]
+
+
 def fetch(repo, workflow, event, runs):
-    listing = gh_json(f"repos/{repo}/actions/workflows/{workflow}/runs?event={event}&status=completed&per_page={runs}")
+    listing = pages(f"repos/{repo}/actions/workflows/{workflow}/runs?event={event}&status=completed", "workflow_runs", runs)
     jobs = []
-    for run in listing.get("workflow_runs", [])[:runs]:
-        jobs.extend(gh_json(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all&per_page=100").get("jobs", []))
+    for run in listing:
+        # filter=all keeps earlier attempts, so a timed-out job that was re-run still counts.
+        jobs.extend(pages(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all", "jobs"))
     return jobs
 
 
