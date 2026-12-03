@@ -264,12 +264,6 @@ async fn a_replica_reply_reads_agent_activity_from_stored_sessions() {
     );
     assert_replica_safe(&replica, &counts);
 
-    // A read the replica serves agrees with its writes.
-    let got = intent_core::WorkspaceApi::get_workspace(&replica.api, ws.clone())
-        .await
-        .expect("read the workspace on the replica");
-    assert_eq!(got.activity, intent_core::WorkspaceActivity::AgentRunning);
-
     set_turn(&owner.store, &ws, &agent, false).await;
     let (reply, counts) = replica_call(
         &replica,

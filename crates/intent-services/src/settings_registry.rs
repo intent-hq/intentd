@@ -1290,7 +1290,11 @@ fn parse_document(text: &str) -> Result<(DocumentMut, SettingsFile)> {
 pub(crate) fn stored_guest_cap(text: Option<&str>) -> Result<u32> {
     match text {
         None => Ok(SettingsFile::default().sharing.max_guests_per_workspace),
-        Some(text) => Ok(parse_document(text)?.1.sharing.max_guests_per_workspace),
+        // As the registry loads a stored document: legacy keys tolerated.
+        Some(text) => Ok(SettingsFile::parse_str_with_legacy(text)?
+            .0
+            .sharing
+            .max_guests_per_workspace),
     }
 }
 

@@ -159,7 +159,7 @@ async fn newer_attribution_schedule_cancels_retry_without_cross_workspace_cancel
 /// recomputes after its own writes, the owner after its own). A recompute
 /// that read the note before a newer edit, and writes after the newer
 /// edit's recompute, must not replace the newer attribution: the write is
-/// guarded by the note revision the recompute read.
+/// guarded by the note content the recompute read.
 #[intent_test_macros::daemon_test]
 async fn a_stale_recompute_does_not_overwrite_a_newer_attribution() {
     let (_tmp, services, bus, ws, _other_ws, id) = setup().await;

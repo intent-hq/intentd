@@ -23,6 +23,7 @@ mod line_attribution_retry;
 mod note_write_lock;
 mod orphan_flag_race;
 mod place_attachment_source_path;
+mod replica_settings;
 pub(crate) mod retire_workspace;
 mod skill_list;
 mod task_list_latency;

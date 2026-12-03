@@ -12697,13 +12697,13 @@ impl Services {
             attributions: map,
         };
         self.park_write_step("line_attribution_persist").await;
-        // Guarded by the revision read above: the owner and a replica each
-        // recompute after their own edits, and a recompute that read an
-        // older revision must not replace a newer edit's attribution (that
-        // edit's own recompute writes it). It writes and announces nothing.
+        // Guarded by the content read above: the owner and a replica each
+        // recompute after their own edits, and a recompute that read older
+        // content must not replace a newer edit's attribution (that edit's
+        // own recompute writes it). It writes and announces nothing.
         if !self
             .store
-            .upsert_note_line_attribution_at_rev(&data, note.rev)
+            .upsert_note_line_attribution_if_content(&data, &note.content)
             .await?
         {
             return Ok(data);

@@ -99,9 +99,9 @@ pub const ACCEPTED_OWNER_LOCAL: &[(&str, &str)] = &[
          line attribution (derived data; the recompute is store-only, like the request-safe \
          `note.lineAttribution.computeNow`). The debounce and the shutdown drain are per \
          process. Replica-safe: a replica recomputes after its own writes, and the write \
-         is guarded by the note revision the recompute read \
-         (`upsert_note_line_attribution_at_rev`), so of two processes' recomputes an older \
-         one never replaces a newer edit's attribution",
+         is guarded by the note content the recompute read \
+         (`upsert_note_line_attribution_if_content`), so of two processes' recomputes an \
+         older one never replaces a newer edit's attribution",
     ),
     (
         "agent_attention",

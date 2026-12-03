@@ -760,13 +760,12 @@ parity_test!(line_attribution_round_trip, |store, tenant| {
 });
 
 parity_test!(
-    line_attribution_write_is_guarded_by_the_read_rev,
+    line_attribution_write_is_guarded_by_the_read_content,
     |store, tenant| {
         store
             .insert_note(&note("lr", "Lines", "a", "2026-07-01T00:00:00Z"))
             .await
             .unwrap();
-        let rev = store.get_note(&ws(), &nid("lr")).await.unwrap().rev;
         let at = |computed_at: String| LineAttributionData {
             note_id: nid("lr"),
             workspace_id: ws(),
@@ -775,16 +774,12 @@ parity_test!(
         };
         let current = at(format!("current-{tenant}"));
         assert!(store
-            .upsert_note_line_attribution_at_rev(&current, rev)
+            .upsert_note_line_attribution_if_content(&current, "a")
             .await
             .unwrap());
-        // Computed from a revision the note has since left: nothing written.
+        // Computed from content the note no longer holds: nothing written.
         assert!(!store
-            .upsert_note_line_attribution_at_rev(&at("stale".into()), rev - 1)
-            .await
-            .unwrap());
-        assert!(!store
-            .upsert_note_line_attribution_at_rev(&at("ahead".into()), rev + 1)
+            .upsert_note_line_attribution_if_content(&at("stale".into()), "older")
             .await
             .unwrap());
         assert_eq!(
@@ -800,7 +795,7 @@ parity_test!(
             ..at("gone".into())
         };
         assert!(!store
-            .upsert_note_line_attribution_at_rev(&missing, rev)
+            .upsert_note_line_attribution_if_content(&missing, "a")
             .await
             .unwrap());
     }

@@ -20,22 +20,23 @@ impl Store {
     }
 
     /// [`Self::upsert_note_line_attribution`] for an attribution computed
-    /// from the note at revision `rev`: written only while the note is still
-    /// at `rev`, checked in the same statement. Two processes may each
-    /// recompute a note after their own edits; a recompute that read an
-    /// older revision then writes nothing, so it never replaces the
-    /// attribution of a newer edit (whose own recompute writes it). Returns
-    /// whether it wrote.
+    /// from the note's `content`: written only while the note still holds
+    /// that content, checked in the same statement. Two processes may each
+    /// recompute a note after their own edits; a recompute that read older
+    /// content then writes nothing, so it never replaces the attribution of
+    /// a newer edit (whose own recompute writes it). A metadata write
+    /// (title, tags, task status) leaves the content, so it never drops a
+    /// recompute. Returns whether it wrote.
     ///
     /// # Errors
     ///
     /// Returns `Error::Internal` if the database operation fails.
-    pub async fn upsert_note_line_attribution_at_rev(
+    pub async fn upsert_note_line_attribution_if_content(
         &self,
         data: &LineAttributionData,
-        rev: i64,
+        content: &str,
     ) -> Result<bool> {
-        dispatch!(self, backend => backend.upsert_note_line_attribution_at_rev(data, rev).await)
+        dispatch!(self, backend => backend.upsert_note_line_attribution_if_content(data, content).await)
     }
 
     /// Load the persisted attribution snapshot for a note, or `None` if never
@@ -84,10 +85,10 @@ impl crate::SqliteStore {
         .await
     }
 
-    pub async fn upsert_note_line_attribution_at_rev(
+    pub async fn upsert_note_line_attribution_if_content(
         &self,
         data: &LineAttributionData,
-        rev: i64,
+        content: &str,
     ) -> Result<bool> {
         let attributions_json = serde_json::to_string(&data.attributions).map_err(|e| {
             Error::Internal(format!(
@@ -99,7 +100,7 @@ impl crate::SqliteStore {
             let written = sqlx::query(
                 "INSERT INTO note_line_attribution (note_id, workspace_id, computed_at, attributions_json) \
                  SELECT ?, ?, ?, ? WHERE EXISTS \
-                   (SELECT 1 FROM note WHERE workspace_id = ? AND id = ? AND rev = ?) \
+                   (SELECT 1 FROM note WHERE workspace_id = ? AND id = ? AND content = ?) \
                  ON CONFLICT(workspace_id, note_id) DO UPDATE SET \
                    computed_at = excluded.computed_at, \
                    attributions_json = excluded.attributions_json",
@@ -110,7 +111,7 @@ impl crate::SqliteStore {
             .bind(&attributions_json)
             .bind(data.workspace_id.as_str())
             .bind(data.note_id.as_str())
-            .bind(rev)
+            .bind(content)
             .execute(self.write_pool())
             .await
             .map_err(|e| Error::Internal(format!("upsert note_line_attribution failed: {e}")))?

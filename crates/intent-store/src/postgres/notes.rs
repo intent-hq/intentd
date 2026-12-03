@@ -896,10 +896,10 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
-    pub async fn upsert_note_line_attribution_at_rev(
+    pub async fn upsert_note_line_attribution_if_content(
         &self,
         data: &LineAttributionData,
-        rev: i64,
+        content: &str,
     ) -> Result<bool> {
         let attributions_json = serde_json::to_string(&data.attributions).map_err(|e| {
             Error::Internal(format!(
@@ -908,13 +908,13 @@ impl PgStore {
         })?;
         let mut tx = self.begin_write().await?;
         // Under the tenant writer lock, so no note write lands between the
-        // revision check and the write.
+        // content check and the write.
         let written = sqlx::query(
             "INSERT INTO note_line_attribution \
                  (tenant_id, note_id, workspace_id, computed_at, attributions_json) \
              SELECT $1, $2, $3, $4, $5 WHERE EXISTS \
                (SELECT 1 FROM note WHERE tenant_id = $1 AND workspace_id = $3 AND id = $2 \
-                AND rev = $6) \
+                AND content = $6) \
              ON CONFLICT (tenant_id, workspace_id, note_id) DO UPDATE SET \
                computed_at = excluded.computed_at, \
                attributions_json = excluded.attributions_json",
@@ -924,7 +924,7 @@ impl PgStore {
         .bind(data.workspace_id.as_str())
         .bind(&data.computed_at)
         .bind(&attributions_json)
-        .bind(rev)
+        .bind(content)
         .execute(&mut *tx)
         .await
         .map_err(internal("upsert note_line_attribution failed"))?
