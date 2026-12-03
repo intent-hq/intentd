@@ -367,3 +367,142 @@ async fn remove_agent_from_tasks_retries_another_process_write() {
         .is_empty());
     assert_eq!(stored.tags, vec!["from-b".to_string()]);
 }
+
+fn agent() -> AgentId {
+    AgentId::from(format!("agent-{}", uuid::Uuid::new_v4()).as_str())
+}
+
+/// The retry re-derives the task from B's row: an assignee B added while
+/// A's status write was parked is kept, not overwritten by A's first read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_status_retry_keeps_another_process_task_change() {
+    let Some(pool) = pool().await else { return };
+    let rig = rig(&pool, "meta-status-task").await;
+    let id = rig.insert("t1", Some(task(TaskStatus::NotStarted))).await;
+    let added = agent();
+
+    let a = rig.a.clone();
+    let (ws, note) = (rig.ws.clone(), id.clone());
+    let b_added = added.clone();
+    rig.race(
+        &id,
+        async move {
+            a.task_update_note_status(ws, note, "in_progress".into(), None, None)
+                .await
+        },
+        move |note| {
+            note.metadata
+                .task
+                .as_mut()
+                .unwrap()
+                .assigned_agent_ids
+                .push(b_added);
+        },
+    )
+    .await
+    .expect("the status write retries");
+
+    let stored = rig.stored(&id).await;
+    let task = stored.metadata.task.as_ref().unwrap();
+    assert_eq!(task.status, TaskStatus::InProgress);
+    assert_eq!(task.assigned_agent_ids, vec![added], "B's assignee is kept");
+}
+
+/// The retry re-runs the terminal guard: B completes the task while its own
+/// linked agent's reopen is parked, so the retry refuses the reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_status_retry_reruns_the_terminal_guard() {
+    let Some(pool) = pool().await else { return };
+    let rig = rig(&pool, "meta-status-guard").await;
+    let linked = agent();
+    let id = rig
+        .insert(
+            "t1",
+            Some(TaskMetadata {
+                status: TaskStatus::NotStarted,
+                assigned_agent_ids: vec![linked.clone()],
+                ..TaskMetadata::default()
+            }),
+        )
+        .await;
+
+    let a = rig.a.clone();
+    let (ws, note) = (rig.ws.clone(), id.clone());
+    let done = rig
+        .race(
+            &id,
+            async move {
+                a.task_update_note_status(ws, note, "in_progress".into(), None, Some(linked))
+                    .await
+            },
+            |note| note.metadata.task.as_mut().unwrap().status = TaskStatus::Complete,
+        )
+        .await
+        .expect("the guarded write answers with an advisory");
+
+    assert_eq!(done.status, TaskStatus::Complete);
+    assert!(done.advisory.is_some(), "the reopen is refused: {done:?}");
+    assert_eq!(status_of(&rig.stored(&id).await), TaskStatus::Complete);
+}
+
+/// The retry re-runs the occupancy guard: B assigns a live agent while A's
+/// unforced assignment of another agent is parked, so the retry refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assign_agent_retry_reruns_the_occupancy_guard() {
+    let Some(pool) = pool().await else { return };
+    let rig = rig(&pool, "meta-assign-guard").await;
+    let id = rig.insert("t1", Some(task(TaskStatus::NotStarted))).await;
+    let live = agent();
+    rig.b
+        .insert_agent_session(&fixtures::session(&live, &rig.ws))
+        .await
+        .expect("live session");
+
+    let a = rig.a.clone();
+    let (ws, note, agent_id) = (rig.ws.clone(), id.clone(), agent().0);
+    let b_live = live.clone();
+    let done = rig
+        .race(
+            &id,
+            async move { a.assign_agent(ws, note, agent_id, None).await },
+            move |note| {
+                let task = note.metadata.task.as_mut().unwrap();
+                task.assigned_agent_ids.push(b_live);
+                task.status = TaskStatus::InProgress;
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(done, Err(Error::InvalidParams(ref m)) if m.contains("already being worked")),
+        "the retry sees B's live assignee: {done:?}"
+    );
+    let stored = rig.stored(&id).await;
+    assert_eq!(
+        stored.metadata.task.as_ref().unwrap().assigned_agent_ids,
+        vec![live]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn note_update_metadata_with_expected_version_still_conflicts() {
+    let Some(pool) = pool().await else { return };
+    let rig = rig(&pool, "meta-title-cas").await;
+    let id = rig.insert("n1", None).await;
+
+    let a = rig.a.clone();
+    let (ws, note) = (rig.ws.clone(), id.clone());
+    let done = rig
+        .race(
+            &id,
+            async move {
+                a.update_note_metadata(ws, note, Some("Title from A".into()), None, Some(0), None)
+                    .await
+            },
+            tag_b,
+        )
+        .await;
+
+    assert!(matches!(done, Err(Error::Conflict { .. })), "{done:?}");
+    assert_eq!(rig.stored(&id).await.title, "Title");
+}

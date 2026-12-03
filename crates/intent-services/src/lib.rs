@@ -27876,11 +27876,11 @@ impl WorkspaceApi for Services {
             let is_spec = note_id.as_str() == "spec";
             // Spec title cannot be modified (matches the TS peer).
             let title = title.filter(|_| !is_spec);
+            let changed = title.is_some() || tags.is_some();
             let mut attempt = 0;
             loop {
                 attempt += 1;
                 let mut note = fetch_note_peer(&store, &workspace_id, &note_id).await?;
-                let changed = title.is_some() || tags.is_some();
                 apply_title_and_tags(&mut note, title.as_ref(), tags.as_ref());
                 if !changed {
                     return Ok(NoteUpdateMetadataResult {
@@ -29065,8 +29065,9 @@ impl WorkspaceApi for Services {
                 // Validation + cycle/tree checks read the same workspace snapshot
                 // the write is based on (ALL notes, not just tasks — the
                 // tree-relative check walks `parent_id` chains that may cross
-                // non-task notes). The note's own row cannot change under the
-                // lane, but other notes' relations can: concurrent relation writes
+                // non-task notes). A change to the note's own row since this
+                // read fails the write and re-runs these checks (the retry
+                // above), but other notes' relations can change: concurrent relation writes
                 // are coordinator-driven and rare, and a racing write to another
                 // note that slips a stale cycle past the check degrades readiness
                 // for the tasks involved, not data integrity.
