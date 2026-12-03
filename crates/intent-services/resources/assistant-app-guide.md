@@ -1312,6 +1312,14 @@ You can retire any agent, including a workspace's last top-level agent. An agent
 cannot retire itself while it is the workspace's last top-level agent. Delegated
 agents can always be retired.
 
+Where available, **Replace Agent** on a top-level agent opens a dialog with a hand-off
+instruction you can edit and a model picker that starts on the agent's current model.
+**Request handoff** sends the instruction as a chat message: the agent starts a fresh
+replacement with the same name, on the picked model, hands over its work, and then
+retires. Older versions may differ.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/modals/ReplaceAgentModal.svelte; src/shared/utils/{replace-agent-handoff,replace-agent-eligibility}.ts; messages/en.json. -->
+
 Grouped by status, Home sorts workspaces into **Needs you**, **Running**, **Waiting**,
 and **Done & idle**, in that priority order. **Running** covers an agent at work, a
 running command script such as a build or test, or an agent's background task such as
@@ -2372,14 +2380,15 @@ asking the user to edit them in the app.
 
 The Spec shows a warning from 100 KB; above 200 KB it opens as plain text. To
 clean up, use the broom button (**Tidy up notes**) in the **Context** header, or
-**Tidy up** on these Spec warnings and on the truncated-Spec banner. Each starts
-one general agent named **Notes tidy-up** (translated in other languages) with its
-start date and time. It reviews the workspace notes and agents, asks before it
+**Tidy up** on these Spec warnings and on the truncated-Spec banner. Each opens a
+dialog with a model picker (the workspace default to start) and the editable
+instructions. **Start agent** starts one general agent named **Notes tidy-up**
+(translated in other languages) with its start date and time. It reviews the workspace notes and agents, asks before it
 deletes notes or rewrites the Spec (it may propose a new title), and retires itself
 when done. These buttons are hidden where you cannot start agents, such as in a
 retired workspace or without agent access. Older versions may differ.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{MultiSelectTabbedSidebar,NoteWithComments}.svelte; src/features/layout/tab-types/TruncatedNoteView.svelte; src/store/renderer/slices/workspace-agents/sagas/agent-creation-saga.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/workspace/{MultiSelectTabbedSidebar,NoteWithComments}.svelte; src/features/layout/tab-types/TruncatedNoteView.svelte; src/features/notes/components/NotesTidyUpModal.svelte; src/store/renderer/slices/workspace-agents/sagas/agent-creation-saga.ts; messages/en.json. -->
 
 In test builds that include **Back to rendered view**, use **Edit Raw Markdown**
 in a note's **…** menu to edit Markdown directly; large notes otherwise stay
