@@ -88,6 +88,10 @@ pub(crate) const MAX_CRON_HOOK_TTL_MS: i64 = 7 * 86_400_000;
 /// and an explicit `ttlMs` is rejected at schedule time.
 pub(crate) const RUN_AT_GRACE_MS: i64 = 3_600_000;
 
+/// Shortest first run `hook.schedule` accepts when the calling eval bounds
+/// it: below this, a compile error would surface as a timeout.
+const MIN_FIRST_RUN_BUDGET: Duration = Duration::from_secs(1);
+
 /// Maximum hook name length (spec: name > 50 chars fails validation).
 pub(crate) const MAX_HOOK_NAME_LEN: usize = 50;
 /// Largest `cron` expression `hook.schedule` stores, in UTF-8 bytes. A valid
@@ -1194,6 +1198,16 @@ impl HookServicesExt for Services {
             .and_then(Value::as_u64)
             .map(Duration::from_millis)
             .filter(|budget| *budget < hook_timeout);
+        // Too little time to even compile the script: an engine timeout
+        // would hide a syntax error behind `firstRunTimedOut`.
+        if let Some(budget) = call_budget.filter(|b| *b < MIN_FIRST_RUN_BUDGET) {
+            return Err(Error::InvalidParams(format!(
+                "hook.schedule: only {} ms of this call's budget is left for the first run \
+                 (at least {} ms is needed); schedule the hook in a new workspace_api call",
+                budget.as_millis(),
+                MIN_FIRST_RUN_BUDGET.as_millis()
+            )));
+        }
         let api: Arc<dyn WorkspaceApi> = Arc::new(self.clone());
         let is_sub_agent = self.hook_owner_is_sub_agent(agent_id).await;
         let outcome = run_hook_script(
@@ -3214,6 +3228,27 @@ mod tests {
         .await
         .expect_err("a throwing first run rejects the call");
         assert!(out.contains("first run failed"), "{out}");
+        assert!(svc
+            .store()
+            .list_hooks_by_agent(&owner)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_run_without_time_to_compile_is_rejected() {
+        let (_db, _root, svc, ws, owner) = setup().await;
+        let out = schedule_within_call_budget(
+            &svc,
+            &ws,
+            &owner,
+            Duration::from_millis(5_500),
+            "return {dispatch:",
+        )
+        .await
+        .expect_err("a first run with under 1 s left is rejected");
+        assert!(out.contains("of this call's budget is left"), "{out}");
         assert!(svc
             .store()
             .list_hooks_by_agent(&owner)

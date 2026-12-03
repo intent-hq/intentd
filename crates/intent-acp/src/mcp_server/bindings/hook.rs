@@ -323,6 +323,7 @@ mod tests {
     struct SpyApi {
         cancel_called: AtomicBool,
         schedule_called: AtomicBool,
+        schedule_params: Mutex<Option<Value>>,
         get_called: AtomicBool,
         list_include_retired: Mutex<Option<bool>>,
         sub_agent_monitored: Vec<(u64, Option<String>)>,
@@ -363,9 +364,10 @@ mod tests {
             &self,
             _workspace_id: WorkspaceId,
             _agent_id: AgentId,
-            _params: Value,
+            params: Value,
         ) -> BoxFuture<'_, Result<Value>> {
             self.schedule_called.store(true, Ordering::SeqCst);
+            *self.schedule_params.lock().unwrap() = Some(params);
             Box::pin(async { Ok(json!({ "ok": true })) })
         }
 
@@ -638,5 +640,29 @@ mod tests {
         .await
         .expect("list dispatched");
         assert_eq!(*spy.list_include_retired.lock().unwrap(), Some(true));
+    }
+
+    /// The first-run budget comes from the calling eval, never the agent: a
+    /// caller-supplied `validationBudgetMs` (e.g. 0, to skip validation) is
+    /// overwritten with the eval's remaining time less the reply reserve.
+    #[tokio::test]
+    async fn schedule_overwrites_the_first_run_budget_from_the_eval() {
+        let (spy, api, ws) = spy();
+        let caller = AgentId::from("agent-caller");
+        dispatch(
+            &api,
+            &ws,
+            Some(&caller),
+            EvalBudget::starting_now(Duration::from_secs(30)),
+            "schedule",
+            &json!({ "name": "w", "delayMs": 60_000, "code": "return;", "validationBudgetMs": 0 }),
+        )
+        .await
+        .expect("schedule dispatched");
+        let params = spy.schedule_params.lock().unwrap().clone().expect("params");
+        let budget = params[HOOK_VALIDATION_BUDGET_PARAM]
+            .as_u64()
+            .expect("budget set");
+        assert!((20_000..=25_000).contains(&budget), "{params}");
     }
 }
