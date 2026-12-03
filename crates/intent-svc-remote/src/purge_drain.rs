@@ -9,34 +9,71 @@
 use std::collections::HashMap;
 
 use intent_core::remote_launch::{FinalStopReason, RemoteDrain, RemoteDrainHold};
-use intent_core::{AgentId, Result, WorkspaceId};
+use intent_core::{AgentId, Error, Result, WorkspaceId};
 use intent_services::feature_api::Services;
 
 use crate::{Node, RemoteFeature};
 
-/// See the module docs. Agents placed under an ended lease are skipped:
-/// their machine can no longer push for them. A final stop recorded earlier
-/// (a deleted agent's) is waited for too.
+/// A machine as the drain sees it.
+#[derive(Clone)]
+enum Machine {
+    Live(Node),
+    /// Removed (`remoteMachines.remove`): its credential and leases are
+    /// gone, so nothing it holds can push here any more.
+    Gone,
+    /// Unknown for now (links closed, node mode, a missing token): it may
+    /// still push, so its agents hold the purge.
+    Unavailable,
+}
+
+/// The machines the drain has looked up, each once.
+struct Machines<'a> {
+    feature: &'a RemoteFeature,
+    svc: &'a Services,
+    seen: HashMap<String, Machine>,
+}
+
+impl Machines<'_> {
+    async fn get(&mut self, id: &str) -> Machine {
+        if let Some(machine) = self.seen.get(id) {
+            return machine.clone();
+        }
+        let machine = match self.feature.node(self.svc, id).await {
+            Ok(node) => Machine::Live(node),
+            Err(Error::NotFound(_)) => Machine::Gone,
+            Err(error) => {
+                tracing::warn!(machine = %id, %error, "purge: a remote agent's machine is unavailable");
+                Machine::Unavailable
+            }
+        };
+        self.seen.insert(id.to_owned(), machine.clone());
+        machine
+    }
+}
+
+/// See the module docs. Only agents and final stops on a machine's current
+/// lease count: a removed machine, or an ended lease, can no longer push.
+/// A final stop recorded earlier (a deleted agent's) is waited for too.
 pub(crate) async fn drain(
     feature: &RemoteFeature,
     svc: &Services,
     workspace_id: &WorkspaceId,
     agent_ids: &[AgentId],
 ) -> Result<RemoteDrain> {
-    let mut machines: HashMap<String, (Node, Vec<AgentId>)> = HashMap::new();
-    let mut unresolved: Vec<RemoteDrainHold> = Vec::new();
+    let mut lookup = Machines {
+        feature,
+        svc,
+        seen: HashMap::new(),
+    };
+    let mut waits: HashMap<String, (Node, Vec<AgentId>)> = HashMap::new();
+    let mut unavailable: Vec<(AgentId, String)> = Vec::new();
     let mut stopped = Vec::new();
     for record in svc.store().get_remote_agents(agent_ids).await? {
-        let node = match feature.node(svc, &record.node_id).await {
-            Ok(node) => node,
-            Err(error) => {
-                tracing::warn!(agent = %record.agent_id, machine = %record.node_id, %error, "purge: the remote agent's machine is unavailable; no final stop");
-                unresolved.push(RemoteDrainHold {
-                    agent_id: record.agent_id,
-                    machine_name: machine_name(svc, &record.node_id).await,
-                    machine_id: record.node_id,
-                    online: false,
-                });
+        let node = match lookup.get(&record.node_id).await {
+            Machine::Live(node) => node,
+            Machine::Gone => continue,
+            Machine::Unavailable => {
+                unavailable.push((record.agent_id, record.node_id));
                 continue;
             }
         };
@@ -52,62 +89,108 @@ pub(crate) async fn drain(
         )
         .await;
         stopped.push(record.agent_id.clone());
-        machines
+        waits
             .entry(record.node_id)
             .or_insert_with(|| (node, Vec::new()))
             .1
             .push(record.agent_id);
     }
     for stop in svc.store().list_workspace_final_stops(workspace_id).await? {
-        if let Some((_, agents)) = machines.get_mut(&stop.machine_id) {
-            if !agents.contains(&stop.agent_id) {
-                agents.push(stop.agent_id);
-            }
+        let Machine::Live(node) = lookup.get(&stop.machine_id).await else {
+            continue;
+        };
+        if node.status().lease_id != stop.lease_id {
             continue;
         }
-        if let Ok(node) = feature.node(svc, &stop.machine_id).await {
-            if node.status().lease_id == stop.lease_id {
-                machines.insert(stop.machine_id, (node, vec![stop.agent_id]));
-            }
+        let agents = &mut waits
+            .entry(stop.machine_id)
+            .or_insert_with(|| (node, Vec::new()))
+            .1;
+        if !agents.contains(&stop.agent_id) {
+            agents.push(stop.agent_id);
         }
     }
 
     let connect_budget = feature.tuning().remove_timeout;
-    let mut waits = tokio::task::JoinSet::new();
-    for (node, agents) in machines.values() {
-        let (node, agents) = (node.clone(), agents.clone());
+    let mut pending = tokio::task::JoinSet::new();
+    for (machine_id, (node, agents)) in &waits {
+        let (machine_id, node, agents) = (machine_id.clone(), node.clone(), agents.clone());
         // caller-binding: allow — waits on one machine's stop acks; touches no capability gate
-        waits.spawn(async move {
+        pending.spawn(async move {
             let started = tokio::time::Instant::now();
             let connected = matches!(
                 tokio::time::timeout_at(started + connect_budget, node.connect()).await,
                 Ok(Ok(()))
             );
             // An unreachable machine cannot ack now; its stops stay queued.
-            if connected {
+            let unconfirmed = if connected {
                 node.wait_stops(&agents, started + node.remove_budget())
-                    .await;
-            }
+                    .await
+            } else {
+                agents
+            };
+            (machine_id, unconfirmed)
         });
     }
-    while waits.join_next().await.is_some() {}
+    // Unacknowledged stops hold the purge even without a durable record: a
+    // final stop whose record could not be written is queued in memory only.
+    let mut unconfirmed: Vec<(AgentId, String)> = Vec::new();
+    while let Some(joined) = pending.join_next().await {
+        if let Ok((machine_id, agents)) = joined {
+            unconfirmed.extend(agents.into_iter().map(|a| (a, machine_id.clone())));
+        }
+    }
 
-    let mut holds = unresolved;
-    for stop in svc.store().list_workspace_final_stops(workspace_id).await? {
-        let status = machines
-            .get(&stop.machine_id)
-            .map(|(node, _)| node.status());
-        let named = status
+    let mut holds = Vec::new();
+    for (agent_id, machine_id) in unavailable {
+        holds.push(RemoteDrainHold {
+            agent_id,
+            machine_name: machine_name(svc, &machine_id).await,
+            machine_id,
+            online: false,
+        });
+    }
+    for (agent_id, machine_id) in unconfirmed {
+        let status = waits.get(&machine_id).map(|(node, _)| node.status());
+        let name = status
             .as_ref()
             .map(|s| s.node_name.clone())
-            .filter(|name| !name.is_empty());
+            .filter(|n| !n.is_empty());
+        holds.push(RemoteDrainHold {
+            agent_id,
+            machine_name: match name {
+                Some(name) => name,
+                None => machine_name(svc, &machine_id).await,
+            },
+            online: status.is_some_and(|s| s.connected),
+            machine_id,
+        });
+    }
+    for stop in svc.store().list_workspace_final_stops(workspace_id).await? {
+        if holds.iter().any(|hold| hold.agent_id == stop.agent_id) {
+            continue;
+        }
+        let (name, online) = match lookup.get(&stop.machine_id).await {
+            Machine::Gone => continue,
+            Machine::Live(node) => {
+                let status = node.status();
+                if status.lease_id != stop.lease_id {
+                    continue;
+                }
+                (
+                    Some(status.node_name).filter(|n| !n.is_empty()),
+                    status.connected,
+                )
+            }
+            Machine::Unavailable => (None, false),
+        };
         holds.push(RemoteDrainHold {
             agent_id: stop.agent_id,
-            machine_name: match named {
+            machine_name: match name {
                 Some(name) => name,
                 None => machine_name(svc, &stop.machine_id).await,
             },
-            online: status.is_some_and(|s| s.connected),
+            online,
             machine_id: stop.machine_id,
         });
     }

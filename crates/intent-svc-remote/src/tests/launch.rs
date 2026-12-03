@@ -2343,3 +2343,58 @@ async fn a_purge_drain_reports_an_unacknowledged_final_stop_as_a_hold() {
     link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
     f.node.shutdown();
 }
+
+/// An unacknowledged final stop holds the purge even when its record is
+/// gone (a stop whose record could not be written is queued in memory
+/// only): the drain reports the agents the machine did not acknowledge.
+#[tokio::test]
+async fn a_purge_drain_holds_an_unacknowledged_stop_without_a_record() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let drain = spawn_purge_drain(&f, vec![agent.clone()]);
+    let stop_id = link.stop_for(&agent).await;
+    sqlx::query("DELETE FROM remote_final_stop WHERE agent_id = ?")
+        .bind(agent.as_str())
+        .execute(f.backend.store().write_pool())
+        .await
+        .unwrap();
+    let drained = drain.await.unwrap().unwrap();
+    assert_eq!(
+        drained
+            .holds
+            .iter()
+            .map(|h| &h.agent_id)
+            .collect::<Vec<_>>(),
+        vec![&agent]
+    );
+    link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+    f.node.shutdown();
+}
+
+/// A machine removed while it still had an idle agent of the workspace can
+/// no longer push into the folder: the drain neither stops nor holds that
+/// agent, though its placement record stays (intent#10664 review).
+#[tokio::test]
+async fn a_purge_drain_skips_agents_of_a_removed_machine() {
+    let (f, _link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let machine_id = f.node.status().node_id;
+    f.backend
+        .call("remove", serde_json::json!({ "machineId": machine_id }))
+        .await
+        .expect("remove");
+    assert!(
+        f.backend
+            .store()
+            .get_remote_agent(&agent)
+            .await
+            .unwrap()
+            .is_some(),
+        "removing a machine keeps its agents' placement records"
+    );
+    let drained = spawn_purge_drain(&f, vec![agent.clone()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained, intent_core::remote_launch::RemoteDrain::default());
+}

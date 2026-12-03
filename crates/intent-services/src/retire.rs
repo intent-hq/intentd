@@ -438,14 +438,30 @@ impl Services {
     /// ([`crate::feature_ports::RemoteLaunchPort::drain_for_purge`]). Returns
     /// the agents stopped, or, while a final stop is still pending (a
     /// machine offline or slow, or an earlier delete's stop), the refusal
-    /// naming the machines; the stops stay recorded, so a later retire finds
-    /// them acknowledged. The caller is never stopped mid-call: a remote
-    /// caller holds the folder too.
+    /// naming the machines; the stops stay recorded and keep being resent.
+    /// A later retire stops the agents again; a machine that already
+    /// removed their checkouts acknowledges that at once. A remote agent purging its own workspace is
+    /// refused: it cannot be stopped mid-call.
     async fn drain_remote_agents_for_purge(
         &self,
         ws: &Workspace,
         caller: Option<&AgentId>,
     ) -> Result<std::result::Result<Vec<AgentId>, intent_core::RetireRefusal>> {
+        // A remote agent purging its own standalone workspace pushes into
+        // the folder itself and cannot be stopped mid-call: refused before
+        // any other agent is stopped.
+        if let Some(caller) = caller {
+            if let Some(record) = self.store.get_remote_agent(caller).await? {
+                if record.workspace_id == ws.id {
+                    return Err(Error::InvalidInput(format!(
+                        "workspace {} cannot be retired by its own remote agent {caller}: \
+                         its machine pushes into the folder; retire it from the app or \
+                         another agent",
+                        ws.id
+                    )));
+                }
+            }
+        }
         let agents: Vec<AgentId> = self
             .store
             .list_agent_session_summaries(&ws.id)
@@ -454,24 +470,10 @@ impl Services {
             .map(|s| s.id.clone())
             .filter(|a| Some(a) != caller)
             .collect();
-        let mut drain = self
+        let drain = self
             .feature_remote_launch_port()
             .drain_for_purge(self, &ws.id, &agents)
             .await?;
-        if let Some(caller) = caller {
-            if let Some(record) = self.store.get_remote_agent(caller).await? {
-                if record.workspace_id == ws.id {
-                    drain
-                        .holds
-                        .push(intent_core::remote_launch::RemoteDrainHold {
-                            agent_id: caller.clone(),
-                            machine_name: record.node_id.clone(),
-                            machine_id: record.node_id,
-                            online: true,
-                        });
-                }
-            }
-        }
         if drain.holds.is_empty() {
             if !drain.stopped.is_empty() {
                 tracing::info!(workspace = %ws.id, agents = drain.stopped.len(), "purge: remote agents stopped and their work saved into the folder");
