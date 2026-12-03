@@ -493,6 +493,12 @@ pub(crate) struct IdentityParks {
     pub(crate) write: OnceLock<Arc<intentd_test_support::PausePoint>>,
 }
 
+/// Write step ([`Services::park_write_step`]) that parks an unversioned note
+/// metadata write (task status, relations, assignees, title and tags) on its
+/// first attempt, so a test can commit another process's write of the same
+/// note in that window.
+const NOTE_METADATA_WRITE_STEP: &str = "note_metadata_write";
+
 /// Shared state of lease-guarded delivery (`Services::delivery_guards`).
 #[derive(Default)]
 pub(crate) struct DeliveryGuards {
@@ -518,14 +524,6 @@ pub(crate) struct DeliveryGuards {
     /// path's reduced-stack guard has no room for that.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) identity: IdentityParks,
-    /// Test seam: parks an unversioned note metadata write (task status,
-    /// relations, assignees, title and tags) on its first attempt, after its
-    /// read and checks and right before the store write, so a test can
-    /// commit another process's write of the same note in that window.
-    /// Unset in production. Kept here for the same stack reason as
-    /// `identity`.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(crate) note_metadata_write: OnceLock<Arc<intentd_test_support::PausePoint>>,
     /// Drain retries already made per agent after failed queue claim writes
     /// (`Services::schedule_queue_claim_retry`); a successful claim clears
     /// the agent's count.
@@ -3859,27 +3857,24 @@ impl Services {
     }
 
     /// Test seam: park the first attempt of an unversioned note metadata
-    /// write right before its store write.
+    /// write right before its store write. It is the write step
+    /// `"note_metadata_write"` ([`Services::park_write_step`]): a plain
+    /// `Services` field, so a request-safe metadata write under the request
+    /// scope reaches no process-local gate through this seam.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn with_note_metadata_write_park(
         self,
         park: Arc<intentd_test_support::PausePoint>,
     ) -> Self {
-        let _ = self.delivery_guards.note_metadata_write.set(park);
-        self
+        self.with_write_step_park(NOTE_METADATA_WRITE_STEP, park)
     }
 
     /// Park an unversioned note metadata write's first attempt when the
     /// test seam is armed; a no-op in production and on retries.
     async fn park_note_metadata_write(&self, attempt: usize) {
-        #[cfg(any(test, feature = "test-hooks"))]
         if attempt == 1 {
-            if let Some(park) = self.delivery_guards.note_metadata_write.get() {
-                park.pause().await;
-            }
+            self.park_write_step(NOTE_METADATA_WRITE_STEP).await;
         }
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let _ = attempt;
     }
 
     /// Test seam: park a primary identity apply right before its write.
@@ -3920,7 +3915,9 @@ impl Services {
     /// `"browser_pin_migrate"`, `"pending_questions_marker"`,
     /// `"pending_proposals"`, `"attention_raise"`, `"queue_publish"`,
     /// `"queue_adopt"` (a queue refresh between the store's read and the
-    /// adoption of the stored rows).
+    /// adoption of the stored rows), [`NOTE_METADATA_WRITE_STEP`] (an
+    /// unversioned note metadata write's first attempt, after its read and
+    /// checks and right before the store write).
     #[doc(hidden)]
     #[cfg_attr(
         not(any(test, feature = "test-hooks")),
