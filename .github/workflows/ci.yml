@@ -133,6 +133,9 @@ jobs:
           # bigmem slot and check bursts; and the ranking is per run, so a
           # concurrent PR's check can take the last xl slot before this run's
           # coverage-changed asks, leaving it a bigmem slot.
+          # gitlab-fixtures (the queue-only GitLab feature suite split out of
+          # check) ties daemon-lifecycle-linux on minutes and is listed after
+          # it, so it takes a slot last and otherwise bursts to WarpBuild.
           # Minutes are typical PR / merge-queue durations. release-fast-path
           # (release branches only) and the gate keep the `runners` mapping.
           SLOT_JOBS: >-
@@ -147,7 +150,8 @@ jobs:
             {"key":"pi-session-paths","label":"ubuntu-24.04","minutes":1,"legs":[22,24],"events":["merge_group","push"]},
             {"key":"coverage-all","label":"gh-linux-16x","rust":true,"minutes":22,"events":["merge_group"],"pools":["xl"]},
             {"key":"coverage-e2e","label":"gh-linux-16x","rust":true,"minutes":11,"events":["merge_group"]},
-            {"key":"daemon-lifecycle-linux","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]}
+            {"key":"daemon-lifecycle-linux","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]},
+            {"key":"gitlab-fixtures","label":"gh-linux-16x","rust":true,"minutes":4,"events":["merge_group"]}
             ]
           LINUX_RUNNER_DISABLED: ${{ vars.CI_LINUX_RUNNER_DISABLED }}
           WINDOWS_RUNNER_DISABLED: ${{ vars.CI_WINDOWS_RUNNER_DISABLED }}
@@ -363,7 +367,7 @@ jobs:
             for (const key of ['windows', 'macos']) core.setOutput(`${key}_burst`, String(burst[key]));
       # coverage-changed (through `slots`, which lists it for pull_request
       # only) takes its burst runner (WarpBuild) in the merge queue.
-      # check, coverage-all, coverage-e2e and the Linux daemon-lifecycle leg read
+      # check, gitlab-fixtures, coverage-all, coverage-e2e and the Linux daemon-lifecycle leg read
       # their own merge_group `slots` entries, so only as many take a slot as
       # are free and the rest burst to WarpBuild (the slot hosts raise
       # fs.inotify.max_user_instances to 32768 for their parallel daemons).
@@ -544,11 +548,17 @@ jobs:
     runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['check'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
     # The cold-cache check job exhausted its 20-minute budget after its tests
     # passed in run 37305697722. Allow completion/cache margin without changing
-    # individual test timeouts. In the merge queue it may now run on an 8-CPU
-    # bigmem slot (PR p90 19 min there, plus the queue-only GitLab feature
-    # build), so it gets the slot budget, still under the queue's 60-minute
-    # check response timeout (coverage-all 55, coverage-e2e 45).
-    timeout-minutes: 40
+    # individual test timeouts. In the merge queue it may run on an 8-CPU
+    # bigmem slot. Its queue median grew from ~17 to ~29 min in two weeks (the
+    # Postgres stack guards, #3815, added ~5 min; Clippy and the source lints
+    # ~3.5 more), and on the slowest slots it hit the former 40-minute limit
+    # with every test green (5 of 60 queue runs on 2026-12-02/03, run
+    # 47054288483). The queue-only GitLab feature build moved to
+    # `gitlab-fixtures`; without it those slots still take ~34 min, so 45 keeps
+    # headroom under the queue's 60-minute check response timeout
+    # (coverage-all 55, coverage-e2e 45, store-postgres 45). The daily
+    # ci-job-budget.yml run reports when a job nears its limit again.
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -708,21 +718,6 @@ jobs:
         env:
           INTENTD_ASSERT_BOUND_CALLER: "1"
         run: cargo test --workspace --test '*_lint'
-      # This target requires explicit cold mock authority. Ordinary/default
-      # daemon builds never register these transports; keep the feature lane
-      # mandatory in the merge queue so default target selection cannot hide
-      # auth coverage. Defer this separate feature build during PR iteration;
-      # CI Gate requires check to succeed against the queue's merged tree.
-      - name: GitLab auth, invitations and checkout over real sockets with explicit test transports
-        if: github.event_name == 'merge_group'
-        env:
-          INTENTD_ASSERT_BOUND_CALLER: "1"
-        # The invitation and checkout files are modules of suite targets
-        # (tests/suite_*.rs); the module filter keeps the run to their tests.
-        run: |
-          cargo test --locked -p intentd --features repository-test-fixtures --test e2e_wss_gitlab_auth -- --test-threads=2
-          cargo test --locked -p intentd --features repository-test-fixtures --test suite_wss_g_r --test suite_wss_repo -- --test-threads=2 e2e_wss_invite_join_gitlab:: e2e_repository_resource_read::
-
       - uses: ./.github/actions/cargo-tools
         with:
           tools: cargo-shear
@@ -892,6 +887,62 @@ jobs:
         run: |
           echo "pwsh: $(command -v pwsh) ($(pwsh --version)); XDG_CACHE_HOME=$XDG_CACHE_HOME; ulimit -s: $(ulimit -s)"
           cargo test -p intentd-sitter --test 'install_ps1_*'
+  # GitLab auth, invitations and checkout need explicit cold mock authority
+  # (the repository-test-fixtures feature). Ordinary/default daemon builds
+  # never register these transports; keep the feature lane mandatory in the
+  # merge queue so default target selection cannot hide auth coverage, and
+  # defer this separate feature build during PR iteration. CI Gate requires it
+  # against the queue's merged tree. It ran as the last compile of `check`
+  # until that job hit its time limit with every test green (run 47054288483);
+  # here it runs alongside `check` on its own slot (route's SLOT_JOBS).
+  # Queue p50 about 4.5 min as a `check` step, up to 6.5 on the slowest slots;
+  # 30 minutes leaves room for a cold compile of intentd's fixture build.
+  gitlab-fixtures:
+    name: GitLab fixture suite
+    if: ${{ !cancelled() && needs.route.result == 'success' && github.event_name == 'merge_group' }}
+    needs: route
+    runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['gitlab-fixtures'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v7
+      - name: Configure the self-hosted compiler cache
+        shell: bash
+        env:
+          INTENT_SCCACHE_ENDPOINT: ${{ vars.INTENT_SCCACHE_ENDPOINT }}
+          INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
+          INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
+        run: python3 scripts/setup-sccache.py
+      - name: Install libssl-dev if missing
+        run: |
+          if ! pkg-config --exists openssl; then
+            ./scripts/apt-retry.sh libssl-dev
+          fi
+      - name: Resolve pinned Rust channel
+        id: toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-10-16 (PR 187 env-passed inputs, PR 186 install retry)
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - name: Fetch locked crates (retries crates.io network errors)
+        run: python3 -I -B scripts/fetch-locked-crates.py
+      - name: GitLab auth, invitations and checkout over real sockets with explicit test transports
+        env:
+          INTENTD_ASSERT_BOUND_CALLER: "1"
+        # The invitation and checkout files are modules of suite targets
+        # (tests/suite_*.rs); the module filter keeps the run to their tests.
+        run: |
+          cargo test --locked -p intentd --features repository-test-fixtures --test e2e_wss_gitlab_auth -- --test-threads=2
+          cargo test --locked -p intentd --features repository-test-fixtures --test suite_wss_g_r --test suite_wss_repo -- --test-threads=2 e2e_wss_invite_join_gitlab:: e2e_repository_resource_read::
   # Windows cross lint, pull requests and merge queue: the native production
   # check and target-gated Clippy for the Windows GNU target on a Linux
   # runner, so a Windows-only lint error (an import only
@@ -2526,6 +2577,7 @@ jobs:
       - name: Test native CI routing and gate results
         run: |
           python3 -I -B scripts/test-ci-native-routing.py
+          python3 -I -B scripts/test-ci-job-budget.py
           python3 -I -B scripts/test-supersede-push-runs.py
           python3 -I -B scripts/test-merge-queue-fail-fast.py
       - name: Install release cache regression compiler
@@ -3002,7 +3054,7 @@ jobs:
     name: CI Gate
     if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ${{ fromJSON(needs.route.outputs.runners || '{}')['ubuntu-24.04'] || fromJSON('["ubuntu-24.04"]') }}
-    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, daemon-lifecycle, check, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres, passkey]
+    needs: [route, pr-static, release-fast-path, supersede, cache-smoke, daemon-lifecycle, check, gitlab-fixtures, windows-cross-lint, macos-cross-lint, build, windows, coverage-e2e, coverage-all, coverage-changed, pr-title, docs-pr-scope, conflict-markers, monorepo-consumer-checks, deb-packaging, release-scripts, install-ps1, pi-session-paths, store-postgres, passkey]
     steps:
       - name: Check results
         run: |
@@ -3031,6 +3083,7 @@ jobs:
               optional cache-smoke "${{ needs.cache-smoke.result }}"
               optional daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
               "$slow" check "${{ needs.check.result }}"
+              optional gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
               "$slow" windows-cross-lint "${{ needs.windows-cross-lint.result }}"
               "$slow" macos-cross-lint "${{ needs.macos-cross-lint.result }}"
               optional build "${{ needs.build.result }}"
@@ -3055,6 +3108,7 @@ jobs:
               require cache-smoke "${{ needs.cache-smoke.result }}"
               require daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
               require check "${{ needs.check.result }}"
+              require gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
               require windows-cross-lint "${{ needs.windows-cross-lint.result }}"
               optional macos-cross-lint "${{ needs.macos-cross-lint.result }}"
               require build "${{ needs.build.result }}"
@@ -3096,6 +3150,7 @@ jobs:
               optional cache-smoke "${{ needs.cache-smoke.result }}"
               optional daemon-lifecycle "${{ needs.daemon-lifecycle.result }}"
               optional check "${{ needs.check.result }}"
+              optional gitlab-fixtures "${{ needs.gitlab-fixtures.result }}"
               optional windows-cross-lint "${{ needs.windows-cross-lint.result }}"
               optional macos-cross-lint "${{ needs.macos-cross-lint.result }}"
               "$build" build "${{ needs.build.result }}"
