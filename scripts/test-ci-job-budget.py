@@ -205,11 +205,13 @@ class CliTests(unittest.TestCase):
         self.workflow.write_text(WORKFLOW)
         self.summary = self.dir / "summary.md"
 
-    def run_cli(self, *args, env=None):
+    def run_cli(self, *args, stub_dir=None):
+        env = dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary))
+        if stub_dir:
+            env["PATH"] = f"{stub_dir}{os.pathsep}{env['PATH']}"
         return subprocess.run(
             [sys.executable, "-I", "-B", str(SCRIPT), "--workflow-file", str(self.workflow), *args],
-            capture_output=True, text=True, timeout=30,
-            env={**os.environ, "GITHUB_STEP_SUMMARY": str(self.summary), **(env or {})},
+            capture_output=True, text=True, timeout=30, env=env,
         )
 
     def jobs_file(self, jobs):
@@ -241,7 +243,7 @@ class CliTests(unittest.TestCase):
         gh = bin_dir / "gh"
         gh.write_text("#!/bin/sh\necho 'HTTP 403: rate limited' >&2\nexit 1\n")
         gh.chmod(0o755)
-        result = self.run_cli("--repo", "intent-hq/intentd", env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+        result = self.run_cli("--repo", "intent-hq/intentd", stub_dir=bin_dir)
         self.assertEqual(result.returncode, 2)
         self.assertIn("rate limited", result.stderr)
 
@@ -264,7 +266,7 @@ class CliTests(unittest.TestCase):
             "esac\n"
         )
         gh.chmod(0o755)
-        result = self.run_cli("--repo", "intent-hq/intentd", "--runs", "5", env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+        result = self.run_cli("--repo", "intent-hq/intentd", "--runs", "5", stub_dir=bin_dir)
         self.assertEqual(result.returncode, 1, result.stderr)
         calls = log.read_text()
         self.assertIn("event=merge_group", calls)
@@ -305,7 +307,7 @@ class CliTests(unittest.TestCase):
             "esac\n"
         )
         gh.chmod(0o755)
-        result = self.run_cli("--repo", "intent-hq/intentd", "--runs", "102", env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+        result = self.run_cli("--repo", "intent-hq/intentd", "--runs", "102", stub_dir=bin_dir)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("1 timeout", result.stdout)
         calls = log.read_text()
