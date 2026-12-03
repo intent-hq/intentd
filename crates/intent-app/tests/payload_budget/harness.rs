@@ -184,7 +184,8 @@ impl Reply {
 /// Per-frame read timeout; generous because debug builds serialize
 /// multi-megabyte offenders slowly. Scaled for slow (coverage) runners.
 fn frame_timeout() -> Duration {
-    intentd_test_support::test_timeout(Duration::from_secs(120))
+    // uncapped-budget: allow — this sweep runs under the 540 s nextest override
+    intentd_test_support::uncapped_test_timeout(Duration::from_secs(120))
 }
 
 impl Client {

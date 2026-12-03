@@ -767,8 +767,9 @@ async fn real_refresh_retains_in_flight_quota_and_ignores_old_token_rejection() 
         .directory
         .record_backoff(
             ticket.dispatch_stamp(),
+            // uncapped-budget: allow — a backoff instant that must stay before the 7200 s one below
             std::time::Instant::now()
-                + intentd_test_support::test_timeout(Duration::from_secs(3600))
+                + intentd_test_support::uncapped_test_timeout(Duration::from_secs(3600))
         )
         .unwrap());
     assert!(f
@@ -797,8 +798,9 @@ async fn real_refresh_retains_in_flight_quota_and_ignores_old_token_rejection() 
         .directory
         .record_backoff(
             ticket.dispatch_stamp(),
+            // uncapped-budget: allow — a backoff instant that must stay after the 3600 s one above
             std::time::Instant::now()
-                + intentd_test_support::test_timeout(Duration::from_secs(7200))
+                + intentd_test_support::uncapped_test_timeout(Duration::from_secs(7200))
         )
         .unwrap());
     let new_admission = f.admission(&server);

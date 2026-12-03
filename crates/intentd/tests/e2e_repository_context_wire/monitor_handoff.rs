@@ -19,8 +19,9 @@ async fn monitor_native_daemon_frontend_handoff() {
     }
     let mut agent: Option<intent_core::AgentId> = None;
     let mut sequence = 0;
-    let expires =
-        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(3600));
+    // uncapped-budget: allow — manual fixture held open for the frontend verifier
+    let expires = tokio::time::Instant::now()
+        + intentd_test_support::uncapped_test_timeout(Duration::from_secs(3600));
     loop {
         let socket = h.dir.path().join("intentd.sock");
         let status = common::await_wss_status(&socket).await;

@@ -968,7 +968,8 @@ async fn missing_unverified_secret_authority_and_quota_are_distinct_local_outcom
     test.directory
         .record_backoff(
             &ticket.stamp,
-            Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(60)),
+            // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
+            Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(60)),
         )
         .unwrap();
     test.refresh("updated");
@@ -980,7 +981,8 @@ async fn missing_unverified_secret_authority_and_quota_are_distinct_local_outcom
     assert_eq!(
         test.directory.record_backoff(
             &ticket.stamp,
-            Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(120))
+            // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
+            Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(120))
         ),
         Ok(false)
     );
@@ -1036,7 +1038,9 @@ async fn quota_during_refresh_preserves_longest_deadline_without_releasing_crede
         .reserve_mutation(RepositoryMutationKind::Refresh)
         .unwrap();
     test.directory.begin_mutation(&refresh).unwrap();
-    let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(120));
+    // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
+    let deadline =
+        Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(120));
     assert!(test
         .directory
         .record_backoff(&dispatched.stamp, deadline)
@@ -1089,8 +1093,9 @@ async fn quota_during_refresh_rejects_unknown_receipts_and_clears_after_compensa
             .reserve_mutation(RepositoryMutationKind::Refresh)
             .unwrap();
         test.directory.begin_mutation(&refresh).unwrap();
+        // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
         let deadline =
-            Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(120));
+            Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(120));
         assert!(test
             .directory
             .record_backoff(&dispatched.stamp, deadline)
@@ -1142,8 +1147,9 @@ async fn quota_during_refresh_cannot_contaminate_changed_account_descriptor_or_s
             .reserve_mutation(RepositoryMutationKind::Refresh)
             .unwrap();
         test.directory.begin_mutation(&refresh).unwrap();
+        // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
         let deadline =
-            Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(120));
+            Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(120));
         assert!(test
             .directory
             .record_backoff(&dispatched.stamp, deadline)
@@ -1221,7 +1227,9 @@ async fn quota_during_refresh_rejects_foreign_replaced_child_and_shutdown_stamps
         .reserve_mutation(RepositoryMutationKind::Refresh)
         .unwrap();
     test.directory.begin_mutation(&refresh).unwrap();
-    let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(120));
+    // uncapped-budget: allow — a backoff instant handed to the code under test, not a wait
+    let deadline =
+        Instant::now() + intentd_test_support::uncapped_test_timeout(Duration::from_secs(120));
     for stale in [&old.stamp, &foreign.stamp, &child.stamp] {
         assert!(!test.directory.record_backoff(stale, deadline).unwrap());
     }

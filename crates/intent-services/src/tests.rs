@@ -18166,8 +18166,9 @@ pub(crate) mod pr {
             user_code: "WXYZ-9876".into(),
             verification_uri: "https://github.com/login/device".into(),
             interval: 5,
+            // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
             deadline: tokio::time::Instant::now()
-                + intentd_test_support::test_timeout(std::time::Duration::from_secs(600)),
+                + intentd_test_support::uncapped_test_timeout(std::time::Duration::from_secs(600)),
             phase: crate::github_auth_ops::FlowPhase::Pending,
         };
         let id = seeded.wire_id();
@@ -18264,8 +18265,11 @@ pub(crate) mod pr {
                 user_code: "WXYZ-9876".into(),
                 verification_uri: "https://github.com/login/device".into(),
                 interval: 5,
+                // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
                 deadline: tokio::time::Instant::now()
-                    + intentd_test_support::test_timeout(std::time::Duration::from_secs(600)),
+                    + intentd_test_support::uncapped_test_timeout(std::time::Duration::from_secs(
+                        600,
+                    )),
                 phase: crate::github_auth_ops::FlowPhase::Denied,
             });
         }
@@ -18309,8 +18313,11 @@ pub(crate) mod pr {
                 user_code: "WXYZ-9876".into(),
                 verification_uri: "https://github.com/login/device".into(),
                 interval: 5,
+                // uncapped-budget: allow — a device-flow expiry that must not lapse mid-test, not a wait
                 deadline: tokio::time::Instant::now()
-                    + intentd_test_support::test_timeout(std::time::Duration::from_secs(600)),
+                    + intentd_test_support::uncapped_test_timeout(std::time::Duration::from_secs(
+                        600,
+                    )),
                 phase: crate::github_auth_ops::FlowPhase::Pending,
             });
         }

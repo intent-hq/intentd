@@ -14,6 +14,7 @@ use intent_store::postgres::{
 };
 use intent_store::{Error, Store};
 use intentd_test_support::test_timeout;
+use intentd_test_support::uncapped_test_timeout;
 
 use super::harness::{open_trapped, sqlite_store, test_db, trapped_db};
 
@@ -23,7 +24,8 @@ const KEY_1: [u8; 32] = [0x11; 32];
 const KEY_2: [u8; 32] = [0x22; 32];
 
 fn options() -> PostgresOptions {
-    let long = test_timeout(Duration::from_secs(60));
+    // uncapped-budget: allow — a writer budget that must outlast this test's capped waits
+    let long = uncapped_test_timeout(Duration::from_secs(60));
     PostgresOptions {
         writer: WriterLimits {
             wait_budget: long,

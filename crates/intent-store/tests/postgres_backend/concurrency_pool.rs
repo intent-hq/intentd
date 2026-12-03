@@ -12,6 +12,7 @@ use intent_core::Error;
 use intent_store::postgres::{self, PgPool, PoolSettings, PostgresOptions, TenantId, WriterLimits};
 use intent_store::Store;
 use intentd_test_support::test_timeout;
+use intentd_test_support::uncapped_test_timeout;
 
 use super::harness::{empty_db, hold_writer_lock, writer_lock_is_free, writer_lock_waiters};
 
@@ -40,7 +41,8 @@ async fn open_on(pool: &PgPool, tenant: &str, writer: WriterLimits) -> Store {
 /// One lock attempt spans the whole budget, so a waiting writer stays in the
 /// lock (never between a timed-out attempt and its retry) while observed.
 fn patient() -> WriterLimits {
-    let budget = test_timeout(Duration::from_secs(60));
+    // uncapped-budget: allow — a writer budget that must outlast this test's capped waits
+    let budget = uncapped_test_timeout(Duration::from_secs(60));
     WriterLimits {
         wait_budget: budget,
         lock_attempt: budget,

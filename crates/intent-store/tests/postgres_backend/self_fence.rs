@@ -17,6 +17,7 @@ use intent_store::postgres::{
 };
 use intent_store::{Error, NewEvent, Store, TenantFence};
 use intentd_test_support::test_timeout;
+use intentd_test_support::uncapped_test_timeout;
 use serde_json::json;
 
 use super::harness::{hold_writer_lock, sqlite_store, test_db, writer_lock_waiters};
@@ -24,7 +25,8 @@ use super::harness::{hold_writer_lock, sqlite_store, test_db, writer_lock_waiter
 const LONG_TTL: Duration = Duration::from_secs(60);
 
 fn options() -> PostgresOptions {
-    let long = test_timeout(Duration::from_secs(60));
+    // uncapped-budget: allow — a writer budget that must outlast this test's capped waits
+    let long = uncapped_test_timeout(Duration::from_secs(60));
     PostgresOptions {
         writer: WriterLimits {
             wait_budget: long,

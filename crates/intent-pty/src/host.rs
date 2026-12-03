@@ -1686,13 +1686,6 @@ mod tests {
         needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
     }
 
-    /// Deadline scale factor for slow environments (coverage runs export
-    /// `INTENTD_TEST_TIMEOUT_MULTIPLIER`), from the shared
-    /// [`intentd_test_support::test_timeout_multiplier`].
-    fn timeout_multiplier() -> f64 {
-        intentd_test_support::test_timeout_multiplier()
-    }
-
     /// Drain a live receiver until `needle` is seen or the deadline passes.
     async fn collect_until(
         rx: &mut broadcast::Receiver<Arc<OutputChunk>>,
@@ -1804,7 +1797,7 @@ mod tests {
 
     /// Poll `refresh_process` until the tracked state matches `want`.
     async fn wait_for_process(host: &PtyHost, id: PtyId, want: &PtyProcess) -> PtyProcess {
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         loop {
             let _ = host.refresh_process(id).unwrap();
             let seen = host.info(id).unwrap().process;
@@ -2059,8 +2052,8 @@ mod tests {
                     // so a missing marker at that point is genuine *loss*, not
                     // lateness. The generous deadline only guards against a
                     // drain that never completes on a badly overloaded host.
-                    let deadline =
-                        Instant::now() + Duration::from_secs(60).mul_f64(timeout_multiplier());
+                    let deadline = Instant::now()
+                        + intentd_test_support::test_timeout(Duration::from_secs(60));
                     loop {
                         let drained = host.reader_finished(id);
                         let out = host.scrollback(id).unwrap();
@@ -2290,7 +2283,7 @@ mod tests {
         // line before `attach()` subscribes, in which case the PID only ever
         // exists in scrollback and a live tail would wait out the whole
         // deadline. Honor INTENTD_TEST_TIMEOUT_MULTIPLIER for coverage runs.
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
 
         let grandchild: u32 = loop {
             let out = host.scrollback(id).unwrap();
@@ -2347,7 +2340,7 @@ mod tests {
 
         // Poll the scrollback snapshot for the descendant PID (see
         // kill_scope_leaves_no_process_group_orphan for why not a live tail).
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let descendant: u32 = loop {
             let out = host.scrollback(id).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2412,7 +2405,7 @@ mod tests {
             let (release, rx) = std::sync::mpsc::channel();
             let holder = std::thread::spawn(move || {
                 let completed = rx
-                    .recv_timeout(Duration::from_secs(10).mul_f64(timeout_multiplier()))
+                    .recv_timeout(intentd_test_support::test_timeout(Duration::from_secs(10)))
                     .is_ok();
                 drop(slave);
                 completed
@@ -2526,7 +2519,7 @@ mod tests {
         ];
         let trapped = host.spawn(spec).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let descendant: u32 = loop {
             let out = host.scrollback(trapped).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2550,7 +2543,7 @@ mod tests {
         assert!(!host.is_alive(plain));
         assert!(!host.is_alive(trapped));
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(descendant) {
             assert!(
                 Instant::now() < deadline,
@@ -2578,7 +2571,7 @@ mod tests {
         let trapped = host.spawn(spec).unwrap();
         let leader = host.pid(trapped).expect("leader pid");
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let descendant: u32 = loop {
             let out = host.scrollback(trapped).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2617,7 +2610,7 @@ mod tests {
         );
         assert_eq!(host.count(), 2, "sessions stay registered");
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(descendant) || !process_group_empty(leader) {
             assert!(
                 Instant::now() < deadline,
@@ -2707,7 +2700,7 @@ mod tests {
         let _ = std::fs::remove_file(&flag);
         assert!(exit.success, "shell exited cleanly");
 
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         let straggler: u32 = loop {
             let out = host.scrollback(id).unwrap();
             let text = String::from_utf8_lossy(&out);
@@ -2726,7 +2719,7 @@ mod tests {
         assert!(pid_alive(straggler), "straggler outlives the shell");
 
         host.reap_group_stragglers(id).await;
-        let deadline = Instant::now() + Duration::from_secs(10).mul_f64(timeout_multiplier());
+        let deadline = Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(straggler) {
             assert!(
                 Instant::now() < deadline,

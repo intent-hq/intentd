@@ -5,7 +5,7 @@ use super::*;
 use std::time::Instant;
 
 fn scaled(d: Duration) -> Duration {
-    d.mul_f64(intentd_test_support::test_timeout_multiplier())
+    intentd_test_support::test_timeout(d)
 }
 
 fn tail_bytes(backlog: &OutputChunk, tail: &ExitTail) -> Vec<u8> {

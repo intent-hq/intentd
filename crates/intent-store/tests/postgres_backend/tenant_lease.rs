@@ -18,6 +18,7 @@ use intent_store::postgres::{
 };
 use intent_store::{Error, Store};
 use intentd_test_support::test_timeout;
+use intentd_test_support::uncapped_test_timeout;
 
 use super::harness::{
     hold_writer_lock, sqlite_store, tenant_rows, test_db, writer_lock_waiters, TestDb,
@@ -29,7 +30,8 @@ const SHORT_TTL: Duration = Duration::from_millis(500);
 /// Patient writers: one lock attempt outlasts every wait in these tests, so
 /// a queued writer keeps its place in the row lock's queue.
 fn options() -> PostgresOptions {
-    let long = test_timeout(Duration::from_secs(60));
+    // uncapped-budget: allow — a writer budget that must outlast this test's capped waits
+    let long = uncapped_test_timeout(Duration::from_secs(60));
     PostgresOptions {
         writer: WriterLimits {
             wait_budget: long,

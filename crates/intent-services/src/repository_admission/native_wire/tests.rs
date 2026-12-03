@@ -2772,6 +2772,7 @@ fn native_request_waits_keep_production_bounds_and_stretch_with_the_test_multipl
     assert_eq!(ACQUIRE_BASE, Duration::from_secs(5));
     assert_eq!(READ_TIMEOUT_BASE, Duration::from_secs(10));
     assert_eq!(FRAME_TTL_BASE, Duration::from_secs(15));
+    // uncapped-budget: allow — checks request_wait against the same setting, not a budget
     let setting = std::env::var(intentd_test_support::TIMEOUT_MULTIPLIER_ENV).ok();
     for (wait, base) in [
         (acquire_wait(), ACQUIRE_BASE),

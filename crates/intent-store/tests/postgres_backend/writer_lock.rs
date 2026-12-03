@@ -8,6 +8,7 @@ use std::time::Duration;
 use intent_store::postgres::{self, PoolSettings, PostgresOptions, TenantId, WriterLimits};
 use intent_store::Store;
 use intentd_test_support::test_timeout;
+use intentd_test_support::uncapped_test_timeout;
 
 use crate::harness::{hold_writer_lock, test_db, writer_lock_is_free};
 use crate::writer_race::race_increments;
@@ -15,7 +16,8 @@ use crate::writer_race::race_increments;
 fn options() -> PostgresOptions {
     PostgresOptions {
         writer: WriterLimits {
-            wait_budget: test_timeout(Duration::from_secs(60)),
+            // uncapped-budget: allow — a writer budget that must outlast this test's capped waits
+            wait_budget: uncapped_test_timeout(Duration::from_secs(60)),
             ..WriterLimits::default()
         },
         ..PostgresOptions::default()

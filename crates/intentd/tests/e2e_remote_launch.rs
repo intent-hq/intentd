@@ -97,7 +97,7 @@ fn agent_home(node_dir: &Path, credential_id: &str, agent_id: &str) -> PathBuf {
 // Every wait in this suite is scaled and capped below nextest's kill, so a
 // stuck step fails with its own message instead of a bare "timed out"
 // (intentd#3972). `shared_budget_lint` rejects an uncapped one.
-use intentd_test_support::capped_test_timeout as step;
+use intentd_test_support::test_timeout as step;
 
 fn wait() -> Duration {
     step(Duration::from_secs(60))

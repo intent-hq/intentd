@@ -20,6 +20,7 @@ use intent_store::postgres::delete_probe::{self, DeleteProbe};
 use intent_store::postgres::{PgPool, PostgresOptions, TenantId, WriterLimits};
 use intent_store::{Error, Store};
 use intentd_test_support::test_timeout;
+use intentd_test_support::uncapped_test_timeout;
 use intentd_test_support::PausePoint;
 
 use crate::harness::{
@@ -387,7 +388,8 @@ async fn open_owned(pool: &PgPool, tenant: &str) -> Store {
 }
 
 fn patient() -> PostgresOptions {
-    let long = test_timeout(Duration::from_secs(60));
+    // uncapped-budget: allow — a writer budget that must outlast this test's capped waits
+    let long = uncapped_test_timeout(Duration::from_secs(60));
     PostgresOptions {
         writer: WriterLimits {
             wait_budget: long,
