@@ -1407,14 +1407,14 @@ async fn checkpoint_leftover_wal(
     };
     let mut checkpoint = std::pin::pin!(checkpoint);
     let result = loop {
-        match tokio::time::timeout(WAL_REPLAY_PROGRESS, &mut checkpoint).await {
-            Ok(result) => break result,
-            Err(_) => tracing::info!(
-                wal_bytes,
-                elapsed_ms = elapsed_ms(started),
-                "still replaying the SQLite WAL"
-            ),
+        if let Ok(result) = tokio::time::timeout(WAL_REPLAY_PROGRESS, &mut checkpoint).await {
+            break result;
         }
+        tracing::info!(
+            wal_bytes,
+            elapsed_ms = elapsed_ms(started),
+            "still replaying the SQLite WAL"
+        );
     };
     match result {
         Ok((busy, log, checkpointed)) if large || busy != 0 => tracing::info!(
