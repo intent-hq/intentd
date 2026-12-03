@@ -1219,14 +1219,25 @@ impl Transcript {
     /// would ultimately take).
     /// Used to publish the in-flight partial into the per-agent live-turn slot so
     /// a `chat.subscribe` arriving mid-turn can reconstruct it.
+    ///
+    /// Text the leading-directive filter holds is included (unless it is
+    /// already a complete directive), so an interrupt flush of this snapshot
+    /// keeps it.
     fn snapshot_blocks(&self) -> Vec<Value> {
         let mut blocks = self.blocks.clone();
-        if !self.text.is_empty() {
+        let held = if self.pending_thought {
+            None
+        } else {
+            self.leading_directive.held_text()
+        };
+        if !self.text.is_empty() || held.is_some() {
             let index = blocks.len();
+            let mut text = self.text.clone();
+            text.push_str(held.unwrap_or_default());
             let mut block = json!({
                 "type": self.pending_block_type(),
                 "id": self.block_id(index),
-                "text": self.text.clone(),
+                "text": text,
             });
             if let Some(media) = self.pending_media_json() {
                 block["media"] = media;
@@ -7351,6 +7362,7 @@ impl Services {
                     // Held back: the block start may be a Codex control
                     // directive (intent#10267); it streams once decided.
                     let Some(visible) = visible else {
+                        self.update_live_turn(agent_id, transcript);
                         return true;
                     };
                     let (content, visible) = match visible {
@@ -7382,6 +7394,7 @@ impl Services {
                         },
                     )
                     .await;
+                    self.update_live_turn(agent_id, transcript);
                     return true;
                 };
                 self.publish_chunk_events(

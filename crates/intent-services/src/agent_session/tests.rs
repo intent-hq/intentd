@@ -13079,3 +13079,53 @@ fn replayed_session_drops_leading_browser_complete_directive() {
         vec![json!({ "type": "text", "text": "Done." })]
     );
 }
+
+/// intent-hq/intent#10267 review: the live-turn slot (what a mid-turn
+/// `chat.subscribe` and the interrupt flush read) carries held text and a
+/// non-text block, so neither is lost when the turn is interrupted.
+#[tokio::test]
+async fn live_turn_slot_keeps_held_text_and_non_text_blocks() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
+    let mut transcript = super::Transcript::new("m1".into());
+    let chunk = |content: Value| {
+        tool_call_notification(&json!({
+            "sessionUpdate": "agent_message_chunk", "content": content
+        }))
+    };
+    services
+        .route_notification(
+            &chunk(json!({ "type": "text", "text": "::browser-comp" })),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    let held = services.live_turn(&agent_id).unwrap().blocks;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["text"], "::browser-comp");
+    services
+        .route_notification(
+            &chunk(json!({ "type": "image", "data": "AAAA", "mimeType": "image/png" })),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    let blocks = services.live_turn(&agent_id).unwrap().blocks;
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0]["text"], "::browser-comp");
+    assert_eq!(blocks[1]["type"], "image");
+    // Without held text before it.
+    services
+        .route_notification(
+            &chunk(json!({ "type": "image", "data": "BBBB", "mimeType": "image/png" })),
+            &agent_id,
+            &workspace_id,
+            &mut transcript,
+        )
+        .await;
+    let blocks = services.live_turn(&agent_id).unwrap().blocks;
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert_eq!(blocks[2]["data"], "BBBB");
+}

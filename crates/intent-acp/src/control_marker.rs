@@ -119,6 +119,17 @@ impl LeadingDirectiveFilter {
         !self.held.is_empty()
     }
 
+    /// The held text as it would be kept if the block ended now: `None`
+    /// when nothing is held or it is already a complete directive.
+    #[must_use]
+    pub fn held_text(&self) -> Option<&str> {
+        if self.held.is_empty() || scan(&self.held) == Scan::OnlyDirective {
+            None
+        } else {
+            Some(&self.held)
+        }
+    }
+
     /// Release held text at a block boundary: an incomplete or malformed
     /// start is returned unchanged; a directive with nothing after it is
     /// dropped. Later chunks of the same block pass through.
@@ -224,6 +235,16 @@ mod tests {
         let long = format!("::browser-complete{{title=\"{}", "a".repeat(MAX_HELD_BYTES));
         let mut filter = LeadingDirectiveFilter::default();
         assert_eq!(filter.push(&long).as_deref(), Some(long.as_str()));
+    }
+
+    #[test]
+    fn held_text_reports_what_finish_would_keep() {
+        let mut filter = LeadingDirectiveFilter::default();
+        assert_eq!(filter.held_text(), None);
+        assert!(filter.push("::browser-comp").is_none());
+        assert_eq!(filter.held_text(), Some("::browser-comp"));
+        assert!(filter.push("lete{}").is_none());
+        assert_eq!(filter.held_text(), None);
     }
 
     #[test]
