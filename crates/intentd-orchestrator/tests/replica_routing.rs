@@ -359,6 +359,7 @@ async fn refusals_follow_the_lease_holder_through_a_takeover() {
 /// frame runs nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoked_guest_is_disconnected_from_a_replica() {
+    use futures_util::SinkExt as _;
     let Some(pool) = pool().await else { return };
     let run = run_id();
     let tenant = format!("replica-revoke-{run}");
@@ -413,7 +414,6 @@ async fn a_revoked_guest_is_disconnected_from_a_replica() {
         "jsonrpc": "2.0", "id": 2, "method": "drafts.set",
         "params": { "workspaceId": ws, "agentId": agent, "text": "after revocation" },
     });
-    use futures_util::SinkExt as _;
     ws_conn
         .send(tokio_tungstenite::tungstenite::Message::Text(
             frame.to_string().into(),

@@ -42,7 +42,7 @@ fn entries(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// DoD: every router method and every fast-path method has a replica
+/// Every router method and every fast-path method has a replica
 /// decision, and a change to one shows up as a changed golden row.
 #[test]
 fn every_method_has_a_replica_decision() {

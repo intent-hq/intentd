@@ -3155,20 +3155,19 @@ async fn draft_writes_touch_only_shared_gates() {
                 .get_draft(&ws, &agent, client.as_ref().expect("a minted client"))
                 .await
                 .expect("read the draft");
-            match method {
-                "drafts.clear" => assert!(stored.is_none(), "{who}: cleared"),
-                _ => {
-                    let draft = stored.expect("stored");
-                    let text = draft.text.clone();
-                    assert!(
-                        text == "half a thought" || text == "a whole thought",
-                        "{who}: {text}"
-                    );
-                    if text == "half a thought" {
-                        assert_eq!(draft.attachments, Some(json!([{ "name": "a.png" }])));
-                    } else {
-                        assert_eq!(draft.attachments, None, "{who}: replaced");
-                    }
+            if method == "drafts.clear" {
+                assert!(stored.is_none(), "{who}: cleared");
+            } else {
+                let draft = stored.expect("stored");
+                let text = draft.text.clone();
+                assert!(
+                    text == "half a thought" || text == "a whole thought",
+                    "{who}: {text}"
+                );
+                if text == "half a thought" {
+                    assert_eq!(draft.attachments, Some(json!([{ "name": "a.png" }])));
+                } else {
+                    assert_eq!(draft.attachments, None, "{who}: replaced");
                 }
             }
         }
