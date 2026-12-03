@@ -1244,6 +1244,9 @@ Grandparents and other workspaces are reached only through the usual same-reposi
 sibling reads. While a workspace is shared with guests, its agents cannot reach its
 parent, children or siblings this way. Older versions may differ.
 
+A message from an agent in another workspace shows that agent and its workspace above
+the message; click the agent to open its conversation, or the workspace to open it.
+
 <!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte; packages/cloudlands-fe/src/features/home/HomeWorkspaceLineage.svelte. -->
 
 When a new workspace uses a remote-tracking base branch from a local repository,
