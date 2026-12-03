@@ -596,7 +596,11 @@ impl Store {
     ///
     /// As [`Self::add_workspace_collaborator_within_cap`], plus what `cap`
     /// returns; `Error::Internal` on a store without a tenant settings
-    /// document (SQLite: its settings are the daemon's `config.toml`).
+    /// document (`SQLite`: its settings are the daemon's `config.toml`).
+    #[cfg_attr(
+        not(feature = "postgres"),
+        expect(clippy::unused_async, reason = "awaits only on the Postgres backend")
+    )]
     pub async fn add_workspace_collaborator_reading_cap(
         &self,
         workspace_id: &WorkspaceId,
