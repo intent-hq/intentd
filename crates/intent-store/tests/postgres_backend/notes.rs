@@ -537,14 +537,12 @@ async fn adopt_spec(store: &Store, tenant: &str) {
     assert_eq!(spec.tags, ["t1", "spec"]);
     assert_eq!(spec.content, "body");
     assert!(!store.note_exists(&ws(), &nid("stray")).await.unwrap());
-    assert_eq!(
-        store
-            .get_note(&ws(), &nid("stray-child"))
-            .await
-            .unwrap()
-            .parent_id,
-        Some(nid("spec"))
-    );
+    let child_now = store.get_note(&ws(), &nid("stray-child")).await.unwrap();
+    assert_eq!(child_now.parent_id, Some(nid("spec")));
+    // The reparent bumps the child's rev, so another process's writer that
+    // read the child before the adoption fails its compare instead of
+    // writing the stray parent back.
+    assert_eq!(child_now.rev, child.rev + 1);
     assert_eq!(
         store
             .list_note_versions(&ws(), &nid("spec"))

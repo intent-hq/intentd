@@ -1051,7 +1051,8 @@ impl crate::SqliteStore {
                     return Ok(None);
                 }
                 sqlx::query(
-                    "UPDATE note SET parent_id = 'spec' WHERE parent_id = ? AND workspace_id = ?",
+                    "UPDATE note SET parent_id = 'spec', rev = rev + 1 \
+                     WHERE parent_id = ? AND workspace_id = ?",
                 )
                 .bind(&old_id)
                 .bind(&workspace_id.0)

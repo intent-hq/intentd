@@ -501,6 +501,12 @@ pub(crate) struct IdentityParks {
 /// note in that window.
 const NOTE_METADATA_WRITE_STEP: &str = "note_metadata_write";
 
+/// Write step ([`Services::park_write_step`]) that parks an unversioned
+/// whole-row note write (`note.restoreVersion`, and the `note.update`
+/// content arm) on its first attempt, after its read and right before the
+/// store write.
+const NOTE_CONTENT_WRITE_STEP: &str = "note_content_write";
+
 /// Shared state of lease-guarded delivery (`Services::delivery_guards`).
 #[derive(Default)]
 pub(crate) struct DeliveryGuards {
@@ -3910,11 +3916,31 @@ impl Services {
         self.with_write_step_park(NOTE_METADATA_WRITE_STEP, park)
     }
 
+    /// Test seam: park the first attempt of an unversioned whole-row note
+    /// write right before its store write (write step
+    /// `"note_content_write"`, a plain `Services` field like
+    /// [`Services::with_note_metadata_write_park`]).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn with_note_content_write_park(
+        self,
+        park: Arc<intentd_test_support::PausePoint>,
+    ) -> Self {
+        self.with_write_step_park(NOTE_CONTENT_WRITE_STEP, park)
+    }
+
     /// Park an unversioned note metadata write's first attempt when the
     /// test seam is armed; a no-op in production and on retries.
     async fn park_note_metadata_write(&self, attempt: usize) {
         if attempt == 1 {
             self.park_write_step(NOTE_METADATA_WRITE_STEP).await;
+        }
+    }
+
+    /// Park an unversioned whole-row note write's first attempt when the
+    /// test seam is armed; a no-op in production and on retries.
+    async fn park_note_content_write(&self, attempt: usize) {
+        if attempt == 1 {
+            self.park_write_step(NOTE_CONTENT_WRITE_STEP).await;
         }
     }
 
@@ -3958,8 +3984,10 @@ impl Services {
     /// `"queue_adopt"` (a queue refresh between the store's read and the
     /// adoption of the stored rows), [`NOTE_METADATA_WRITE_STEP`] (an
     /// unversioned note metadata write's first attempt, after its read and
-    /// checks and right before the store write), `"line_attribution_persist"`
-    /// (a line-attribution recompute between its note read and its write).
+    /// checks and right before the store write), [`NOTE_CONTENT_WRITE_STEP`]
+    /// (the same for an unversioned whole-row note write),
+    /// `"line_attribution_persist"` (a line-attribution recompute between its
+    /// note read and its write).
     #[doc(hidden)]
     #[cfg_attr(
         not(any(test, feature = "test-hooks")),
@@ -27482,7 +27510,6 @@ impl WorkspaceApi for Services {
                 note_ops::reject_numbered_read_presentation(content)?;
             }
             let caller_expected_version = input.expected_version;
-            let mut expected_version = caller_expected_version;
             // content present → raw full set; otherwise title/tags metadata.
             let content_changed = input.content.is_some();
             // Both arms hold the note's lane from this read through the
@@ -27492,92 +27519,115 @@ impl WorkspaceApi for Services {
             // older copy or burn a laned writer's bounded retries.
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
             let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
-            if let (true, Some(base)) = (content_changed, input.base_content_bytes) {
-                // Truncated-read write guard, after the strict
-                // `expectedVersion` check (a stale value is `-32005` first).
-                // The persist below is then gated on the rev just checked, so
-                // a write landing in between cannot be overwritten unseen.
-                if expected_version.is_some_and(|v| v != note.rev) {
-                    let current = serde_json::to_value(&note)
-                        .map_err(|e| Error::Internal(format!("encode current note failed: {e}")))?;
-                    return Err(Error::Conflict { current });
-                }
-                let stored = u64::try_from(note.content.len()).unwrap_or(u64::MAX);
-                if stored != base {
-                    return Err(Error::ContentBaseMismatch {
-                        base_content_bytes: base,
-                        resolved_base_bytes: Some(stored),
-                    });
-                }
-                expected_version = Some(note.rev);
-            }
             let mut reanchor_plan: Option<ReanchorPlan> = None;
-            if let Some(content) = input.content {
-                // Plain versioned write: a stale `expectedVersion` surfaces
-                // `-32005` from `update_note_versioned` below; only
-                // `note.setContent` merges.
-                // Comment anchor recovery mirrors reference `updateNote`: run
-                // the new markdown through `recoverAllPartialAnchors` before
-                // persisting so surviving-partial anchors are repaired and
-                // unrecoverable ones are stripped + flipped to orphaned.
-                let mut plan =
-                    reanchor_note_comments(&store, &workspace_id, &note_id, content).await?;
-                note.content = std::mem::take(&mut plan.content);
-                reanchor_plan = Some(plan);
-            } else {
-                apply_title_and_tags(&mut note, input.title.as_ref(), input.tags.as_ref());
-            }
-            note.updated_at = now_iso();
-            if content_changed {
-                // FE-only `note.update`: no caller-agent context on this arm
-                // (transport router path), so the version author is the user.
-                match persist_note_content(
-                    &store,
-                    &write_lane,
-                    &note,
-                    expected_version,
-                    &user_version_author(),
-                )
-                .await
-                {
-                    // A guarded write the caller sent without
-                    // `expectedVersion` lost the rev gate pinned above: a
-                    // concurrent writer changed the note after the size
-                    // check, which the contract reports as a base mismatch.
-                    Err(Error::Conflict { current }) if caller_expected_version.is_none() => {
-                        if let Some(base) = input.base_content_bytes {
-                            let resolved = current
-                                .get("content")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|c| u64::try_from(c.len()).unwrap_or(u64::MAX));
+            // Without `expectedVersion`, another process's write of the note
+            // between the read and the write is re-read and the write run
+            // again on top (`retry_metadata_conflict`); a caller's
+            // `expectedVersion` stays a compare-and-swap.
+            let mut attempt = 1;
+            if let Some(content) = input.content.as_deref() {
+                loop {
+                    let mut expected_version = caller_expected_version;
+                    if let Some(base) = input.base_content_bytes {
+                        // Truncated-read write guard, after the strict
+                        // `expectedVersion` check (a stale value is `-32005`
+                        // first). The persist below is then gated on the rev
+                        // just checked, so a write landing in between cannot
+                        // be overwritten unseen; a retry re-checks the base
+                        // against the re-read text.
+                        if expected_version.is_some_and(|v| v != note.rev) {
+                            let current = serde_json::to_value(&note).map_err(|e| {
+                                Error::Internal(format!("encode current note failed: {e}"))
+                            })?;
+                            return Err(Error::Conflict { current });
+                        }
+                        let stored = u64::try_from(note.content.len()).unwrap_or(u64::MAX);
+                        if stored != base {
                             return Err(Error::ContentBaseMismatch {
                                 base_content_bytes: base,
-                                resolved_base_bytes: resolved,
+                                resolved_base_bytes: Some(stored),
                             });
                         }
-                        return Err(Error::Conflict { current });
+                        expected_version = Some(note.rev);
                     }
-                    other => {
-                        other?;
+                    // Plain versioned write: a stale `expectedVersion`
+                    // surfaces `-32005` from the persist below; only
+                    // `note.setContent` merges. Comment anchor recovery
+                    // mirrors reference `updateNote`: run the new markdown
+                    // through `recoverAllPartialAnchors` before persisting so
+                    // surviving-partial anchors are repaired and
+                    // unrecoverable ones are stripped + flipped to orphaned.
+                    let mut plan =
+                        reanchor_note_comments(&store, &workspace_id, &note_id, content.to_owned())
+                            .await?;
+                    note.content = std::mem::take(&mut plan.content);
+                    note.updated_at = now_iso();
+                    self.park_note_content_write(attempt).await;
+                    // FE-only `note.update`: no caller-agent context on this
+                    // arm (transport router path), so the version author is
+                    // the user.
+                    match persist_note_content(
+                        &store,
+                        &write_lane,
+                        &note,
+                        expected_version,
+                        &user_version_author(),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            reanchor_plan = Some(plan);
+                            break;
+                        }
+                        Err(e)
+                            if retry_metadata_conflict(
+                                &e,
+                                caller_expected_version.is_some(),
+                                attempt,
+                                "note.update",
+                                &note_id,
+                            ) =>
+                        {
+                            attempt += 1;
+                            note = fetch_note(&store, &workspace_id, &note_id).await?;
+                        }
+                        // A guarded write the caller sent without
+                        // `expectedVersion` that still lost the rev gate
+                        // after its retries reports a base mismatch, as it
+                        // did before the retries: the base it measured kept
+                        // moving under it.
+                        Err(Error::Conflict { current }) if caller_expected_version.is_none() => {
+                            if let Some(base) = input.base_content_bytes {
+                                let resolved = current
+                                    .get("content")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|c| u64::try_from(c.len()).unwrap_or(u64::MAX));
+                                return Err(Error::ContentBaseMismatch {
+                                    base_content_bytes: base,
+                                    resolved_base_bytes: resolved,
+                                });
+                            }
+                            return Err(Error::Conflict { current });
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             } else {
                 // Metadata-scoped: never rewrites the stored content, and
                 // the lane keeps any text writer out until the re-fetch.
-                // Without `expectedVersion`, another process's write of the
-                // note is re-read and the title/tags re-applied on top.
-                let mut attempt = 1;
+                apply_title_and_tags(&mut note, input.title.as_ref(), input.tags.as_ref());
+                note.updated_at = now_iso();
                 loop {
                     self.park_note_metadata_write(attempt).await;
                     match store
-                        .update_note_metadata_versioned(&write_lane, &note, expected_version)
+                        .update_note_metadata_versioned(&write_lane, &note, caller_expected_version)
                         .await
                     {
                         Ok(_) => break,
                         Err(e)
                             if retry_metadata_conflict(
                                 &e,
-                                expected_version.is_some(),
+                                caller_expected_version.is_some(),
                                 attempt,
                                 "note.update",
                                 &note_id,
@@ -28345,19 +28395,50 @@ impl WorkspaceApi for Services {
             // Resolved before taking the lane: it does not depend on the note.
             let author = resolve_note_version_author(&store, caller_agent_id.as_ref()).await;
             let write_lane = self.lock_note_content(&workspace_id, &note_id).await;
-            let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
-            let version = store.get_note_version(&workspace_id, &note_id, v).await?;
-            note.title = version.title;
-            // The restored text runs through the same comment-anchor pass as
-            // every other text write: a comment anchored after version `v`
-            // loses its markers and is flagged orphaned, and markers of a
-            // comment deleted since are scrubbed rather than brought back.
-            let mut plan =
-                reanchor_note_comments(&store, &workspace_id, &note_id, version.content).await?;
-            note.content = std::mem::take(&mut plan.content);
-            note.updated_at = now_iso();
-            let new_v =
-                persist_note_content_new_version(&store, &write_lane, &note, &author).await?;
+            // The restore carries no caller version, so another process's
+            // write of the note between this read and the write is re-read
+            // and the restore applied on top (`retry_metadata_conflict`).
+            let mut attempt = 0;
+            let mut version = None;
+            let (note, new_v, plan) = loop {
+                attempt += 1;
+                let mut note = fetch_note(&store, &workspace_id, &note_id).await?;
+                // Read once: a retry restores the same snapshot even if
+                // version pruning drops it meanwhile.
+                let version = match &version {
+                    Some(version) => version,
+                    None => {
+                        version.insert(store.get_note_version(&workspace_id, &note_id, v).await?)
+                    }
+                };
+                note.title.clone_from(&version.title);
+                // The restored text runs through the same comment-anchor pass
+                // as every other text write: a comment anchored after version
+                // `v` loses its markers and is flagged orphaned, and markers of
+                // a comment deleted since are scrubbed rather than brought back.
+                let mut plan = reanchor_note_comments(
+                    &store,
+                    &workspace_id,
+                    &note_id,
+                    version.content.clone(),
+                )
+                .await?;
+                note.content = std::mem::take(&mut plan.content);
+                note.updated_at = now_iso();
+                self.park_note_content_write(attempt).await;
+                match persist_note_content_new_version(&store, &write_lane, &note, &author).await {
+                    Ok(new_v) => break (note, new_v, plan),
+                    Err(e)
+                        if retry_metadata_conflict(
+                            &e,
+                            false,
+                            attempt,
+                            "note.restoreVersion",
+                            &note_id,
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            };
             plan.apply_orphaned(&store, &workspace_id).await?;
             drop(write_lane);
             services
