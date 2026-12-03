@@ -689,12 +689,21 @@ async fn a_revoked_listener_is_closed_while_pushes_keep_coming() {
     tokio::time::timeout(common::wait(), async {
         use futures_util::StreamExt as _;
         loop {
-            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = conn.next().await
-            {
-                let frame: Value = serde_json::from_str(&text).unwrap();
-                if frame["method"] == "events.event" && frame.to_string().contains("note:created") {
-                    return;
+            match conn.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["method"] == "events.event"
+                        && frame.to_string().contains("note:created")
+                    {
+                        return;
+                    }
                 }
+                // The connection ended before any push: fail now rather than
+                // spin on an ended stream.
+                None | Some(Err(_) | Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                    panic!("the listener's connection ended before any note:created push")
+                }
+                Some(Ok(_)) => {}
             }
         }
     })
