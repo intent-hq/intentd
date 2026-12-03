@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.349] - 2026-12-03
+
+### 🚀 Features
+
+- *(orchestrator)* A replica claims a freed lease on an open tenant ([#4061](https://github.com/intent-hq/intentd/pull/4061))
+- *(transport)* Route methods on an orchestrator replica ([#4060](https://github.com/intent-hq/intentd/pull/4060))
+
+### 🐛 Bug Fixes
+
+- Retry unversioned restoreVersion and note.update text writes, bump rev on stray spec adoption ([#4056](https://github.com/intent-hq/intentd/pull/4056))
+
+
 ## [0.11.348] - 2026-12-03
 
 ### 🚀 Features
