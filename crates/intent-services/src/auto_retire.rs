@@ -15,7 +15,10 @@
 //! evaluated. A standalone `cow` / `direct` checkout is its own repository,
 //! so its branches exist nowhere else: it takes the stricter
 //! [`crate::local_work::LocalWorkRule::PurgeStandalone`] deep scan of every
-//! repository in the folder. Each workspace is retired independently: a
+//! repository in the folder, after its remote agents are stopped and their
+//! machines' last pushes have landed; a machine that has not confirmed yet
+//! skips the workspace until the next sweep. Each workspace is retired
+//! independently: a
 //! failure is logged and counted, never aborts the sweep. Retired rows are
 //! not archived-and-due any more, so a sweep is idempotent. The sweep
 //! summary counts skips per reason, so a setting that cannot act on most
@@ -27,6 +30,7 @@ use intent_core::{Workspace, WorkspaceListFilter};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::retire::RetireAttempt;
 use crate::Services;
 
 /// Time between sweeps. The window is configured in days.
@@ -55,6 +59,9 @@ pub struct AutoRetireReport {
     /// Skipped because the folder holds work the purge would destroy (or
     /// could not be evaluated).
     pub skipped_local_work: usize,
+    /// Skipped because a remote agent's machine has not confirmed its final
+    /// stop, so it may still push into a standalone checkout's folder.
+    pub skipped_remote_agents: usize,
     /// Skipped for an unreadable `archivedAt`.
     pub skipped_undated: usize,
     /// Skipped because the workspace stopped being due while it was being
@@ -72,6 +79,7 @@ enum Skip {
     Shared,
     PendingDelete,
     LocalWork,
+    RemoteAgents,
     Undated,
     NoLongerDue,
 }
@@ -84,6 +92,7 @@ impl AutoRetireReport {
             Skip::Shared => &mut self.skipped_shared,
             Skip::PendingDelete => &mut self.skipped_pending_delete,
             Skip::LocalWork => &mut self.skipped_local_work,
+            Skip::RemoteAgents => &mut self.skipped_remote_agents,
             Skip::Undated => &mut self.skipped_undated,
             Skip::NoLongerDue => &mut self.skipped_no_longer_due,
         };
@@ -101,13 +110,15 @@ enum Attempt {
     Failed,
 }
 
-/// `Ok(None)` is the automatic op declining because the workspace is no
-/// longer due (unarchived, re-archived or retired since the sweep listed it,
-/// or a standalone checkout that gained work under the fence).
-fn classify<T>(result: &intent_core::Result<Option<T>>) -> Attempt {
+/// [`RetireAttempt::NoLongerDue`] is the automatic op declining because the
+/// workspace is no longer due (unarchived, re-archived or retired since the
+/// sweep listed it, or a standalone checkout that gained work under the
+/// fence).
+fn classify(result: &intent_core::Result<RetireAttempt>) -> Attempt {
     match result {
-        Ok(Some(_)) => Attempt::Retired,
-        Ok(None) => Attempt::Skipped(Skip::NoLongerDue),
+        Ok(RetireAttempt::Retired(_)) => Attempt::Retired,
+        Ok(RetireAttempt::NoLongerDue) => Attempt::Skipped(Skip::NoLongerDue),
+        Ok(RetireAttempt::RemoteAgentsPending) => Attempt::Skipped(Skip::RemoteAgents),
         Err(intent_core::Error::RetireUnsupported { .. }) => Attempt::Skipped(Skip::Unsupported),
         Err(_) => Attempt::Failed,
     }
@@ -183,7 +194,7 @@ impl Services {
             // The listed row may be stale: the automatic op re-checks
             // "still archived before the cutoff" under the archive fence and
             // never archives an Active workspace.
-            let result = self.auto_retire_workspace_op(ws.id.clone(), cutoff).await;
+            let result = self.auto_retire_attempt(ws.id.clone(), cutoff).await;
             match classify(&result) {
                 Attempt::Retired => {
                     report.retired += 1;
@@ -202,6 +213,9 @@ impl Services {
                     match &result {
                         Err(e) => {
                             tracing::debug!(workspace = %ws.id, error = %e, "auto-retire: retire unsupported, skipped");
+                        }
+                        Ok(RetireAttempt::RemoteAgentsPending) => {
+                            tracing::debug!(workspace = %ws.id, "auto-retire: remote agents have not confirmed their final stop, skipped");
                         }
                         Ok(_) => {
                             tracing::debug!(workspace = %ws.id, "auto-retire: no longer due, skipped");
@@ -271,6 +285,7 @@ impl Services {
                         skipped = report.skipped,
                         skipped_unsupported = report.skipped_unsupported,
                         skipped_local_work = report.skipped_local_work,
+                        skipped_remote_agents = report.skipped_remote_agents,
                         skipped_shared = report.skipped_shared,
                         skipped_pending_delete = report.skipped_pending_delete,
                         skipped_undated = report.skipped_undated,
@@ -287,18 +302,29 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::{classify, Attempt, Skip};
+    use crate::retire::RetireAttempt;
     use intent_core::Error;
 
     /// A retire-unsupported refusal is skipped (debug only, it would repeat
-    /// every sweep); any other error is a failure; success is a retire.
+    /// every sweep), and so are the declines; any other error is a failure;
+    /// success is a retire.
     #[test]
     fn classify_separates_unsupported_refusals_from_failures() {
-        assert_eq!(classify(&Ok::<_, Error>(Some(()))), Attempt::Retired);
         assert_eq!(
-            classify(&Ok::<Option<()>, Error>(None)),
+            classify(&Ok(RetireAttempt::Retired(Box::new(
+                crate::test_support::fixtures::workspace(&"ws-1".into())
+            )))),
+            Attempt::Retired
+        );
+        assert_eq!(
+            classify(&Ok(RetireAttempt::NoLongerDue)),
             Attempt::Skipped(Skip::NoLongerDue)
         );
-        let unsupported: intent_core::Result<Option<()>> = Err(Error::RetireUnsupported {
+        assert_eq!(
+            classify(&Ok(RetireAttempt::RemoteAgentsPending)),
+            Attempt::Skipped(Skip::RemoteAgents)
+        );
+        let unsupported: intent_core::Result<RetireAttempt> = Err(Error::RetireUnsupported {
             workspace_id: "ws-1".to_string(),
             checkout_mode: None,
             plain_folder: true,
@@ -309,7 +335,7 @@ mod tests {
             Error::InvalidInput("unarchived while retiring".to_string()),
             Error::InvalidParams("pending delete".to_string()),
         ] {
-            assert_eq!(classify(&Err::<Option<()>, _>(err)), Attempt::Failed);
+            assert_eq!(classify(&Err(err)), Attempt::Failed);
         }
     }
 }

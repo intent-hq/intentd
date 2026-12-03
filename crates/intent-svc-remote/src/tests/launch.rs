@@ -2253,3 +2253,93 @@ async fn a_batch_child_the_machine_refuses_does_not_stop_the_others() {
     );
     f.node.shutdown();
 }
+
+/// Drain the workspace's `agents` for a purge, on a task, so the test can
+/// play the machine meanwhile.
+fn spawn_purge_drain(
+    f: &Fixture,
+    agents: Vec<AgentId>,
+) -> tokio::task::JoinHandle<intent_core::Result<intent_core::remote_launch::RemoteDrain>> {
+    let services = f.services.clone();
+    tokio::spawn(async move {
+        services
+            .feature_remote_launch_port()
+            .drain_for_purge(&services, &workspace(), &agents)
+            .await
+    })
+}
+
+/// Before a standalone folder is purged, each remote agent of the workspace
+/// gets a final stop; the drain returns once the machine acknowledges them
+/// (after its last push), with no hold, and keeps the placements so a
+/// revive can bring the agents back (intent#10664).
+#[tokio::test]
+async fn a_purge_drain_final_stops_the_agents_and_waits_for_the_acks() {
+    let (f, mut link, _machine) = fixture().await;
+    let (first, _) = f.placed().await;
+    let (second, _) = f.placed().await;
+    let drain = spawn_purge_drain(&f, vec![first.clone(), second.clone()]);
+    for agent in [&first, &second] {
+        let stop_id = link
+            .expect(|frame| match frame {
+                LinkFrame::Stop {
+                    agent_id,
+                    stop_id,
+                    final_stop: true,
+                } if agent_id == *agent => Some(stop_id),
+                _ => None,
+            })
+            .await;
+        link.ack_stop(stop_id, agent, StopOutcome::Stopped).await;
+    }
+    let drained = tokio::time::timeout(wait(), drain)
+        .await
+        .expect("the drain returns once acknowledged")
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained.stopped, vec![first.clone(), second.clone()]);
+    assert_eq!(drained.holds, Vec::new());
+    let store = f.backend.store();
+    assert!(store
+        .list_workspace_final_stops(&workspace())
+        .await
+        .unwrap()
+        .is_empty());
+    for agent in [&first, &second] {
+        assert!(
+            store.get_remote_agent(agent).await.unwrap().is_some(),
+            "a workspace-retired final stop keeps the placement"
+        );
+    }
+    f.node.shutdown();
+}
+
+/// A machine that does not acknowledge within the removal budget leaves a
+/// hold naming it; the final stop stays recorded and is acknowledged later.
+#[tokio::test]
+async fn a_purge_drain_reports_an_unacknowledged_final_stop_as_a_hold() {
+    let (f, mut link, _machine) = fixture().await;
+    let (agent, _) = f.placed().await;
+    let drain = spawn_purge_drain(&f, vec![agent.clone()]);
+    let stop_id = link.stop_for(&agent).await;
+    let drained = drain.await.unwrap().unwrap();
+    assert_eq!(drained.stopped, vec![agent.clone()]);
+    assert_eq!(
+        drained.holds,
+        vec![intent_core::remote_launch::RemoteDrainHold {
+            agent_id: agent.clone(),
+            machine_id: f.node.status().node_id,
+            machine_name: f.node.status().node_name,
+            online: true,
+        }]
+    );
+    assert!(f
+        .backend
+        .store()
+        .get_final_stop(&agent)
+        .await
+        .unwrap()
+        .is_some());
+    link.ack_stop(stop_id, &agent, StopOutcome::Stopped).await;
+    f.node.shutdown();
+}

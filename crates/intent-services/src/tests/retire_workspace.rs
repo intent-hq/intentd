@@ -1948,7 +1948,21 @@ async fn manual_retire_of_a_standalone_checkout_refuses_unpushed_work() {
         .retire_workspace(s.ws.id.clone(), None)
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "workspace {} cannot be retired: its folder is its own repository and still holds \
+             work no remote has (unpushed commits); push or discard it first",
+            s.ws.id
+        )
+    );
+    match &err {
+        Error::RetireRefused(refusal) => assert_eq!(
+            refusal.wire_data(),
+            serde_json::json!({ "code": "retire-refused", "reason": "local-work", "work": "unpushed" })
+        ),
+        other => panic!("expected retire-refused, got {other:?}"),
+    }
     assert!(s.folder.join("local.txt").is_file(), "folder kept");
     let row = f.store.get_workspace(&s.ws.id).await.unwrap();
     assert!(!row.is_retired() && row.archived);
@@ -2086,24 +2100,132 @@ async fn revive_reclones_a_cache_the_upkeep_evicted() {
     );
 }
 
-/// A remote agent pushes its work refs into the workspace's own repository,
-/// which for a standalone checkout is the folder: while the workspace has a
-/// remote agent, neither the purge nor a manual retire removes it.
-#[intent_test_macros::daemon_test]
-async fn a_standalone_checkout_with_a_remote_agent_is_kept() {
+/// A remote-launch port standing in for one machine: `drain_for_purge`
+/// records what it was asked and whether the folder was still there, runs
+/// `push` (the machine's last push into the folder) and reports `holds`.
+#[derive(Default)]
+struct DrainingRemote {
+    drained: std::sync::Mutex<Vec<(Vec<intent_core::AgentId>, bool)>>,
+    final_stops: std::sync::Mutex<Vec<intent_core::AgentId>>,
+    folder: std::sync::Mutex<Option<std::path::PathBuf>>,
+    push: Option<fn(&std::path::Path)>,
+    holds: Vec<intent_core::remote_launch::RemoteDrainHold>,
+}
+
+impl crate::feature_ports::RemoteLaunchPort for DrainingRemote {
+    fn placements<'a>(
+        &'a self,
+        _svc: &'a Services,
+    ) -> intent_core::BoxFuture<'a, intent_core::Result<intent_core::placement::PlatformAvailability>>
+    {
+        Box::pin(async {
+            Ok(intent_core::placement::PlatformAvailability::none(
+                crate::now_iso(),
+            ))
+        })
+    }
+
+    fn placement_help<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _workspace_id: &'a WorkspaceId,
+        _render: intent_core::machine_selection::PlacementHelpRenderer,
+    ) -> intent_core::BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn admit<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _workspace_id: &'a WorkspaceId,
+        _placement: &'a intent_core::placement::AgentPlacement,
+        _needs: &'a intent_core::remote_launch::RemoteLaunchNeeds,
+    ) -> intent_core::BoxFuture<
+        'a,
+        intent_core::Result<intent_core::remote_launch::RemotePlacementView>,
+    > {
+        Box::pin(async { Err(Error::InvalidParams("test: no placement".into())) })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _request: intent_core::remote_launch::RemoteLaunchRequest,
+    ) -> intent_core::BoxFuture<'a, intent_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn runtime<'a>(
+        &'a self,
+        _svc: &'a Services,
+        _agent_id: &'a intent_core::AgentId,
+    ) -> intent_core::BoxFuture<
+        'a,
+        intent_core::Result<std::sync::Arc<crate::feature_ports::RemoteRuntime>>,
+    > {
+        Box::pin(async { Err(Error::InvalidParams("test: no runtime".into())) })
+    }
+
+    fn final_stop<'a>(
+        &'a self,
+        svc: &'a Services,
+        agent_ids: &'a [intent_core::AgentId],
+        _reason: intent_core::remote_launch::FinalStopReason,
+    ) -> intent_core::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let placed = svc.store().get_remote_agents(agent_ids).await.unwrap();
+            self.final_stops
+                .lock()
+                .unwrap()
+                .extend(placed.into_iter().map(|r| r.agent_id));
+        })
+    }
+
+    fn drain_for_purge<'a>(
+        &'a self,
+        svc: &'a Services,
+        _workspace_id: &'a WorkspaceId,
+        agent_ids: &'a [intent_core::AgentId],
+    ) -> intent_core::BoxFuture<'a, intent_core::Result<intent_core::remote_launch::RemoteDrain>>
+    {
+        Box::pin(async move {
+            let folder = self.folder.lock().unwrap().clone().expect("folder");
+            let stopped: Vec<_> = svc
+                .store()
+                .get_remote_agents(agent_ids)
+                .await?
+                .into_iter()
+                .map(|r| r.agent_id)
+                .collect();
+            self.drained
+                .lock()
+                .unwrap()
+                .push((stopped.clone(), folder.join("README.md").is_file()));
+            if let Some(push) = self.push {
+                push(&folder);
+            }
+            Ok(intent_core::remote_launch::RemoteDrain {
+                stopped,
+                holds: self.holds.clone(),
+            })
+        })
+    }
+}
+
+/// A standalone checkout with one idle remote agent recorded on a machine
+/// (`node-test` / `lease-test`), served by `remote`.
+async fn standalone_with_remote_agent(
+    f: &Fixture,
+    name: &str,
+    remote: std::sync::Arc<DrainingRemote>,
+) -> (Standalone, intent_core::AgentId, Services) {
     use intent_core::nodes::{
         LeaseOwner, LeaseState, NodeArch, NodeCapacity, NodeCounter, NodeKind, NodeLease, NodeOs,
         NodeRecord, NodeState,
     };
-    let f = fixture().await;
-    let s = insert_standalone(
-        &f,
-        "ws-direct-remote-agent",
-        intent_core::CheckoutMode::Direct,
-        false,
-    )
-    .await;
-    let agent = intent_core::AgentId::from("agent-remote");
+    let s = insert_standalone(f, name, intent_core::CheckoutMode::Direct, false).await;
+    *remote.folder.lock().unwrap() = Some(s.folder.clone());
+    let agent = intent_core::AgentId::from(format!("agent-{name}"));
     f.store
         .insert_agent_session(&crate::test_support::fixtures::session(&agent, &s.ws.id))
         .await
@@ -2112,7 +2234,7 @@ async fn a_standalone_checkout_with_a_remote_agent_is_kept() {
         id: "node-test".into(),
         head_id: "head-test".into(),
         node_identity: "identity-test".into(),
-        name: "Build host".into(),
+        name: "Mac Studio".into(),
         kind: NodeKind::Static,
         os: NodeOs::Linux,
         arch: NodeArch::X86_64,
@@ -2146,10 +2268,17 @@ async fn a_standalone_checkout_with_a_remote_agent_is_kept() {
         release_requested: false,
         fence: None,
     };
-    f.store
-        .enroll_node(&node, &lease)
+    if f.store
+        .find_execution_node(&node.id)
         .await
-        .expect("enroll node");
+        .unwrap()
+        .is_none()
+    {
+        f.store
+            .enroll_node(&node, &lease)
+            .await
+            .expect("enroll node");
+    }
     f.store
         .record_remote_agent(&intent_core::remote_launch::RemoteAgentRecord {
             agent_id: agent.clone(),
@@ -2160,26 +2289,160 @@ async fn a_standalone_checkout_with_a_remote_agent_is_kept() {
         })
         .await
         .expect("record remote agent");
+    let svc = f.svc.clone().with_remote_launch_port(remote);
+    (s, agent, svc)
+}
 
-    let report = purge_sweep(&f).await;
+/// A remote agent pushes its work refs into the workspace's own repository,
+/// which for a standalone checkout is the folder. The purge stops it first
+/// (a final stop, whose push lands while the folder is still there), then
+/// scans and removes the folder; retire's own final stop skips it. An idle
+/// remote agent no longer keeps the folder forever (intent#10664).
+#[intent_test_macros::daemon_test]
+async fn purge_drains_a_standalone_checkouts_remote_agents_first() {
+    let f = fixture().await;
+    let remote = std::sync::Arc::new(DrainingRemote {
+        push: Some(|folder| {
+            let head = git(folder, &["rev-parse", "HEAD"]);
+            git(
+                folder,
+                &["update-ref", "refs/intent/ws/w/agents/a/wip", head.as_str()],
+            );
+        }),
+        ..DrainingRemote::default()
+    });
+    let (s, agent, svc) =
+        standalone_with_remote_agent(&f, "ws-direct-remote-agent", remote.clone()).await;
+
+    let report = svc.sweep_auto_retire_after(Some(7), days_from_now(8)).await;
+    assert_eq!(report.retired, 1, "{report:?}");
     assert_eq!(
-        (report.retired, report.skipped_local_work),
-        (0, 1),
-        "{report:?}"
+        *remote.drained.lock().unwrap(),
+        vec![(vec![agent.clone()], true)],
+        "drained once, before the folder went"
     );
-    let err = f
-        .svc
+    assert!(
+        remote.final_stops.lock().unwrap().is_empty(),
+        "retire's final stop skips the drained agent"
+    );
+    assert!(f.store.get_workspace(&s.ws.id).await.unwrap().is_retired());
+    wait_gone(&s.folder).await;
+}
+
+/// The scan runs after the drain, so work the machine's last push saved
+/// into the folder and no remote has (an unpushed `wip` commit) refuses
+/// the purge and keeps the folder.
+#[intent_test_macros::daemon_test]
+async fn purge_keeps_the_folder_when_a_drained_agents_push_holds_unpushed_work() {
+    let f = fixture().await;
+    let remote = std::sync::Arc::new(DrainingRemote {
+        push: Some(|folder| {
+            let tree = git(folder, &["rev-parse", "HEAD^{tree}"]);
+            let head = git(folder, &["rev-parse", "HEAD"]);
+            let wip = git(
+                folder,
+                &[
+                    "commit-tree",
+                    tree.as_str(),
+                    "-p",
+                    head.as_str(),
+                    "-m",
+                    "wip",
+                ],
+            );
+            git(
+                folder,
+                &["update-ref", "refs/intent/ws/w/agents/a/wip", wip.as_str()],
+            );
+        }),
+        ..DrainingRemote::default()
+    });
+    let (s, _agent, svc) =
+        standalone_with_remote_agent(&f, "ws-direct-remote-wip", remote.clone()).await;
+
+    let err = svc
         .retire_workspace(s.ws.id.clone(), None)
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    match &err {
+        Error::RetireRefused(refusal) => assert_eq!(
+            refusal.reason,
+            intent_core::RetireRefusalReason::LocalWork {
+                work: intent_core::RetireLocalWork::Unpushed
+            }
+        ),
+        other => panic!("expected retire-refused, got {other:?}"),
+    }
+    assert_eq!(remote.drained.lock().unwrap().len(), 1);
+    assert!(s.folder.join("README.md").is_file(), "folder kept");
+    assert!(!f.store.get_workspace(&s.ws.id).await.unwrap().is_retired());
+}
+
+/// A machine that has not confirmed the final stop (offline) may still push
+/// into the folder: a manual retire is refused naming the machine, and the
+/// automatic purge skips the workspace under its own count.
+#[intent_test_macros::daemon_test]
+async fn purge_names_the_machine_that_has_not_confirmed_its_agents_stop() {
+    let f = fixture().await;
+    let agent = intent_core::AgentId::from("agent-ws-direct-remote-offline");
+    let remote = std::sync::Arc::new(DrainingRemote {
+        holds: vec![intent_core::remote_launch::RemoteDrainHold {
+            agent_id: agent.clone(),
+            machine_id: "node-test".into(),
+            machine_name: "Mac Studio".into(),
+            online: false,
+        }],
+        ..DrainingRemote::default()
+    });
+    let (s, placed, svc) =
+        standalone_with_remote_agent(&f, "ws-direct-remote-offline", remote.clone()).await;
+    assert_eq!(placed, agent);
+
+    let err = svc
+        .retire_workspace(s.ws.id.clone(), None)
+        .await
+        .unwrap_err();
+    match &err {
+        Error::RetireRefused(refusal) => {
+            assert_eq!(
+                refusal.to_string(),
+                "workspace ws-direct-remote-offline cannot be retired yet: 1 remote agent on Mac \
+                 Studio (offline) has not confirmed saving its work into this folder. Retry once \
+                 the machine is online, or remove the machine."
+            );
+            assert_eq!(
+                refusal.wire_data(),
+                serde_json::json!({
+                    "code": "retire-refused",
+                    "reason": "remote-agents",
+                    "machines": [
+                        { "machineId": "node-test", "name": "Mac Studio", "online": false, "agents": 1 }
+                    ],
+                })
+            );
+        }
+        other => panic!("expected retire-refused, got {other:?}"),
+    }
+    assert!(s.folder.join("README.md").is_file(), "folder kept");
+
+    let report = svc.sweep_auto_retire_after(Some(7), days_from_now(8)).await;
+    assert_eq!(
+        (
+            report.retired,
+            report.skipped_remote_agents,
+            report.skipped_local_work
+        ),
+        (0, 1, 0),
+        "{report:?}"
+    );
     assert!(s.folder.join("README.md").is_file(), "folder kept");
     assert!(!f.store.get_workspace(&s.ws.id).await.unwrap().is_retired());
 }
 
 /// Deleting a remote agent drops its `remote_agent` row, but its final stop
 /// stays recorded until the machine's last push lands — in this folder.
-/// While it is pending the purge keeps the folder.
+/// While it is pending the purge keeps the folder (without the remote
+/// feature nothing can be stopped or waited for).
 #[intent_test_macros::daemon_test]
 async fn a_standalone_checkout_with_a_pending_final_stop_is_kept() {
     let f = fixture().await;
@@ -2207,7 +2470,7 @@ async fn a_standalone_checkout_with_a_pending_final_stop_is_kept() {
 
     let report = purge_sweep(&f).await;
     assert_eq!(
-        (report.retired, report.skipped_local_work),
+        (report.retired, report.skipped_remote_agents),
         (0, 1),
         "{report:?}"
     );

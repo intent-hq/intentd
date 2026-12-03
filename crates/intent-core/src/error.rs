@@ -57,6 +57,14 @@ pub enum Error {
         plain_folder: bool,
     },
 
+    /// `workspace.retire` of a standalone `cow` / `direct` checkout refused
+    /// for now (§5.1 "Retired workspaces"): its folder holds work no remote
+    /// has, or a remote agent's machine has not confirmed its final stop.
+    /// Nothing is removed. Surfaces as `-32602` with `error.data = { code:
+    /// "retire-refused", reason, ... }` ([`RetireRefusal`]).
+    #[error("{0}")]
+    RetireRefused(Box<RetireRefusal>),
+
     /// An operation that needs git or a forge, called for a plain-folder
     /// workspace (§5.1 "Plain-folder workspaces"), e.g. `git.push`.
     /// Nothing is changed. Surfaces as `-32602` with `error.data = { code:
@@ -828,6 +836,115 @@ impl BaseRefreshFailure {
     }
 }
 
+/// Why `workspace.retire` refused a standalone checkout's folder for now
+/// ([`Error::RetireRefused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetireRefusal {
+    pub workspace_id: String,
+    pub reason: RetireRefusalReason,
+}
+
+/// [`RetireRefusal`]'s cause, as `error.data.reason` and its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetireRefusalReason {
+    /// `reason: "local-work"`: the folder holds `work` no remote has.
+    LocalWork { work: RetireLocalWork },
+    /// `reason: "remote-agents"`: these machines have not confirmed their
+    /// agents' final stops, so they may still push into the folder.
+    RemoteAgents { machines: Vec<RetireRefusalMachine> },
+}
+
+/// `error.data.work` of a `local-work` refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetireLocalWork {
+    Uncommitted,
+    Unpushed,
+    Stash,
+    ExternalWorktree,
+    /// The folder could not be evaluated.
+    Unknown,
+}
+
+/// One entry of a `remote-agents` refusal's `error.data.machines`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetireRefusalMachine {
+    pub machine_id: String,
+    pub name: String,
+    pub online: bool,
+    /// Agents on the machine that have not confirmed.
+    pub agents: usize,
+}
+
+impl std::fmt::Display for RetireRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = &self.workspace_id;
+        match &self.reason {
+            RetireRefusalReason::LocalWork { work } => {
+                let work = match work {
+                    RetireLocalWork::Uncommitted => "uncommitted changes",
+                    RetireLocalWork::Unpushed => "unpushed commits",
+                    RetireLocalWork::Stash => "a stash",
+                    RetireLocalWork::ExternalWorktree => "a linked worktree outside the folder",
+                    RetireLocalWork::Unknown => "work that could not be evaluated",
+                };
+                write!(
+                    f,
+                    "workspace {id} cannot be retired: its folder is its own repository and \
+                     still holds work no remote has ({work}); push or discard it first"
+                )
+            }
+            RetireRefusalReason::RemoteAgents { machines } => {
+                let total: usize = machines.iter().map(|m| m.agents).sum();
+                let on = machines
+                    .iter()
+                    .map(|m| {
+                        let agents = if m.agents == 1 { "agent" } else { "agents" };
+                        let state = if m.online { "" } else { " (offline)" };
+                        format!("{} remote {agents} on {}{state}", m.agents, m.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (verb, its) = if total == 1 {
+                    ("has", "its")
+                } else {
+                    ("have", "their")
+                };
+                let advice = if machines.iter().any(|m| !m.online) {
+                    "Retry once the machine is online, or remove the machine."
+                } else {
+                    "Retry in a minute."
+                };
+                write!(
+                    f,
+                    "workspace {id} cannot be retired yet: {on} {verb} not confirmed saving \
+                     {its} work into this folder. {advice}"
+                )
+            }
+        }
+    }
+}
+
+impl RetireRefusal {
+    /// `error.data` on the wire: `{ code: "retire-refused", reason, ... }`.
+    #[must_use]
+    pub fn wire_data(&self) -> serde_json::Value {
+        match &self.reason {
+            RetireRefusalReason::LocalWork { work } => serde_json::json!({
+                "code": "retire-refused",
+                "reason": "local-work",
+                "work": work,
+            }),
+            RetireRefusalReason::RemoteAgents { machines } => serde_json::json!({
+                "code": "retire-refused",
+                "reason": "remote-agents",
+                "machines": machines,
+            }),
+        }
+    }
+}
+
 /// Message for [`Error::RetireUnsupported`].
 fn retire_unsupported_message(workspace_id: &str, plain_folder: bool) -> String {
     if plain_folder {
@@ -873,6 +990,7 @@ impl Error {
             | Error::NotFound(_)
             | Error::WorkspaceRetired { .. }
             | Error::RetireUnsupported { .. }
+            | Error::RetireRefused(_)
             | Error::PlainFolderUnsupported { .. }
             | Error::ParentWorkspaceNotFound { .. }
             | Error::IsolationRemoved

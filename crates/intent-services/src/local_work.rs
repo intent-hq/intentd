@@ -28,9 +28,10 @@
 //!   uncommitted changes, a commit on `HEAD` or any local branch that no
 //!   remote ref reaches (a merged PR covering `HEAD` lifts the commits `HEAD`
 //!   reaches), a stash, or a linked worktree outside the folder — in every
-//!   repository the folder holds, nested and unregistered ones included —
-//!   and on any remote agent in the workspace (its machine pushes work refs
-//!   into the folder).
+//!   repository the folder holds, nested and unregistered ones included.
+//!   Remote agents push work refs into the folder too: retire drains them
+//!   first ([`Services::drain_remote_agents_for_purge`]), so the scan sees
+//!   what their machines saved.
 //!
 //! Under every rule a relevant root that could not be evaluated, or a row
 //! missing a field the rule needs, blocks, so the sweep retries on its next
@@ -54,10 +55,6 @@ pub(crate) enum LocalWorkRule {
     /// remote blocks, in every repository of the folder.
     PurgeStandalone,
 }
-
-/// The [`LocalWorkRule::PurgeStandalone`] blocker for a workspace with remote
-/// agents, whose machines push work refs into the folder.
-const REMOTE_AGENTS: &str = "remote agents that push into the folder";
 
 /// The blocker reported for unpushed commits under [`LocalWorkRule::Archive`].
 const UNPUSHED_COMMITS: &str = "unpushed commits";
@@ -213,21 +210,6 @@ impl Services {
         let Some(checkout) = crate::git_ops::worktree_path(ws) else {
             return Some("local changes could not be evaluated");
         };
-        // A remote agent pushes its work refs into the workspace's own
-        // repository — for a standalone checkout, this folder — and its
-        // machine may still push a last time, even after the agent was
-        // deleted (its final stop stays recorded until that push lands).
-        match self.store.workspace_has_remote_agent_work(&ws.id).await {
-            Ok(false) => {}
-            Ok(true) => {
-                tracing::info!(workspace = %ws.id, "purge: remote agents (or a pending final stop) push into the workspace folder; kept");
-                return Some(REMOTE_AGENTS);
-            }
-            Err(e) => {
-                tracing::warn!(workspace = %ws.id, error = %e, "purge: remote agent lookup failed; kept");
-                return Some("local changes could not be evaluated");
-            }
-        }
         let scan_root = checkout
             .parent()
             .filter(|p| p.file_name() == Some(std::ffi::OsStr::new(ws.id.as_str())))

@@ -992,16 +992,16 @@ impl Store {
         dispatch!(self, backend => backend.record_final_stop(stop).await)
     }
 
-    /// Whether `workspace_id` has a remote agent or a final stop still
-    /// pending (kept after the agent and its `remote_agent` row are gone,
-    /// until the machine's last push lands in the workspace's repository).
+    /// The final stops of `workspace_id`'s agents still pending, oldest
+    /// first: kept after an agent and its `remote_agent` row are gone, until
+    /// the machine's last push lands in the workspace's repository.
     /// # Errors
     /// Returns database errors.
-    pub async fn workspace_has_remote_agent_work(
+    pub async fn list_workspace_final_stops(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> Result<bool> {
-        dispatch!(self, backend => backend.workspace_has_remote_agent_work(workspace_id).await)
+    ) -> Result<Vec<RemoteFinalStopRecord>> {
+        dispatch!(self, backend => backend.list_workspace_final_stops(workspace_id).await)
     }
 
     /// The final stops recorded on `lease_id`, oldest first.
@@ -1255,20 +1255,18 @@ impl crate::SqliteStore {
         Ok(recorded)
     }
 
-    pub async fn workspace_has_remote_agent_work(
+    pub async fn list_workspace_final_stops(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> Result<bool> {
-        let row = sqlx::query(
-            "SELECT EXISTS (SELECT 1 FROM remote_agent WHERE workspace_id = ?) \
-             OR EXISTS (SELECT 1 FROM remote_final_stop WHERE workspace_id = ?) AS pending",
-        )
+    ) -> Result<Vec<RemoteFinalStopRecord>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{FINAL_STOP_SELECT} WHERE workspace_id = ? ORDER BY requested_at, agent_id"
+        )))
         .bind(workspace_id.as_str())
-        .bind(workspace_id.as_str())
-        .fetch_one(self.read_pool())
+        .fetch_all(self.read_pool())
         .await
         .map_err(db)?;
-        Ok(row.get::<i64, _>("pending") != 0)
+        rows.iter().map(final_stop_row).collect()
     }
 
     pub async fn list_final_stops(&self, lease_id: &str) -> Result<Vec<RemoteFinalStopRecord>> {

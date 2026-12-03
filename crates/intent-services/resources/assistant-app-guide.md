@@ -1962,6 +1962,17 @@ workspace whose folder is its own copy of the repository (CoW or Direct) can be
 purged only when nothing in it is missing from a remote: no uncommitted or untracked
 files, no stash, and no commits on any branch, submodule or nested repository that
 were not pushed (commits Intent saw merged in a pull request count as pushed).
+When a purge is refused, the error says why; older versions show only that the
+purge failed.
+<!-- Labs (remote agents): describe only when the user asks about remote agents,
+and say it is Labs. Purging a CoW or Direct workspace first stops its remote agents
+for good: each machine saves the agent's work into the folder and removes its copy,
+and the purge waits up to about a minute and a half for that, then checks the folder
+as above. A machine that is offline or does not confirm in time refuses the purge;
+the error names the machine and how many agents wait on it (older versions of the app
+show only that the purge failed). Purge again once the machine is online, or remove
+the machine. The automatic purge retries every hour. Older versions refused
+the purge while the workspace had any remote agent. Sources: packages/intentd/crates/intent-services/src/retire.rs (drain_remote_agents_for_purge); packages/intentd/crates/intent-svc-remote/src/purge_drain.rs. -->
 To purge automatically, turn on **Workspaces → Free disk space for
 archived workspaces** and set the number of days (7 when first turned on), or set
 `purgeArchivedAfterDays` in `config.toml`. It is off by default, runs about once an

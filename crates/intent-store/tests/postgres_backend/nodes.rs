@@ -1548,20 +1548,27 @@ parity_test!(remote_agents_record_list_get_and_remove, |store, tenant| {
     let mut gone = stop(tenant, "agent-gone", "lease-node-r", T0);
     gone.workspace_id = "ws-stop".into();
     store.record_final_stop(&gone).await.unwrap();
-    assert!(store
-        .workspace_has_remote_agent_work(&WS.into())
-        .await
-        .unwrap());
-    assert!(store
-        .workspace_has_remote_agent_work(&"ws-stop".into())
-        .await
-        .unwrap());
+    let workspace_stops = |workspace: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .list_workspace_final_stops(&workspace.into())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|stop| stop.agent_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(workspace_stops(WS).await, Vec::<AgentId>::new());
+    assert_eq!(workspace_stops("ws-stop").await, vec![aid("agent-gone")]);
     assert_eq!(
-        store
-            .workspace_has_remote_agent_work(&"ws-decoy".into())
-            .await
-            .unwrap(),
-        tenant == "decoy"
+        workspace_stops("ws-decoy").await,
+        if tenant == "decoy" {
+            vec![aid("agent-decoy-stop")]
+        } else {
+            Vec::new()
+        }
     );
 
     assert_eq!(

@@ -1786,6 +1786,54 @@ pub trait RemoteLaunchPort: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Before a standalone checkout's folder is purged: give the remote
+    /// ones among `agent_ids` a `workspace-retired` final stop, so their
+    /// machines push their work into the folder one last time, and wait a
+    /// bounded time for the acknowledgements. Every final stop of
+    /// `workspace_id` still pending afterwards, these or earlier ones, is a
+    /// hold. Without the remote feature nothing can be stopped: every
+    /// remote-agent record and pending final stop of the workspace is a
+    /// hold.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read.
+    fn drain_for_purge<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a intent_core::WorkspaceId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<intent_core::remote_launch::RemoteDrain>> {
+        Box::pin(async move {
+            let mut holds: Vec<_> = svc
+                .store()
+                .get_remote_agents(agent_ids)
+                .await?
+                .into_iter()
+                .map(|record| (record.agent_id, record.node_id))
+                .collect();
+            for stop in svc.store().list_workspace_final_stops(workspace_id).await? {
+                if !holds.iter().any(|(agent, _)| *agent == stop.agent_id) {
+                    holds.push((stop.agent_id, stop.machine_id));
+                }
+            }
+            Ok(intent_core::remote_launch::RemoteDrain {
+                stopped: Vec::new(),
+                holds: holds
+                    .into_iter()
+                    .map(
+                        |(agent_id, machine_id)| intent_core::remote_launch::RemoteDrainHold {
+                            agent_id,
+                            machine_name: machine_id.clone(),
+                            machine_id,
+                            online: false,
+                        },
+                    )
+                    .collect(),
+            })
+        })
+    }
+
     /// The runtime driving remote agent `agent_id`, starting its provider on
     /// the node when it is not running there.
     ///

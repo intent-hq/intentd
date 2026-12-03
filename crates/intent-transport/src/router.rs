@@ -419,6 +419,13 @@ fn domain_to_rpc(e: Error) -> RpcErr {
                 data: Some(data),
             }
         }
+        // A standalone checkout's retire refused for now (§5.1): -32602 with
+        // `data = { code: "retire-refused", reason, ... }`.
+        ref e @ Error::RetireRefused(ref refusal) => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(refusal.wire_data()),
+        },
         // An operation needing git or a forge on a plain-folder workspace
         // (§5.1 "Plain-folder workspaces"): -32602 with `data = { code:
         // "plain-folder-unsupported", operation }`.
