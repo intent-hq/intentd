@@ -152,11 +152,15 @@ readiness date or advise enabling the experiment for ordinary mobile setup.
 
 ## Inline visuals
 
-Intent desktop can show interactive visuals directly in chat.
+Intent desktop can show interactive visuals in chat and notes.
 Ask an agent to visualize an explanation, comparison or changing inputs, such as
 “visualize how seasons work.” The agent uses a self-contained `ws-block:html`
 fence and checks it with the browser `previewHtml` action before showing it.
 Ordinary `html` fences remain source; incomplete fences do not execute.
+Write the same fence into a note with `ws.note.add` or `ws.note.setContent`.
+Use the visual's Source and Preview actions to edit and run the HTML.
+Note visual state lasts while the block is open and resets when the note is reopened.
+Older desktop versions may show the note fence as code.
 
 New agents receive their creation-time visual guidance from the daemon. Older
 agents keep their original instructions; create a new agent after updating the

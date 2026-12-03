@@ -403,8 +403,14 @@ Use `ws.browser.docs("capture")` or `ws.browser.docs("examples")` for detailed u
 
 ## Inline visuals
 
-Intent desktop renders completed assistant `ws-block:html`
-fences as interactive visuals in chat. For a request such as “visualize how
+Intent desktop renders completed `ws-block:html` fences as interactive visuals
+in assistant chat messages and in notes. In notes, write the raw fence using
+`ws.note.add` or `ws.note.setContent`. The same sandbox applies in both places.
+Note visual state and scenarios last while the block is open. The note saves the
+HTML source, which users can edit with the Source action. Older desktop versions
+may show note fences as code.
+
+For a request such as “visualize how
 seasons work,” use this format to explain the mechanism with linked diagrams and
 controls. Image generation is appropriate when the user asks for a bitmap image;
 it does not replace an interactive explanation in chat. Keep simple answers in
