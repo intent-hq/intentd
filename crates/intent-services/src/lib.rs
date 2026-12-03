@@ -37992,6 +37992,8 @@ impl WorkspaceApi for Services {
 
     fn voice_whisper_models_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.list")?;
             self.require_local_whisper()?;
             let selected = self.voice_whisper_model().await;
             Ok(serde_json::json!({
@@ -38006,6 +38008,8 @@ impl WorkspaceApi for Services {
         model: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.download")?;
             self.require_local_whisper()?;
             let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
             let state = self.whisper_models.start_download(spec);
@@ -38018,6 +38022,8 @@ impl WorkspaceApi for Services {
         model: String,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
+            // Model files live on the daemon host: owner only.
+            Self::require_administrator("voice.whisperModels.delete")?;
             self.require_local_whisper()?;
             let spec = voice_ops::whisper_spec(&self.whisper_models, &model)?;
             let deleted = self
