@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.346] - 2026-12-03
+
+### 🐛 Bug Fixes
+
+- *(store)* Force a TRUNCATE WAL checkpoint when overlapping readers starve PASSIVE ([#4029](https://github.com/intent-hq/intentd/pull/4029))
+- *(store)* Checkpoint a leftover WAL before opening the pools ([#4039](https://github.com/intent-hq/intentd/pull/4039))
+- *(lineage)* Only daemon-composed sends may claim another workspace ([#4037](https://github.com/intent-hq/intentd/pull/4037))
+- *(git)* Count commits a remote advertises as pushed in the standalone purge check ([#4035](https://github.com/intent-hq/intentd/pull/4035))
+- Purge stops a standalone workspace's remote agents first ([#4042](https://github.com/intent-hq/intentd/pull/4042))
+- *(acp)* Strip leading Codex ::browser-complete directive from assistant text ([#4033](https://github.com/intent-hq/intentd/pull/4033))
+- *(store)* Detect renumbered message search rows in doctor and repair-indexes ([#4041](https://github.com/intent-hq/intentd/pull/4041))
+
+### 📚 Documentation
+
+- Describe Replace Agent's model list for remote agents ([#4032](https://github.com/intent-hq/intentd/pull/4032))
+
+### 🧪 Testing
+
+- Cap test_timeout below the nextest kill everywhere ([#4036](https://github.com/intent-hq/intentd/pull/4036))
+
+### ⚙️ Miscellaneous Tasks
+
+- Declare rust-version 1.96 to match the pinned toolchain ([#4040](https://github.com/intent-hq/intentd/pull/4040))
+
+
 ## [0.11.345] - 2026-12-03
 
 ### 📚 Documentation
