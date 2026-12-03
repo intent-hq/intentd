@@ -5,6 +5,7 @@
 #                            [--build-jobs N] [--test-threads N] [--runner CMD]
 #                            [--plan-json PATH] [--features LIST] [--check-map]
 #   scripts/changed-tests.sh --print-edges | --print-rdeps
+#   scripts/changed-tests.sh --print-lints [--base REF]
 #
 # Each flag falls back to an environment variable: DRY_RUN=1, BASE (default
 # origin/main), BUILD_JOBS, TEST_THREADS, NEXTEST_RUNNER. NEXTEST_SHOW_PROGRESS /
@@ -136,6 +137,11 @@
 # the merge queue, so the script prints a notice naming the files and still
 # runs the mapped crates/ selection (a build-wide file under crates/<c>/
 # selects every test target of <c>); an empty selection exits 0.
+#
+# --print-lints runs no test: when the changed set selects any crates/ path it
+# prints every source lint as "<crate>\t<test target>" lines (none otherwise),
+# also beside a build-wide change, and exits 0 (2 and 4 as above). The monorepo
+# `make test-select` adds them to its filterset (intentd#4018).
 
 set -euo pipefail
 
@@ -170,16 +176,24 @@ instrumented=""
 plan_json=""
 check_map=""
 print_mode=""
+print_lints=""
+# Set by any flag --print-lints cannot take (all but --base).
+other_flag=""
 features=""
 
 usage() {
-  echo "Usage: $0 [--dry-run] [--base REF] [--instrumented] [--build-jobs N] [--test-threads N] [--runner CMD] [--plan-json PATH] [--features LIST] [--check-map] | --print-edges | --print-rdeps" >&2
+  echo "Usage: $0 [--dry-run] [--base REF] [--instrumented] [--build-jobs N] [--test-threads N] [--runner CMD] [--plan-json PATH] [--features LIST] [--check-map] | --print-edges | --print-rdeps | --print-lints [--base REF]" >&2
   exit 2
 }
 
 n_args=$#
 while (($# > 0)); do
   case "$1" in
+    --base | --base=* | --print-lints) ;;
+    *) other_flag=1 ;;
+  esac
+  case "$1" in
+    --print-lints) print_lints=1 ;;
     --dry-run) dry_run=1 ;;
     --instrumented) instrumented=1 ;;
     --check-map) check_map=1 ;;
@@ -211,10 +225,12 @@ done
 [[ -n "$dry_run" && "$dry_run" != 0 ]] || dry_run=""
 # A print mode takes no other flag (not even the other print mode).
 [[ -z "$print_mode" || $n_args -eq 1 ]] || usage
+[[ -z "$print_lints" || -z "$other_flag" ]] || usage
 
 label=test-changed
 [[ -z "$instrumented" ]] || label=coverage-changed
 [[ -z "$check_map" ]] || label=check-map
+[[ -z "$print_lints" ]] || label=print-lints
 
 log() {
   echo "[$label] $*"
@@ -1022,6 +1038,25 @@ while IFS= read -r -d '' path; do
   classify "$path"
 done <"$changed_file"
 
+# Every source lint test target as "<crate>\t<target>" lines (see below).
+source_lints() {
+  local lint lint_crate lint_name
+  for lint in crates/*/tests/*_lint.rs; do
+    [[ -f "$lint" ]] || continue
+    lint_crate=${lint#crates/}
+    lint_crate=${lint_crate%%/*}
+    lint_name=${lint##*/}
+    lint_name=${lint_name%.rs}
+    is_test_target "$lint_crate" "$lint_name" || continue
+    printf '%s\t%s\n' "$lint_crate" "$lint_name"
+  done
+}
+
+if [[ -n "$print_lints" ]]; then
+  [[ -z "$crate_changed" ]] || source_lints
+  exit 0
+fi
+
 if [[ -n "$fallback" ]]; then
   if [[ -n "$instrumented" ]]; then
     log "build-wide change(s) vs $base; the full instrumented suite runs in the merge queue (coverage-e2e / coverage-all), running the mapped crates/ selection only:"
@@ -1155,16 +1190,11 @@ fi
 # that check job, which every PR runs uninstrumented.
 lints_added=""
 if [[ -z "$instrumented" && -n "$crate_changed" ]]; then
-  for lint in crates/*/tests/*_lint.rs; do
-    [[ -f "$lint" ]] || continue
-    lint_crate=${lint#crates/}
-    lint_crate=${lint_crate%%/*}
-    lint_name=${lint##*/}
-    lint_name=${lint_name%.rs}
-    is_test_target "$lint_crate" "$lint_name" || continue
+  while IFS=$'\t' read -r lint_crate lint_name; do
+    [[ -n "$lint_crate" ]] || continue
     mapped+="$lint_crate"$'\t'"test"$'\t'"$lint_name"$'\n'
     lints_added=1
-  done
+  done <<<"$(source_lints)"
   [[ -z "$lints_added" ]] || log "note: crates/ changed; every source lint (*_lint) runs too"
 fi
 
