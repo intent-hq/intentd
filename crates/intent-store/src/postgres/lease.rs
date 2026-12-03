@@ -367,21 +367,11 @@ fn no_lease_on_sqlite() -> Error {
 }
 
 impl PgStore {
-    /// See [`Store::claim_tenant`](crate::Store::claim_tenant).
-    pub(crate) async fn claim_lease(&self, instance: &str, ttl: Duration) -> Result<TenantClaim> {
-        match self.claim_lease_when(instance, ttl, false).await? {
-            Ok(claim) => Ok(claim),
-            Err(state) => Err(Error::Internal(format!(
-                "tenant {}: a claim refused the {state} tenant without being asked to",
-                self.tenant()
-            ))),
-        }
-    }
-
-    /// [`Self::claim_lease`]; with `only_open`, a tenant that is not
+    /// See [`Store::claim_tenant`](crate::Store::claim_tenant). With
+    /// `only_open` (a replica's reclaim), a tenant that is not
     /// [`TenantState::Open`] under the writer lock is refused as
     /// `Err(state)`, and nothing is claimed or written.
-    async fn claim_lease_when(
+    pub(crate) async fn claim_lease(
         &self,
         instance: &str,
         ttl: Duration,
@@ -672,7 +662,14 @@ impl crate::Store {
     pub async fn claim_tenant(&self, instance: &str, ttl: Duration) -> Result<TenantClaim> {
         match &self.backend {
             crate::Backend::Postgres(store) => {
-                super::boxed_call(|| store.claim_lease(instance, ttl)).await
+                super::boxed_call(|| store.claim_lease(instance, ttl, false))
+                    .await?
+                    .map_err(|state| {
+                        Error::Internal(format!(
+                            "tenant {}: a claim refused the {state} tenant without being asked to",
+                            store.tenant()
+                        ))
+                    })
             }
             crate::Backend::Sqlite(_) => Err(no_lease_on_sqlite()),
         }
@@ -827,7 +824,7 @@ impl crate::Store {
         ttl: Duration,
     ) -> Result<OwnedOpen> {
         match Self::open_claimed_keyed(pool, tenant, options, key, instance, ttl, false).await? {
-            OpenClaim::Owned(store, lease) => Ok(Ok((store, lease))),
+            OpenClaim::Owned(store, lease) => Ok(Ok((*store, lease))),
             OpenClaim::Held(held) => Ok(Err(held)),
             OpenClaim::NotOpen(state) => Err(Error::Internal(format!(
                 "a startup open refused the {state} tenant without being asked to"
@@ -867,7 +864,7 @@ impl crate::Store {
     ) -> Result<OpenClaim> {
         let store = PgStore::for_key(pool, tenant, options, key, super::WriteRole::Owner);
         super::check_schema(&store.pool).await?;
-        let lease = match store.claim_lease_when(instance, ttl, reclaim).await? {
+        let lease = match store.claim_lease(instance, ttl, reclaim).await? {
             Ok(TenantClaim::TenantOwned(lease)) => lease,
             Ok(TenantClaim::AlreadyOwned { owner, expires_at }) => {
                 return Ok(OpenClaim::Held(LeaseHeld {
@@ -890,9 +887,9 @@ impl crate::Store {
             return Err(error);
         }
         Ok(OpenClaim::Owned(
-            Self {
+            Box::new(Self {
                 backend: crate::Backend::Postgres(Box::new(store)),
-            },
+            }),
             lease,
         ))
     }
@@ -916,8 +913,8 @@ impl PgStore {
 /// What [`Store::try_reclaim_postgres_owned`](crate::Store::try_reclaim_postgres_owned)
 /// found.
 pub enum OpenClaim {
-    /// Claimed and opened.
-    Owned(crate::Store, TenantLease),
+    /// Claimed and opened (boxed: it is large).
+    Owned(Box<crate::Store>, TenantLease),
     /// Another instance holds a live lease: nothing was claimed or written.
     Held(LeaseHeld),
     /// The tenant is not open (closed or closing): nothing was claimed or

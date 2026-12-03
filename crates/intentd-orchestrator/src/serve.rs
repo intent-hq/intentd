@@ -322,7 +322,7 @@ async fn try_serve_tenant_with(
         )
         .await?
         {
-            OpenClaim::Owned(store, lease) => (store, lease),
+            OpenClaim::Owned(store, lease) => (*store, lease),
             OpenClaim::Held(held) => return Ok(Claimed::Held(held)),
             OpenClaim::NotOpen(state) => return Ok(Claimed::NotOpen(state)),
         },
