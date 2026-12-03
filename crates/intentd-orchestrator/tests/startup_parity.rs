@@ -355,6 +355,10 @@ const STEPS: &[(&str, Step)] = &[
     // process); agents get the tools of its http servers. The tenant's
     // self-fence stops them.
     ("services.mcp_hub", Wired("mcp_hub")),
+    (
+        "services.spawn_repo_cache_upkeep_loop",
+        Refused("a tenant's workspaces live on homes: it has no repo cache to copy-on-write from"),
+    ),
     ("mcp_hub.spawn_health_monitor", Wired("spawn_health_monitor")),
     (
         "services.start_enabled_mcp_servers",
