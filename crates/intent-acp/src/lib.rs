@@ -17,6 +17,7 @@
 
 pub mod callback_registration;
 pub mod codex_sandbox;
+pub mod control_marker;
 #[cfg(unix)]
 pub mod descendant_sweep;
 pub mod error;

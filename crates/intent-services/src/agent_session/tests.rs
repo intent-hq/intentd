@@ -10252,6 +10252,7 @@ async fn suspend_enrollment_flush_leaves_a_foreign_pin_to_its_teardown() {
         flush_failed: false,
         pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
+        held_text: None,
     };
     let enrolled = services
         .flush_partial_turn_on_interruption(
@@ -10350,6 +10351,7 @@ async fn interrupt_flush_records_pending_proposals_from_the_partial_tail() {
         flush_failed: false,
         pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
+        held_text: None,
     };
     let flushed = services
         .flush_partial_turn_on_interruption(
@@ -10399,6 +10401,7 @@ async fn interrupt_flush_stamps_the_turn_window_from_the_live_slot() {
         flush_failed: false,
         pending_prefix: None,
         tool_tally: super::ToolTallyCell::default(),
+        held_text: None,
     };
     let flushed = services
         .flush_partial_turn_on_interruption(
@@ -12894,6 +12897,7 @@ async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
                 created_at: "2026-01-01T00:00:01Z".to_string(),
             }),
             tool_tally: super::ToolTallyCell::default(),
+            held_text: None,
         };
         let outcome = services
             .flush_partial_turn_on_interruption(
@@ -12975,4 +12979,173 @@ async fn interrupt_flush_keeps_the_slot_when_the_steer_prefix_fails() {
         Some("a"),
         "the prefix stays for the retry"
     );
+}
+
+/// intent-hq/intent#10267: a Codex `::browser-complete{…}` directive that
+/// opens a text block is neither streamed nor stored, even when it arrives
+/// split across chunks; a held block start that is not the directive is
+/// streamed before the next block, and text after the start is untouched.
+#[tokio::test]
+async fn leading_browser_complete_directive_is_not_streamed_or_stored() {
+    fn text_chunk(text: &str) -> IncomingNotification {
+        tool_call_notification(&json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": text }
+        }))
+    }
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    let mut sub = bus.subscribe(SubscriptionFilter::default());
+    let mut transcript = super::Transcript::new("m1".into());
+    let notes = [
+        text_chunk("::browser-com"),
+        text_chunk("plete{title=\"Played the recording\"}"),
+        text_chunk("\nWatch the demo. "),
+        text_chunk("Then ::browser-complete{} stays."),
+        tool_call_notification(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read file",
+            "kind": "read", "status": "in_progress", "rawInput": {}
+        })),
+        text_chunk("::browser-comp"),
+        tool_call_notification(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Read file",
+            "kind": "read", "status": "in_progress", "rawInput": {}
+        })),
+        text_chunk("::browser-complete{title=\"only\"}"),
+    ];
+    for note in &notes {
+        assert!(
+            services
+                .route_notification(note, &agent_id, &workspace_id, &mut transcript)
+                .await
+        );
+    }
+    let blocks = transcript.into_blocks();
+    let mut streamed: Vec<(String, String)> = Vec::new();
+    while let Ok(Some(events)) = timeout(
+        intentd_test_support::test_timeout(Duration::from_millis(200)),
+        sub.recv(),
+    )
+    .await
+    {
+        for event in events {
+            if event.event_type == super::CHAT_STREAM_DELTA && event.data["blockType"] == "text" {
+                let id = event.data["blockId"].as_str().unwrap().to_string();
+                let text = event.data["content"].as_str().unwrap_or("").to_string();
+                match streamed.last_mut() {
+                    Some((last, acc)) if *last == id => acc.push_str(&text),
+                    _ => streamed.push((id, text)),
+                }
+            }
+        }
+    }
+    let texts: Vec<(String, String)> = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .map(|b| {
+            (
+                b["id"].as_str().unwrap().into(),
+                b["text"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            (
+                "m1:0".into(),
+                "Watch the demo. Then ::browser-complete{} stays.".into()
+            ),
+            ("m1:2".into(), "::browser-comp".into()),
+        ]
+    );
+    assert_eq!(
+        streamed, texts,
+        "the stream carries exactly the stored text"
+    );
+    assert_eq!(
+        blocks.len(),
+        4,
+        "directive-only block is dropped: {blocks:?}"
+    );
+}
+
+/// intent-hq/intent#10267: an imported session drops the directive too.
+#[test]
+fn replayed_session_drops_leading_browser_complete_directive() {
+    let notes = [tool_call_notification(&json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "::browser-complete{title=\"x\"}Done." }
+    }))];
+    let messages = super::replay_to_messages(&notes);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].blocks,
+        vec![json!({ "type": "text", "text": "Done." })]
+    );
+}
+
+/// intent-hq/intent#10267 review: held text never reaches the
+/// subscriber-facing live slot (a subscriber seeded with a held prefix would
+/// mis-dedupe the stream once the directive completes), while the slot still
+/// carries non-text blocks and the interrupt flush keeps held text.
+#[tokio::test]
+async fn live_turn_slot_hides_held_text_but_interrupt_keeps_it() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let chunk = |content: Value| {
+        tool_call_notification(&json!({
+            "sessionUpdate": "agent_message_chunk", "content": content
+        }))
+    };
+    let text = |t: &str| chunk(json!({ "type": "text", "text": t }));
+    let image =
+        |data: &str| chunk(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+    {
+        let _guard = services.begin_live_turn(&agent_id, "m1", &now_iso());
+        let mut transcript = super::Transcript::new("m1".into());
+        for (note, expected) in [
+            // Held: a subscriber arriving now sees no text.
+            (text("::browser-complete{ti"), json!([])),
+            (text("tle=\"x\"}Watch"), json!(["Watch"])),
+            (image("AAAA"), json!(["Watch", "AAAA"])),
+            // Not a directive: released unchanged before the next block.
+            (text("::browser-comp"), json!(["Watch", "AAAA"])),
+            (
+                image("BBBB"),
+                json!(["Watch", "AAAA", "::browser-comp", "BBBB"]),
+            ),
+            (
+                text("::browser-comp"),
+                json!(["Watch", "AAAA", "::browser-comp", "BBBB"]),
+            ),
+        ] {
+            services
+                .route_notification(&note, &agent_id, &workspace_id, &mut transcript)
+                .await;
+            let live = services.live_turn(&agent_id).unwrap();
+            let seen: Vec<Value> = live
+                .blocks
+                .iter()
+                .map(|b| b.get("text").or_else(|| b.get("data")).cloned().unwrap())
+                .collect();
+            assert_eq!(Value::Array(seen), expected);
+        }
+        assert_eq!(
+            services.live_turn(&agent_id).unwrap().held_text.as_deref(),
+            Some("::browser-comp")
+        );
+        services.pin_live_turn(&agent_id);
+    }
+    services
+        .flush_pinned_turn_on_interruption(&agent_id, super::InterruptReason::UserStop, None)
+        .await
+        .expect("pinned slot flushes");
+    let row = services
+        .store
+        .get_agent_message_by_id(&agent_id, "m1")
+        .await
+        .unwrap()
+        .expect("interrupted row persisted");
+    let last = row.content.as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["type"], "text");
+    assert_eq!(last["text"], "::browser-comp");
 }
