@@ -7076,6 +7076,58 @@ async fn periodic_wal_checkpoint_runs_and_stops() {
     assert_eq!(loaded.len(), 1);
 }
 
+/// intent-hq/intent#10613: under steady load some read transaction is
+/// always open, so a PASSIVE checkpoint never backfills the whole WAL and
+/// `SQLite` never rewinds it; the file grew to 50 GB. Readers here are
+/// short (each ends 100 ms after the tick starts) but always overlap, as
+/// the daemon's 32-connection read pool does under many agents.
+#[tokio::test]
+async fn periodic_wal_checkpoint_bounds_wal_under_overlapping_readers() {
+    let tmp = TempDb::new();
+    let store = Store::open(&tmp.path).await.unwrap();
+    let wal_path = PathBuf::from(format!("{}-wal", tmp.path.display()));
+    sqlx::query("CREATE TABLE wal_load (id INTEGER PRIMARY KEY, body BLOB NOT NULL)")
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+
+    let mut checkpointer = crate::WalCheckpointer::new(256);
+    let body = vec![7_u8; 256 * 1024];
+    let mut peak_wal = 0_u64;
+    for round in 0..60_i64 {
+        let mut reader = store.read_pool().begin().await.unwrap();
+        sqlx::query("SELECT count(*) FROM wal_load")
+            .fetch_one(&mut *reader)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO wal_load (id, body) VALUES (?, ?)")
+            .bind(round)
+            .bind(&body)
+            .execute(store.write_pool())
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reader.rollback().await.unwrap();
+        });
+        store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
+        release.await.unwrap();
+        peak_wal = peak_wal.max(std::fs::metadata(&wal_path).map_or(0, |m| m.len()));
+    }
+
+    let written = 60 * body.len() as u64;
+    let wal = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+    assert!(
+        wal < written / 4,
+        "WAL must stay bounded: {wal} bytes after writing {written} (peak {peak_wal})"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM wal_load")
+        .fetch_one(store.read_pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 60);
+}
+
 /// Smoke test: verify the two-pool split sizing (write pool `max_connections=1`,
 /// read pool `max_connections=32`) and that both pools support basic queries.
 /// The write pool is single-connection to serialize all mutations and eliminate
