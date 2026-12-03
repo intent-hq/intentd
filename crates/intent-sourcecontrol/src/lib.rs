@@ -24,6 +24,7 @@ pub mod gitlab_token;
 pub mod identity_proof;
 pub mod instance;
 pub mod model;
+pub mod open_pr_files_cache;
 pub mod registry;
 pub mod remote_project;
 pub mod request_budget;
@@ -46,11 +47,11 @@ pub use model::{
     AuthStatus, Branch, BranchRules, CheckRun, CheckState, Comment, CommentAnchor, Issue,
     IssueInvolvement, IssueQuery, MergeGroupFailedCheck, MergeMethod, MergeOptions, MergeOutcome,
     MergeQueueEntry, MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest,
-    NewRepo, Page, PageParams, PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation,
-    PrPatch, PrQuery, PrState, PullRequest, PullRequestFile, PullRequestFilesPage,
-    PullRequestReview, RateLimitStatus, Repo, RepoOwner, RepoOwnerKind, RepoRef, Review,
-    ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment, ReviewThreadTally,
-    ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
+    NewRepo, OpenPrFiles, OpenPrFilesListing, Page, PageParams, PrAncestry, PrAncestryIdentity,
+    PrInvolvement, PrObservation, PrPatch, PrQuery, PrState, PullRequest, PullRequestFile,
+    PullRequestFilesPage, PullRequestReview, RateLimitStatus, Repo, RepoOwner, RepoOwnerKind,
+    RepoRef, Review, ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment,
+    ReviewThreadTally, ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
 };
 pub use model::{
     ConfirmedReviewState, DiscussionNote, ProviderAvailability, ReviewAvailability,
@@ -296,6 +297,17 @@ pub trait SourceControl: Send + Sync {
         Err(Error::Unsupported(
             "organization pull request search".into(),
         ))
+    }
+
+    /// The repository's open PRs with the paths each changes, one bounded
+    /// page (GitHub: 100 most recently updated PRs, 100 files each),
+    /// reused per repository for [`open_pr_files_cache::MAX_AGE`]. `Ok(None)`
+    /// — the default — means the host has no such listing.
+    async fn open_pr_files(
+        &self,
+        _repo: &RepoRef,
+    ) -> Result<Option<std::sync::Arc<OpenPrFilesListing>>> {
+        Ok(None)
     }
 
     /// Read one bounded page of changed files including available patches.

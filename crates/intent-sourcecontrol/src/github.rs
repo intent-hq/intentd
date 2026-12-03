@@ -18,12 +18,12 @@ use crate::error::{Error, Result};
 use crate::model::{
     AuthStatus, Branch, BranchRules, CheckRun, CheckState, Comment, CommentAnchor, Issue,
     IssueQuery, MergeGroupFailedCheck, MergeMethod, MergeOptions, MergeOutcome, MergeQueueEntry,
-    MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest, NewRepo, Page,
-    PageParams, PrAncestry, PrAncestryIdentity, PrInvolvement, PrObservation, PrPatch, PrQuery,
-    PrState, PullRequest, PullRequestFile, PullRequestFilesPage, PullRequestReview,
-    RateLimitStatus, Repo, RepoOwner, RepoOwnerKind, RepoRef, Review, ReviewComment,
-    ReviewDecision, ReviewThread, ReviewThreadComment, ReviewThreadTally, ReviewVerdict,
-    RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
+    MergeQueueRemoval, MergeRequirementSignals, Mergeability, NewPullRequest, NewRepo, OpenPrFiles,
+    OpenPrFilesListing, Page, PageParams, PrAncestry, PrAncestryIdentity, PrInvolvement,
+    PrObservation, PrPatch, PrQuery, PrState, PullRequest, PullRequestFile, PullRequestFilesPage,
+    PullRequestReview, RateLimitStatus, Repo, RepoOwner, RepoOwnerKind, RepoRef, Review,
+    ReviewComment, ReviewDecision, ReviewThread, ReviewThreadComment, ReviewThreadTally,
+    ReviewVerdict, RollupCheck, RollupCheckKind, ScCapabilities, UserIdentity,
 };
 use crate::SourceControl;
 
@@ -1285,6 +1285,60 @@ fn without_merge_queue_selections(query: &str) -> String {
         .replace(MERGE_QUEUE_ENTRY_SELECTION, "")
         .replace("\n      isInMergeQueue", "")
         .replace(MERGE_QUEUE_TIMELINE_SELECTION, "")
+}
+
+/// One page of a repository's open PRs with their changed paths, for the
+/// overlapping-PR report: at most 100 PRs (most recently updated first) and
+/// 100 files each, 10,100 nodes and one point of the GraphQL quota.
+const OPEN_PR_FILES_QUERY: &str = r"
+query ListOpenPrFiles($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
+      totalCount
+      nodes { number title url baseRefName changedFiles files(first:100) { nodes { path } } }
+    }
+  }
+}";
+
+/// Map [`OPEN_PR_FILES_QUERY`]'s `pullRequests` connection.
+fn parse_open_pr_files(connection: &Value) -> Result<OpenPrFilesListing> {
+    let invalid = |what: &str| Error::Decode(format!("open PR listing: {what}"));
+    let nodes = connection
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("missing nodes"))?;
+    let total = connection
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("missing totalCount"))?;
+    let mut prs = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let text = |key: &str| node.get(key).and_then(Value::as_str).map(str::to_string);
+        let number = node
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("PR without a number"))?;
+        let files: Vec<String> = node
+            .pointer("/files/nodes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.get("path").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let changed = node.get("changedFiles").and_then(Value::as_u64);
+        prs.push(OpenPrFiles {
+            number,
+            title: text("title").unwrap_or_default(),
+            url: text("url").unwrap_or_default(),
+            base_branch: text("baseRefName").ok_or_else(|| invalid("PR without a base"))?,
+            files_complete: changed.is_some_and(|c| c <= files.len() as u64),
+            files,
+        });
+    }
+    Ok(OpenPrFilesListing {
+        complete: total <= prs.len() as u64,
+        prs,
+    })
 }
 
 /// The PR monitor's folded per-poll read ([`SourceControl::pr_observation`]):
@@ -2619,6 +2673,31 @@ impl SourceControl for GitHubSourceControl {
             Ok(map_branch_rules(&v))
         })
         .await
+    }
+
+    async fn open_pr_files(
+        &self,
+        repo: &RepoRef,
+    ) -> Result<Option<std::sync::Arc<OpenPrFilesListing>>> {
+        let listing = crate::open_pr_files_cache::read(self.cache_scope.clone(), repo, async {
+            let payload = json!({
+                "query": OPEN_PR_FILES_QUERY,
+                "variables": { "owner": repo.owner, "repo": repo.name },
+            });
+            let data = graphql_data(
+                self.graphql_accounted_as(&payload, crate::traffic::Operation::Discovery)
+                    .await?,
+            )?;
+            let connection = data
+                .pointer("/repository/pullRequests")
+                .filter(|c| !c.is_null())
+                .ok_or_else(|| {
+                    Error::NotFound(format!("repository {}/{}", repo.owner, repo.name))
+                })?;
+            Ok(std::sync::Arc::new(parse_open_pr_files(connection)?))
+        })
+        .await?;
+        Ok(Some(listing))
     }
 
     async fn pr_observation(&self, repo: &RepoRef, number: u64) -> Result<Option<PrObservation>> {

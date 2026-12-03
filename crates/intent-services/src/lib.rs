@@ -292,6 +292,7 @@ mod pr_discovery;
 mod pr_hints;
 mod pr_monitor;
 mod pr_ops;
+mod pr_overlap;
 pub mod presence;
 mod primitive_ops;
 mod principal_ops;
@@ -34675,7 +34676,20 @@ impl WorkspaceApi for Services {
             // degrades on its own; only quota exhaustion fails it), stored
             // for the next reader. This registers nothing and triggers no
             // monitoring.
-            let (entry, _) = self.serve_pr(&repo_ref, pr_number).await?;
+            // The repository's open-PR files listing (shared per repository,
+            // see `pr_overlap`) is read beside the PR, never after it.
+            let listing = async {
+                let sc = pr_ops::resolve_source_control(
+                    self.source_control.clone(),
+                    self.github_api_base_uri.as_deref(),
+                    &self.secret_source(),
+                )
+                .await
+                .ok()?;
+                pr_overlap::listing(sc.as_ref(), &repo_ref).await
+            };
+            let (served, listing) = tokio::join!(self.serve_pr(&repo_ref, pr_number), listing);
+            let (entry, _) = served?;
             let pr = entry.pr;
             // The never-started-CI flag is derived against the clock at
             // serve time, so a cached entry still crosses the threshold.
@@ -34775,6 +34789,16 @@ impl WorkspaceApi for Services {
                     if lead.diverged {
                         snapshot["localDiverged"] = serde_json::json!(true);
                     }
+                }
+            }
+            // Presence-detected: other open PRs into the same base that edit
+            // this PR's files; absent when the listing is unknown.
+            if matches!(state, "open" | "draft") {
+                if let Some(overlaps) = listing
+                    .as_deref()
+                    .and_then(|l| pr_overlap::compute(l, pr_number, &pr.target_branch))
+                {
+                    snapshot["overlappingPrs"] = serde_json::json!(overlaps);
                 }
             }
             // Presence-detected: while the daemon's global forge rate-limit

@@ -59,6 +59,9 @@ pub(crate) fn checks_completed(total: i64, passed: i64, failed: i64, skipped: &[
 /// check results belong to: a wake can sit in the queue past a push, so the
 /// row lets an agent tell a stale report from one about its latest commit
 /// (intentd#2875). Empty or absent renders as unknown.
+/// Overlapping open PRs named in a checklist row or as wake lines.
+pub(crate) const OVERLAPS_SHOWN: usize = 3;
+
 pub(crate) fn checklist(r: &Value, head: Option<&str>, ready: bool) -> String {
     let mut lines = vec![format!("state: {}", text(&r["state"]))];
     lines.push(match head.filter(|h| !h.is_empty()) {
@@ -208,6 +211,20 @@ pub(crate) fn checklist(r: &Value, head: Option<&str>, ready: bool) -> String {
                 .into(),
             (false, _) => "in merge queue".into(),
         });
+    }
+    if let Some(overlaps) = r["overlappingPrs"].as_array().filter(|o| !o.is_empty()) {
+        let mut shown: Vec<String> = overlaps
+            .iter()
+            .take(OVERLAPS_SHOWN)
+            .map(|o| {
+                let n = o["sharedFiles"].as_i64().unwrap_or_default();
+                format!("#{} ({n} file{})", text(&o["number"]), plural(n))
+            })
+            .collect();
+        if overlaps.len() > OVERLAPS_SHOWN {
+            shown.push(format!("+{} more", overlaps.len() - OVERLAPS_SHOWN));
+        }
+        lines.push(format!("overlapping open PRs: {}", shown.join(", ")));
     }
     if let Some(reason) = r["mergeBlockedReason"].as_str() {
         lines.push(format!("blocked: {reason}"));

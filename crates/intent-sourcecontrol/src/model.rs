@@ -596,6 +596,31 @@ pub struct BranchRules {
     pub required_status_checks: Vec<String>,
 }
 
+/// One open pull request and the paths it changes, as listed by
+/// [`crate::SourceControl::open_pr_files`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPrFiles {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub base_branch: String,
+    /// Up to the host's per-PR read limit, in host order.
+    pub files: Vec<String>,
+    /// False when the PR changes more files than were read.
+    pub files_complete: bool,
+}
+
+/// One bounded page of a repository's open pull requests with their files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPrFilesListing {
+    /// Most recently updated first.
+    pub prs: Vec<OpenPrFiles>,
+    /// False when the repository has more open PRs than were read.
+    pub complete: bool,
+}
+
 /// The PR's latest merge-queue removal event (GitHub GraphQL
 /// `RemovedFromMergeQueueEvent` timeline item): when the queue ejected the PR
 /// and why. Monotonic — a new ejection produces a new event with a later

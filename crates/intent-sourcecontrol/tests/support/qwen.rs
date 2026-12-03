@@ -52,6 +52,9 @@ pub struct State {
     pub compare_status: u16,
     pub compare: Value,
     pub ancestry_page_change: Option<(&'static str, Value)>,
+    /// The `repository.pullRequests` connection the open-PR files listing
+    /// answers with; `null` answers with a GraphQL error.
+    pub open_prs: Value,
 }
 
 impl State {
@@ -90,6 +93,7 @@ impl State {
             compare_status: 200,
             compare: json!({"behind_by": 1, "commits": []}),
             ancestry_page_change: None,
+            open_prs: Value::Null,
         }
     }
 
@@ -194,6 +198,18 @@ impl State {
                 return (
                     200,
                     json!({"errors": [{"message": "fixture check probe unavailable"}]}),
+                );
+            }
+            if query.contains("ListOpenPrFiles") {
+                if self.open_prs.is_null() {
+                    return (
+                        200,
+                        json!({"errors": [{"message": "fixture open PR listing unavailable"}]}),
+                    );
+                }
+                return (
+                    200,
+                    json!({"data": {"repository": {"pullRequests": self.open_prs}}}),
                 );
             }
             let compact: String = query.chars().filter(|c| !c.is_whitespace()).collect();
