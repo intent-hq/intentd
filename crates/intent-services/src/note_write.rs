@@ -261,7 +261,8 @@ pub(crate) async fn persist_note_content_with_children(
 /// [`persist_note_content`] without a caller `expectedVersion` that returns
 /// the new version number instead of the `rev` (`note.restoreVersion`
 /// reports which snapshot the restore created). On Postgres the write still
-/// compares against `note.rev`, the revision read under the lane.
+/// compares against `note.rev`, the revision read under the lane; the
+/// caller retries that `Conflict` ([`retry_metadata_conflict`]).
 pub(crate) async fn persist_note_content_new_version(
     store: &Store,
     lock: &NoteWriteLock,
@@ -294,12 +295,13 @@ pub async fn persist_system_new_note(store: &Store, note: &Note) -> Result<i64> 
 pub(crate) const SET_CONTENT_MAX_ATTEMPTS: usize = 5;
 
 /// Attempts of an unversioned note metadata write (task status, relations,
-/// assignees, title and tags) before a `Conflict` surfaces; see
+/// assignees, title and tags) or whole-row write (`note.restoreVersion`, the
+/// `note.update` content arm) before a `Conflict` surfaces; see
 /// [`retry_metadata_conflict`].
 pub(crate) const METADATA_WRITE_MAX_ATTEMPTS: usize = 8;
 
-/// Whether a note metadata write that failed with `err` on `attempt`
-/// re-reads the note and runs again.
+/// Whether a note metadata write, or an unversioned whole-row note write,
+/// that failed with `err` on `attempt` re-reads the note and runs again.
 ///
 /// Every Postgres note write compares the `rev` the writer read, and the
 /// note's write lane orders the writers of one process only, so a write of

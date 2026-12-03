@@ -588,7 +588,10 @@ impl PgStore {
         }
         for (sql, context) in [
             (
-                "UPDATE note SET parent_id = 'spec' \
+                // The rev bump fails the compare of a writer that read a
+                // child before this reparent, so it cannot write the stray
+                // parent back.
+                "UPDATE note SET parent_id = 'spec', rev = rev + 1 \
                  WHERE tenant_id = $1 AND workspace_id = $2 AND parent_id = $3",
                 "reparent spec children failed",
             ),
