@@ -780,6 +780,16 @@ impl Transcript {
     /// Release text the leading-directive filter still holds (a block
     /// boundary or the turn end is next) into the pending buffer. Returns the
     /// released text so the caller can stream it.
+    /// Text the leading-directive filter holds that an interrupt now would
+    /// keep. Never part of [`snapshot_blocks`](Self::snapshot_blocks): a
+    /// subscriber seeded with it would de-duplicate the later stream wrongly.
+    fn held_text(&self) -> Option<String> {
+        if self.pending_thought {
+            return None;
+        }
+        self.leading_directive.held_text().map(str::to_owned)
+    }
+
     fn release_held_text(&mut self) -> Option<String> {
         if self.pending_thought || !self.leading_directive.is_holding() {
             return None;
@@ -1219,25 +1229,14 @@ impl Transcript {
     /// would ultimately take).
     /// Used to publish the in-flight partial into the per-agent live-turn slot so
     /// a `chat.subscribe` arriving mid-turn can reconstruct it.
-    ///
-    /// Text the leading-directive filter holds is included (unless it is
-    /// already a complete directive), so an interrupt flush of this snapshot
-    /// keeps it.
     fn snapshot_blocks(&self) -> Vec<Value> {
         let mut blocks = self.blocks.clone();
-        let held = if self.pending_thought {
-            None
-        } else {
-            self.leading_directive.held_text()
-        };
-        if !self.text.is_empty() || held.is_some() {
+        if !self.text.is_empty() {
             let index = blocks.len();
-            let mut text = self.text.clone();
-            text.push_str(held.unwrap_or_default());
             let mut block = json!({
                 "type": self.pending_block_type(),
                 "id": self.block_id(index),
-                "text": text,
+                "text": self.text.clone(),
             });
             if let Some(media) = self.pending_media_json() {
                 block["media"] = media;
@@ -1462,6 +1461,23 @@ pub(crate) struct LiveTurn {
     /// that persists the interrupted row can record it — once, only when
     /// that flush is the one that appended the row.
     pub(crate) tool_tally: ToolTallyCell,
+    /// Assistant text the leading-directive filter still holds
+    /// (intent#10267). Kept out of [`blocks`](Self::blocks), which subscribers
+    /// read; only the interrupt flush appends it.
+    pub(crate) held_text: Option<String>,
+}
+
+impl LiveTurn {
+    /// Append [`held_text`](Self::held_text) as the next text block. Held
+    /// text always starts a block, so it never extends an earlier one.
+    fn append_held_text(&mut self) {
+        if let Some(text) = self.held_text.take() {
+            let id = format!("{}:{}", self.message_id, self.blocks.len());
+            self.blocks
+                .push(json!({ "type": "text", "id": id, "text": text }));
+            self.final_text_block_open = true;
+        }
+    }
 }
 
 /// What [`flush_pinned_turn_on_interruption`](Services::flush_pinned_turn_on_interruption)
@@ -2633,6 +2649,7 @@ impl Services {
                     flush_failed: false,
                     pending_prefix: None,
                     tool_tally: ToolTallyCell::default(),
+                    held_text: None,
                 },
             );
         }
@@ -2645,6 +2662,7 @@ impl Services {
         if let Ok(mut slots) = self.live_turns.lock() {
             if let Some(slot) = slots.get_mut(agent_id) {
                 slot.blocks = transcript.snapshot_blocks();
+                slot.held_text = transcript.held_text();
                 slot.final_text_block_open = transcript.final_text_block_open();
                 slot.tool_tally = transcript.tool_tally.clone();
                 slot.last_activity_at = now_iso();
@@ -3020,7 +3038,8 @@ impl Services {
         reason: InterruptReason,
         interrupted_by: Option<&InterruptedBy>,
     ) -> Option<FlushedTurn> {
-        let live = self.live_turn(agent_id).filter(|live| live.flush_pending)?;
+        let mut live = self.live_turn(agent_id).filter(|live| live.flush_pending)?;
+        live.append_held_text();
         // Derived before the flush consumes the blocks; `text_block_strings`
         // copies only the text, leaving mid-turn tool payloads uncloned.
         let had_output = !live.blocks.is_empty();
@@ -5934,6 +5953,7 @@ impl Services {
             flush_failed: false,
             pending_prefix: None,
             tool_tally,
+            held_text: None,
         };
         // A failed flush deliberately does NOT reap the turn's mid-turn
         // staged rows (unlike the turn-end/wake failure arms): this path does
@@ -7046,6 +7066,7 @@ impl Services {
             }
             slot.message_id.clone_from(&next_id);
             slot.blocks = transcript.snapshot_blocks();
+            slot.held_text = transcript.held_text();
             slot.final_text_block_open = transcript.final_text_block_open();
             slot.started_at.clone_from(&split_at);
             slot.last_activity_at = now_iso();
@@ -7086,6 +7107,7 @@ impl Services {
                             if !slot.flush_pending {
                                 slot.message_id = message_id;
                                 slot.blocks = transcript.snapshot_blocks();
+                                slot.held_text = transcript.held_text();
                                 slot.final_text_block_open = transcript.final_text_block_open();
                                 slot.started_at = started_at;
                                 slot.pending_prefix = None;
