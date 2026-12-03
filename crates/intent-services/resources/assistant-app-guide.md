@@ -907,8 +907,8 @@ where its parent runs when that place has the platform, provider, model and room
 otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
 sub-agents on its machine even when it was full. Pending frontend release (not in
-current builds): above the list, the owner can set **Start new agents on** to **First available in
-order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
+current builds): below the list, the owner can turn **Use runner order** off to prefer the
+least busy runner. Reordering controls are disabled while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
 the busiest of their agent slots, memory and CPU load (load average where the system has one).
 Machines whose load is unknown (not connected) come next, then cloud entries (each agent there
