@@ -11,6 +11,14 @@ use crate::error::{Error, Result};
 /// Whisper's sample rate.
 pub const SAMPLE_RATE: u32 = 16_000;
 
+/// Plausible WAV sample rates. The header's rate sizes the resampled
+/// output, so anything outside this range is refused before allocating.
+const MIN_SAMPLE_RATE: u32 = 4_000;
+const MAX_SAMPLE_RATE: u32 = 384_000;
+
+/// Longest clip accepted (30 minutes), bounding the decoded buffer.
+pub const MAX_SECONDS: u64 = 30 * 60;
+
 const FORMAT_PCM: u16 = 1;
 const FORMAT_FLOAT: u16 = 3;
 const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -64,8 +72,22 @@ pub fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>> {
     }
     let format = format.ok_or_else(|| invalid("WAV audio has no fmt chunk"))?;
     let data = data.ok_or_else(|| invalid("WAV audio has no data chunk"))?;
-    if format.channels == 0 || format.sample_rate == 0 {
-        return Err(invalid("WAV audio declares zero channels or sample rate"));
+    if format.channels == 0 {
+        return Err(invalid("WAV audio declares zero channels"));
+    }
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&format.sample_rate) {
+        return Err(invalid(&format!(
+            "WAV sample rate {} Hz is outside {MIN_SAMPLE_RATE}-{MAX_SAMPLE_RATE} Hz",
+            format.sample_rate
+        )));
+    }
+    let frame_bytes = usize::from(format.channels) * usize::from((format.bits / 8).max(1));
+    let frames = u64::try_from(data.len() / frame_bytes).unwrap_or(u64::MAX);
+    if frames > MAX_SECONDS * u64::from(format.sample_rate) {
+        return Err(invalid(&format!(
+            "audio is longer than {} minutes",
+            MAX_SECONDS / 60
+        )));
     }
     let interleaved = samples(format, data)?;
     let mono = downmix(&interleaved, usize::from(format.channels));
@@ -96,7 +118,10 @@ fn parse_format(body: &[u8]) -> Result<Format> {
 
 fn samples(format: Format, data: &[u8]) -> Result<Vec<f32>> {
     let out: Vec<f32> = match (format.tag, format.bits) {
-        (FORMAT_PCM, 8) => data.iter().map(|&b| (f32::from(b) - 128.0) / 128.0).collect(),
+        (FORMAT_PCM, 8) => data
+            .iter()
+            .map(|&b| (f32::from(b) - 128.0) / 128.0)
+            .collect(),
         (FORMAT_PCM, 16) => data
             .chunks_exact(2)
             .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0)
@@ -169,7 +194,11 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     } else {
         input
     };
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
     let out_len = ((input.len() as f64) / ratio).floor() as usize;
     let last = source.len() - 1;
     (0..out_len)
@@ -248,7 +277,13 @@ mod tests {
 
     #[test]
     fn decodes_16k_mono_pcm16_unchanged() {
-        let bytes = wav(FORMAT_PCM, 1, 16_000, 16, &pcm16(&[0, 16_384, -16_384, 32_767]));
+        let bytes = wav(
+            FORMAT_PCM,
+            1,
+            16_000,
+            16,
+            &pcm16(&[0, 16_384, -16_384, 32_767]),
+        );
         let out = decode_wav(&bytes).unwrap();
         assert_eq!(out.len(), 4);
         assert!((out[1] - 0.5).abs() < 1e-4);
@@ -257,7 +292,13 @@ mod tests {
 
     #[test]
     fn averages_stereo_channels() {
-        let bytes = wav(FORMAT_PCM, 2, 16_000, 16, &pcm16(&[16_384, 0, -16_384, -16_384]));
+        let bytes = wav(
+            FORMAT_PCM,
+            2,
+            16_000,
+            16,
+            &pcm16(&[16_384, 0, -16_384, -16_384]),
+        );
         let out = decode_wav(&bytes).unwrap();
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.25).abs() < 1e-4);
@@ -266,9 +307,7 @@ mod tests {
 
     #[test]
     fn downsamples_48k_to_16k() {
-        let data: Vec<u8> = (0..4_800u32)
-            .flat_map(|_| 0.25f32.to_le_bytes())
-            .collect();
+        let data: Vec<u8> = (0..4_800u32).flat_map(|_| 0.25f32.to_le_bytes()).collect();
         let bytes = wav(FORMAT_FLOAT, 1, 48_000, 32, &data);
         let out = decode_wav(&bytes).unwrap();
         assert_eq!(out.len(), 1_600);
@@ -306,16 +345,44 @@ mod tests {
         assert_eq!(decode_wav(&bytes).unwrap().len(), 3);
     }
 
+    /// A header's sample rate sizes the resampled output: an absurd rate
+    /// must be refused before it can ask for terabytes (review of
+    /// intentd#4046).
+    #[test]
+    fn rejects_implausible_sample_rates() {
+        for rate in [1, 100, 3_999, 384_001, u32::MAX] {
+            let bytes = wav(FORMAT_PCM, 1, rate, 8, &[128; 64]);
+            let err = decode_wav(&bytes).unwrap_err();
+            assert!(err.to_string().contains("sample rate"), "{rate}: {err}");
+        }
+        assert!(decode_wav(&wav(FORMAT_PCM, 1, 4_000, 8, &[128; 64])).is_ok());
+        assert!(decode_wav(&wav(FORMAT_PCM, 1, 384_000, 8, &[128; 64])).is_ok());
+    }
+
+    #[test]
+    fn rejects_audio_longer_than_the_cap() {
+        // 8-bit mono at 4 kHz: MAX_SECONDS + 1 seconds of samples.
+        let samples = vec![128u8; (usize::try_from(MAX_SECONDS).unwrap() + 1) * 4_000];
+        let err = decode_wav(&wav(FORMAT_PCM, 1, 4_000, 8, &samples)).unwrap_err();
+        assert!(err.to_string().contains("longer than"), "{err}");
+    }
+
     #[test]
     fn rejects_non_wav_and_unsupported_encodings() {
         let webm = [0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(matches!(decode_wav(&webm), Err(Error::InvalidAudio(_))));
         let alaw = wav(6, 1, 8_000, 8, &[0; 4]);
         let err = decode_wav(&alaw).unwrap_err();
-        assert!(err.to_string().contains("unsupported WAV encoding"), "{err}");
+        assert!(
+            err.to_string().contains("unsupported WAV encoding"),
+            "{err}"
+        );
         let mut no_data = wav(FORMAT_PCM, 1, 16_000, 16, &[]);
         let pos = no_data.windows(4).position(|w| w == b"data").unwrap();
         no_data.truncate(pos);
-        assert!(decode_wav(&no_data).unwrap_err().to_string().contains("no data chunk"));
+        assert!(decode_wav(&no_data)
+            .unwrap_err()
+            .to_string()
+            .contains("no data chunk"));
     }
 }

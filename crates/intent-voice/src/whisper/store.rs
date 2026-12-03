@@ -64,7 +64,13 @@ struct Slot {
 struct Download {
     received: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+    /// This download's own temporary file: a cancelled download that wakes
+    /// late cleans up only its own file, never a newer download's.
+    part: PathBuf,
 }
+
+/// Distinguishes temporary files of successive downloads.
+static NEXT_PART: AtomicU64 = AtomicU64::new(0);
 
 /// The model directory plus in-flight downloads. Cheap to clone.
 #[derive(Clone)]
@@ -92,13 +98,15 @@ impl WhisperModels {
         source_url: &str,
         catalog: &'static [WhisperModelSpec],
     ) -> Self {
+        let dir = dir.into();
+        remove_stale_parts(&dir, catalog);
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .build()
             .unwrap_or_default();
         Self {
-            dir: dir.into(),
+            dir,
             source_url: source_url.trim_end_matches('/').to_string(),
             catalog,
             http,
@@ -125,15 +133,20 @@ impl WhisperModels {
     }
 
     fn part_path(&self, spec: &WhisperModelSpec) -> PathBuf {
-        self.dir.join(format!("{}.part", spec.file))
+        let n = NEXT_PART.fetch_add(1, Ordering::Relaxed);
+        self.dir
+            .join(format!("{}.{}-{n}.part", spec.file, std::process::id()))
     }
 
     fn is_ready(&self, spec: &WhisperModelSpec) -> bool {
-        std::fs::metadata(self.final_path(spec)).is_ok_and(|m| m.is_file() && m.len() == spec.size_bytes)
+        std::fs::metadata(self.final_path(spec))
+            .is_ok_and(|m| m.is_file() && m.len() == spec.size_bytes)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Slot>> {
-        self.slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Status of every catalog model, in catalog order.
@@ -190,6 +203,7 @@ impl WhisperModels {
             let download = Download {
                 received: Arc::new(AtomicU64::new(0)),
                 cancel: Arc::new(AtomicBool::new(false)),
+                part: self.part_path(spec),
             };
             slot.active = Some(download.clone());
             slot.error = None;
@@ -217,15 +231,19 @@ impl WhisperModels {
     }
 
     async fn download(&self, spec: &WhisperModelSpec, download: &Download) -> Result<()> {
-        let part = self.part_path(spec);
-        let result = self.fetch_to(spec, &part, download).await;
+        let result = self.fetch_to(spec, &download.part, download).await;
         if result.is_err() {
-            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&download.part).await;
         }
         result
     }
 
-    async fn fetch_to(&self, spec: &WhisperModelSpec, part: &Path, download: &Download) -> Result<()> {
+    async fn fetch_to(
+        &self,
+        spec: &WhisperModelSpec,
+        part: &Path,
+        download: &Download,
+    ) -> Result<()> {
         tokio::fs::create_dir_all(&self.dir)
             .await
             .map_err(|e| local(&format!("cannot create {}: {e}", self.dir.display())))?;
@@ -283,9 +301,9 @@ impl WhisperModels {
             let mut slots = self.lock();
             slots.remove(spec.id).and_then(|s| s.active).map(|d| {
                 d.cancel.store(true, Ordering::Relaxed);
+                d.part
             })
-        }
-        .is_some();
+        };
         #[cfg(feature = "local-whisper")]
         self.runtime.unload(&self.final_path(spec)).await;
         let removed = match tokio::fs::remove_file(self.final_path(spec)).await {
@@ -293,7 +311,13 @@ impl WhisperModels {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(local(&format!("cannot delete model: {e}"))),
         };
-        let _ = tokio::fs::remove_file(self.part_path(spec)).await;
+        let cancelled = match cancelled {
+            Some(part) => {
+                let _ = tokio::fs::remove_file(part).await;
+                true
+            }
+            None => false,
+        };
         Ok(cancelled || removed)
     }
 
@@ -333,16 +357,38 @@ impl WhisperModels {
     }
 }
 
+/// Remove `<model file>.*.part` leftovers of downloads a previous daemon
+/// run did not finish. Only called while constructing the store, before any
+/// download of this process can exist.
+fn remove_stale_parts(dir: &Path, catalog: &[WhisperModelSpec]) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let stale = Path::new(name).extension().is_some_and(|ext| ext == "part")
+            && catalog
+                .iter()
+                .any(|spec| name.starts_with(&format!("{}.", spec.file)));
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn local(message: &str) -> Error {
     Error::Local(message.to_string())
 }
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 #[cfg(test)]
@@ -355,7 +401,10 @@ mod tests {
     }
 
     fn catalog(body: &str, sha: Option<String>) -> &'static [WhisperModelSpec] {
-        let sha: &'static str = Box::leak(sha.unwrap_or_else(|| hex_sha(body.as_bytes())).into_boxed_str());
+        let sha: &'static str = Box::leak(
+            sha.unwrap_or_else(|| hex_sha(body.as_bytes()))
+                .into_boxed_str(),
+        );
         Box::leak(Box::new([WhisperModelSpec {
             id: "tiny",
             file: "ggml-tiny.bin",
@@ -363,6 +412,14 @@ mod tests {
             sha256: sha,
             english_only: false,
         }]))
+    }
+
+    fn no_part_files(dir: &Path) -> bool {
+        std::fs::read_dir(dir).map_or(true, |entries| {
+            !entries
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|ext| ext == "part"))
+        })
     }
 
     async fn settle(store: &WhisperModels, spec: &WhisperModelSpec) {
@@ -380,10 +437,14 @@ mod tests {
         let body = "fake-ggml-model-bytes";
         let (url, log) = mock_http::spawn(vec![(200, body.to_string())]).await;
         let dir = tempfile::tempdir().unwrap();
-        let store = WhisperModels::with_source(dir.path().join("whisper"), &url, catalog(body, None));
+        let store =
+            WhisperModels::with_source(dir.path().join("whisper"), &url, catalog(body, None));
         let spec = store.spec("tiny").unwrap();
         assert_eq!(store.list()[0].state, ModelState::Absent);
-        assert!(matches!(store.engine("tiny"), Err(Error::ModelMissing(_) | Error::Unsupported(_))));
+        assert!(matches!(
+            store.engine("tiny"),
+            Err(Error::ModelMissing(_) | Error::Unsupported(_))
+        ));
 
         assert_eq!(store.start_download(spec), ModelState::Downloading);
         settle(&store, spec).await;
@@ -391,8 +452,10 @@ mod tests {
         assert_eq!(row.state, ModelState::Ready, "{row:?}");
         assert_eq!(row.downloaded_bytes, body.len() as u64);
         assert_eq!(row.error, None);
-        assert!(log.lock().unwrap()[0].head.starts_with("GET /ggml-tiny.bin "));
-        assert!(!store.part_path(spec).exists());
+        assert!(log.lock().unwrap()[0]
+            .head
+            .starts_with("GET /ggml-tiny.bin "));
+        assert!(no_part_files(store.dir()));
         // Already ready: no second request.
         assert_eq!(store.start_download(spec), ModelState::Ready);
         assert_eq!(log.lock().unwrap().len(), 1);
@@ -407,7 +470,8 @@ mod tests {
         let body = "tampered-model";
         let (url, _log) = mock_http::spawn(vec![(200, body.to_string())]).await;
         let dir = tempfile::tempdir().unwrap();
-        let store = WhisperModels::with_source(dir.path(), &url, catalog(body, Some("0".repeat(64))));
+        let store =
+            WhisperModels::with_source(dir.path(), &url, catalog(body, Some("0".repeat(64))));
         let spec = store.spec("tiny").unwrap();
         assert_eq!(store.start_download(spec), ModelState::Downloading);
         settle(&store, spec).await;
@@ -415,7 +479,7 @@ mod tests {
         assert_eq!(row.state, ModelState::Absent);
         assert!(row.error.as_deref().unwrap().contains("SHA-256"), "{row:?}");
         assert!(!store.final_path(spec).exists());
-        assert!(!store.part_path(spec).exists());
+        assert!(no_part_files(store.dir()));
         // Delete clears the remembered failure.
         store.delete(spec).await.unwrap();
         assert_eq!(store.list()[0].error, None);
@@ -434,10 +498,83 @@ mod tests {
         assert!(row.error.as_deref().unwrap().contains("404"), "{row:?}");
     }
 
+    /// Serves `body` on each connection: half, then the rest after
+    /// `halves_delay[0]` on the first connection and `halves_delay[1]` on
+    /// later ones.
+    async fn slow_server(body: &'static [u8], halves_delay: [Duration; 2]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let delay = halves_delay[n.min(1)];
+                n += 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let half = body.len() / 2;
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body[..half]).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(delay).await;
+                    let _ = socket.write_all(&body[half..]).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Delete then download again while the first download is stalled: the
+    /// cancelled download's cleanup must not touch the new download's file
+    /// (review of intentd#4046).
+    #[tokio::test]
+    async fn cancelled_download_does_not_break_the_next_one() {
+        const BODY: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let url = slow_server(
+            BODY,
+            [Duration::from_millis(300), Duration::from_millis(900)],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let body = std::str::from_utf8(BODY).unwrap();
+        let store = WhisperModels::with_source(dir.path(), &url, catalog(body, None));
+        let spec = store.spec("tiny").unwrap();
+        assert_eq!(store.start_download(spec), ModelState::Downloading);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store.delete(spec).await.unwrap());
+        assert_eq!(store.start_download(spec), ModelState::Downloading);
+        for _ in 0..300 {
+            if store.state(spec) != ModelState::Downloading {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let row = &store.list()[0];
+        assert_eq!(row.state, ModelState::Ready, "{row:?}");
+        assert_eq!(row.error, None);
+    }
+
+    #[test]
+    fn stale_part_files_are_removed_on_start() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ggml-tiny.bin.7.part"), b"stale").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"keep").unwrap();
+        let _store =
+            WhisperModels::with_source(dir.path(), "http://127.0.0.1:1", catalog("x", None));
+        assert!(!dir.path().join("ggml-tiny.bin.7.part").exists());
+        assert!(dir.path().join("notes.txt").exists());
+    }
+
     #[test]
     fn wrong_size_file_is_not_ready() {
         let dir = tempfile::tempdir().unwrap();
-        let store = WhisperModels::with_source(dir.path(), "http://127.0.0.1:1", catalog("abcd", None));
+        let store =
+            WhisperModels::with_source(dir.path(), "http://127.0.0.1:1", catalog("abcd", None));
         let spec = store.spec("tiny").unwrap();
         std::fs::write(store.final_path(spec), b"abc").unwrap();
         assert_eq!(store.state(spec), ModelState::Absent);
