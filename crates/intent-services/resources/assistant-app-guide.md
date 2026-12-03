@@ -1224,7 +1224,8 @@ A workspace with a parent or children shows a **Related** section in its sidebar
 the parent, the current workspace and its children, then the parent's other children
 (its siblings, without their own children) as a tree. Siblings show only while the
 parent is shown. Older versions may not list siblings. Click a row to open
-that workspace; **+** starts a new child and the search box filters the rows.
+that workspace, which also opens **Related** in its sidebar so you can move back and
+forth; **+** starts a new child and the search box filters the rows.
 Archived and purged workspaces keep their Home pill; deleted ones are left out.
 
 **Home → Workspaces** also has a **Lineage** view, next to the list and board views,
