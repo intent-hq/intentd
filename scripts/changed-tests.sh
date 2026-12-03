@@ -138,10 +138,11 @@
 # runs the mapped crates/ selection (a build-wide file under crates/<c>/
 # selects every test target of <c>); an empty selection exits 0.
 #
-# --print-lints runs no test: when the changed set selects any crates/ path it
-# prints every source lint as "<crate>\t<test target>" lines (none otherwise),
-# also beside a build-wide change, and exits 0 (2 and 4 as above). The monorepo
-# `make test-select` adds them to its filterset (intentd#4018).
+# --print-lints runs no test: when the changed set selects any crates/ path, or
+# has a build-wide change (for which test-changed runs the full suite, and lints
+# read crates/*/Cargo.toml), it prints every source lint as
+# "<crate>\t<test target>" lines (none otherwise) and exits 0 (2 and 4 as
+# above). The monorepo `make test-select` runs them after E (intentd#4018).
 
 set -euo pipefail
 
@@ -1053,7 +1054,7 @@ source_lints() {
 }
 
 if [[ -n "$print_lints" ]]; then
-  [[ -z "$crate_changed" ]] || source_lints
+  [[ -z "$crate_changed$fallback" ]] || source_lints
   exit 0
 fi
 

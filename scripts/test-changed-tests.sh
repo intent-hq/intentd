@@ -1954,8 +1954,20 @@ run_script --print-lints --base=HEAD
 expect_ok
 [[ "$stdout" == "$all_lints" ]] || fail "$case_name: printed"$'\n'"$stdout"
 
-case_name="--print-lints prints nothing without a selected crates/ change"
-for path in crates/alpha/benches/bench.rs docs/guide.md Cargo.lock; do
+# A build-wide change sends test-changed to the full suite, which runs every
+# lint, and lints read crates/*/Cargo.toml (test target registration, sqlx).
+case_name="--print-lints lists every source lint for a build-wide change alone"
+for path in crates/beta/Cargo.toml Cargo.lock scripts/tool.sh; do
+  reset_repo
+  lint_fixture
+  edit "$path"
+  run_script --print-lints --base HEAD
+  expect_ok
+  [[ "$stdout" == "$all_lints" ]] || fail "$case_name ($path): printed"$'\n'"$stdout"
+done
+
+case_name="--print-lints prints nothing for ignored and inert paths"
+for path in crates/alpha/benches/bench.rs docs/guide.md README.md; do
   reset_repo
   lint_fixture
   edit "$path"
