@@ -5342,10 +5342,10 @@ async fn update_note_metadata_returns_committed_rev() {
     }
 }
 
-/// The `skipped` arm of `note.updateMetadata` (spec title only) writes
-/// nothing, so it carries no `rev`.
+/// A spec rename is a real write, so it carries the committed `rev`
+/// and no `skipped` flag.
 #[intent_test_macros::daemon_test]
-async fn update_note_metadata_skipped_carries_no_rev() {
+async fn update_note_metadata_spec_title_carries_rev() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
@@ -5355,7 +5355,7 @@ async fn update_note_metadata_skipped_carries_no_rev() {
         .await
         .expect("note");
     let svc = Services::new_isolated(store);
-    let skipped = svc
+    let renamed = svc
         .update_note_metadata(
             ws,
             NoteId::from("spec"),
@@ -5365,13 +5365,15 @@ async fn update_note_metadata_skipped_carries_no_rev() {
             None,
         )
         .await
-        .expect("skip");
-    assert_eq!(skipped.skipped, Some(true));
-    assert_eq!(skipped.rev, None);
+        .expect("rename spec");
+    assert_eq!(renamed.skipped, None);
+    assert_eq!(renamed.reason, None);
+    assert_eq!(renamed.title.as_deref(), Some("Renamed"));
+    assert_eq!(renamed.rev, Some(1));
 }
 
 #[intent_test_macros::daemon_test]
-async fn update_metadata_skips_spec_title_but_applies_tags() {
+async fn update_metadata_renames_spec_title_and_applies_tags() {
     let tmp = TempDb::new();
     let store = Store::open(&tmp.path).await.expect("open store");
     let ws = WorkspaceId::new();
@@ -5383,8 +5385,7 @@ async fn update_metadata_skips_spec_title_but_applies_tags() {
     let svc = Services::new_isolated(store);
     let spec = NoteId::from("spec");
 
-    // Title-only on spec → skipped, title unchanged.
-    let skipped = svc
+    let renamed = svc
         .update_note_metadata(
             ws.clone(),
             spec.clone(),
@@ -5395,26 +5396,28 @@ async fn update_metadata_skips_spec_title_but_applies_tags() {
         )
         .await
         .expect("meta");
-    assert_eq!(skipped.skipped, Some(true));
+    assert_eq!(renamed.skipped, None);
     assert_eq!(
         svc.get_note(ws.clone(), spec.clone()).await.unwrap().title,
-        "Title"
+        "New"
     );
 
-    // Tags still apply on spec.
     let applied = svc
         .update_note_metadata(
             ws.clone(),
             spec.clone(),
-            Some("New".into()),
+            Some("Plan".into()),
             Some(vec!["a".into()]),
-            None,
+            renamed.rev,
             None,
         )
         .await
         .expect("meta2");
     assert_eq!(applied.tags, Some(vec!["a".to_string()]));
-    assert_eq!(svc.get_note(ws, spec).await.unwrap().title, "Title");
+    assert_eq!(applied.title.as_deref(), Some("Plan"));
+    let stored = svc.get_note(ws, spec).await.unwrap();
+    assert_eq!(stored.title, "Plan");
+    assert_eq!(stored.tags, vec!["a".to_string()]);
 }
 
 /// Agent-flipped completion recording (verifier-flip wake triggers): a status
@@ -10333,6 +10336,81 @@ mod change_event_parity {
             ev["actor"],
             json!({ "type": "system", "id": "system", "name": "System" })
         );
+    }
+
+    /// Renaming the spec keeps its identity: id, tags, pin, default flag,
+    /// child tasks and task stats stay, `note:updated` carries the new
+    /// title, and the `note.list` self-heal neither reseeds nor adopts a
+    /// stray note titled "Spec".
+    #[intent_test_macros::daemon_test]
+    async fn spec_rename_keeps_root_identity() {
+        let h = harness().await;
+        let spec_id = intent_core::NoteId::from("spec");
+        let mut spec = note(&h.ws, "spec", "- [A](intent://local/task/task-a)");
+        spec.title = "Spec".to_string();
+        spec.tags = vec!["spec".to_string()];
+        spec.is_pinned = true;
+        spec.is_default = true;
+        h.store.insert_note(&spec).await.expect("spec");
+        let mut task = note(&h.ws, "task-a", "body");
+        task.parent_id = Some(spec_id.clone());
+        task.metadata.task = Some(TaskMetadata {
+            status: TaskStatus::InProgress,
+            ..Default::default()
+        });
+        h.store.insert_note(&task).await.expect("task");
+
+        let mut sub = subscribe(&h);
+        let renamed = h
+            .services
+            .update_note_metadata(
+                h.ws.clone(),
+                spec_id.clone(),
+                Some("Plan".to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("rename spec");
+        assert_eq!(renamed.note_id, spec_id);
+        assert_eq!(renamed.title.as_deref(), Some("Plan"));
+        assert_eq!(renamed.skipped, None);
+        assert_eq!(renamed.rev, Some(1));
+        let ev = recv_one(&mut sub).await;
+        assert_envelope(&ev, &h.ws.0, "note:updated");
+        assert_eq!(ev["data"]["noteId"], json!("spec"));
+        assert_eq!(ev["data"]["title"], json!("Plan"));
+
+        let stored = h.store.get_note(&h.ws, &spec_id).await.expect("spec");
+        assert_eq!(stored.title, "Plan");
+        assert_eq!(stored.tags, vec!["spec".to_string()]);
+        assert!(stored.is_pinned);
+        assert!(stored.is_default);
+        let child = h
+            .store
+            .get_note(&h.ws, &intent_core::NoteId::from("task-a"))
+            .await
+            .expect("task");
+        assert_eq!(child.parent_id, Some(spec_id.clone()));
+        let stats = h
+            .services
+            .get_workspace(h.ws.clone())
+            .await
+            .expect("get")
+            .task_stats
+            .expect("task_stats present");
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.in_progress, 1);
+
+        let mut stray = note(&h.ws, "stray-spec", "stray");
+        stray.title = "Spec".to_string();
+        h.store.insert_note(&stray).await.expect("stray");
+        let listed = h.services.list_notes(&h.ws).await.expect("list");
+        assert_eq!(listed.len(), 3, "no reseed: {listed:?}");
+        let root = listed.iter().find(|n| n.id == spec_id).expect("spec");
+        assert_eq!(root.title, "Plan");
+        assert!(listed.iter().any(|n| n.id.as_str() == "stray-spec"));
     }
 
     #[intent_test_macros::daemon_test]
