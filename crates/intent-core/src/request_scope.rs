@@ -29,7 +29,7 @@
 //! raw spawns out of `intent-services` and `intent-store`.
 //! See `docs/ARCHITECTURE.md` (monorepo), "Owner work vs request writes".
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -173,9 +173,75 @@ pub struct ReplicaScopeTotals {
     writes_opened: AtomicU64,
     owner_writes: AtomicU64,
     owner_local: AtomicU64,
+    accepted: Mutex<BTreeMap<&'static str, u64>>,
+}
+
+/// A point-in-time copy of a replica's [`ReplicaScopeTotals`]; two of them
+/// subtract ([`ReplicaScopeSnapshot::since`]) into what the calls between
+/// them did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplicaScopeSnapshot {
+    /// Calls dispatched inside a replica scope.
+    pub dispatches: u64,
+    /// Store write transactions they opened (or attempted).
+    pub writes_opened: u64,
+    /// Owner-only store work they reached (each refused with `NotOwner`).
+    pub owner_writes: u64,
+    /// Process-local gates they reached ([`owner_local`]).
+    pub owner_local: u64,
+    /// The accepted owner-local gates they handed work to
+    /// ([`accepted_owner_local`]), with how often; gates never reached are
+    /// absent.
+    pub accepted: BTreeMap<&'static str, u64>,
+}
+
+impl ReplicaScopeSnapshot {
+    /// What happened between `earlier` and this snapshot of the same
+    /// replica's totals.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        let accepted = self
+            .accepted
+            .iter()
+            .filter_map(|(gate, count)| {
+                let before = earlier.accepted.get(gate).copied().unwrap_or(0);
+                let added = count.saturating_sub(before);
+                (added > 0).then_some((*gate, added))
+            })
+            .collect();
+        Self {
+            dispatches: self.dispatches.saturating_sub(earlier.dispatches),
+            writes_opened: self.writes_opened.saturating_sub(earlier.writes_opened),
+            owner_writes: self.owner_writes.saturating_sub(earlier.owner_writes),
+            owner_local: self.owner_local.saturating_sub(earlier.owner_local),
+            accepted,
+        }
+    }
 }
 
 impl ReplicaScopeTotals {
+    /// A copy of every total, for a difference across calls
+    /// ([`ReplicaScopeSnapshot::since`]).
+    #[must_use]
+    pub fn snapshot(&self) -> ReplicaScopeSnapshot {
+        ReplicaScopeSnapshot {
+            dispatches: self.dispatches(),
+            writes_opened: self.writes_opened(),
+            owner_writes: self.owner_writes(),
+            owner_local: self.owner_local(),
+            accepted: self.accepted(),
+        }
+    }
+
+    /// The accepted owner-local gates they handed work to, with how often.
+    #[must_use]
+    pub fn accepted(&self) -> BTreeMap<&'static str, u64> {
+        self.accepted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Calls dispatched inside a replica scope.
     #[must_use]
     pub fn dispatches(&self) -> u64 {
@@ -290,7 +356,17 @@ pub fn accepted_owner_local(gate: &'static str) {
         ACCEPTED_OWNER_LOCAL.iter().any(|(name, _)| *name == gate),
         "{gate} is not in ACCEPTED_OWNER_LOCAL"
     );
-    let _ = REQUEST_WRITE.try_with(|log| log.lock().accepted.push(gate));
+    let _ = REQUEST_WRITE.try_with(|log| {
+        log.lock().accepted.push(gate);
+        if let Some(totals) = &log.replica {
+            *totals
+                .accepted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(gate)
+                .or_default() += 1;
+        }
+    });
 }
 
 /// The tripwire: `gate` is process-local (it orders work only inside this
@@ -744,10 +820,29 @@ mod tests {
             });
         })
         .await;
+        let after_first = totals.snapshot();
         let second = ScopeLog::for_replica(totals.clone());
-        scope(second.clone(), async { record_write_opened() }).await;
+        scope(second.clone(), async {
+            record_write_opened();
+            accepted_owner_local("event_fanout");
+        })
+        .await;
 
         assert_eq!(totals.dispatches(), 2);
+        assert_eq!(
+            totals.accepted(),
+            BTreeMap::from([("event_writer", 1), ("event_fanout", 1)])
+        );
+        assert_eq!(
+            totals.snapshot().since(&after_first),
+            ReplicaScopeSnapshot {
+                dispatches: 1,
+                writes_opened: 1,
+                accepted: BTreeMap::from([("event_fanout", 1)]),
+                ..ReplicaScopeSnapshot::default()
+            },
+            "the difference is the second call alone"
+        );
         assert_eq!(totals.writes_opened(), 4);
         assert_eq!(totals.owner_local(), 1, "declared bookkeeping is not a hit");
         assert_eq!(totals.owner_writes(), 1);

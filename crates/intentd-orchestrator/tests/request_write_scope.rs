@@ -1464,7 +1464,7 @@ const REPLICA_REFUSED: &[&str] = &["app.storage.set", "app.storage.delete"];
 /// The accepted gates a request-safe method may still reach on a replica,
 /// each annotated replica-safe in `ACCEPTED_OWNER_LOCAL`: the per-process
 /// event bus (request-reply only) and the replica's own line-attribution
-/// recompute (guarded by the note revision it read).
+/// recompute (guarded by the note content it read).
 const REPLICA_ACCEPTED: &[&str] = &["event_writer", "event_fanout", "line_attribution_recompute"];
 
 /// Every request-safe fixture again, called on a replica (stage D): a
@@ -1476,7 +1476,6 @@ const REPLICA_ACCEPTED: &[&str] = &["event_writer", "event_fanout", "line_attrib
 /// replica-safe accepted gates, and its durable events reach the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_safe_methods_run_on_a_replica() {
-    use intent_core::WorkspaceApi as _;
     let Some(pool) = pool().await else { return };
     let tenant = tenant("request-safe-replica");
     let (store, _lease) = open_owned(&pool, &tenant, "owner", LONG_TTL).await;
@@ -1506,24 +1505,27 @@ async fn request_safe_methods_run_on_a_replica() {
         let before = event_types(&store, &ws).await;
 
         let caller = fixture_caller(method, &api, &store).await;
-        let log = replica.replica_scope().expect("a replica scope");
-        let reply = scope(
-            log.clone(),
-            call_as(&replica, caller, method, fixture.params),
-        )
-        .await;
-        let counts = log.counts();
+        // The replica's router dispatches the call inside its own scope
+        // (`WorkspaceApi::replica_scope`); what that scope logged is the
+        // change in the replica's totals.
+        let totals = replica.replica().expect("a replica").scope_totals();
+        let before_call = totals.snapshot();
+        let reply = call_as(&replica, caller, method, fixture.params).await;
+        let counts = totals.snapshot().since(&before_call);
         let mut problems = Vec::new();
         if reply.get("error").is_some() {
             problems.push(format!("error reply {reply}"));
         }
-        if !counts.owner_writes.is_empty() {
+        if counts.dispatches != 1 {
+            problems.push("not dispatched in one replica scope".to_owned());
+        }
+        if counts.owner_writes > 0 {
             problems.push("reached owner-only store work".to_owned());
         }
-        if !counts.owner_local.is_empty() {
+        if counts.owner_local > 0 {
             problems.push("reached a process-local gate (or spawned a daemon task)".to_owned());
         }
-        for gate in &counts.accepted {
+        for gate in counts.accepted.keys() {
             if !REPLICA_ACCEPTED.contains(gate) {
                 problems.push(format!("{gate} reads owner memory on a replica"));
             }

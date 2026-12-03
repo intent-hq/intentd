@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use intent_core::request_scope::{scope, ScopeCounts};
+use intent_core::request_scope::{scope, ReplicaScopeSnapshot};
 use intent_core::{
     with_caller, AgentId, AgentStatus, Caller, ContextItem, Principal, PrincipalId, WorkspaceId,
     WorkspaceRole,
@@ -138,12 +138,18 @@ async fn call(api: &Services, method: &str, params: Value) -> Value {
     serde_json::from_str(&reply).expect("a JSON reply")
 }
 
-/// `method` on the replica, inside the replica's request-write scope, as the
-/// replica's router dispatches every call; with what the scope logged.
-async fn replica_call(replica: &Replica, method: &str, params: Value) -> (Value, ScopeCounts) {
-    let log = intent_core::WorkspaceApi::replica_scope(&replica.api).expect("a replica scope");
-    let reply = scope(log.clone(), call(&replica.api, method, params)).await;
-    (reply, log.counts())
+/// `method` on the replica, which its router dispatches inside the
+/// replica's request-write scope; with what that scope logged (the change
+/// in the replica's totals).
+async fn replica_call(
+    replica: &Replica,
+    method: &str,
+    params: Value,
+) -> (Value, ReplicaScopeSnapshot) {
+    let totals = replica.api.replica().expect("a replica").scope_totals();
+    let before = totals.snapshot();
+    let reply = call(&replica.api, method, params).await;
+    (reply, totals.snapshot().since(&before))
 }
 
 #[track_caller]
@@ -155,10 +161,11 @@ fn result(reply: &Value) -> &Value {
 /// Nothing on the replica reached owner-only store work or a process-local
 /// gate, and it handed work only to the replica-safe accepted gates.
 #[track_caller]
-fn assert_replica_safe(replica: &Replica, counts: &ScopeCounts) {
-    assert!(counts.owner_writes.is_empty(), "{counts:?}");
-    assert!(counts.owner_local.is_empty(), "{counts:?}");
-    for gate in &counts.accepted {
+fn assert_replica_safe(replica: &Replica, counts: &ReplicaScopeSnapshot) {
+    assert_eq!(counts.dispatches, 1, "one replica scope: {counts:?}");
+    assert_eq!(counts.owner_writes, 0, "{counts:?}");
+    assert_eq!(counts.owner_local, 0, "{counts:?}");
+    for gate in counts.accepted.keys() {
         assert!(
             REPLICA_ACCEPTED.contains(gate),
             "{gate} reads owner memory on a replica: {counts:?}"
