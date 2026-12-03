@@ -58,8 +58,8 @@ pub use sqlx::postgres::PgPool;
 
 pub(crate) use agents::PreparedPgMonitorMessage;
 pub use lease::{
-    LeaseHeld, OwnedOpen, TenantClaim, TenantLease, TenantLeaseKeeper, LEASE_FENCE_MARGIN,
-    LEASE_TTL,
+    LeaseHeld, OpenClaim, OwnedOpen, TenantClaim, TenantLease, TenantLeaseKeeper,
+    LEASE_FENCE_MARGIN, LEASE_TTL,
 };
 pub use neki_topology::{neki_topology_gap, NekiTopologyGap};
 pub use secrets::{SecretKeyring, TenantSecretStore, SECRET_KEY_LEN};

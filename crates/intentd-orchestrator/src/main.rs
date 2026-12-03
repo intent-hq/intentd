@@ -8,6 +8,11 @@
 //! lapsed yet) is claimed once its lease lapses or is released, re-read
 //! every second, with all tenants waiting within one [`CLAIM_WAIT_ENV`]
 //! (two lease TTLs by default).
+//! With [`REPLICA_ENV`] on, such a tenant is served as a replica instead,
+//! and the replica claims it once its lease lapses or is released while the
+//! tenant is still open (its owner crashed or lost the lease): on a win this
+//! process serves it as its owner and the replica stops; a closed tenant
+//! (a clean stop of its owner) stops the replica instead.
 //!
 //! The process exits [`FENCE_OVERRAN_EXIT`] when a fence step overran (its
 //! work may outlive the lease), 1 when a tenant cannot be opened at start
@@ -30,12 +35,13 @@ use intent_store::postgres::SecretKeyring;
 use intentd_orchestrator::process::{ceiling_from_env, WORKLOAD_MEMORY_ENV};
 use intentd_orchestrator::secrets::{keyring_from_env, KEY_ENV};
 use intentd_orchestrator::serve::{
-    serve_replica, try_serve_tenant, LeaseTiming, ServedReplica, ServedTenant, Serving,
+    serve_replica, try_serve_tenant, LeaseTiming, Reclaim, ServedReplica, ServedTenant, Serving,
 };
 use intentd_orchestrator::{
     claim_wait_from_env, instance_id, is_fatal, replica_from_env, request_writes_from_env,
-    tenants_from_env, wait_for_lease, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT,
-    INSTANCE_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
+    tenants_from_env, wait_for_lease, CLAIM_POLL, CLAIM_WAIT_ENV, DEFAULT_TENANT,
+    FENCE_OVERRAN_EXIT, INSTANCE_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV,
+    TENANTS_ENV,
 };
 
 /// Connections the shared pool keeps; each tenant writes through it.
@@ -223,6 +229,12 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // The tenants served as replicas, and a channel each one's close fires.
     let mut replicas: Vec<ServedReplica> = Vec::new();
     let (closed_tx, mut replica_closed) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // And a channel each one's free lease fires (`arm_reclaim`).
+    let (freed_tx, mut replica_freed) = tokio::sync::mpsc::unbounded_channel::<String>();
+    // Each replica's failed claims in a row (`Reclaim::Retry`), for the
+    // backoff before its next try.
+    let mut claim_failures: std::collections::HashMap<String, u32> =
+        std::collections::HashMap::new();
     // A live lease on a tenant (an instance that just crashed, or one still
     // running) is waited out, all tenants together within one claim wait.
     let waiting_until = tokio::time::Instant::now()
@@ -329,6 +341,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                     closed.await;
                     let _ = tx.send(name);
                 });
+                arm_reclaim(&opened, std::time::Duration::ZERO, &freed_tx);
                 replicas.push(opened);
             }
             Err(error) => {
@@ -341,7 +354,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // The default tenant's clients, once it is served (so a process that
     // does not hold its lease never binds); its fence closes them.
     #[cfg(unix)]
-    let _listeners = match listen_for_default_tenant(&served, &replicas, &data_dir).await {
+    let mut listeners = match listen_for_default_tenant(&served, &replicas, &data_dir).await {
         Ok(listeners) => listeners,
         Err(error) => {
             stop_everything(&mut served, &mut replicas, &mut stopped).await;
@@ -357,18 +370,115 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         tokio::select! {
             Some(tenant) = stopped.recv() => served.retain(|served| served.tenant() != tenant),
             Some(tenant) = replica_closed.recv() => {
-                tracing::warn!(tenant, "the tenant is closed: this replica stops serving it");
+                // Also sent once a replica's watcher stopped (it claimed the
+                // tenant, or stopped): only a replica still listed stops.
                 if let Some(at) = replicas.iter().position(|replica| replica.tenant() == tenant) {
-                    let stopping = replicas.swap_remove(at).shutdown();
-                    // Bounded: this loop must keep handling stop signals and
-                    // the owned tenants' fence reports.
-                    if tokio::time::timeout(REPLICA_STOP_BUDGET, stopping).await.is_err() {
-                        tracing::error!(
-                            tenant,
-                            budget_ms = REPLICA_STOP_BUDGET.as_millis(),
-                            "stopping the closed tenant's replica timed out"
-                        );
+                    tracing::warn!(tenant, "the tenant is closed: this replica stops serving it");
+                    stop_replica(replicas.swap_remove(at)).await;
+                }
+            }
+            Some(tenant) = replica_freed.recv() => {
+                let Some(at) = replicas.iter().position(|replica| replica.tenant() == tenant) else {
+                    continue;
+                };
+                let replica = replicas.swap_remove(at);
+                // The claim, then the owner's build, races the stop signal
+                // as a startup open does: on a signal it gets OPEN_GRACE.
+                // Like a startup open, it holds this loop until it ends:
+                // the other tenants' messages wait in their channels, and
+                // an overrun fence still exits at once (`on_stopped`).
+                let mut stopping = false;
+                let reclaim = {
+                    let claiming = replica.try_claim(
+                        pool.clone(),
+                        &data_dir,
+                        &instance,
+                        LeaseTiming::default(),
+                        keyring.clone(),
+                        orchestrator_token(),
+                    );
+                    tokio::pin!(claiming);
+                    tokio::select! {
+                        reclaim = &mut claiming => Some(reclaim),
+                        () = &mut shutdown => {
+                            stopping = true;
+                            tracing::info!(tenant, "stopping every tenant during a claim");
+                            tokio::time::timeout(OPEN_GRACE, claiming).await.ok()
+                        }
                     }
+                };
+                match reclaim {
+                    Some(Reclaim::Owner(owner)) => {
+                        claim_failures.remove(&tenant);
+                        // The replica's clients reconnect to the owner: its
+                        // listeners go first, so the owner can bind.
+                        #[cfg(unix)]
+                        if tenant == DEFAULT_TENANT {
+                            if let Some(old) = listeners.take() {
+                                old.stop().await;
+                            }
+                        }
+                        stop_replica(replica).await;
+                        let mut owner = *owner;
+                        #[cfg(unix)]
+                        if !stopping && tenant == DEFAULT_TENANT {
+                            match listen_for_default_tenant(std::slice::from_ref(&owner), &[], &data_dir).await {
+                                Ok(started) => listeners = started,
+                                Err(error) => {
+                                    // Stopped as a crash is, not closed: a
+                                    // close would stop every instance's
+                                    // replica of the tenant, and none of them
+                                    // claims a closed tenant. The lease goes
+                                    // back for the next replica to claim.
+                                    tracing::error!(
+                                        tenant,
+                                        %error,
+                                        "the claimed tenant's client listeners did not start: it stops without closing and gives its lease back"
+                                    );
+                                    owner.fence().fire("its client listeners did not start");
+                                    let report = owner.stopped().await;
+                                    if is_fatal(&report) {
+                                        tracing::error!(tenant, overran = ?report.overran, "a self-fence step overran: exiting so no work outlives the lease");
+                                        std::process::exit(FENCE_OVERRAN_EXIT);
+                                    }
+                                    match tokio::time::timeout(RELEASE_BUDGET, owner.lease().release()).await {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(error)) => tracing::warn!(tenant, %error, "could not release the tenant lease"),
+                                        Err(_) => tracing::warn!(tenant, "releasing the tenant lease timed out; it lapses after its TTL"),
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        watch(&mut owner, &stopped_tx);
+                        served.push(owner);
+                    }
+                    Some(Reclaim::Failed(_) | Reclaim::NotOpen(_)) => {
+                        claim_failures.remove(&tenant);
+                        #[cfg(unix)]
+                        if tenant == DEFAULT_TENANT {
+                            if let Some(old) = listeners.take() {
+                                old.stop().await;
+                            }
+                        }
+                        stop_replica(replica).await;
+                    }
+                    Some(Reclaim::Retry(_)) => {
+                        let failures = claim_failures.entry(tenant.clone()).or_default();
+                        *failures = failures.saturating_add(1);
+                        arm_reclaim(&replica, claim_backoff(*failures), &freed_tx);
+                        replicas.push(replica);
+                    }
+                    // Lost the race: look again once the watcher has read
+                    // the winner.
+                    Some(Reclaim::Held(_)) | None => {
+                        claim_failures.remove(&tenant);
+                        arm_reclaim(&replica, 2 * CLAIM_POLL, &freed_tx);
+                        replicas.push(replica);
+                    }
+                }
+                if stopping {
+                    return Ok(stop_everything(&mut served, &mut replicas, &mut stopped).await);
                 }
             }
             () = &mut shutdown => {
@@ -376,6 +486,54 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 return Ok(stop_everything(&mut served, &mut replicas, &mut stopped).await);
             }
         }
+    }
+}
+
+/// Send `replica`'s tenant on `freed` once its lease is free
+/// ([`ServedReplica::lease_freed`]), looking no sooner than `after`: the
+/// main loop then tries to claim it ([`ServedReplica::try_claim`]) and
+/// re-arms this when the replica stays one.
+fn arm_reclaim(
+    replica: &ServedReplica,
+    after: std::time::Duration,
+    freed: &tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    let lease_freed = replica.lease_freed();
+    let name = replica.tenant().to_owned();
+    let tx = freed.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(after).await;
+        lease_freed.await;
+        let _ = tx.send(name);
+    });
+}
+
+/// The wait before a replica tries to claim again after `failures` failed
+/// claims in a row (`Reclaim::Retry`): [`CLAIM_POLL`], doubling, at most
+/// [`MAX_CLAIM_BACKOFF`].
+fn claim_backoff(failures: u32) -> std::time::Duration {
+    CLAIM_POLL
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(MAX_CLAIM_BACKOFF)
+}
+
+/// The longest wait between a replica's failed claims.
+const MAX_CLAIM_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Stop `replica` within [`REPLICA_STOP_BUDGET`]: bounded, because the main
+/// loop must keep handling stop signals and the owned tenants' fence
+/// reports.
+async fn stop_replica(replica: ServedReplica) {
+    let tenant = replica.tenant().to_owned();
+    if tokio::time::timeout(REPLICA_STOP_BUDGET, replica.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            tenant,
+            budget_ms = REPLICA_STOP_BUDGET.as_millis(),
+            "stopping the replica timed out"
+        );
     }
 }
 

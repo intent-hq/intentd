@@ -360,12 +360,16 @@ async fn a_replica_stops_once_the_tenant_is_closed() {
         ],
     );
     logged(&log, "serving the tenant as a replica").await;
+    // A clean stop of the owner: it closes the tenant, then releases the
+    // lease. The replica stops; it does not claim the closed tenant.
     for state in [
         intent_store::TenantState::Closing,
         intent_store::TenantState::Closed,
     ] {
         store.move_tenant_state(state).await.unwrap();
     }
+    keeper.fence().fire("test: the owner stopped cleanly");
+    assert!(keeper.release().await.unwrap());
     assert_eq!(exit_code(&mut child).await, Some(1));
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(
@@ -373,6 +377,140 @@ async fn a_replica_stops_once_the_tenant_is_closed() {
         "{text}"
     );
     assert!(text.contains("every tenant stopped"), "{text}");
+    assert!(!text.contains("claiming it"), "{text}");
     assert_eq!(leases_held_by(&pool, &tenant, &replica).await, 0);
-    drop(keeper);
+    assert_eq!(tenant_holder(&pool, &tenant).await.as_deref(), Some(""));
+}
+
+/// Where `line` first appears in `text`, failing when it does not.
+#[track_caller]
+fn at(text: &str, line: &str) -> usize {
+    text.find(line)
+        .unwrap_or_else(|| panic!("never logged {line:?}: {text}"))
+}
+
+/// Two replicas race for a lease its owner gave up with the tenant still
+/// open (a crash, or a lost lease): exactly one claims it and serves the
+/// tenant as its owner, starting the owner's work only after the claim; the
+/// other claims nothing, starts nothing and keeps serving as a replica,
+/// following the new holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_replicas_race_for_a_freed_lease_and_exactly_one_becomes_the_owner() {
+    let Some(url) = url() else { return };
+    let pool = connect(&url).await;
+    let run = run_id();
+    let (tenant, owner, b, c) = (
+        format!("reclaim-race-{run}"),
+        format!("a-{run}"),
+        format!("b-{run}"),
+        format!("c-{run}"),
+    );
+    let (_store, keeper) = hold(&pool, &tenant, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let replica_env = [
+        (REPLICA_ENV, "1"),
+        (REQUEST_WRITES_ENV, "1"),
+        (CLAIM_WAIT_ENV, "0"),
+    ];
+    let (b_log, c_log) = (dir.path().join("b.log"), dir.path().join("c.log"));
+    let mut b_child = start(
+        &url,
+        &tenant,
+        &b,
+        &dir.path().join("b"),
+        &b_log,
+        &replica_env,
+    );
+    let mut c_child = start(
+        &url,
+        &tenant,
+        &c,
+        &dir.path().join("c"),
+        &c_log,
+        &replica_env,
+    );
+    for log in [&b_log, &c_log] {
+        let text = logged(log, "serving the tenant as a replica").await;
+        assert!(!text.contains("agent manager ready"), "{text}");
+    }
+
+    // The owner is gone, the tenant still open.
+    keeper.fence().fire("test: the owner is gone");
+    assert!(keeper.release().await.unwrap());
+    let winner = tokio::time::timeout(wait(), async {
+        loop {
+            match tenant_holder(&pool, &tenant).await.as_deref() {
+                Some(holder) if holder == b || holder == c => return holder.to_owned(),
+                _ => {}
+            }
+            // timing-guard: poll interval while waiting for a replica's claim
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a replica claims the freed lease");
+    let (win_log, lose_log, loser) = if winner == b {
+        (&b_log, &c_log, &c)
+    } else {
+        (&c_log, &b_log, &b)
+    };
+
+    let text = logged(
+        win_log,
+        "the replica claimed the tenant: serving it as its owner",
+    )
+    .await;
+    assert!(
+        at(&text, "the tenant lease is free: claiming it") < at(&text, "agent manager ready"),
+        "the owner's work starts only after the claim: {text}"
+    );
+    // The loser's watcher logs the new holder (quoted; the log is colored).
+    logged(lose_log, "the tenant lease holder changed").await;
+    let text = logged(lose_log, &format!("\"{winner}\"")).await;
+    assert!(!text.contains("agent manager ready"), "{text}");
+    assert!(!text.contains("serving it as its owner"), "{text}");
+    assert_eq!(leases_held_by(&pool, &tenant, loser).await, 0);
+    assert!(leases_held_by(&pool, &tenant, &winner).await >= 1);
+    assert!(b_child.try_wait().unwrap().is_none(), "b keeps running");
+    assert!(c_child.try_wait().unwrap().is_none(), "c keeps running");
+
+    // The winner crashes: its lease lapses (no release, the tenant still
+    // open). The loser, still armed, claims it in turn.
+    let (win_child, lose_child) = if winner == b {
+        (&mut b_child, &mut c_child)
+    } else {
+        (&mut c_child, &mut b_child)
+    };
+    let killed = Command::new("kill")
+        .args(["-KILL", &win_child.id().to_string()])
+        .status()
+        .expect("send SIGKILL");
+    assert!(killed.success());
+    exit_code(win_child).await;
+    let lapsed = sqlx::query(
+        "UPDATE lease SET expires_at = clock_timestamp() - interval '1 second' \
+         WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''",
+    )
+    .bind(&tenant)
+    .execute(&pool)
+    .await
+    .expect("lapse the winner's lease")
+    .rows_affected();
+    assert_eq!(lapsed, 1);
+    logged(
+        lose_log,
+        "the replica claimed the tenant: serving it as its owner",
+    )
+    .await;
+    assert_eq!(
+        tenant_holder(&pool, &tenant).await.as_deref(),
+        Some(loser.as_str())
+    );
+
+    sigterm(lose_child);
+    assert_eq!(exit_code(lose_child).await, Some(0));
+    let text = std::fs::read_to_string(lose_log).unwrap();
+    assert!(!text.contains(" ERROR "), "{text}");
+    // Its clean stop released the lease.
+    assert_eq!(tenant_holder(&pool, &tenant).await.as_deref(), Some(""));
 }
