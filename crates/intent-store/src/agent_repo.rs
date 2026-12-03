@@ -21701,14 +21701,12 @@ mod tests {
         );
     }
 
-    /// Direct `UPDATE agent_message SET role/agent_id` (the 0074-style
-    /// repair path) keeps the 0112 ranking-context table in sync via the
-    /// `agent_message_search_ctx_after_update` trigger: role changes move
-    /// rows in and out of the indexed subset exactly like the FTS index,
+    /// Direct `UPDATE agent_message SET role/agent_id` keeps the
+    /// ranking-context table in sync via the
+    /// `agent_message_search_after_update` trigger (0210): role changes move
+    /// rows in and out of the indexed subset together with the FTS index,
     /// and an `agent_id` re-parent refreshes the denormalized
-    /// agent/workspace columns instead of stranding stale values (ctx's
-    /// trigger fires on `agent_id` too because — unlike the FTS text — it
-    /// denormalizes session-derived context).
+    /// agent/workspace columns instead of stranding stale values.
     #[tokio::test]
     async fn search_ctx_synced_on_direct_role_and_agent_updates() {
         use intent_core::now_iso;
