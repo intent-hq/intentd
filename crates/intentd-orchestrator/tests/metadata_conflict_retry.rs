@@ -19,8 +19,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use intent_core::{
-    now_iso, AgentId, Error, Note, NoteId, NoteUpdateInput, TaskMetadata, TaskStatus,
-    WorkspaceApi, WorkspaceId,
+    now_iso, with_caller, AgentId, Caller, Error, Note, NoteId, NoteUpdateInput, TaskMetadata,
+    TaskStatus, WorkspaceApi, WorkspaceId,
 };
 use intent_services::test_support::fixtures;
 use intent_services::Services;
@@ -107,7 +107,7 @@ impl Rig {
             .expect("B writes");
     }
 
-    /// Run `op` on process A, park it right before its write, let B commit
+    /// Run `op` on process A as the daemon, park it right before its write, let B commit
     /// `change` to the same note, then release A and return its result.
     async fn race<T: Send + std::fmt::Debug + 'static>(
         &self,
@@ -115,7 +115,7 @@ impl Rig {
         op: impl Future<Output = intent_core::Result<T>> + Send + 'static,
         change: impl FnOnce(&mut Note),
     ) -> intent_core::Result<T> {
-        let mut op = tokio::spawn(op);
+        let mut op = tokio::spawn(with_caller(Caller::Daemon, op));
         assert!(
             self.park.reached(&mut op).await.is_none(),
             "A ended before its write"
