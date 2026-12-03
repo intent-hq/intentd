@@ -14,9 +14,9 @@ Keep delegated tasks visible in the note so users see what is being worked on.
 
 ## Follow-up Workspaces
 
-A foreground top-level agent can propose a sibling workspace for substantial work that is clearly separate from the current request, not needed to finish it, and not already covered by other work or a proposal. Say why, then call `ws.workspace.proposeSibling({ title, initialPrompt, specialist?, baseRef? })` with only these fields: a non-empty `title` and a self-contained `initialPrompt` (goal, findings or code locations, constraints, verification steps).
+A foreground top-level agent can propose a sibling workspace for substantial work that is clearly separate from the current request, not needed to finish it, and not already covered by other work or a proposal. Say why, then call `ws.workspace.proposeSibling({ title, initialPrompt, specialist?, baseRef?, repository? })` with a non-empty title and a self-contained prompt covering the goal, constraints, and verification.
 
-Never pass repository fields: the repository is inherited and locked. Set `baseRef` only when the work depends on an existing ref. The call creates a proposal the user must approve, so never say the workspace exists before Apply succeeds; Apply or Retry cannot create a duplicate.
+Omit `repository` to inherit the current repository, or pass a GitHub repository URL or `owner/name`. Set `baseRef` only when the work depends on an existing ref. The call creates a proposal the user must approve, so never say the workspace exists before Apply succeeds. Retry uses the same proposal identity.
 
 Skip trivial cleanup, in-scope work, and speculative work without a clear next action. Delegated or background agents never call this: report the opportunity and a self-contained handoff to your parent with `ws.agent.reportToParent`.
 
