@@ -22,6 +22,9 @@ use intent_services::{EventBus, GitStatusRefresher, Services, WatchHealth, Watch
 /// binding the GitLab repository features stay unavailable; the tenant
 /// still serves.
 pub(crate) async fn restore_repository_binding(services: &Services) {
+    if services.refuse_owner_start("restore_repository_binding") {
+        return;
+    }
     if let Err(error) = services.initialize_gitlab_repository_binding().await {
         tracing::debug!(%error, "repository GitLab binding remains unavailable at startup");
     }
@@ -37,7 +40,7 @@ pub(crate) fn start(
     admission: &impl Admission,
     runner: &mut SelfFence,
 ) {
-    if !admission.allowed() {
+    if !admission.allowed() || services.refuse_owner_start("tenant_watch::start") {
         return;
     }
     let prewarm = services.clone();

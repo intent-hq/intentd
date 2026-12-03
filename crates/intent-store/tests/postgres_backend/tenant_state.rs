@@ -426,3 +426,62 @@ async fn a_writer_that_skips_the_state_check_cannot_number_a_new_row() {
     assert!(message.contains("takes no writes"), "{message}");
     assert!(event_seqs(&db.admin, tenant).await.is_empty());
 }
+
+/// The tenant lease's live holder, as a replica's lease watcher reads it:
+/// none before any claim, the claiming instance while its lease is live,
+/// none once it released the lease, and none once an unrenewed lease
+/// expired. Reading it claims and writes nothing.
+#[tokio::test]
+async fn the_live_lease_holder_follows_claims_releases_and_expiry() {
+    let Some(db) = test_db(false).await else {
+        return;
+    };
+    let tenant = "state-holder";
+    let reader = Store::open_postgres_request_as_process(
+        db.app.clone(),
+        tid(tenant),
+        options(),
+        "replica",
+        intent_store::OrchestratorOnly::for_tests(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reader.tenant_lease_holder().await.unwrap(), None);
+
+    let (owner, lease) = open_owned(&db.app, tenant, "a").await;
+    assert_eq!(
+        reader.tenant_lease_holder().await.unwrap().as_deref(),
+        Some("a")
+    );
+    owner.tenant_fence().expect("claimed").fire("stopping");
+    assert!(owner.release_tenant_lease(lease.epoch).await.unwrap());
+    assert_eq!(reader.tenant_lease_holder().await.unwrap(), None);
+
+    let (_short, _lease) = Store::open_postgres_owned_as_process(
+        db.app.clone(),
+        tid(tenant),
+        options(),
+        "b",
+        "b",
+        Duration::from_millis(200),
+        intent_store::OrchestratorOnly::for_tests(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reader.tenant_lease_holder().await.unwrap().as_deref(),
+        Some("b")
+    );
+    let expired = tokio::time::timeout(test_timeout(Duration::from_secs(30)), async {
+        loop {
+            if reader.tenant_lease_holder().await.unwrap().is_none() {
+                return;
+            }
+            // timing-guard: poll interval while the unrenewed lease expires
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(expired.is_ok(), "an expired lease has no live holder");
+    assert_eq!(reader.tenant_state().await.unwrap(), TenantState::Open);
+}

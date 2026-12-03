@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use intent_app::tenant::{Admission, TenantRuntime};
+use intent_app::tenant::{Admission, ClientConnections, TenantRuntime};
 use intent_app::{RuntimeServicesExt as _, StartupExt as _};
 use intent_core::tenant_fence::{SelfFenceReport, TenantFence, SELF_FENCE_STEP_BUDGET};
 use intent_core::{Error, Result};
 use intent_services::host_exec_stream::HostExecStreamRegistry;
+use intent_services::replica::ReplicaState;
 use intent_services::retention::TenantSweepTiming;
 use intent_services::settings_store_follower::{StoreSettingsFollower, DEFAULT_POLL_INTERVAL};
 use intent_services::{
@@ -275,6 +276,7 @@ async fn try_serve_tenant_with(
         reverse.clone(),
         secrets.clone(),
         settings,
+        None,
     );
     let settings_follower = follow_settings(&services, &fence);
     let mut runner = intent_services::self_fence::tenant_self_fence(services.clone())
@@ -383,6 +385,12 @@ async fn recover_tenant(
     dir: &Path,
     fence: &TenantFence,
 ) -> std::result::Result<Recovered, RecoveryFailed> {
+    if services.refuse_owner_start("recover_tenant") {
+        return Err(RecoveryFailed {
+            error: Error::Internal("a replica recovers no tenant state".into()),
+            agents: None,
+        });
+    }
     if let Some(registry) = services.settings_registry() {
         intent_services::run_boot_settings_migrations(&registry, services.store())
             .await
@@ -484,6 +492,9 @@ async fn prepare_resume(
     services: &Services,
     fence: &TenantFence,
 ) -> Option<StartupResumeCandidates> {
+    if services.refuse_owner_start("prepare_resume") {
+        return None;
+    }
     let setting = services
         .effective_settings()
         .agents
@@ -516,7 +527,7 @@ fn spawn_idle_reap(
     agents: &Arc<AgentManager>,
     admission: &impl Admission,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !admission.allowed() {
+    if !admission.allowed() || services.refuse_owner_start("spawn_idle_reap") {
         return None;
     }
     let minutes = services.effective_settings().agents.idle_reap_minutes;
@@ -578,6 +589,7 @@ fn tenant_services(
     reverse: Arc<PrimaryReverseRegistry>,
     secrets: Arc<dyn intent_services::SecretStore>,
     settings: Arc<SettingsRegistry>,
+    replica: Option<ReplicaState>,
 ) -> Services {
     let hooks_max_per_agent = settings.snapshot().effective.hooks.max_per_agent;
     // The handle's identity only: nothing reads or writes this path.
@@ -585,8 +597,14 @@ fn tenant_services(
         dir.join("gitlab-pair (tenant secrets)"),
         secrets.clone(),
     );
+    let mut services = Services::new_with_secret_file(store, gitlab_pair);
+    // Before the feature crates see the `Services`: every clone they keep is
+    // a replica's too.
+    if let Some(replica) = replica {
+        services = services.with_replica(replica);
+    }
     let services = intent_app::compose(
-        Services::new_with_secret_file(store, gitlab_pair)
+        services
             .with_event_bus(bus)
             .with_reverse_dispatch(reverse)
             .with_settings_registry(settings)
@@ -605,6 +623,341 @@ fn tenant_services(
     // MCP servers (`crate::mcp`).
     services.mcp_hub().refuse_stdio();
     services
+}
+
+/// How a replica ([`serve_replica`]) follows its tenant: it re-reads the
+/// tenant lease's holder and the tenant state every `poll`.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplicaTiming {
+    pub poll: Duration,
+}
+
+impl Default for ReplicaTiming {
+    fn default() -> Self {
+        Self {
+            poll: crate::CLAIM_POLL,
+        }
+    }
+}
+
+/// One tenant this process serves as a replica ([`serve_replica`]): only
+/// what serving its clients takes. It holds no lease, fence, tenant
+/// runtime or agent manager, so none can be started through it.
+pub struct ServedReplica {
+    tenant: String,
+    dir: PathBuf,
+    services: Services,
+    secrets: Arc<crate::secrets::TenantSecrets>,
+    bus: EventBus,
+    reverse: Arc<PrimaryReverseRegistry>,
+    connections: ClientConnections,
+    /// Adopt-only: a replica's `Services` run no settings hooks
+    /// (`Services::apply_external_settings_change`).
+    settings_follower: SettingsFollowerSlot,
+    /// The lease watcher's latest reads.
+    holder: tokio::sync::watch::Receiver<Option<String>>,
+    state: tokio::sync::watch::Receiver<TenantState>,
+    /// The lease watcher; aborted by [`ServedReplica::shutdown`] and on drop.
+    watcher: tokio::task::AbortHandle,
+}
+
+impl Drop for ServedReplica {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// [`serve_replica_with`] on the default [`ReplicaTiming`].
+///
+/// # Errors
+/// As [`serve_replica_with`].
+pub async fn serve_replica(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+) -> Result<ServedReplica> {
+    serve_replica_with(
+        pool,
+        tenant,
+        data_dir,
+        instance,
+        keyring,
+        orchestrator,
+        ReplicaTiming::default(),
+    )
+    .await
+}
+
+/// Serve tenant `tenant` as a replica (stage D; the orchestrator's
+/// `INTENTD_ORCHESTRATOR_REPLICA`): another instance holds its lease, and
+/// this process serves its clients beside it. It opens a request store
+/// handle (`Store::open_postgres_request`: no claim, and owner-only store
+/// work refuses it), and builds the tenant's `Services` as
+/// [`serve_tenant`] does, marked as a replica, with an adopt-only settings
+/// follower and a lease watcher that re-reads the lease holder and the
+/// tenant state every `timing.poll`. It starts none of the tenant's owner
+/// work: no receive hooks, recovery, agent manager, resume, registries,
+/// loops, sweeps, machine links, MCP servers or tenant watchers; each of
+/// those starters also does nothing on a replica's `Services`.
+///
+/// # Errors
+/// For an invalid tenant id; `Error::SchemaMismatch` when the schema does
+/// not match this build; when the tenant's directory, secrets or settings
+/// cannot be set up or its lease and state cannot be read; when the
+/// runtime is not multi-thread.
+pub async fn serve_replica_with(
+    pool: PgPool,
+    tenant: &str,
+    data_dir: &Path,
+    instance: &str,
+    keyring: Arc<SecretKeyring>,
+    orchestrator: OrchestratorOnly,
+    timing: ReplicaTiming,
+) -> Result<ServedReplica> {
+    let id = TenantId::new(tenant)?;
+    if tokio::runtime::Handle::current().runtime_flavor()
+        != tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return Err(Error::Internal(format!(
+            "tenant {tenant}: serving needs the multi-thread Tokio runtime"
+        )));
+    }
+    let store =
+        Store::open_postgres_request(pool, id, PostgresOptions::default(), orchestrator).await?;
+    let holder = store.tenant_lease_holder().await?;
+    let state = store.tenant_state().await?;
+    let dir = crate::tenant_dir(data_dir, tenant);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| Error::Internal(format!("tenant {tenant}: create {}: {e}", dir.display())))?;
+    let bus = EventBus::new(store.clone());
+    let reverse = Arc::new(PrimaryReverseRegistry::new());
+    let secrets = Arc::new(crate::secrets::TenantSecrets::new(&store, keyring)?);
+    let settings = Arc::new(SettingsRegistry::load_from_store(Arc::new(
+        crate::settings::TenantSettings::new(&store)?,
+    ))?);
+    let (holder_tx, holder_rx) = tokio::sync::watch::channel(holder.clone());
+    let (state_tx, state_rx) = tokio::sync::watch::channel(state);
+    let services = tenant_services(
+        store.clone(),
+        bus.clone(),
+        &dir,
+        reverse.clone(),
+        secrets.clone(),
+        settings,
+        Some(ReplicaState::new(holder_rx.clone())),
+    );
+    let settings_follower = SettingsFollowerSlot(Arc::new(tokio::sync::Mutex::new(Some(
+        StoreSettingsFollower::start(services.clone(), DEFAULT_POLL_INTERVAL),
+    ))));
+    let watcher = tokio::spawn(watch_lease(
+        store,
+        tenant.to_owned(),
+        timing.poll,
+        holder_tx,
+        state_tx,
+    ))
+    .abort_handle();
+    tracing::info!(
+        tenant,
+        instance,
+        lease_holder = holder.as_deref().unwrap_or("none"),
+        "serving the tenant as a replica"
+    );
+    Ok(ServedReplica {
+        tenant: tenant.to_owned(),
+        dir,
+        services,
+        secrets,
+        bus,
+        reverse,
+        connections: ClientConnections::default(),
+        settings_follower,
+        holder: holder_rx,
+        state: state_rx,
+        watcher,
+    })
+}
+
+/// The replica's lease watcher: every `poll`, read the tenant lease's live
+/// holder and the tenant state and publish each change. A failed read is
+/// logged and keeps the last value. Ends once nobody watches.
+async fn watch_lease(
+    store: Store,
+    tenant: String,
+    poll: Duration,
+    holder: tokio::sync::watch::Sender<Option<String>>,
+    state: tokio::sync::watch::Sender<TenantState>,
+) {
+    while !holder.is_closed() || !state.is_closed() {
+        tokio::time::sleep(poll).await;
+        match store.tenant_lease_holder().await {
+            Ok(now) => {
+                holder.send_if_modified(|was| {
+                    if *was == now {
+                        return false;
+                    }
+                    tracing::info!(
+                        tenant,
+                        lease_holder = now.as_deref().unwrap_or("none"),
+                        "the tenant lease holder changed"
+                    );
+                    *was = now;
+                    true
+                });
+            }
+            Err(error) => {
+                tracing::warn!(tenant, %error, "replica: could not read the tenant lease")
+            }
+        }
+        match store.tenant_state().await {
+            Ok(now) => {
+                state.send_if_modified(|was| {
+                    if *was == now {
+                        return false;
+                    }
+                    tracing::info!(tenant, state = %now, "replica: the tenant state changed");
+                    *was = now;
+                    true
+                });
+            }
+            Err(error) => {
+                tracing::warn!(tenant, %error, "replica: could not read the tenant state")
+            }
+        }
+    }
+}
+
+impl ServedReplica {
+    /// The tenant id.
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    /// Where the replica keeps the tenant's files.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The tenant's `Services`, marked as a replica.
+    #[must_use]
+    pub fn services(&self) -> &Services {
+        &self.services
+    }
+
+    /// The secret store the `Services` were built with.
+    #[must_use]
+    pub fn secrets(&self) -> &Arc<crate::secrets::TenantSecrets> {
+        &self.secrets
+    }
+
+    /// The replica's event bus: only its own clients see its events.
+    #[must_use]
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// The tenant lease's holder as the lease watcher last read it; `None`
+    /// while no live lease exists.
+    #[must_use]
+    pub fn lease_holder(&self) -> Option<String> {
+        self.holder.borrow().clone()
+    }
+
+    /// The tenant state as the lease watcher last read it.
+    #[must_use]
+    pub fn tenant_state(&self) -> TenantState {
+        *self.state.borrow()
+    }
+
+    /// Resolves once the tenant is closed (`TenantState::Closed`), or once
+    /// the lease watcher stopped.
+    pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut state = self.state.clone();
+        async move {
+            let _ = state.wait_for(|state| *state == TenantState::Closed).await;
+        }
+    }
+
+    /// Whether the settings follower is still running.
+    #[must_use]
+    pub fn settings_follower_running(&self) -> bool {
+        self.settings_follower.running()
+    }
+
+    /// Start the tenant's client listeners on this replica
+    /// ([`crate::listen`]), as [`ServedTenant::listen`] does. They stop, and
+    /// their connections close, once the tenant is closed.
+    ///
+    /// # Errors
+    /// As [`crate::listen::start_client_listeners`].
+    #[cfg(unix)]
+    pub async fn listen(
+        &self,
+        config: &crate::listen::ListenConfig,
+    ) -> std::result::Result<crate::listen::ClientListeners, String> {
+        self.listen_with_public_hosts(config, Vec::new()).await
+    }
+
+    /// [`Self::listen`], with invite links naming `public_hosts`.
+    ///
+    /// # Errors
+    /// As [`crate::listen::start_client_listeners`].
+    #[cfg(unix)]
+    pub async fn listen_with_public_hosts(
+        &self,
+        config: &crate::listen::ListenConfig,
+        public_hosts: Vec<String>,
+    ) -> std::result::Result<crate::listen::ClientListeners, String> {
+        let listeners = crate::listen::start_client_listeners_with_public_hosts(
+            config,
+            &self.services,
+            &self.bus,
+            self.reverse.clone(),
+            &self.connections,
+            public_hosts,
+        )
+        .await?;
+        let closed = self.closed();
+        let stop = listeners.stopper();
+        let connections = self.connections.clone();
+        let tenant = self.tenant.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = closed => {
+                    let closed = connections.close_all();
+                    stop.stop().await;
+                    tracing::info!(tenant, closed, "the tenant is closed: the replica's client listeners stopped");
+                }
+                () = stop.stopped() => {}
+            }
+        });
+        Ok(listeners)
+    }
+
+    /// Stop the replica: close its client connections, stop its settings
+    /// follower and lease watcher, end its PTYs and host commands, then
+    /// drain its store writers. There is no lease to release.
+    pub fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let tenant = self.tenant.clone();
+        let services = self.services.clone();
+        let connections = self.connections.clone();
+        let follower = self.settings_follower.clone();
+        let watcher = self.watcher.clone();
+        async move {
+            let closed = connections.close_all();
+            follower.stop().await;
+            watcher.abort();
+            services.shutdown_pty_sessions().await;
+            services.host_exec_runtime().shutdown().await;
+            services.shutdown_store_writers().await;
+            tracing::info!(tenant, closed, "stopped serving the tenant as a replica");
+        }
+    }
 }
 
 impl ServedTenant {
@@ -890,7 +1243,7 @@ mod tests {
         ));
         let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
         (
-            tenant_services(store, bus, &dir, reverse, secrets, settings),
+            tenant_services(store, bus, &dir, reverse, secrets, settings, None),
             dir,
         )
     }
@@ -914,8 +1267,15 @@ mod tests {
             dir.join("secrets.json"),
         ));
         let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
-        let services =
-            tenant_services(store, bus.clone(), &dir, reverse.clone(), secrets, settings);
+        let services = tenant_services(
+            store,
+            bus.clone(),
+            &dir,
+            reverse.clone(),
+            secrets,
+            settings,
+            None,
+        );
         let earlier = services.clone();
         let dispatch = earlier
             .feature_reverse_dispatch()
@@ -1082,8 +1442,15 @@ mod tests {
             dir.join("secrets.json"),
         ));
         let settings = Arc::new(SettingsRegistry::load(dir.join("config.toml")).unwrap());
-        let services =
-            tenant_services(store, bus.clone(), &dir, reverse.clone(), secrets, settings);
+        let services = tenant_services(
+            store,
+            bus.clone(),
+            &dir,
+            reverse.clone(),
+            secrets,
+            settings,
+            None,
+        );
         let connections = intent_app::tenant::ClientConnections::default();
         let config = crate::listen::ListenConfig {
             socket_path: dir.join("o.sock"),

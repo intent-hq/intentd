@@ -160,6 +160,7 @@ pub mod host_exec;
 pub mod host_exec_stream;
 mod installed_cli;
 mod pending_delete_sweep;
+pub mod replica;
 pub mod self_fence;
 pub mod settings_store_follower;
 pub mod tx_events;
@@ -1636,6 +1637,10 @@ pub struct Services {
     /// ever starts here. Set once by [`Services::with_orchestrator_mode`]
     /// before any listener serves; node mode stays in `node_mode`.
     run_mode: intent_core::settings_file::DaemonMode,
+    /// Set when this tenant is served as a replica (stage D): another
+    /// instance holds the tenant lease. Set once by
+    /// [`Services::with_replica`] before any listener serves.
+    replica: Option<replica::ReplicaState>,
     /// Wall-clock budget for one hook script run (60 s in production). Tests
     /// compress it via the `#[cfg(test)]`-only `with_hook_eval_timeout` so
     /// timeout-eviction coverage completes in milliseconds.
@@ -2520,6 +2525,7 @@ impl Services {
             hooks_max_per_agent: intent_core::config::DEFAULT_HOOKS_MAX_PER_AGENT,
             node_mode: false,
             run_mode: intent_core::settings_file::DaemonMode::Regular,
+            replica: None,
             hook_eval_timeout: runtime_config::HOOK_EVAL_TIMEOUT,
             hook_clock_skew: None,
             hook_store_retry_base: runtime_config::HOOK_STORE_RETRY_BASE,
@@ -2834,6 +2840,40 @@ impl Services {
     #[must_use]
     pub fn orchestrator_mode(&self) -> bool {
         self.run_mode == intent_core::settings_file::DaemonMode::Orchestrator
+    }
+
+    /// Serve this tenant as a replica ([`replica`]): another instance holds
+    /// its lease. Set by the orchestrator before any listener serves.
+    #[must_use]
+    pub fn with_replica(mut self, replica: replica::ReplicaState) -> Self {
+        self.replica = Some(replica);
+        self
+    }
+
+    /// Whether this tenant is served as a replica ([`replica`]).
+    #[must_use]
+    pub fn is_replica(&self) -> bool {
+        self.replica.is_some()
+    }
+
+    /// The replica's state; `None` off a replica.
+    #[must_use]
+    pub fn replica(&self) -> Option<&replica::ReplicaState> {
+        self.replica.as_ref()
+    }
+
+    /// The backstop of every owner starter (`starter` names it): on a
+    /// replica it counts the call, logs it at ERROR and returns `true`, and
+    /// the starter must then do nothing. `false` off a replica.
+    #[must_use]
+    pub fn refuse_owner_start(&self, starter: &'static str) -> bool {
+        match &self.replica {
+            Some(replica) => {
+                replica.refuse_start(starter);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether this daemon keeps its workspaces' files, terminals and
@@ -19356,7 +19396,11 @@ impl Services {
                 change
             })
             .collect();
-        if let Some(control) = self.server_control.get() {
+        // A replica adopts only: the lease holder runs the `server.*` hooks
+        // and the identity re-key (`on_settings_applied`); two processes
+        // running them would race. Its local caches are still invalidated.
+        let control = self.server_control.get().filter(|_| !self.is_replica());
+        if let Some(control) = control {
             if let Err(e) = self
                 .apply_server_setting_hooks(&applied, control, control.is_tcp_connection())
                 .await
@@ -20379,6 +20423,22 @@ impl WorkspaceApi for Services {
 
     fn node_mode(&self) -> bool {
         self.node_mode
+    }
+
+    fn is_replica(&self) -> bool {
+        Services::is_replica(self)
+    }
+
+    fn replica_lease_holder(&self) -> Option<String> {
+        self.replica
+            .as_ref()
+            .and_then(replica::ReplicaState::lease_holder)
+    }
+
+    fn replica_scope(&self) -> Option<intent_core::request_scope::ScopeLog> {
+        self.replica.as_ref().map(|replica| {
+            intent_core::request_scope::ScopeLog::for_replica(replica.scope_totals().clone())
+        })
     }
 
     fn daemon_mode(&self) -> intent_core::settings_file::DaemonMode {

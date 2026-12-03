@@ -300,6 +300,12 @@ const TENANT_ACQUIRE_SQL: &str = "INSERT INTO lease \
 const TENANT_HOLDER_SQL: &str = "SELECT holder, (extract(epoch FROM expires_at) * 1000)::bigint \
      FROM lease WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = ''";
 
+/// The tenant lease's ($1) holder while it is live: claimed, not released
+/// and not expired by the database clock.
+const TENANT_LIVE_HOLDER_SQL: &str = "SELECT holder FROM lease \
+     WHERE tenant_id = $1 AND scope = 'tenant' AND lease_key = '' \
+     AND lease_id IS NOT NULL AND expires_at > clock_timestamp()";
+
 /// How long the tenant's ($1) lease has left by the database clock, in ms;
 /// 0 once it expired or was released.
 const TENANT_EXPIRES_IN_SQL: &str = "SELECT GREATEST(0, \
@@ -474,6 +480,19 @@ impl PgStore {
             .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(ms.map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0))))
+    }
+
+    /// See [`Store::tenant_lease_holder`](crate::Store::tenant_lease_holder).
+    /// One read of the lease row, outside the writer lock.
+    pub(crate) async fn live_lease_holder(&self) -> Result<Option<String>> {
+        let mut tx = self.begin().await?;
+        let holder: Option<Option<String>> = sqlx::query_scalar(TENANT_LIVE_HOLDER_SQL)
+            .bind(self.tenant())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(holder.flatten())
     }
 
     /// See [`Store::renew_tenant_lease`](crate::Store::renew_tenant_lease).

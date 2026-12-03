@@ -31,6 +31,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// What one request-write scope did, for tests and the tripwire.
@@ -140,9 +141,64 @@ pub struct ScopeLog {
     /// Record without warning: the inner log of an [`accepted_handoff`],
     /// whose declared bookkeeping is part of the hand-off.
     quiet: bool,
+    /// The replica this scope dispatches for ([`ScopeLog::for_replica`]):
+    /// its running totals, and every hit is an error there.
+    replica: Option<Arc<ReplicaScopeTotals>>,
+}
+
+/// What every request-write scope of one replica did, added up for the
+/// replica's lifetime (stage D, replica mode). A replica dispatches every
+/// call inside a scope ([`ScopeLog::for_replica`]), so these say how many
+/// calls ran, how many store writes they opened, and how often one reached
+/// owner-only store work or a process-local gate: both are errors on a
+/// replica, which holds no owner state, and tests require them to stay 0.
+#[derive(Debug, Default)]
+pub struct ReplicaScopeTotals {
+    dispatches: AtomicU64,
+    writes_opened: AtomicU64,
+    owner_writes: AtomicU64,
+    owner_local: AtomicU64,
+}
+
+impl ReplicaScopeTotals {
+    /// Calls dispatched inside a replica scope.
+    #[must_use]
+    pub fn dispatches(&self) -> u64 {
+        self.dispatches.load(Ordering::Relaxed)
+    }
+
+    /// Store write transactions they opened (or attempted).
+    #[must_use]
+    pub fn writes_opened(&self) -> u64 {
+        self.writes_opened.load(Ordering::Relaxed)
+    }
+
+    /// Owner-only store work they reached (each refused with `NotOwner`).
+    #[must_use]
+    pub fn owner_writes(&self) -> u64 {
+        self.owner_writes.load(Ordering::Relaxed)
+    }
+
+    /// Process-local gates they reached ([`owner_local`]).
+    #[must_use]
+    pub fn owner_local(&self) -> u64 {
+        self.owner_local.load(Ordering::Relaxed)
+    }
 }
 
 impl ScopeLog {
+    /// A fresh scope for one call a replica dispatches, adding to the
+    /// replica's `totals` (and counting the call). Owner-only store work and
+    /// process-local gates reached under it log at ERROR, every time.
+    #[must_use]
+    pub fn for_replica(totals: Arc<ReplicaScopeTotals>) -> Self {
+        totals.dispatches.fetch_add(1, Ordering::Relaxed);
+        Self {
+            replica: Some(totals),
+            ..Self::default()
+        }
+    }
+
     /// What the scope did so far.
     #[must_use]
     pub fn counts(&self) -> ScopeCounts {
@@ -183,14 +239,29 @@ pub fn is_set() -> bool {
 /// one.
 #[doc(hidden)]
 pub fn record_write_opened() {
-    let _ = REQUEST_WRITE.try_with(|log| log.lock().writes_opened += 1);
+    let _ = REQUEST_WRITE.try_with(|log| {
+        let mut counts = log.lock();
+        counts.writes_opened = counts.writes_opened.saturating_add(1);
+        if let Some(totals) = &log.replica {
+            totals.writes_opened.fetch_add(1, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Record owner-only store work (`what`) reached under the scope; a no-op
 /// outside one. The store refuses it with `NotOwner`.
 #[doc(hidden)]
 pub fn record_owner_write(what: &str) {
-    let _ = REQUEST_WRITE.try_with(|log| log.lock().owner_writes.push(what.to_owned()));
+    let _ = REQUEST_WRITE.try_with(|log| {
+        log.lock().owner_writes.push(what.to_owned());
+        if let Some(totals) = &log.replica {
+            totals.owner_writes.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                what,
+                "a replica reached owner-only store work; it was refused"
+            );
+        }
+    });
 }
 
 /// Record that the current request hands work to accepted owner-local state
@@ -213,13 +284,22 @@ pub fn accepted_owner_local(gate: &'static str) {
 /// process sees `gate` hit (not for the declared bookkeeping of an
 /// [`accepted_handoff`]); outside a scope, do nothing.
 pub fn owner_local(gate: &'static str) {
-    let Ok(quiet) = REQUEST_WRITE.try_with(|log| {
+    let Ok((quiet, replica)) = REQUEST_WRITE.try_with(|log| {
         log.lock().owner_local.push(gate);
-        log.quiet
+        (log.quiet, log.replica.clone())
     }) else {
         return;
     };
     if quiet {
+        return;
+    }
+    // A replica holds no owner state: every hit is an error there.
+    if let Some(totals) = replica {
+        totals.owner_local.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            gate,
+            "a replica reached a process-local gate; its state there is not the tenant's"
+        );
         return;
     }
     let first = WARNED
@@ -256,8 +336,11 @@ pub fn accepted_handoff<R>(
     accepted_owner_local(gate);
     // Quiet: a declared gate must not warn; an undeclared one warns below,
     // when it is recorded as the request's own hit.
+    // It adds its writes to the replica's totals itself; its gate hits are
+    // quiet, and the undeclared ones are recorded on `outer` below.
     let inner = ScopeLog {
         quiet: true,
+        replica: outer.replica.clone(),
         ..ScopeLog::default()
     };
     let out = REQUEST_WRITE.sync_scope(inner.clone(), f);
@@ -626,5 +709,39 @@ mod tests {
         carried.await;
         let warned = WARNED.lock().unwrap().clone();
         assert!(warned.contains("handoff_carried_gate"), "{warned:?}");
+    }
+
+    /// A replica's scopes add up into its totals: each call counted once,
+    /// its writes (a hand-off's included) and its hits, a quiet hand-off's
+    /// declared bookkeeping excepted; the per-call log still records each.
+    #[tokio::test]
+    async fn replica_scopes_add_up_into_the_replica_totals() {
+        let totals = Arc::new(ReplicaScopeTotals::default());
+        let first = ScopeLog::for_replica(totals.clone());
+        scope(first.clone(), async {
+            record_write_opened();
+            record_write_opened();
+            owner_local("replica_gate");
+            record_owner_write("a lease write");
+            accepted_handoff("event_writer", &["replica_bookkeeping"], || {
+                record_write_opened();
+                owner_local("replica_bookkeeping");
+            });
+        })
+        .await;
+        let second = ScopeLog::for_replica(totals.clone());
+        scope(second.clone(), async { record_write_opened() }).await;
+
+        assert_eq!(totals.dispatches(), 2);
+        assert_eq!(totals.writes_opened(), 4);
+        assert_eq!(totals.owner_local(), 1, "declared bookkeeping is not a hit");
+        assert_eq!(totals.owner_writes(), 1);
+        let counts = first.counts();
+        assert_eq!(counts.writes_opened, 3);
+        assert_eq!(counts.owner_local, vec!["replica_gate"]);
+        assert_eq!(second.counts().writes_opened, 1);
+        // Off a replica nothing reaches the totals.
+        scope(ScopeLog::default(), async { record_write_opened() }).await;
+        assert_eq!(totals.writes_opened(), 4);
     }
 }

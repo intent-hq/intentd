@@ -29,11 +29,13 @@ use std::sync::Arc;
 use intent_store::postgres::SecretKeyring;
 use intentd_orchestrator::process::{ceiling_from_env, WORKLOAD_MEMORY_ENV};
 use intentd_orchestrator::secrets::{keyring_from_env, KEY_ENV};
-use intentd_orchestrator::serve::{try_serve_tenant, LeaseTiming, ServedTenant, Serving};
+use intentd_orchestrator::serve::{
+    serve_replica, try_serve_tenant, LeaseTiming, ServedReplica, ServedTenant, Serving,
+};
 use intentd_orchestrator::{
-    claim_wait_from_env, instance_id, is_fatal, request_writes_from_env, tenants_from_env,
-    wait_for_lease, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT, INSTANCE_ENV,
-    POSTGRES_URL_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
+    claim_wait_from_env, instance_id, is_fatal, replica_from_env, request_writes_from_env,
+    tenants_from_env, wait_for_lease, CLAIM_WAIT_ENV, DEFAULT_TENANT, FENCE_OVERRAN_EXIT,
+    INSTANCE_ENV, POSTGRES_URL_ENV, REPLICA_ENV, REQUEST_WRITES_ENV, TENANTS_ENV,
 };
 
 /// Connections the shared pool keeps; each tenant writes through it.
@@ -62,14 +64,19 @@ const CLOSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 /// their fences fire anyway and refuse whatever the drains still write.
 const DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(16);
 
+/// How long stopping the replicas may take together on shutdown, before
+/// the owned tenants stop; past it their writers are left to the exit.
+const REPLICA_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The usual stop grace before SIGKILL (systemd, Kubernetes).
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-// A stop that overruns every budget (drain, close, the self-fence's
+// A stop that overruns every budget (replica stop, drain, close, the self-fence's
 // budgeted steps, mark closed, release) still releases the lease before
 // the stop grace ends, so a standby claims at once instead of waiting a TTL.
 const _: () = assert!(
-    DRAIN_BUDGET.as_millis()
+    REPLICA_STOP_BUDGET.as_millis()
+        + DRAIN_BUDGET.as_millis()
         + CLOSE_BUDGET.as_millis()
         + intent_core::tenant_fence::SELF_FENCE_STEP_BUDGET.as_millis()
             * intent_core::tenant_fence::SELF_FENCE_BUDGETED_STEPS as u128
@@ -176,10 +183,19 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
         .data_dir;
     let instance = instance_id(std::env::var(INSTANCE_ENV).ok().as_deref());
     let claim_wait = claim_wait_from_env(std::env::var(CLAIM_WAIT_ENV).ok().as_deref())?;
-    if request_writes_from_env(std::env::var(REQUEST_WRITES_ENV).ok().as_deref())? {
+    let request_writes =
+        request_writes_from_env(std::env::var(REQUEST_WRITES_ENV).ok().as_deref())?;
+    if request_writes {
         intent_transport::request_role::enable_request_write_scope();
         tracing::info!(
             "{REQUEST_WRITES_ENV} is on: allow-listed client RPCs write through the request role"
+        );
+    }
+    // Read once, before anything connects: a bad value claims nothing.
+    let replica = replica_from_env(std::env::var(REPLICA_ENV).ok().as_deref(), request_writes)?;
+    if replica {
+        tracing::info!(
+            "{REPLICA_ENV} is on: a tenant whose lease another instance holds is served as a replica"
         );
     }
     // Listen before any tenant opens, and race every startup step against
@@ -204,6 +220,9 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // are doing.
     let (stopped_tx, mut stopped) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut served: Vec<ServedTenant> = Vec::new();
+    // The tenants served as replicas, and a channel each one's close fires.
+    let mut replicas: Vec<ServedReplica> = Vec::new();
+    let (closed_tx, mut replica_closed) = tokio::sync::mpsc::unbounded_channel::<String>();
     // A live lease on a tenant (an instance that just crashed, or one still
     // running) is waited out, all tenants together within one claim wait.
     let waiting_until = tokio::time::Instant::now()
@@ -241,14 +260,37 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                             "the tenant did not open in time; its lease lapses after its TTL"
                         ),
                     }
-                    return Ok(stop_all(&mut served, &mut stopped).await);
+                    return Ok(stop_everything(&mut served, &mut replicas, &mut stopped).await);
                 }
             };
             let held = match opened {
-                Ok(Serving::Served(opened)) => break Ok(*opened),
+                Ok(Serving::Served(opened)) => break Ok(Opened::Owner(*opened)),
                 Ok(Serving::Held(held)) => held,
                 Err(error) => break Err(format!("tenant {tenant}: {error}")),
             };
+            if replica {
+                // Serve it beside the holder instead of waiting: nothing is
+                // claimed, so a signal from here on releases nothing of it.
+                tracing::info!(tenant, owner = %held.owner, "the tenant lease is held: serving as a replica");
+                let opening = serve_replica(
+                    pool.clone(),
+                    tenant,
+                    &data_dir,
+                    &instance,
+                    keyring.clone(),
+                    orchestrator_token(),
+                );
+                let opened = tokio::select! {
+                    opened = opening => opened,
+                    () = &mut shutdown => {
+                        tracing::info!(tenant, "stopping every tenant during startup");
+                        return Ok(stop_everything(&mut served, &mut replicas, &mut stopped).await);
+                    }
+                };
+                break opened
+                    .map(Opened::Replica)
+                    .map_err(|error| format!("tenant {tenant}: {error}"));
+            }
             // Only a refused claim waits: nothing of this tenant's was
             // claimed or written, so a signal from here on has nothing of it
             // to stop or release.
@@ -262,7 +304,7 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
                 waited = wait_for_tenant_lease(&pool, tenant, waiting_until) => waited,
                 () = &mut shutdown => {
                     tracing::info!(tenant, "stopped while waiting for the tenant lease");
-                    return Ok(stop_all(&mut served, &mut stopped).await);
+                    return Ok(stop_everything(&mut served, &mut replicas, &mut stopped).await);
                 }
             };
             if !waited {
@@ -270,12 +312,22 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
             }
         };
         match opened {
-            Ok(mut opened) => {
+            Ok(Opened::Owner(mut opened)) => {
                 watch(&mut opened, &stopped_tx);
                 served.push(opened);
             }
+            Ok(Opened::Replica(opened)) => {
+                let closed = opened.closed();
+                let name = opened.tenant().to_owned();
+                let tx = closed_tx.clone();
+                tokio::spawn(async move {
+                    closed.await;
+                    let _ = tx.send(name);
+                });
+                replicas.push(opened);
+            }
             Err(error) => {
-                stop_all(&mut served, &mut stopped).await;
+                stop_everything(&mut served, &mut replicas, &mut stopped).await;
                 return Err(error);
             }
         }
@@ -284,24 +336,30 @@ async fn run(url: String, keyring: Arc<SecretKeyring>) -> Result<ExitCode, Strin
     // The default tenant's clients, once it is served (so a process that
     // does not hold its lease never binds); its fence closes them.
     #[cfg(unix)]
-    let _listeners = match listen_for_default_tenant(&served, &data_dir).await {
+    let _listeners = match listen_for_default_tenant(&served, &replicas, &data_dir).await {
         Ok(listeners) => listeners,
         Err(error) => {
-            stop_all(&mut served, &mut stopped).await;
+            stop_everything(&mut served, &mut replicas, &mut stopped).await;
             return Err(error);
         }
     };
 
     loop {
-        if served.is_empty() {
+        if served.is_empty() && replicas.is_empty() {
             tracing::error!("every tenant stopped");
             return Ok(ExitCode::FAILURE);
         }
         tokio::select! {
             Some(tenant) = stopped.recv() => served.retain(|served| served.tenant() != tenant),
+            Some(tenant) = replica_closed.recv() => {
+                tracing::warn!(tenant, "the tenant is closed: this replica stops serving it");
+                if let Some(at) = replicas.iter().position(|replica| replica.tenant() == tenant) {
+                    replicas.swap_remove(at).shutdown().await;
+                }
+            }
             () = &mut shutdown => {
                 tracing::info!("stopping every tenant");
-                return Ok(stop_all(&mut served, &mut stopped).await);
+                return Ok(stop_everything(&mut served, &mut replicas, &mut stopped).await);
             }
         }
     }
@@ -333,26 +391,78 @@ fn watch(tenant: &mut ServedTenant, stopped: &tokio::sync::mpsc::UnboundedSender
 #[cfg(unix)]
 async fn listen_for_default_tenant(
     served: &[ServedTenant],
+    replicas: &[ServedReplica],
     data_dir: &std::path::Path,
 ) -> Result<Option<intentd_orchestrator::listen::ClientListeners>, String> {
-    let Some(tenant) = served
+    let owner = served
         .iter()
-        .find(|tenant| tenant.tenant() == DEFAULT_TENANT)
-    else {
+        .find(|tenant| tenant.tenant() == DEFAULT_TENANT);
+    let replica = replicas
+        .iter()
+        .find(|tenant| tenant.tenant() == DEFAULT_TENANT);
+    if owner.is_none() && replica.is_none() {
         tracing::info!(
             tenant = DEFAULT_TENANT,
             "the default tenant is not served: no client listener"
         );
         return Ok(None);
-    };
+    }
     let var = |name: &str| std::env::var(name).ok();
     let config = intentd_orchestrator::listen::ListenConfig::from_env(var, data_dir)?;
     let public_hosts = intentd_orchestrator::listen::public_hosts_from_env(var)?;
-    tenant
-        .listen_with_public_hosts(&config, public_hosts)
-        .await
+    let listening = match (owner, replica) {
+        (Some(owner), _) => owner.listen_with_public_hosts(&config, public_hosts).await,
+        (None, Some(replica)) => {
+            replica
+                .listen_with_public_hosts(&config, public_hosts)
+                .await
+        }
+        (None, None) => return Ok(None),
+    };
+    listening
         .map(Some)
         .map_err(|e| format!("tenant {DEFAULT_TENANT}: client listeners: {e}"))
+}
+
+/// What a tenant's start found: this process owns it, or serves it as a
+/// replica beside the lease holder.
+enum Opened {
+    Owner(ServedTenant),
+    Replica(ServedReplica),
+}
+
+/// Stop every replica (each holds no lease, so this only closes its
+/// clients and drains its writers), then every owned tenant
+/// ([`stop_all`]). The exit code.
+async fn stop_everything(
+    served: &mut Vec<ServedTenant>,
+    replicas: &mut Vec<ServedReplica>,
+    stopped: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> ExitCode {
+    let stopping: Vec<_> = replicas
+        .drain(..)
+        .map(|replica| replica.shutdown())
+        .collect();
+    let drained = tokio::time::timeout(REPLICA_STOP_BUDGET, futures_join_all(stopping)).await;
+    if drained.is_err() {
+        tracing::error!(
+            budget_ms = REPLICA_STOP_BUDGET.as_millis(),
+            "stopping the replicas timed out"
+        );
+    }
+    stop_all(served, stopped).await
+}
+
+/// Run every future in `futures` to completion, concurrently.
+async fn futures_join_all<F>(futures: Vec<F>)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    for future in futures {
+        tasks.spawn(future);
+    }
+    while tasks.join_next().await.is_some() {}
 }
 
 /// A tenant's work stopped: exit at once when its fence overran (its work

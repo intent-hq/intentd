@@ -94,6 +94,28 @@ pub trait WorkspaceApi: Send + Sync {
         false
     }
 
+    /// Whether this `WorkspaceApi` serves its tenant as a replica (stage D,
+    /// orchestrator replica mode): another instance holds the tenant lease,
+    /// and this one runs none of the tenant's owner work. Fixed for the
+    /// tenant's lifetime; `false` by default.
+    fn is_replica(&self) -> bool {
+        false
+    }
+
+    /// On a replica, the instance that holds the tenant lease, as the
+    /// replica's lease watcher last read it; `None` once no live lease
+    /// exists, and always `None` off a replica.
+    fn replica_lease_holder(&self) -> Option<String> {
+        None
+    }
+
+    /// On a replica, the request-write scope to dispatch every call in
+    /// (`ScopeLog::for_replica`), whatever the method's label; `None` off a
+    /// replica, where only request-safe calls are scoped.
+    fn replica_scope(&self) -> Option<crate::request_scope::ScopeLog> {
+        None
+    }
+
     /// The running daemon's mode (`daemonMode` in `client.hello`,
     /// `host.status` and `pairing.getInfo`). Fixed for the process lifetime.
     fn daemon_mode(&self) -> crate::settings_file::DaemonMode {

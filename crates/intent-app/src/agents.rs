@@ -121,6 +121,10 @@ pub fn start_agent_manager(
 /// a new one would replace durable entries from an unreconciled, empty
 /// in-memory map.
 pub async fn restore_startup_queues(services: &Services) -> intent_core::Result<usize> {
+    // The lease holder drains the queues; a replica restores none.
+    if services.refuse_owner_start("restore_startup_queues") {
+        return Ok(0);
+    }
     let count = services.rehydrate_agent_queues().await?;
     services.desktop_recover().await?;
     Ok(count)
