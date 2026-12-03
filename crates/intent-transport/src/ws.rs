@@ -1646,15 +1646,20 @@ impl WsInner {
         // Replica mode (stage D): the owner's revocation feed and rotation
         // watch are process-local, so a replica re-checks this connection's
         // credential on a timer too, closing a connection that only listens
-        // (`replica_gate::credential_valid`).
-        let mut replica_recheck =
-            (self.api.is_replica() && credential_binding.is_some()).then(|| {
-                let period = crate::replica_gate::CREDENTIAL_RECHECK;
-                let mut interval =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                interval
-            });
+        // (`replica_gate::credential_valid`). The check runs in its own task,
+        // so this loop's traffic never cancels it half-way; dropping the
+        // guard ends it with the connection.
+        let (mut replica_lost, _replica_watch) =
+            if self.api.is_replica() && credential_binding.is_some() {
+                let (lost, guard) = crate::replica_gate::watch_credential(
+                    self.api.clone(),
+                    credential_binding.clone(),
+                    caller.clone(),
+                );
+                (Some(lost), Some(guard))
+            } else {
+                (None, None)
+            };
         let connection = async {
             loop {
                 // Only revocation has priority; keep ordinary traffic fair so
@@ -1667,12 +1672,13 @@ impl WsInner {
                         biased;
                         () = crate::auth::await_rotation(&mut rotation) => Input::Revoked(Err(())),
                         revoked = recv_revocation(&mut revocations) => Input::Revoked(revoked),
-                        () = replica_credential_lost(
-                            self.api.as_ref(),
-                            &mut replica_recheck,
-                            credential_binding.as_ref(),
-                            caller.as_ref(),
-                        ) => Input::Revoked(Err(())),
+                        () = async {
+                            match replica_lost.as_mut() {
+                                // The watcher ended (lost or gone): fail closed.
+                                Some(lost) => { let _ = lost.await; }
+                                None => std::future::pending().await,
+                            }
+                        } => Input::Revoked(Err(())),
                         () = crate::app_conn::wait_end(app_end) => Input::AppEnded,
                         input = async {
                             tokio::select! {
@@ -1944,25 +1950,6 @@ impl WsInner {
             let _ = sink.close().await;
         }
         self.deregister(id);
-    }
-}
-
-/// Resolves once a replica's periodic re-check finds the connection's
-/// credential no longer valid; never without a re-check timer.
-async fn replica_credential_lost(
-    api: &dyn WorkspaceApi,
-    recheck: &mut Option<tokio::time::Interval>,
-    credential: Option<&intent_core::caller::WireCredential>,
-    caller: Option<&Caller>,
-) {
-    let Some(interval) = recheck else {
-        return std::future::pending().await;
-    };
-    loop {
-        interval.tick().await;
-        if !crate::replica_gate::credential_valid(api, credential, caller).await {
-            return;
-        }
     }
 }
 

@@ -401,6 +401,43 @@ pub(crate) async fn credential_valid(
     }
 }
 
+/// Re-check a connection's credential every [`CREDENTIAL_RECHECK`] in a
+/// task of its own ([`credential_valid`]), so the connection loop's traffic
+/// can never cancel a check half-way (a busy listener would otherwise never
+/// be closed). The receiver resolves once the credential is invalid; the
+/// task ends when the returned guard drops.
+pub(crate) fn watch_credential(
+    api: std::sync::Arc<dyn intent_core::WorkspaceApi>,
+    credential: Option<intent_core::caller::WireCredential>,
+    caller: Option<intent_core::Caller>,
+) -> (tokio::sync::oneshot::Receiver<()>, AbortOnDrop) {
+    let (lost, receiver) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + CREDENTIAL_RECHECK,
+            CREDENTIAL_RECHECK,
+        );
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if !credential_valid(api.as_ref(), credential.as_ref(), caller.as_ref()).await {
+                let _ = lost.send(());
+                return;
+            }
+        }
+    });
+    (receiver, AbortOnDrop(task.abort_handle()))
+}
+
+/// Aborts a task when dropped.
+pub(crate) struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// [`credential_valid`] for the frame being processed (its task-local
 /// credential and caller).
 pub(crate) async fn credential_current(api: &dyn intent_core::WorkspaceApi) -> bool {

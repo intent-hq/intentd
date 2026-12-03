@@ -124,7 +124,9 @@ pub trait WorkspaceApi: Send + Sync {
     /// principal's connections through its in-process revocation feed, which
     /// a replica does not receive, so the transport checks this on a replica
     /// before each frame and on a timer, and closes the connection when it is
-    /// `false` (or the read fails). Only called on a replica.
+    /// `false` (or the read fails). Any host-role change closes the
+    /// connection (the client reconnects with its new role), where the owner
+    /// re-reads the role in place. Only called on a replica.
     fn replica_credential_current(
         &self,
         principal_id: crate::PrincipalId,

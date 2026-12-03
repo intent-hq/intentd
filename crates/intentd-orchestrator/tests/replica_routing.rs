@@ -638,3 +638,58 @@ async fn a_replica_refuses_the_tunnel() {
     assert_eq!(common::refused_status(&refused), Some(403), "{refused:?}");
     served.shutdown().await;
 }
+
+/// A revoked listener is closed even while pushes keep reaching it: another
+/// client of the replica writes notes the listener is subscribed to, so its
+/// connection always has outbound traffic, and the replica's re-check must
+/// still complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_listener_is_closed_while_pushes_keep_coming() {
+    let Some(pool) = pool().await else { return };
+    let run = run_id();
+    let tenant = format!("replica-busy-{run}");
+    let (owner_store, _lease) = claim_as(&pool, &tenant, &format!("orch-a-{run}"), LONG_TTL).await;
+    let ws = seed_workspace(&owner_store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let served = replica(&pool, &tenant, dir.path(), &format!("orch-b-{run}")).await;
+    let listeners = listen(&served, dir.path()).await;
+    let fingerprint = listeners.fingerprint().expect("TLS is on").to_owned();
+    let (principal, token) = seed_credentialed(&pool, &tenant, &owner_store, &ws, false).await;
+    let mut conn = wss(listeners.ws_port(), &fingerprint, Some(&token))
+        .await
+        .expect("connects to the replica");
+    result(
+        &ws_rpc(
+            &mut conn,
+            1,
+            "events.subscribe",
+            json!({ "eventTypes": ["note:*"], "workspaceId": ws }),
+        )
+        .await,
+    );
+    // Another client keeps writing notes on the replica.
+    let socket = listeners.socket_path().to_owned();
+    let writer = tokio::spawn({
+        let ws = ws.clone();
+        async move {
+            let mut uds = Uds::connect(&socket).await;
+            for id in 1.. {
+                let reply = uds
+                    .rpc(
+                        id,
+                        "note.create",
+                        json!({ "workspaceId": ws, "title": format!("busy {id}"), "content": "c" }),
+                    )
+                    .await;
+                result(&reply);
+            }
+        }
+    });
+    owner_store
+        .revoke_all_principal_credentials(&principal)
+        .await
+        .unwrap();
+    ws_ends(&mut conn).await;
+    writer.abort();
+    served.shutdown().await;
+}
