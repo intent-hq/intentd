@@ -1241,15 +1241,22 @@ your task immediately.
 
 ### Start a workspace from another one
 
-To continue from an existing workspace, right-click it in **Home → Workspaces** or
+A follow-up workspace an agent proposes, once you create it, records the proposing
+workspace as its **parent**. The link is set when the workspace is created and cannot be
+changed later.
+
+Browsing these links is a Labs feature: turn on **Related workspaces** in
+Settings → Advanced → Labs to get **New workspace from this…**, the sidebar **Related**
+section and the Home **Lineage** view. Turning it off keeps the parent links. Older
+versions may show these without Labs.
+
+With it on, to continue from an existing workspace, right-click it in **Home → Workspaces** or
 open the workspace's **…** menu and choose **New workspace from this…**. The New
 Workspace form opens with a chip naming that workspace and its repository selected,
 starting from the repository's default branch rather than the original's branch, since
 most follow-up work does not build on it; you can change either. The new workspace records the
 original as its **parent**. Remove the chip with its **×** to create an unrelated
-workspace instead. A follow-up workspace an agent proposes, once you create it, also
-records the proposing workspace as its parent. The link is set when the workspace is
-created and cannot be changed later. Older versions may not offer it.
+workspace instead.
 
 A workspace with a parent or children shows a **Related** section in its sidebar:
 the parent, then all of its children oldest first as a tree: the current workspace, with
@@ -1281,7 +1288,7 @@ A message from an agent in another workspace shows that agent and its workspace 
 the message. When you can open that workspace, click the agent to open its conversation,
 or the workspace to open it.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte; packages/cloudlands-fe/src/features/home/HomeWorkspaceLineage.svelte. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/workspace_lineage.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/cross_workspace.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/workspace.rs; packages/cloudlands-fe/src/features/home/home-workspace-menu.ts; packages/cloudlands-fe/src/lib/components/workspace/CompactWorkspaceInitializer.svelte; packages/cloudlands-fe/src/features/home/HomeWorkspaceLineage.svelte; packages/cloudlands-fe/src/lib/components/settings/LabsSettings.svelte. -->
 
 When a new workspace uses a remote-tracking base branch from a local repository,
 Intent fetches that branch before creating the checkout; progress shows
@@ -2440,12 +2447,12 @@ tab to open its default
 content: **Agents** opens the main agent, **Context** the Spec, **Changes** the
 changes list, and **Files** a root README (otherwise the first root file, then a
 file inside a folder). **Browsers** opens the first browser in its list; **Shells**
-opens the first terminal, creating one when none exists. Like **Related**, these two
-show only when they have something to list: **Browsers** while the workspace has a
-browser tab or a running script serves a page, **Shells** while it has a terminal or a
-script, or its scripts are still loading or failed to load. Open a new browser or
-terminal from the **File** menu, the command palette, or a panel's new-tab menu. A grey dot on **Shells** means open terminals or a
-running script. Older versions may differ. A click in the collapsed
+opens the first terminal, creating one when none exists. **Browsers** and **Shells**
+always show for the workspace owner, even with nothing to list; **People** and **Related**
+show only when they have something to list. Open a new browser or
+terminal from the **File** menu, the command palette, or a panel's new-tab menu. A grey dot
+on **Browsers** means open browser tabs; on **Shells**, open terminals or a running script.
+Older versions may differ. A click in the collapsed
 rail opens the section's default content immediately. With one pane selected,
 arrow keys select a section without opening main content. With multiple panes
 selected, arrow keys move focus without changing the selection. The focus ring
