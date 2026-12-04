@@ -980,7 +980,12 @@ pub struct Services {
     /// re-run watch delivery so the skipped watch still gets its completion
     /// wake. Cleared by any non-interim completion delivery. In-memory only,
     /// like the other live delivery state.
-    interim_skipped_idles: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
+    ///
+    /// The value is the skipped idle's turn fields (its reply summary and
+    /// the other fields only a turn end knows), which the queue-retraction
+    /// rebuild stamps back. A re-mark without a live idle keeps them.
+    interim_skipped_idles:
+        ProcessLocal<Arc<Mutex<HashMap<AgentId, agent_session::IdleTurnFields>>>>,
     /// Subset of [`Self::interim_skipped_idles`] whose marker was recorded by
     /// a REGISTRATION-TIME hook/PR-monitor deferral (monorepo#2532 Gap B):
     /// the new watcher armed AFTER the child's persisted completion report,
@@ -2203,7 +2208,7 @@ impl Services {
             ),
             interim_skipped_idles: ProcessLocal::new(
                 "interim_skipped_idles",
-                Arc::new(Mutex::new(HashSet::new())),
+                Arc::new(Mutex::new(HashMap::new())),
             ),
             advisory_wake_periods: ProcessLocal::new(
                 "advisory_wake_periods",
@@ -9498,7 +9503,8 @@ impl Services {
         self.interim_skipped_idles
             .lock()
             .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+            .entry(child_id.clone())
+            .or_default();
         // A live-path marker supersedes any stale-report provenance: the
         // child either ran a new turn (its session report is current again)
         // or the marker's origin is the live queue/busy/hook classification,
@@ -9527,7 +9533,8 @@ impl Services {
         self.interim_skipped_idles
             .lock()
             .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+            .entry(child_id.clone())
+            .or_default();
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9544,7 +9551,8 @@ impl Services {
         self.interim_skipped_idles
             .lock()
             .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+            .entry(child_id.clone())
+            .or_default();
     }
 
     /// [`Self::mark_interim_skipped_idle`] variant for a LIVE monitoring
@@ -9558,7 +9566,8 @@ impl Services {
         self.interim_skipped_idles
             .lock()
             .expect("interim skipped idle registry poisoned")
-            .insert(child_id.clone());
+            .entry(child_id.clone())
+            .or_default();
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9574,7 +9583,7 @@ impl Services {
         self.interim_skipped_idles
             .lock()
             .expect("interim skipped idle registry poisoned")
-            .contains(child_id)
+            .contains_key(child_id)
     }
 
     /// Whether the recorded interim-skip marker for `child_id` carries
@@ -9596,12 +9605,29 @@ impl Services {
             .contains(child_id)
     }
 
+    /// Store the turn fields of the live idle just classified interim on
+    /// `child_id`'s marker, so the rebuild carries them. No-op without a
+    /// marker.
+    fn record_interim_skip_turn(&self, child_id: &AgentId, turn: agent_session::IdleTurnFields) {
+        if let Some(stored) = self
+            .interim_skipped_idles
+            .lock()
+            .expect("interim skipped idle registry poisoned")
+            .get_mut(child_id)
+        {
+            *stored = turn;
+        }
+    }
+
     /// Take (check-and-clear) the interim-skip marker for `child_id`,
-    /// returning whether it was set. Clearing on read makes the retraction
-    /// redelivery at-most-once per skipped idle. The stale-report and
-    /// advisory-pending provenances travel with the marker (cleared on any
-    /// take).
-    fn take_interim_skipped_idle(&self, child_id: &AgentId) -> bool {
+    /// returning the skipped idle's turn fields when it was set. Clearing on
+    /// read makes the retraction redelivery at-most-once per skipped idle.
+    /// The stale-report and advisory-pending provenances travel with the
+    /// marker (cleared on any take).
+    fn take_interim_skipped_idle(
+        &self,
+        child_id: &AgentId,
+    ) -> Option<agent_session::IdleTurnFields> {
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9968,9 +9994,9 @@ impl Services {
         let had_stale_report = self.has_stale_report_interim_skip(child_id);
         // Consume the marker only after the guards pass; losing this take to
         // a concurrent mutation path means that path owns the redelivery.
-        if !self.take_interim_skipped_idle(child_id) {
+        let Some(turn) = self.take_interim_skipped_idle(child_id) else {
             return;
-        }
+        };
         let session = match self.store.get_agent_session_summary(child_id).await {
             Ok(session) => session,
             Err(e) => {
@@ -9991,53 +10017,37 @@ impl Services {
                 } else {
                     self.mark_interim_skipped_idle(child_id);
                 }
+                self.record_interim_skip_turn(child_id, turn);
                 return;
             }
         };
-        let mut data = serde_json::json!({
-            "agentId": child_id.0,
-            "reason": "queue_retraction",
-            "status": "idle",
-            "agentName": session.name,
-            "isBackground": session.is_background,
-        });
-        if session.notifications_muted {
-            data["notificationsMuted"] = serde_json::Value::Bool(true);
-        }
         // monorepo#2532 Gap B (PR #1250 review): a stale-provenance marker
         // means the persisted report predates every remaining watcher (they
         // armed AFTER the report) and no child turn ran since — dropping the
-        // report keys keeps the settlement wake's freshness independent of
-        // WHICH terminal transition settled it (a dispatch/expiry wake runs
-        // an owner turn that clears the report; an external cancel does not).
-        if !had_stale_report {
-            if let Some(report) = session.completion_report.clone() {
-                data["completionReport"] = serde_json::Value::String(report.clone());
-                data["report"] = serde_json::Value::String(report);
-            }
-        }
-        // Idle-visibility: the synthesized idle carries the same
-        // `waitingOnHooks` stamp as a real `agent:idle` emit — empty
-        // (omitted) here unless the monorepo#1945 report bypass passed the
-        // active-hooks guard above (or a hook was scheduled in the window),
-        // matching the live emit sites' shape.
-        self.ports
-            .runtime()
-            .annotate_waiting_on_hooks(self, child_id, &mut data)
-            .await;
-        // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
-        // shape-parity stamp — empty (omitted) here unless the report bypass
-        // passed the active-pr-monitors guard above.
-        self.annotate_waiting_on_pr_monitors(child_id, &mut data)
-            .await;
-        // Archived-workspace suppression hint: same `workspaceArchived`
-        // stamp as the live idle emit sites (omitted when the workspace is
-        // not archived).
-        self.annotate_workspace_archived(&session.workspace_id, &mut data)
-            .await;
-        // Background jobs still unwatched after their reminder: same stamp
-        // as the live turn-end idle, so the parent's wake flags the stall.
-        self.annotate_unwatched_background_jobs(child_id, &mut data)
+        // report keys (and the old turn's fields) keeps the settlement
+        // wake's freshness independent of WHICH terminal transition settled
+        // it (a dispatch/expiry wake runs an owner turn that clears the
+        // report; an external cancel does not).
+        let turn = if had_stale_report {
+            agent_session::IdleTurnFields::default()
+        } else {
+            turn
+        };
+        // This path cannot inject a reminder turn, so every unwatched
+        // background job is stamped, reminded or not.
+        let unwatched_jobs = self.unwatched_background_jobs(child_id).await;
+        let data = self
+            .idle_payload(
+                child_id,
+                &session.workspace_id,
+                agent_session::IdlePayloadInput {
+                    reason: "queue_retraction",
+                    turn: &turn,
+                    session: Some(&session),
+                    include_report: !had_stale_report,
+                    unwatched_jobs: unwatched_jobs.as_ref().map(|(_, jobs)| jobs.as_slice()),
+                },
+            )
             .await;
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
@@ -10725,6 +10735,11 @@ impl Services {
                 self.mark_interim_skipped_idle_advisory_pending(child_id);
             } else {
                 self.mark_interim_skipped_idle(child_id);
+            }
+            if event.event_type == AGENT_IDLE {
+                if let Some(turn) = agent_session::IdleTurnFields::from_idle_payload(&event.data) {
+                    self.record_interim_skip_turn(child_id, turn);
+                }
             }
         }
         // The dedup clear is completion-scoped: an interim idle is not a

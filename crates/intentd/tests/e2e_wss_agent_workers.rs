@@ -1511,7 +1511,13 @@ async fn delegated_child_with_unwatched_background_job_is_reminded_over_wss() {
         .filter(|text| text.contains("[WORKSPACE EVENTS]") && text.contains(&child_id))
         .collect();
     assert_eq!(wakes.len(), 1, "one completion wake: {wakes:?}");
-    for needle in ["npm test", "may be stalled"] {
+    // The wake can come from the queue-retraction rebuild of the reminder
+    // turn's idle, which must still carry that turn's reply summary.
+    for needle in [
+        "npm test",
+        "may be stalled",
+        "Summary: I will be notified when it finishes.",
+    ] {
         assert!(wakes[0].contains(needle), "{needle}: {}", wakes[0]);
     }
 }
