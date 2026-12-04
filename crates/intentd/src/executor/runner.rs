@@ -2022,7 +2022,7 @@ impl Runner {
         }
         let inner = self.inner.clone();
         let agent = agent.clone();
-        tokio::spawn(async move {
+        drop(intent_core::spawn_daemon(async move {
             inner
                 .checkouts
                 .warm_build(
@@ -2034,7 +2034,7 @@ impl Runner {
                 )
                 .await;
             lock(&inner.warm_builds).remove(&agent.repo_key);
-        });
+        }));
     }
 
     /// The GitHub repositories `agent`'s new checkout may be seeded from:
