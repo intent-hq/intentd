@@ -431,7 +431,7 @@ Plugins follow the [Agent Plugins](https://agent-plugins.org/specification) form
 <!-- Sources: packages/intentd/crates/intent-voice/src/whisper/{models,store,engine}.rs; packages/intentd/crates/intent-services/src/voice_ops.rs; packages/cloudlands-fe/src/lib/components/settings/VoiceSettings.svelte; packages/cloudlands-fe/src/features/voice/voice-settings-service.ts. -->
 
 **Settings → Inputs → Voice Dictation** (`/settings?tab=input#voice`) offers
-**Local Whisper** next to the ElevenLabs and OpenAI providers. It transcribes on the
+**Local Whisper** next to the ElevenLabs, OpenAI, and fal.ai providers. It transcribes on the
 computer running Intent's background service, with no API key, and the audio never
 leaves that computer. Pick a model and select **Download** first: **Base** (148 MB)
 is the default; **Tiny** is fastest, **Small** and **Large v3 Turbo** (574 MB) are

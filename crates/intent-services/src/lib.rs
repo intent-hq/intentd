@@ -37928,7 +37928,9 @@ impl WorkspaceApi for Services {
             let model_path = match provider {
                 intent_voice::VoiceProvider::OpenAi => Some("voice.openai.model"),
                 intent_voice::VoiceProvider::Fal => Some("voice.fal.model"),
-                intent_voice::VoiceProvider::ElevenLabs | intent_voice::VoiceProvider::Whisper => None,
+                intent_voice::VoiceProvider::ElevenLabs | intent_voice::VoiceProvider::Whisper => {
+                    None
+                }
             };
             let model = match model_path {
                 Some(path) => self
@@ -37973,8 +37975,7 @@ impl WorkspaceApi for Services {
                 let whisper_model = self.voice_whisper_model().await;
                 voice_ops::whisper_engine(&self.whisper_models, &whisper_model)?
             } else {
-                voice_ops::resolve_engine(injected, provider, model, &self.secret_source())
-                    .await?
+                voice_ops::resolve_engine(injected, provider, model, &self.secret_source()).await?
             };
             let request =
                 voice_ops::build_engine_request(&parsed, &vocabulary, &workspace_terms, language);

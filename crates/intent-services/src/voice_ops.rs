@@ -192,7 +192,9 @@ pub(crate) fn parse_request(params: &serde_json::Value) -> Result<ParsedRequest>
     let provider_override = match params.get("provider").and_then(|v| v.as_str()) {
         None => None,
         Some(s) => Some(VoiceProvider::parse(s).ok_or_else(|| {
-            Error::InvalidParams("provider must be one of: elevenlabs, openai, fal, whisper".to_string())
+            Error::InvalidParams(
+                "provider must be one of: elevenlabs, openai, fal, whisper".to_string(),
+            )
         })?),
     };
 
