@@ -290,7 +290,9 @@ struct LocalSlot {
 
 /// `SQLite`'s leases: in this process, keyed by (`scope`, `key`). Shared by
 /// every clone of the store. A released key keeps its slot, so its token
-/// keeps increasing.
+/// keeps increasing. Every method reads the clock only once it holds the
+/// map's lock, so its expiry decisions follow the order the lock gives
+/// (a call that waited on the lock judges expiry by the time it got it).
 #[derive(Clone, Default)]
 pub(crate) struct LocalLeases(Arc<Mutex<HashMap<(String, String), LocalSlot>>>);
 
@@ -317,8 +319,8 @@ impl LocalLeases {
     /// starting with `prefix`: counted under the map's lock, so no other
     /// acquire runs between the count and the acquire.
     pub(crate) fn acquire_capped(&self, lease: &Lease, prefix: &str, cap: u32) -> Option<u64> {
-        let now = Instant::now();
         let mut leases = self.lock();
+        let now = Instant::now();
         let live = leases
             .iter()
             .filter(|((scope, _), slot)| {
@@ -348,8 +350,8 @@ impl LocalLeases {
     }
 
     fn renew(&self, lease: &Lease, ttl: Duration) -> bool {
-        let now = Instant::now();
         let mut leases = self.lock();
+        let now = Instant::now();
         match leases.get_mut(&Self::slot(lease)) {
             // A lapsed job lease left the tenant job cap's count
             // (`acquire_capped`): reviving it could put the tenant over.
@@ -363,8 +365,8 @@ impl LocalLeases {
     }
 
     fn release(&self, lease: &Lease) {
-        let now = Instant::now();
         let mut leases = self.lock();
+        let now = Instant::now();
         if let Some(slot) = leases.get_mut(&Self::slot(lease)) {
             if Self::names(slot, lease) {
                 slot.lease_id = None;
@@ -384,8 +386,9 @@ impl LocalLeases {
     }
 
     fn is_held(&self, lease: &Lease) -> bool {
+        let leases = self.lock();
         let now = Instant::now();
-        self.lock()
+        leases
             .get(&Self::slot(lease))
             .is_some_and(|slot| Self::names(slot, lease) && slot.deadline > now)
     }
@@ -600,6 +603,48 @@ mod tests {
             .write_guarded_by_lease_for_tests(&won[0])
             .await
             .unwrap();
+    }
+
+    /// A job lease renewal that waits on the lease map's lock must judge
+    /// expiry by the time it holds the lock: the lease may lapse, and its
+    /// cap slot go to another job, while it waits.
+    #[test]
+    fn a_job_renewal_waiting_on_the_lock_does_not_revive_a_lapsed_lease() {
+        let ttl = Duration::from_millis(200);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let leases = LocalLeases::default();
+        let fresh = Lease::new("job.test.a", "", ttl, Instant::now());
+        let token = leases
+            .acquire_capped(&fresh, crate::JOB_LEASE_SCOPE_PREFIX, 1)
+            .unwrap();
+        let late = fresh.acquired(token);
+        let held = leases.lock();
+        let renewer = {
+            let leases = leases.clone();
+            let late = late.identity();
+            std::thread::spawn(move || leases.renew(&late, Duration::from_secs(60)))
+        };
+        // timing-guard: the renewer must be parked on the lock (clock already read) and the TTL must lapse; neither has an event
+        std::thread::sleep(ttl * 2);
+        let mut held = held;
+        let other = Lease::new("job.test.b", "", Duration::from_secs(60), Instant::now());
+        let live = held
+            .iter()
+            .filter(|((scope, _), slot)| {
+                is_job_scope(scope) && slot.lease_id.is_some() && slot.deadline > Instant::now()
+            })
+            .count();
+        assert_eq!(live, 0, "the lapsed lease left the cap's count");
+        assert!(LocalLeases::acquire_in(&mut held, &other).is_some());
+        drop(held);
+        assert!(
+            !renewer.join().unwrap(),
+            "the lapsed job lease stays lapsed, or the tenant holds two at cap 1"
+        );
     }
 
     #[tokio::test]
