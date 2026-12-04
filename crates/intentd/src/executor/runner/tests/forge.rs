@@ -111,8 +111,8 @@ async fn an_unknown_host_or_unusable_token_is_refused_and_changes_nothing() {
 const GITLAB_CANARY: &str = "glpat-forgeRunnerCanary2Vb7";
 
 /// A GitLab root's token (nodeProtocol 24) is held beside the GitHub one:
-/// every agent gets it as `GITLAB_TOKEN` (with `GITLAB_HOST` for a
-/// self-managed root), masked in its journal; a token for another root
+/// every agent gets it as `GITLAB_TOKEN` with `GITLAB_HOST` naming the
+/// instance, masked in its journal; a token for another root
 /// replaces it, `null` drops it, and an older link or a new head session
 /// drops it too.
 #[tokio::test]
@@ -134,7 +134,8 @@ async fn a_gitlab_token_is_held_beside_github_and_reaches_every_agent() {
     assert_eq!(env["GITLAB_HOST"], "https://gitlab.acme.test:8443/gitlab");
     assert!(!journal.contains(GITLAB_CANARY), "{journal}");
 
-    // The credential socket answers per host.
+    // The credential socket answers for the exact root only: the same
+    // authority under another installation path gets nothing.
     let forge_store = h.runner.forge_token();
     let token = |host: &str| {
         forge_store
@@ -142,9 +143,11 @@ async fn a_gitlab_token_is_held_beside_github_and_reaches_every_agent() {
             .map(|(user, t)| (user, t.to_string()))
     };
     assert_eq!(
-        token("gitlab.acme.test:8443"),
+        token("gitlab.acme.test:8443/gitlab"),
         Some(("oauth2", GITLAB_CANARY.to_owned()))
     );
+    assert_eq!(token("gitlab.acme.test:8443"), None);
+    assert_eq!(token("gitlab.acme.test:8443/other"), None);
     assert_eq!(token("gitlab.acme.test"), None);
     assert_eq!(token("gitlab.com"), None);
     assert_eq!(
@@ -152,13 +155,24 @@ async fn a_gitlab_token_is_held_beside_github_and_reaches_every_agent() {
         Some(("x-access-token", FORGE_CANARY.to_owned()))
     );
 
-    // gitlab.com needs no GITLAB_HOST; the new root replaces the old one.
+    // A root on the same authority replaces the old one, and the old root
+    // gets nothing from then on.
+    h.runner
+        .forge_frame(forge("gitlab.acme.test:8443/other", Some("glpat-other")));
+    assert_eq!(token("gitlab.acme.test:8443/gitlab"), None);
+    assert_eq!(
+        token("gitlab.acme.test:8443/other"),
+        Some(("oauth2", "glpat-other".to_owned()))
+    );
+
+    // gitlab.com gets its GITLAB_HOST too, so an inherited one never
+    // points glab at another instance.
     h.runner
         .forge_frame(forge("gitlab.com", Some("glpat-second")));
-    assert_eq!(token("gitlab.acme.test:8443"), None);
+    assert_eq!(token("gitlab.acme.test:8443/other"), None);
     let (env, _) = run_one(&h, "a2", "hello").await;
     assert_eq!(env["GITLAB_TOKEN"], "glpat-second");
-    assert!(env.get("GITLAB_HOST").is_none(), "{env:?}");
+    assert_eq!(env["GITLAB_HOST"], "https://gitlab.com");
 
     // `null` for any GitLab root drops it; GitHub's stays.
     h.runner.forge_frame(forge("gitlab.example.invalid", None));

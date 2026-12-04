@@ -95,11 +95,12 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // of an agent's checkout files, 17 sub-agent fetch through the backend,
     // 18 an orchestrator's quick actions on the machine, 19 workspace
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
-    // setup retry, 23 `forge` in a home; a protocol-7 peer still binds and
-    // runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 23 });
+    // setup retry, 23 `forge` in a home, 24 the GitLab token and forge; a
+    // protocol-7 peer still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 24 });
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
+    assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
     assert_eq!(ONE_SHOT_PROTOCOL, 18);
     assert_eq!(SCRIPT_PROTOCOL, 8);
     assert_eq!(FINAL_STOP_PROTOCOL, 9);
@@ -2539,6 +2540,9 @@ fn gitlab_roots_are_bare_lowercase_hosts_with_an_optional_port_and_path() {
         "gitlab.com/./x",
         "gitlab.com:",
         "gitlab.com:abc",
+        "gitlab.com:0",
+        "gitlab.com:65536",
+        "github.com:443",
         "gitlab.com?x",
         "gitlab.com#x",
         "gitlab.com/%2e",
@@ -2608,6 +2612,43 @@ fn gitlab_origins_normalize_under_their_root_and_the_rest_are_refused() {
         ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main")
             .map(|forge| forge.remote_url),
         Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    // SSH paths never hold the installation path: a group named like it
+    // keeps its segment, and a lookalike prefix is not stripped.
+    for (origin, url) in [
+        (
+            "ssh://git@gitlab.acme.test/gitlab/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlab/app.git",
+        ),
+        (
+            "ssh://git@gitlab.acme.test:2222/gitlabx/team/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlabx/team/app.git",
+        ),
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main").map(|forge| forge.remote_url),
+            Some(url.into()),
+            "{origin}"
+        );
+    }
+    // HTTPS: userinfo dropped and the host compared case-insensitively;
+    // a lookalike installation prefix is refused.
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://ci:tok@GitLab.Acme.Test:8443/gitlab/team/app",
+            root,
+            "main"
+        )
+        .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://gitlab.acme.test:8443/gitlabx/team/app.git",
+            root,
+            "main"
+        ),
+        None
     );
     let forge = ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main").unwrap();
     assert_eq!(

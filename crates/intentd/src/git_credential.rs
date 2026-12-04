@@ -162,15 +162,17 @@ const MAX_NODE_REPLY: u64 = 16 * 1024 + 2;
 /// `intentd git-credential --node` (nodeProtocol 15), for a top-level remote
 /// agent's git: answers `get` for HTTPS github.com with the backend's live
 /// token from the machine's intentd at `socket`; `$GH_TOKEN` only when that
-/// intentd cannot be reached. For any other HTTPS host (git configures it
-/// only for the agent's GitLab instance, nodeProtocol 24) it answers with
-/// the machine's GitLab token for that host as user `oauth2`, else
-/// `$GITLAB_TOKEN`. Silent when the machine holds no token and on
-/// everything else, like [`run`]. The token is never logged.
-pub async fn run_node(operation: &str, socket: &Path) {
+/// intentd cannot be reached. With `gitlab_root` (nodeProtocol 24: the
+/// GitLab instance root the helper was configured for) it answers `get`
+/// for that root's host with the machine's GitLab token as user `oauth2`,
+/// only while the machine holds it for exactly that root, else
+/// `$GITLAB_TOKEN` when the machine cannot be reached. Silent when the
+/// machine holds no token and on everything else, like [`run`]. The token
+/// is never logged.
+pub async fn run_node(operation: &str, socket: &Path, gitlab_root: Option<&str>) {
     let attrs = parse_attributes(std::io::stdin().lock());
     let Some((username, token)) =
-        node_credential(operation, &attrs, socket, DAEMON_RPC_TIMEOUT).await
+        node_credential(operation, &attrs, socket, gitlab_root, DAEMON_RPC_TIMEOUT).await
     else {
         return;
     };
@@ -183,13 +185,15 @@ pub async fn run_node(operation: &str, socket: &Path) {
 const GITLAB_USERNAME: &str = "oauth2";
 
 /// The username and token for a `get`: for github.com the machine's live
-/// GitHub token, else `$GH_TOKEN`; for another host the machine's live
-/// GitLab token for it, else `$GITLAB_TOKEN` when `$GITLAB_HOST` (or
-/// gitlab.com without it) names that host.
-async fn node_credential(
+/// GitHub token, else `$GH_TOKEN`; for the host of `gitlab_root` the
+/// machine's live GitLab token for exactly that root, else `$GITLAB_TOKEN`
+/// when `$GITLAB_HOST` is that root. The machine's answer wins, also when
+/// it holds none or holds another root's.
+pub(crate) async fn node_credential(
     operation: &str,
     attrs: &BTreeMap<String, String>,
     socket: &Path,
+    gitlab_root: Option<&str>,
     wait: Duration,
 ) -> Option<(&'static str, zeroize::Zeroizing<String>)> {
     let https = operation == "get"
@@ -206,6 +210,18 @@ async fn node_credential(
         return None;
     }
     let github = host.eq_ignore_ascii_case("github.com");
+    // The lookup names what the helper was configured for: github.com, or
+    // the full GitLab root whose host git asks about.
+    let request = if github {
+        "github.com".to_owned()
+    } else {
+        let root = gitlab_root
+            .filter(|root| intent_core::node_link::gitlab_root_valid(root))
+            .filter(|root| {
+                intent_core::node_link::gitlab_root_authority(root).eq_ignore_ascii_case(host)
+            })?;
+        root.to_owned()
+    };
     let username = if github {
         intent_git::auth::TOKEN_USERNAME
     } else {
@@ -216,23 +232,20 @@ async fn node_credential(
     }
     // The machine's answer wins, also "none" (revoked, gate off, dropped);
     // the spawn-time variable covers only a machine that cannot be reached.
-    let token = match tokio::time::timeout(wait, machine_token(socket, host)).await {
+    let token = match tokio::time::timeout(wait, machine_token(socket, &request)).await {
         Ok(Some(answer)) => answer,
         Ok(None) | Err(_) if github => std::env::var("GH_TOKEN").ok().map(zeroize::Zeroizing::new),
-        Ok(None) | Err(_) => spawned_gitlab_token(host),
+        Ok(None) | Err(_) => spawned_gitlab_token(&request),
     };
     token
         .filter(|token| usable(token))
         .map(|token| (username, token))
 }
 
-/// `$GITLAB_TOKEN` when the agent's GitLab instance (`$GITLAB_HOST`, else
-/// gitlab.com) is on `host`.
-fn spawned_gitlab_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
-    let instance = std::env::var("GITLAB_HOST").unwrap_or_else(|_| "gitlab.com".to_owned());
-    let instance = instance.strip_prefix("https://").unwrap_or(&instance);
-    let authority = instance.split('/').next().unwrap_or_default();
-    if !authority.eq_ignore_ascii_case(host) {
+/// `$GITLAB_TOKEN` when the agent was spawned for GitLab instance `root`
+/// (`$GITLAB_HOST` is `https://<root>`).
+fn spawned_gitlab_token(root: &str) -> Option<zeroize::Zeroizing<String>> {
+    if std::env::var("GITLAB_HOST").ok().as_deref() != Some(&format!("https://{root}")) {
         return None;
     }
     std::env::var("GITLAB_TOKEN")
@@ -247,20 +260,21 @@ type MachineAnswer = Option<Option<zeroize::Zeroizing<String>>>;
 /// Ask the machine's intentd for the held token.
 #[cfg(not(unix))]
 #[expect(clippy::unused_async, reason = "matches the unix signature")]
-async fn machine_token(_socket: &Path, _host: &str) -> MachineAnswer {
+async fn machine_token(_socket: &Path, _request: &str) -> MachineAnswer {
     None
 }
 
-/// Ask the machine's intentd for the token it holds for `host`.
+/// Ask the machine's intentd for the token it holds for `request`
+/// (`github.com` or a GitLab root).
 #[cfg(unix)]
-async fn machine_token(socket: &Path, host: &str) -> MachineAnswer {
+async fn machine_token(socket: &Path, request: &str) -> MachineAnswer {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut stream = tokio::net::UnixStream::connect(socket).await.ok()?;
     let request = format!(
         "{} {}\n",
         intent_transport::node_link::CREDENTIAL_REQUEST,
-        host.to_ascii_lowercase()
+        request
     );
     stream.write_all(request.as_bytes()).await.ok()?;
     let mut reply = zeroize::Zeroizing::new(Vec::new());

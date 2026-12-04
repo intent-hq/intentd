@@ -1028,7 +1028,8 @@ GitHub can't be reached, the backend sends everything and the output says so. A 
 workspace on the backend's connected GitLab instance works the same way (**Fetched from
 GitLab in Ns**). Remote agents also get the backend's GitLab token as `GITLAB_TOKEN`, so
 `glab` works there, and a top-level agent can `git push` the workspace branch and open a
-merge request with `glab mr create`. There is no switch in the app for this; the
+merge request with `glab mr create` (older `glab` versions may not handle a GitLab
+instance installed under a path, like `https://host/gitlab`). There is no switch in the app for this; the
 backend's settings file key `sourceControl.gitlab.shareTokenWithRemoteMachines = false`
 turns it off. Older versions may differ.
 <!-- Sources: packages/intentd/crates/intentd/src/executor/checkout.rs; packages/intentd/crates/intent-git/src/node_git/forge.rs; packages/intentd/crates/intentd/src/executor/forge.rs; packages/intentd/crates/intent-svc-remote/src/forge_token.rs. -->

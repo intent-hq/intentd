@@ -156,7 +156,7 @@ async fn a_remote_agent_of_a_gitlab_workspace_gets_the_token_seeds_and_pushes() 
     let seeded = output.find("Fetched from GitLab in").expect(&output);
     assert!(seeding < seeded, "{output}");
 
-    // GITLAB_TOKEN is the backend's; gitlab.com needs no GITLAB_HOST, and
+    // GITLAB_TOKEN is the backend's, GITLAB_HOST names its instance, and
     // there is no GitHub token to hand out.
     let env = sh_ok(
         &mut rpc_ws,
@@ -168,7 +168,10 @@ async fn a_remote_agent_of_a_gitlab_workspace_gets_the_token_seeds_and_pushes() 
     .await;
     assert_eq!(
         env.lines().collect::<Vec<_>>(),
-        [sha_hex(GITLAB_TOKEN).as_str(), "host=unset gh=unset"],
+        [
+            sha_hex(GITLAB_TOKEN).as_str(),
+            "host=https://gitlab.com gh=unset"
+        ],
         "{env}"
     );
 

@@ -1969,13 +1969,14 @@ pub fn gitlab_root_valid(root: &str) -> bool {
         None => (authority, None),
     };
     let host_ok = !host.is_empty()
+        && host != FORGE_HOST_GITHUB
         && !host.starts_with(['.', '-'])
         && !host.ends_with(['.', '-'])
         && host
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
     let port_ok = port.is_none_or(|port| {
-        !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
     });
     host_ok && port_ok && parts.all(|part| !part.is_empty() && part != "." && part != "..")
 }
@@ -2009,8 +2010,11 @@ fn gitlab_project<'a>(url: &'a str, root: &str) -> Option<&'a str> {
 
 /// `origin` (an HTTPS, SSH or scp-style git URL) normalized to
 /// `https://<root>/<project path>.git` when it names a project under the
-/// GitLab instance `root`; `None` otherwise. An SSH form matches on the
-/// host alone (SSH has no installation path or HTTPS port).
+/// GitLab instance `root`; `None` otherwise. An HTTPS origin must be under
+/// the root (its host compared case-insensitively, any userinfo dropped);
+/// an SSH or scp-style origin matches on the host alone, and its path is
+/// the project path as is (GitLab SSH paths never hold the installation
+/// path).
 #[must_use]
 pub fn gitlab_remote_url(origin: &str, root: &str) -> Option<String> {
     if !gitlab_root_valid(root) {
@@ -2018,21 +2022,31 @@ pub fn gitlab_remote_url(origin: &str, root: &str) -> Option<String> {
     }
     let authority = gitlab_root_authority(root);
     let host = authority.split(':').next().unwrap_or_default();
-    let install = root.strip_prefix(authority).unwrap_or_default();
     let origin = origin.trim();
     let path = if let Some(rest) = origin.strip_prefix("https://") {
-        let rest = rest.strip_prefix(root)?.strip_prefix('/')?;
+        let (origin_authority, rest) = rest.split_once('/')?;
+        let origin_authority = origin_authority
+            .rsplit_once('@')
+            .map_or(origin_authority, |(_, after)| after);
+        if !origin_authority.eq_ignore_ascii_case(authority) {
+            return None;
+        }
+        let install = root.strip_prefix(authority).unwrap_or_default();
+        let install = install.trim_start_matches('/');
+        let rest = if install.is_empty() {
+            rest
+        } else {
+            rest.strip_prefix(install)?.strip_prefix('/')?
+        };
         rest.to_owned()
     } else if let Some(rest) = origin.strip_prefix("ssh://") {
         let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
-        let (authority, path) = rest.split_once('/')?;
-        let ssh_host = authority.split(':').next().unwrap_or_default();
+        let (ssh_authority, path) = rest.split_once('/')?;
+        let ssh_host = ssh_authority.split(':').next().unwrap_or_default();
         if !ssh_host.eq_ignore_ascii_case(host) {
             return None;
         }
-        path.strip_prefix(install.trim_start_matches('/'))
-            .map_or(path, |p| p.trim_start_matches('/'))
-            .to_owned()
+        path.to_owned()
     } else {
         let (user_host, path) = origin.split_once(':')?;
         let ssh_host = user_host.split_once('@').map_or(user_host, |(_, h)| h);

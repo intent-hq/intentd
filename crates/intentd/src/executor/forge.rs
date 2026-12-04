@@ -53,19 +53,19 @@ impl ForgeToken {
         lock(&self.gitlab).clone()
     }
 
-    /// The token git's credential helper gets for HTTPS `host` (git's
-    /// `host[:port]`): the GitHub one for `github.com`, the GitLab one for
-    /// the authority of the held GitLab root, with the username to send.
-    pub(super) fn credential(&self, host: &str) -> Option<(&'static str, Zeroizing<String>)> {
-        if host.eq_ignore_ascii_case(intent_core::node_link::FORGE_HOST_GITHUB) {
+    /// The token a credential helper's lookup gets: the GitHub one for
+    /// `github.com`, the GitLab one only when `request` is exactly the held
+    /// GitLab root (port and installation path included), so a helper set
+    /// up for one root never gets another root's token. With the username
+    /// to send.
+    pub(super) fn credential(&self, request: &str) -> Option<(&'static str, Zeroizing<String>)> {
+        if request == intent_core::node_link::FORGE_HOST_GITHUB {
             return self
                 .get()
                 .map(|token| (intent_git::auth::TOKEN_USERNAME, token));
         }
         let (root, token) = self.gitlab()?;
-        intent_core::node_link::gitlab_root_authority(&root)
-            .eq_ignore_ascii_case(host)
-            .then_some((GITLAB_USERNAME, token))
+        (root == request).then_some((GITLAB_USERNAME, token))
     }
 
     /// A copy of the held token, wiped when dropped.

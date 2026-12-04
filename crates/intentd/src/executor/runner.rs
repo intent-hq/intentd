@@ -101,8 +101,8 @@ pub(super) const GH_TOKEN_ENV: &str = "GH_TOKEN";
 /// (nodeProtocol 24).
 pub(super) const GITLAB_TOKEN_ENV: &str = "GITLAB_TOKEN";
 
-/// The GitLab instance `glab` talks to, set for a root other than
-/// gitlab.com (nodeProtocol 24).
+/// The GitLab instance `glab` talks to, set with the GitLab token
+/// (nodeProtocol 24).
 pub(super) const GITLAB_HOST_ENV: &str = "GITLAB_HOST";
 /// The whole of a runner's shutdown: its script runs end (bounded by
 /// [`super::scripts::REAP_WAIT`]), then its agents are stopped, push their
@@ -2991,26 +2991,23 @@ impl Runner {
         // Intent wiring, so it beats a profile's value. The lease keeps it
         // masked in every journal while this process may hold it.
         // Its GitLab token (nodeProtocol 24) the same way, with the
-        // instance for `glab` when it is not gitlab.com.
+        // instance for `glab`.
         let spawned_with = self.inner.head.forge().spawn();
-        for key in [GITLAB_TOKEN_ENV, GITLAB_HOST_ENV] {
-            options.extra_env.remove(key);
-        }
         if let Some(spawned) = &spawned_with {
             if let Some(token) = &spawned.github {
                 options
                     .extra_env
                     .insert(GH_TOKEN_ENV.to_owned(), token.as_str().to_owned());
             }
+            // Always with its instance, gitlab.com too: an inherited
+            // `GITLAB_HOST` for another instance must not get this token.
             if let Some((root, token)) = &spawned.gitlab {
                 options
                     .extra_env
                     .insert(GITLAB_TOKEN_ENV.to_owned(), token.as_str().to_owned());
-                if root != intent_core::settings_file::DEFAULT_GITLAB_HOST {
-                    options
-                        .extra_env
-                        .insert(GITLAB_HOST_ENV.to_owned(), format!("https://{root}"));
-                }
+                options
+                    .extra_env
+                    .insert(GITLAB_HOST_ENV.to_owned(), format!("https://{root}"));
             }
         }
         *lock(&agent.forge_lease) = spawned_with.map(|spawned| spawned.lease);

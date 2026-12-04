@@ -219,6 +219,29 @@ async fn the_gate_off_hands_out_no_token() {
     assert!(held.borrow().frame_token().is_none());
 }
 
+/// With `sourceControl.gitlab.shareTokenWithRemoteMachines = false` the
+/// GitLab side is `null` for the configured root, even with a token stored.
+#[tokio::test]
+async fn the_gitlab_gate_off_hands_out_no_gitlab_token() {
+    use intent_core::SecretStore as _;
+    let config = tempfile::TempDir::new().unwrap();
+    let path = config.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[sourceControl.gitlab]\nhost = \"GitLab.Acme.Test\"\nshareTokenWithRemoteMachines = false\n",
+    )
+    .unwrap();
+    let registry = SettingsRegistry::load(path).unwrap();
+    let store = intent_core::InMemorySecretStore::default();
+    store
+        .store("sourceControl.gitlab.token", "glpat-gateOffFixture")
+        .unwrap();
+    let secrets: intent_core::SharedSecretStore = Arc::new(store);
+    let (root, token) = intent_services::gitlab_machine_token(Some(&registry), &secrets).await;
+    assert_eq!(root, "gitlab.acme.test");
+    assert!(token.is_none());
+}
+
 /// Tokens with a GitLab side resolved from `gitlab` (root, token).
 fn with_gitlab(
     github: &Arc<Mutex<Option<String>>>,

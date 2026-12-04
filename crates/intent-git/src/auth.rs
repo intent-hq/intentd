@@ -445,9 +445,10 @@ pub fn node_gitlab_helper_env(
     let entries = [
         format!("{key}="),
         format!(
-            "{key}=!{} git-credential --node --socket {}",
+            "{key}=!{} git-credential --node --socket {} --gitlab-root {}",
             sh_quote(intentd_path),
-            sh_quote(&socket.to_string_lossy())
+            sh_quote(&socket.to_string_lossy()),
+            sh_quote(root)
         ),
     ];
     vec![(
