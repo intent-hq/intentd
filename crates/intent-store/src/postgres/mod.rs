@@ -85,6 +85,7 @@ mod homes;
 mod hooks;
 mod idempotency;
 mod invite_nonces;
+mod jobs;
 mod lease;
 mod leases;
 mod lifecycle_leases;

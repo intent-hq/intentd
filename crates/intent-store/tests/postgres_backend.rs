@@ -64,6 +64,8 @@ mod homes;
 mod hooks;
 #[path = "postgres_backend/idempotency.rs"]
 mod idempotency;
+#[path = "postgres_backend/jobs.rs"]
+mod jobs;
 #[path = "postgres_backend/leases.rs"]
 mod leases;
 #[path = "postgres_backend/lifecycle_leases.rs"]

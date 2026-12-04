@@ -21,7 +21,10 @@
 //! - leases are not re-entrant: a second acquire of a held key fails even in
 //!   the holding process;
 //! - renewal succeeds while the key still names this lease (also after its
-//!   TTL passed, as long as nobody acquired it), and restarts the TTL;
+//!   TTL passed, as long as nobody acquired it), and restarts the TTL; a job
+//!   lease (`job_repo`) renews only before its TTL passed, because a lapsed
+//!   one no longer counts against the tenant job cap and reviving it could
+//!   put the tenant over the cap;
 //! - release frees the key at once when it still names this lease (keeping
 //!   its token) and is a no-op otherwise;
 //! - a lease is held (`lease_is_held`, `guard_lease`) while the key names it
@@ -89,7 +92,6 @@ impl Lease {
 
     /// The lease as acquired with `token` (a store that acquires outside
     /// [`Store::acquire_lease`] sets it).
-    #[cfg(feature = "postgres")]
     pub(crate) fn acquired(mut self, token: u64) -> Self {
         self.token = token;
         self
@@ -179,6 +181,12 @@ fn validate(scope: &str, ttl: Duration) -> Result<()> {
             "a lease needs a non-empty scope".to_owned(),
         ));
     }
+    if scope.starts_with(crate::JOB_LEASE_SCOPE_PREFIX) {
+        return Err(Error::InvalidParams(format!(
+            "job leases are taken only under the tenant job cap \
+             (Store::acquire_job_lease), not as {scope:?}"
+        )));
+    }
     if scope == TENANT_SCOPE {
         return Err(Error::InvalidParams(
             "the tenant lease is taken only by claiming the tenant (Store::claim_tenant)"
@@ -266,6 +274,12 @@ impl Store {
     }
 }
 
+/// Whether `scope` is a job lease's (`job_repo`): capped per tenant, so it
+/// renews only while unexpired.
+pub(crate) fn is_job_scope(scope: &str) -> bool {
+    scope.starts_with(crate::JOB_LEASE_SCOPE_PREFIX)
+}
+
 /// One key's state in `LocalLeases`: the holding lease (`None` once
 /// released), the key's last token, and the holder's deadline.
 struct LocalSlot {
@@ -276,7 +290,9 @@ struct LocalSlot {
 
 /// `SQLite`'s leases: in this process, keyed by (`scope`, `key`). Shared by
 /// every clone of the store. A released key keeps its slot, so its token
-/// keeps increasing.
+/// keeps increasing. Every method reads the clock only once it holds the
+/// map's lock, so its expiry decisions follow the order the lock gives
+/// (a call that waited on the lock judges expiry by the time it got it).
 #[derive(Clone, Default)]
 pub(crate) struct LocalLeases(Arc<Mutex<HashMap<(String, String), LocalSlot>>>);
 
@@ -296,8 +312,29 @@ impl LocalLeases {
     }
 
     fn acquire(&self, lease: &Lease) -> Option<u64> {
-        let now = Instant::now();
+        Self::acquire_in(&mut self.lock(), lease)
+    }
+
+    /// [`Self::acquire`], refused while `cap` live leases have a scope
+    /// starting with `prefix`: counted under the map's lock, so no other
+    /// acquire runs between the count and the acquire.
+    pub(crate) fn acquire_capped(&self, lease: &Lease, prefix: &str, cap: u32) -> Option<u64> {
         let mut leases = self.lock();
+        let now = Instant::now();
+        let live = leases
+            .iter()
+            .filter(|((scope, _), slot)| {
+                scope.starts_with(prefix) && slot.lease_id.is_some() && slot.deadline > now
+            })
+            .count();
+        if live >= usize::try_from(cap).unwrap_or(usize::MAX) {
+            return None;
+        }
+        Self::acquire_in(&mut leases, lease)
+    }
+
+    fn acquire_in(leases: &mut HashMap<(String, String), LocalSlot>, lease: &Lease) -> Option<u64> {
+        let now = Instant::now();
         let slot = leases.entry(Self::slot(lease)).or_insert(LocalSlot {
             lease_id: None,
             token: 0,
@@ -313,9 +350,12 @@ impl LocalLeases {
     }
 
     fn renew(&self, lease: &Lease, ttl: Duration) -> bool {
-        let now = Instant::now();
         let mut leases = self.lock();
+        let now = Instant::now();
         match leases.get_mut(&Self::slot(lease)) {
+            // A lapsed job lease left the tenant job cap's count
+            // (`acquire_capped`): reviving it could put the tenant over.
+            Some(slot) if is_job_scope(&lease.scope) && slot.deadline <= now => false,
             Some(slot) if Self::names(slot, lease) => {
                 slot.deadline = now + ttl;
                 true
@@ -325,8 +365,8 @@ impl LocalLeases {
     }
 
     fn release(&self, lease: &Lease) {
-        let now = Instant::now();
         let mut leases = self.lock();
+        let now = Instant::now();
         if let Some(slot) = leases.get_mut(&Self::slot(lease)) {
             if Self::names(slot, lease) {
                 slot.lease_id = None;
@@ -346,8 +386,9 @@ impl LocalLeases {
     }
 
     fn is_held(&self, lease: &Lease) -> bool {
+        let leases = self.lock();
         let now = Instant::now();
-        self.lock()
+        leases
             .get(&Self::slot(lease))
             .is_some_and(|slot| Self::names(slot, lease) && slot.deadline > now)
     }
@@ -562,6 +603,48 @@ mod tests {
             .write_guarded_by_lease_for_tests(&won[0])
             .await
             .unwrap();
+    }
+
+    /// A job lease renewal that waits on the lease map's lock must judge
+    /// expiry by the time it holds the lock: the lease may lapse, and its
+    /// cap slot go to another job, while it waits.
+    #[test]
+    fn a_job_renewal_waiting_on_the_lock_does_not_revive_a_lapsed_lease() {
+        let ttl = Duration::from_millis(200);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let leases = LocalLeases::default();
+        let fresh = Lease::new("job.test.a", "", ttl, Instant::now());
+        let token = leases
+            .acquire_capped(&fresh, crate::JOB_LEASE_SCOPE_PREFIX, 1)
+            .unwrap();
+        let late = fresh.acquired(token);
+        let held = leases.lock();
+        let renewer = {
+            let leases = leases.clone();
+            let late = late.identity();
+            std::thread::spawn(move || leases.renew(&late, Duration::from_secs(60)))
+        };
+        // timing-guard: the renewer must be parked on the lock (clock already read) and the TTL must lapse; neither has an event
+        std::thread::sleep(ttl * 2);
+        let mut held = held;
+        let other = Lease::new("job.test.b", "", Duration::from_secs(60), Instant::now());
+        let live = held
+            .iter()
+            .filter(|((scope, _), slot)| {
+                is_job_scope(scope) && slot.lease_id.is_some() && slot.deadline > Instant::now()
+            })
+            .count();
+        assert_eq!(live, 0, "the lapsed lease left the cap's count");
+        assert!(LocalLeases::acquire_in(&mut held, &other).is_some());
+        drop(held);
+        assert!(
+            !renewer.join().unwrap(),
+            "the lapsed job lease stays lapsed, or the tenant holds two at cap 1"
+        );
     }
 
     #[tokio::test]
