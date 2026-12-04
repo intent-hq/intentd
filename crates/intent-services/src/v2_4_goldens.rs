@@ -139,6 +139,7 @@ const COMPARED_SURFACES: &[&str] = &[
     "role_reminder_prefix",
     "conversation_goal_block",
     "lineage_note",
+    "background_job_reminder",
     "setup_in_progress_notice",
     "setup_failed_notice",
     "compose_turn_prompt",
@@ -297,6 +298,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
     same!(role_reminder_prefix("Implementor", "Stay in scope."));
     same!(conversation_goal_block("Ship it.\nDone when green."));
     same!(lineage_note("ws-p", "Parent"));
+    same!(background_job_reminder(&[("bg-1", Some("npm test"))]));
     same!(setup_in_progress_notice("Setup Script"));
     same!(setup_failed_notice(Some(3), "Setup Script"));
     same!(setup_failed_notice(None, "Setup Script"));
@@ -376,6 +378,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         error: None,
         attention: None,
         stall: None,
+        unwatched_background_jobs: Vec::new(),
         report_already_delivered: false,
     };
     let failed = ChildSettlementParams {
@@ -388,6 +391,7 @@ fn v2_4_matches_v2_3_on_every_other_surface() {
         error: Some("boom"),
         attention: Some(("blocker", "no creds")),
         stall: Some(("Wire adapter", "in_progress")),
+        unwatched_background_jobs: Vec::new(),
         report_already_delivered: true,
     };
     for params in [&settled, &failed] {

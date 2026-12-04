@@ -1793,6 +1793,19 @@ pub(crate) type TruncationRedrives = Arc<Mutex<HashMap<AgentId, u32>>>;
 /// [`Services`] clones.
 pub(crate) type PendingTruncationRedrives = Arc<Mutex<std::collections::HashSet<AgentId>>>;
 
+/// One agent's unwatched background job reminders: the jobs
+/// (`{generation}/{asyncTaskId}`) it was already reminded about, and the
+/// reminder the turn worker injects next.
+#[derive(Debug, Default)]
+pub(crate) struct BackgroundJobReminderState {
+    reminded: HashSet<String>,
+    armed: Option<String>,
+}
+
+/// Per-agent [`BackgroundJobReminderState`]. In-memory only: after a restart
+/// the provider and its jobs are gone. Shared across [`Services`] clones.
+pub(crate) type BackgroundJobReminders = Arc<Mutex<HashMap<AgentId, BackgroundJobReminderState>>>;
+
 /// Max consecutive suspected-truncation auto-redrives per stall episode
 /// (intent-hq/monorepo#2863): the 1st–3rd back-to-back truncated turns each
 /// get a system nudge; past the cap the turn falls through to today's
@@ -1844,6 +1857,20 @@ impl Drop for LiveTurnGuard<'_> {
 
 /// The turn's wall-clock window, stamped on every assistant row a turn
 /// persists (PROTOCOL §7.4). `ended_at` is also the row's own timestamp.
+/// The `agent:idle` `unwatchedBackgroundJobs` stamp: `[{ asyncTaskId, name? }]`.
+fn stamp_unwatched_background_jobs(data: &mut Value, jobs: &[crate::agent_workers::RunningWorker]) {
+    data["unwatchedBackgroundJobs"] = jobs
+        .iter()
+        .map(|job| {
+            let mut entry = json!({ "asyncTaskId": job.async_task_id });
+            if let Some(name) = &job.name {
+                entry["name"] = json!(name);
+            }
+            entry
+        })
+        .collect();
+}
+
 fn turn_timing_metadata(started_at: &str, ended_at: &str) -> Value {
     json!({ "turnStartedAt": started_at, "turnEndedAt": ended_at })
 }
@@ -2802,6 +2829,141 @@ impl Services {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(agent_id)
+    }
+
+    /// The provider background jobs `agent_id` leaves running at turn end
+    /// with nothing set to wake it, with their worker generation. `None`
+    /// unless the agent is delegated, has not reported, its task (if any) is
+    /// still open, and it has no wait that wakes it
+    /// ([`WaitPolicy::BackgroundJobReminder`](crate::waiting_reasons::WaitPolicy)).
+    /// Store failures fail closed (`None`): a reminder is a turn the agent
+    /// did not ask for.
+    pub(crate) async fn unwatched_background_jobs(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<(String, Vec<crate::agent_workers::RunningWorker>)> {
+        use crate::waiting_reasons::{WaitPolicy, WaitingProbe};
+        let (generation, jobs) = self.agent_workers().running_workers(agent_id)?;
+        if jobs.is_empty() {
+            return None;
+        }
+        let session = self.store.get_agent_session_summary(agent_id).await.ok()?;
+        if session.parent_agent_id.is_none()
+            || session
+                .completion_report
+                .as_deref()
+                .is_some_and(|r| !r.is_empty())
+        {
+            return None;
+        }
+        if let Some(task_note_id) = session.task_note_id.as_ref() {
+            let note = self
+                .store
+                .get_note(&session.workspace_id, task_note_id)
+                .await
+                .ok()?;
+            if note.metadata.task.as_ref().is_some_and(|t| {
+                matches!(
+                    t.status,
+                    intent_core::TaskStatus::Complete
+                        | intent_core::TaskStatus::Cancelled
+                        | intent_core::TaskStatus::ReviewRequired
+                )
+            }) {
+                return None;
+            }
+        }
+        if self
+            .agent_waiting_reasons(
+                WaitingProbe::session(&session),
+                WaitPolicy::BackgroundJobReminder,
+            )
+            .await
+            .is_waiting()
+        {
+            return None;
+        }
+        Some((generation, jobs))
+    }
+
+    /// Arm the reminder turn for `jobs` when any of them was not reminded
+    /// before; `false` when every job already was (each job is reminded
+    /// once). Jobs that stopped running are forgotten.
+    pub(crate) fn arm_background_job_reminder(
+        &self,
+        agent_id: &AgentId,
+        generation: &str,
+        jobs: &[crate::agent_workers::RunningWorker],
+    ) -> bool {
+        let keys: HashSet<String> = jobs
+            .iter()
+            .map(|j| format!("{generation}/{}", j.async_task_id))
+            .collect();
+        let mut map = self
+            .background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = map.entry(agent_id.clone()).or_default();
+        state.reminded.retain(|k| keys.contains(k));
+        if keys.is_subset(&state.reminded) {
+            return false;
+        }
+        let labels: Vec<(&str, Option<&str>)> = jobs
+            .iter()
+            .map(|j| (j.async_task_id.as_str(), j.name.as_deref()))
+            .collect();
+        let Some(reminder) = crate::harness::latest().background_job_reminder(&labels) else {
+            return false;
+        };
+        state.reminded.extend(keys);
+        state.armed = Some(reminder);
+        true
+    }
+
+    /// Stamp `unwatchedBackgroundJobs` on an idle the queue-retraction path
+    /// synthesizes: the jobs still unwatched after every one of them was
+    /// reminded. Omitted otherwise, like the live turn-end stamp.
+    pub(crate) async fn annotate_unwatched_background_jobs(
+        &self,
+        agent_id: &AgentId,
+        data: &mut Value,
+    ) {
+        let Some((generation, jobs)) = self.unwatched_background_jobs(agent_id).await else {
+            return;
+        };
+        let all_reminded = self
+            .background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(agent_id)
+            .is_some_and(|state| {
+                jobs.iter().all(|j| {
+                    state
+                        .reminded
+                        .contains(&format!("{generation}/{}", j.async_task_id))
+                })
+            });
+        if all_reminded {
+            stamp_unwatched_background_jobs(data, &jobs);
+        }
+    }
+
+    /// Take the armed reminder turn for `agent_id`, if any. Worker-abort
+    /// paths also call this to discard a stale reminder.
+    pub(crate) fn take_background_job_reminder(&self, agent_id: &AgentId) -> Option<String> {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(agent_id)
+            .and_then(|state| state.armed.take())
+    }
+
+    /// Drop a deleted agent's reminder state.
+    pub(crate) fn forget_background_job_reminders(&self, agent_id: &AgentId) {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(agent_id);
     }
 
     /// The intent-hq/monorepo#2863 auto-redrive eligibility predicate: the
@@ -5096,6 +5258,24 @@ impl Services {
             }
             false
         };
+        // Unwatched background jobs: a delegated agent that ends its turn
+        // while a provider background job runs, with nothing set to wake it,
+        // sits idle until someone notices. The first time for each job the
+        // idle is held back and the turn worker injects a reminder turn; once
+        // every job was reminded, the idle carries `unwatchedBackgroundJobs`
+        // so the parent's wake flags the stall.
+        let unwatched_jobs = if matches!(&result, Ok(stop) if *stop != StopReason::Cancelled)
+            && !truncation_redrive
+            && !questions_persisted
+            && !self.has_ready_to_send(agent_id)
+        {
+            self.unwatched_background_jobs(agent_id).await
+        } else {
+            None
+        };
+        let background_job_reminder = unwatched_jobs.as_ref().is_some_and(|(generation, jobs)| {
+            self.arm_background_job_reminder(agent_id, generation, jobs)
+        });
         // Abnormal finish reason (PROTOCOL §7): a turn that resolved with a
         // non-`end_turn` stop reason (`refusal`, `max_tokens`,
         // `max_turn_requests`, …) is durably tagged on the assistant row so
@@ -5605,6 +5785,8 @@ impl Services {
                 "suspected_truncated_redrive"
             } else if suspected_truncated {
                 truncation_terminal_outcome
+            } else if background_job_reminder {
+                "background_job_reminder"
             } else {
                 "complete"
             };
@@ -5676,6 +5858,12 @@ impl Services {
                     "agent:idle suppressed — truncation auto-redrive armed (monorepo#2863)",
                 );
             }
+            Ok(_) if background_job_reminder => {
+                tracing::info!(
+                    agent = %agent_id,
+                    "agent:idle suppressed — reminding the agent of its unwatched background jobs",
+                );
+            }
             Ok(stop_reason) if !self.has_ready_to_send(agent_id) => {
                 trace_stream_lifecycle(
                     Some(message_id.as_str()),
@@ -5712,6 +5900,11 @@ impl Services {
                 if suspected_truncated {
                     data["silentTailMs"] = json!(silent_tail_ms);
                     data["suspectedTruncated"] = json!(true);
+                }
+                // Background jobs still unwatched after their reminder:
+                // omitted when none.
+                if let Some((_, jobs)) = &unwatched_jobs {
+                    stamp_unwatched_background_jobs(&mut data, jobs);
                 }
                 // DELIV-1: enrich the idle payload with `agentName` (so
                 // subscribers don't fall back to a generic "Agent" label)

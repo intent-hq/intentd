@@ -7799,6 +7799,7 @@ impl AgentManager {
         // later unrelated truncation must start a fresh episode rather than
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // The aborted worker's quota failover chain (PROTOCOL §5.54) belongs
         // to the aborted turn; the next worker re-arms its own.
@@ -8024,6 +8025,7 @@ impl AgentManager {
         // later unrelated truncation must start a fresh episode rather than
         // inherit the old count and hit the cap early.
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         self.services.clear_truncation_redrives(agent_id);
         // Persist the streamed-so-far assistant content as an interrupted
         // assistant row, stamped with the interruption reason (+ sender
@@ -12298,6 +12300,7 @@ impl AgentManager {
         // episode too (monorepo#2863): drop the streak and any stale arm.
         self.services.clear_truncation_redrives(agent_id);
         self.services.take_truncation_redrive(agent_id);
+        self.services.take_background_job_reminder(agent_id);
         if let Some(turn) = failed_turn {
             self.release_in_flight_slot(agent_id, turn);
         }
@@ -17202,15 +17205,26 @@ async fn run_message_worker(
                         // queue drain below, so queued messages cannot jump
                         // ahead of the nudge. The nudge is a user-role row
                         // tagged `{"type": "auto_redrive"}` so the transcript
-                        // stays attributable.
-                        if mgr.services.take_truncation_redrive(&agent_id) {
+                        // stays attributable. An unwatched background job
+                        // reminder armed by `run_prompt_turn` takes the same
+                        // path, tagged `{"type": "background_job_reminder"}`.
+                        let redrive = if mgr.services.take_truncation_redrive(&agent_id) {
                             tracing::warn!(
                                 agent = %agent_id,
                                 "suspected-truncated turn — injecting the auto-redrive nudge (monorepo#2863)"
                             );
-                            let nudge = crate::harness::latest().truncation_redrive_nudge();
+                            Some((
+                                crate::harness::latest().truncation_redrive_nudge(),
+                                "auto_redrive",
+                            ))
+                        } else {
+                            mgr.services
+                                .take_background_job_reminder(&agent_id)
+                                .map(|reminder| (reminder, "background_job_reminder"))
+                        };
+                        if let Some((nudge, nudge_type)) = redrive {
                             let nudge_turn_id = new_message_id();
-                            let nudge_metadata = json!({ "type": "auto_redrive" });
+                            let nudge_metadata = json!({ "type": nudge_type });
                             user_persisted = boxed_await(|| {
                                 persist_user(
                                     &mgr,
@@ -19883,6 +19897,7 @@ async fn discard_failure_for_vanished_session(
     mgr.services.clear_context_usage(agent_id);
     mgr.services.clear_truncation_redrives(agent_id);
     mgr.services.take_truncation_redrive(agent_id);
+    mgr.services.take_background_job_reminder(agent_id);
     true
 }
 
@@ -20855,6 +20870,7 @@ async fn handle_terminal_turn_failure(
     // turn ends the stall episode, same terms as the stop/interrupt/retry/
     // delete teardown sites.
     mgr.services.take_truncation_redrive(agent_id);
+    mgr.services.take_background_job_reminder(agent_id);
     mgr.services.clear_truncation_redrives(agent_id);
 
     let error_text = error.to_string();

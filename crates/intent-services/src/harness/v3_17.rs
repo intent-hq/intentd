@@ -6,6 +6,8 @@
 //! sequence inside it is escaped so it cannot end the block early. Every
 //! other surface, the doctrine and the context are 3.16's.
 
+use std::fmt::Write as _;
+
 use super::{ChildSettlementParams, Harness, HarnessEntry, HostMemberSender, TurnEnvelopeParams};
 use crate::agent_ops::ready_delta::UnblockedTask;
 use crate::pr_monitor::PrMonitorSnapshot;
@@ -47,6 +49,37 @@ fn escape_goal_closing_tag(goal: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// `background job "npm test" (bg-1) is` / `background jobs … are`.
+fn background_jobs_phrase(jobs: &[(&str, Option<&str>)]) -> String {
+    let labels = jobs
+        .iter()
+        .map(|(id, name)| match super::v1::single_line_name(*name) {
+            Some(name) => format!("\"{}\" ({id})", name.replace('"', "'")),
+            None => (*id).to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if jobs.len() == 1 {
+        format!("background job {labels} is")
+    } else {
+        format!("background jobs {labels} are")
+    }
+}
+
+/// The parent-facing tail for a child that idled with unwatched background
+/// jobs after its reminder.
+fn push_unwatched_jobs_note(msg: &mut String, jobs: &[(&str, Option<&str>)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    let _ = write!(
+        msg,
+        " It ended its turn while {} still running with nothing set to wake it, even after a \
+         reminder, so it may be stalled. Check on it with ws.agent.send.",
+        background_jobs_phrase(jobs)
+    );
 }
 
 impl Harness for V3_17 {
@@ -123,6 +156,21 @@ impl Harness for V3_17 {
             "[Conversation goal, set by the user. Keep working toward it; newer explicit user \
              instructions take precedence.]\n<{GOAL_TAG}>\n{}\n</{GOAL_TAG}>",
             escape_goal_closing_tag(goal)
+        ))
+    }
+
+    fn background_job_reminder(&self, jobs: &[(&str, Option<&str>)]) -> Option<String> {
+        if jobs.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "[System: background job check] You ended your turn while {} still running in \
+             the background, and nothing is set to wake you: no script monitor, hook or watch. \
+             A shell background job does not wake you when it finishes. Check it now and \
+             continue your work, or run it as an Intent script (ws.script.create, then \
+             ws.script.start) and register ws.script.monitor before you end your turn. If you \
+             cannot continue, say so with ws.agent.reportToParent.",
+            background_jobs_phrase(jobs)
         ))
     }
 
@@ -244,11 +292,15 @@ impl Harness for V3_17 {
     }
 
     fn completion_wake(&self, params: &ChildSettlementParams<'_>, watch_retired: bool) -> String {
-        PREVIOUS.completion_wake(params, watch_retired)
+        let mut msg = PREVIOUS.completion_wake(params, watch_retired);
+        push_unwatched_jobs_note(&mut msg, &params.unwatched_background_jobs);
+        msg
     }
 
     fn group_child_line(&self, params: &ChildSettlementParams<'_>) -> String {
-        PREVIOUS.group_child_line(params)
+        let mut line = PREVIOUS.group_child_line(params);
+        push_unwatched_jobs_note(&mut line, &params.unwatched_background_jobs);
+        line
     }
 
     fn group_settlement_wake(&self, total: usize, partial: bool, child_lines: &[String]) -> String {

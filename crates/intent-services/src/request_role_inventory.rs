@@ -180,6 +180,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("provider_return_announcements", Local),
     ("provider_quota_cache", Local),
     ("pending_truncation_redrive", Local),
+    ("background_job_reminders", Local),
     ("test_busy", TestSeam),
     ("deferred_attention", Local),
     ("attention_mutation_gates", CrossProcess("orders this process's raises and clears only; each clear appends its agent:updated in its store transaction and a surfacing appends its own only while its request is still the stored one (Store::surface_attention_request)")),
