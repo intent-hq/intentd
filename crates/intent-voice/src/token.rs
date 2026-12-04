@@ -29,12 +29,15 @@ const SECRET_LOAD_TIMEOUT: Duration = Duration::from_secs(3);
 pub const ELEVENLABS_SECRET_ACCOUNT: &str = "voice.elevenlabs.apiKey";
 /// Secrets-store account (= sensitive setting path) of the `OpenAI` key.
 pub const OPENAI_SECRET_ACCOUNT: &str = "voice.openai.apiKey";
+/// Credential account for fal.ai dictation.
+pub const FAL_SECRET_ACCOUNT: &str = "voice.fal.apiKey";
 
 /// Secrets-store account (= sensitive setting path) for a provider's API key.
 pub(crate) fn secret_account(provider: VoiceProvider) -> &'static str {
     match provider {
         VoiceProvider::ElevenLabs => ELEVENLABS_SECRET_ACCOUNT,
         VoiceProvider::OpenAi => OPENAI_SECRET_ACCOUNT,
+        VoiceProvider::Fal => FAL_SECRET_ACCOUNT,
     }
 }
 
@@ -43,6 +46,7 @@ pub(crate) fn env_var(provider: VoiceProvider) -> &'static str {
     match provider {
         VoiceProvider::ElevenLabs => "ELEVENLABS_API_KEY",
         VoiceProvider::OpenAi => "OPENAI_API_KEY",
+        VoiceProvider::Fal => "FAL_KEY",
     }
 }
 

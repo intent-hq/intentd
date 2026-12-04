@@ -139,7 +139,7 @@ pub(crate) fn parse_request(params: &serde_json::Value) -> Result<ParsedRequest>
     let provider_override = match params.get("provider").and_then(|v| v.as_str()) {
         None => None,
         Some(s) => Some(VoiceProvider::parse(s).ok_or_else(|| {
-            Error::InvalidParams("provider must be one of: elevenlabs, openai".to_string())
+            Error::InvalidParams("provider must be one of: elevenlabs, openai, fal".to_string())
         })?),
     };
 
@@ -282,7 +282,7 @@ pub(crate) fn build_engine_request(
 pub(crate) async fn resolve_engine(
     injected: Option<Arc<dyn VoiceEngine>>,
     provider: VoiceProvider,
-    openai_model: Option<String>,
+    model: Option<String>,
     secrets: &intent_core::SharedSecretStore,
 ) -> Result<Arc<dyn VoiceEngine>> {
     match injected {
@@ -290,7 +290,16 @@ pub(crate) async fn resolve_engine(
         None => VoiceRegistry::from_settings(
             &VoiceSettings {
                 provider,
-                openai_model,
+                openai_model: if provider == VoiceProvider::OpenAi {
+                    model.clone()
+                } else {
+                    None
+                },
+                fal_model: if provider == VoiceProvider::Fal {
+                    model
+                } else {
+                    None
+                },
                 ..VoiceSettings::default()
             },
             secrets,

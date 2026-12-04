@@ -1381,6 +1381,11 @@ While you dictate, the microphone becomes an orange pill with a stop icon, the
 elapsed time, and bars that move with your voice. If the bars stay flat while
 you speak, check your microphone. Click the pill to stop. The chat box microphone and the
 dock's microphone work the same way.
+In **Settings → Inputs → Voice dictation**, choose fal.ai and enter a fal.ai API
+key to send recordings to fal.ai. The picker offers ElevenLabs Scribe v2 and
+v1, Cohere Transcribe, NVIDIA Canary and Canary Turbo, and experimental Wizper.
+Direct ElevenLabs is also available. Older apps may lack the fal.ai
+controls and continue using their selected provider.
 **Transcribing…** stays visible while dictation is transcribed. If transcription
 fails, Intent retries up to three times and shows a toast for each retry before
 it reports the failure; a missing or rejected provider key fails right away.

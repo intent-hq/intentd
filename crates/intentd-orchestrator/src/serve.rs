@@ -1495,6 +1495,7 @@ mod tests {
         "linear.token",
         "voice.elevenlabs.apiKey",
         "voice.openai.apiKey",
+        "voice.fal.apiKey",
     ];
 
     /// Sets env vars for one test and restores them on drop, even when an

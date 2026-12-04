@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::VoiceEngine;
 use crate::error::{Error, Result};
 use crate::providers::elevenlabs::ElevenLabsEngine;
+use crate::providers::fal::FalEngine;
 use crate::providers::openai::OpenAiEngine;
 use crate::token;
 
@@ -26,6 +27,8 @@ pub enum VoiceProvider {
     ElevenLabs,
     /// `OpenAI` (configurable model, `whisper-1` fallback).
     OpenAi,
+    /// fal.ai hosted transcription.
+    Fal,
 }
 
 impl VoiceProvider {
@@ -35,6 +38,7 @@ impl VoiceProvider {
         match self {
             VoiceProvider::ElevenLabs => "elevenlabs",
             VoiceProvider::OpenAi => "openai",
+            VoiceProvider::Fal => "fal",
         }
     }
 
@@ -44,6 +48,7 @@ impl VoiceProvider {
         match s {
             "elevenlabs" => Some(VoiceProvider::ElevenLabs),
             "openai" => Some(VoiceProvider::OpenAi),
+            "fal" => Some(VoiceProvider::Fal),
             _ => None,
         }
     }
@@ -68,6 +73,8 @@ pub struct VoiceSettings {
     /// engine default. Ignored by other providers.
     #[serde(default)]
     pub openai_model: Option<String>,
+    /// Hosted fal.ai transcription model.
+    pub fal_model: Option<String>,
 }
 
 /// Builds the active [`VoiceEngine`] from settings.
@@ -91,6 +98,11 @@ impl VoiceRegistry {
         let base_url = settings.api_base_url.as_deref();
         Ok(match settings.provider {
             VoiceProvider::ElevenLabs => Arc::new(ElevenLabsEngine::new(&key, base_url)?),
+            VoiceProvider::Fal => Arc::new(FalEngine::new(
+                &key,
+                base_url,
+                settings.fal_model.as_deref(),
+            )?),
             VoiceProvider::OpenAi => Arc::new(OpenAiEngine::new(
                 &key,
                 base_url,

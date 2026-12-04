@@ -2274,7 +2274,7 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "Voice provider",
             "Active speech-to-text provider for voice.transcribe",
             "voice",
-            &["elevenlabs", "openai"],
+            &["elevenlabs", "openai", "fal"],
             "elevenlabs",
         ),
         string(
@@ -2303,6 +2303,20 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "voice",
             &["gpt-4o-transcribe", "gpt-4o-mini-transcribe", "whisper-1"],
             "gpt-4o-transcribe",
+        ),
+        secret(
+            intent_voice::token::FAL_SECRET_ACCOUNT,
+            "fal.ai API key",
+            "API key used by fal.ai dictation",
+            "voice",
+        ),
+        enumerated(
+            "voice.fal.model",
+            "fal.ai dictation model",
+            "Transcription model used by fal.ai",
+            "voice",
+            intent_voice::providers::fal::MODELS,
+            intent_voice::providers::fal::SCRIBE_V2,
         ),
         number(
             "voice.workspaceVocabulary.maxTerms",
@@ -4875,6 +4889,7 @@ mod tests {
             "voice.provider",
             "voice.language",
             "voice.openai.model",
+            "voice.fal.model",
             "voice.workspaceVocabulary.maxTerms",
             "voice.vocabulary",
             "context.enabled",
