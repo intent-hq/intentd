@@ -5009,6 +5009,17 @@ impl SystemControl for DaemonControl {
     }
 
     fn request_shutdown(&self) {
+        // Decide the cause before waking the serve loop, or before the stop
+        // travels through the sitter and back, so a staged restart draining
+        // to idle in between cannot claim the exit code.
+        #[cfg(unix)]
+        if self
+            .idle_update_state
+            .latch_shutdown_cause(ShutdownCause::Stop)
+        {
+            tracing::info!("shutdown cause latched: requested stop");
+        }
+        // The sitter forwards SIGTERM back to this daemon and then exits.
         #[cfg(unix)]
         if signal_sitter_stop_with_parent(
             &self.sitter_pid_path,
@@ -5017,15 +5028,6 @@ impl SystemControl for DaemonControl {
         .is_ok()
         {
             return;
-        }
-        // Decide the cause before waking the serve loop so a staged restart
-        // draining to idle in between cannot claim the exit code.
-        #[cfg(unix)]
-        if self
-            .idle_update_state
-            .latch_shutdown_cause(ShutdownCause::Stop)
-        {
-            tracing::info!("shutdown cause latched: requested stop");
         }
         // `notify_one` stores a permit if the serve loop is not yet awaiting, so
         // the shutdown is never lost to a race with a freshly-arrived RPC.

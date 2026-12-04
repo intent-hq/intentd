@@ -41,8 +41,9 @@
 //!    found: the periodic check forces the same graceful stop + respawn.
 //!    Stable takes a found version through the idle handshake instead
 //!    (item 11)
-//! 5. any child exit the sitter did not request (non-zero, signal, or a
-//!    clean exit 0, e.g. a stray SIGTERM sent to the daemon alone) → respawn
+//! 5. any child exit the sitter did not request (non-zero, signal, or on
+//!    unix a clean exit 0, e.g. a stray SIGTERM sent to the daemon alone;
+//!    `system.shutdown` under a sitter stops the sitter instead) → respawn
 //!    the same version with exponential backoff — but not forever:
 //!    [`SupervisorConfig::give_up_after_failures`] consecutive failed
 //!    starts, none of which stayed up for
@@ -57,7 +58,8 @@
 //!    stopping the sitter itself (item 7, or `intentd stop` through its
 //!    private stop endpoint) ends supervision; a stop that reaches the
 //!    sitter together with the child (Ctrl-C, a service manager signalling
-//!    the whole group) counts as one. Only a
+//!    the whole group) counts as one. On windows a clean exit only follows
+//!    `system.shutdown`, so it still ends supervision. Only a
 //!    `serve` invocation is babysat this way: one-shot subcommands
 //!    (`status`, `stop`, `doctor`, `call`, …) legitimately exit non-zero, so
 //!    they run exactly once and their exit status passes through
@@ -939,6 +941,11 @@ impl Supervisor {
                         // in tests/supervisor_e2e.rs.
                         let what = match status {
                             Ok(status) if !supervised => return exit_code(status),
+                            // On Windows a clean exit only follows
+                            // `system.shutdown` (a kill exits non-zero), so it
+                            // still ends supervision.
+                            #[cfg(windows)]
+                            Ok(status) if status.success() => return 0,
                             // The daemon's answer to SIGUSR2 (idle now):
                             // respawn on the state.json version at once —
                             // the SIGHUP path without the stop. Not a
@@ -2028,15 +2035,19 @@ impl Signals {
     }
 }
 
-/// Whether a shutdown request has already arrived, without waiting for one.
-/// Called after the child exits, so a restart or update-check request read
-/// here is dropped: the caller respawns anyway.
+/// How long a child exit waits for a shutdown request that reached the
+/// sitter at the same moment. The child's exit can wake the supervisor before
+/// the runtime has delivered that signal (tokio's pidfd reaper is polled
+/// before the signal driver), so a zero-wait poll can miss it.
+const STOP_SIGNAL_GRACE: Duration = Duration::from_millis(250);
+
+/// Whether a shutdown request arrives within [`STOP_SIGNAL_GRACE`]. Called
+/// after the child exits, so a restart or update-check request read here is
+/// dropped: the caller respawns anyway.
 async fn pending_shutdown(signals: &mut Signals) -> bool {
-    tokio::select! {
-        biased;
-        event = signals.recv() => matches!(event, SignalEvent::Shutdown(_)),
-        () = std::future::ready(()) => false,
-    }
+    tokio::time::timeout(STOP_SIGNAL_GRACE, signals.recv())
+        .await
+        .is_ok_and(|event| matches!(event, SignalEvent::Shutdown(_)))
 }
 
 /// Forward a shutdown signal to the child. On windows the child shares the
