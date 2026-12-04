@@ -263,6 +263,8 @@ const COLLABORATOR_REFUSED_EVENT_TYPES: &[&str] = &[
     "script:state",
     "settings:changed",
     "sourceControl:auth-changed",
+    "storage:cleanup-completed",
+    "storage:updated",
     "terminal:command",
     "terminal:cwd",
     "terminal:data",
@@ -465,6 +467,8 @@ fn member_event_administrator_remainder_is_frozen() {
         "remoteMachine:changed",
         "settings:changed",
         "sourceControl:auth-changed",
+        "storage:cleanup-completed",
+        "storage:updated",
     ];
     let extra: BTreeSet<_> = MEMBER_EVENT_TYPES.iter().copied().collect();
     assert_eq!(extra.len(), MEMBER_EVENT_TYPES.len());
