@@ -1794,12 +1794,14 @@ pub(crate) type TruncationRedrives = Arc<Mutex<HashMap<AgentId, u32>>>;
 pub(crate) type PendingTruncationRedrives = Arc<Mutex<std::collections::HashSet<AgentId>>>;
 
 /// One agent's unwatched background job reminders: the jobs
-/// (`{generation}/{asyncTaskId}`) it was already reminded about, and the
-/// reminder the turn worker injects next.
+/// (`{generation}/{asyncTaskId}`) it was already reminded about, the
+/// reminder the turn worker injects next, and whether the turn now ending is
+/// a reminder turn (it never arms another, so reminders cannot loop).
 #[derive(Debug, Default)]
 pub(crate) struct BackgroundJobReminderState {
     reminded: HashSet<String>,
     armed: Option<String>,
+    reminder_turn: bool,
 }
 
 /// Per-agent [`BackgroundJobReminderState`]. In-memory only: after a restart
@@ -2888,7 +2890,9 @@ impl Services {
 
     /// Arm the reminder turn for `jobs` when any of them was not reminded
     /// before; `false` when every job already was (each job is reminded
-    /// once). Jobs that stopped running are forgotten.
+    /// once) or the turn ending is itself a reminder turn (an agent that
+    /// answers a reminder by starting another job is not reminded again).
+    /// Jobs that stopped running are forgotten.
     pub(crate) fn arm_background_job_reminder(
         &self,
         agent_id: &AgentId,
@@ -2904,8 +2908,10 @@ impl Services {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = map.entry(agent_id.clone()).or_default();
+        let reminder_turn = std::mem::take(&mut state.reminder_turn);
         state.reminded.retain(|k| keys.contains(k));
-        if keys.is_subset(&state.reminded) {
+        if reminder_turn || keys.is_subset(&state.reminded) {
+            state.reminded.extend(keys);
             return false;
         }
         let labels: Vec<(&str, Option<&str>)> = jobs
@@ -2921,29 +2927,14 @@ impl Services {
     }
 
     /// Stamp `unwatchedBackgroundJobs` on an idle the queue-retraction path
-    /// synthesizes: the jobs still unwatched after every one of them was
-    /// reminded. Omitted otherwise, like the live turn-end stamp.
+    /// synthesizes. That path cannot inject a reminder turn, so every
+    /// unwatched job is stamped, reminded or not; omitted when none.
     pub(crate) async fn annotate_unwatched_background_jobs(
         &self,
         agent_id: &AgentId,
         data: &mut Value,
     ) {
-        let Some((generation, jobs)) = self.unwatched_background_jobs(agent_id).await else {
-            return;
-        };
-        let all_reminded = self
-            .background_job_reminders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(agent_id)
-            .is_some_and(|state| {
-                jobs.iter().all(|j| {
-                    state
-                        .reminded
-                        .contains(&format!("{generation}/{}", j.async_task_id))
-                })
-            });
-        if all_reminded {
+        if let Some((_, jobs)) = self.unwatched_background_jobs(agent_id).await {
             stamp_unwatched_background_jobs(data, &jobs);
         }
     }
@@ -2956,6 +2947,17 @@ impl Services {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(agent_id)
             .and_then(|state| state.armed.take())
+    }
+
+    /// Record that the turn worker is injecting a reminder turn: that turn's
+    /// end never arms another reminder.
+    pub(crate) fn mark_background_job_reminder_turn(&self, agent_id: &AgentId) {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(agent_id.clone())
+            .or_default()
+            .reminder_turn = true;
     }
 
     /// Drop a deleted agent's reminder state.
@@ -5263,7 +5265,9 @@ impl Services {
         // sits idle until someone notices. The first time for each job the
         // idle is held back and the turn worker injects a reminder turn; once
         // every job was reminded, the idle carries `unwatchedBackgroundJobs`
-        // so the parent's wake flags the stall.
+        // so the parent's wake flags the stall. A monitor-wake turn
+        // (`required`) has no worker to inject the reminder, so it only
+        // stamps.
         let unwatched_jobs = if matches!(&result, Ok(stop) if *stop != StopReason::Cancelled)
             && !truncation_redrive
             && !questions_persisted
@@ -5273,9 +5277,10 @@ impl Services {
         } else {
             None
         };
-        let background_job_reminder = unwatched_jobs.as_ref().is_some_and(|(generation, jobs)| {
-            self.arm_background_job_reminder(agent_id, generation, jobs)
-        });
+        let background_job_reminder = !required
+            && unwatched_jobs.as_ref().is_some_and(|(generation, jobs)| {
+                self.arm_background_job_reminder(agent_id, generation, jobs)
+            });
         // Abnormal finish reason (PROTOCOL §7): a turn that resolved with a
         // non-`end_turn` stop reason (`refusal`, `max_tokens`,
         // `max_turn_requests`, …) is durably tagged on the assistant row so

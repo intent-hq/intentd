@@ -17220,7 +17220,10 @@ async fn run_message_worker(
                         } else {
                             mgr.services
                                 .take_background_job_reminder(&agent_id)
-                                .map(|reminder| (reminder, "background_job_reminder"))
+                                .map(|reminder| {
+                                    mgr.services.mark_background_job_reminder_turn(&agent_id);
+                                    (reminder, "background_job_reminder")
+                                })
                         };
                         if let Some((nudge, nudge_type)) = redrive {
                             let nudge_turn_id = new_message_id();

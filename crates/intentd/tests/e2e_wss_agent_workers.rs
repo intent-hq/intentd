@@ -1320,7 +1320,10 @@ async fn restart_interrupts_an_idle_agent_with_a_running_worker_over_wss() {
 /// reminded at once: its idle is held back and a reminder turn, tagged
 /// `background_job_reminder`, names the job. When it ends that turn still
 /// unwatched, the idle carries `unwatchedBackgroundJobs` and the parent's
-/// completion wake says the child may be stalled. Each job is reminded once.
+/// completion wake says the child may be stalled. Each job is reminded once,
+/// and a reminder turn never triggers another: the job's name carries the
+/// mock's spawn marker, so the reminder turn starts a second job, which must
+/// not earn a second reminder.
 #[tokio::test]
 async fn delegated_child_with_unwatched_background_job_is_reminded_over_wss() {
     const PARENT_GO: &str = "BG_REMINDER_PARENT_GO";
@@ -1347,7 +1350,7 @@ async fn delegated_child_with_unwatched_background_job_is_reminded_over_wss() {
             "name": "@agentclientprotocol/claude-agent-acp",
             "version": intent_providers::CLAUDE_AGENT_ACP_VERSION,
         },
-        "asyncTasks": { "spawnOn": "RUN_BG", "command": "npm test" },
+        "asyncTasks": { "spawnOn": "RUN_BG", "command": "npm test RUN_BG" },
         "rules": [
             { "ifPromptContains": REMINDER_MARK, "response": "I will be notified when it finishes." },
             { "ifPromptContains": "BG_REMINDER_CHILD_TURN", "response": "Started the tests in the background." },
@@ -1458,8 +1461,11 @@ async fn delegated_child_with_unwatched_background_job_is_reminded_over_wss() {
     let idle = &child_idles[0];
     assert_eq!(
         idle["unwatchedBackgroundJobs"],
-        json!([{ "asyncTaskId": "bg-1", "name": "npm test" }]),
-        "the idle after the reminder names the still-unwatched job: {idle}"
+        json!([
+            { "asyncTaskId": "bg-1", "name": "npm test RUN_BG" },
+            { "asyncTaskId": "bg-2", "name": "npm test RUN_BG" },
+        ]),
+        "the idle after the reminder names both still-unwatched jobs: {idle}"
     );
     let child_id = idle["agentId"].as_str().expect("child id").to_string();
 
