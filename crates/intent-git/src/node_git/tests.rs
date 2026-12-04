@@ -1612,3 +1612,37 @@ async fn a_failed_warm_script_is_not_run_again_until_the_refresh_interval() {
     warm_template(&fixture).await;
     assert!(!marker.exists(), "a published build clears the failure");
 }
+
+#[tokio::test]
+async fn a_warm_copy_checks_more_ignored_directories_than_a_pipe_holds() {
+    allow_warm_byte_copy();
+    let fixture = Fixture::new();
+    fixture.checkout("first").await;
+    // Each name is about 100 bytes: 2,000 of them overflow a 64 KiB pipe
+    // both ways.
+    let pad = "x".repeat(90);
+    let names: Vec<String> = (0..2000).map(|i| format!("gen-{i:05}-{pad}")).collect();
+    let built = fixture
+        .cache
+        .warm_build("repo-1", &fixture.base, &[], WARM, async |dir| {
+            std::fs::write(dir.join(".gitignore"), "gen-*/\n").unwrap();
+            for name in &names {
+                std::fs::create_dir_all(dir.join(name)).unwrap();
+                std::fs::write(dir.join(name).join("out"), "").unwrap();
+            }
+            true
+        })
+        .await
+        .unwrap();
+    assert!(built);
+    let worktree = ignoring(fixture.checkout("second").await, "gen-*/\n");
+
+    let copied = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        fixture.cache.warm_copy("repo-1", &worktree, &[]),
+    )
+    .await
+    .expect("the ignore check stalled")
+    .unwrap();
+    assert_eq!(copied, Some(WarmCopied { dirs: names.len() }));
+}

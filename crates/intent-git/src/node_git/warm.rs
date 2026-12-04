@@ -289,10 +289,18 @@ impl CheckoutCache {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut child = check.spawn().map_err(io)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&input).await.map_err(io)?;
-        }
-        let output = child.wait_with_output().await.map_err(io)?;
+        let stdin = child.stdin.take();
+        // Written while the output drains: git answers as it reads, so a
+        // long list would fill both pipes if one waited for the other.
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(&input).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let (written, output) = tokio::join!(write, child.wait_with_output());
+        let output = output.map_err(io)?;
+        written.map_err(io)?;
         // 1: none of them is ignored.
         if !matches!(output.status.code(), Some(0 | 1)) {
             return Err(Error::Internal(
