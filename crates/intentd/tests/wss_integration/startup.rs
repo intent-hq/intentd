@@ -951,6 +951,8 @@ async fn sigusr2_during_preparation_is_retained_until_ready_and_stop_wins() {
 
 /// A database one migration behind this build, with a WAL its last run never
 /// checkpointed: the next startup must replay that WAL and then migrate.
+/// Assumes the newest embedded migration is an ordinary up migration that
+/// applies on top of the others.
 async fn leftover_wal_one_migration_behind(dir: &Path) {
     let source = dir.join("source");
     std::fs::create_dir(&source).unwrap();

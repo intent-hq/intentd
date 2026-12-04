@@ -1582,9 +1582,10 @@ async fn replay_leftover_wal(
 }
 
 /// Migrations this build would apply. An unmigrated (new) database counts
-/// none: creating it is not a slow upgrade worth naming.
+/// none: creating it is not a slow upgrade worth naming. A recorded but
+/// failed (dirty) migration is not pending: the run refuses it at once.
 async fn pending_migrations(pool: &sqlx::SqlitePool) -> usize {
-    let Ok(rows) = sqlx::query("SELECT version FROM _sqlx_migrations WHERE success = 1")
+    let Ok(rows) = sqlx::query("SELECT version FROM _sqlx_migrations")
         .fetch_all(pool)
         .await
     else {
