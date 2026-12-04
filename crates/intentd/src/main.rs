@@ -5009,14 +5009,25 @@ impl SystemControl for DaemonControl {
     }
 
     fn request_shutdown(&self) {
-        // Decide the cause before waking the serve loop so a staged restart
-        // draining to idle in between cannot claim the exit code.
+        // Decide the cause before waking the serve loop, or before the stop
+        // travels through the sitter and back, so a staged restart draining
+        // to idle in between cannot claim the exit code.
         #[cfg(unix)]
         if self
             .idle_update_state
             .latch_shutdown_cause(ShutdownCause::Stop)
         {
             tracing::info!("shutdown cause latched: requested stop");
+        }
+        // The sitter forwards SIGTERM back to this daemon and then exits.
+        #[cfg(unix)]
+        if signal_sitter_stop_with_parent(
+            &self.sitter_pid_path,
+            std::os::unix::process::parent_id(),
+        )
+        .is_ok()
+        {
+            return;
         }
         // `notify_one` stores a permit if the serve loop is not yet awaiting, so
         // the shutdown is never lost to a race with a freshly-arrived RPC.
@@ -5793,20 +5804,44 @@ fn signal_sitter_update(pid_path: &Path) -> Result<(), String> {
 /// test harness as the actual parent.
 #[cfg(unix)]
 fn signal_sitter_update_with_parent(pid_path: &Path, expected_parent: u32) -> Result<(), String> {
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGUSR1)?;
+    tracing::info!(
+        sitter_pid = pid,
+        "sent SIGUSR1 to intentd-sitter (update check requested)"
+    );
+    Ok(())
+}
+
+/// Send `signal` to the verified supervising sitter (see
+/// [`supervising_sitter_pid`]) and return its pid.
+#[cfg(unix)]
+fn signal_supervising_sitter(
+    pid_path: &Path,
+    expected_parent: u32,
+    signal: nix::sys::signal::Signal,
+) -> Result<u32, String> {
     let pid = supervising_sitter_pid(pid_path, expected_parent).ok_or_else(|| {
         format!(
             "daemon is not supervised by intentd-sitter (pid in {} is not the daemon's parent)",
             pid_path.display()
         )
     })?;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid.cast_signed()),
-        nix::sys::signal::Signal::SIGUSR1,
-    )
-    .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid.cast_signed()), signal)
+        .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    Ok(pid)
+}
+
+/// `system.shutdown` under a sitter: the sitter respawns a daemon that exits
+/// on its own, so stop the sitter instead. It forwards SIGTERM back to this
+/// daemon and exits once the daemon has.
+#[cfg(unix)]
+fn signal_sitter_stop_with_parent(pid_path: &Path, expected_parent: u32) -> Result<(), String> {
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGTERM)?;
     tracing::info!(
         sitter_pid = pid,
-        "sent SIGUSR1 to intentd-sitter (update check requested)"
+        "sent SIGTERM to intentd-sitter (stop requested)"
     );
     Ok(())
 }
@@ -5854,17 +5889,8 @@ fn signal_sitter_idle_update_with_parent(
     pid_path: &Path,
     expected_parent: u32,
 ) -> Result<(), String> {
-    let pid = supervising_sitter_pid(pid_path, expected_parent).ok_or_else(|| {
-        format!(
-            "daemon is not supervised by intentd-sitter (pid in {} is not the daemon's parent)",
-            pid_path.display()
-        )
-    })?;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(pid.cast_signed()),
-        nix::sys::signal::Signal::SIGUSR2,
-    )
-    .map_err(|e| format!("failed to signal intentd-sitter (pid {pid}): {e}"))?;
+    let pid =
+        signal_supervising_sitter(pid_path, expected_parent, nix::sys::signal::Signal::SIGUSR2)?;
     tracing::info!(
         sitter_pid = pid,
         "sent SIGUSR2 to intentd-sitter (idle update check)"
@@ -9495,6 +9521,32 @@ for line in sys.stdin:
                 "{name} child must be terminated by SIGUSR1"
             );
         }
+    }
+
+    /// `system.shutdown` under a sitter stops the sitter (SIGTERM), since a
+    /// daemon exiting on its own is respawned; with no verified sitter it
+    /// signals nothing and the daemon stops itself.
+    #[cfg(unix)]
+    #[test]
+    fn signal_sitter_stop_terminates_only_a_verified_sitter() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sitter.pid");
+        let mut child = spawn_stand_in_sitter(dir.path(), "intentd");
+        std::fs::write(&path, format!("{}\n", child.id())).unwrap();
+
+        let err =
+            signal_sitter_stop_with_parent(&path, std::os::unix::process::parent_id()).unwrap_err();
+        assert!(err.contains("not supervised"), "non-parent sitter: {err}");
+
+        signal_sitter_stop_with_parent(&path, child.id()).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(nix::sys::signal::Signal::SIGTERM as i32),
+            "the supervising sitter must get SIGTERM"
+        );
     }
 
     /// Parent equality alone is not enough: a pidfile pid that matches the

@@ -77,7 +77,9 @@ default) — served from the public
 first, with a coded fallback to this repo (see
 [Channel manifests](#channel-manifests)) — checks for updates at most once a day on
 stable (every 12–24 hours on alpha/beta; see [How updates work](#how-updates-work)), forwards daemon CLI args verbatim, and respawns the daemon
-if it crashes. Background `start` launches this same supervised `serve`; one-shot
+whenever it exits on its own, cleanly or not (a crash, or a stray signal sent to the daemon
+alone); only stopping the supervisor (`intentd stop`, or a signal to the supervisor) keeps it
+down. Background `start` launches this same supervised `serve`; one-shot
 subcommands (`doctor`, `status`, `stop`, `call`, …) run the already-installed daemon immediately
 without checking for or installing updates. You never install the daemon binary
 directly.
