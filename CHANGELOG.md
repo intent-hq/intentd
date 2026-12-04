@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.350] - 2026-12-04
+
+### 🚀 Features
+
+- *(agents)* Remind delegated agents that end a turn with unwatched background jobs ([#4070](https://github.com/intent-hq/intentd/pull/4070))
+
+### 🔧 Refactor
+
+- Keep daemon-only message metadata fields in one list ([#4071](https://github.com/intent-hq/intentd/pull/4071))
+
+
 ## [0.11.349] - 2026-12-03
 
 ### 🚀 Features
