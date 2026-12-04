@@ -19,6 +19,7 @@ fn sharing(id: &str, owner: &str) -> LaunchCommand {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
         ..launch(id)
     }

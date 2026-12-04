@@ -1495,6 +1495,15 @@ impl RemoteLaunchPort for RemoteLaunch {
             if checkout.is_some() && view.setup.is_none() {
                 record_setup_pending(svc, &record.workspace_id, agent_id).await;
             }
+            // Only with a checkout of the agent's own: a home or a shared
+            // checkout is never new.
+            let warm = if checkout.is_some() {
+                svc.remote_warm_command(&record.workspace_id)
+                    .await
+                    .map(Box::new)
+            } else {
+                None
+            };
             // The user's MCP servers, proxied to this daemon's hub, only on a
             // link that has them; an older machine would start without them
             // anyway (its instructions say so).
@@ -1613,7 +1622,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                     workspace_id: record.workspace_id,
                     provider: intent_providers::base_provider_id(&provider).to_owned(),
                     model: session.model.clone(),
-                    reasoning_effort: session.reasoning_effort.clone(),
+                    reasoning_effort: session.reasoning_effort.as_deref().map(Into::into),
                     base_commit: view.base_commit,
                     repo_key,
                     profile_env,
@@ -1640,6 +1649,7 @@ impl RemoteLaunchPort for RemoteLaunch {
                         harness::launch_harness_version(session.harness_version.as_str()).into(),
                     ),
                     session_meta,
+                    warm,
                     // Every launch, so a rename shows on the machine after
                     // the next one.
                     labels: Box::new(LaunchLabels::new(

@@ -541,6 +541,7 @@ fn launch_of(id: &str, provider: &str) -> LinkFrame {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
     })
 }
@@ -918,6 +919,7 @@ async fn executor_shutdown_settles_launches_arriving_on_a_live_link() {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
+            warm: None,
             labels: Box::default(),
         })
     };

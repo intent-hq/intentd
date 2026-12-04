@@ -2009,6 +2009,7 @@ mod stop_acks {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
+            warm: None,
             labels: Box::default(),
             profile_env: None,
         }

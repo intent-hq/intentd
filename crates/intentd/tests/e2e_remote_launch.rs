@@ -66,6 +66,7 @@ mod secrets;
 mod setup_retry;
 mod sub_agents;
 mod transfer_import;
+mod warm_checkout;
 
 const TOKEN: &str = "abababababababababababababababababababababababababababababababab";
 

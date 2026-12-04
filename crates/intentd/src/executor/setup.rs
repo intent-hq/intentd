@@ -724,6 +724,88 @@ async fn spawn_and_wait(
     })
 }
 
+/// How long a warm script may run before it is killed, as on a backend.
+const WARM_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// How much of a failed warm script's output its log line keeps.
+const WARM_TAIL_BYTES: usize = 4 * 1024;
+
+/// Run the repository's warm `script` in the warm template `dir` (node-link
+/// "Warm checkouts"), with the setup script's shell and environment and
+/// `INTENT_REPO_CACHE_WARM=1`, in its own process group, for at most an
+/// hour. The script file is written beside `dir`, never in it. Returns
+/// whether it exited with 0.
+pub(super) async fn run_warm(pty: &PtyHost, dir: &Path, script: &str) -> bool {
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let file = parent.join(format!(
+        ".warm-{}.sh",
+        intent_core::node_link::LinkId::new_v4()
+    ));
+    if let Err(error) = intent_services::feature_api::write_private_script(&file, script).await {
+        tracing::warn!(%error, "node: could not write the warm script");
+        return false;
+    }
+    let vars = [
+        ("WORKTREE_PATH", dir.to_string_lossy().into_owned()),
+        ("INTENT_REPO_CACHE_WARM", "1".to_owned()),
+        ("INTENT_REMOTE_MACHINE", "1".to_owned()),
+    ];
+    let mut spec = SpawnSpec::new("remote-warm".to_owned(), "/bin/sh".to_owned());
+    spec.args = vec![
+        "-c".to_owned(),
+        intent_services::feature_api::SETUP_SCRIPT_WRAPPER.to_owned(),
+        "sh".to_owned(),
+        file.to_string_lossy().into_owned(),
+    ];
+    spec.env = saved_script_env_overlay(
+        Some(dir),
+        vars.iter().map(|(key, value)| (*key, value.as_str())),
+    );
+    spec.env_remove = scrubbed_env_vars_except(&spec.env);
+    spec.env_remove
+        .push(intent_git::node_git::SOCKET_ENV.to_owned());
+    spec.cwd = Some(dir.to_path_buf());
+    spec.workload = Some(intent_core::workload::Workload::new(
+        intent_core::workload::WorkloadKind::CacheWarm,
+        "remote warm script",
+    ));
+    spec.listed = false;
+    spec.scrollback_bytes = SCROLLBACK_BYTES;
+    let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = tail.clone();
+    spec.output_sink = Some(OutputSink::new(move |bytes: &[u8]| {
+        let mut tail = lock(&sink);
+        tail.extend_from_slice(bytes);
+        let excess = tail.len().saturating_sub(WARM_TAIL_BYTES);
+        tail.drain(..excess);
+    }));
+    let pty_id = match pty.spawn(spec) {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::warn!(%error, "node: could not start the warm script");
+            let _ = std::fs::remove_file(&file);
+            return false;
+        }
+    };
+    let exit = tokio::select! {
+        tail = pty.wait_exit(pty_id, ExitWait::SCRIPT, None) => Some(tail.exit),
+        () = tokio::time::sleep(WARM_TIMEOUT) => None,
+    };
+    pty.kill(pty_id).await;
+    let _ = std::fs::remove_file(&file);
+    let timed_out = exit.is_none();
+    let succeeded = exit
+        .flatten()
+        .is_some_and(|exit| exit.observed && exit.exit_code == 0);
+    if !succeeded {
+        let output = String::from_utf8_lossy(&lock(&tail)).trim().to_owned();
+        tracing::warn!(timed_out, %output, "node: the warm script failed; the machine keeps its previous warm template");
+    }
+    succeeded
+}
+
 /// The notice naming the submodules populated in the checkout that are not
 /// the agent's pins, or `None` when there are none.
 pub(super) fn unsent_notice(paths: &[String]) -> Option<String> {

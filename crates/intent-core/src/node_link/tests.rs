@@ -515,6 +515,7 @@ fn every_frame() -> Vec<LinkFrame> {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
+            warm: None,
             labels: Box::default(),
         }),
         LinkFrame::Prompt {
@@ -1373,6 +1374,7 @@ fn launch_profile_env_never_debug_renders_its_values() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
     };
     let rendered = format!("{command:?} {:?}", LinkFrame::Launch(command.clone()));
@@ -1411,6 +1413,7 @@ fn launch_without_a_profile_omits_profile_env() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
     };
     let wire = serde_json::to_value(&command).unwrap();
@@ -1850,6 +1853,7 @@ fn a_launch_with_a_checkout_needs_protocol_10() {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
+            warm: None,
             labels: Box::default(),
         })
     };
@@ -1890,6 +1894,7 @@ fn a_launch_with_mcp_proxies_needs_protocol_11_and_carries_names_only() {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
+            warm: None,
             labels: Box::default(),
         };
     let proxy = McpProxy {
@@ -1951,6 +1956,7 @@ fn a_launch_carries_the_harness_version_on_any_protocol() {
         resumed_from_disk: false,
         harness_version,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
     };
     let with = launch(Some("7.42".into()));
@@ -1994,6 +2000,7 @@ fn a_launch_into_another_agents_checkout_needs_protocol_13() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
         mcp_proxies: Vec::new(),
         compact_tool_descriptions: false,
@@ -2533,6 +2540,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
         mcp_proxies: Vec::new(),
         compact_tool_descriptions: false,
@@ -2557,6 +2565,7 @@ fn a_launchs_git_identity_is_optional_and_closed() {
             resumed_from_disk: false,
             harness_version: None,
             session_meta: None,
+            warm: None,
             labels: Box::default(),
             ..command.clone()
         })
@@ -2612,6 +2621,7 @@ fn labelled_launch(labels: LaunchLabels) -> LaunchCommand {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::new(labels),
     }
 }

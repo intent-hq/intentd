@@ -2042,7 +2042,7 @@ the cache is gone, create a new workspace instead.
 
 ## Prepare new workspaces faster with a warm script
 
-<!-- Sources: packages/intentd/crates/intent-svc-runtime/src/repo_cache_upkeep.rs; packages/intentd/crates/intent-git/src/repo_cache/upkeep.rs; packages/intentd/crates/intent-core/src/settings_file.rs. -->
+<!-- Sources: packages/intentd/crates/intent-svc-runtime/src/repo_cache_upkeep.rs; packages/intentd/crates/intent-git/src/repo_cache/upkeep.rs; packages/intentd/crates/intent-core/src/settings_file.rs; packages/intentd/crates/intent-git/src/node_git/warm.rs; packages/intentd/crates/intentd/src/executor/checkout.rs. -->
 
 When you create a workspace from a GitHub or GitLab repository, Intent copies it
 from a cached clone of the repository on the computer. On a filesystem that supports
@@ -2068,6 +2068,17 @@ was purged can still be restored: Intent clones the repository cache again.
 An orchestrator and a machine that only runs agents for another Intent (node mode) do
 neither. The warm script runs unattended with the same access as the setup script, from
 whatever the repository's default branch holds.
+
+Remote machines use the script too. When the workspace's own `.intent/config.json`
+sets `cacheWarmScript`, a machine builds a warm copy of the repository in the background
+after an agent's checkout is created there, and runs the script in it. Each later new
+agent checkout on that machine (sub-agents included) gets that copy's ignored folders,
+such as `node_modules` or `target`, before its setup script runs, so setup and the first
+build are faster. The first agent on a machine still starts cold. This needs a machine
+disk that supports copy-on-write (APFS, btrfs, XFS); elsewhere, and on cloud machines that
+start new for each agent, setup runs as before. The machine builds the copy again after
+`repoCacheRefreshHours` or when the script changes, and keeps the old copy if the script
+fails. Older versions may differ.
 
 ## Home workspace status icons
 
