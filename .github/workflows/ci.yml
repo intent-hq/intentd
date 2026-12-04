@@ -1966,8 +1966,10 @@ jobs:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-changed'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
     # A multi-crate selection compiles and runs each scope sequentially.
-    # Shared-runner coverage can exceed 30 minutes while still making progress.
-    timeout-minutes: 60
+    # Shared-runner coverage can exceed 30 minutes while still making progress;
+    # a Cargo.lock or manifest change selects the full suite (~55 minutes).
+    # Test phases (75 + 8) plus 2 minutes, per scripts/test-ci-test-policy.py.
+    timeout-minutes: 85
     env:
       # WarpBuild runners preset NODE_OPTIONS (GitHub-hosted runners do not), and
       # the ACP callback fixture refuses any NODE_OPTIONS injection; clear it so
@@ -2164,7 +2166,9 @@ jobs:
         id: home-intent
         run: python3 -I -B scripts/home-intent-guard.py snapshot "$RUNNER_TEMP/home-intent-changed.json"
       - name: Run changed tests under llvm-cov
-        timeout-minutes: 50
+        # The full suite (selected by a lockfile or manifest change) needs
+        # ~55 minutes instrumented; 50 timed it out (intentd#4046).
+        timeout-minutes: 75
         if: steps.select.outputs.has_selection == 'true'
         # Armed bound-caller seam — see coverage-e2e's run step. The
         # script also enforces the same policy at its test launch boundary.
