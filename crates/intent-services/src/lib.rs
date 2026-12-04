@@ -140,7 +140,6 @@ mod discussion_activity;
 mod discussion_delivery;
 mod discussion_ops;
 mod disk_usage;
-mod storage_guard;
 mod drafts;
 mod enhance_ops;
 mod event_ops;
@@ -164,6 +163,7 @@ mod pending_delete_sweep;
 pub mod replica;
 pub mod self_fence;
 pub mod settings_store_follower;
+mod storage_guard;
 pub mod tx_events;
 mod workspace_mutations;
 
@@ -21302,7 +21302,7 @@ impl WorkspaceApi for Services {
 
     fn storage_scan(&self, force: bool) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
-            let res = self.storage_scan_op(force).await?;
+            let res = self.storage_scan_op(force)?;
             serde_json::to_value(res)
                 .map_err(|e| Error::Internal(format!("serialize storage.scan: {e}")))
         })

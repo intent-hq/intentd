@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use intent_core::{now_iso, Result as CoreResult, Workspace, WorkspaceApi, WorkspaceId, WorkspaceStatus};
+use intent_core::{
+    now_iso, Result as CoreResult, Workspace, WorkspaceApi, WorkspaceId, WorkspaceStatus,
+};
 use intent_services::{EventBus, Services, SettingsRegistry};
 use intent_store::Store;
 use intent_transport::{
@@ -130,41 +132,36 @@ fn git_init_commit(repo: &Path) {
         vec!["config", "user.email", "test@intent.local"],
         vec!["config", "user.name", "Test"],
     ] {
-        assert!(
-            Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .status()
-                .expect("git")
-                .success()
-        );
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .status()
+            .expect("git")
+            .success());
     }
     // Create a git-tracked `build/` directory that MUST be protected.
     let tracked_build = repo.join("build");
     std::fs::create_dir_all(&tracked_build).expect("mkdir tracked build");
     std::fs::write(tracked_build.join("tracked.txt"), vec![b'T'; 128 * 1024]).expect("write");
     std::fs::write(repo.join(".gitignore"), "target/\n").expect("gitignore");
-    assert!(
-        Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["add", "."])
-            .status()
-            .expect("git add")
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["commit", "-q", "-m", "initial"])
-            .status()
-            .expect("git commit")
-            .success()
-    );
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["add", "."])
+        .status()
+        .expect("git add")
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["commit", "-q", "-m", "initial"])
+        .status()
+        .expect("git commit")
+        .success());
 }
 
+#[cfg(unix)]
 fn set_mtime_hours_ago(path: &Path, hours: u64) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -172,13 +169,23 @@ fn set_mtime_hours_ago(path: &Path, hours: u64) {
         .as_secs()
         .saturating_sub(hours * 3600);
     let ts = libc::timespec {
-        tv_sec: secs as libc::time_t,
+        tv_sec: secs.cast_signed(),
         tv_nsec: 0,
     };
     let times = [ts, ts];
     let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap();
     unsafe {
         libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mtime_hours_ago(path: &Path, hours: u64) {
+    let target = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(hours * 3600))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    if let Ok(file) = std::fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(target);
     }
 }
 
@@ -232,8 +239,11 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
     std::fs::write(archived_repo.join("uncommitted.rs"), "// dirty work").expect("dirty file");
     let untracked_target = archived_repo.join("target");
     std::fs::create_dir_all(&untracked_target).expect("mkdir target");
-    std::fs::write(untracked_target.join("artifact.bin"), vec![0x22; 256 * 1024])
-        .expect("write target");
+    std::fs::write(
+        untracked_target.join("artifact.bin"),
+        vec![0x22; 256 * 1024],
+    )
+    .expect("write target");
     store
         .insert_workspace(&Workspace {
             id: archived_id.clone(),
@@ -274,11 +284,41 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
         .await
         .expect("insert active");
 
+    // 3b. Idle workspace whose git checkout itself is named `build/` (must NOT
+    //     be classified as a disposable build artifact!) and `.repo-cache/.evicted`
+    //     recovery metadata (must NOT be classified as disposable trash!).
+    let checkout_ws_id = WorkspaceId::from("idle-checkout-build-ws");
+    let checkout_named_build = workspaces_root.join(checkout_ws_id.as_str()).join("build");
+    git_init_commit(&checkout_named_build);
+    let old_build_ts = "2025-01-01T00:00:00Z".to_string();
+    store
+        .insert_workspace(&Workspace {
+            id: checkout_ws_id.clone(),
+            title: "Build Repo".into(),
+            status: WorkspaceStatus::Active,
+            worktree_path: Some(checkout_named_build.to_string_lossy().into_owned()),
+            created_at: old_build_ts.clone(),
+            updated_at: old_build_ts.clone(),
+            last_activity: Some(old_build_ts),
+            ..Default::default()
+        })
+        .await
+        .expect("insert checkout-named-build ws");
+
+    let evicted_meta = workspaces_root
+        .join(".repo-cache")
+        .join(".evicted")
+        .join("owner");
+    std::fs::create_dir_all(&evicted_meta).expect("mkdir .evicted");
+    let evicted_file = evicted_meta.join("repo");
+    std::fs::write(&evicted_file, vec![b'x'; 16 * 1024]).expect("write .evicted record");
+    set_mtime_hours_ago(&workspaces_root.join(".repo-cache/.evicted"), 3);
+
     // 4. Seed disk-space samples showing 1 GiB/hour consumption rate.
     let now = chrono::Utc::now();
     for i in (0..4).rev() {
         let ts = (now - chrono::Duration::minutes(i * 15)).to_rfc3339();
-        let avail = 20u64 * 1024 * 1024 * 1024 - (3 - i as u64) * 256 * 1024 * 1024;
+        let avail = 20u64 * 1024 * 1024 * 1024 - (3 - i.cast_unsigned()) * 256 * 1024 * 1024;
         store
             .record_disk_space_sample(&ts, avail, 100 * 1024 * 1024 * 1024, Some("/"))
             .await
@@ -316,16 +356,26 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
 
     let mut status = Value::Null;
     for attempt in 0..40 {
-        let resp = rpc(&mut ws, 10 + attempt, "storage.status", json!({ "rangeHours": 24 })).await;
+        let resp = rpc(
+            &mut ws,
+            10 + attempt,
+            "storage.status",
+            json!({ "rangeHours": 24 }),
+        )
+        .await;
         assert!(resp.get("error").is_none(), "status err: {resp}");
         let res = resp["result"].clone();
-        if res["inventory"]["scannedAt"].is_string() && res["inventory"]["scanning"] == json!(false) {
+        if res["inventory"]["scannedAt"].is_string() && res["inventory"]["scanning"] == json!(false)
+        {
             status = res;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(status["inventory"]["scannedAt"].is_string(), "scan did not finish: {status}");
+    assert!(
+        status["inventory"]["scannedAt"].is_string(),
+        "scan did not finish: {status}"
+    );
 
     // Verify rate & history.
     assert_eq!(status["history"].as_array().unwrap().len(), 4);
@@ -342,11 +392,17 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
         "dirty archived workspace must be protected"
     );
     assert!(
-        status["inventory"]["protectedTrackedCount"].as_u64().unwrap() >= 1,
+        status["inventory"]["protectedTrackedCount"]
+            .as_u64()
+            .unwrap()
+            >= 1,
         "git-tracked build/ must be protected"
     );
     assert!(
-        status["inventory"]["activeWorkspacesBytes"].as_u64().unwrap() > 0,
+        status["inventory"]["activeWorkspacesBytes"]
+            .as_u64()
+            .unwrap()
+            > 0,
         "active workspace must be counted as protected active"
     );
 
@@ -364,16 +420,30 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
 
     // Ensure tracked build/ and active workspace target/ are NOT in the list.
     assert!(
-        !items.iter().any(|i| i["path"].as_str().unwrap().contains("active-recent-ws")),
+        !items
+            .iter()
+            .any(|i| i["path"].as_str().unwrap().contains("active-recent-ws")),
         "active workspace must never be listed"
     );
     assert!(
         !items.iter().any(|i| i["artifactType"] == "build"),
-        "git-tracked build/ must never be listed"
+        "git-tracked build/ and checkout named build/ must never be listed"
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|i| i["path"].as_str().unwrap().contains(".evicted")),
+        ".repo-cache/.evicted recovery metadata must never be listed as trash"
     );
 
     // Dry-run cleanup should not delete anything.
-    let dry = rpc(&mut ws, 100, "storage.runCleanup", json!({ "dryRun": true })).await;
+    let dry = rpc(
+        &mut ws,
+        100,
+        "storage.runCleanup",
+        json!({ "dryRun": true }),
+    )
+    .await;
     assert_eq!(dry["result"]["dryRun"], true);
     assert!(untracked_target.exists());
     assert!(stale_tmp.exists());
@@ -383,11 +453,20 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
         tmp_item["id"].as_str().unwrap().to_string(),
         target_item["id"].as_str().unwrap().to_string(),
     ];
-    let del = rpc(&mut ws, 101, "storage.delete", json!({ "itemIds": del_ids })).await;
+    let del = rpc(
+        &mut ws,
+        101,
+        "storage.delete",
+        json!({ "itemIds": del_ids }),
+    )
+    .await;
     assert!(del.get("error").is_none(), "delete err: {del}");
     assert_eq!(del["result"]["deleted"].as_array().unwrap().len(), 2);
     assert!(!stale_tmp.exists(), "stale OS temp dir should be deleted");
-    assert!(!untracked_target.exists(), "untracked target/ should be deleted");
+    assert!(
+        !untracked_target.exists(),
+        "untracked target/ should be deleted"
+    );
     assert!(
         archived_repo.join("uncommitted.rs").exists(),
         "dirty workspace source file must stay untouched"

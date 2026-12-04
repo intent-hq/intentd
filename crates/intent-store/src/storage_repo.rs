@@ -17,6 +17,11 @@ pub struct DiskSpaceSampleRow {
 }
 
 impl Store {
+    /// Persist one host disk space sample (upserting on `sampled_at`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database write fails.
     pub async fn record_disk_space_sample(
         &self,
         sampled_at: &str,
@@ -32,6 +37,11 @@ impl Store {
         )
     }
 
+    /// List disk space samples recorded at or after `since` in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
     pub async fn list_disk_space_samples_since(
         &self,
         since: &str,
@@ -40,14 +50,29 @@ impl Store {
         dispatch!(self, backend => backend.list_disk_space_samples_since(since, limit).await)
     }
 
+    /// Delete disk space samples recorded at or before `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database delete fails.
     pub async fn prune_disk_space_samples_before(&self, cutoff: &str) -> Result<u64> {
         dispatch!(self, backend => backend.prune_disk_space_samples_before(cutoff).await)
     }
 
+    /// Record one completed storage cleanup audit entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database write fails.
     pub async fn record_storage_cleanup(&self, entry: &StorageCleanupLogEntry) -> Result<()> {
         dispatch!(self, backend => backend.record_storage_cleanup(entry).await)
     }
 
+    /// List recent storage cleanup audit entries, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database query fails.
     pub async fn list_recent_storage_cleanups(
         &self,
         limit: u32,
@@ -55,12 +80,22 @@ impl Store {
         dispatch!(self, backend => backend.list_recent_storage_cleanups(limit).await)
     }
 
+    /// Delete storage cleanup audit entries recorded at or before `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database delete fails.
     pub async fn prune_storage_cleanup_log_before(&self, cutoff: &str) -> Result<u64> {
         dispatch!(self, backend => backend.prune_storage_cleanup_log_before(cutoff).await)
     }
 }
 
 impl crate::SqliteStore {
+    /// Persist one host disk space sample (upserting on `sampled_at`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `SQLite` insert fails.
     pub async fn record_disk_space_sample(
         &self,
         sampled_at: &str,
@@ -86,6 +121,11 @@ impl crate::SqliteStore {
         Ok(())
     }
 
+    /// List disk space samples recorded at or after `since` in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `SQLite` query fails.
     pub async fn list_disk_space_samples_since(
         &self,
         since: &str,
@@ -114,6 +154,11 @@ impl crate::SqliteStore {
             .collect())
     }
 
+    /// Delete disk space samples recorded at or before `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `SQLite` delete fails.
     pub async fn prune_disk_space_samples_before(&self, cutoff: &str) -> Result<u64> {
         let result = sqlx::query("DELETE FROM disk_space_sample WHERE sampled_at <= ?")
             .bind(cutoff)
@@ -123,6 +168,11 @@ impl crate::SqliteStore {
         Ok(result.rows_affected())
     }
 
+    /// Record one completed storage cleanup audit entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `SQLite` insert fails.
     pub async fn record_storage_cleanup(&self, entry: &StorageCleanupLogEntry) -> Result<()> {
         sqlx::query(
             "INSERT INTO storage_cleanup_log (id, deleted_at, path, category, tier, bytes_freed, trigger)
@@ -142,6 +192,11 @@ impl crate::SqliteStore {
         Ok(())
     }
 
+    /// List recent storage cleanup audit entries, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `SQLite` query fails.
     pub async fn list_recent_storage_cleanups(
         &self,
         limit: u32,
@@ -170,6 +225,11 @@ impl crate::SqliteStore {
             .collect())
     }
 
+    /// Delete storage cleanup audit entries recorded at or before `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `SQLite` delete fails.
     pub async fn prune_storage_cleanup_log_before(&self, cutoff: &str) -> Result<u64> {
         let result = sqlx::query("DELETE FROM storage_cleanup_log WHERE deleted_at <= ?")
             .bind(cutoff)

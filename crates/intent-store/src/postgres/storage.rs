@@ -10,6 +10,11 @@ use crate::storage_repo::DiskSpaceSampleRow;
 use super::{db, PgStore};
 
 impl PgStore {
+    /// Persist one host disk space sample (upserting on `sampled_at`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Postgres transaction fails.
     pub async fn record_disk_space_sample(
         &self,
         sampled_at: &str,
@@ -37,6 +42,11 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    /// List disk space samples recorded at or after `since` in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Postgres query fails.
     pub async fn list_disk_space_samples_since(
         &self,
         since: &str,
@@ -68,6 +78,11 @@ impl PgStore {
             .collect())
     }
 
+    /// Delete disk space samples recorded at or before `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Postgres delete fails.
     pub async fn prune_disk_space_samples_before(&self, cutoff: &str) -> Result<u64> {
         let mut tx = self.begin_write().await?;
         let result = sqlx::query(
@@ -83,6 +98,11 @@ impl PgStore {
         Ok(result.rows_affected())
     }
 
+    /// Record one completed storage cleanup audit entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Postgres insert fails.
     pub async fn record_storage_cleanup(&self, entry: &StorageCleanupLogEntry) -> Result<()> {
         let mut tx = self.begin_write().await?;
         sqlx::query(
@@ -104,6 +124,11 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
+    /// List recent storage cleanup audit entries, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Postgres query fails.
     pub async fn list_recent_storage_cleanups(
         &self,
         limit: u32,
@@ -136,6 +161,11 @@ impl PgStore {
             .collect())
     }
 
+    /// Delete storage cleanup audit entries recorded at or before `cutoff`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Postgres delete fails.
     pub async fn prune_storage_cleanup_log_before(&self, cutoff: &str) -> Result<u64> {
         let mut tx = self.begin_write().await?;
         let result = sqlx::query(

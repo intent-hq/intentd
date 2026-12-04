@@ -115,12 +115,20 @@ pub(crate) struct StoragePolicy {
     pub auto_cleanup_include_archived_workspaces: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoragePressureState {
+    Normal,
+    LowSpace,
+    PredictedExhaustion,
+}
+
 #[derive(Default)]
 struct CachedStorageState {
     inventory: StorageInventorySnapshot,
     items_by_id: HashMap<String, StorageReclaimableItem>,
     scanned_instant: Option<Instant>,
     latest_volume: Option<StorageVolumeSnapshot>,
+    last_pressure_state: Option<StoragePressureState>,
 }
 
 /// Shared process-local state for storage scanning, caching, and cleanup.
@@ -206,9 +214,7 @@ fn measure_tree_parallel(root: &Path) -> TreeStats {
     #[cfg(unix)]
     let root_dev = root_meta.dev();
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6))
-        .unwrap_or(4);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
 
     let queue = Mutex::new((VecDeque::from([root.to_path_buf()]), 0usize));
     let cv = Condvar::new();
@@ -255,9 +261,8 @@ fn measure_tree_parallel(root: &Path) -> TreeStats {
                             } else {
                                 #[cfg(unix)]
                                 if meta.nlink() > 1 {
-                                    let mut seen = seen_hardlinks
-                                        .lock()
-                                        .expect("hardlink set poisoned");
+                                    let mut seen =
+                                        seen_hardlinks.lock().expect("hardlink set poisoned");
                                     if !seen.insert((meta.dev(), meta.ino())) {
                                         continue;
                                     }
@@ -329,6 +334,7 @@ fn mtime_age_secs(path: &Path, now_secs: f64) -> f64 {
     (now_secs - dur.as_secs_f64()).max(0.0)
 }
 
+#[expect(clippy::cast_precision_loss)]
 fn parse_rfc3339_epoch_secs(iso: &str) -> Option<f64> {
     let parsed =
         time::OffsetDateTime::parse(iso, &time::format_description::well_known::Rfc3339).ok()?;
@@ -362,9 +368,15 @@ fn is_intent_temp_name(name: &str) -> bool {
 }
 
 /// Find candidate build artifact directories under `dir` up to `max_depth`,
-/// never entering `.git` and never recursing inside an already matched artifact
+/// never entering `.git`, never selecting a directory that is itself a Git
+/// repository root, and never recursing inside an already matched artifact
 /// directory (preventing double-counting).
-fn find_build_artifact_dirs(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<(PathBuf, String)>) {
+fn find_build_artifact_dirs(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(PathBuf, String)>,
+) {
     if depth > max_depth {
         return;
     }
@@ -383,12 +395,40 @@ fn find_build_artifact_dirs(dir: &Path, depth: usize, max_depth: usize, out: &mu
             continue;
         }
         let child = entry.path();
-        if is_build_artifact_name(&name) {
+        // Never treat a Git checkout/repository root named e.g. `build` or
+        // `target` as a disposable build artifact; recurse inside it instead.
+        if is_build_artifact_name(&name) && !child.join(".git").exists() {
             out.push((child, name));
             continue;
         }
         find_build_artifact_dirs(&child, depth + 1, max_depth, out);
     }
+}
+
+/// Returns `true` if `dir` contains a nested `.git` directory or file up to
+/// `max_depth` levels down (protecting nested repositories/submodules inside a
+/// directory that happens to match a build-artifact name).
+fn contains_nested_git_dir(dir: &Path, max_depth: usize) -> bool {
+    if max_depth == 0 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == ".git" {
+            return true;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() && !ft.is_symlink() && contains_nested_git_dir(&entry.path(), max_depth - 1)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Find enclosing git repository root for `path` (stopping at `stop_at`).
@@ -405,8 +445,13 @@ fn enclosing_git_root(path: &Path, stop_at: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Verify that a candidate build artifact directory has ZERO git-tracked files.
+/// Verify that a candidate build artifact directory is neither itself a Git
+/// repository root nor enclosing a nested Git repository, and has ZERO
+/// git-tracked files in any enclosing repository.
 fn is_artifact_untracked(artifact_path: &Path, workspaces_root: &Path) -> bool {
+    if artifact_path.join(".git").exists() || contains_nested_git_dir(artifact_path, 6) {
+        return false;
+    }
     let Some(git_root) = enclosing_git_root(artifact_path, workspaces_root) else {
         return true;
     };
@@ -423,7 +468,7 @@ fn is_artifact_untracked(artifact_path: &Path, workspaces_root: &Path) -> bool {
     else {
         return false;
     };
-    output.status.success() && output.stdout.iter().all(|b| b.is_ascii_whitespace())
+    output.status.success() && output.stdout.iter().all(u8::is_ascii_whitespace)
 }
 
 /// Verify whether an entire workspace folder has zero uncommitted edits and
@@ -451,7 +496,7 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
             .args(["status", "--porcelain", "--untracked-files=normal"])
             .output()
             .map_err(|e| Error::Internal(format!("git status check failed: {e}")))?;
-        if !status.status.success() || !status.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        if !status.status.success() || !status.stdout.iter().all(u8::is_ascii_whitespace) {
             return Ok(false);
         }
         let ahead = Command::new("git")
@@ -476,7 +521,7 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
                 .args(["branch", "-r", "--contains", "HEAD"])
                 .output()
                 .map_err(|e| Error::Internal(format!("git branch -r check failed: {e}")))?;
-            if !remote.status.success() || remote.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+            if !remote.status.success() || remote.stdout.iter().all(u8::is_ascii_whitespace) {
                 return Ok(false);
             }
         }
@@ -484,97 +529,55 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Scan individual per-repo slots under `<workspaces_root>/.repo-cache` rather
-/// than deleting the entire cache monolithically.
-fn collect_repo_cache_slots(cache_root: &Path, now_secs: f64, items: &mut Vec<StorageReclaimableItem>) {
-    let Ok(owners) = std::fs::read_dir(cache_root) else {
-        return;
-    };
-    for owner_entry in owners.flatten() {
-        let Ok(ft) = owner_entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        let owner_name = owner_entry.file_name().to_string_lossy().into_owned();
-        if matches!(owner_name.as_str(), ".staging" | ".warm-state") {
-            continue;
-        }
-        if matches!(owner_name.as_str(), ".trash" | ".evicted") {
-            let p = owner_entry.path();
-            let age = mtime_age_secs(&p, now_secs);
-            if age >= TRASH_GRACE_SECS {
-                let stats = measure_tree_parallel(&p);
-                if stats.bytes >= MIN_TEMP_ITEM_BYTES {
-                    items.push(StorageReclaimableItem {
-                        id: stable_item_id(&p),
-                        tier: 1,
-                        category: "orphaned_trash".to_string(),
-                        label: format!(".repo-cache/{owner_name}"),
-                        path: p.to_string_lossy().into_owned(),
-                        bytes: stats.bytes,
-                        file_count: stats.file_count,
-                        idle_days: age / 86_400.0,
-                        workspace_id: None,
-                        workspace_title: None,
-                        artifact_type: None,
-                        auto_eligible: true,
-                        reason: "Evicted or trashed repo cache directory".to_string(),
-                    });
-                }
-            }
-            continue;
-        }
-        if owner_name == "qualified" {
-            if let Ok(hosts) = std::fs::read_dir(owner_entry.path()) {
-                for host in hosts.flatten() {
-                    if host.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        collect_owner_repo_slots(
-                            &host.path(),
-                            &format!("qualified/{}", host.file_name().to_string_lossy()),
-                            now_secs,
-                            items,
-                        );
-                    }
-                }
-            }
-            continue;
-        }
-        collect_owner_repo_slots(&owner_entry.path(), &owner_name, now_secs, items);
-    }
-}
-
-fn collect_owner_repo_slots(
-    owner_dir: &Path,
-    label_prefix: &str,
+/// Scan individual per-repo slots under `<workspaces_root>/.repo-cache` via
+/// the canonical upkeep slot list (leaving `.evicted` recovery metadata,
+/// `.staging`, `.warm-state`, and `qualified` untouched). Only `.trash` is
+/// classified as Tier 1 disposable trash.
+fn collect_repo_cache_slots(
+    cache_root: &Path,
     now_secs: f64,
     items: &mut Vec<StorageReclaimableItem>,
 ) {
-    let Ok(repos) = std::fs::read_dir(owner_dir) else {
-        return;
-    };
-    for repo in repos.flatten() {
-        let Ok(ft) = repo.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
+    let trash_dir = cache_root.join(".trash");
+    if trash_dir.is_dir()
+        && !std::fs::symlink_metadata(&trash_dir).map_or(true, |m| m.file_type().is_symlink())
+    {
+        let age = mtime_age_secs(&trash_dir, now_secs);
+        if age >= TRASH_GRACE_SECS {
+            let stats = measure_tree_parallel(&trash_dir);
+            if stats.bytes >= MIN_TEMP_ITEM_BYTES {
+                items.push(StorageReclaimableItem {
+                    id: stable_item_id(&trash_dir),
+                    tier: 1,
+                    category: "orphaned_trash".to_string(),
+                    label: ".repo-cache/.trash".to_string(),
+                    path: trash_dir.to_string_lossy().into_owned(),
+                    bytes: stats.bytes,
+                    file_count: stats.file_count,
+                    idle_days: age / 86_400.0,
+                    workspace_id: None,
+                    workspace_title: None,
+                    artifact_type: None,
+                    auto_eligible: true,
+                    reason: "Trashed repo cache directory".to_string(),
+                });
+            }
         }
-        let repo_name = repo.file_name().to_string_lossy().into_owned();
-        let p = repo.path();
-        let age = mtime_age_secs(&p, now_secs);
+    }
+
+    for slot in intent_git::repo_cache::upkeep::list_cache_slots(cache_root) {
+        let age = mtime_age_secs(&slot.path, now_secs);
         if age < TRASH_GRACE_SECS {
             continue;
         }
-        let stats = measure_tree_parallel(&p);
+        let stats = measure_tree_parallel(&slot.path);
         if stats.bytes >= MIN_ARTIFACT_ITEM_BYTES {
             items.push(StorageReclaimableItem {
-                id: stable_item_id(&p),
+                id: stable_item_id(&slot.path),
                 tier: 2,
                 category: "repo_cache".to_string(),
-                label: format!("Repo cache · {label_prefix}/{repo_name}"),
-                path: p.to_string_lossy().into_owned(),
+                label: format!("Repo cache · {}/{}", slot.owner, slot.repo),
+                path: slot.path.to_string_lossy().into_owned(),
                 bytes: stats.bytes,
                 file_count: stats.file_count,
                 idle_days: age / 86_400.0,
@@ -582,7 +585,8 @@ fn collect_owner_repo_slots(
                 workspace_title: None,
                 artifact_type: None,
                 auto_eligible: true,
-                reason: "Warm repository cache (automatically rebuilt on next checkout)".to_string(),
+                reason: "Warm repository cache (automatically rebuilt on next checkout)"
+                    .to_string(),
             });
         }
     }
@@ -598,12 +602,16 @@ struct ScanInputs {
     policy: StoragePolicy,
 }
 
-fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<String, StorageReclaimableItem>) {
+fn run_blocking_scan(
+    inputs: &ScanInputs,
+) -> (
+    StorageInventorySnapshot,
+    HashMap<String, StorageReclaimableItem>,
+) {
     let started = Instant::now();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
+        .map_or(0.0, |d| d.as_secs_f64());
 
     let mut items: Vec<StorageReclaimableItem> = Vec::new();
     let mut active_workspaces_bytes: u64 = 0;
@@ -648,7 +656,10 @@ fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<S
                                 id: stable_item_id(&sp),
                                 tier: 1,
                                 category: "agent_tmp".to_string(),
-                                label: format!("Agent temp · {}", sub.file_name().to_string_lossy()),
+                                label: format!(
+                                    "Agent temp · {}",
+                                    sub.file_name().to_string_lossy()
+                                ),
                                 path: sp.to_string_lossy().into_owned(),
                                 bytes: stats.bytes,
                                 file_count: stats.file_count,
@@ -694,7 +705,12 @@ fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<S
     if inputs.data_dir.exists() {
         let today = {
             let now = time::OffsetDateTime::now_utc();
-            format!("{:04}-{:02}-{:02}", now.year(), u8::from(now.month()), now.day())
+            format!(
+                "{:04}-{:02}-{:02}",
+                now.year(),
+                u8::from(now.month()),
+                now.day()
+            )
         };
         if let Ok(entries) = std::fs::read_dir(&inputs.data_dir) {
             for entry in entries.flatten() {
@@ -786,7 +802,12 @@ fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<S
                             }
                         }
                     }
-                } else if name.starts_with("intentd.") && name.ends_with(".log") && !name.contains(&today) {
+                } else if name.starts_with("intentd.")
+                    && Path::new(&name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+                    && !name.contains(&today)
+                {
                     let stats = measure_tree_parallel(&p);
                     if stats.bytes >= MIN_TEMP_ITEM_BYTES {
                         items.push(StorageReclaimableItem {
@@ -883,9 +904,10 @@ fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<S
                             .as_deref()
                             .or(Some(w.updated_at.as_str()))
                             .and_then(parse_rfc3339_epoch_secs);
-                        let age = ts
-                            .map(|t| (now_secs - t).max(0.0))
-                            .unwrap_or_else(|| mtime_age_secs(&p, now_secs));
+                        let age = ts.map_or_else(
+                            || mtime_age_secs(&p, now_secs),
+                            |t| (now_secs - t).max(0.0),
+                        );
                         ("archived", age)
                     }
                     Some(w) => {
@@ -894,9 +916,10 @@ fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<S
                             .as_deref()
                             .or(Some(w.updated_at.as_str()))
                             .and_then(parse_rfc3339_epoch_secs);
-                        let age = ts
-                            .map(|t| (now_secs - t).max(0.0))
-                            .unwrap_or_else(|| mtime_age_secs(&p, now_secs));
+                        let age = ts.map_or_else(
+                            || mtime_age_secs(&p, now_secs),
+                            |t| (now_secs - t).max(0.0),
+                        );
                         ("active", age)
                     }
                 };
@@ -1029,7 +1052,11 @@ fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<S
             count,
         })
         .collect();
-    by_category.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.category.cmp(&b.category)));
+    by_category.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.category.cmp(&b.category))
+    });
 
     let items_by_id: HashMap<String, StorageReclaimableItem> =
         items.iter().map(|i| (i.id.clone(), i.clone())).collect();
@@ -1054,6 +1081,11 @@ fn run_blocking_scan(inputs: ScanInputs) -> (StorageInventorySnapshot, HashMap<S
 /// smoothed per-point consumption rates for the chart's right axis, and
 /// compute the summary consumption rate + predicted time to exhaustion via
 /// linear regression over the recent window.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 pub(crate) fn compute_rate_and_history(
     raw_samples: &[intent_store::DiskSpaceSampleRow],
     volume: Option<&StorageVolumeSnapshot>,
@@ -1126,7 +1158,7 @@ pub(crate) fn compute_rate_and_history(
     }
 
     // Recent-window linear regression for summary rate + exhaustion prediction.
-    let latest_t = parsed.last().map(|(t, _)| *t).unwrap_or(0.0);
+    let latest_t = parsed.last().map_or(0.0, |(t, _)| *t);
     let mut window_secs = 3600.0;
     let mut window_pts: Vec<(f64, f64)> = parsed
         .iter()
@@ -1172,6 +1204,7 @@ pub(crate) fn compute_rate_and_history(
     )
 }
 
+#[expect(clippy::cast_precision_loss)]
 fn linear_regression_consumption_rate(points: &[(f64, f64)]) -> f64 {
     if points.len() < 2 {
         return 0.0;
@@ -1262,6 +1295,7 @@ fn remove_path_safely(target: &Path, workspaces_root: Option<&Path>) -> std::io:
 
 impl Services {
     #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
     pub fn with_storage_temp_roots(self, roots: Vec<PathBuf>) -> Self {
         self.storage_guard.set_temp_roots_override(Some(roots));
         self
@@ -1288,10 +1322,9 @@ impl Services {
         if let Some(ref root) = self.workspaces_root {
             return Some(root.clone());
         }
-        let (root_pinned, location) = self
-            .settings_registry
-            .as_deref()
-            .map(|r| {
+        let (root_pinned, location) = self.settings_registry.as_deref().map_or_else(
+            || (false, String::new()),
+            |r| {
                 let snap = r.snapshot();
                 (
                     snap.origin("workspaces.root") == Some(SettingOrigin::Flag),
@@ -1301,8 +1334,8 @@ impl Services {
                         .clone()
                         .unwrap_or_default(),
                 )
-            })
-            .unwrap_or_else(|| (false, String::new()));
+            },
+        );
         try_workspaces_provisioning_parent(root_pinned, &location)
     }
 
@@ -1310,17 +1343,25 @@ impl Services {
         &self.script_output_config.data_dir
     }
 
-    /// Collect active workspace IDs (running/active agents) and their temp dirs.
+    /// Collect active workspace IDs (running/active agents or live scripts)
+    /// and active agent temp dirs.
     async fn collect_active_usage_guards(&self) -> (HashSet<String>, HashSet<PathBuf>) {
         let mut active_ws = HashSet::new();
         let mut active_tmp = HashSet::new();
         let tmp_root = intent_core::agent_tmp::agent_tmp_root(self.storage_data_dir());
         if let Ok(workspaces) = self
             .store
-            .list_workspaces(WorkspaceListFilter::ACTIVE)
+            .list_workspaces(WorkspaceListFilter::WITH_ARCHIVED)
             .await
         {
             for ws in workspaces {
+                if self
+                    .ports
+                    .runtime()
+                    .workspace_any_script_running(self, &ws.id)
+                {
+                    active_ws.insert(ws.id.as_str().to_string());
+                }
                 if let Ok(agents) = self.store.list_active_agent_session_summaries(&ws.id).await {
                     for agent in agents {
                         if agent.is_active && agent.retired_at.is_none() {
@@ -1338,7 +1379,18 @@ impl Services {
         (active_ws, active_tmp)
     }
 
-    fn emit_storage_event(&self, event_type: &str, data: serde_json::Value) -> NewEvent {
+    async fn workspace_has_active_agent(&self, ws_id: &WorkspaceId) -> bool {
+        self.store
+            .list_active_agent_session_summaries(ws_id)
+            .await
+            .is_ok_and(|agents| {
+                agents
+                    .iter()
+                    .any(|agent| agent.is_active && agent.retired_at.is_none())
+            })
+    }
+
+    fn emit_storage_event(event_type: &str, data: serde_json::Value) -> NewEvent {
         NewEvent {
             workspace_id: WorkspaceId::from_string(String::new()),
             timestamp: now_iso(),
@@ -1363,8 +1415,7 @@ impl Services {
                     .expect("storage guard poisoned");
                 guard
                     .scanned_instant
-                    .map(|t| t.elapsed() >= INVENTORY_STALE_AFTER)
-                    .unwrap_or(true)
+                    .is_none_or(|t| t.elapsed() >= INVENTORY_STALE_AFTER)
             };
             if !stale {
                 return StorageScanResponse {
@@ -1425,7 +1476,7 @@ impl Services {
             .and_then(sample_volume_for_root);
 
         let (snapshot, by_id) = tokio::task::spawn_blocking(move || {
-            run_blocking_scan(ScanInputs {
+            run_blocking_scan(&ScanInputs {
                 workspaces_root: ws_root,
                 data_dir,
                 temp_roots,
@@ -1448,13 +1499,13 @@ impl Services {
             guard.items_by_id = by_id;
             guard.scanned_instant = Some(Instant::now());
             if volume.is_some() {
-                guard.latest_volume = volume.clone();
+                guard.latest_volume.clone_from(&volume);
             }
         }
 
         publish_event(
             self.event_bus.as_ref(),
-            self.emit_storage_event(
+            Self::emit_storage_event(
                 STORAGE_UPDATED,
                 serde_json::json!({
                     "scannedAt": snapshot.scanned_at,
@@ -1504,8 +1555,7 @@ impl Services {
                 .expect("storage guard poisoned");
             let stale = guard
                 .scanned_instant
-                .map(|t| t.elapsed() >= INVENTORY_STALE_AFTER)
-                .unwrap_or(true);
+                .is_none_or(|t| t.elapsed() >= INVENTORY_STALE_AFTER);
             (guard.latest_volume.clone(), guard.inventory.clone(), stale)
         };
 
@@ -1548,7 +1598,7 @@ impl Services {
     }
 
     /// `storage.scan` (§5.61).
-    pub(crate) async fn storage_scan_op(&self, force: bool) -> Result<StorageScanResponse> {
+    pub(crate) fn storage_scan_op(&self, force: bool) -> Result<StorageScanResponse> {
         Self::require_administrator("storage.scan")?;
         Ok(self.spawn_storage_scan_bg(force))
     }
@@ -1564,13 +1614,15 @@ impl Services {
                 "itemIds must contain between 1 and {MAX_DELETE_BATCH} items"
             )));
         }
-        self.delete_items_with_trigger(&item_ids, "manual").await
+        self.delete_items_with_trigger(&item_ids, "manual", None)
+            .await
     }
 
     async fn delete_items_with_trigger(
         &self,
         item_ids: &[String],
         trigger: &str,
+        target_free_bytes: Option<u64>,
     ) -> Result<StorageDeleteResponse> {
         let items: Vec<(String, Option<StorageReclaimableItem>)> = {
             let guard = self
@@ -1595,6 +1647,17 @@ impl Services {
         let mut total_bytes_freed: u64 = 0;
 
         for (id, maybe_item) in items {
+            if let Some(target_free) = target_free_bytes {
+                let current_avail = ws_root
+                    .as_deref()
+                    .or(Some(data_dir.as_path()))
+                    .and_then(sample_volume_for_root)
+                    .map(|v| v.available_bytes);
+                if current_avail.is_some_and(|avail| avail >= target_free) {
+                    break;
+                }
+            }
+
             let Some(item) = maybe_item else {
                 failed.push(StorageCleanupFailure {
                     id,
@@ -1624,7 +1687,8 @@ impl Services {
                     failed.push(StorageCleanupFailure {
                         id,
                         path: item.path,
-                        error: "refused: workspace currently has active agents".to_string(),
+                        error: "refused: workspace currently has active agents or running scripts"
+                            .to_string(),
                     });
                     continue;
                 }
@@ -1640,6 +1704,40 @@ impl Services {
                 }
             }
 
+            // Coordinate with script-start admission for workspace-scoped
+            // deletions so a script cannot launch between the check and removal.
+            // (`archived_workspace` delegates to `retire_workspace_op`, which
+            // takes its own archive fence and script closing guard.)
+            let _script_guard = if item.category == "archived_workspace" {
+                None
+            } else if let Some(ref ws_id_str) = item.workspace_id {
+                let ws_id = WorkspaceId::from(ws_id_str.clone());
+                let Some(guard) = self
+                    .ports
+                    .runtime()
+                    .try_guard_workspace_no_running_scripts(self, &ws_id)
+                    .await
+                else {
+                    failed.push(StorageCleanupFailure {
+                        id,
+                        path: item.path,
+                        error: "refused: workspace currently has running scripts".to_string(),
+                    });
+                    continue;
+                };
+                if self.workspace_has_active_agent(&ws_id).await {
+                    failed.push(StorageCleanupFailure {
+                        id,
+                        path: item.path,
+                        error: "refused: workspace currently has active agents".to_string(),
+                    });
+                    continue;
+                }
+                Some(guard)
+            } else {
+                None
+            };
+
             // Re-verify git safety before deleting!
             if item.category == "build_artifact" {
                 if let Some(ref root) = ws_root {
@@ -1654,12 +1752,17 @@ impl Services {
                         failed.push(StorageCleanupFailure {
                             id,
                             path: item.path,
-                            error: "refused: directory contains git-tracked files".to_string(),
+                            error:
+                                "refused: directory contains git-tracked files or a git repository"
+                                    .to_string(),
                         });
                         continue;
                     }
                 }
-            } else if matches!(item.category.as_str(), "archived_workspace" | "orphaned_workspace") {
+            } else if matches!(
+                item.category.as_str(),
+                "archived_workspace" | "orphaned_workspace"
+            ) {
                 let t_clone = target.clone();
                 let clean = tokio::task::spawn_blocking(move || {
                     git_workspace_is_clean(&t_clone).unwrap_or(false)
@@ -1670,29 +1773,80 @@ impl Services {
                     failed.push(StorageCleanupFailure {
                         id,
                         path: item.path,
-                        error: "refused: workspace now has uncommitted or unpushed work".to_string(),
+                        error: "refused: workspace now has uncommitted or unpushed work"
+                            .to_string(),
                     });
                     continue;
                 }
             }
 
             // Execute removal.
-            let removal_res: Result<()> =
-                if item.category == "archived_workspace" && item.workspace_id.is_some() {
-                    let ws_id = WorkspaceId::from(item.workspace_id.clone().unwrap());
-                    self.retire_workspace_op(ws_id, None).await.map(|_| ())
-                } else {
-                    let t_clone = target.clone();
-                    let ws_root_clone = ws_root.clone();
-                    tokio::task::spawn_blocking(move || {
-                        remove_path_safely(&t_clone, ws_root_clone.as_deref())
-                    })
-                    .await
-                    .map_err(|e| Error::Internal(format!("remove task failed: {e}")))
-                    .and_then(|r| {
-                        r.map_err(|e| Error::Internal(format!("failed to remove path: {e}")))
-                    })
+            let removal_res: Result<()> = if item.category == "archived_workspace"
+                && item.workspace_id.is_some()
+            {
+                let ws_id = WorkspaceId::from(item.workspace_id.clone().unwrap());
+                self.retire_workspace_op(ws_id, None).await.map(|_| ())
+            } else if item.category == "repo_cache" {
+                let Some(cache_root) = ws_root.as_ref().map(|r| r.join(".repo-cache")) else {
+                    failed.push(StorageCleanupFailure {
+                        id,
+                        path: item.path,
+                        error: "refused: workspaces root unavailable for repo cache eviction"
+                            .to_string(),
+                    });
+                    continue;
                 };
+                let slot = target.strip_prefix(&cache_root).ok().and_then(|rel| {
+                    let mut comps = rel.components();
+                    let owner = comps.next()?.as_os_str().to_str()?.to_string();
+                    let repo = comps.next()?.as_os_str().to_str()?.to_string();
+                    if comps.next().is_some() {
+                        return None;
+                    }
+                    Some(intent_git::repo_cache::upkeep::CacheSlot {
+                        owner,
+                        repo,
+                        path: target.clone(),
+                    })
+                });
+                let Some(slot) = slot else {
+                    failed.push(StorageCleanupFailure {
+                        id,
+                        path: item.path,
+                        error: "refused: invalid repo cache slot path".to_string(),
+                    });
+                    continue;
+                };
+                match intent_git::repo_cache::upkeep::evict_cached_repo(
+                    &cache_root,
+                    &slot,
+                    Duration::from_secs(60),
+                )
+                .await
+                {
+                    Ok(intent_git::repo_cache::upkeep::EvictOutcome::Evicted) => Ok(()),
+                    Ok(intent_git::repo_cache::upkeep::EvictOutcome::Busy) => {
+                        Err(Error::InvalidInput(
+                            "refused: repo cache slot is currently in use".to_string(),
+                        ))
+                    }
+                    Ok(intent_git::repo_cache::upkeep::EvictOutcome::RecentlyUsed) => {
+                        Err(Error::InvalidInput(
+                            "refused: repo cache slot was recently used".to_string(),
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let t_clone = target.clone();
+                let ws_root_clone = ws_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    remove_path_safely(&t_clone, ws_root_clone.as_deref())
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("remove task failed: {e}")))
+                .and_then(|r| r.map_err(|e| Error::Internal(format!("failed to remove path: {e}"))))
+            };
 
             match removal_res {
                 Ok(()) => {
@@ -1761,10 +1915,14 @@ impl Services {
                         count,
                     })
                     .collect();
-                by_cat.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.category.cmp(&b.category)));
+                by_cat.sort_by(|a, b| {
+                    b.bytes
+                        .cmp(&a.bytes)
+                        .then_with(|| a.category.cmp(&b.category))
+                });
                 guard.inventory.by_category = by_cat;
                 if volume.is_some() {
-                    guard.latest_volume = volume.clone();
+                    guard.latest_volume.clone_from(&volume);
                 }
                 guard.inventory.total_reclaimable_bytes
             };
@@ -1772,7 +1930,7 @@ impl Services {
             if !deleted.is_empty() {
                 publish_event(
                     self.event_bus.as_ref(),
-                    self.emit_storage_event(
+                    Self::emit_storage_event(
                         STORAGE_CLEANUP_COMPLETED,
                         serde_json::json!({
                             "trigger": trigger,
@@ -1786,7 +1944,7 @@ impl Services {
             }
             publish_event(
                 self.event_bus.as_ref(),
-                self.emit_storage_event(
+                Self::emit_storage_event(
                     STORAGE_UPDATED,
                     serde_json::json!({
                         "totalReclaimableBytes": total_reclaimable,
@@ -1824,8 +1982,7 @@ impl Services {
                 .expect("storage guard poisoned");
             guard
                 .scanned_instant
-                .map(|t| t.elapsed() >= INVENTORY_STALE_AFTER)
-                .unwrap_or(true)
+                .is_none_or(|t| t.elapsed() >= INVENTORY_STALE_AFTER)
         };
         if needs_scan {
             let _ = self.run_storage_scan_now().await?;
@@ -1852,21 +2009,50 @@ impl Services {
             .or(Some(self.storage_data_dir()))
             .and_then(sample_volume_for_root);
 
+        let target_free_bytes = u64::from(policy.target_free_space_gb)
+            .max(u64::from(policy.low_space_threshold_gb))
+            .saturating_mul(GIB);
+        let available_bytes = volume.as_ref().map(|v| v.available_bytes);
+
+        // Target already met (or volume space unavailable): nothing to delete.
+        let Some(avail) = available_bytes else {
+            return Ok(StorageRunCleanupResponse {
+                dry_run,
+                deleted: Vec::new(),
+                total_bytes_freed: 0,
+                remaining_available_bytes: None,
+            });
+        };
+        if avail >= target_free_bytes {
+            return Ok(StorageRunCleanupResponse {
+                dry_run,
+                deleted: Vec::new(),
+                total_bytes_freed: 0,
+                remaining_available_bytes: Some(avail),
+            });
+        }
+
+        let needed = target_free_bytes.saturating_sub(avail);
+
         if dry_run {
-            let planned: Vec<StorageCleanupItemResult> = candidates
-                .iter()
-                .map(|i| StorageCleanupItemResult {
-                    id: i.id.clone(),
-                    path: i.path.clone(),
-                    bytes_freed: i.bytes,
-                })
-                .collect();
-            let total_bytes_freed = planned.iter().map(|p| p.bytes_freed).sum();
+            let mut planned = Vec::new();
+            let mut planned_bytes: u64 = 0;
+            for item in candidates.iter().take(MAX_DELETE_BATCH) {
+                planned.push(StorageCleanupItemResult {
+                    id: item.id.clone(),
+                    path: item.path.clone(),
+                    bytes_freed: item.bytes,
+                });
+                planned_bytes = planned_bytes.saturating_add(item.bytes);
+                if planned_bytes >= needed {
+                    break;
+                }
+            }
             return Ok(StorageRunCleanupResponse {
                 dry_run: true,
                 deleted: planned,
-                total_bytes_freed,
-                remaining_available_bytes: volume.map(|v| v.available_bytes),
+                total_bytes_freed: planned_bytes,
+                remaining_available_bytes: Some(avail.saturating_add(planned_bytes)),
             });
         }
 
@@ -1880,11 +2066,13 @@ impl Services {
                 dry_run: false,
                 deleted: Vec::new(),
                 total_bytes_freed: 0,
-                remaining_available_bytes: volume.map(|v| v.available_bytes),
+                remaining_available_bytes: Some(avail),
             });
         }
 
-        let res = self.delete_items_with_trigger(&ids, "manual").await?;
+        let res = self
+            .delete_items_with_trigger(&ids, "manual", Some(target_free_bytes))
+            .await?;
         let post_volume = ws_root
             .as_deref()
             .or(Some(self.storage_data_dir()))
@@ -1897,7 +2085,8 @@ impl Services {
         })
     }
 
-    /// Record one volume disk sample and evaluate proactive cleanup triggers.
+    /// Record one volume disk sample, emit `storage:updated` on pressure-state
+    /// changes, and evaluate proactive cleanup triggers.
     pub(crate) async fn run_storage_monitor_tick(&self) -> Result<()> {
         let ws_root = self.resolved_workspaces_root();
         let Some(volume) = ws_root
@@ -1916,15 +2105,6 @@ impl Services {
                 volume.mount_point.as_deref(),
             )
             .await?;
-
-        {
-            let mut guard = self
-                .storage_guard
-                .state
-                .write()
-                .expect("storage guard poisoned");
-            guard.latest_volume = Some(volume.clone());
-        }
 
         // Retention prune (30d samples, 90d cleanup audit).
         let now = time::OffsetDateTime::now_utc();
@@ -1946,36 +2126,70 @@ impl Services {
         }
 
         let policy = self.storage_policy();
-        if !policy.auto_cleanup_enabled {
-            return Ok(());
-        }
-
         let low_threshold_bytes = u64::from(policy.low_space_threshold_gb).saturating_mul(GIB);
         let target_free_bytes = u64::from(policy.target_free_space_gb)
             .max(u64::from(policy.low_space_threshold_gb))
             .saturating_mul(GIB);
         let horizon_secs = u64::from(policy.predict_horizon_hours).saturating_mul(3600);
 
-        let trigger = if volume.available_bytes < low_threshold_bytes {
-            Some("auto_low_space")
+        let since = (now - time::Duration::hours(6))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let recent = self
+            .store
+            .list_disk_space_samples_since(&since, 256)
+            .await
+            .unwrap_or_default();
+        let (rate, _) = compute_rate_and_history(&recent, Some(&volume));
+
+        let pressure = if volume.available_bytes < low_threshold_bytes {
+            StoragePressureState::LowSpace
+        } else if rate
+            .predicted_time_to_full_secs
+            .is_some_and(|secs| secs <= horizon_secs)
+        {
+            StoragePressureState::PredictedExhaustion
         } else {
-            let since = (now - time::Duration::hours(6))
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
-            let recent = self
-                .store
-                .list_disk_space_samples_since(&since, 256)
-                .await
-                .unwrap_or_default();
-            let (rate, _) = compute_rate_and_history(&recent, Some(&volume));
-            if rate
-                .predicted_time_to_full_secs
-                .is_some_and(|secs| secs <= horizon_secs)
-            {
-                Some("auto_predicted")
-            } else {
-                None
-            }
+            StoragePressureState::Normal
+        };
+
+        let (pressure_changed, total_reclaimable_bytes) = {
+            let mut guard = self
+                .storage_guard
+                .state
+                .write()
+                .expect("storage guard poisoned");
+            guard.latest_volume = Some(volume.clone());
+            let changed = guard.last_pressure_state != Some(pressure);
+            guard.last_pressure_state = Some(pressure);
+            (changed, guard.inventory.total_reclaimable_bytes)
+        };
+
+        // Emit `storage:updated` whenever disk pressure state changes,
+        // independently of whether automatic cleanup is enabled.
+        if pressure_changed {
+            publish_event(
+                self.event_bus.as_ref(),
+                Self::emit_storage_event(
+                    STORAGE_UPDATED,
+                    serde_json::json!({
+                        "totalReclaimableBytes": total_reclaimable_bytes,
+                        "availableBytes": volume.available_bytes,
+                        "consumptionBytesPerSec": rate.consumption_bytes_per_sec,
+                    }),
+                ),
+            )
+            .await;
+        }
+
+        if !policy.auto_cleanup_enabled {
+            return Ok(());
+        }
+
+        let trigger = match pressure {
+            StoragePressureState::LowSpace => Some("auto_low_space"),
+            StoragePressureState::PredictedExhaustion => Some("auto_predicted"),
+            StoragePressureState::Normal => None,
         };
 
         let Some(trigger_name) = trigger else {
@@ -1992,7 +2206,7 @@ impl Services {
 
         let _ = self.run_storage_scan_now().await?;
 
-        let candidates: Vec<(String, u64)> = {
+        let candidates: Vec<String> = {
             let guard = self
                 .storage_guard
                 .state
@@ -2003,35 +2217,26 @@ impl Services {
                 .items
                 .iter()
                 .filter(|item| item.tier < 5 || policy.auto_cleanup_include_archived_workspaces)
-                .map(|item| (item.id.clone(), item.bytes))
+                .take(MAX_DELETE_BATCH)
+                .map(|item| item.id.clone())
                 .collect()
         };
 
-        let mut needed = target_free_bytes.saturating_sub(volume.available_bytes);
-        if needed == 0 && trigger_name == "auto_predicted" {
-            // Even when above low_threshold_bytes, predictive trigger frees at
-            // least one headroom step (target - low, min 5 GiB) to stay ahead.
-            needed = target_free_bytes
-                .saturating_sub(low_threshold_bytes)
-                .max(5 * GIB);
-        }
+        let effective_target =
+            if trigger_name == "auto_predicted" && volume.available_bytes >= target_free_bytes {
+                // Even when above target_free_bytes, predictive trigger frees at
+                // least one headroom step (target - low, min 5 GiB) to stay ahead.
+                let step = target_free_bytes
+                    .saturating_sub(low_threshold_bytes)
+                    .max(5 * GIB);
+                volume.available_bytes.saturating_add(step)
+            } else {
+                target_free_bytes
+            };
 
-        let mut selected = Vec::new();
-        let mut planned_bytes: u64 = 0;
-        for (id, bytes) in candidates {
-            if selected.len() >= MAX_DELETE_BATCH {
-                break;
-            }
-            selected.push(id);
-            planned_bytes = planned_bytes.saturating_add(bytes);
-            if planned_bytes >= needed {
-                break;
-            }
-        }
-
-        if !selected.is_empty() {
+        if !candidates.is_empty() {
             let res = self
-                .delete_items_with_trigger(&selected, trigger_name)
+                .delete_items_with_trigger(&candidates, trigger_name, Some(effective_target))
                 .await?;
             tracing::info!(
                 trigger = trigger_name,
@@ -2045,6 +2250,7 @@ impl Services {
     }
 
     /// Spawn the desktop background storage sampler + proactive cleanup loop.
+    #[must_use]
     pub fn spawn_storage_monitor_loop(&self) -> tokio::task::JoinHandle<()> {
         let services = self.clone();
         intent_core::spawn_daemon(async move {

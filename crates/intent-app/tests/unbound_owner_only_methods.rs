@@ -582,7 +582,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
         ("terminal.write", json!({ "terminalId": "t1", "data": "" })),
         ("unsloth.status", json!({})),
         ("unsloth.stop", json!({})),
-        ("storage.delete", json!({ "itemIds": ["st-0000000000000000"] })),
+        (
+            "storage.delete",
+            json!({ "itemIds": ["st-0000000000000000"] }),
+        ),
         ("storage.runCleanup", json!({ "dryRun": true })),
         ("storage.scan", json!({})),
         ("storage.status", json!({})),
