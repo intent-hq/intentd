@@ -115,7 +115,7 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "macros", "migr
 # the same copy sqlx links. sqlx's `sqlite` feature turns on `bundled`; no
 # feature is forced here, so intent-store's tests/sqlite_version.rs links the
 # same SQLite the daemon ships (a switch to system SQLite would fail it).
-libsqlite3-sys = "0.37"
+libsqlite3-sys = "0.40"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
