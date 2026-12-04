@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.352] - 2026-12-04
+
+### 🚀 Features
+
+- *(store)* Job table and job store API ([#4078](https://github.com/intent-hq/intentd/pull/4078))
+- *(notes)* Allow renaming the spec title ([#4074](https://github.com/intent-hq/intentd/pull/4074))
+- *(voice)* Local Whisper transcription with in-process whisper.cpp ([#4046](https://github.com/intent-hq/intentd/pull/4046))
+- *(node)* Seed a new remote checkout's caches from GitHub ([#4079](https://github.com/intent-hq/intentd/pull/4079))
+
+### 🔧 Refactor
+
+- *(agents)* Build every agent:idle payload from one helper ([#4080](https://github.com/intent-hq/intentd/pull/4080))
+
+### 📚 Documentation
+
+- *(guide)* Describe workspace tab close actions and Close all archived ([#4076](https://github.com/intent-hq/intentd/pull/4076))
+
+
 ## [0.11.351] - 2026-12-04
 
 ### 🚀 Features
