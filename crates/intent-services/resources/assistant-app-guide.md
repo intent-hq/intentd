@@ -1484,6 +1484,13 @@ previous opens the last, regardless of which workspace was selected before
 Home. With no open workspace tabs, these shortcuts do nothing. Customize them in
 **Settings → Inputs → Keyboard shortcuts**.
 
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/layout/workspace-tab-context-actions.ts; messages/en.json. -->
+
+Right-click a workspace tab to **Close** it, **Close all others**, or **Close
+tabs to the right**. When any open tab belongs to an archived workspace, the menu
+also offers **Close all archived**, which closes every archived tab, including
+the clicked one. Older versions may not show it.
+
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/recent-agents/RecentAgentSwitcher.svelte; src/features/recent-agents/RecentAgentCard.svelte; src/features/recent-agents/main/recent-agents.ipc.ts; src/shared/recent-agents.ts; src/shared/keyboard-shortcut-bindings.ts; src/store/renderer/slices/recent-agents/sagas/recent-agents-saga.ts. -->
 
 Pending frontend release (not in current builds): to jump between agents,
