@@ -1139,43 +1139,79 @@ impl Transcript {
     }
 
     /// Where a steer may close the assistant row (PROTOCOL §5.5 "Steering a
-    /// running turn"): the blocks before the index stay in the current row,
-    /// the rest move to the next. A tool call that is still running moves to
-    /// the next row with every block after the first such call, so its later
-    /// updates patch that row. `None` when a block that would move was staged
-    /// mid-turn (its body is stored under the current id). Flushes pending
-    /// text so it belongs to the current row.
-    fn split_point(&mut self) -> Option<usize> {
+    /// running turn"): every finished block stays in the current row, in
+    /// order. A tool call that is still running moves to the next row with
+    /// its result and proposal blocks, so its later updates patch that row.
+    /// A call the provider abandoned stays open for the rest of the turn, so
+    /// moving every block after it would move the work done since then too.
+    /// `None` when a block that would move was staged mid-turn (its body is
+    /// stored under the current id). Flushes pending text so it belongs to
+    /// the current row.
+    fn split_point(&mut self) -> Option<SplitPlan> {
         self.flush_text();
-        let first_open = self
+        let mut moved: Vec<usize> = self
             .open_tool_calls
             .iter()
-            .filter_map(|id| self.tool_use_index.get(id).copied())
-            .min()
-            .unwrap_or(self.blocks.len());
-        if self.prestaged.range(first_open..).next().is_some() {
+            .flat_map(|id| {
+                [
+                    self.tool_use_index.get(id),
+                    self.tool_result_index.get(id),
+                    self.proposal_index.get(id),
+                ]
+            })
+            .flatten()
+            .copied()
+            .collect();
+        moved.sort_unstable();
+        moved.dedup();
+        if moved.iter().any(|i| self.prestaged.contains(i)) {
             return None;
         }
-        Some(first_open)
+        Some(SplitPlan {
+            moved,
+            payload_moves: Vec::new(),
+        })
     }
 
-    /// Continue the turn under `next_id` from [`split_point`](Self::split_point)
-    /// `at`: drop the blocks before it (the caller persisted them under the
-    /// returned old id) and re-stamp the moved ones `{next_id}:{index}`.
-    fn split_off_at(&mut self, at: usize, next_id: String) -> (String, Vec<Value>) {
+    /// Continue the turn under `next_id` with the blocks `plan` moves,
+    /// re-stamped `{next_id}:{index}`. Returns the old id and the finished
+    /// blocks, which keep their ids (the caller persists them under the old
+    /// id). Clears [`prestaged`](Self::prestaged) and records in `plan` where
+    /// each staged block now sits in the closed row.
+    fn split_off_at(&mut self, plan: &mut SplitPlan, next_id: String) -> (String, Vec<Value>) {
+        let moved_at: HashMap<usize, usize> = plan
+            .moved
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| (old, new))
+            .collect();
+        let blocks = std::mem::take(&mut self.blocks);
+        let mut kept = Vec::with_capacity(blocks.len() - moved_at.len());
+        let mut moved = Vec::with_capacity(moved_at.len());
+        for (index, block) in blocks.into_iter().enumerate() {
+            if moved_at.contains_key(&index) {
+                moved.push(block);
+            } else {
+                if self.prestaged.contains(&index) && index != kept.len() {
+                    plan.payload_moves.push((index, kept.len()));
+                }
+                kept.push(block);
+            }
+        }
         self.prestaged.clear();
-        let moved = self.blocks.split_off(at);
-        let kept = std::mem::take(&mut self.blocks);
         let old_id = std::mem::replace(&mut self.message_id, next_id);
         for index in [
             &mut self.tool_use_index,
             &mut self.tool_result_index,
             &mut self.proposal_index,
         ] {
-            index.retain(|_, i| *i >= at);
-            for i in index.values_mut() {
-                *i -= at;
-            }
+            index.retain(|_, i| match moved_at.get(i) {
+                Some(&new) => {
+                    *i = new;
+                    true
+                }
+                None => false,
+            });
         }
         for mut block in moved {
             let id = self.block_id(self.blocks.len());
@@ -1187,10 +1223,12 @@ impl Transcript {
         (old_id, kept)
     }
 
-    /// The index state [`split_off_at`](Self::split_off_at) rewrites, so
+    /// The state [`split_off_at`](Self::split_off_at) rewrites, so
     /// [`restore_split`](Self::restore_split) can undo it exactly.
     fn split_state(&self) -> SplitState {
         SplitState {
+            message_id: self.message_id.clone(),
+            blocks: self.blocks.clone(),
             tool_use_index: self.tool_use_index.clone(),
             tool_result_index: self.tool_result_index.clone(),
             proposal_index: self.proposal_index.clone(),
@@ -1199,17 +1237,10 @@ impl Transcript {
     }
 
     /// Undo [`split_off_at`](Self::split_off_at) when the closed row could not
-    /// be stored: put `prefix` back under `old_id` and re-stamp the rest.
-    fn restore_split(&mut self, saved: SplitState, old_id: String, prefix: Vec<Value>) {
-        self.message_id = old_id;
-        let moved = std::mem::replace(&mut self.blocks, prefix);
-        for mut block in moved {
-            let id = self.block_id(self.blocks.len());
-            if let Some(obj) = block.as_object_mut() {
-                obj.insert("id".to_string(), Value::String(id));
-            }
-            self.blocks.push(block);
-        }
+    /// be stored. Nothing routes into the transcript in between.
+    fn restore_split(&mut self, saved: SplitState) {
+        self.message_id = saved.message_id;
+        self.blocks = saved.blocks;
         self.tool_use_index = saved.tool_use_index;
         self.tool_result_index = saved.tool_result_index;
         self.proposal_index = saved.proposal_index;
@@ -1219,8 +1250,8 @@ impl Transcript {
     /// [`split_point`](Self::split_point) then [`split_off_at`](Self::split_off_at).
     #[cfg(test)]
     fn split_off(&mut self, next_id: String) -> Option<(String, Vec<Value>)> {
-        let at = self.split_point()?;
-        Some(self.split_off_at(at, next_id))
+        let mut plan = self.split_point()?;
+        Some(self.split_off_at(&mut plan, next_id))
     }
 
     /// A non-consuming snapshot of the coalesced blocks AS THEY STAND mid-turn
@@ -1388,8 +1419,19 @@ struct ChunkEvent<'a> {
     media: Option<Map<String, Value>>,
 }
 
-/// [`Transcript`] index state saved across a steer split's write.
+/// Which blocks a steer split moves to the next row (indices, ascending),
+/// and how the closed row's staged bodies shift: `(old, new)` block ordinals,
+/// filled by [`Transcript::split_off_at`].
+#[derive(Debug, Default)]
+struct SplitPlan {
+    moved: Vec<usize>,
+    payload_moves: Vec<(usize, usize)>,
+}
+
+/// [`Transcript`] state saved across a steer split's write.
 struct SplitState {
+    message_id: String,
+    blocks: Vec<Value>,
     tool_use_index: HashMap<String, usize>,
     tool_result_index: HashMap<String, usize>,
     proposal_index: HashMap<String, usize>,
@@ -1403,6 +1445,8 @@ pub(crate) struct SplitPrefix {
     pub(crate) blocks: Vec<Value>,
     pub(crate) metadata: Value,
     pub(crate) created_at: String,
+    /// Staged bodies to move with their blocks: `(old, new)` ordinals.
+    pub(crate) payload_moves: Vec<(usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -7245,7 +7289,7 @@ impl Services {
     /// steered user row is persisted after this returns, so it sits between
     /// the two rows in every read. Returns whether the turn split; it stays
     /// whole (nothing lost) when an interrupt flush already owns the live
-    /// slot, a staged block would move, or the row cannot be stored. The
+    /// slot, a running call's block was staged, or the row cannot be stored. The
     /// slot moves to the continued row before the write and keeps the closed
     /// row as a pending prefix, so an interrupt in between stores both.
     async fn split_steered_segment(
@@ -7258,14 +7302,15 @@ impl Services {
     ) -> bool {
         self.publish_held_text(workspace_id, agent_id, transcript)
             .await;
-        let Some(at) = transcript.split_point() else {
+        let Some(mut plan) = transcript.split_point() else {
             tracing::debug!(agent = %agent_id, "steer: a staged block would move; the turn keeps one assistant row");
             return false;
         };
         let split_at = now_iso();
         let next_id = Uuid::now_v7().to_string();
         let saved = transcript.split_state();
-        let (message_id, blocks) = transcript.split_off_at(at, next_id.clone());
+        let (message_id, blocks) = transcript.split_off_at(&mut plan, next_id.clone());
+        let payload_moves = plan.payload_moves;
         let metadata = turn_timing_metadata(segment_started_at, &split_at);
         // Hand the live slot to the continued row BEFORE the write, with the
         // closed row as its pending prefix: a Stop that aborts this worker at
@@ -7288,11 +7333,12 @@ impl Services {
                 blocks: blocks.clone(),
                 metadata: metadata.clone(),
                 created_at: split_at.clone(),
+                payload_moves: payload_moves.clone(),
             });
             true
         });
         if !handed_over {
-            transcript.restore_split(saved, message_id, blocks);
+            transcript.restore_split(saved);
             return false;
         }
         let message = if blocks.is_empty() {
@@ -7300,13 +7346,13 @@ impl Services {
         } else {
             match self
                 .store
-                .append_agent_message_prestaged(
+                .append_split_agent_message(
                     agent_id,
                     &message_id,
-                    "assistant",
                     &Value::Array(blocks.clone()),
                     Some(&metadata),
                     &split_at,
+                    &payload_moves,
                 )
                 .await
             {
@@ -7314,7 +7360,7 @@ impl Services {
                 Err(e) => {
                     tracing::warn!(agent = %agent_id, message_id = %message_id, error = %e, "steer: failed to persist the output before the steer; the turn keeps one assistant row");
                     let started_at = segment_started_at.clone();
-                    transcript.restore_split(saved, message_id.clone(), blocks);
+                    transcript.restore_split(saved);
                     if let Ok(mut slots) = self.live_turns.lock() {
                         if let Some(slot) = slots.get_mut(agent_id) {
                             if !slot.flush_pending {
@@ -7370,13 +7416,13 @@ impl Services {
     async fn store_split_prefix(&self, agent_id: &AgentId, prefix: SplitPrefix) -> bool {
         match self
             .store
-            .append_agent_message_prestaged(
+            .append_split_agent_message(
                 agent_id,
                 &prefix.message_id,
-                "assistant",
                 &Value::Array(prefix.blocks),
                 Some(&prefix.metadata),
                 &prefix.created_at,
+                &prefix.payload_moves,
             )
             .await
         {

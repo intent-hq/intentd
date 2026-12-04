@@ -12765,52 +12765,92 @@ async fn interrupt_claim_and_cleanup_before_wake_claim_records_one_tally() {
     assert_eq!(sum(|r| r.total_run_ms), 0);
 }
 
+/// Route `updates` into `transcript` as `session/update` notifications.
+async fn route_updates(
+    services: &Services,
+    agent_id: &AgentId,
+    workspace_id: &WorkspaceId,
+    transcript: &mut super::Transcript,
+    updates: &[Value],
+) {
+    for update in updates {
+        services
+            .route_notification(
+                &tool_call_notification(update),
+                agent_id,
+                workspace_id,
+                transcript,
+            )
+            .await;
+    }
+}
+
 /// A steer closes the assistant row (PROTOCOL §5.5): finished output stays
-/// in the old row, and a tool call still running moves to the new row with
-/// every block after it, re-stamped, so its completion patches the new row.
+/// in the old row, in order and under its ids. Only a tool call that is
+/// still running moves to the new row, re-stamped, so its completion
+/// patches the new row.
 #[tokio::test]
-async fn steer_split_moves_running_tool_calls_to_the_new_row() {
+async fn steer_split_moves_only_running_tool_calls_to_the_new_row() {
     let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
     let mut transcript = super::Transcript::new("before".to_string());
-    for update in [
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
         json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Looking." } }),
         json!({ "sessionUpdate": "tool_call", "toolCallId": "done", "title": "Read a.rs", "kind": "read", "status": "in_progress" }),
         json!({ "sessionUpdate": "tool_call_update", "toolCallId": "done", "status": "completed", "rawOutput": "ok" }),
         json!({ "sessionUpdate": "tool_call", "toolCallId": "running", "title": "Run tests", "kind": "execute", "status": "in_progress" }),
         json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Still running." } }),
-    ] {
-        services
-            .route_notification(
-                &tool_call_notification(&update),
-                &agent_id,
-                &workspace_id,
-                &mut transcript,
-            )
-            .await;
-    }
+    ])
+    .await;
     let (old_id, kept) = transcript.split_off("after".into()).expect("split");
     assert_eq!(old_id, "before");
     let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
-    assert_eq!(kept_ids, ["before:0", "before:1", "before:2"], "{kept:?}");
+    assert_eq!(
+        kept_ids,
+        ["before:0", "before:1", "before:2", "before:4"],
+        "{kept:?}"
+    );
+    assert_eq!(kept[3]["text"], "Still running.");
     assert_eq!(transcript.message_id, "after");
-    services
-        .route_notification(
-            &tool_call_notification(&json!({
-                "sessionUpdate": "tool_call_update", "toolCallId": "running", "status": "completed", "rawOutput": "passed"
-            })),
-            &agent_id,
-            &workspace_id,
-            &mut transcript,
-        )
-        .await;
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "running", "status": "completed", "rawOutput": "passed" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done." } }),
+    ])
+    .await;
     let blocks = transcript.into_blocks();
     let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["after:0", "after:1", "after:2"], "{blocks:?}");
     assert_eq!(blocks[0]["type"], "tool_use");
     assert_eq!(blocks[0]["metadata"]["status"], "completed", "{blocks:?}");
-    assert_eq!(blocks[1]["text"], "Still running.");
-    assert_eq!(blocks[2]["type"], "tool_result");
-    assert_eq!(blocks[2]["output"], "passed");
+    assert_eq!(blocks[1]["type"], "tool_result");
+    assert_eq!(blocks[1]["output"], "passed");
+    assert_eq!(blocks[2]["text"], "Done.");
+}
+
+/// Regression: a tool call the provider abandoned (Claude drops a partial
+/// tool call when a steer arrives and never finishes it) stays open for the
+/// rest of the turn. The next steer must still close the row with the work
+/// finished after it, so that work shows above the steered row; only the
+/// abandoned call moves.
+#[tokio::test]
+async fn steer_split_keeps_finished_work_after_an_abandoned_tool_call() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let mut transcript = super::Transcript::new("before".to_string());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "abandoned", "title": "Terminal", "kind": "execute", "status": "pending" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "grep", "title": "grep -n token", "kind": "execute", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "grep", "status": "completed", "rawOutput": "3 matches" }),
+        json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Delegating the GitLab task." } }),
+    ])
+    .await;
+    let (_, kept) = transcript.split_off("after".into()).expect("split");
+    let kept_ids: Vec<&str> = kept.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(kept_ids, ["before:1", "before:2", "before:3"], "{kept:?}");
+    assert_eq!(kept[1]["output"], "3 matches");
+    assert_eq!(kept[2]["text"], "Delegating the GitLab task.");
+    let blocks = transcript.into_blocks();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0]["id"], "after:0");
+    assert_eq!(blocks[0]["metadata"]["status"], "started");
 }
 
 /// No tool call running: the whole output so far stays in the old row and
@@ -12828,8 +12868,8 @@ fn steer_split_without_running_tools_keeps_all_output() {
     assert_eq!(blocks[0]["text"], "After.");
 }
 
-/// A block staged mid-turn under the old id cannot move: the split is
-/// refused and the transcript is unchanged.
+/// A running call whose own block was staged mid-turn under the old id
+/// cannot move: the split is refused and the transcript is unchanged.
 #[test]
 fn steer_split_refuses_to_move_a_staged_block() {
     let mut transcript = super::Transcript::new("before".to_string());
@@ -12838,12 +12878,103 @@ fn steer_split_refuses_to_move_a_staged_block() {
     );
     transcript.tool_use_index.insert("running".into(), 0);
     transcript.open_tool_calls.insert("running".into());
-    transcript
-        .push_block(json!({ "type": "tool_result", "output": "big", "outputTruncated": true }));
-    transcript.prestaged.insert(1);
+    transcript.prestaged.insert(0);
     assert!(transcript.split_off("after".into()).is_none());
     assert_eq!(transcript.message_id, "before");
-    assert_eq!(transcript.blocks.len(), 2);
+    assert_eq!(transcript.blocks.len(), 1);
+}
+
+/// Regression: a heavy finished block after a running call keeps its stored
+/// body when the split closes the row. The running call leaves the closed
+/// row, so the staged body moves to the block's new position in the same
+/// write that stores the row.
+#[tokio::test]
+async fn steer_split_keeps_a_staged_body_that_shifts_in_the_closed_row() {
+    let (_tmp, services, _bus, agent_id, workspace_id) = setup().await;
+    let big_out = "o".repeat(64 * 1024);
+    let mut transcript = super::Transcript::new("before".to_string());
+    route_updates(&services, &agent_id, &workspace_id, &mut transcript, &[
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "running", "title": "Terminal", "kind": "execute", "status": "pending" }),
+        json!({ "sessionUpdate": "tool_call", "toolCallId": "read", "title": "Read big.log", "kind": "read", "status": "in_progress" }),
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed", "rawOutput": big_out }),
+    ])
+    .await;
+    assert_eq!(
+        transcript.blocks[2]["outputTruncated"],
+        json!(true),
+        "the heavy output is staged mid-turn: {:?}",
+        transcript.blocks
+    );
+    let mut segment_started_at = now_iso();
+    assert!(
+        services
+            .split_steered_segment(
+                &agent_id,
+                &workspace_id,
+                None,
+                &mut transcript,
+                &mut segment_started_at,
+            )
+            .await,
+        "the turn splits"
+    );
+    let closed = services
+        .store
+        .get_agent_message_by_id(&agent_id, "before")
+        .await
+        .expect("read")
+        .expect("the closed row is stored");
+    let blocks = closed.content.as_array().expect("blocks");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[1]["type"], "tool_result");
+    assert_eq!(blocks[1]["output"], json!(big_out), "full body hydrates");
+    assert!(blocks[1].get("outputTruncated").is_none());
+    assert_eq!(transcript.blocks.len(), 1, "only the running call moved");
+}
+
+/// The interrupt path stores a pending steer prefix with the same staged
+/// body moves as the split's own write.
+#[tokio::test]
+async fn interrupt_flush_moves_staged_bodies_of_a_steer_prefix() {
+    let (_tmp, services, _bus, agent_id, _ws) = setup().await;
+    let heavy = json!({
+        "type": "tool_result", "tool_use_id": "t1",
+        "output": "z".repeat(32 * 1024), "is_error": false
+    });
+    let mut placeholder = services
+        .store
+        .prestage_agent_message_payload(&agent_id, "a", 2, &heavy)
+        .await
+        .expect("prestage")
+        .expect("over-threshold body stages");
+    placeholder["id"] = json!("a:2");
+    let prefix = super::SplitPrefix {
+        message_id: "a".to_string(),
+        blocks: vec![
+            json!({ "id": "a:0", "type": "text", "text": "before" }),
+            placeholder,
+        ],
+        metadata: json!({}),
+        created_at: "2026-01-01T00:00:01Z".to_string(),
+        payload_moves: vec![(2, 1)],
+    };
+    assert!(services.store_split_prefix(&agent_id, prefix.clone()).await);
+    assert!(
+        services.store_split_prefix(&agent_id, prefix).await,
+        "a second store of the same prefix is a no-op"
+    );
+    let read = services
+        .store
+        .get_agent_message_by_id(&agent_id, "a")
+        .await
+        .expect("read")
+        .expect("stored");
+    let mut expected = heavy.clone();
+    expected["id"] = json!("a:2");
+    assert_eq!(
+        read.content[1], expected,
+        "the staged body follows its block"
+    );
 }
 
 /// Finding the split point changes nothing but the pending text, so a row
@@ -12852,7 +12983,10 @@ fn steer_split_refuses_to_move_a_staged_block() {
 fn steer_split_point_keeps_the_turn_whole_until_applied() {
     let mut transcript = super::Transcript::new("before".to_string());
     transcript.push_chunk("Output before the steer.", false);
-    assert_eq!(transcript.split_point(), Some(1));
+    assert_eq!(
+        transcript.split_point().map(|plan| plan.moved),
+        Some(Vec::new())
+    );
     assert_eq!(transcript.message_id, "before");
     let blocks = transcript.into_blocks();
     assert_eq!(blocks.len(), 1);
@@ -12895,6 +13029,7 @@ async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
                 blocks: prefix_blocks.clone(),
                 metadata: json!({}),
                 created_at: "2026-01-01T00:00:01Z".to_string(),
+                payload_moves: Vec::new(),
             }),
             tool_tally: super::ToolTallyCell::default(),
             held_text: None,
@@ -12926,25 +13061,26 @@ async fn interrupt_flush_stores_a_pending_steer_prefix_first() {
 #[test]
 fn steer_split_restore_puts_the_turn_back() {
     let mut transcript = super::Transcript::new("before".to_string());
-    transcript.push_chunk("Looking.", false);
     transcript.push_block(
         json!({ "type": "tool_use", "name": "Bash", "metadata": { "status": "in_progress" } }),
     );
-    transcript.tool_use_index.insert("running".into(), 1);
+    transcript.tool_use_index.insert("running".into(), 0);
     transcript.open_tool_calls.insert("running".into());
-    let at = transcript.split_point().expect("split point");
+    transcript.push_chunk("Looking.", false);
+    let mut plan = transcript.split_point().expect("split point");
     let saved = transcript.split_state();
-    let (old_id, prefix) = transcript.split_off_at(at, "after".into());
+    let (old_id, prefix) = transcript.split_off_at(&mut plan, "after".into());
+    assert_eq!(old_id, "before");
+    assert_eq!(prefix.len(), 1);
     assert_eq!(transcript.tool_use_index["running"], 0);
-    transcript.restore_split(saved, old_id, prefix);
+    transcript.restore_split(saved);
     assert_eq!(transcript.message_id, "before");
-    assert_eq!(transcript.tool_use_index["running"], 1);
-    let ids: Vec<String> = transcript
-        .into_blocks()
-        .iter()
-        .map(|b| b["id"].as_str().unwrap().to_string())
-        .collect();
+    assert_eq!(transcript.tool_use_index["running"], 0);
+    let blocks = transcript.into_blocks();
+    let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["before:0", "before:1"]);
+    assert_eq!(blocks[0]["type"], "tool_use");
+    assert_eq!(blocks[1]["text"], "Looking.");
 }
 
 /// A pending steer prefix that cannot be stored stops the interrupt flush:
@@ -12960,6 +13096,7 @@ async fn interrupt_flush_keeps_the_slot_when_the_steer_prefix_fails() {
         blocks: vec![json!({ "id": "a:0", "type": "text", "text": "before" })],
         metadata: json!({}),
         created_at: "2026-01-01T00:00:01Z".to_string(),
+        payload_moves: Vec::new(),
     };
     assert!(!services.store_split_prefix(&agent_id, prefix.clone()).await);
     services.set_live_turn(&agent_id, "b", partial_blocks());
