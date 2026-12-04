@@ -414,6 +414,21 @@ async fn v3_10_workspace_api_surfaces() {
     }
 }
 
+/// Harness 3.21 changes only `ws.help("note")`: its tool description and
+/// system-prompt reference are 3.20's bytes for every provider.
+#[tokio::test]
+async fn v3_21_workspace_api_surfaces_match_3_20() {
+    let (_db, _dir, services, session) = fixture().await;
+    for provider in intent_providers::config::ACP_PROVIDERS {
+        assert_eq!(
+            workspace_api_surfaces_for(&services, &session, "3.21", provider),
+            workspace_api_surfaces_for(&services, &session, "3.20", provider),
+            "{}",
+            provider.id
+        );
+    }
+}
+
 /// Every variant's surfaces for `provider` with the session stamped
 /// `version`, joined: `(tool descriptions, system prompts)`.
 pub(crate) async fn surfaces_for(

@@ -71,7 +71,7 @@ pub use mcp_server::bindings_prelude_for_workspace;
 pub use mcp_server::default_workspace_api_timeout;
 pub use mcp_server::dispatch_script_method;
 pub use mcp_server::workspace_api_docs::{
-    WorkspaceApiDocs, WORKSPACE_API_DOCS_V1, WORKSPACE_API_DOCS_V3_10,
+    WorkspaceApiDocs, WORKSPACE_API_DOCS_V1, WORKSPACE_API_DOCS_V3_10, WORKSPACE_API_DOCS_V3_21,
 };
 pub use mcp_server::{
     make_workspace_host_for_bridge, HostFrameRouter, SpecialistModelOption, SpecialistModelOptions,
