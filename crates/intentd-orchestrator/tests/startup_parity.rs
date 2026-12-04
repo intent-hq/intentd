@@ -231,6 +231,10 @@ const STEPS: &[(&str, Step)] = &[
         "spawn_workspaces_disk_sampler",
         Wired("Disks::new_with_refreshed_list"),
     ),
+    (
+        "services.spawn_storage_monitor_loop",
+        Refused("host-wide disk monitoring and proactive cleanup are single-host desktop only; an orchestrator shares one host across tenants"),
+    ),
     // A tenant's workspaces root is its own (`<tenant dir>/workspaces`).
     (
         "intent_services::try_workspaces_provisioning_parent",
