@@ -184,3 +184,179 @@ async fn without_github_head_sends_the_whole_checkout() {
     let kib = from_backend_kib(&output);
     assert!(kib > 1800.0, "head sent only {kib} KiB: {output}");
 }
+
+/// The machine's submodule caches under `root`: each `<moduleKey>.git`
+/// in a `<repoKey>.modules` folder.
+fn module_caches(root: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let in_modules = root
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".modules"));
+        if in_modules && path.extension().is_some_and(|ext| ext == "git") {
+            found.push(path);
+        } else {
+            found.extend(module_caches(&path));
+        }
+    }
+    found
+}
+
+/// A pinned submodule whose `origin` is on GitHub is seeded too: its cache
+/// holds GitHub's default branch, and the module commit only the backend
+/// has still reaches the checkout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submodule_on_github_is_seeded_from_github() {
+    if intent_providers::resolve_on_path("node").is_none()
+        || intent_providers::resolve_on_path("git").is_none()
+    {
+        eprintln!("skipping forge seed e2e: node or git not on PATH");
+        return;
+    }
+    let scratch = common::test_tempdir_in("/tmp", "itd-seed-mod-");
+    let github_root = scratch.path().join("github");
+    let github_repo = |name: &str| {
+        let dir = github_root.join("acme").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(
+            &dir,
+            &["init", "--quiet", "--bare", "--initial-branch=main"],
+        );
+        dir
+    };
+    let github_lib = github_repo("lib.git");
+    let github_widget = github_repo("widget.git");
+
+    // The library: a big commit on "GitHub", then one only upstream has.
+    let upstream = scratch.path().join("upstream").join("lib");
+    std::fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(upstream.join("big.bin"), noise(BIG_BYTES)).unwrap();
+    git(&upstream, &["add", "big.bin"]);
+    git(&upstream, &["commit", "--quiet", "-m", "lib-big"]);
+    let lib_github_url = format!("file://{}", github_lib.display());
+    git(&upstream, &["push", "--quiet", &lib_github_url, "main"]);
+    std::fs::write(upstream.join("local.txt"), "lib not on GitHub\n").unwrap();
+    git(&upstream, &["add", "local.txt"]);
+    git(&upstream, &["commit", "--quiet", "-m", "lib-local"]);
+
+    let repo = scratch.path().join("repo");
+    std::fs::create_dir_all(repo.join(".intent")).unwrap();
+    git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+    git(&repo, &["remote", "add", "origin", ORIGIN]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            upstream.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    // The backend reads a submodule's GitHub URL from its own `origin`.
+    git(
+        &repo.join("lib"),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/lib.git",
+        ],
+    );
+    std::fs::write(
+        repo.join(".intent/config.json"),
+        json!({ "setupScript": "echo seeded-setup-done" }).to_string(),
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "with lib"]);
+    let widget_url = format!("file://{}", github_widget.display());
+    git(&repo, &["push", "--quiet", &widget_url, "main"]);
+
+    let head_dir = scratch.path().join("head");
+    std::fs::create_dir_all(&head_dir).unwrap();
+    intent_core::FileSecretStore::with_path(head_dir.join("secrets.json"))
+        .store(TOKEN_ACCOUNT, TOKEN)
+        .unwrap();
+    let (_head, port, cfg, ws_id) = start_backend_seeded(
+        &head_dir,
+        &repo,
+        &[("INTENTD_GITHUB_API_BASE_URI", "http://127.0.0.1:1")],
+        true,
+        async |_, _| {},
+    )
+    .await;
+    let mut rpc_ws = connect(port, cfg.clone()).await;
+    let backend = ok(&mut rpc_ws, 1, "remoteMachines.backendInfo", json!({})).await;
+    let backend_id = backend["backendId"].as_str().unwrap().to_owned();
+    let mut events = connect(port, cfg.clone()).await;
+    ok(
+        &mut events,
+        2,
+        "events.subscribe",
+        json!({ "eventTypes": ["agent:*"], "workspaceId": ws_id }),
+    )
+    .await;
+    let node_dir = scratch.path().join("node");
+    std::fs::create_dir_all(&node_dir).unwrap();
+    let base = format!("file://{}/", github_root.display());
+    let machine = start_machine_with(
+        &node_dir,
+        &backend_id,
+        &[("INTENTD_GITHUB_GIT_BASE_URL", &base)],
+    )
+    .await;
+    ok(
+        &mut rpc_ws,
+        3,
+        "remoteMachines.add",
+        add_params(&machine, "E2E node"),
+    )
+    .await;
+    let agent_id = super::secrets::create_agent(&mut rpc_ws, &ws_id, "Seeded", 10).await;
+
+    let out = sh_ok(
+        &mut rpc_ws,
+        &mut events,
+        (&ws_id, &agent_id),
+        "git -C lib log -1 --format=%s && cat lib/local.txt && wc -c < lib/big.bin",
+        500,
+    )
+    .await;
+    assert_eq!(
+        out.lines().map(str::trim).collect::<Vec<_>>(),
+        [
+            "lib-local",
+            "lib not on GitHub",
+            BIG_BYTES.to_string().as_str()
+        ],
+        "{out}"
+    );
+    let setup = setup_until(&mut rpc_ws, (&ws_id, &agent_id), 100, |setup| {
+        setup["state"] == "completed"
+    })
+    .await;
+    let output = setup["output"].as_str().unwrap();
+    assert!(output.contains("Fetched from GitHub in"), "{output}");
+    assert!(!output.contains("Could not fetch from GitHub"), "{output}");
+
+    // The module's cache was seeded from "GitHub", not only filled by head.
+    let caches = module_caches(&node_dir);
+    assert_eq!(caches.len(), 1, "{caches:?}");
+    let lib_tip = git(&github_lib, &["rev-parse", "main"]);
+    assert_eq!(
+        try_rev(&caches[0], "refs/intent/forge-seed/HEAD").as_deref(),
+        Some(lib_tip.trim()),
+        "the submodule cache was not seeded from GitHub"
+    );
+}
