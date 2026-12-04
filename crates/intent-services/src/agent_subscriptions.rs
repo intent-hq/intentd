@@ -2054,9 +2054,11 @@ impl Services {
                             // disappears without a wake, then leave the watch
                             // armed.
                             if watch_ids.is_some() {
-                                self.mark_interim_skipped_idle_preserving_provenance(child_id);
+                                self.mark_interim_skipped_idle_preserving_provenance(
+                                    child_id, None,
+                                );
                             } else {
-                                self.mark_interim_skipped_idle(child_id);
+                                self.mark_interim_skipped_idle(child_id, None);
                             }
                             return;
                         } else if reasons.any_external() {
@@ -2081,7 +2083,7 @@ impl Services {
                             // (report = settlement; a missed wake must
                             // deliver at boot — e.g. SUB-1 sender-watches
                             // that get no report-time wake).
-                            self.mark_interim_skipped_idle_stale_report(child_id);
+                            self.mark_interim_skipped_idle_stale_report(child_id, None);
                             return;
                         } else {
                             true
@@ -2484,7 +2486,7 @@ impl Services {
                         if event_type == intent_core::events::AGENT_IDLE
                             && self.agent_is_waiting_on_agents_durable(&child_id).await
                         {
-                            self.mark_interim_skipped_idle_preserving_provenance(&child_id);
+                            self.mark_interim_skipped_idle_preserving_provenance(&child_id, None);
                             continue;
                         }
                         // Same emit-time `isWaitingForOtherAgents` stamp as

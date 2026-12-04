@@ -2081,6 +2081,59 @@ async fn busy_misclassified_terminal_idle_heals_on_worker_exit_redelivery() {
     );
 }
 
+/// The rebuilt idle carries the skipped idle's turn fields: after a
+/// daemon-injected follow-up turn, the parent is often woken by the
+/// queue-retraction rebuild, and that wake must still show the child's reply
+/// summary. A later boot-style idle with no turn (no `reason`) must not wipe
+/// the stored copy.
+#[tokio::test]
+async fn queue_retraction_rebuild_carries_skipped_idle_summary() {
+    let (_t, svc, ws) = setup().await;
+    let parent = create_agent(&svc, &ws, "Parent").await;
+    let child = create_agent(&svc, &ws, "Child").await;
+    svc.register_completion_watch(
+        &ws,
+        &ws,
+        parent.clone(),
+        "Parent".into(),
+        child.clone(),
+        None,
+    )
+    .expect("register watch");
+
+    svc.set_test_busy(&child, true);
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({
+            "agentId": child.0,
+            "reason": "stream_complete",
+            "status": "idle",
+            "finishReason": "end_turn",
+            "lastResponseSummary": "I will be notified when it finishes.",
+        }),
+    ))
+    .await;
+    svc.handle_completion_event(&completion_event(
+        &ws,
+        AGENT_IDLE,
+        &child,
+        json!({ "agentId": child.0, "status": "idle" }),
+    ))
+    .await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 0);
+
+    svc.set_test_busy(&child, false);
+    svc.redeliver_completion_after_queue_mutation(&child).await;
+    assert_eq!(parent_message_count(&svc, &parent).await, 1);
+    let text = parent_messages_text(&svc, &parent).await;
+    assert!(
+        text.contains("Summary: I will be notified when it finishes."),
+        "the rebuilt idle's wake carries the summary: {text}"
+    );
+}
+
 /// monorepo#1297 heal path (group sealing): a coordinator whose terminal
 /// idle was busy-misclassified still gets its open `after_all` group sealed
 /// and settled by the worker-exit redelivery.

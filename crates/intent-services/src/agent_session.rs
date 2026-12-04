@@ -1873,6 +1873,64 @@ fn stamp_unwatched_background_jobs(data: &mut Value, jobs: &[crate::agent_worker
         .collect();
 }
 
+/// The `agent:idle` fields that describe the turn that just ended. Nothing
+/// can recompute them later, so the interim-skip marker stores a copy and
+/// the queue-retraction rebuild stamps it back. One serde shape writes and
+/// reads them: a field added here reaches both the live idle and its rebuild.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IdleTurnFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_reason: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_response_summary: Option<String>,
+    /// Advisory truncation signal (intent-hq/monorepo#2669); present only on
+    /// a suspected-truncated turn, with `suspectedTruncated: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) silent_tail_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) suspected_truncated: Option<bool>,
+    /// A no-op harness wake (intent-hq/monorepo#3262); omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) empty_wake_response: bool,
+}
+
+impl IdleTurnFields {
+    /// Read the turn fields back out of a payload built by
+    /// [`Services::idle_payload`] (it carries `reason`). `None` for an idle
+    /// rebuilt from the session row at boot or watch registration: it knows
+    /// no turn, so a stored copy must survive it. Malformed fields read as
+    /// none.
+    pub(crate) fn from_idle_payload(data: &Value) -> Option<Self> {
+        data.get("reason")?.as_str()?;
+        Some(<Self as serde::Deserialize>::deserialize(data).unwrap_or_default())
+    }
+
+    fn stamp(&self, data: &mut Value) {
+        if let (Value::Object(target), Ok(Value::Object(fields))) =
+            (data, serde_json::to_value(self))
+        {
+            target.extend(fields);
+        }
+    }
+}
+
+/// Inputs to [`Services::idle_payload`] that differ per emit site.
+pub(crate) struct IdlePayloadInput<'a> {
+    /// `stream_complete`, `harness_wake_complete` or `queue_retraction`.
+    pub(crate) reason: &'a str,
+    pub(crate) turn: &'a IdleTurnFields,
+    /// The session row; `None` when the lookup failed (the identity and
+    /// report fields are then omitted, never an error).
+    pub(crate) session: Option<&'a intent_store::AgentSessionSummary>,
+    /// `false` drops the completion report keys (a stale-report rebuild,
+    /// monorepo#2532 Gap B).
+    pub(crate) include_report: bool,
+    /// Background jobs still unwatched after their reminder; omitted when
+    /// `None` or empty.
+    pub(crate) unwatched_jobs: Option<&'a [crate::agent_workers::RunningWorker]>,
+}
+
 fn turn_timing_metadata(started_at: &str, ended_at: &str) -> Value {
     json!({ "turnStartedAt": started_at, "turnEndedAt": ended_at })
 }
@@ -2924,19 +2982,6 @@ impl Services {
         state.reminded.extend(keys);
         state.armed = Some(reminder);
         true
-    }
-
-    /// Stamp `unwatchedBackgroundJobs` on an idle the queue-retraction path
-    /// synthesizes. That path cannot inject a reminder turn, so every
-    /// unwatched job is stamped, reminded or not; omitted when none.
-    pub(crate) async fn annotate_unwatched_background_jobs(
-        &self,
-        agent_id: &AgentId,
-        data: &mut Value,
-    ) {
-        if let Some((_, jobs)) = self.unwatched_background_jobs(agent_id).await {
-            stamp_unwatched_background_jobs(data, &jobs);
-        }
     }
 
     /// Take the armed reminder turn for `agent_id`, if any, and clear the
@@ -5902,78 +5947,33 @@ impl Services {
                 // and then the idle — never a "quiet idle" that later grows
                 // an attention card.
                 self.flush_deferred_attention(agent_id, workspace_id).await;
-                let mut data = json!({
-                    "agentId": agent_id.0,
-                    "reason": "stream_complete",
-                    "finishReason": stop_reason,
-                    "status": "idle",
-                });
-                if let Some(summary) = last_response_summary {
-                    data["lastResponseSummary"] = Value::String(summary);
-                }
                 // Suspicious bare `end_turn` after a sustained silent tail
-                // (intent-hq/monorepo#2669): additive advisory fields —
-                // `silentTailMs` (the measured gap) + `suspectedTruncated:
-                // true` — omitted entirely on healthy turns (absent, never
-                // `false`), so subscribers get a machine-readable truncation
-                // signal without any change to the normal payload.
-                if suspected_truncated {
-                    data["silentTailMs"] = json!(silent_tail_ms);
-                    data["suspectedTruncated"] = json!(true);
-                }
-                // Background jobs still unwatched after their reminder:
-                // omitted when none.
-                if let Some((_, jobs)) = &unwatched_jobs {
-                    stamp_unwatched_background_jobs(&mut data, jobs);
-                }
-                // DELIV-1: enrich the idle payload with `agentName` (so
-                // subscribers don't fall back to a generic "Agent" label)
-                // and — when the child persisted one via `agent.reportToParent`
-                // — the completion report, emitted under both
-                // `completionReport` (canonical) and `report` (back-compat).
-                // `isBackground` rides along so subscribers (e.g. iOS
-                // notifications) can branch on the session's background flag
-                // without a follow-up read. The lookup is a single indexed row
-                // read per idle event; a store error is swallowed and the
-                // event still fires with the base payload.
-                if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
-                    data["agentName"] = Value::String(session.name.clone());
-                    data["isBackground"] = Value::Bool(session.is_background);
-                    // Mute hint: present only when true (absent ≠ false, like
-                    // `workspaceArchived`) so notification clients stay quiet
-                    // for a muted agent without a follow-up read.
-                    if session.notifications_muted {
-                        data["notificationsMuted"] = Value::Bool(true);
-                    }
-                    if let Some(report) = session.completion_report.clone() {
-                        data["completionReport"] = Value::String(report.clone());
-                        data["report"] = Value::String(report);
-                    }
-                }
-                // `isWaitingForOtherAgents` is computed at emit time from the
-                // idle agent's pending completion watches (same derivation as
-                // the `AgentLite` flag) so notification clients can suppress
-                // alerts snapshot-consistently — a follow-up `agent.list`
-                // read can race the child's completion consuming the watch.
-                data["isWaitingForOtherAgents"] =
-                    Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
-                // Idle-visibility: an idle agent still owning active
-                // (scheduled/running) background hooks is waiting, not
-                // stalled — stamp `waitingOnHooks` (omitted when none) so
-                // subscribers and the completion-watch wake can surface it.
-                self.ports
-                    .runtime()
-                    .annotate_waiting_on_hooks(self, agent_id, &mut data)
-                    .await;
-                // Idle-visibility (unified external-wait, mirrors the hook
-                // stamp above): same `waitingOnPrMonitors` stamp for active
-                // PR monitors (omitted when none).
-                self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
-                    .await;
-                // Archived-workspace suppression hint: stamp
-                // `workspaceArchived: true` (omitted when not archived) so
-                // notification clients stay quiet for parked workspaces.
-                self.annotate_workspace_archived(workspace_id, &mut data)
+                // (intent-hq/monorepo#2669): `silentTailMs` +
+                // `suspectedTruncated: true`, omitted on healthy turns.
+                let turn = IdleTurnFields {
+                    finish_reason: serde_json::to_value(stop_reason).ok(),
+                    last_response_summary,
+                    silent_tail_ms: suspected_truncated.then_some(silent_tail_ms),
+                    suspected_truncated: suspected_truncated.then_some(true),
+                    empty_wake_response: false,
+                };
+                // A store error is swallowed: the event still fires with the
+                // base payload.
+                let session = self.store.get_agent_session_summary(agent_id).await.ok();
+                let data = self
+                    .idle_payload(
+                        agent_id,
+                        workspace_id,
+                        IdlePayloadInput {
+                            reason: "stream_complete",
+                            turn: &turn,
+                            session: session.as_ref(),
+                            include_report: true,
+                            unwatched_jobs: unwatched_jobs
+                                .as_ref()
+                                .map(|(_, jobs)| jobs.as_slice()),
+                        },
+                    )
                     .await;
                 // DURABLE-BEFORE-OBSERVABLE: record delegation-group completion
                 // BEFORE publishing the idle event so the persisted state is
@@ -6732,6 +6732,63 @@ impl Services {
         false
     }
 
+    /// Build an `agent:idle` payload. Every idle site uses this: the prompt
+    /// turn end, the harness-wake turn end, and the queue-retraction rebuild
+    /// (`redeliver_completion_after_queue_mutation`), so their payloads
+    /// cannot drift apart.
+    pub(crate) async fn idle_payload(
+        &self,
+        agent_id: &AgentId,
+        workspace_id: &WorkspaceId,
+        input: IdlePayloadInput<'_>,
+    ) -> Value {
+        let mut data = json!({
+            "agentId": agent_id.0,
+            "reason": input.reason,
+            "status": "idle",
+        });
+        input.turn.stamp(&mut data);
+        if let Some(jobs) = input.unwatched_jobs {
+            stamp_unwatched_background_jobs(&mut data, jobs);
+        }
+        // DELIV-1: `agentName` so subscribers never fall back to a generic
+        // label, `isBackground` for notification branching, and the
+        // `agent.reportToParent` report under `completionReport` (canonical)
+        // and `report` (back-compat).
+        if let Some(session) = input.session {
+            data["agentName"] = Value::String(session.name.clone());
+            data["isBackground"] = Value::Bool(session.is_background);
+            // Present only when true (absent ≠ false), like
+            // `workspaceArchived`.
+            if session.notifications_muted {
+                data["notificationsMuted"] = Value::Bool(true);
+            }
+            if input.include_report {
+                if let Some(report) = session.completion_report.clone() {
+                    data["completionReport"] = Value::String(report.clone());
+                    data["report"] = Value::String(report);
+                }
+            }
+        }
+        // Computed at emit time from the agent's pending completion watches
+        // (same derivation as the `AgentLite` flag): a follow-up
+        // `agent.list` read can race the child's completion consuming the
+        // watch.
+        data["isWaitingForOtherAgents"] =
+            Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
+        // Idle-visibility: an idle agent that still owns active hooks or PR
+        // monitors is waiting, not stalled (each stamp omitted when none).
+        self.ports
+            .runtime()
+            .annotate_waiting_on_hooks(self, agent_id, &mut data)
+            .await;
+        self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
+            .await;
+        self.annotate_workspace_archived(workspace_id, &mut data)
+            .await;
+        data
+    }
+
     /// Emit the `agent:idle` lifecycle signal for a finished harness-wake turn
     /// (monorepo#855), honoring the same ready-to-send suppression as a prompt
     /// turn's idle emit. `reason: "harness_wake_complete"` distinguishes it
@@ -6756,43 +6813,23 @@ impl Services {
         // Surface an attention request the wake turn raised mid-flight before
         // the idle emit (same ordering as the prompt-turn idle).
         self.flush_deferred_attention(agent_id, workspace_id).await;
-        let mut data = json!({
-            "agentId": agent_id.0,
-            "reason": "harness_wake_complete",
-            "status": "idle",
-        });
-        if empty_wake_response {
-            data["emptyWakeResponse"] = Value::Bool(true);
-        }
-        if let Ok(session) = self.store.get_agent_session_summary(agent_id).await {
-            data["agentName"] = Value::String(session.name.clone());
-            data["isBackground"] = Value::Bool(session.is_background);
-            if session.notifications_muted {
-                data["notificationsMuted"] = Value::Bool(true);
-            }
-            if let Some(report) = session.completion_report.clone() {
-                data["completionReport"] = Value::String(report.clone());
-                data["report"] = Value::String(report);
-            }
-        }
-        // Same emit-time waiting flag as the prompt-turn idle (see
-        // `run_prompt_turn`) so wake-turn subscribers get the identical signal.
-        data["isWaitingForOtherAgents"] =
-            Value::Bool(!self.waiting_watches_for_parent(agent_id).is_empty());
-        // Idle-visibility: same `waitingOnHooks` stamp as the prompt-turn
-        // idle (omitted when the agent owns no active hook).
-        self.ports
-            .runtime()
-            .annotate_waiting_on_hooks(self, agent_id, &mut data)
-            .await;
-        // Idle-visibility (unified external-wait): same `waitingOnPrMonitors`
-        // stamp as the prompt-turn idle (omitted when the agent owns no
-        // active monitor).
-        self.annotate_waiting_on_pr_monitors(agent_id, &mut data)
-            .await;
-        // Same archived-workspace suppression hint as the prompt-turn idle
-        // (omitted when the workspace is not archived).
-        self.annotate_workspace_archived(workspace_id, &mut data)
+        let session = self.store.get_agent_session_summary(agent_id).await.ok();
+        let turn = IdleTurnFields {
+            empty_wake_response,
+            ..IdleTurnFields::default()
+        };
+        let data = self
+            .idle_payload(
+                agent_id,
+                workspace_id,
+                IdlePayloadInput {
+                    reason: "harness_wake_complete",
+                    turn: &turn,
+                    session: session.as_ref(),
+                    include_report: true,
+                    unwatched_jobs: None,
+                },
+            )
             .await;
         self.record_group_completion_pre_publish(workspace_id, agent_id, &data)
             .await;
