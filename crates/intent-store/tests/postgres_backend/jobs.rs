@@ -21,7 +21,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// Slack for the time between a store call and the read that checks it.
 const SLACK: Duration = Duration::from_secs(30);
 
-fn periodic<'a>(kind: &'a str, first_delay: Duration) -> JobSeed<'a> {
+fn periodic(kind: &str, first_delay: Duration) -> JobSeed<'_> {
     JobSeed {
         kind,
         key: "",
@@ -43,6 +43,7 @@ fn one_shot<'a>(kind: &'a str, key: &'a str, payload: &'a str) -> JobSeed<'a> {
 
 /// `actual` is within `SLACK` below `expected` (a due time read a moment
 /// after it was set).
+#[track_caller]
 fn assert_about(actual: Duration, expected: Duration, what: &str) {
     assert!(
         actual <= expected && actual + SLACK >= expected,
@@ -259,6 +260,7 @@ parity_test!(a_failure_backs_off_and_a_success_resets, |store| {
     store.release_lease(lease).await.unwrap();
 
     // The retry runs as the next attempt, and its success resets it.
+    // timing-guard: the retry time must pass by the store clock (database clock on Postgres); nothing to observe before it
     tokio::time::sleep(Duration::from_millis(400)).await;
     let lease = store
         .acquire_job_lease(kind, "", TTL, 2)
@@ -298,6 +300,7 @@ parity_test!(a_crash_counts_as_an_attempt, |store| {
         due_kinds(&store).await.is_empty(),
         "not before the retry time"
     );
+    // timing-guard: the retry time must pass by the store clock (database clock on Postgres); nothing to observe before it
     tokio::time::sleep(Duration::from_millis(400)).await;
     let due = store.due_jobs(16).await.unwrap();
     assert_eq!(due.len(), 1, "due again at the retry time");
@@ -437,6 +440,7 @@ parity_test!(the_tenant_cap_limits_live_job_leases, |store| {
         .await
         .unwrap()
         .unwrap();
+    // timing-guard: the lease TTL must lapse by the store clock; a lapse has no event
     tokio::time::sleep(Duration::from_millis(250)).await;
     let next = store
         .acquire_job_lease("test.b", "", TTL, 1)
@@ -475,6 +479,7 @@ parity_test!(a_lost_lease_records_nothing, |store| {
         .await
         .unwrap()
         .unwrap();
+    // timing-guard: the lease TTL must lapse by the store clock; a lapse has no event
     tokio::time::sleep(Duration::from_millis(300)).await;
     // The lease lapsed: the stale runner's result is refused before anyone
     // takes over, and after.
@@ -590,10 +595,7 @@ async fn a_due_job_runs_once_across_two_handles() {
             let start = Arc::clone(&start);
             tokio::spawn(async move {
                 start.wait().await;
-                let lease = s.acquire_job_lease(kind, "", TTL, 2).await.unwrap();
-                let Some(lease) = lease else {
-                    return None;
-                };
+                let lease = s.acquire_job_lease(kind, "", TTL, 2).await.unwrap()?;
                 let run = s.start_job(&lease, HOUR).await.unwrap();
                 Some((s, lease, run))
             })
@@ -635,15 +637,15 @@ async fn a_due_job_runs_once_across_two_handles() {
 /// lock, so racing acquirers on two handles never exceed it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tenant_cap_holds_across_handles() {
+    const KINDS: [&str; 8] = [
+        "test.k0", "test.k1", "test.k2", "test.k3", "test.k4", "test.k5", "test.k6", "test.k7",
+    ];
     let Some(db) = crate::harness::test_db(false).await else {
         return;
     };
     let a = open_as_process(&db, "jobs", "process-a").await;
     let b = open_as_process(&db, "jobs", "process-b").await;
     let other_tenant = open_as_process(&db, "jobs-other", "process-b").await;
-    const KINDS: [&str; 8] = [
-        "test.k0", "test.k1", "test.k2", "test.k3", "test.k4", "test.k5", "test.k6", "test.k7",
-    ];
     let start = Arc::new(Barrier::new(KINDS.len()));
     let racers: Vec<_> = KINDS
         .iter()
