@@ -500,24 +500,37 @@ impl Shared {
         lock(&self.forge_confirmed).token()
     }
 
+    /// Whether the current link's machine confirmed holding the GitLab
+    /// token for instance `root` (nodeProtocol 24).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn gitlab_token_confirmed(&self, root: &str) -> bool {
+        lock(&self.forge_confirmed).gitlab_token(root)
+    }
+
     /// Whether a launch may carry `forge` (node-link.md § Forge token on
     /// the machine, rules 2 and 8): the machine confirmed a token on this
-    /// bind. Waits up to `within` for the bind's `forgeTokenReply`.
-    async fn forge_ready(&self, within: Duration) -> bool {
+    /// bind, the GitLab one for instance `gitlab` when it is given
+    /// (nodeProtocol 24). Waits up to `within` for the bind's
+    /// `forgeTokenReply`.
+    async fn forge_ready(&self, gitlab: Option<&str>, within: Duration) -> bool {
+        let check = |confirmed: &crate::link::forge_token::Confirmed| match gitlab {
+            Some(root) => (confirmed.gitlab_settled(), confirmed.gitlab_token(root)),
+            None => (confirmed.settled(), confirmed.token()),
+        };
         let mut answers = self.forge_answers.subscribe();
         let deadline = tokio::time::Instant::now() + within;
         loop {
             {
-                let confirmed = lock(&self.forge_confirmed);
-                if confirmed.settled() {
-                    return confirmed.token();
+                let (settled, token) = check(&lock(&self.forge_confirmed));
+                if settled {
+                    return token;
                 }
             }
             if !matches!(
                 tokio::time::timeout_at(deadline, answers.changed()).await,
                 Ok(Ok(()))
             ) {
-                return lock(&self.forge_confirmed).token();
+                return check(&lock(&self.forge_confirmed)).1;
             }
         }
     }
@@ -2597,12 +2610,26 @@ impl RemoteNode {
                     link::codes::UNAVAILABLE
                 ))
             })?;
-        let link = if command.forge.is_some() && link.protocol() >= FORGE_TOKEN_PROTOCOL {
-            let ready = self.shared.forge_ready(FORGE_LAUNCH_WAIT).await;
+        // A GitLab `forge` needs nodeProtocol 24 and the GitLab token
+        // confirmed for its root.
+        let gitlab = command
+            .forge
+            .as_ref()
+            .and_then(|forge| forge.gitlab.clone());
+        let needs = if gitlab.is_some() {
+            intent_core::node_link::GITLAB_FORGE_PROTOCOL
+        } else {
+            FORGE_TOKEN_PROTOCOL
+        };
+        let link = if command.forge.is_some() && link.protocol() >= needs {
+            let ready = self
+                .shared
+                .forge_ready(gitlab.as_deref(), FORGE_LAUNCH_WAIT)
+                .await;
             // A rebind while waiting: the answer is the new bind's, so the
             // launch goes on that link, or without forge if it is older.
             let current = self.shared.current_link().unwrap_or(link);
-            if !ready || current.protocol() < FORGE_TOKEN_PROTOCOL {
+            if !ready || current.protocol() < needs {
                 command.forge = None;
             }
             current

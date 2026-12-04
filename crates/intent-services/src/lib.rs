@@ -16847,6 +16847,55 @@ pub async fn github_backend_token(
     intent_git::auth::usable_token(token.as_deref()).map(str::to_owned)
 }
 
+/// The bound GitLab instance root as nodeProtocol 24's `forgeToken.host`
+/// carries it: `https://` and any trailing `/` dropped, the host
+/// lowercased; `None` when the settings name no valid root.
+#[must_use]
+pub fn gitlab_machine_root(gitlab: &intent_core::settings_file::GitlabSettings) -> Option<String> {
+    let instance = source_control_auth_ops::repository_owner::logical_instance(gitlab).ok()?;
+    let root = instance.as_str().strip_prefix("https://")?;
+    let (authority, path) = root.split_once('/').unwrap_or((root, ""));
+    let root = if path.is_empty() {
+        authority.to_ascii_lowercase()
+    } else {
+        format!("{}/{path}", authority.to_ascii_lowercase())
+    };
+    intent_core::node_link::gitlab_root_valid(&root).then_some(root)
+}
+
+/// The backend's GitLab token for its remote machines (nodeProtocol 24,
+/// monorepo `docs/protocol/node-link.md` § GitLab on the machine): the bound
+/// instance root as the `forgeToken` `host` carries it (no scheme, no
+/// trailing `/`; `gitlab.com` when the settings name no valid root), and
+/// the token (`sourceControl.gitlab.token`, then `GITLAB_TOKEN` for host
+/// credentials), `None` when none resolves or the
+/// `sourceControl.gitlab.shareTokenWithRemoteMachines` gate is off.
+pub async fn gitlab_machine_token(
+    registry: Option<&SettingsRegistry>,
+    secrets: &intent_core::SharedSecretStore,
+) -> (String, Option<String>) {
+    let gitlab = registry.map(|r| r.snapshot().effective.source_control.gitlab.clone());
+    let root = gitlab.as_ref().and_then(gitlab_machine_root);
+    let Some(root) = root else {
+        return (
+            intent_core::settings_file::DEFAULT_GITLAB_HOST.to_owned(),
+            None,
+        );
+    };
+    let shared = !intent_core::process_policy::ProcessPolicy::current().private_test_profile()
+        && gitlab.is_some_and(|gitlab| gitlab.share_token_with_remote_machines);
+    if !shared {
+        return (root, None);
+    }
+    let token = intent_sourcecontrol::gitlab_token::resolve_gitlab_token(
+        intent_sourcecontrol::gitlab_token::GitlabTokenSource::Auto,
+        secrets,
+    )
+    .await;
+    let token = intent_git::auth::usable_token(token.as_deref()).map(str::to_owned);
+    (root, token)
+}
+
 /// The running daemon's own binary path, for spawn sites that configure the
 /// `intentd git-credential` helper in child environments (monorepo#884 Phase
 /// 2.2). `None` when `current_exe` fails or the path is not valid UTF-8

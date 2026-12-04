@@ -26,6 +26,7 @@ pub(crate) const SECRET_ENV_KEY_DENYLIST: &[&str] = &[
     "OPENAI_API_KEY",
     "GITHUB_TOKEN",
     "GH_TOKEN",
+    "GITLAB_TOKEN",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",

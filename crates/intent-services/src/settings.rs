@@ -2217,6 +2217,15 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "sourceControl",
             Some(intent_core::settings_file::DEFAULT_GITLAB_HOST),
         ),
+        boolean(
+            "sourceControl.gitlab.shareTokenWithRemoteMachines",
+            "Share the GitLab token with remote machines",
+            "Hand the daemon's GitLab token to its remote machines, where every remote \
+             agent gets it as GITLAB_TOKEN and agents of a GitLab workspace can push and \
+             use glab",
+            "sourceControl",
+            true,
+        ),
         secret(
             intent_sourcecontrol::gitlab_token::SECRET_ACCOUNT,
             "GitLab token",

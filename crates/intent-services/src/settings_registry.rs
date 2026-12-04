@@ -118,6 +118,7 @@ pub(crate) const KNOWN_PATHS: &[&str] = &[
     "sourceControl.gitlab.instanceBaseUrl",
     "sourceControl.gitlab.oauthClientId",
     "sourceControl.gitlab.apiBaseUrl",
+    "sourceControl.gitlab.shareTokenWithRemoteMachines",
     "identity.provider",
     crate::sentry_ops::ORGANIZATION_SETTING_PATH,
     "voice.provider",

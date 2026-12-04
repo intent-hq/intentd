@@ -108,7 +108,22 @@ async fn forge_launch(svc: &Services, workspace_id: &WorkspaceId) -> Option<Box<
     let origin = blocking(move || intent_git::remote::origin_url(&checkout))
         .await
         .ok()??;
-    ForgeLaunch::for_github(&origin, &workspace.branch).map(Box::new)
+    if let Some(forge) = ForgeLaunch::for_github(&origin, &workspace.branch) {
+        return Some(Box::new(forge));
+    }
+    // A project on the backend's bound GitLab instance (nodeProtocol 24);
+    // the connector drops it on an older link or without a GitLab token.
+    ForgeLaunch::for_gitlab(&origin, &gitlab_root(svc), &workspace.branch).map(Box::new)
+}
+
+/// The backend's bound GitLab instance root, as `forgeToken.host` carries
+/// it, without resolving a token.
+fn gitlab_root(svc: &Services) -> String {
+    svc.settings_registry()
+        .and_then(|r| {
+            intent_services::gitlab_machine_root(&r.snapshot().effective.source_control.gitlab)
+        })
+        .unwrap_or_else(|| intent_core::settings_file::DEFAULT_GITLAB_HOST.to_owned())
 }
 
 /// The `forgeFetch` member a sub-agent of `workspace_id` would carry
@@ -136,12 +151,13 @@ async fn forge_fetch_launch(
 }
 
 /// The `forgeModules` of a launch whose `forge` names `remote_url`: those
-/// of `pins` whose submodule is on GitHub. Empty when none is, or when the
-/// workspace checkout cannot be read.
+/// of `pins` whose submodule is on GitHub (or, with `gitlab`, on that GitLab
+/// instance). Empty when none is, or when the workspace checkout cannot be
+/// read.
 async fn forge_modules(
     svc: &Services,
     workspace_id: &WorkspaceId,
-    remote_url: &str,
+    (remote_url, gitlab): (&str, Option<&str>),
     pins: Vec<SubmodulePin>,
 ) -> Vec<ForgeFetchModule> {
     let Ok(workspace) = svc.store().get_workspace(workspace_id).await else {
@@ -151,9 +167,17 @@ async fn forge_modules(
         return Vec::new();
     };
     let remote_url = remote_url.to_owned();
-    blocking(move || Ok(node_git::forge::modules(&checkout, &remote_url, &pins)))
-        .await
-        .unwrap_or_default()
+    let gitlab = gitlab.map(str::to_owned);
+    blocking(move || {
+        Ok(node_git::forge::modules_on(
+            &checkout,
+            &remote_url,
+            gitlab.as_deref(),
+            &pins,
+        ))
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// The `launch.gitIdentity` for a workspace whose checkout is `checkout`:
@@ -1543,7 +1567,13 @@ impl RemoteLaunchPort for RemoteLaunch {
                     };
                     match pins {
                         Ok(pins) => {
-                            forge_modules(svc, &record.workspace_id, &forge.remote_url, pins).await
+                            forge_modules(
+                                svc,
+                                &record.workspace_id,
+                                (&forge.remote_url, forge.gitlab.as_deref()),
+                                pins,
+                            )
+                            .await
                         }
                         Err(error) => {
                             tracing::warn!(agent = %agent_id, %error, "no submodule origins: the checkout's pins are unreadable");

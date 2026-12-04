@@ -190,7 +190,7 @@ const PROXY_WATCHDOG_MARGIN: Duration = Duration::from_secs(30);
 
 /// The `session/new` entry named `name` that runs `intentd mcp-bridge`
 /// against `bridge`, with the listener's secret in its environment and
-/// `GH_TOKEN` blanked.
+/// `GH_TOKEN` and `GITLAB_TOKEN` blanked.
 fn bridge_entry(name: &str, bridge: &McpBridge, bridge_exe: &Path) -> std::io::Result<McpServer> {
     let (command, path) = intent_acp::normalize_spaced_bridge_command(
         bridge_exe,
@@ -206,10 +206,11 @@ fn bridge_entry(name: &str, bridge: &McpBridge, bridge_exe: &Path) -> std::io::R
         // The provider has the backend's GitHub token (nodeProtocol 15); a
         // provider that merges its own environment into an MCP child's must
         // not hand it on.
-        .chain(std::iter::once((
-            super::runner::GH_TOKEN_ENV.to_owned(),
-            String::new(),
-        )))
+        .chain(
+            [super::runner::GH_TOKEN_ENV, super::runner::GITLAB_TOKEN_ENV]
+                .into_iter()
+                .map(|key| (key.to_owned(), String::new())),
+        )
         .collect();
     let servers = std::collections::BTreeMap::from([(
         name.to_owned(),

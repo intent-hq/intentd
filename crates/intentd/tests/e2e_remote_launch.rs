@@ -44,6 +44,7 @@ mod forge_seed;
 mod forge_token;
 mod git_env;
 mod git_identity;
+mod gitlab_forge;
 mod home_calls;
 mod home_detached;
 mod home_events;

@@ -70,6 +70,19 @@ pub(crate) fn token_helper_config() -> String {
     )
 }
 
+/// The `git -c` entries offering the token in [`TOKEN_ENV`] to the GitLab
+/// instance `root` (`host[:port][/path]`) only, as user `oauth2`: a reset of
+/// that scope's helpers, then the helper.
+pub(crate) fn gitlab_token_helper_config(root: &str) -> (String, String) {
+    let key = format!("credential.https://{root}.helper");
+    (
+        format!("{key}="),
+        format!(
+            "{key}=!f() {{ test \"$1\" = get || exit 0; printf 'username=oauth2\\npassword=%s\\n' \"${TOKEN_ENV}\"; }}; f"
+        ),
+    )
+}
+
 /// The ordered `-c` entries the shell-git token paths pass so the resolved
 /// token is offered *ahead* of the configured helpers (see
 /// [`github_helper_entries`]). `cwd` is the repository the child git will run
@@ -412,6 +425,31 @@ pub fn node_helper_env(
         sh_quote(&socket.to_string_lossy())
     );
     let entries = github_helper_entries(entry, Some(&[]));
+    vec![(
+        GIT_CONFIG_PARAMETERS_ENV.to_string(),
+        config_parameters(inherited_config_parameters, &entries),
+    )]
+}
+
+/// [`node_helper_env`] for a top-level remote agent of a GitLab workspace
+/// (nodeProtocol 24): `intentd git-credential --node` as the only helper
+/// for `https://<root>`, with that scope's other helpers reset.
+#[must_use]
+pub fn node_gitlab_helper_env(
+    intentd_path: &str,
+    socket: &Path,
+    root: &str,
+    inherited_config_parameters: Option<&str>,
+) -> Vec<(String, String)> {
+    let key = format!("credential.https://{root}.helper");
+    let entries = [
+        format!("{key}="),
+        format!(
+            "{key}=!{} git-credential --node --socket {}",
+            sh_quote(intentd_path),
+            sh_quote(&socket.to_string_lossy())
+        ),
+    ];
     vec![(
         GIT_CONFIG_PARAMETERS_ENV.to_string(),
         config_parameters(inherited_config_parameters, &entries),

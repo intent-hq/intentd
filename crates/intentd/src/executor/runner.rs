@@ -96,6 +96,14 @@ const RUN_MARKER_ENV: &str = "INTENT_NODE_RUN";
 /// Where every agent of a backend that handed over its GitHub token finds
 /// it (nodeProtocol 15).
 pub(super) const GH_TOKEN_ENV: &str = "GH_TOKEN";
+
+/// The variable a remote agent gets the backend's GitLab token in
+/// (nodeProtocol 24).
+pub(super) const GITLAB_TOKEN_ENV: &str = "GITLAB_TOKEN";
+
+/// The GitLab instance `glab` talks to, set for a root other than
+/// gitlab.com (nodeProtocol 24).
+pub(super) const GITLAB_HOST_ENV: &str = "GITLAB_HOST";
 /// The whole of a runner's shutdown: its script runs end (bounded by
 /// [`super::scripts::REAP_WAIT`]), then its agents are stopped, push their
 /// last work (each push bounded by [`FINAL_PUSH_TIMEOUT`]), are cleaned up
@@ -1326,10 +1334,12 @@ impl Runner {
         frame: intent_core::node_link::ForgeToken,
     ) -> intent_core::node_link::ForgeTokenReply {
         use intent_core::node_link::{
-            ForgeTokenReply, SecretOutcome, FORGE_HOST_GITHUB, FORGE_TOKEN_INVALID,
+            gitlab_root_valid, ForgeTokenReply, SecretOutcome, FORGE_HOST_GITHUB,
+            FORGE_TOKEN_INVALID,
         };
         let request_id = frame.request_id;
-        let usable = frame.host == FORGE_HOST_GITHUB
+        let github = frame.host == FORGE_HOST_GITHUB;
+        let usable = (github || gitlab_root_valid(&frame.host))
             && frame
                 .token
                 .as_ref()
@@ -1344,7 +1354,16 @@ impl Runner {
         let token = frame
             .token
             .map(intent_core::node_link::SecretValue::into_inner);
-        self.inner.head.forge().set(token);
+        if github {
+            self.inner.head.forge().set(token);
+        } else {
+            // One GitLab value per binding (nodeProtocol 24): a token
+            // replaces any held one, `null` drops it whatever its root.
+            self.inner
+                .head
+                .forge()
+                .set_gitlab(token.map(|token| (frame.host, token)));
+        }
         ForgeTokenReply {
             request_id,
             outcome: SecretOutcome::Ok,
@@ -1356,6 +1375,12 @@ impl Runner {
     /// nodeProtocol 15 never hands one over.
     pub(super) fn drop_forge(&self) {
         self.inner.head.forge().clear();
+    }
+
+    /// Drop the backend's GitLab token: a link that negotiated less than
+    /// nodeProtocol 24 never hands one over.
+    pub(super) fn drop_gitlab(&self) {
+        self.inner.head.forge().set_gitlab(None);
     }
 
     /// The backend's held GitHub token, which the credential helper socket
@@ -2057,7 +2082,12 @@ impl Runner {
             .chain(&agent.forge_fetch_modules)
             .map(|module| (module.module_key.clone(), module.remote_url.clone()))
             .collect();
-        Some(intent_git::node_git::ForgeSeed { url, modules })
+        let gitlab = agent.forge.as_ref().and_then(|forge| forge.gitlab.clone());
+        Some(intent_git::node_git::ForgeSeed {
+            url,
+            modules,
+            gitlab,
+        })
     }
 
     /// Spawn the provider, set up its ACP session, then wait for it to exit
@@ -2097,7 +2127,18 @@ impl Runner {
                     self.await_pending_removal(&agent.id).await;
                 }
                 let seed = Self::forge_seed(&agent);
-                let token = self.inner.head.forge().get();
+                // The token of the seed's forge: GitLab's only for the root
+                // it is held for (nodeProtocol 24).
+                let token = match seed.as_ref().and_then(|seed| seed.gitlab.as_deref()) {
+                    Some(root) => self
+                        .inner
+                        .head
+                        .forge()
+                        .gitlab()
+                        .filter(|(held, _)| held == root)
+                        .map(|(_, token)| token),
+                    None => self.inner.head.forge().get(),
+                };
                 self.inner
                     .checkouts
                     .prepare(
@@ -2369,6 +2410,7 @@ impl Runner {
         if let Some(forge) = &agent.forge {
             let branch = &forge.branch;
             let url = &forge.remote_url;
+            let name = forge.forge_name();
             let setup = lock(&agent.forge_setup);
             let checkout = if let Some(home) = &agent.home {
                 let local = intent_core::node_link::forge_home_branch(&home.home_id);
@@ -2381,13 +2423,18 @@ impl Runner {
                         } else {
                             format!(" The checkout is not on that branch now: `git switch {local}` moves to it.")
                         };
-                        format!("{intro} Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.{elsewhere} On a branch of your own, push it with `git push -u origin <branch>`.")
+                        format!("{intro} Its local branch `{local}` tracks `{branch}` on `origin` ({url}): from that branch, a plain `git push` updates `{branch}` on {name}, and `git pull` and `git rebase` follow it.{elsewhere} On a branch of your own, push it with `git push -u origin <branch>`.")
                     }
-                    None => format!("{intro} Intent could not set up its branch and `origin` this time: `git push {url} HEAD:{branch}` updates `{branch}` on GitHub with your credentials."),
+                    None => format!("{intro} Intent could not set up its branch and `origin` this time: `git push {url} HEAD:{branch}` updates `{branch}` on {name} with your credentials."),
                 }
             } else {
                 let local = intent_core::node_link::forge_agent_branch(&agent.id);
-                format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on GitHub, and `git pull` and `git rebase` follow it.")
+                format!("Your checkout is on the local branch `{local}`, which tracks `{branch}` on `origin` ({url}). A plain `git push` updates `{branch}` on {name}, and `git pull` and `git rebase` follow it.")
+            };
+            let review = if forge.gitlab.is_some() {
+                format!("To open a merge request, run `glab mr create --source-branch {branch}`.")
+            } else {
+                format!("To open a pull request, run `gh pr create --head {branch}`.")
             };
             let modules = if setup.modules.is_empty() {
                 String::new()
@@ -2403,7 +2450,7 @@ impl Runner {
                 )
             };
             return Some(format!(
-                "{checkout}{modules} Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. To open a pull request, run `gh pr create --head {branch}`."
+                "{checkout}{modules} Other agents of this workspace can push to `{branch}` too: when a push is rejected, pull or rebase, then push again. {review}"
             ));
         }
         let sub_agent = agent.gates.is_sub_agent || agent.checkout_of.is_some();
@@ -2528,12 +2575,17 @@ impl Runner {
     /// (nodeProtocol 15): none for any other agent, so a sub-agent sharing
     /// its checkout never gets it.
     fn forge_helper_env(&self, agent: &Agent) -> Vec<(String, String)> {
-        let (Some(_), Some(socket)) = (&agent.forge, &self.inner.git_socket) else {
+        let (Some(forge), Some(socket)) = (&agent.forge, &self.inner.git_socket) else {
             return Vec::new();
         };
         let exe = self.inner.mcp_bridge_exe.to_string_lossy().into_owned();
         let inherited = std::env::var(intent_git::auth::GIT_CONFIG_PARAMETERS_ENV).ok();
-        intent_git::auth::node_helper_env(&exe, socket, inherited.as_deref())
+        match &forge.gitlab {
+            Some(root) => {
+                intent_git::auth::node_gitlab_helper_env(&exe, socket, root, inherited.as_deref())
+            }
+            None => intent_git::auth::node_helper_env(&exe, socket, inherited.as_deref()),
+        }
     }
 
     /// Before a prepared launch makes the agent's own checkout, record its
@@ -2938,13 +2990,30 @@ impl Runner {
         // The backend's GitHub token (nodeProtocol 15) for every agent:
         // Intent wiring, so it beats a profile's value. The lease keeps it
         // masked in every journal while this process may hold it.
+        // Its GitLab token (nodeProtocol 24) the same way, with the
+        // instance for `glab` when it is not gitlab.com.
         let spawned_with = self.inner.head.forge().spawn();
-        if let Some((token, _)) = &spawned_with {
-            options
-                .extra_env
-                .insert(GH_TOKEN_ENV.to_owned(), token.as_str().to_owned());
+        for key in [GITLAB_TOKEN_ENV, GITLAB_HOST_ENV] {
+            options.extra_env.remove(key);
         }
-        *lock(&agent.forge_lease) = spawned_with.map(|(_, lease)| lease);
+        if let Some(spawned) = &spawned_with {
+            if let Some(token) = &spawned.github {
+                options
+                    .extra_env
+                    .insert(GH_TOKEN_ENV.to_owned(), token.as_str().to_owned());
+            }
+            if let Some((root, token)) = &spawned.gitlab {
+                options
+                    .extra_env
+                    .insert(GITLAB_TOKEN_ENV.to_owned(), token.as_str().to_owned());
+                if root != intent_core::settings_file::DEFAULT_GITLAB_HOST {
+                    options
+                        .extra_env
+                        .insert(GITLAB_HOST_ENV.to_owned(), format!("https://{root}"));
+                }
+            }
+        }
+        *lock(&agent.forge_lease) = spawned_with.map(|spawned| spawned.lease);
         // A top-level agent's git asks the machine for the live token
         // (nodeProtocol 15); only its own process gets the helper.
         options.extra_env.extend(helper_env);
