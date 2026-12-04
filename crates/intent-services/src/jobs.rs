@@ -41,8 +41,9 @@
 //!   stops and tells its runs to stop and release their leases, waiting up
 //!   to [`JobLimits::stop_grace`]; a release the fence refuses leaves the
 //!   lease to lapse by its TTL.
-//! - A lease the stopped pass had just acquired is released too, unless the
-//!   stop cut the acquire itself short: that lease lapses by its TTL.
+//! - A lease the stopped pass had just acquired is released too. A lease
+//!   lapses by its TTL instead when the stop cuts short its acquire, its
+//!   release, or a result write in the pass.
 //! - An abort (`JoinHandle::abort`): the runs are aborted with it, and
 //!   their leases lapse.
 //! - A tenant that is not open (`TenantClosed`): the runner takes no job,

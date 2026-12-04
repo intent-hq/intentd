@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use intent_core::Error;
 use intent_store::{DueJob, JobResult, LeaseKeeper, Store, JOB_DELAY_MAX};
-use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::{job_retry_after, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
@@ -372,31 +372,32 @@ impl JobRunner {
             fence: keeper.fence(),
             run,
         };
-        let one = run_one(
-            self.services.clone(),
-            handler,
-            spec.max_attempts,
-            keeper,
-            ctx,
-            self.stop.subscribe(),
-            self.limits.poll_min,
-        );
+        // The run's task gets the lease only once it is spawned: if the
+        // drain refuses the spawn, this pass still holds the lease and
+        // releases it rather than leaving it to lapse.
+        let (handoff, receive) = oneshot::channel::<LeaseKeeper>();
+        let services = self.services.clone();
+        let stop = self.stop.subscribe();
+        let next_min = self.limits.poll_min;
+        let max_attempts = spec.max_attempts;
         let ended = Ended(Arc::clone(&self.ended));
+        // Relies on every settings drain closing the group before it waits
+        // (`Services::shutdown_settings`): a run waits on `closed()`.
         let spawned = self.services.settings_tasks.spawn_draining(async move {
             let _slot = slot;
             let _ended = ended;
-            one.await;
+            let Ok(keeper) = receive.await else { return };
+            run_one(services, handler, max_attempts, keeper, ctx, stop, next_min).await;
         });
-        match spawned {
-            Some(run) => {
-                self.runs.0.push(run);
-                None
-            }
-            // The drain began after the check above: the run never starts
-            // (its future, holding the lease, is dropped; the start counted
-            // as an attempt and the job is due at its retry time).
-            None => Some(Pass::Draining),
+        let Some(run) = spawned else {
+            keeper.release(&self.store).await;
+            return Some(Pass::Draining);
+        };
+        if let Err(keeper) = handoff.send(keeper) {
+            keeper.release(&self.store).await;
         }
+        self.runs.0.push(run);
+        None
     }
 }
 
@@ -432,7 +433,7 @@ async fn run_one(
         Ok(next) => JobResult::Done {
             next: match next {
                 JobNext::Period => None,
-                JobNext::After(after) => Some(after.clamp(next_min, JOB_DELAY_MAX)),
+                JobNext::After(after) => Some(after.max(next_min).min(JOB_DELAY_MAX)),
             },
         },
         Err(e) => {
