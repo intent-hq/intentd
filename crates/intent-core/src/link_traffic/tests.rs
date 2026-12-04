@@ -61,6 +61,7 @@ fn launch_frame() -> LinkFrame {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
         profile_env: Some(LaunchProfileEnv(json!({
             "providerRef": "claude-code@work",

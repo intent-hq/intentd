@@ -1646,7 +1646,7 @@ pub struct LaunchCommand {
     /// session's is. Any protocol: an older machine ignores it and runs the
     /// provider's default effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
+    pub reasoning_effort: Option<Box<str>>,
     /// The commit head recorded as the agent's `base` ref; the node fetches
     /// it over the git connection and checks it out for the agent.
     pub base_commit: String,
@@ -1734,11 +1734,30 @@ pub struct LaunchCommand {
     /// [`SESSION_META_PROTOCOL`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_meta: Option<Box<LaunchSessionMeta>>,
+    /// The repository's warm script: a new checkout of the agent gets the
+    /// ignored build output of the machine's warm template for the
+    /// repository, which the machine builds with this script. Sent with
+    /// [`Self::checkout`] when the repository has one. Needs no protocol:
+    /// a machine from before ignores it and runs setup cold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<Box<WarmCommand>>,
     /// Display labels for the hosted agent, top-level `agentName` and
     /// `workspaceTitle` on the wire. Needs no protocol: a machine from
     /// before ignores them.
     #[serde(flatten)]
     pub labels: Box<LaunchLabels>,
+}
+
+/// [`LaunchCommand::warm`]: how the machine builds the repository's warm
+/// template. The body is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WarmCommand {
+    /// The `cacheWarmScript` text of the workspace checkout.
+    pub script: String,
+    /// Hours after which the machine builds its template again
+    /// (`workspace.repoCacheRefreshHours`, at least 1).
+    pub refresh_hours: u32,
 }
 
 /// [`LaunchCommand::session_meta`]: the `_meta` of each way the machine

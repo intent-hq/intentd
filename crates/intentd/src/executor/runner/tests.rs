@@ -216,6 +216,7 @@ fn launch(id: &str) -> LaunchCommand {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
     }
 }

@@ -39,7 +39,7 @@ use intent_core::{AgentId, BoxFuture, WorkspaceId};
 use intent_nodes::journal::{Journal, JournalEntry};
 use intent_providers::ProviderConfig;
 
-use super::checkout::{Checkouts, Prepared, FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
+use super::checkout::{Checkouts, FreshCheckout, Prepared, FINAL_PUSH_TIMEOUT, WIP_PUSH_TIMEOUT};
 use super::scripts::ScriptProcesses;
 use super::setup::{self, SetupOutput, SetupStatus, SetupView};
 use super::skills;
@@ -358,6 +358,9 @@ struct Inner {
     home_stops: tokio::sync::Mutex<()>,
     /// Terminals on the bound backend's homes (nodeProtocol 19).
     terminals: crate::executor::terminals::HomeTerminals,
+    /// The repositories whose warm template is being built: one build per
+    /// repository at a time.
+    warm_builds: Mutex<std::collections::HashSet<String>>,
 }
 
 /// The longest a provider's first start after a link binds may take to
@@ -640,6 +643,8 @@ struct Agent {
     prepared: bool,
     /// Its setup script, if any.
     setup: Option<intent_core::node_link::SetupCommand>,
+    /// The repository's warm script, if any (node-link "Warm checkouts").
+    warm: Option<intent_core::node_link::WarmCommand>,
     /// The checkout's progress and setup output while they run, resent
     /// after a reconnect.
     setup_output: Mutex<Option<Arc<SetupOutput>>>,
@@ -1179,6 +1184,7 @@ impl Runner {
                 home_opens: Arc::new(tokio::sync::Mutex::new(())),
                 home_relay: std::sync::atomic::AtomicBool::new(false),
                 home_stops: tokio::sync::Mutex::new(()),
+                warm_builds: Mutex::new(std::collections::HashSet::new()),
             }),
         }
     }
@@ -1648,6 +1654,7 @@ impl Runner {
             resumed_from_disk,
             harness_version,
             session_meta,
+            warm,
             labels,
         } = command;
         let git_identity = git_identity.map(|identity| *identity);
@@ -1788,7 +1795,7 @@ impl Runner {
             workspace_id: workspace_id.clone(),
             provider: provider.clone(),
             model: model.clone(),
-            reasoning_effort,
+            reasoning_effort: reasoning_effort.map(String::from),
             labels: *labels,
             root_pid: Mutex::new(None),
             base_commit,
@@ -1796,6 +1803,7 @@ impl Runner {
             submodules,
             prepared,
             setup,
+            warm: warm.map(|warm| *warm),
             setup_output: Mutex::new(None),
             setup_view: Arc::default(),
             gates: workspace_api::Gates {
@@ -2001,6 +2009,37 @@ impl Runner {
     /// The GitHub repositories `agent`'s new checkout may be seeded from:
     /// its workspace's (top-level `forge` or sub-agent `forgeFetch`) and
     /// each submodule's the launch named.
+    /// After a new checkout of `agent`'s own with a warm script: build the
+    /// repository's warm template in the background when one is due, at
+    /// the agent's base and pins, so later checkouts start warm. One build
+    /// per repository at a time; the agent never waits for it.
+    fn build_warm(&self, agent: &Arc<Agent>) {
+        let Some(warm) = agent.warm.clone() else {
+            return;
+        };
+        if agent.checkout_of.is_some() || agent.home.is_some() {
+            return;
+        }
+        if !lock(&self.inner.warm_builds).insert(agent.repo_key.clone()) {
+            return;
+        }
+        let inner = self.inner.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            inner
+                .checkouts
+                .warm_build(
+                    &agent.id,
+                    (&agent.base_commit, &agent.repo_key),
+                    &agent.submodules,
+                    &warm,
+                    inner.pty.clone(),
+                )
+                .await;
+            lock(&inner.warm_builds).remove(&agent.repo_key);
+        });
+    }
+
     fn forge_seed(agent: &Agent) -> Option<intent_git::node_git::ForgeSeed> {
         let url = agent
             .forge
@@ -2066,8 +2105,12 @@ impl Runner {
                         &agent.workspace_id,
                         (&agent.base_commit, &agent.repo_key),
                         &agent.submodules,
-                        seed.as_ref()
-                            .map(|seed| (seed, token.as_deref().map(String::as_str))),
+                        FreshCheckout {
+                            seed: seed
+                                .as_ref()
+                                .map(|seed| (seed, token.as_deref().map(String::as_str))),
+                            warm: agent.warm.is_some(),
+                        },
                         &progress,
                     )
                     .await
@@ -2083,6 +2126,11 @@ impl Runner {
         // agent with `forge` and keeps them otherwise (nodeProtocol 23).
         // A sub-agent that fetches through the backend gets an `origin`
         // when its checkout has none (nodeProtocol 17).
+        if let Some(Ok(ready)) = &prepared {
+            if ready.fresh {
+                self.build_warm(&agent);
+            }
+        }
         let prepared = match prepared {
             Some(Ok(ready)) => {
                 let configured = async {

@@ -112,6 +112,7 @@ fn launch(id: &str) -> LinkFrame {
         resumed_from_disk: false,
         harness_version: None,
         session_meta: None,
+        warm: None,
         labels: Box::default(),
     })
 }

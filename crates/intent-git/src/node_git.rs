@@ -1370,6 +1370,8 @@ pub struct CheckoutCache {
     root: PathBuf,
     git: NodeGit,
     lock: tokio::sync::Mutex<()>,
+    /// Warm template copies read; deleting an old template writes.
+    warm: tokio::sync::RwLock<()>,
 }
 
 impl CheckoutCache {
@@ -1379,6 +1381,7 @@ impl CheckoutCache {
             root,
             git,
             lock: tokio::sync::Mutex::new(()),
+            warm: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -2223,6 +2226,8 @@ async fn run(mut command: Command) -> Result<String> {
 }
 
 pub mod forge;
+mod warm;
+pub use warm::{WarmCopied, BYTE_COPY_ENV as WARM_BYTE_COPY_ENV};
 
 #[cfg(test)]
 mod tests;
