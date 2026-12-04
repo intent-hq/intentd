@@ -153,6 +153,9 @@ pub(crate) fn server_json(
     // Only daemon-composed sends carry a cross-workspace sender
     // (`lineage_message` / `chief_message`, `fromWorkspaceId`; §5.17).
     capabilities["lineageSenderVerified"] = json!(1);
+    // `file.readAttachment` and the workspace-bound `file.getAttachmentInfo`
+    // (§5.9 "Attachment reads").
+    capabilities["attachmentReadChunks"] = json!(1);
     let mut server = json!({
         "locality": if is_local { "local" } else { "remote" },
         "hasDisplay": has_display,

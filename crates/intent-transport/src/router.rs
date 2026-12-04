@@ -6444,7 +6444,13 @@ async fn file_methods(
             match (has_id, has_key) {
                 (true, false) => {
                     let attachment_id = require_str_param(params, "attachmentId")?;
-                    api.file_get_attachment_info(attachment_id)
+                    // A given workspaceId binds the lookup: another
+                    // workspace's attachment reads as unknown.
+                    let workspace_id = match params.get("workspaceId") {
+                        None | Some(Value::Null) => None,
+                        Some(_) => Some(require_ws_note(params)?),
+                    };
+                    api.file_get_attachment_info(attachment_id, workspace_id)
                         .await
                         .map_err(domain_to_rpc)
                 }
@@ -6459,6 +6465,15 @@ async fn file_methods(
                     "exactly one of attachmentId or idempotencyKey (with workspaceId) is required",
                 )),
             }
+        }
+        "file.readAttachment" => {
+            let ws = require_ws_note(params)?;
+            let attachment_id = require_str_param(params, "attachmentId")?;
+            let offset = require_u64(params, "offset")?;
+            let length = require_u64(params, "length")?;
+            api.file_read_attachment(ws, attachment_id, offset, length)
+                .await
+                .map_err(domain_to_rpc)
         }
         "file.attachmentUpload.begin" => {
             // `purpose: "app-package"` (PROTOCOL §5.60 "Package upload"):

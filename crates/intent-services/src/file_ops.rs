@@ -277,6 +277,87 @@ pub fn resolve_attachment_source(canonical_root: &str, stored_path: &str) -> Res
     resolve_within(canonical_root, stored_path)
 }
 
+/// Largest `file.readAttachment` window, before base64.
+pub(crate) const ATTACHMENT_READ_MAX_CHUNK_BYTES: u64 = 196_608;
+/// Largest attachment `file.readAttachment` serves at all.
+pub(crate) const ATTACHMENT_READ_MAX_SIZE: u64 = 25 * 1024 * 1024;
+
+/// One window of an attachment's bytes.
+pub(crate) struct AttachmentWindow {
+    pub size: u64,
+    pub bytes: Vec<u8>,
+    pub image_type: Option<&'static str>,
+}
+
+/// Read one window of the attachment stored at `stored_path` under `root`,
+/// read-only: no copy, no directory, no write. Every failure to reach a
+/// regular file is `NotFound("attachment file is unavailable")`, so neither
+/// a host path nor the reason a file is unreachable leaves the daemon.
+pub(crate) fn read_attachment_window(
+    root: &str,
+    stored_path: &str,
+    offset: u64,
+    length: u64,
+) -> Result<AttachmentWindow> {
+    use std::io::{Read as _, Seek as _};
+
+    let unavailable = || Error::NotFound("attachment file is unavailable".to_string());
+    if root.is_empty() {
+        return Err(unavailable());
+    }
+    let full = resolve_attachment_source(root, stored_path).map_err(|_| unavailable())?;
+    // Checked before open, so a FIFO or device never blocks the read.
+    if !std::fs::metadata(&full).is_ok_and(|md| md.is_file()) {
+        return Err(unavailable());
+    }
+    let mut file = std::fs::File::open(&full).map_err(|_| unavailable())?;
+    let md = file.metadata().map_err(|_| unavailable())?;
+    if !md.is_file() {
+        return Err(unavailable());
+    }
+    let size = md.len();
+    if size > ATTACHMENT_READ_MAX_SIZE {
+        return Err(Error::InvalidParams(format!(
+            "attachment of {size} bytes exceeds the {ATTACHMENT_READ_MAX_SIZE} byte read limit"
+        )));
+    }
+    if offset >= size {
+        return Err(Error::InvalidParams(format!(
+            "offset {offset} is not below the attachment size {size}"
+        )));
+    }
+    let mut head = Vec::with_capacity(12);
+    (&file)
+        .take(12)
+        .read_to_end(&mut head)
+        .map_err(|_| unavailable())?;
+    let len = usize::try_from((size - offset).min(length)).map_err(|_| unavailable())?;
+    let mut bytes = vec![0u8; len];
+    file.seek(std::io::SeekFrom::Start(offset))
+        .map_err(|_| unavailable())?;
+    file.read_exact(&mut bytes).map_err(|_| unavailable())?;
+    Ok(AttachmentWindow {
+        size,
+        bytes,
+        image_type: sniff_image_type(&head),
+    })
+}
+
+/// The raster image type the leading bytes declare, if any.
+pub(crate) fn sniff_image_type(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
 /// `file.read` → bare UTF-8 string.
 #[expect(
     clippy::missing_errors_doc,

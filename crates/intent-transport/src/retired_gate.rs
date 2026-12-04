@@ -283,6 +283,7 @@ pub(crate) const RETIRED_UNGATED_METHODS: &[&str] = &[
     "file.getAttachmentInfo",
     "file.list",
     "file.read",
+    "file.readAttachment",
     "file.readChunk",
     "file.stat",
     "file.tree",

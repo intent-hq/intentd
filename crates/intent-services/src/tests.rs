@@ -34269,7 +34269,7 @@ mod file_ops_service {
         let id = placed["attachmentId"].as_str().unwrap().to_string();
 
         let info = svc
-            .file_get_attachment_info(id.clone())
+            .file_get_attachment_info(id.clone(), None)
             .await
             .expect("info");
         assert_eq!(info["attachmentId"], serde_json::json!(id));
@@ -34283,12 +34283,17 @@ mod file_ops_service {
         assert_eq!(info["exists"], serde_json::json!(true));
 
         // Unknown id → NotFound naming the id.
-        let missing = svc.file_get_attachment_info("bogus-id".to_string()).await;
+        let missing = svc
+            .file_get_attachment_info("bogus-id".to_string(), None)
+            .await;
         assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
 
         // Delete the stored file: the row survives, `exists` flips to false.
         std::fs::remove_file(dir.join(".intent/attachments/notes.txt")).unwrap();
-        let info2 = svc.file_get_attachment_info(id).await.expect("info 2");
+        let info2 = svc
+            .file_get_attachment_info(id, None)
+            .await
+            .expect("info 2");
         assert_eq!(info2["exists"], serde_json::json!(false));
     }
 
@@ -34602,7 +34607,7 @@ mod file_ops_service {
         assert_eq!(rebound["attachmentId"], fresh["attachmentId"]);
         // The original row is untouched by the sweep.
         let original = svc
-            .file_get_attachment_info(first_id)
+            .file_get_attachment_info(first_id, None)
             .await
             .expect("original row survives");
         assert_eq!(original["fileName"], serde_json::json!("report.txt"));
@@ -34909,7 +34914,7 @@ mod file_ops_service {
         // Exists-probe: same guard — the row reads as not-existing rather
         // than probing the host path (which IS on disk).
         let info = svc
-            .file_get_attachment_info("att-escape".to_string())
+            .file_get_attachment_info("att-escape".to_string(), None)
             .await
             .expect("info");
         assert_eq!(info["exists"], serde_json::json!(false));

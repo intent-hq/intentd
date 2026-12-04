@@ -9648,15 +9648,37 @@ pub trait WorkspaceApi: Send + Sync {
     /// uploadedAt, path, exists }`. `path` is the stored workspace-relative
     /// path (under `.intent/attachments/`) and `exists` reflects whether the
     /// file is still on disk (a user may delete it out-of-band; the registry
-    /// row survives). Unknown id → `Error::NotFound`.
+    /// row survives). Unknown id → `Error::NotFound`. With `workspace_id`,
+    /// an attachment of any other workspace is the same `Error::NotFound`.
     fn file_get_attachment_info(
         &self,
         attachment_id: String,
+        workspace_id: Option<WorkspaceId>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
-        let _ = attachment_id;
+        let _ = (attachment_id, workspace_id);
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::file_get_attachment_info not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `file.readAttachment`: one window of a registered attachment's bytes,
+    /// read-only (PROTOCOL §5.9 "Attachment reads"). The attachment must
+    /// belong to `workspace_id` and the caller must be a member of it, on
+    /// every call. → `{ workspaceId, attachmentId, size, offset, bytesRead,
+    /// data, imageType? }`; never a host path.
+    fn file_read_attachment(
+        &self,
+        workspace_id: WorkspaceId,
+        attachment_id: String,
+        offset: u64,
+        length: u64,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, attachment_id, offset, length);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::file_read_attachment not implemented".to_string(),
             ))
         })
     }

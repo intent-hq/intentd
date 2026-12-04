@@ -214,6 +214,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("file.mkdir", OwnerOnly),
     ("file.placeAttachment", OwnerOnly),
     ("file.read", ReadOnly),
+    ("file.readAttachment", ReadOnly),
     ("file.readChunk", ReadOnly),
     ("file.rename", OwnerOnly),
     ("file.stat", ReadOnly),

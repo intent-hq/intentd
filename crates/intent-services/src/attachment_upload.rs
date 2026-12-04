@@ -825,6 +825,37 @@ impl Services {
         }
     }
 
+    /// The registry row of `attachment_id` when the caller is a member of
+    /// its workspace and, with `workspace_id`, that workspace is the given
+    /// one. Re-read on every call, so a removed member is refused at once.
+    /// A missing id, another workspace's id and a non-member all read as
+    /// the same unknown attachment.
+    pub(crate) async fn member_attachment(
+        &self,
+        attachment_id: &str,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> Result<intent_store::AttachmentRecord> {
+        let unknown = || Error::NotFound(format!("unknown attachment id: {attachment_id}"));
+        let record = self
+            .store
+            .get_attachment(attachment_id)
+            .await
+            .map_err(|e| match e {
+                Error::NotFound(_) => unknown(),
+                other => other,
+            })?;
+        if workspace_id.is_some_and(|ws| *ws != record.workspace_id) {
+            return Err(unknown());
+        }
+        self.require_member(&record.workspace_id)
+            .await
+            .map_err(|e| match e {
+                Error::NotFound(_) => unknown(),
+                other => other,
+            })?;
+        Ok(record)
+    }
+
     /// Whether `upload_id` is a live `app-package` upload.
     pub(crate) fn is_app_package_upload(&self, upload_id: &str) -> bool {
         self.attachment_uploads
@@ -2141,7 +2172,7 @@ mod tests {
             super::attachment_fingerprint("b.bin", payload.len() as u64, Some(&sha))
         );
         let original = svc
-            .file_get_attachment_info(first_id)
+            .file_get_attachment_info(first_id, None)
             .await
             .expect("original row survives");
         assert_eq!(original["fileName"], serde_json::json!("b.bin"));

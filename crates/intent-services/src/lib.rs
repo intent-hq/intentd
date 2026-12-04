@@ -252,6 +252,8 @@ mod repository_read_policy;
 mod repository_read_source;
 
 mod agent_list_cache;
+#[cfg(test)]
+mod attachment_read_tests;
 mod automatic_pr_refresh;
 pub mod checkpoint;
 pub mod cursor_cli;
@@ -13414,6 +13416,7 @@ async fn attachment_info_result(
         && file_ops::resolve_attachment_source(&root, &record.stored_path)
             .is_ok_and(|p| p.is_file());
     let mut result = serde_json::json!({
+        "workspaceId": record.workspace_id,
         "attachmentId": record.id,
         "fileName": record.file_name,
         "size": record.size,
@@ -22976,29 +22979,62 @@ impl WorkspaceApi for Services {
     fn file_get_attachment_info(
         &self,
         attachment_id: String,
+        workspace_id: Option<WorkspaceId>,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         let store = self.store.clone();
         Box::pin(async move {
-            let record = store
-                .get_attachment(&attachment_id)
-                .await
-                .map_err(|e| match e {
-                    Error::NotFound(_) => {
-                        Error::NotFound(format!("unknown attachment id: {attachment_id}"))
-                    }
-                    other => other,
-                })?;
-            // The record is globally keyed; its workspace is the scope. A
-            // non-member reads the same "unknown attachment" as a missing id.
-            self.require_member(&record.workspace_id)
-                .await
-                .map_err(|e| match e {
-                    Error::NotFound(_) => {
-                        Error::NotFound(format!("unknown attachment id: {attachment_id}"))
-                    }
-                    other => other,
-                })?;
+            let record = self
+                .member_attachment(&attachment_id, workspace_id.as_ref())
+                .await?;
             Ok(attachment_info_result(&store, &record, self.chief_cwd_root.as_deref()).await)
+        })
+    }
+
+    fn file_read_attachment(
+        &self,
+        workspace_id: WorkspaceId,
+        attachment_id: String,
+        offset: u64,
+        length: u64,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        use base64::Engine as _;
+
+        let store = self.store.clone();
+        Box::pin(async move {
+            if !(1..=file_ops::ATTACHMENT_READ_MAX_CHUNK_BYTES).contains(&length) {
+                return Err(Error::InvalidParams(format!(
+                    "length must be between 1 and {} bytes",
+                    file_ops::ATTACHMENT_READ_MAX_CHUNK_BYTES
+                )));
+            }
+            let record = self
+                .member_attachment(&attachment_id, Some(&workspace_id))
+                .await?;
+            let root = file_ops::resolve_root(
+                &store,
+                &record.workspace_id,
+                None,
+                self.chief_cwd_root.as_deref(),
+            )
+            .await;
+            let stored_path = record.stored_path.clone();
+            let window = tokio::task::spawn_blocking(move || {
+                file_ops::read_attachment_window(&root, &stored_path, offset, length)
+            })
+            .await
+            .map_err(|_| Error::Internal("file.readAttachment task failed".to_string()))??;
+            let mut result = serde_json::json!({
+                "workspaceId": record.workspace_id,
+                "attachmentId": record.id,
+                "size": window.size,
+                "offset": offset,
+                "bytesRead": window.bytes.len(),
+                "data": base64::engine::general_purpose::STANDARD.encode(&window.bytes),
+            });
+            if let Some(image_type) = window.image_type {
+                result["imageType"] = serde_json::json!(image_type);
+            }
+            Ok(result)
         })
     }
 
