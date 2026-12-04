@@ -30,18 +30,20 @@ const ENSURE_SQL: &str = "INSERT INTO job \
      ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET period_ms = excluded.period_ms \
      WHERE (job.period_ms IS NULL) = (excluded.period_ms IS NULL)";
 
-/// Up to $2 scheduled jobs of tenant $1 that are due, oldest due first.
+/// Up to $2 scheduled jobs of tenant $1 of kinds $3 that are due, oldest due
+/// first.
 const DUE_SQL: &str = "SELECT kind, job_key, attempt FROM job \
      WHERE tenant_id = $1 AND state = 'scheduled' AND due_at <= clock_timestamp() \
+     AND kind = ANY($3) \
      ORDER BY due_at, kind, job_key LIMIT $2";
 
-/// Milliseconds until tenant $1's earliest scheduled job is due (at least
+/// Milliseconds until tenant $1's earliest scheduled job of kinds $2 is due (at least
 /// 0); no row without one. (`GREATEST` skips NULLs, so the empty `MIN` is
 /// filtered out first rather than passed through it.)
 const NEXT_DUE_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM \
      (next_due - clock_timestamp())) * 1000))::bigint \
      FROM (SELECT MIN(due_at) AS next_due FROM job \
-       WHERE tenant_id = $1 AND state = 'scheduled') AS earliest \
+       WHERE tenant_id = $1 AND state = 'scheduled' AND kind = ANY($2)) AS earliest \
      WHERE next_due IS NOT NULL";
 
 /// Starts job ($2 kind, $3 key) of tenant $1 while it is due: counts the
@@ -120,11 +122,12 @@ impl PgStore {
         tx.commit().await.map_err(db)
     }
 
-    pub async fn due_jobs(&self, limit: u32) -> Result<Vec<DueJob>> {
+    pub async fn due_jobs(&self, kinds: &[&str], limit: u32) -> Result<Vec<DueJob>> {
         let mut tx = self.begin().await?;
         let rows = sqlx::query(DUE_SQL)
             .bind(self.tenant())
             .bind(i64::from(limit))
+            .bind(kinds)
             .fetch_all(&mut *tx)
             .await
             .map_err(internal("list due jobs"))?;
@@ -139,10 +142,11 @@ impl PgStore {
             .collect())
     }
 
-    pub async fn next_job_due_in(&self) -> Result<Option<Duration>> {
+    pub async fn next_job_due_in(&self, kinds: &[&str]) -> Result<Option<Duration>> {
         let mut tx = self.begin().await?;
         let ms = sqlx::query_scalar::<_, i64>(NEXT_DUE_SQL)
             .bind(self.tenant())
+            .bind(kinds)
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal("read next job due time"))?;

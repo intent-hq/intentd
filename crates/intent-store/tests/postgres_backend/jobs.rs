@@ -58,9 +58,24 @@ fn assert_about(actual: Duration, expected: Duration, what: &str) {
     );
 }
 
+/// Every kind these tests seed: what a runner with a handler for each
+/// would list.
+const KINDS: &[&str] = &[
+    "store.event-retention",
+    "store.idempotency-reap",
+    "store.nothing",
+    "test.a",
+    "test.b",
+    "test.c",
+    "test.missing",
+    "test.once",
+    "test.req",
+    "test.shape",
+];
+
 async fn due_kinds(store: &Store) -> Vec<String> {
     store
-        .due_jobs(16)
+        .due_jobs(KINDS, 16)
         .await
         .unwrap()
         .into_iter()
@@ -81,7 +96,7 @@ parity_test!(
             .unwrap();
         assert_eq!(due_kinds(&store).await, ["store.event-retention"]);
         let later = store
-            .next_job_due_in()
+            .next_job_due_in(KINDS)
             .await
             .unwrap()
             .expect("a scheduled job");
@@ -305,7 +320,7 @@ parity_test!(a_crash_counts_as_an_attempt, |store| {
     );
     // timing-guard: the retry time must pass by the store clock (database clock on Postgres); nothing to observe before it
     tokio::time::sleep(RETRY + PAST).await;
-    let due = store.due_jobs(16).await.unwrap();
+    let due = store.due_jobs(KINDS, 16).await.unwrap();
     assert_eq!(due.len(), 1, "due again at the retry time");
     assert_eq!(due[0].attempt, 1);
     let lease = store
@@ -368,10 +383,10 @@ parity_test!(a_one_shot_job_is_deleted_or_dead, |store| {
     assert_eq!(dead.state, JobState::Dead);
     assert_eq!(dead.last_error.as_deref(), Some("bad payload"));
     assert!(
-        store.due_jobs(16).await.unwrap().is_empty(),
+        store.due_jobs(KINDS, 16).await.unwrap().is_empty(),
         "a dead job is never due"
     );
-    assert_eq!(store.next_job_due_in().await.unwrap(), None);
+    assert_eq!(store.next_job_due_in(KINDS).await.unwrap(), None);
     store.release_lease(b).await.unwrap();
     // Ensuring it again leaves the dead row for diagnostics.
     store
@@ -986,3 +1001,37 @@ async fn a_request_handle_writes_no_job_row() {
     );
     owner.release_lease(lease).await.unwrap();
 }
+
+parity_test!(due_jobs_lists_only_the_given_kinds, |store| {
+    for key in ["k1", "k2", "k3"] {
+        store
+            .ensure_job(&JobSeed {
+                key,
+                ..periodic("test.gone", Duration::ZERO)
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .ensure_job(&periodic("test.kept", SHORT_TTL))
+        .await
+        .unwrap();
+    assert!(
+        store.due_jobs(&["test.kept"], 2).await.unwrap().is_empty(),
+        "due rows of other kinds take no place in the list"
+    );
+    let next = store
+        .next_job_due_in(&["test.kept"])
+        .await
+        .unwrap()
+        .expect("a scheduled job of the kind");
+    assert!(!next.is_zero(), "the other kinds' due rows do not count");
+    // timing-guard: the first delay must pass by the store clock; nothing to observe before it
+    tokio::time::sleep(SHORT_TTL + PAST).await;
+    let due = store.due_jobs(&["test.kept"], 2).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].kind, "test.kept");
+    assert_eq!(store.due_jobs(&["test.gone"], 2).await.unwrap().len(), 2);
+    assert!(store.due_jobs(&[], 2).await.unwrap().is_empty());
+    assert_eq!(store.next_job_due_in(&[]).await.unwrap(), None);
+});

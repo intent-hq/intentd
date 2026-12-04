@@ -3,7 +3,8 @@
 //! survives restarts and failover.
 //!
 //! A runner takes a due job in four steps:
-//! 1. [`Store::due_jobs`] lists the scheduled rows whose due time passed.
+//! 1. [`Store::due_jobs`] lists the scheduled rows of the runner's kinds
+//!    whose due time passed.
 //! 2. [`Store::acquire_job_lease`] takes the job's lease, an ordinary lease
 //!    of scope `job.<kind>` and key `key`, unless the tenant already holds
 //!    `tenant_cap` live job leases. The count runs in the acquire's own
@@ -289,24 +290,32 @@ impl Store {
         dispatch!(self, backend => backend.ensure_job(seed).await)
     }
 
-    /// Up to `limit` scheduled jobs whose due time passed, the oldest due
-    /// first. A read.
+    /// Up to `limit` scheduled jobs of `kinds` whose due time passed, the
+    /// oldest due first. A read. A runner passes the kinds it has handlers
+    /// for, so due rows nobody here runs (a retired kind, a newer release's
+    /// kind) never fill the list ahead of its own jobs.
     ///
     /// # Errors
     ///
     /// `Error::Internal` if the read fails.
-    pub async fn due_jobs(&self, limit: u32) -> Result<Vec<DueJob>> {
-        dispatch!(self, backend => backend.due_jobs(limit).await)
+    pub async fn due_jobs(&self, kinds: &[&str], limit: u32) -> Result<Vec<DueJob>> {
+        if kinds.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        dispatch!(self, backend => backend.due_jobs(kinds, limit).await)
     }
 
-    /// The time until the earliest scheduled job is due (zero when one is
-    /// due), by the store's clock; `None` without scheduled jobs. A read.
+    /// The time until the earliest scheduled job of `kinds` is due (zero
+    /// when one is due), by the store's clock; `None` without one. A read.
     ///
     /// # Errors
     ///
     /// `Error::Internal` if the read fails.
-    pub async fn next_job_due_in(&self) -> Result<Option<Duration>> {
-        dispatch!(self, backend => backend.next_job_due_in().await)
+    pub async fn next_job_due_in(&self, kinds: &[&str]) -> Result<Option<Duration>> {
+        if kinds.is_empty() {
+            return Ok(None);
+        }
+        dispatch!(self, backend => backend.next_job_due_in(kinds).await)
     }
 
     /// Acquires the lease of job (`kind`, `key`) for `ttl`, as
@@ -389,6 +398,11 @@ fn now_ms() -> i64 {
         .map_or(0, millis)
 }
 
+/// `kinds` as a JSON array, for `SQLite`'s `json_each`.
+fn kinds_json(kinds: &[&str]) -> String {
+    serde_json::to_string(kinds).unwrap_or_else(|_| "[]".to_owned())
+}
+
 fn internal(what: &str) -> impl Fn(sqlx::Error) -> Error + '_ {
     move |e| Error::Internal(format!("{what} failed: {e}"))
 }
@@ -422,13 +436,15 @@ impl crate::SqliteStore {
         .await
     }
 
-    pub async fn due_jobs(&self, limit: u32) -> Result<Vec<DueJob>> {
+    pub async fn due_jobs(&self, kinds: &[&str], limit: u32) -> Result<Vec<DueJob>> {
         let rows = sqlx::query(
             "SELECT kind, job_key, attempt FROM job \
              WHERE state = 'scheduled' AND due_at <= ? \
+             AND kind IN (SELECT value FROM json_each(?)) \
              ORDER BY due_at, kind, job_key LIMIT ?",
         )
         .bind(now_ms())
+        .bind(kinds_json(kinds))
         .bind(i64::from(limit))
         .fetch_all(self.read_pool())
         .await
@@ -443,12 +459,15 @@ impl crate::SqliteStore {
             .collect())
     }
 
-    pub async fn next_job_due_in(&self) -> Result<Option<Duration>> {
-        let due: Option<i64> =
-            sqlx::query_scalar("SELECT MIN(due_at) FROM job WHERE state = 'scheduled'")
-                .fetch_one(self.read_pool())
-                .await
-                .map_err(internal("read next job due time"))?;
+    pub async fn next_job_due_in(&self, kinds: &[&str]) -> Result<Option<Duration>> {
+        let due: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(due_at) FROM job WHERE state = 'scheduled' \
+             AND kind IN (SELECT value FROM json_each(?))",
+        )
+        .bind(kinds_json(kinds))
+        .fetch_one(self.read_pool())
+        .await
+        .map_err(internal("read next job due time"))?;
         Ok(due.map(|due| from_millis(due.saturating_sub(now_ms()))))
     }
 

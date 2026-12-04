@@ -159,6 +159,7 @@ pub mod home_setup;
 pub mod host_exec;
 pub mod host_exec_stream;
 mod installed_cli;
+pub mod jobs;
 mod pending_delete_sweep;
 pub mod replica;
 pub mod self_fence;

@@ -1,0 +1,281 @@
+//! The job runner (`intent_services::jobs`) on Postgres: two runners on two
+//! store handles of one tenant run a due job once, and a tenant that is not
+//! open takes no job (its runner logs no error and resumes once the tenant
+//! opens again). The replica case is in `replica_mode.rs`.
+//!
+//! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (the
+//! `store-postgres` CI job sets both); skipped without the URL unless
+//! `INTENT_STORE_REQUIRE_PG=1`.
+#![cfg(feature = "postgres")]
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use intent_core::Result;
+use intent_services::jobs::{JobContext, JobFuture, JobHandler, JobLimits, JobNext, JobSpec};
+use intent_services::Services;
+use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId};
+use intent_store::{OrchestratorOnly, Store, TenantState};
+use tracing_subscriber::layer::SubscriberExt as _;
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+async fn pool() -> Option<PgPool> {
+    let Ok(url) = std::env::var("INTENT_STORE_TEST_PG_URL") else {
+        assert!(
+            std::env::var("INTENT_STORE_REQUIRE_PG").as_deref() != Ok("1"),
+            "INTENT_STORE_REQUIRE_PG=1 but INTENT_STORE_TEST_PG_URL is unset"
+        );
+        eprintln!("skipping: INTENT_STORE_TEST_PG_URL is unset");
+        return None;
+    };
+    let pool = postgres::connect(&url, 8).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    Some(pool)
+}
+
+fn wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(30))
+}
+
+fn run_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn fast() -> JobLimits {
+    JobLimits {
+        tenant_cap: 2,
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        stop_grace: Duration::from_secs(5),
+    }
+}
+
+/// A store of `tenant` opened as if by another process named `process`.
+async fn open_as_process(pool: &PgPool, tenant: &str, process: &str) -> Store {
+    Store::open_postgres_as_process(
+        pool.clone(),
+        TenantId::new(tenant).unwrap(),
+        PostgresOptions::default(),
+        process,
+        OrchestratorOnly::for_tests(),
+    )
+    .await
+    .expect("open the tenant store as a process")
+}
+
+/// Counts its runs; each run takes `hold` before it succeeds, so a second
+/// runner gets a chance to race it.
+struct Counter {
+    kind: String,
+    runs: Arc<AtomicU32>,
+    hold: Duration,
+}
+
+impl JobHandler for Counter {
+    fn spec(&self) -> JobSpec {
+        JobSpec::periodic(&self.kind, HOUR)
+    }
+
+    fn run(&self, _ctx: JobContext) -> JobFuture {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let hold = self.hold;
+        Box::pin(async move {
+            // timing-guard: a run that lasts, so the other runner overlaps it
+            tokio::time::sleep(hold).await;
+            Result::Ok(JobNext::Period)
+        })
+    }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(wait(), async {
+        while !done() {
+            // timing-guard: poll interval while waiting for a runner
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// Two runners, each on its own store handle (two processes), share one due
+/// job: it runs once, and its row records one run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_due_job_runs_once_across_two_runners() {
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-{}", run_id());
+    let a = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await);
+    let b = Services::new_isolated(open_as_process(&pool, &tenant, "process-b").await);
+    let runs = Arc::new(AtomicU32::new(0));
+    let handler = |runs: &Arc<AtomicU32>| -> Vec<Arc<dyn JobHandler>> {
+        vec![Arc::new(Counter {
+            kind: "test.shared".into(),
+            runs: Arc::clone(runs),
+            hold: Duration::from_millis(300),
+        })]
+    };
+    let runner_a = a.spawn_job_runner(handler(&runs), fast()).unwrap();
+    let runner_b = b.spawn_job_runner(handler(&runs), fast()).unwrap();
+
+    tokio::time::timeout(wait(), async {
+        loop {
+            let status = a.store().job_status("test.shared", "").await.unwrap();
+            if status.is_some_and(|s| s.finished) {
+                break;
+            }
+            // timing-guard: poll interval while waiting for the run
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the job runs");
+    // timing-guard: many polls of both runners, to see that neither runs it again
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "one run across both runners"
+    );
+    let status = b
+        .store()
+        .job_status("test.shared", "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.attempt, 0);
+    assert!(
+        status.due_in > HOUR.saturating_sub(Duration::from_secs(60)),
+        "due after its period"
+    );
+    runner_a.abort();
+    runner_b.abort();
+}
+
+/// Every event of the job runner, as `(level, rendered fields)`.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        let meta = event.metadata();
+        if !meta.target().starts_with("intent_services::jobs") {
+            return;
+        }
+        let mut fields = Fields(format!("{}: ", meta.target()));
+        event.record(&mut fields);
+        self.0.lock().unwrap().push((*meta.level(), fields.0));
+    }
+}
+
+/// A tenant that is not open takes no job: the runner seeds nothing, runs
+/// nothing and logs no error or warning; once the tenant opens again, it
+/// seeds and runs the job.
+// Current thread: the runner's tasks run on this thread, under the
+// thread-local subscriber that captures their logs.
+#[tokio::test]
+async fn a_closing_tenant_takes_no_job_until_it_opens_again() {
+    let captured = Captured::default();
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-closing-{}", run_id());
+    let services = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await);
+    let id = TenantId::new(&tenant).unwrap();
+    Store::postgres_move_tenant_state(pool.clone(), id.clone(), TenantState::Closing)
+        .await
+        .unwrap();
+
+    let runs = Arc::new(AtomicU32::new(0));
+    let runner = services
+        .spawn_job_runner(
+            vec![Arc::new(Counter {
+                kind: "test.closing".into(),
+                runs: Arc::clone(&runs),
+                hold: Duration::ZERO,
+            })],
+            fast(),
+        )
+        .unwrap();
+    // timing-guard: many polls while closing, to see that the runner takes nothing
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "no job while closing");
+    assert!(
+        services
+            .store()
+            .job_status("test.closing", "")
+            .await
+            .unwrap()
+            .is_none(),
+        "no seed while closing"
+    );
+    assert!(
+        !runner.is_finished(),
+        "the runner waits for the tenant to open"
+    );
+    let loud: Vec<_> = captured
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(level, _)| *level <= tracing::Level::WARN)
+        .cloned()
+        .collect();
+    assert!(loud.is_empty(), "a closed tenant is not an error: {loud:?}");
+
+    Store::postgres_move_tenant_state(pool.clone(), id, TenantState::Open)
+        .await
+        .unwrap();
+    until("the job to run once the tenant opens", || {
+        runs.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    runner.abort();
+}
+
+/// A pass stalled on the store does not hold up the drain: while another
+/// session holds the tenant's writer lock, the runner's first seed waits on
+/// it (up to the 15 s writer budget), and closing the settings tasks still
+/// stops the runner at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drain_stops_a_runner_whose_pass_waits_on_the_store() {
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-stalled-{}", run_id());
+    let services = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await);
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tenant_writer WHERE tenant_id = $1 FOR UPDATE")
+        .bind(&tenant)
+        .fetch_one(&mut *held)
+        .await
+        .expect("hold the tenant writer lock");
+
+    let runs = Arc::new(AtomicU32::new(0));
+    let runner = services
+        .spawn_job_runner(
+            vec![Arc::new(Counter {
+                kind: "test.stalled".into(),
+                runs: Arc::clone(&runs),
+                hold: Duration::ZERO,
+            })],
+            fast(),
+        )
+        .unwrap();
+    // timing-guard: let the first pass reach the locked seed; the test holds either way
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    services.begin_settings_shutdown();
+    // fixed-deadline: allow — stays under the 15 s writer wait budget the stalled seed waits on
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("the drain stops the runner while its pass waits on the store")
+        .unwrap();
+    held.rollback().await.unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}

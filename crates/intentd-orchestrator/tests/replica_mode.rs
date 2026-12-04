@@ -216,6 +216,9 @@ async fn owner_starters_do_nothing_on_a_replica() {
     );
     assert!(sweeps.is_empty());
     assert_eq!(state.refused_starts(), 3);
+    let jobs = services.spawn_job_runner(Vec::new(), intent_services::jobs::JobLimits::default());
+    assert!(jobs.is_none(), "a replica builds no job runner");
+    assert_eq!(state.refused_starts(), 4);
     served.shutdown().await;
 }
 
