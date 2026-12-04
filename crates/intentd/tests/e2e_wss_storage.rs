@@ -200,11 +200,14 @@ async fn rpc(ws: &mut TlsWs, id: u64, method: &str, params: Value) -> Value {
         .await
         .expect("send");
     loop {
-        let frame = timeout(Duration::from_secs(15), ws.next())
-            .await
-            .expect("rpc timeout")
-            .expect("ws stream")
-            .expect("ws frame");
+        let frame = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(15)),
+            ws.next(),
+        )
+        .await
+        .expect("rpc timeout")
+        .expect("ws stream")
+        .expect("ws frame");
         let Message::Text(txt) = frame else { continue };
         let parsed: Value = serde_json::from_str(&txt).expect("json");
         if parsed.get("id").and_then(Value::as_u64) == Some(id) {
