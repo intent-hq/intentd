@@ -1030,17 +1030,23 @@ async fn named_preparing_steps_are_reported_while_they_run() {
         step.write_u8(b'c').await.unwrap();
     }
 
-    let ready = timeout(common::daemon_startup_timeout(), async {
+    // Ready handoff retires the bootstrap seat.
+    timeout(common::daemon_startup_timeout(), async {
         loop {
-            let status = uds_call(&socket, "system.startupStatus").await;
-            if status["result"]["phase"] == "ready" {
-                return status;
+            match ws.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => {
+                    assert_eq!(frame.reason, "Startup complete; reconnect");
+                    break;
+                }
+                Some(Ok(Message::Ping(data))) => ws.send(Message::Pong(data)).await.unwrap(),
+                other => panic!("handoff closes bootstrap seat: {other:?}"),
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .expect("daemon becomes ready after the named steps");
+    let ready = uds_call(&socket, "system.startupStatus").await;
+    assert_eq!(ready["result"]["phase"], "ready", "{ready}");
     assert!(ready["result"].get("preparingStep").is_none(), "{ready}");
     let log = std::fs::read_to_string(dir.path().join("startup.log")).unwrap();
     assert!(log.contains("replayed the leftover SQLite WAL"), "{log}");
