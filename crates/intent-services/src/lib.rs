@@ -9499,12 +9499,12 @@ impl Services {
     /// and sealing the agent's open `after_all` group. A busy-classified
     /// marker is superseded by the running turn's own terminal `agent:idle`
     /// (the non-interim delivery takes the marker below).
-    fn mark_interim_skipped_idle(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .entry(child_id.clone())
-            .or_default();
+    fn mark_interim_skipped_idle(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         // A live-path marker supersedes any stale-report provenance: the
         // child either ran a new turn (its session report is current again)
         // or the marker's origin is the live queue/busy/hook classification,
@@ -9529,12 +9529,12 @@ impl Services {
     /// deferring past the monorepo#1945 report bypass while hooks/monitors
     /// remain active — the watcher armed after the persisted report and must
     /// only be woken by the child's genuine settlement.
-    pub(crate) fn mark_interim_skipped_idle_stale_report(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .entry(child_id.clone())
-            .or_default();
+    pub(crate) fn mark_interim_skipped_idle_stale_report(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9547,12 +9547,12 @@ impl Services {
 
     /// Historical scoped recovery can add a deferral, but must not erase the
     /// provenance a new watcher recorded after readiness.
-    fn mark_interim_skipped_idle_preserving_provenance(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .entry(child_id.clone())
-            .or_default();
+    fn mark_interim_skipped_idle_preserving_provenance(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
     }
 
     /// [`Self::mark_interim_skipped_idle`] variant for a LIVE monitoring
@@ -9562,12 +9562,12 @@ impl Services {
     /// the queue-mutation redelivery runs the advisory-ALLOWED delivery
     /// variant and the worker-exit heal delivers the owed advisory instead
     /// of deferring silently forever.
-    fn mark_interim_skipped_idle_advisory_pending(&self, child_id: &AgentId) {
-        self.interim_skipped_idles
-            .lock()
-            .expect("interim skipped idle registry poisoned")
-            .entry(child_id.clone())
-            .or_default();
+    fn mark_interim_skipped_idle_advisory_pending(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        self.insert_interim_marker(child_id, turn);
         self.stale_report_interim_skips
             .lock()
             .expect("stale-report interim skip registry poisoned")
@@ -9605,18 +9605,32 @@ impl Services {
             .contains(child_id)
     }
 
-    /// Store the turn fields of the live idle just classified interim on
-    /// `child_id`'s marker, so the rebuild carries them. No-op without a
-    /// marker.
-    fn record_interim_skip_turn(&self, child_id: &AgentId, turn: agent_session::IdleTurnFields) {
-        if let Some(stored) = self
+    /// Set `child_id`'s interim-skip marker. `Some(turn)` replaces the stored
+    /// turn fields under the same lock, so a concurrent take never sees the
+    /// marker without them; `None` keeps any stored copy.
+    fn insert_interim_marker(
+        &self,
+        child_id: &AgentId,
+        turn: Option<agent_session::IdleTurnFields>,
+    ) {
+        let mut markers = self
             .interim_skipped_idles
             .lock()
-            .expect("interim skipped idle registry poisoned")
-            .get_mut(child_id)
-        {
+            .expect("interim skipped idle registry poisoned");
+        let stored = markers.entry(child_id.clone()).or_default();
+        if let Some(turn) = turn {
             *stored = turn;
         }
+    }
+
+    /// Put a taken marker's turn fields back, unless a newer interim idle
+    /// marked `child_id` in the meantime (its turn is the current one).
+    fn restore_interim_marker_turn(&self, child_id: &AgentId, turn: agent_session::IdleTurnFields) {
+        self.interim_skipped_idles
+            .lock()
+            .expect("interim skipped idle registry poisoned")
+            .entry(child_id.clone())
+            .or_insert(turn);
     }
 
     /// Take (check-and-clear) the interim-skip marker for `child_id`,
@@ -10010,14 +10024,14 @@ impl Services {
                 // transient store error must not permanently strand the
                 // watch or leave the agent's open after_all group unsealed
                 // forever (the retried redelivery seals it below).
+                self.restore_interim_marker_turn(child_id, turn);
                 if had_stale_report {
-                    self.mark_interim_skipped_idle_stale_report(child_id);
+                    self.mark_interim_skipped_idle_stale_report(child_id, None);
                 } else if advisory_pending {
-                    self.mark_interim_skipped_idle_advisory_pending(child_id);
+                    self.mark_interim_skipped_idle_advisory_pending(child_id, None);
                 } else {
-                    self.mark_interim_skipped_idle(child_id);
+                    self.mark_interim_skipped_idle(child_id, None);
                 }
-                self.record_interim_skip_turn(child_id, turn);
                 return;
             }
         };
@@ -10719,27 +10733,27 @@ impl Services {
             // Preserve the consumed marker only while the notification blocks
             // admission. Once an advisory can deliver, its pending provenance
             // must clear normally or the tail would keep admitting it again.
+            let turn = if event.event_type == AGENT_IDLE {
+                agent_session::IdleTurnFields::from_idle_payload(&event.data)
+            } else {
+                None
+            };
             if let Some(provenance) = synthetic_provenance.filter(|_| pending_script_wake) {
                 match provenance {
                     InterimIdleProvenance::StaleReport => {
-                        self.mark_interim_skipped_idle_stale_report(child_id);
+                        self.mark_interim_skipped_idle_stale_report(child_id, turn);
                     }
                     InterimIdleProvenance::AdvisoryPending => {
-                        self.mark_interim_skipped_idle_advisory_pending(child_id);
+                        self.mark_interim_skipped_idle_advisory_pending(child_id, turn);
                     }
-                    InterimIdleProvenance::Live => self.mark_interim_skipped_idle(child_id),
+                    InterimIdleProvenance::Live => self.mark_interim_skipped_idle(child_id, turn),
                 }
             } else if watch_ids.is_some() {
-                self.mark_interim_skipped_idle_preserving_provenance(child_id);
+                self.mark_interim_skipped_idle_preserving_provenance(child_id, turn);
             } else if advisory_allowed && busy_interim && advisable_wait && !agent_waiting {
-                self.mark_interim_skipped_idle_advisory_pending(child_id);
+                self.mark_interim_skipped_idle_advisory_pending(child_id, turn);
             } else {
-                self.mark_interim_skipped_idle(child_id);
-            }
-            if event.event_type == AGENT_IDLE {
-                if let Some(turn) = agent_session::IdleTurnFields::from_idle_payload(&event.data) {
-                    self.record_interim_skip_turn(child_id, turn);
-                }
+                self.mark_interim_skipped_idle(child_id, turn);
             }
         }
         // The dedup clear is completion-scoped: an interim idle is not a
