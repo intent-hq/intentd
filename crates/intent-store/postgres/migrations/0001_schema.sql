@@ -697,8 +697,8 @@ CREATE TABLE IF NOT EXISTS lease (
 -- Background jobs (`job_repo.rs`, `postgres/jobs.rs`): one row per
 -- (kind, job_key) with its schedule. Due times are set and compared by the
 -- database clock alone. The job's lease is the `lease` row
--- ('job.<kind>', job_key), so the row has no lease columns; last_token is
--- the token of the run that last started it.
+-- ('job.<kind>', job_key), so the row has no lease columns; last_token and
+-- last_lease_id name the lease of the run that last started it.
 -- sqlite: 0212_job.sql
 CREATE TABLE IF NOT EXISTS job (
     tenant_id text NOT NULL,
@@ -710,6 +710,7 @@ CREATE TABLE IF NOT EXISTS job (
     attempt integer NOT NULL DEFAULT 0,
     last_error text,
     last_token bigint,
+    last_lease_id text,
     last_started_at timestamptz,
     last_finished_at timestamptz,
     payload text,

@@ -17,8 +17,11 @@
 //!
 //! The job row has no lease columns: the `lease` row is the lease
 //! (`lease_repo`). Every job write guards it (`guard_lease`), so a runner
-//! whose lease lapsed writes nothing (`Error::LeaseLost`), and records the
-//! token of the run that wrote it (`last_token`). Delivery is at least once:
+//! whose lease lapsed writes nothing (`Error::LeaseLost`). `start_job`
+//! records the run's lease (`last_token`, `last_lease_id`), and
+//! `finish_job` records one result for that run only: it matches both
+//! (`SQLite` tokens start over in each process, lease ids never repeat) and
+//! a run not yet finished. Delivery is at least once:
 //! a run repeats after a crash or a lost lease, so the work must be safe to
 //! repeat.
 //!
@@ -48,6 +51,10 @@ pub const JOB_LEASE_SCOPE_PREFIX: &str = "job.";
 
 /// The longest `last_error` a job row keeps, in bytes.
 pub const JOB_ERROR_MAX_BYTES: usize = 2048;
+
+/// The longest delay the store takes (first delay, period, retry and next
+/// delay), so a due time never leaves either backend's range.
+pub const JOB_DELAY_MAX: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
 /// The first retry delay of [`job_retry_delay`].
 const RETRY_BASE: Duration = Duration::from_secs(30);
@@ -197,17 +204,52 @@ pub(crate) fn truncate_error(error: &str) -> &str {
     &error[..end]
 }
 
-/// A finish that matched no row started under its lease.
+/// A finish that matched no unfinished run started under its lease.
 pub(crate) fn not_started(lease: &Lease) -> Error {
     Error::InvalidParams(format!(
-        "job {}/{} was not started under lease token {}, or is periodic and cannot go dead",
+        "job {}/{} has no unfinished run started under lease token {} (it finished, \
+         went dead, or was started by another lease), or is periodic and cannot go dead",
         lease.scope(),
         lease.key(),
         lease.token()
     ))
 }
 
+/// `delay` (`what`), refused past [`JOB_DELAY_MAX`].
+fn bounded(delay: Duration, what: &str) -> Result<()> {
+    if delay > JOB_DELAY_MAX {
+        return Err(Error::InvalidParams(format!(
+            "a job {what} of {delay:?} is over the {JOB_DELAY_MAX:?} limit"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_result(result: &JobResult) -> Result<()> {
+    match result {
+        JobResult::Done { next: Some(next) } => bounded(*next, "next delay"),
+        JobResult::Failed { retry_after, .. } => bounded(*retry_after, "retry delay"),
+        JobResult::Done { next: None } | JobResult::Dead { .. } => Ok(()),
+    }
+}
+
+/// The error for a seed whose existing row has the other shape (one-shot
+/// against periodic).
+pub(crate) fn shape_changed(seed: &JobSeed<'_>) -> Error {
+    Error::InvalidParams(format!(
+        "job {}/{} exists as {}; a job keeps its one-shot or periodic shape",
+        seed.kind,
+        seed.key,
+        if seed.period.is_some() {
+            "a one-shot job"
+        } else {
+            "a periodic job"
+        }
+    ))
+}
+
 fn validate_seed(seed: &JobSeed<'_>) -> Result<()> {
+    bounded(seed.first_delay, "first delay")?;
     if seed.kind.is_empty() {
         return Err(Error::InvalidParams("a job needs a non-empty kind".into()));
     }
@@ -218,18 +260,22 @@ fn validate_seed(seed: &JobSeed<'_>) -> Result<()> {
     }
     if let Some(period) = seed.period {
         ttl_millis(period)?;
+        bounded(period, "period")?;
     }
     Ok(())
 }
 
 impl Store {
-    /// Keeps the job `seed` scheduled: creates its row, due after
-    /// `first_delay`, or else updates only its period, so the due time and
-    /// the attempt count of an existing row survive a restart.
+    /// Keeps the job `seed`: creates its row, due after `first_delay`, or
+    /// else updates only its period, so the due time, the attempt count and
+    /// the state of an existing row survive a restart (a dead one-shot job
+    /// stays dead).
     ///
     /// # Errors
     ///
-    /// `Error::InvalidParams` for an empty kind or a zero period;
+    /// `Error::InvalidParams` for an empty kind, a zero period, a delay over
+    /// [`JOB_DELAY_MAX`], or an existing row of the other shape (one-shot
+    /// against periodic);
     /// `Error::NotOwner` on a request handle or once this process lost the
     /// tenant; `Error::TenantClosed`; `Error::Internal` if the write fails.
     pub async fn ensure_job(&self, seed: &JobSeed<'_>) -> Result<()> {
@@ -301,6 +347,7 @@ impl Store {
     /// written); as [`Store::ensure_job`] otherwise.
     pub async fn start_job(&self, lease: &Lease, retry_after: Duration) -> Result<Option<JobRun>> {
         leased_job(lease)?;
+        bounded(retry_after, "retry delay")?;
         dispatch!(self, backend => backend.start_job(lease, retry_after).await)
     }
 
@@ -314,6 +361,7 @@ impl Store {
     /// otherwise.
     pub async fn finish_job(&self, lease: &Lease, result: JobResult) -> Result<()> {
         leased_job(lease)?;
+        validate_result(&result)?;
         dispatch!(self, backend => backend.finish_job(lease, &result).await)
     }
 
@@ -344,10 +392,11 @@ impl crate::SqliteStore {
         let pool = self.write_pool().clone();
         crate::with_write_txn_retry(|| async {
             let now = now_ms();
-            sqlx::query(
+            let written = sqlx::query(
                 "INSERT INTO job (kind, job_key, period_ms, due_at, payload, created_at) \
                  VALUES (?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT (kind, job_key) DO UPDATE SET period_ms = excluded.period_ms",
+                 ON CONFLICT (kind, job_key) DO UPDATE SET period_ms = excluded.period_ms \
+                 WHERE (job.period_ms IS NULL) = (excluded.period_ms IS NULL)",
             )
             .bind(seed.kind)
             .bind(seed.key)
@@ -357,7 +406,11 @@ impl crate::SqliteStore {
             .bind(now)
             .execute(&pool)
             .await
-            .map_err(internal("ensure job"))?;
+            .map_err(internal("ensure job"))?
+            .rows_affected();
+            if written == 0 {
+                return Err(shape_changed(seed));
+            }
             Ok(())
         })
         .await
@@ -410,12 +463,13 @@ impl crate::SqliteStore {
             let now = now_ms();
             let row = sqlx::query(
                 "UPDATE job SET attempt = attempt + 1, last_started_at = ?, last_token = ?, \
-                 due_at = ? \
+                 last_lease_id = ?, last_finished_at = NULL, due_at = ? \
                  WHERE kind = ? AND job_key = ? AND state = 'scheduled' AND due_at <= ? \
                  RETURNING period_ms, attempt, payload",
             )
             .bind(now)
             .bind(token)
+            .bind(lease.lease_id())
             .bind(now.saturating_add(millis(retry_after)))
             .bind(kind)
             .bind(key)
@@ -448,8 +502,8 @@ impl crate::SqliteStore {
                     let periodic = sqlx::query(
                         "UPDATE job SET due_at = ? + COALESCE(?, period_ms), attempt = 0, \
                          last_error = NULL, last_finished_at = ? \
-                         WHERE kind = ? AND job_key = ? AND last_token = ? \
-                         AND period_ms IS NOT NULL",
+                         WHERE kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? \
+                         AND last_finished_at IS NULL AND state = 'scheduled' AND period_ms IS NOT NULL",
                     )
                     .bind(now)
                     .bind(next.map(millis))
@@ -457,6 +511,7 @@ impl crate::SqliteStore {
                     .bind(kind)
                     .bind(key)
                     .bind(token)
+                    .bind(lease.lease_id())
                     .execute(&mut *tx)
                     .await
                     .map_err(internal("finish job"))?
@@ -465,12 +520,14 @@ impl crate::SqliteStore {
                         periodic
                     } else {
                         sqlx::query(
-                            "DELETE FROM job WHERE kind = ? AND job_key = ? AND last_token = ? \
-                             AND period_ms IS NULL",
+                            "DELETE FROM job WHERE kind = ? AND job_key = ? AND \
+                             last_token = ? AND last_lease_id = ? \
+                         AND last_finished_at IS NULL AND state = 'scheduled' AND period_ms IS NULL",
                         )
                         .bind(kind)
                         .bind(key)
                         .bind(token)
+                        .bind(lease.lease_id())
                         .execute(&mut *tx)
                         .await
                         .map_err(internal("finish one-shot job"))?
@@ -479,7 +536,8 @@ impl crate::SqliteStore {
                 }
                 JobResult::Failed { error, retry_after } => sqlx::query(
                     "UPDATE job SET due_at = ?, last_error = ?, last_finished_at = ? \
-                     WHERE kind = ? AND job_key = ? AND last_token = ?",
+                     WHERE kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? \
+                         AND last_finished_at IS NULL AND state = 'scheduled'",
                 )
                 .bind(now.saturating_add(millis(*retry_after)))
                 .bind(truncate_error(error))
@@ -487,19 +545,22 @@ impl crate::SqliteStore {
                 .bind(kind)
                 .bind(key)
                 .bind(token)
+                .bind(lease.lease_id())
                 .execute(&mut *tx)
                 .await
                 .map_err(internal("record job failure"))?
                 .rows_affected(),
                 JobResult::Dead { error } => sqlx::query(
                     "UPDATE job SET state = 'dead', last_error = ?, last_finished_at = ? \
-                     WHERE kind = ? AND job_key = ? AND last_token = ? AND period_ms IS NULL",
+                     WHERE kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? \
+                         AND last_finished_at IS NULL AND state = 'scheduled' AND period_ms IS NULL",
                 )
                 .bind(truncate_error(error))
                 .bind(now)
                 .bind(kind)
                 .bind(key)
                 .bind(token)
+                .bind(lease.lease_id())
                 .execute(&mut *tx)
                 .await
                 .map_err(internal("record dead job"))?
@@ -517,7 +578,7 @@ impl crate::SqliteStore {
         let row = sqlx::query(
             "SELECT state, period_ms, due_at, attempt, last_error, last_token, \
              last_started_at IS NOT NULL AS started, \
-             (last_finished_at IS NOT NULL AND last_finished_at >= last_started_at) AS finished \
+             (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished \
              FROM job WHERE kind = ? AND job_key = ?",
         )
         .bind(kind)
@@ -539,5 +600,62 @@ impl crate::SqliteStore {
             })
         })
         .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `SQLite` lease tokens live in the process and start over at 1 after
+    /// a restart, while `last_token` is stored: a new process's lease with
+    /// the same token must not finish the dead process's run.
+    #[tokio::test]
+    async fn a_restarted_process_does_not_finish_the_dead_process_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let hour = Duration::from_secs(3600);
+        let seed = JobSeed {
+            kind: "test.once",
+            key: "",
+            period: None,
+            first_delay: Duration::ZERO,
+            payload: None,
+        };
+        {
+            let store = Store::open(&path).await.unwrap();
+            store.ensure_job(&seed).await.unwrap();
+            let lease = store
+                .acquire_job_lease("test.once", "", hour, 2)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.token(), 1);
+            store.start_job(&lease, hour).await.unwrap().unwrap();
+            // The process dies here: no finish, no release.
+        }
+        let store = Store::open(&path).await.unwrap();
+        let lease = store
+            .acquire_job_lease("test.once", "", hour, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.token(), 1, "in-process tokens start over");
+        assert!(
+            store.start_job(&lease, hour).await.unwrap().is_none(),
+            "not due before the retry time"
+        );
+        assert!(matches!(
+            store
+                .finish_job(&lease, JobResult::Done { next: None })
+                .await,
+            Err(Error::InvalidParams(_))
+        ));
+        let status = store.job_status("test.once", "").await.unwrap();
+        assert_eq!(
+            status.map(|s| (s.attempt, s.finished)),
+            Some((1, false)),
+            "the dead process's run stays unfinished and the row stays"
+        );
     }
 }

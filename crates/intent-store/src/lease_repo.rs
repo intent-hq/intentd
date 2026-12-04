@@ -21,7 +21,10 @@
 //! - leases are not re-entrant: a second acquire of a held key fails even in
 //!   the holding process;
 //! - renewal succeeds while the key still names this lease (also after its
-//!   TTL passed, as long as nobody acquired it), and restarts the TTL;
+//!   TTL passed, as long as nobody acquired it), and restarts the TTL; a job
+//!   lease (`job_repo`) renews only before its TTL passed, because a lapsed
+//!   one no longer counts against the tenant job cap and reviving it could
+//!   put the tenant over the cap;
 //! - release frees the key at once when it still names this lease (keeping
 //!   its token) and is a no-op otherwise;
 //! - a lease is held (`lease_is_held`, `guard_lease`) while the key names it
@@ -271,6 +274,12 @@ impl Store {
     }
 }
 
+/// Whether `scope` is a job lease's (`job_repo`): capped per tenant, so it
+/// renews only while unexpired.
+pub(crate) fn is_job_scope(scope: &str) -> bool {
+    scope.starts_with(crate::JOB_LEASE_SCOPE_PREFIX)
+}
+
 /// One key's state in `LocalLeases`: the holding lease (`None` once
 /// released), the key's last token, and the holder's deadline.
 struct LocalSlot {
@@ -342,6 +351,9 @@ impl LocalLeases {
         let now = Instant::now();
         let mut leases = self.lock();
         match leases.get_mut(&Self::slot(lease)) {
+            // A lapsed job lease left the tenant job cap's count
+            // (`acquire_capped`): reviving it could put the tenant over.
+            Some(slot) if is_job_scope(&lease.scope) && slot.deadline <= now => false,
             Some(slot) if Self::names(slot, lease) => {
                 slot.deadline = now + ttl;
                 true

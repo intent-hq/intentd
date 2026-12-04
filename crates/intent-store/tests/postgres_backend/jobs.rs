@@ -20,6 +20,13 @@ const TTL: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
 /// Slack for the time between a store call and the read that checks it.
 const SLACK: Duration = Duration::from_secs(30);
+/// A retry time short enough to wait out, long enough that a loaded runner
+/// still reads the job before it passes.
+const RETRY: Duration = Duration::from_secs(2);
+/// A lease TTL to let lapse, long enough for the writes made under it.
+const SHORT_TTL: Duration = Duration::from_secs(1);
+/// How far past a retry time or a TTL a test waits.
+const PAST: Duration = Duration::from_millis(500);
 
 fn periodic(kind: &str, first_delay: Duration) -> JobSeed<'_> {
     JobSeed {
@@ -224,7 +231,7 @@ parity_test!(a_failure_backs_off_and_a_success_resets, |store| {
             &lease,
             JobResult::Failed {
                 error: long_error,
-                retry_after: Duration::from_millis(300),
+                retry_after: RETRY,
             },
         )
         .await
@@ -238,7 +245,7 @@ parity_test!(a_failure_backs_off_and_a_success_resets, |store| {
         error.len()
     );
     assert!(
-        failed.due_in > Duration::ZERO && failed.due_in <= Duration::from_millis(300),
+        failed.due_in > Duration::ZERO && failed.due_in <= RETRY,
         "due at the retry time, got {:?}",
         failed.due_in
     );
@@ -261,7 +268,7 @@ parity_test!(a_failure_backs_off_and_a_success_resets, |store| {
 
     // The retry runs as the next attempt, and its success resets it.
     // timing-guard: the retry time must pass by the store clock (database clock on Postgres); nothing to observe before it
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(RETRY + PAST).await;
     let lease = store
         .acquire_job_lease(kind, "", TTL, 2)
         .await
@@ -289,11 +296,7 @@ parity_test!(a_crash_counts_as_an_attempt, |store| {
         .await
         .unwrap()
         .unwrap();
-    store
-        .start_job(&crashed, Duration::from_millis(200))
-        .await
-        .unwrap()
-        .unwrap();
+    store.start_job(&crashed, RETRY).await.unwrap().unwrap();
     // The runner dies: no finish. Its lease is given up (or lapses).
     store.release_lease(crashed).await.unwrap();
     assert!(
@@ -301,7 +304,7 @@ parity_test!(a_crash_counts_as_an_attempt, |store| {
         "not before the retry time"
     );
     // timing-guard: the retry time must pass by the store clock (database clock on Postgres); nothing to observe before it
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(RETRY + PAST).await;
     let due = store.due_jobs(16).await.unwrap();
     assert_eq!(due.len(), 1, "due again at the retry time");
     assert_eq!(due[0].attempt, 1);
@@ -470,7 +473,7 @@ parity_test!(a_lost_lease_records_nothing, |store| {
         .await
         .unwrap();
     let stale = store
-        .acquire_job_lease(kind, "", Duration::from_millis(150), 2)
+        .acquire_job_lease(kind, "", SHORT_TTL, 2)
         .await
         .unwrap()
         .unwrap();
@@ -480,7 +483,7 @@ parity_test!(a_lost_lease_records_nothing, |store| {
         .unwrap()
         .unwrap();
     // timing-guard: the lease TTL must lapse by the store clock; a lapse has no event
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(SHORT_TTL + PAST).await;
     // The lease lapsed: the stale runner's result is refused before anyone
     // takes over, and after.
     assert!(matches!(
@@ -549,6 +552,232 @@ parity_test!(a_job_lease_needs_a_job_row_and_a_job_scope, |store| {
     store.release_lease(orphan).await.unwrap();
 });
 
+parity_test!(a_lapsed_job_lease_does_not_renew_past_the_cap, |store| {
+    for kind in ["test.a", "test.b"] {
+        store
+            .ensure_job(&periodic(kind, Duration::ZERO))
+            .await
+            .unwrap();
+    }
+    let mut late = store
+        .acquire_job_lease("test.a", "", SHORT_TTL, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    // timing-guard: the lease TTL must lapse by the store clock; a lapse has no event
+    tokio::time::sleep(SHORT_TTL + PAST).await;
+    let other = store
+        .acquire_job_lease("test.b", "", TTL, 1)
+        .await
+        .unwrap()
+        .expect("the lapsed lease no longer counts");
+    assert!(
+        !store.renew_lease(&mut late, TTL).await.unwrap(),
+        "a lapsed job lease stays lapsed, or the tenant would hold two at cap 1"
+    );
+    assert!(!store.lease_is_held(&late).await.unwrap());
+    let mut kept = other;
+    assert!(
+        store.renew_lease(&mut kept, TTL).await.unwrap(),
+        "a live job lease renews"
+    );
+    store.release_lease(late).await.unwrap();
+    store.release_lease(kept).await.unwrap();
+});
+
+parity_test!(a_run_records_one_result, |store| {
+    let kind = "store.event-retention";
+    store
+        .ensure_job(&periodic(kind, Duration::ZERO))
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_job_lease(kind, "", TTL, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            store
+                .finish_job(&lease, JobResult::Done { next: None })
+                .await,
+            Err(Error::InvalidParams(_))
+        ),
+        "nothing started under this lease"
+    );
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    store
+        .finish_job(
+            &lease,
+            JobResult::Done {
+                next: Some(Duration::from_secs(600)),
+            },
+        )
+        .await
+        .unwrap();
+    for again in [
+        JobResult::Done { next: None },
+        JobResult::Failed {
+            error: "late".to_owned(),
+            retry_after: Duration::ZERO,
+        },
+    ] {
+        assert!(
+            matches!(
+                store.finish_job(&lease, again).await,
+                Err(Error::InvalidParams(_))
+            ),
+            "a finished run records nothing more"
+        );
+    }
+    let done = store.job_status(kind, "").await.unwrap().unwrap();
+    assert_about(done.due_in, Duration::from_secs(600), "the first result");
+    assert_eq!(done.last_error, None);
+    store.release_lease(lease).await.unwrap();
+
+    store
+        .ensure_job(&one_shot("test.once", "d", "{}"))
+        .await
+        .unwrap();
+    let d = store
+        .acquire_job_lease("test.once", "d", TTL, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    store.start_job(&d, HOUR).await.unwrap().unwrap();
+    store
+        .finish_job(
+            &d,
+            JobResult::Dead {
+                error: "gave up".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    for again in [
+        JobResult::Done { next: None },
+        JobResult::Failed {
+            error: "late".to_owned(),
+            retry_after: Duration::ZERO,
+        },
+        JobResult::Dead {
+            error: "again".to_owned(),
+        },
+    ] {
+        assert!(
+            matches!(
+                store.finish_job(&d, again).await,
+                Err(Error::InvalidParams(_))
+            ),
+            "a dead job records nothing more"
+        );
+    }
+    let dead = store.job_status("test.once", "d").await.unwrap().unwrap();
+    assert_eq!(dead.state, JobState::Dead, "kept for diagnostics");
+    assert_eq!(dead.last_error.as_deref(), Some("gave up"));
+    store.release_lease(d).await.unwrap();
+});
+
+parity_test!(job_delays_are_bounded, |store| {
+    let kind = "store.event-retention";
+    let huge = Duration::MAX;
+    for seed in [
+        periodic(kind, huge),
+        JobSeed {
+            period: Some(huge),
+            ..periodic(kind, Duration::ZERO)
+        },
+    ] {
+        assert!(matches!(
+            store.ensure_job(&seed).await,
+            Err(Error::InvalidParams(_))
+        ));
+    }
+    store
+        .ensure_job(&periodic(kind, Duration::ZERO))
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_job_lease(kind, "", TTL, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store.start_job(&lease, huge).await,
+        Err(Error::InvalidParams(_))
+    ));
+    store.start_job(&lease, HOUR).await.unwrap().unwrap();
+    for result in [
+        JobResult::Done { next: Some(huge) },
+        JobResult::Failed {
+            error: "e".to_owned(),
+            retry_after: huge,
+        },
+    ] {
+        assert!(matches!(
+            store.finish_job(&lease, result).await,
+            Err(Error::InvalidParams(_))
+        ));
+    }
+    store
+        .finish_job(&lease, JobResult::Done { next: None })
+        .await
+        .unwrap();
+    assert!(store.job_status(kind, "").await.unwrap().is_some());
+    store.release_lease(lease).await.unwrap();
+});
+
+parity_test!(a_job_keeps_its_one_shot_or_periodic_shape, |store| {
+    store
+        .ensure_job(&one_shot("test.shape", "a", "{}"))
+        .await
+        .unwrap();
+    store
+        .ensure_job(&JobSeed {
+            key: "b",
+            ..periodic("test.shape", Duration::ZERO)
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            store
+                .ensure_job(&JobSeed {
+                    key: "a",
+                    ..periodic("test.shape", Duration::ZERO)
+                })
+                .await,
+            Err(Error::InvalidParams(_))
+        ),
+        "a one-shot key does not become periodic"
+    );
+    assert!(
+        matches!(
+            store.ensure_job(&one_shot("test.shape", "b", "{}")).await,
+            Err(Error::InvalidParams(_))
+        ),
+        "a periodic key does not become one-shot"
+    );
+    assert_eq!(
+        store
+            .job_status("test.shape", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .period,
+        None
+    );
+    assert_eq!(
+        store
+            .job_status("test.shape", "b")
+            .await
+            .unwrap()
+            .unwrap()
+            .period,
+        Some(HOUR)
+    );
+});
+
 #[test]
 fn the_retry_delay_doubles_from_30_s_up_to_its_cap() {
     let s = Duration::from_secs;
@@ -574,9 +803,11 @@ async fn open_as_process(db: &TestDb, tenant: &str, process: &str) -> Store {
     .expect("open tenant store as another process")
 }
 
-/// Two processes race every step of one due job: exactly one takes the
-/// lease and starts it; once it finished and released, the other process
-/// takes the lease but finds the job no longer due.
+/// Two processes race for the lease of one due job: exactly one takes it
+/// and starts the job. Once that run finished and released the lease, each
+/// process takes the lease in turn and finds the job no longer due, so the
+/// work ran once. (A runner without the lease never reaches `start_job`;
+/// `a_lost_lease_records_nothing` covers a runner that lost it.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_due_job_runs_once_across_two_handles() {
     let Some(db) = crate::harness::test_db(false).await else {

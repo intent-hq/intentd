@@ -14,19 +14,21 @@ use sqlx::Row;
 
 use super::{db, PgStore, WriteTx};
 use crate::job_repo::{
-    attempt_of, from_millis, leased_job, millis, not_started, token_of, truncate_error, DueJob,
-    JobResult, JobRun, JobSeed, JobState, JobStatus,
+    attempt_of, from_millis, leased_job, millis, not_started, shape_changed, token_of,
+    truncate_error, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus,
 };
 use crate::lease_repo::Lease;
 
 /// Creates job ($2 kind, $3 key) of tenant $1, period $4 ms (NULL:
 /// one-shot), due $5 ms from now, with payload $6; an existing row keeps
-/// its due time and attempt and takes the period.
+/// its due time and attempt and takes the period, unless it has the other
+/// shape (one-shot against periodic): then nothing is written.
 const ENSURE_SQL: &str = "INSERT INTO job \
      (tenant_id, kind, job_key, period_ms, due_at, payload, created_at) \
      VALUES ($1, $2, $3, $4, clock_timestamp() + $5::bigint * interval '1 millisecond', $6, \
      clock_timestamp()) \
-     ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET period_ms = excluded.period_ms";
+     ON CONFLICT (tenant_id, kind, job_key) DO UPDATE SET period_ms = excluded.period_ms \
+     WHERE (job.period_ms IS NULL) = (excluded.period_ms IS NULL)";
 
 /// Up to $2 scheduled jobs of tenant $1 that are due, oldest due first.
 const DUE_SQL: &str = "SELECT kind, job_key, attempt FROM job \
@@ -43,36 +45,46 @@ const NEXT_DUE_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM \
      WHERE next_due IS NOT NULL";
 
 /// Starts job ($2 kind, $3 key) of tenant $1 while it is due: counts the
-/// attempt, records lease token $4, and makes it due again $5 ms from now.
+/// attempt, records lease token $4 and lease id $6, clears the last finish
+/// (this run has none yet), and makes it due again $5 ms from now.
 const START_SQL: &str = "UPDATE job SET attempt = attempt + 1, \
-     last_started_at = clock_timestamp(), last_token = $4, \
+     last_started_at = clock_timestamp(), last_token = $4, last_lease_id = $6, \
+     last_finished_at = NULL, \
      due_at = clock_timestamp() + $5::bigint * interval '1 millisecond' \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND state = 'scheduled' \
      AND due_at <= clock_timestamp() \
      RETURNING period_ms, attempt, payload";
 
-/// A periodic job's success: due $5 ms from now (its period when NULL),
-/// for the run of token $4.
+/// The run that lease ($4 token, $5 id) started, not yet finished: every
+/// finish statement matches it, so a run records one result and a lease
+/// that started no run (or another process's lease with the same token)
+/// records none.
+///
+/// A periodic job's success: due $6 ms from now (its period when NULL).
 const DONE_SQL: &str = "UPDATE job SET \
-     due_at = clock_timestamp() + COALESCE($5::bigint, period_ms) * interval '1 millisecond', \
+     due_at = clock_timestamp() + COALESCE($6::bigint, period_ms) * interval '1 millisecond', \
      attempt = 0, last_error = NULL, last_finished_at = clock_timestamp() \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
+     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
      AND period_ms IS NOT NULL";
 
-/// A one-shot job's success: its row goes, for the run of token $4.
+/// A one-shot job's success: its row goes.
 const DONE_ONCE_SQL: &str = "DELETE FROM job \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
+     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
      AND period_ms IS NULL";
 
-/// A failure of the run of token $4: error $5, due again $6 ms from now.
-const FAILED_SQL: &str = "UPDATE job SET last_error = $5, last_finished_at = clock_timestamp(), \
-     due_at = clock_timestamp() + $6::bigint * interval '1 millisecond' \
-     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4";
+/// A failure: error $6, due again $7 ms from now.
+const FAILED_SQL: &str = "UPDATE job SET last_error = $6, last_finished_at = clock_timestamp(), \
+     due_at = clock_timestamp() + $7::bigint * interval '1 millisecond' \
+     WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
+     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled'";
 
-/// A one-shot job of the run of token $4 gives up with error $5.
-const DEAD_SQL: &str = "UPDATE job SET state = 'dead', last_error = $5, \
+/// A one-shot job gives up with error $6.
+const DEAD_SQL: &str = "UPDATE job SET state = 'dead', last_error = $6, \
      last_finished_at = clock_timestamp() \
      WHERE tenant_id = $1 AND kind = $2 AND job_key = $3 AND last_token = $4 \
+     AND last_lease_id = $5 AND last_finished_at IS NULL AND state = 'scheduled' \
      AND period_ms IS NULL";
 
 /// Job ($2 kind, $3 key) of tenant $1, with the milliseconds until due.
@@ -80,7 +92,7 @@ const STATUS_SQL: &str = "SELECT state, period_ms, attempt, last_error, last_tok
      GREATEST(0, CEIL(EXTRACT(EPOCH FROM (due_at - clock_timestamp())) * 1000))::bigint \
        AS due_in_ms, \
      last_started_at IS NOT NULL AS started, \
-     (last_finished_at IS NOT NULL AND last_finished_at >= last_started_at) AS finished \
+     (last_started_at IS NOT NULL AND last_finished_at IS NOT NULL) AS finished \
      FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = $3";
 
 fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> intent_core::Error {
@@ -90,7 +102,7 @@ fn internal(what: &'static str) -> impl Fn(sqlx::Error) -> intent_core::Error {
 impl PgStore {
     pub async fn ensure_job(&self, seed: &JobSeed<'_>) -> Result<()> {
         let mut tx: WriteTx = self.begin_owner_write().await?;
-        sqlx::query(ENSURE_SQL)
+        let written = sqlx::query(ENSURE_SQL)
             .bind(self.tenant())
             .bind(seed.kind)
             .bind(seed.key)
@@ -99,7 +111,12 @@ impl PgStore {
             .bind(seed.payload)
             .execute(&mut *tx)
             .await
-            .map_err(internal("ensure job"))?;
+            .map_err(internal("ensure job"))?
+            .rows_affected();
+        if written == 0 {
+            let _ = tx.rollback().await;
+            return Err(shape_changed(seed));
+        }
         tx.commit().await.map_err(db)
     }
 
@@ -143,6 +160,7 @@ impl PgStore {
             .bind(key)
             .bind(lease.db_token())
             .bind(millis(retry_after))
+            .bind(lease.lease_id())
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal("start job"))?;
@@ -166,6 +184,7 @@ impl PgStore {
                 .bind(kind)
                 .bind(key)
                 .bind(lease.db_token())
+                .bind(lease.lease_id())
         };
         let matched = match result {
             JobResult::Done { next } => {

@@ -57,6 +57,14 @@ const RENEW_SQL: &str = "UPDATE lease \
      WHERE tenant_id = $1 AND scope = $2 AND lease_key = $3 \
      AND lease_id = $4 AND token = $5";
 
+/// [`RENEW_SQL`] for a job lease: only while unexpired by the database
+/// clock. A lapsed job lease left the tenant job cap's count
+/// ([`LIVE_JOB_LEASES_SQL`]), and another job may hold its slot now.
+const RENEW_LIVE_SQL: &str = "UPDATE lease \
+     SET expires_at = clock_timestamp() + $6::bigint * interval '1 millisecond' \
+     WHERE tenant_id = $1 AND scope = $2 AND lease_key = $3 \
+     AND lease_id = $4 AND token = $5 AND expires_at > clock_timestamp()";
+
 /// Frees ($1 tenant, $2 scope, $3 key) while it names lease $4 with token
 /// $5, keeping the row and its token.
 const RELEASE_SQL: &str = "UPDATE lease \
@@ -137,8 +145,13 @@ impl PgStore {
 
     pub async fn lease_renew(&self, lease: &Lease, ttl: Duration) -> Result<bool> {
         let ttl = ttl_millis(ttl)?;
+        let sql = if crate::lease_repo::is_job_scope(lease.scope()) {
+            RENEW_LIVE_SQL
+        } else {
+            RENEW_SQL
+        };
         let mut tx: WriteTx = self.begin_write_as(Fence::LeaseOnly).await?;
-        let kept = sqlx::query(RENEW_SQL)
+        let kept = sqlx::query(sql)
             .bind(self.tenant())
             .bind(lease.scope())
             .bind(lease.key())
