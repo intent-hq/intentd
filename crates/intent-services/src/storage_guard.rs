@@ -405,27 +405,28 @@ fn find_build_artifact_dirs(
     }
 }
 
-/// Returns `true` if `dir` contains a nested `.git` directory or file up to
-/// `max_depth` levels down (protecting nested repositories/submodules inside a
-/// directory that happens to match a build-artifact name).
-fn contains_nested_git_dir(dir: &Path, max_depth: usize) -> bool {
-    if max_depth == 0 {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name == ".git" {
+/// Returns `true` if `dir` contains a nested `.git` entry anywhere in its
+/// subtree, or if any directory/entry metadata cannot be inspected (fail closed
+/// so unreadable subtrees or deep nested repositories are always protected).
+fn contains_nested_git_dir(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
             return true;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
         };
-        if ft.is_dir() && !ft.is_symlink() && contains_nested_git_dir(&entry.path(), max_depth - 1)
-        {
-            return true;
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                return true;
+            };
+            if entry.file_name() == ".git" {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                return true;
+            };
+            if ft.is_dir() && !ft.is_symlink() {
+                stack.push(entry.path());
+            }
         }
     }
     false
@@ -449,7 +450,7 @@ fn enclosing_git_root(path: &Path, stop_at: &Path) -> Option<PathBuf> {
 /// repository root nor enclosing a nested Git repository, and has ZERO
 /// git-tracked files in any enclosing repository.
 fn is_artifact_untracked(artifact_path: &Path, workspaces_root: &Path) -> bool {
-    if artifact_path.join(".git").exists() || contains_nested_git_dir(artifact_path, 6) {
+    if artifact_path.join(".git").exists() || contains_nested_git_dir(artifact_path) {
         return false;
     }
     let Some(git_root) = enclosing_git_root(artifact_path, workspaces_root) else {
@@ -1624,16 +1625,23 @@ impl Services {
         trigger: &str,
         target_free_bytes: Option<u64>,
     ) -> Result<StorageDeleteResponse> {
-        let items: Vec<(String, Option<StorageReclaimableItem>)> = {
+        let (items, scan_cutoff): (
+            Vec<(String, Option<StorageReclaimableItem>)>,
+            Option<time::OffsetDateTime>,
+        ) = {
             let guard = self
                 .storage_guard
                 .state
                 .read()
                 .expect("storage guard poisoned");
-            item_ids
+            let cutoff = guard.inventory.scanned_at.as_deref().and_then(|s| {
+                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+            });
+            let list = item_ids
                 .iter()
                 .map(|id| (id.clone(), guard.items_by_id.get(id).cloned()))
-                .collect()
+                .collect();
+            (list, cutoff)
         };
 
         let (active_ws, active_tmp) = self.collect_active_usage_guards().await;
@@ -1704,13 +1712,10 @@ impl Services {
                 }
             }
 
-            // Coordinate with script-start admission for workspace-scoped
-            // deletions so a script cannot launch between the check and removal.
-            // (`archived_workspace` delegates to `retire_workspace_op`, which
-            // takes its own archive fence and script closing guard.)
-            let _script_guard = if item.category == "archived_workspace" {
-                None
-            } else if let Some(ref ws_id_str) = item.workspace_id {
+            // Coordinate with script-start admission for every workspace-scoped
+            // deletion (including `archived_workspace`) so a script or agent
+            // cannot become active between the check and removal.
+            let _script_guard = if let Some(ref ws_id_str) = item.workspace_id {
                 let ws_id = WorkspaceId::from(ws_id_str.clone());
                 let Some(guard) = self
                     .ports
@@ -1785,7 +1790,30 @@ impl Services {
                 && item.workspace_id.is_some()
             {
                 let ws_id = WorkspaceId::from(item.workspace_id.clone().unwrap());
-                self.retire_workspace_op(ws_id, None).await.map(|_| ())
+                let Some(cutoff) = scan_cutoff else {
+                    failed.push(StorageCleanupFailure {
+                        id,
+                        path: item.path,
+                        error: "refused: inventory scan timestamp unavailable; re-scan first"
+                            .to_string(),
+                    });
+                    continue;
+                };
+                // Use the automatic-retire path so archive eligibility is
+                // revalidated under `archive_fence` and an unarchived or
+                // reopened workspace is never archived or purged.
+                match self.auto_retire_attempt(ws_id, cutoff).await {
+                    Ok(crate::retire::RetireAttempt::Retired(_)) => Ok(()),
+                    Ok(crate::retire::RetireAttempt::NoLongerDue) => Err(Error::InvalidInput(
+                        "refused: workspace is no longer archived or has new work".to_string(),
+                    )),
+                    Ok(crate::retire::RetireAttempt::RemoteAgentsPending) => {
+                        Err(Error::InvalidInput(
+                            "refused: workspace has active remote agents".to_string(),
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
             } else if item.category == "repo_cache" {
                 let Some(cache_root) = ws_root.as_ref().map(|r| r.join(".repo-cache")) else {
                     failed.push(StorageCleanupFailure {
