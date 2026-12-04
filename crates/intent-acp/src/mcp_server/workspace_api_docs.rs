@@ -149,3 +149,46 @@ impl WorkspaceApiDocs for WorkspaceApiDocsV3_10 {
         super::compact_reference::help(text)
     }
 }
+
+/// Harness 3.21: 3.10's surfaces, with a `ws.help("note")` that no longer
+/// says the spec title cannot change.
+pub struct WorkspaceApiDocsV3_21;
+
+/// Harness 3.21.
+pub static WORKSPACE_API_DOCS_V3_21: WorkspaceApiDocsV3_21 = WorkspaceApiDocsV3_21;
+
+/// The frozen `ws.note.updateMetadata` sentence 3.21 replaces.
+const FIXED_SPEC_TITLE: &str = " The spec note title is always `Spec` and cannot be changed.";
+const RENAMABLE_SPEC_TITLE: &str =
+    " Renaming the spec (id `spec`) changes only its title; it stays the root note.";
+
+impl WorkspaceApiDocs for WorkspaceApiDocsV3_21 {
+    fn tool_description(&self, inputs: &WorkspaceApiDocsInputs<'_>) -> String {
+        WORKSPACE_API_DOCS_V3_10.tool_description(inputs)
+    }
+
+    fn prompt_reference(&self, inputs: &WorkspaceApiDocsInputs<'_>) -> Option<String> {
+        WORKSPACE_API_DOCS_V3_10.prompt_reference(inputs)
+    }
+
+    fn prompt_section(&self, reference: &str) -> String {
+        WORKSPACE_API_DOCS_V3_10.prompt_section(reference)
+    }
+
+    fn help(&self, text: String) -> String {
+        WORKSPACE_API_DOCS_V3_10
+            .help(text)
+            .replacen(FIXED_SPEC_TITLE, RENAMABLE_SPEC_TITLE, 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 3.21's rewrite only works while the frozen text still carries the
+    /// sentence it replaces.
+    #[test]
+    fn frozen_note_help_carries_the_sentence_3_21_replaces() {
+        assert!(super::tools::WORKSPACE_API_DESCRIPTION
+            .contains(&format!("content is untouched.{}", super::FIXED_SPEC_TITLE)));
+    }
+}
