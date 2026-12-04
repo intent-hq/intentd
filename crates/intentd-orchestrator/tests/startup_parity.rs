@@ -142,13 +142,14 @@ const STEPS: &[(&str, Step)] = &[
         Wired("start_background"),
     ),
     ("settle_startup_attachment_retention", Wired("into_tasks")),
+    // Run as jobs on the tenant's job runner (`start_job_runner`).
     (
         "spawn_stream_retention_loop",
-        Wired("spawn_tenant_retention_loop"),
+        Wired("EventRetentionJob::new"),
     ),
     (
         "spawn_idempotency_reap_loop",
-        Wired("spawn_tenant_reap_loop"),
+        Wired("IdempotencyReapJob::new"),
     ),
     // The tenant's stop (its self-fence's order).
     (
