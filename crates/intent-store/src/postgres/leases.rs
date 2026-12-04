@@ -42,6 +42,14 @@ const ACQUIRE_SQL: &str = "INSERT INTO lease \
      WHERE lease.lease_id IS NULL OR lease.expires_at <= clock_timestamp() \
      RETURNING token";
 
+/// How many live job leases (scope `job.…`) tenant $1 holds, by the
+/// database clock. Read under the tenant writer lock by a job lease
+/// acquire, which every job lease acquire takes, so no other acquire runs
+/// between the count and the acquire.
+const LIVE_JOB_LEASES_SQL: &str = "SELECT count(*) FROM lease \
+     WHERE tenant_id = $1 AND left(scope, 4) = 'job.' \
+     AND lease_id IS NOT NULL AND expires_at > clock_timestamp()";
+
 /// Restarts the TTL ($6 ms) of lease $4 with token $5 on ($1 tenant,
 /// $2 scope, $3 key) while the row still names it.
 const RENEW_SQL: &str = "UPDATE lease \
@@ -89,6 +97,40 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| Error::Internal(format!("acquire lease failed: {e}")))?;
+        tx.commit().await.map_err(db)?;
+        Ok(token.map(|t| u64::try_from(t).unwrap_or_default()))
+    }
+
+    /// [`Self::lease_acquire`] of a job lease, refused (`None`) while the
+    /// tenant holds `tenant_cap` live job leases (`job_repo`). The count
+    /// and the acquire share one writer transaction.
+    pub async fn job_lease_acquire(&self, lease: &Lease, tenant_cap: u32) -> Result<Option<u64>> {
+        debug_assert_eq!(
+            crate::JOB_LEASE_SCOPE_PREFIX,
+            "job.",
+            "LIVE_JOB_LEASES_SQL spells the prefix"
+        );
+        let ttl = ttl_millis(lease.ttl())?;
+        let mut tx: WriteTx = self.begin_write_as(Fence::LeaseOnly).await?;
+        let live = sqlx::query_scalar::<_, i64>(LIVE_JOB_LEASES_SQL)
+            .bind(self.tenant())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("count job leases failed: {e}")))?;
+        if live >= i64::from(tenant_cap) {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        }
+        let token = sqlx::query_scalar::<_, i64>(ACQUIRE_SQL)
+            .bind(self.tenant())
+            .bind(lease.scope())
+            .bind(lease.key())
+            .bind(lease.lease_id())
+            .bind(self.process_token())
+            .bind(ttl)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Error::Internal(format!("acquire job lease failed: {e}")))?;
         tx.commit().await.map_err(db)?;
         Ok(token.map(|t| u64::try_from(t).unwrap_or_default()))
     }

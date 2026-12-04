@@ -694,6 +694,32 @@ CREATE TABLE IF NOT EXISTS lease (
     CHECK (token >= 1)
 );
 
+-- Background jobs (`job_repo.rs`, `postgres/jobs.rs`): one row per
+-- (kind, job_key) with its schedule. Due times are set and compared by the
+-- database clock alone. The job's lease is the `lease` row
+-- ('job.<kind>', job_key), so the row has no lease columns; last_token is
+-- the token of the run that last started it.
+-- sqlite: 0212_job.sql
+CREATE TABLE IF NOT EXISTS job (
+    tenant_id text NOT NULL,
+    kind text NOT NULL,
+    job_key text NOT NULL,
+    state text NOT NULL DEFAULT 'scheduled',
+    period_ms bigint,
+    due_at timestamptz NOT NULL,
+    attempt integer NOT NULL DEFAULT 0,
+    last_error text,
+    last_token bigint,
+    last_started_at timestamptz,
+    last_finished_at timestamptz,
+    payload text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (tenant_id, kind, job_key),
+    CHECK (state IN ('scheduled', 'dead')),
+    CHECK (attempt >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_job_due ON job (tenant_id, due_at) WHERE state = 'scheduled';
+
 -- Postgres only (orchestrator mode): quota lock rows. A write that counts
 -- rows and then inserts (a quota) locks its (scope, lock_key) row first, in
 -- its writer transaction, so two processes of a tenant never both count

@@ -89,7 +89,6 @@ impl Lease {
 
     /// The lease as acquired with `token` (a store that acquires outside
     /// [`Store::acquire_lease`] sets it).
-    #[cfg(feature = "postgres")]
     pub(crate) fn acquired(mut self, token: u64) -> Self {
         self.token = token;
         self
@@ -178,6 +177,12 @@ fn validate(scope: &str, ttl: Duration) -> Result<()> {
         return Err(Error::InvalidParams(
             "a lease needs a non-empty scope".to_owned(),
         ));
+    }
+    if scope.starts_with(crate::JOB_LEASE_SCOPE_PREFIX) {
+        return Err(Error::InvalidParams(format!(
+            "job leases are taken only under the tenant job cap \
+             (Store::acquire_job_lease), not as {scope:?}"
+        )));
     }
     if scope == TENANT_SCOPE {
         return Err(Error::InvalidParams(
@@ -296,8 +301,29 @@ impl LocalLeases {
     }
 
     fn acquire(&self, lease: &Lease) -> Option<u64> {
+        Self::acquire_in(&mut self.lock(), lease)
+    }
+
+    /// [`Self::acquire`], refused while `cap` live leases have a scope
+    /// starting with `prefix`: counted under the map's lock, so no other
+    /// acquire runs between the count and the acquire.
+    pub(crate) fn acquire_capped(&self, lease: &Lease, prefix: &str, cap: u32) -> Option<u64> {
         let now = Instant::now();
         let mut leases = self.lock();
+        let live = leases
+            .iter()
+            .filter(|((scope, _), slot)| {
+                scope.starts_with(prefix) && slot.lease_id.is_some() && slot.deadline > now
+            })
+            .count();
+        if live >= usize::try_from(cap).unwrap_or(usize::MAX) {
+            return None;
+        }
+        Self::acquire_in(&mut leases, lease)
+    }
+
+    fn acquire_in(leases: &mut HashMap<(String, String), LocalSlot>, lease: &Lease) -> Option<u64> {
+        let now = Instant::now();
         let slot = leases.entry(Self::slot(lease)).or_insert(LocalSlot {
             lease_id: None,
             token: 0,

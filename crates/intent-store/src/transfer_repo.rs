@@ -176,6 +176,11 @@ pub(crate) const TRANSFER_EXCLUDED_TABLES: &[(&str, &str)] = &[
         "daemon-global key/value settings, not workspace-scoped",
     ),
     (
+        "job",
+        "the source daemon's background job schedule (due times, attempts, lease tokens); \
+         the target seeds its own jobs",
+    ),
+    (
         "mcp_oauth_tokens",
         "per-daemon OAuth secrets; credentials never leave the source machine",
     ),
