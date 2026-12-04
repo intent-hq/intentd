@@ -1730,6 +1730,7 @@ CREATE TABLE IF NOT EXISTS usage_rate_minutely (
     PRIMARY KEY (tenant_id, bucket_utc)
 );
 
+-- sqlite: 0212_storage_monitoring.sql
 CREATE TABLE IF NOT EXISTS disk_space_sample (
     tenant_id text NOT NULL,
     sampled_at text NOT NULL,
