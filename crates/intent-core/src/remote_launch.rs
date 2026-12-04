@@ -361,8 +361,8 @@ pub struct RemotePlacementView {
     pub cloud_start: Option<crate::machines::CloudStart>,
 }
 
-/// Where a remote agent's sub-agent on another machine starts from: the
-/// owner of the parent's checkout, and how its work was copied.
+/// Where a sub-agent with its own checkout starts from: the owner of the
+/// parent's checkout, and how its work was copied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParentWork {
@@ -371,6 +371,11 @@ pub struct ParentWork {
     /// sub-agent then starts from the workspace's last commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied: Option<ParentWorkCopy>,
+    /// The parent runs on the backend, in the workspace checkout: the copy
+    /// is that checkout's commit and uncommitted changes, not the parent's
+    /// refs (an isolated sub-agent of a local parent).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace: bool,
 }
 
 /// How a sub-agent got its parent's work.
@@ -672,10 +677,10 @@ pub fn sub_agent_notice(view: &RemotePlacementView) -> Option<String> {
     let short = view.base_commit.get(..12).unwrap_or(&view.base_commit);
     match view.parent_work.as_ref()?.copied? {
         ParentWorkCopy::Pushed => Some(format!(
-            "The agent runs on execution node \"{node_name}\" and starts from its parent's work: commit {short} with the parent's uncommitted changes, saved when the agent was created. Later work of either agent is not shared."
+            "The agent runs on execution node \"{node_name}\" in its own checkout and starts from its parent's work: commit {short} with the parent's uncommitted changes, saved when the agent was created. Later work of either agent is not shared; its commits reach the parent through its `head` ref."
         )),
         ParentWorkCopy::LastPush => Some(format!(
-            "The agent runs on execution node \"{node_name}\" and starts from its parent's last saved work: commit {short} with the uncommitted changes the parent's machine last pushed (it could not push again now). Later work of either agent is not shared."
+            "The agent runs on execution node \"{node_name}\" in its own checkout and starts from its parent's last saved work: commit {short} with the uncommitted changes the parent's machine last pushed (it could not push again now). Later work of either agent is not shared; its commits reach the parent through its `head` ref."
         )),
     }
 }

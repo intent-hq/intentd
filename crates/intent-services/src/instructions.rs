@@ -335,6 +335,14 @@ pub(crate) static V3_20: InstructionSet = InstructionSet {
     ..V3_13
 };
 
+/// Harness 3.21 keeps 3.20's bodies except `common`, which adds the
+/// "Isolated sub-agents" guidance: ask for `isolated: true` instead of making
+/// worktrees when parallel sub-agents would collide.
+pub(crate) static V3_21: InstructionSet = InstructionSet {
+    common: instr!("v3.21", "common"),
+    ..V3_20
+};
+
 /// Utility agents that don't get the workspace instruction layer (port of
 /// `UTILITY_AGENTS`).
 fn is_utility_agent(agent_type: &str) -> bool {

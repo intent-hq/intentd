@@ -453,6 +453,13 @@ fn domain_to_rpc(e: Error) -> RpcErr {
             message: e.to_string(),
             data: Some(json!({ "code": "isolation-removed" })),
         },
+        // `isolated: true` with a shared-checkout option (`methods/nodes.md`
+        // "Isolated sub-agents"): -32602 `isolated-conflict`.
+        ref e @ Error::IsolatedConflict(_) => RpcErr {
+            code: e.code(),
+            message: e.to_string(),
+            data: Some(json!({ "code": "isolated-conflict" })),
+        },
         // Plain-folder create shape rejection (§5.1 "Plain-folder
         // workspaces"): -32602 with `data = { code: "invalid-params" }`.
         ref e @ Error::PlainFolderInvalidParams(_) => RpcErr {

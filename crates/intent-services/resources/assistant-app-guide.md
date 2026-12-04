@@ -906,7 +906,12 @@ it. A sub-agent that an agent starts without naming a machine (or naming only a 
 where its parent runs when that place has the platform, provider, model and room for it;
 otherwise it goes to the first row that can take it, by the order or by **Least busy** below.
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
-sub-agents on its machine even when it was full. Pending frontend release (not in
+sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
+parallel sub-agents would edit the same files or run colliding builds or dev servers: it gets
+its own checkout, started from a copy of the parent's work, on the parent's machine or sandbox
+or the first other row that can take it, and its commits come back on its own refs. **This
+computer** gives no isolated checkout, so with no other machine or cloud entry the request is
+refused instead of sharing the checkout. Older versions may differ. Pending frontend release (not in
 current builds): above the list, the owner can set **Start new agents on** to **First available in
 order** (the default) or **Least busy**. With **Least busy**, an agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
