@@ -306,14 +306,31 @@ pub(crate) fn read_attachment_window(
         return Err(unavailable());
     }
     let full = resolve_attachment_source(root, stored_path).map_err(|_| unavailable())?;
-    // Checked before open, so a FIFO or device never blocks the read.
-    if !std::fs::metadata(&full).is_ok_and(|md| md.is_file()) {
-        return Err(unavailable());
+    // The open itself refuses a final link and never waits on a FIFO, so a
+    // swap after the containment check cannot leave the root or pin a thread.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = std::fs::File::open(&full).map_err(|_| unavailable())?;
+    let mut file = options.open(&full).map_err(|_| unavailable())?;
     let md = file.metadata().map_err(|_| unavailable())?;
     if !md.is_file() {
         return Err(unavailable());
+    }
+    // A parent directory swapped for a link during the open: the file must
+    // still be the one the contained path names.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let again = resolve_attachment_source(root, stored_path)
+            .and_then(|path| std::fs::symlink_metadata(path).map_err(|e| io_err(&e)))
+            .map_err(|_| unavailable())?;
+        if again.dev() != md.dev() || again.ino() != md.ino() {
+            return Err(unavailable());
+        }
     }
     let size = md.len();
     if size > ATTACHMENT_READ_MAX_SIZE {

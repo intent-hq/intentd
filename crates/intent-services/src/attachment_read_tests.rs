@@ -339,8 +339,22 @@ async fn an_unreachable_file_is_unavailable_without_a_path() {
     std::fs::remove_file(&stored).unwrap();
     std::fs::create_dir(&stored).unwrap();
 
-    for id in [gone, linked, dir] {
-        match f.read(&f.a, &id, 0, 8).await {
+    let fifo = f.place(&f.a, "fifo.txt", b"x", None).await;
+    let stored = f.a_root.join(".intent/attachments/fifo.txt");
+    std::fs::remove_file(&stored).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&stored)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    for id in [gone, linked, dir, fifo] {
+        // A FIFO must be refused at once, never block until a writer appears.
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), f.read(&f.a, &id, 0, 8))
+                .await
+                .expect("read must not block");
+        match result {
             Err(Error::NotFound(msg)) => assert_eq!(msg, "attachment file is unavailable"),
             other => panic!("expected unavailable, got {other:?}"),
         }
