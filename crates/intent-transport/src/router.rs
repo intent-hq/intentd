@@ -7275,26 +7275,23 @@ fn opt_value(params: &Map<String, Value>, name: &str) -> Option<Value> {
     }
 }
 
-/// Strip the reserved sender-attribution fields (`fromAgentId` /
-/// `fromAgentName`, PROTOCOL §5.5) from a caller-supplied `messageMetadata`
-/// object. The RPC router is the user/FE front door: attribution is
-/// daemon-stamped by the MCP bindings for agent callers only, so a wire
-/// caller must not be able to forge an agent-origin send (the attribution
-/// gates the A2A sender header, the single-pending-message guard and
-/// `removeQueuedMessage` ownership). All other fields pass through
-/// untouched; non-object metadata cannot carry attribution and is returned
-/// as-is.
+/// Strip the daemon-only fields (`intent_core::daemon_only_metadata`: the
+/// person stamp, the agent sender and the composed sender, PROTOCOL §5.5 and
+/// §5.17) and the machine-run wake markers from a caller-supplied
+/// `messageMetadata` object. The RPC router is the user/FE front door: the
+/// service stamps the sender from the bound caller, so a wire caller must
+/// not be able to forge an agent, a person or another workspace (the agent
+/// fields also gate the A2A sender header, the single-pending-message guard
+/// and `removeQueuedMessage` ownership). All other fields pass through
+/// untouched; non-object metadata carries none and is returned as-is.
 fn strip_sender_attribution(message_metadata: Option<Value>) -> Option<Value> {
-    match message_metadata {
-        Some(Value::Object(mut obj)) => {
-            obj.remove("fromAgentId");
-            obj.remove("fromAgentName");
-            let mut md = Value::Object(obj);
-            intent_core::script_monitor::strip_machine_wake_markers(&mut md);
-            Some(md)
-        }
-        other => other,
-    }
+    let mut md = message_metadata?;
+    intent_core::daemon_only_metadata::strip(
+        &mut md,
+        intent_core::daemon_only_metadata::MetadataSource::Caller,
+    );
+    intent_core::script_monitor::strip_machine_wake_markers(&mut md);
+    Some(md)
 }
 
 /// Maximum accepted `userAppMessageId` length (bytes) — parity with the

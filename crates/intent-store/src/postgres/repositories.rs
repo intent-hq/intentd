@@ -22,6 +22,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use intent_core::daemon_only_metadata::{self, MetadataSource};
 use intent_core::transfer::TransferTableStat;
 use intent_core::{
     now_iso, AgentId, Error, KnownRepo, Principal, PrincipalId, RepositoryRootId,
@@ -1742,34 +1743,40 @@ impl PgStore {
         Ok(inserted)
     }
 
-    /// `senderVerified` is daemon-only provenance (PROTOCOL §5.17 "Lineage
-    /// sender capability"); an archive cannot vouch for it, so imported
-    /// messages and queued sends lose it, as on the local store.
+    /// An archive cannot vouch that this daemon composed a message (PROTOCOL
+    /// §5.17 "Lineage sender capability"), so imported messages and queued
+    /// sends lose the composed provenance, as on the local store.
     async fn drop_imported_sender_markers(
         &self,
         tx: &mut WriteTx,
         agent_ids: &[&str],
     ) -> Result<()> {
-        for sql in [
-            "UPDATE agent_message SET metadata = (metadata::jsonb - 'senderVerified')::text \
-             WHERE tenant_id = $1 AND agent_id = ANY($2) AND metadata LIKE '%senderVerified%' \
-             AND CASE WHEN sqlite_json_valid(metadata) \
-               THEN CASE WHEN jsonb_typeof(metadata::jsonb) = 'object' \
-                 THEN (metadata::jsonb) ? 'senderVerified' ELSE false END \
-               ELSE false END",
-            "UPDATE agent_queue SET payload = (payload::jsonb #- '{messageMetadata,senderVerified}')::text \
-             WHERE tenant_id = $1 AND agent_id = ANY($2) AND payload LIKE '%senderVerified%' \
-             AND CASE WHEN sqlite_json_valid(payload) \
-               THEN CASE WHEN jsonb_typeof(payload::jsonb -> 'messageMetadata') = 'object' \
-                 THEN (payload::jsonb -> 'messageMetadata') ? 'senderVerified' ELSE false END \
-               ELSE false END",
-        ] {
-            sqlx::query(sql)
-                .bind(self.tenant())
-                .bind(agent_ids)
-                .execute(&mut **tx)
-                .await
-                .map_err(|e| Error::Internal(format!("drop imported sender markers failed: {e}")))?;
+        for key in daemon_only_metadata::dropped_keys(MetadataSource::History) {
+            for sql in [
+                "UPDATE agent_message SET metadata = (metadata::jsonb - $3::text)::text \
+                 WHERE tenant_id = $1 AND agent_id = ANY($2) AND strpos(metadata, $3::text) > 0 \
+                 AND CASE WHEN sqlite_json_valid(metadata) \
+                   THEN CASE WHEN jsonb_typeof(metadata::jsonb) = 'object' \
+                     THEN (metadata::jsonb) ? $3::text ELSE false END \
+                   ELSE false END",
+                "UPDATE agent_queue \
+                 SET payload = (payload::jsonb #- ARRAY['messageMetadata', $3::text])::text \
+                 WHERE tenant_id = $1 AND agent_id = ANY($2) AND strpos(payload, $3::text) > 0 \
+                 AND CASE WHEN sqlite_json_valid(payload) \
+                   THEN CASE WHEN jsonb_typeof(payload::jsonb -> 'messageMetadata') = 'object' \
+                     THEN (payload::jsonb -> 'messageMetadata') ? $3::text ELSE false END \
+                   ELSE false END",
+            ] {
+                sqlx::query(sql)
+                    .bind(self.tenant())
+                    .bind(agent_ids)
+                    .bind(key)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("drop imported sender markers failed: {e}"))
+                    })?;
+            }
         }
         Ok(())
     }

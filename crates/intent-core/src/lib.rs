@@ -31,6 +31,7 @@ pub mod cli_env;
 pub mod clock;
 pub mod config;
 pub mod conversation_goal;
+pub mod daemon_only_metadata;
 pub mod discovery_cache;
 pub mod discussion;
 pub mod error;

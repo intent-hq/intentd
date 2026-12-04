@@ -10240,6 +10240,10 @@ impl Services {
                 Some(v) => {
                     let mut metadata = v.clone();
                     intent_core::human_author::strip_historical_human_author(&mut metadata);
+                    intent_core::daemon_only_metadata::strip(
+                        &mut metadata,
+                        intent_core::daemon_only_metadata::MetadataSource::History,
+                    );
                     Some(metadata)
                 }
             };

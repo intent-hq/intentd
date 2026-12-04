@@ -233,7 +233,7 @@ impl Services {
             ),
             "fromWorkspaceId": workspace_id.0,
             // Per-message provenance: only composed sends keep it
-            // (`principal_ops::drop_composed_sender_fields`).
+            // (`intent_core::daemon_only_metadata`).
             "senderVerified": true,
         });
         // The daemon composed this sender (the caller's name and workspace)

@@ -7556,33 +7556,31 @@ mod send_message_payload_forwarding {
         assert!(api.send.lock().unwrap().message_metadata.is_none());
     }
 
-    /// The sender-attribution fields (PROTOCOL §5.5) are reserved: they are
-    /// daemon-stamped by the MCP bindings for agent callers only, so the
-    /// user-origin RPC front door strips them — a wire caller must not be
-    /// able to forge an agent-origin send (the fields gate the A2A sender
-    /// header, the single-pending-message guard and `removeQueuedMessage`
-    /// ownership). Other metadata fields still pass through verbatim.
+    /// The daemon-only fields (`intent_core::daemon_only_metadata`, PROTOCOL
+    /// §5.5 and §5.17) are the daemon's to set, so this front door drops a
+    /// wire caller's copy of each: it must not forge an agent, a person or
+    /// another workspace as the sender. Other fields pass through verbatim.
     #[tokio::test]
-    async fn send_message_strips_reserved_attribution_fields() {
-        let api = RecordingApi::default();
-        let send = r#"{
-            "jsonrpc":"2.0","id":13,"method":"agent.sendMessage",
-            "params":{
-                "workspaceId":"ws-1","agentId":"agent-1","content":"hi",
-                "messageMetadata":{
-                    "fromAgentId":"agent-spoof",
-                    "fromAgentName":"Fake Coordinator",
-                    "source":"system"
-                }
-            }
-        }"#;
-        handle_message(&api, send).await.expect("send response");
-        let cap = api.send.lock().unwrap().clone();
-        assert_eq!(
-            cap.message_metadata,
-            Some(json!({"source": "system"})),
-            "attribution fields must be stripped, other fields preserved"
-        );
+    async fn send_message_strips_daemon_only_fields() {
+        use intent_core::daemon_only_metadata::{testing, MetadataSource};
+        for kind in intent_core::daemon_only_metadata::COMPOSED_SENDER_TYPES {
+            let api = RecordingApi::default();
+            let send = json!({
+                "jsonrpc": "2.0", "id": 13, "method": "agent.sendMessage",
+                "params": {
+                    "workspaceId": "ws-1", "agentId": "agent-1", "content": "hi",
+                    "messageMetadata": testing::forged(kind),
+                },
+            });
+            handle_message(&api, &send.to_string())
+                .await
+                .expect("send response");
+            let metadata = api.send.lock().unwrap().message_metadata.clone();
+            let metadata = metadata.expect("metadata");
+            let survivors = testing::survivors(&metadata, MetadataSource::Caller);
+            assert!(survivors.is_empty(), "{kind}: {survivors:?} in {metadata}");
+            assert_eq!(metadata, json!({ "keep": 1 }), "{kind}");
+        }
     }
 
     /// Only the daemon marks a machine-run script wake (`remoteAgentId` /

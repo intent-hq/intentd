@@ -960,3 +960,251 @@ async fn composed_sender_scope_keeps_only_the_callers_own_sender() {
     let (md, _) = f.find(&target, "after scope").await;
     assert_eq!(md["fromAgentName"], SENDER_NAME, "{md}");
 }
+
+/// Every path that takes caller-supplied message metadata. A new path gets a
+/// row here, so the daemon-only list covers it.
+#[derive(Clone, Copy, Debug)]
+enum Ingress {
+    SendUser,
+    SendAutomatic,
+    SendToTask,
+    WakeOrCreate,
+    Queue,
+    AppendUser,
+    AppendAssistant,
+    /// An agent's send inside the composed scope whose supplied
+    /// `fromAgentId` is another agent: not the daemon's composed sender.
+    ComposedForOtherAgent,
+    /// The administrator's transcript swap stores caller history.
+    ReplaceMessages,
+}
+
+const EVERY_INGRESS: [Ingress; 9] = [
+    Ingress::SendUser,
+    Ingress::SendAutomatic,
+    Ingress::SendToTask,
+    Ingress::WakeOrCreate,
+    Ingress::Queue,
+    Ingress::AppendUser,
+    Ingress::AppendAssistant,
+    Ingress::ComposedForOtherAgent,
+    Ingress::ReplaceMessages,
+];
+
+/// A forged copy of every daemon-only field (`intent_core::daemon_only_metadata`)
+/// goes through every ingress as every caller kind. No forged value survives
+/// a caller's send; stored history loses only the composed provenance; and
+/// only the daemon's composed send keeps its composed sender.
+#[intent_test_macros::daemon_test]
+async fn forged_daemon_only_metadata_survives_only_composed_sends() {
+    use intent_core::daemon_only_metadata::{testing, MetadataSource};
+
+    let f = fixture().await;
+    let target = AgentId::from(
+        f.svc
+            .agent_create_op(
+                f.ws.clone(),
+                Some("Target".into()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                intent_core::AgentCreateExtra {
+                    provider: Some("auggie".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()["agent"]["id"]
+            .as_str()
+            .unwrap(),
+    );
+    let note = f.task_note("forged metadata").await;
+    f.svc
+        .assign_agent(f.ws.clone(), note.clone(), target.0.clone(), Some(true))
+        .await
+        .unwrap();
+    let callers = [
+        ("owner", Some(f.caller(Who::Owner))),
+        ("member", Some(f.caller(Who::Member))),
+        ("guest", Some(f.caller(Who::Guest))),
+        ("agent", Some(f.caller(Who::Agent))),
+        ("daemon", Some(Caller::Daemon)),
+        ("unbound", None),
+    ];
+    let stored = |text: String| {
+        let svc = &f.svc;
+        let target = &target;
+        async move {
+            let row = svc
+                .store
+                .get_agent_session_with_transcript(target)
+                .await
+                .unwrap()
+                .messages
+                .into_iter()
+                .rev()
+                .find(|m| crate::search_ops::message_text(&m.content).ends_with(&text));
+            if let Some(row) = row {
+                return row.metadata.unwrap_or(Value::Null);
+            }
+            let queues = svc.agent_queues.lock().unwrap();
+            queues
+                .get(target)
+                .and_then(|q| q.iter().find(|e| e.content.ends_with(&text)))
+                .and_then(|e| e.message_metadata.clone())
+                .unwrap_or_else(|| panic!("{text:?} was not stored"))
+        }
+    };
+
+    for kind in intent_core::daemon_only_metadata::COMPOSED_SENDER_TYPES {
+        for ingress in EVERY_INGRESS {
+            for (label, caller) in &callers {
+                let text = format!("{ingress:?} by {label} as {kind}");
+                let md = Some(testing::forged(kind));
+                let svc = &f.svc;
+                let run = async {
+                    match ingress {
+                        Ingress::SendUser
+                        | Ingress::SendAutomatic
+                        | Ingress::ComposedForOtherAgent => {
+                            let origin = match ingress {
+                                Ingress::SendUser => MessageOrigin::User,
+                                _ => MessageOrigin::Automatic,
+                            };
+                            let send = svc.agent_send_message(
+                                f.ws.clone(),
+                                target.clone(),
+                                text.clone(),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                md,
+                                origin,
+                            );
+                            if matches!(ingress, Ingress::ComposedForOtherAgent) {
+                                crate::principal_ops::with_composed_sender(send).await
+                            } else {
+                                send.await
+                            }
+                        }
+                        Ingress::SendToTask => {
+                            svc.agent_send_to_task(
+                                f.ws.clone(),
+                                note.clone(),
+                                text.clone(),
+                                None,
+                                md,
+                            )
+                            .await
+                        }
+                        Ingress::WakeOrCreate => {
+                            svc.agent_wake_or_create(
+                                f.ws.clone(),
+                                note.clone(),
+                                text.clone(),
+                                intent_core::AgentWakeOrCreateInput {
+                                    message_metadata: md,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                        }
+                        Ingress::Queue => {
+                            svc.agent_queue_submission(
+                                target.clone(),
+                                None,
+                                text.clone(),
+                                None,
+                                None,
+                                md,
+                            )
+                            .await
+                        }
+                        Ingress::AppendUser | Ingress::AppendAssistant => {
+                            let role = match ingress {
+                                Ingress::AppendUser => "user",
+                                _ => "assistant",
+                            };
+                            svc.agent_append_message(
+                                target.clone(),
+                                None,
+                                role.into(),
+                                Value::String(text.clone()),
+                                md,
+                            )
+                            .await
+                        }
+                        Ingress::ReplaceMessages => {
+                            svc.agent_replace_messages(
+                                target.clone(),
+                                None,
+                                serde_json::json!([{
+                                    "role": "user",
+                                    "contentBlocks": [{ "type": "text", "text": text }],
+                                    "metadata": md,
+                                }]),
+                            )
+                            .await
+                        }
+                    }
+                };
+                let sent = match caller.clone() {
+                    Some(caller) => with_caller(caller, run).await,
+                    None => run.await,
+                };
+                let at = format!("{ingress:?} by {label} as {kind}");
+                match (ingress, label, sent) {
+                    (Ingress::ReplaceMessages, &("member" | "guest"), Err(Error::Forbidden(_))) => {
+                        continue
+                    }
+                    (_, _, Ok(_)) => {}
+                    (_, _, Err(e)) => panic!("{at}: {e:?}"),
+                }
+                let metadata = stored(text).await;
+                let source = match ingress {
+                    Ingress::ReplaceMessages => MetadataSource::History,
+                    _ => MetadataSource::Caller,
+                };
+                let survivors = testing::survivors(&metadata, source);
+                assert!(survivors.is_empty(), "{at}: {survivors:?} in {metadata}");
+                assert_eq!(metadata["keep"], 1, "{at}: {metadata}");
+            }
+        }
+
+        // The daemon's composed send: the composing agent's own sender.
+        let text = format!("composed as {kind}");
+        let mut md = testing::forged(kind);
+        md["fromAgentId"] = Value::from(f.sender.0.clone());
+        with_caller(
+            f.caller(Who::Agent),
+            crate::principal_ops::with_composed_sender(f.svc.agent_send_message(
+                f.ws.clone(),
+                target.clone(),
+                text.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(md),
+                MessageOrigin::Automatic,
+            )),
+        )
+        .await
+        .unwrap();
+        let metadata = stored(text).await;
+        let lost = testing::lost_by_composed_send(&metadata, kind);
+        assert!(
+            lost.is_empty(),
+            "composed {kind}: lost {lost:?} in {metadata}"
+        );
+    }
+}
