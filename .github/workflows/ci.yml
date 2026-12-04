@@ -2642,6 +2642,8 @@ jobs:
         run: ./scripts/test-publish-channel-manifest.sh
       - name: Test mirror-release-assets.sh
         run: ./scripts/test-mirror-release-assets.sh
+      - name: Test zigbuild-x86-64-musl.sh
+        run: ./scripts/test-zigbuild-x86-64-musl.sh
       - name: Test ci-lld-retry.sh
         run: ./scripts/test-ci-lld-retry.sh
       - name: Test apt-retry.sh

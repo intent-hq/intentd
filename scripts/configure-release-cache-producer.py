@@ -103,6 +103,7 @@ def generate():
                 'dist-workspace.toml', '**/build.rs', '**/*.c', '**/*.cc', '**/*.cpp', '**/*.h',
                 '.github/dist-build-setup.yml',
                 'scripts/setup-sccache.py', 'scripts/ensure-cmake.py', 'scripts/download_retry.py', 'scripts/install-dist.sh',
+                'scripts/zigbuild-x86-64-musl.sh',
                 '.github/workflows/release-cache.yml',
                 '.github/workflows/release-sitter.yml', 'scripts/*release*cache*.py', 'scripts/optional-intel-release.py',
             ]},
