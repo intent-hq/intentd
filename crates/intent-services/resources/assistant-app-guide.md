@@ -1067,6 +1067,13 @@ Keep the app open; it reconnects when ready. Unopened notes stay lazy: startup d
 not rebuild their indexes or report indexing counts or an ETA. Preparing a note
 on demand after startup does not make the daemon unready again.
 
+During a slow one-time step the screen names it: **Recovering recent database
+changes** (intentd stopped without saving its database log) or **Updating the
+database** (a database upgrade after an update). On a large database either can
+take several minutes; the screen shows no percentage or estimate, and an app
+update keeps waiting while the daemon still reports progress. Older app versions
+may show only **Starting intentd**.
+
 If a connected daemon reports an indexing phase, **Rebuilding note indexes** shows
 its measured counts and approximate indexing-only estimate; an unchanged count
 alone does not mean failure. **Startup status unavailable** means fresh status

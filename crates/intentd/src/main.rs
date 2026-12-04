@@ -2443,7 +2443,7 @@ async fn cmd_serve_owned(
     #[cfg(all(unix, debug_assertions))]
     startup::preparing_test_gate().await?;
     let store = prepared
-        .open()
+        .open_observed(Some(bootstrap.dispatch.status().clone()))
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     bootstrap.cancellation.own_services();
