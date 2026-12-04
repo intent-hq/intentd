@@ -314,7 +314,7 @@ mod tests {
         let s = status.snapshot_at(changed + Duration::from_millis(50));
         assert_eq!(s.preparing_step, Some(PreparingStep::MigratingDatabase));
         assert_eq!(s.progress_age_ms, 50);
-        assert!(s.phase_elapsed_ms >= millis(changed.saturating_duration_since(start)));
+        assert_eq!(status.0.lock().unwrap().phase_started, start);
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["preparingStep"], "migratingDatabase");
         assert!(json.get("progress").is_none());
