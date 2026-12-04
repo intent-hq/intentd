@@ -2922,7 +2922,13 @@ jobs:
           POSTGRES_PASSWORD: postgres
         ports:
           - 5432:5432
+        # Every test keeps its own database, and Postgres keeps each
+        # database's statistics in dynamic shared memory segments that
+        # double as they grow; Docker's default 64 MB /dev/shm ran out late
+        # in the suite ("could not resize shared memory segment ... No space
+        # left on device", intentd#4078).
         options: >-
+          --shm-size 512m
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
           --health-timeout 5s
