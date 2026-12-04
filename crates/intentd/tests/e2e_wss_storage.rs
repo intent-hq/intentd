@@ -308,14 +308,13 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
         .await
         .expect("insert checkout-named-build ws");
 
-    let evicted_meta = workspaces_root
-        .join(".repo-cache")
-        .join(".evicted")
-        .join("owner");
+    let cache_root = intent_git::repo_cache::cache_root_for(&workspaces_root);
+    let evicted_root = cache_root.join(".evicted");
+    let evicted_meta = evicted_root.join("owner");
     std::fs::create_dir_all(&evicted_meta).expect("mkdir .evicted");
     let evicted_file = evicted_meta.join("repo");
     std::fs::write(&evicted_file, vec![b'x'; 16 * 1024]).expect("write .evicted record");
-    set_mtime_hours_ago(&workspaces_root.join(".repo-cache/.evicted"), 3);
+    set_mtime_hours_ago(&evicted_root, 3);
 
     // 4. Seed disk-space samples showing 1 GiB/hour consumption rate.
     let now = chrono::Utc::now();
@@ -373,6 +372,7 @@ async fn e2e_wss_storage_scan_rate_and_safe_delete() {
             status = res;
             break;
         }
+        // timing-guard: poll interval while waiting for the background storage scan to complete
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
