@@ -218,6 +218,7 @@ fn measure_tree_parallel(root: &Path) -> TreeStats {
 
     let queue = Mutex::new((VecDeque::from([root.to_path_buf()]), 0usize));
     let cv = Condvar::new();
+    #[cfg(unix)]
     let seen_hardlinks: Mutex<HashSet<(u64, u64)>> = Mutex::new(HashSet::new());
     let totals = Mutex::new(TreeStats::default());
 
