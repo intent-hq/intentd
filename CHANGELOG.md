@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.353] - 2026-12-04
+
+### 🚀 Features
+
+- *(services)* Job runner for the job table ([#4084](https://github.com/intent-hq/intentd/pull/4084))
+- *(node)* Start new remote checkouts with warm build output ([#4083](https://github.com/intent-hq/intentd/pull/4083))
+
+### 🧪 Testing
+
+- *(node)* Cover GitHub seeding of a submodule cache ([#4081](https://github.com/intent-hq/intentd/pull/4081))
+
+
 ## [0.11.352] - 2026-12-04
 
 ### 🚀 Features
