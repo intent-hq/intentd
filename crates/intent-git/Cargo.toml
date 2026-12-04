@@ -17,6 +17,7 @@ tempfile = "3"
 serde = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

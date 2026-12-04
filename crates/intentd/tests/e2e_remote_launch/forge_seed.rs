@@ -1,7 +1,7 @@
 //! A remote agent's new checkout is seeded from GitHub (monorepo
 //! `docs/protocol/node-link.md` § Checkout on the machine, cache seeding):
 //! the machine fetches the default branch from GitHub into its cache first,
-//! so head sends only the commits GitHub lacks. When GitHub cannot be
+//! so head sends only the commits that branch lacks. When GitHub cannot be
 //! reached, head sends everything, as before. "GitHub" is a local bare
 //! repository the machine is pointed at.
 
@@ -165,7 +165,7 @@ async fn a_new_remote_checkout_is_seeded_from_github_and_head_sends_only_the_res
     let kib = from_backend_kib(&output);
     assert!(
         kib < 64.0,
-        "head sent {kib} KiB, not just the commit GitHub lacks: {output}"
+        "head sent {kib} KiB, not just the commit the branch lacks: {output}"
     );
 }
 

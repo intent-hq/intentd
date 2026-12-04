@@ -21,6 +21,7 @@ use std::process::Stdio;
 use intent_core::node_link::SubmodulePin;
 use intent_core::{Error, Result};
 use tokio::process::Command;
+use zeroize::Zeroizing;
 
 use crate::hub::{self, AgentRef};
 use crate::ref_storage::{GitStorage, RefExpect};
@@ -1422,7 +1423,7 @@ impl CheckoutCache {
     /// Before [`Self::checkout`]: fetch GitHub's default branch into each
     /// cache (the superproject's and each of `pins` with a URL in `seed`)
     /// that lacks the commit it is about to check out, all at once, so head
-    /// then sends only what GitHub does not have. A failure only means head
+    /// then sends only what that branch lacks. A failure only means head
     /// sends that repository whole; it is counted and logged. `starting`
     /// runs once, before the first fetch.
     pub async fn seed(
@@ -1448,9 +1449,13 @@ impl CheckoutCache {
                 wanted.push((cache, url, pin.commit.as_str()));
             }
         }
-        let _serial = self.lock.lock().await;
         let mut seeded = Seeded::default();
         let mut fetches = tokio::task::JoinSet::new();
+        // Only the local checks and creation hold the machine-wide lock: a
+        // slow GitHub must not hold up other agents' git work. Git takes
+        // concurrent fetches into one repository; one that loses the race
+        // for the seed ref counts as failed, and head sends the rest.
+        let serial = self.lock.lock().await;
         for (cache, url, commit) in wanted {
             if is_cache(&cache) {
                 if self.has_commit(&cache, commit).await {
@@ -1465,9 +1470,12 @@ impl CheckoutCache {
                 starting();
             }
             let url = url.to_owned();
-            let token = token.map(str::to_owned);
-            fetches.spawn(async move { forge::seed(&cache, &url, token.as_deref()).await });
+            let token = token.map(|token| Zeroizing::new(token.to_owned()));
+            fetches.spawn(async move {
+                forge::seed(&cache, &url, token.as_deref().map(String::as_str)).await
+            });
         }
+        drop(serial);
         while let Some(outcome) = fetches.join_next().await {
             match outcome {
                 Ok(Ok(())) => seeded.fetched += 1,
@@ -2173,8 +2181,6 @@ fn io(error: std::io::Error) -> Error {
     Error::Internal(format!("node git I/O: {error}"))
 }
 
-/// Whether `dir` is a bare cache git accepts: a killed `git init` can leave
-/// `HEAD` without `objects`.
 /// The size of `cache`'s object store, in bytes.
 async fn object_bytes(cache: &Path) -> u64 {
     fn walk(dir: &Path) -> u64 {
@@ -2196,6 +2202,8 @@ async fn object_bytes(cache: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether `dir` is a bare cache git accepts: a killed `git init` can leave
+/// `HEAD` without `objects`.
 fn is_cache(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir()
 }

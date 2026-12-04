@@ -1004,8 +1004,8 @@ the agent to be running on its machine (send it a message first) and that machin
 to date, and a sub-agent that works in its parent's checkout retries on the parent. Older
 versions may differ.
 <!-- Sources: packages/intentd/crates/intentd/src/executor/setup.rs; packages/intentd/crates/intent-svc-remote/src/setup_retry.rs; packages/cloudlands-fe/src/features/remote-machines/AgentPlacementNotice.svelte. -->
-For a GitHub workspace, a new checkout on a machine first downloads what it lacks
-straight from GitHub, so the backend sends only commits GitHub does not have yet. The
+For a GitHub workspace, a new checkout on a machine first downloads the repository's
+main branch straight from GitHub, so the backend sends only the commits it lacks. The
 setup output shows **Fetched from GitHub in Ns** and how much came from the backend. If
 GitHub can't be reached, the backend sends everything and the output says so. Older
 versions may differ.

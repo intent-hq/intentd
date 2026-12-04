@@ -303,7 +303,15 @@ pub async fn seed(cache: &Path, url: &str, token: Option<&str>) -> Result<()> {
         _ => (url.to_owned(), token),
     };
     let mut fetch = git_in(cache, token);
+    // A transfer slower than 1 KiB/s for 30 s is stalled: give up and let
+    // head send it, instead of waiting for the full timeout.
     fetch
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1024",
+            "-c",
+            "http.lowSpeedTime=30",
+        ])
         .args([
             "fetch",
             "--quiet",

@@ -680,8 +680,6 @@ impl GitCheckouts {
     }
 }
 
-/// Where an agent's submodule pins are kept: beside its worktree, in its
-/// own storage directory, so neither a push nor the agent sees them.
 /// `bytes` for a progress line.
 fn size(bytes: u64) -> String {
     const MIB: u64 = 1 << 20;
@@ -693,6 +691,8 @@ fn size(bytes: u64) -> String {
     }
 }
 
+/// Where an agent's submodule pins are kept: beside its worktree, in its
+/// own storage directory, so neither a push nor the agent sees them.
 fn pins_file(worktree: &Path) -> PathBuf {
     worktree.with_file_name("submodules.json")
 }
