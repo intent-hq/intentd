@@ -60,6 +60,12 @@ pub const JOB_DELAY_MAX: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 const RETRY_BASE: Duration = Duration::from_secs(30);
 
 /// A job to keep scheduled ([`Store::ensure_job`]).
+///
+/// A (`kind`, `key`) keeps its shape for good: once seeded as one-shot
+/// (`period: None`) or periodic, seeding it with the other shape fails
+/// with `InvalidParams`, and nothing deletes a periodic row. A job whose
+/// shape changes between releases takes a new kind (or key), and a runner
+/// logs a failed seed instead of stopping on it.
 #[derive(Debug, Clone, Copy)]
 pub struct JobSeed<'a> {
     /// What the work is, for example `store.event-retention`.
