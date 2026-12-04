@@ -1340,6 +1340,11 @@ pub struct Services {
     /// the `run_prompt_turn` arm and the turn worker's take observe the same
     /// state.
     pending_truncation_redrive: ProcessLocal<agent_session::PendingTruncationRedrives>,
+    /// Unwatched background job reminders: see
+    /// [`agent_session::BackgroundJobReminders`]. Shared across clones so
+    /// the `run_prompt_turn` arm and the turn worker's take observe the same
+    /// state.
+    background_job_reminders: ProcessLocal<agent_session::BackgroundJobReminders>,
     /// Test-only override for [`WorkspaceApi::agent_is_busy`]: lets unit/UDS
     /// tests simulate an in-flight worker without spawning a real
     /// [`AgentManager`]. Production composition always attaches a manager and
@@ -2353,6 +2358,10 @@ impl Services {
             pending_truncation_redrive: ProcessLocal::new(
                 "pending_truncation_redrive",
                 Arc::new(Mutex::new(HashSet::new())),
+            ),
+            background_job_reminders: ProcessLocal::new(
+                "background_job_reminders",
+                Arc::new(Mutex::new(HashMap::new())),
             ),
             test_busy: Arc::new(Mutex::new(HashSet::new())),
             deferred_attention: ProcessLocal::new(
@@ -10025,6 +10034,10 @@ impl Services {
         // stamp as the live idle emit sites (omitted when the workspace is
         // not archived).
         self.annotate_workspace_archived(&session.workspace_id, &mut data)
+            .await;
+        // Background jobs still unwatched after their reminder: same stamp
+        // as the live turn-end idle, so the parent's wake flags the stall.
+        self.annotate_unwatched_background_jobs(child_id, &mut data)
             .await;
         let event = Event {
             id: uuid::Uuid::new_v4().to_string(),
@@ -18196,6 +18209,17 @@ fn child_settlement_params<'a>(
         error: data_str("error"),
         attention,
         stall: stall.map(|s| (s.task_title.as_str(), s.task_status.as_str())),
+        unwatched_background_jobs: event
+            .data
+            .get("unwatchedBackgroundJobs")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|job| {
+                let id = job.get("asyncTaskId")?.as_str()?;
+                Some((id, job.get("name").and_then(|v| v.as_str())))
+            })
+            .collect(),
         // Only the ungrouped terminal wake ever proves prior delivery
         // (monorepo#4026); every other settlement surface renders the full
         // report. [`format_completion_wake`] overrides this per call.

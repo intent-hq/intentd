@@ -133,6 +133,9 @@ wait_policies! {
     IdleTargetWatch,
     /// The PR-monitor parent takeover (`agent_has_non_monitor_waiting_reason`).
     PrMonitorTakeover,
+    /// The turn-end check for background jobs nothing will wake the agent
+    /// about (`unwatched_background_jobs`).
+    BackgroundJobReminder,
 }
 
 /// Where a policy reads the agent's active hooks from.
@@ -257,6 +260,22 @@ impl WaitPolicy {
                 | K::PendingSecret
                 | K::Interrupted => true,
             },
+            // The agent's own worker is still busy ending this turn; any
+            // other wait already wakes it, or parks it on the user.
+            Self::BackgroundJobReminder => match kind {
+                K::Busy => false,
+                K::ReadyToSend
+                | K::PendingScriptWake
+                | K::Hooks
+                | K::ScriptMonitors
+                | K::PrMonitors
+                | K::EventSubscriptions
+                | K::OutgoingWatches
+                | K::AttentionRequest
+                | K::PendingQuestions
+                | K::PendingSecret
+                | K::Interrupted => true,
+            },
         }
     }
 
@@ -270,7 +289,8 @@ impl WaitPolicy {
             | Self::WatchRehydration
             | Self::CompletionRedelivery
             | Self::IdleTargetWatch
-            | Self::PrMonitorTakeover => false,
+            | Self::PrMonitorTakeover
+            | Self::BackgroundJobReminder => false,
         }
     }
 
@@ -281,7 +301,9 @@ impl WaitPolicy {
             | Self::WatchRehydration
             | Self::CompletionRedelivery => HookSource::Runtime,
             Self::GroupRecord => HookSource::IdleStamp,
-            Self::IdleTargetWatch | Self::PrMonitorTakeover => HookSource::StoreCount,
+            Self::IdleTargetWatch | Self::PrMonitorTakeover | Self::BackgroundJobReminder => {
+                HookSource::StoreCount
+            }
         }
     }
 
@@ -506,55 +528,55 @@ mod tests {
     /// The decision every caller makes for every kind, in
     /// [`WaitPolicy::ALL`] order: `CompletionDelivery`, `GroupRecord`,
     /// `WatchRegistration`, `WatchRehydration`, `CompletionRedelivery`,
-    /// `IdleTargetWatch`, `PrMonitorTakeover`.
-    const DECISIONS: &[(WaitingKind, [bool; 7])] = &[
+    /// `IdleTargetWatch`, `PrMonitorTakeover`, `BackgroundJobReminder`.
+    const DECISIONS: &[(WaitingKind, [bool; 8])] = &[
         (
             WaitingKind::ReadyToSend,
-            [true, false, false, false, true, true, true],
+            [true, false, false, false, true, true, true, true],
         ),
         (
             WaitingKind::Busy,
-            [true, false, false, false, true, true, true],
+            [true, false, false, false, true, true, true, false],
         ),
         (
             WaitingKind::PendingScriptWake,
-            [true, true, false, false, true, true, true],
+            [true, true, false, false, true, true, true, true],
         ),
         (
             WaitingKind::Hooks,
-            [true, true, true, false, true, true, true],
+            [true, true, true, false, true, true, true, true],
         ),
         (
             WaitingKind::ScriptMonitors,
-            [true, true, true, false, true, true, true],
+            [true, true, true, false, true, true, true, true],
         ),
         (
             WaitingKind::PrMonitors,
-            [true, true, true, false, true, true, false],
+            [true, true, true, false, true, true, false, true],
         ),
         (
             WaitingKind::EventSubscriptions,
-            [true, true, true, false, true, true, true],
+            [true, true, true, false, true, true, true, true],
         ),
         (
             WaitingKind::OutgoingWatches,
-            [true, true, true, true, false, true, true],
+            [true, true, true, true, false, true, true, true],
         ),
         (
             WaitingKind::AttentionRequest,
-            [false, false, false, false, false, true, true],
+            [false, false, false, false, false, true, true, true],
         ),
         (
             WaitingKind::PendingQuestions,
-            [false, false, false, false, false, true, true],
+            [false, false, false, false, false, true, true, true],
         ),
         (
             WaitingKind::PendingSecret,
-            [false, false, false, false, false, true, true],
+            [false, false, false, false, false, true, true, true],
         ),
         (
             WaitingKind::Interrupted,
-            [false, false, true, true, false, true, true],
+            [false, false, true, true, false, true, true, true],
         ),
     ];
 

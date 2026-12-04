@@ -476,6 +476,7 @@ impl Services {
             self.clear_turn_silent_tail(agent_id);
             self.clear_truncation_redrives(agent_id);
             self.take_truncation_redrive(agent_id);
+            self.forget_background_job_reminders(agent_id);
             // A parked mid-turn attention raise.
             self.take_deferred_attention(agent_id);
             // Context occupancy (intent-hq/intent#3797).

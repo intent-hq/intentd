@@ -41543,6 +41543,47 @@ async fn truncation_redrive_counter_and_handoff_semantics() {
     );
 }
 
+/// Background job reminders: each job is reminded once; the end of a
+/// reminder turn never arms another; and the reminder-turn marker never
+/// outlives its turn, even when that turn's end does not reach the arm
+/// (the reminder turn registered a wait or its jobs finished).
+#[tokio::test]
+async fn background_job_reminder_state_semantics() {
+    use crate::agent_workers::RunningWorker;
+    let (_t, svc, ws) = setup().await;
+    let agent = create_agent(&svc, &ws, "Backgrounder").await;
+    let job = |id: &str| RunningWorker {
+        async_task_id: id.into(),
+        name: Some("npm test".into()),
+    };
+
+    assert!(svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1")], false));
+    let reminder = svc.take_background_job_reminder(&agent).expect("armed");
+    assert!(reminder.contains("\"npm test\" (bg-1)"), "{reminder}");
+    assert!(
+        !svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1")], false),
+        "a job is reminded once"
+    );
+
+    // The reminder turn's end: a job it started is not reminded.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder_turn(&agent));
+    assert!(!svc.arm_background_job_reminder(&agent, "g1", &[job("bg-1"), job("bg-2")], true));
+
+    // A reminder turn whose end never reached the arm still clears its
+    // marker, so a later ordinary turn reminds a new job.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder_turn(&agent));
+    assert!(!svc.take_background_job_reminder_turn(&agent), "consumed");
+    assert!(svc.arm_background_job_reminder(&agent, "g1", &[job("bg-3")], false));
+
+    // Abort paths discard both the armed reminder and the marker.
+    svc.mark_background_job_reminder_turn(&agent);
+    assert!(svc.take_background_job_reminder(&agent).is_some());
+    assert!(!svc.take_background_job_reminder_turn(&agent));
+    assert!(svc.take_background_job_reminder(&agent).is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Empty harness-wake recovery (intent-hq/monorepo#3262)
 // ---------------------------------------------------------------------------
