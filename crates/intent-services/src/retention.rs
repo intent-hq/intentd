@@ -1057,7 +1057,7 @@ mod tests {
         let interval = retention_tick_interval(1);
         assert_eq!(interval, StdDuration::from_secs(900));
         assert!(
-            status.due_in <= interval && status.due_in > interval - StdDuration::from_secs(60),
+            status.due_in <= interval && status.due_in + StdDuration::from_secs(60) > interval,
             "next run after the live interval: {:?}",
             status.due_in
         );
