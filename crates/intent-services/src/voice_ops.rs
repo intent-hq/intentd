@@ -28,6 +28,12 @@ pub(crate) const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 /// produces webm/opus).
 const DEFAULT_MIME_TYPE: &str = "audio/webm";
 
+/// Settings path of the local Whisper model (`voice.whisper.model`).
+pub(crate) const WHISPER_MODEL_SETTING_PATH: &str = "voice.whisper.model";
+
+/// Overrides where local Whisper models live (dev sandboxes, tests).
+const WHISPER_MODELS_DIR_ENV: &str = "INTENTD_WHISPER_MODELS_DIR";
+
 /// Default value of the `voice.vocabulary` setting: a minimal seed biased
 /// into every transcription until the user edits the list. Users add their
 /// own terms; the shipped default carries only the product name.
@@ -87,8 +93,55 @@ pub(crate) fn map_voice_err(e: intent_voice::Error) -> Error {
         intent_voice::Error::NotConfigured(_) => Error::VoiceNotConfigured {
             detail: e.to_string(),
         },
+        // A local Whisper model that is not downloaded → structured
+        // `voice-whisper-model-missing` so clients offer the download.
+        intent_voice::Error::ModelMissing(_) => Error::VoiceModelMissing {
+            detail: e.to_string(),
+        },
+        // Audio the local engine cannot read is the caller's input problem.
+        intent_voice::Error::InvalidAudio(message) => Error::InvalidParams(message),
         other => Error::Internal(other.to_string()),
     }
+}
+
+/// Where local Whisper models live: `INTENTD_WHISPER_MODELS_DIR`, else
+/// `~/.intent/models/whisper` (next to the daemon's other user data).
+pub(crate) fn whisper_models_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os(WHISPER_MODELS_DIR_ENV).filter(|d| !d.is_empty()) {
+        return dir.into();
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    home.join(".intent").join("models").join("whisper")
+}
+
+/// The catalog entry for a wire `model` id; anything else is the caller's
+/// mistake (`-32602`).
+pub(crate) fn whisper_spec(
+    models: &intent_voice::whisper::WhisperModels,
+    model: &str,
+) -> Result<&'static intent_voice::whisper::WhisperModelSpec> {
+    models.spec(model).ok_or_else(|| {
+        Error::InvalidParams(format!(
+            "model must be one of: {}",
+            intent_voice::whisper::MODEL_IDS.join(", ")
+        ))
+    })
+}
+
+/// The local Whisper engine for the configured `model`: a model that is not
+/// downloaded → `voice-whisper-model-missing`; an id outside the catalog
+/// (a hand-edited setting) is reported the same way, naming the id.
+pub(crate) fn whisper_engine(
+    models: &intent_voice::whisper::WhisperModels,
+    model: &str,
+) -> Result<Arc<dyn VoiceEngine>> {
+    models.engine(model).map_err(|e| match e {
+        intent_voice::Error::Config(detail) => Error::VoiceModelMissing { detail },
+        other => map_voice_err(other),
+    })
 }
 
 /// Parse/validate the wire params: `audio` (required, base64), optional
@@ -139,7 +192,9 @@ pub(crate) fn parse_request(params: &serde_json::Value) -> Result<ParsedRequest>
     let provider_override = match params.get("provider").and_then(|v| v.as_str()) {
         None => None,
         Some(s) => Some(VoiceProvider::parse(s).ok_or_else(|| {
-            Error::InvalidParams("provider must be one of: elevenlabs, openai, fal".to_string())
+            Error::InvalidParams(
+                "provider must be one of: elevenlabs, openai, fal, whisper".to_string(),
+            )
         })?),
     };
 
@@ -370,8 +425,10 @@ mod tests {
 
     #[test]
     fn invalid_provider_rejects() {
-        let err = parse_request(&json!({ "audio": b64(b"x"), "provider": "whisper" })).unwrap_err();
+        let err = parse_request(&json!({ "audio": b64(b"x"), "provider": "local" })).unwrap_err();
         assert!(matches!(err, Error::InvalidParams(m) if m.contains("provider")));
+        let parsed = parse_request(&json!({ "audio": b64(b"x"), "provider": "whisper" })).unwrap();
+        assert_eq!(parsed.provider_override, Some(VoiceProvider::Whisper));
     }
 
     #[test]
@@ -661,6 +718,8 @@ mod tests {
             intent_voice::Error::Auth("401 Unauthorized".into()),
             intent_voice::Error::Api("500: Internal Server Error".into()),
             intent_voice::Error::ModelUnavailable("openai returned 404: model not found".into()),
+            intent_voice::Error::Unsupported("built without local Whisper".into()),
+            intent_voice::Error::Local("Whisper inference failed".into()),
         ] {
             let expected = e.to_string();
             let mapped = map_voice_err(e);
@@ -668,6 +727,45 @@ mod tests {
                 matches!(mapped, Error::Internal(m) if m == expected),
                 "non-NotConfigured errors keep mapping to Internal"
             );
+        }
+    }
+
+    #[test]
+    fn maps_local_whisper_errors() {
+        let mapped = map_voice_err(intent_voice::Error::ModelMissing("not downloaded".into()));
+        assert!(
+            matches!(&mapped, Error::VoiceModelMissing { detail } if detail == "voice model missing: not downloaded"),
+            "{mapped:?}"
+        );
+        let mapped = map_voice_err(intent_voice::Error::InvalidAudio("needs WAV".into()));
+        assert!(
+            matches!(&mapped, Error::InvalidParams(m) if m == "needs WAV"),
+            "{mapped:?}"
+        );
+    }
+
+    #[test]
+    fn whisper_lookups_validate_model_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = intent_voice::whisper::WhisperModels::new(dir.path());
+        assert_eq!(whisper_spec(&models, "base.en").unwrap().id, "base.en");
+        let err = whisper_spec(&models, "medium").unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidParams(m) if m.contains("large-v3-turbo-q5_0")),
+            "{err:?}"
+        );
+        // A stored id outside the catalog and an undownloaded model both
+        // surface as the structured model-missing error.
+        for id in ["medium", "base"] {
+            let Err(err) = whisper_engine(&models, id) else {
+                panic!("{id} must not build an engine");
+            };
+            if intent_voice::whisper::BUILT {
+                assert!(
+                    matches!(&err, Error::VoiceModelMissing { detail } if detail.contains(id)),
+                    "{err:?}"
+                );
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "VoiceEngine + providers for the voice.* surface (speech-to-text over reqwest)"
+description = "VoiceEngine + providers for the voice.* surface (cloud speech-to-text over reqwest, local whisper.cpp)"
 
 [dependencies]
 base64 = { workspace = true }
@@ -17,8 +17,26 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = "0.1"
+sha2 = "0.11"
+
+# Local Whisper builds on macOS (with Metal) and other Unix targets. Windows
+# is excluded: whisper-rs-sys's shipped bindings assume LP64, and generating
+# LLP64 ones needs libclang plus the Windows headers on every builder.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend", "metal"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
+
+[features]
+default = ["local-whisper"]
+# In-process whisper.cpp for the `whisper` provider (Unix targets only).
+# Without it the provider reports `Unsupported` and the daemon does not
+# advertise `localWhisper`.
+local-whisper = ["dep:whisper-rs"]
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true }
 serde_json = { workspace = true }
 

@@ -499,6 +499,9 @@ router unsloth.status
 router unsloth.stop
 router voice.getWorkspaceVocabulary
 router voice.transcribe
+router voice.whisperModels.delete
+router voice.whisperModels.download
+router voice.whisperModels.list
 router workspace.archive
 router workspace.cancelDelete
 router workspace.cleanup

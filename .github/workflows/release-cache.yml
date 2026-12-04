@@ -20,6 +20,7 @@ name: Warm release Rust caches
     - '**/*.h'
     - .github/dist-build-setup.yml
     - scripts/setup-sccache.py
+    - scripts/ensure-cmake.py
     - scripts/download_retry.py
     - scripts/install-dist.sh
     - .github/workflows/release-cache.yml
@@ -221,6 +222,8 @@ jobs:
       if: runner.os == 'Linux'
       shell: bash
       run: ./scripts/build-intent-passkey.sh "${{ join(matrix.targets, ' ') }}"
+    - name: Ensure CMake (whisper.cpp build)
+      run: python3 scripts/ensure-cmake.py
     - name: Install dist (Unix)
       if: runner.os != 'Windows'
       shell: bash

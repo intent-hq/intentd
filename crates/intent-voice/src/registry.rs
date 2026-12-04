@@ -29,16 +29,20 @@ pub enum VoiceProvider {
     OpenAi,
     /// fal.ai hosted transcription.
     Fal,
+    /// Local whisper.cpp inference on the daemon host (no API key). Built by
+    /// [`crate::whisper::WhisperModels::engine`], not by [`VoiceRegistry`].
+    Whisper,
 }
 
 impl VoiceProvider {
-    /// Wire spelling (`elevenlabs` | `openai`).
+    /// Wire spelling (`elevenlabs` | `openai` | `whisper`).
     #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             VoiceProvider::ElevenLabs => "elevenlabs",
             VoiceProvider::OpenAi => "openai",
             VoiceProvider::Fal => "fal",
+            VoiceProvider::Whisper => "whisper",
         }
     }
 
@@ -49,6 +53,7 @@ impl VoiceProvider {
             "elevenlabs" => Some(VoiceProvider::ElevenLabs),
             "openai" => Some(VoiceProvider::OpenAi),
             "fal" => Some(VoiceProvider::Fal),
+            "whisper" => Some(VoiceProvider::Whisper),
             _ => None,
         }
     }
@@ -89,11 +94,19 @@ impl VoiceRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NotConfigured`] when no API key is available; propagates engine-construction failures.
+    /// Returns [`Error::NotConfigured`] when no API key is available, and
+    /// [`Error::Config`] for [`VoiceProvider::Whisper`] (a local engine needs
+    /// the model store, see [`crate::whisper::WhisperModels::engine`]);
+    /// propagates engine-construction failures.
     pub async fn from_settings(
         settings: &VoiceSettings,
         secrets: &SharedSecretStore,
     ) -> Result<Arc<dyn VoiceEngine>> {
+        if settings.provider == VoiceProvider::Whisper {
+            return Err(Error::Config(
+                "voice: the local Whisper engine is built from the model store".to_string(),
+            ));
+        }
         let key = resolve_key(settings, secrets).await?;
         let base_url = settings.api_base_url.as_deref();
         Ok(match settings.provider {
@@ -108,6 +121,7 @@ impl VoiceRegistry {
                 base_url,
                 settings.openai_model.as_deref(),
             )?),
+            VoiceProvider::Whisper => unreachable!("handled above"),
         })
     }
 }
@@ -125,8 +139,8 @@ async fn resolve_key(settings: &VoiceSettings, secrets: &SharedSecretStore) -> R
             Error::NotConfigured(format!(
                 "voice: no API key found for {} (set {} or {})",
                 settings.provider.as_str(),
-                token::secret_account(settings.provider),
-                token::env_var(settings.provider),
+                token::secret_account(settings.provider).unwrap_or_default(),
+                token::env_var(settings.provider).unwrap_or_default(),
             ))
         })
 }
@@ -148,7 +162,12 @@ mod tests {
             Some(VoiceProvider::ElevenLabs)
         );
         assert_eq!(VoiceProvider::parse("openai"), Some(VoiceProvider::OpenAi));
-        assert_eq!(VoiceProvider::parse("whisper"), None);
+        assert_eq!(
+            VoiceProvider::parse("whisper"),
+            Some(VoiceProvider::Whisper)
+        );
+        assert_eq!(VoiceProvider::Whisper.as_str(), "whisper");
+        assert_eq!(VoiceProvider::parse("local"), None);
         assert_eq!(VoiceProvider::default(), VoiceProvider::ElevenLabs);
     }
 
@@ -175,5 +194,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(engine.provider_name(), "openai");
+    }
+
+    #[tokio::test]
+    async fn registry_refuses_whisper() {
+        let settings = VoiceSettings {
+            provider: VoiceProvider::Whisper,
+            ..VoiceSettings::default()
+        };
+        let Err(err) = VoiceRegistry::from_settings(&settings, &test_secrets()).await else {
+            panic!("whisper must not build through the key registry");
+        };
+        assert!(matches!(err, Error::Config(_)), "{err}");
     }
 }

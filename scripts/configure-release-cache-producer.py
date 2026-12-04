@@ -102,7 +102,7 @@ def generate():
                 'Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/config*',
                 'dist-workspace.toml', '**/build.rs', '**/*.c', '**/*.cc', '**/*.cpp', '**/*.h',
                 '.github/dist-build-setup.yml',
-                'scripts/setup-sccache.py', 'scripts/download_retry.py', 'scripts/install-dist.sh',
+                'scripts/setup-sccache.py', 'scripts/ensure-cmake.py', 'scripts/download_retry.py', 'scripts/install-dist.sh',
                 '.github/workflows/release-cache.yml',
                 '.github/workflows/release-sitter.yml', 'scripts/*release*cache*.py', 'scripts/optional-intel-release.py',
             ]},

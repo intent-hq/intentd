@@ -499,6 +499,9 @@ unsloth.status refuse
 unsloth.stop refuse
 voice.getWorkspaceVocabulary refuse
 voice.transcribe refuse
+voice.whisperModels.delete refuse
+voice.whisperModels.download refuse
+voice.whisperModels.list refuse
 workspace.archive refuse
 workspace.cancelDelete refuse
 workspace.cleanup refuse

@@ -315,6 +315,9 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      # whisper.cpp (intent-voice local-whisper) builds with CMake; some runners lack it.
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # LOCAL CUSTOMIZATION: retry the planned installer command on Unix, so
       # one GitHub 5xx on its download does not fail the leg
       # (intent-hq/intent#8613). Windows keeps cargo-dist's step unchanged:

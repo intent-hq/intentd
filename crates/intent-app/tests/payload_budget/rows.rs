@@ -2055,6 +2055,11 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", w.clone(), Items("/terms", 40))],
         ),
         fixed(
+            "voice.whisperModels.list",
+            "The fixed six-model local Whisper catalog with download state.",
+            vec![v("default", json!({}), Items("/models", 6))],
+        ),
+        fixed(
             "workspace.detectProjectType",
             "One project type.",
             vec![v("default", w.clone(), Fixed(""))],

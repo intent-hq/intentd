@@ -159,6 +159,13 @@ pub trait WorkspaceApi: Send + Sync {
         false
     }
 
+    /// Whether hello advertises `localWhisper: 1`: this build carries the
+    /// in-process Whisper engine and the daemon is not an orchestrator
+    /// (tenants never run inference on the shared host). `false` by default.
+    fn local_whisper_capability(&self) -> bool {
+        false
+    }
+
     fn desktop_agent_call(
         &self,
         _workspace: WorkspaceId,
@@ -7319,6 +7326,48 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async {
             Err(Error::Internal(
                 "WorkspaceApi::voice_get_workspace_vocabulary not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.list` — the local Whisper catalog with each
+    /// model's download state, plus the selected `voice.whisper.model`:
+    /// `{ models: [{ id, sizeBytes, englishOnly, state, downloadedBytes,
+    /// error }], selected }`. Unsupported builds → `Internal` (-32603).
+    fn voice_whisper_models_list(&self) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.download { model }` — start a background,
+    /// SHA-256-verified download (idempotent) → `{ state }`. An unknown
+    /// model → `InvalidParams` (-32602).
+    fn voice_whisper_models_download(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = model;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_download not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `voice.whisperModels.delete { model }` — cancel a running download
+    /// and remove the model file → `{ deleted }`. An unknown model →
+    /// `InvalidParams` (-32602).
+    fn voice_whisper_models_delete(
+        &self,
+        model: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = model;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::voice_whisper_models_delete not implemented".to_string(),
             ))
         })
     }

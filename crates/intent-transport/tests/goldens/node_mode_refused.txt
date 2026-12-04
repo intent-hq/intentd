@@ -479,6 +479,9 @@ unsloth.status
 unsloth.stop
 voice.getWorkspaceVocabulary
 voice.transcribe
+voice.whisperModels.delete
+voice.whisperModels.download
+voice.whisperModels.list
 workspace.archive
 workspace.cancelDelete
 workspace.cleanup

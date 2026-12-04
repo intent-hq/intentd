@@ -426,6 +426,23 @@ A failed local server start or restart reports `error` with `lastError`. Fix its
 
 Plugins follow the [Agent Plugins](https://agent-plugins.org/specification) format: a folder with `plugin.json`, optional `skills/` and an optional `mcp.json`. Install one once in **Connections → Plugins** (`/settings?tab=connections#plugins`) from a folder path or a git URL, and every agent gets it on any provider. Its skills appear as `<plugin>:<skill>`. Its MCP servers appear in **Connections → MCP servers** as `<plugin>-<server>`, labelled with the plugin; they work like the user's own servers (status, sign-in, switches, `ws.app.mcp` reads) but can only be changed by updating or removing the plugin. Changes reach new agents only. The row shows warnings for parts that were skipped, and **Update** fetches the source again. The Assistant cannot install plugins for the user yet: send the user to that page.
 
+## Local Whisper dictation
+
+<!-- Sources: packages/intentd/crates/intent-voice/src/whisper/{models,store,engine}.rs; packages/intentd/crates/intent-services/src/voice_ops.rs; packages/cloudlands-fe/src/lib/components/settings/VoiceSettings.svelte; packages/cloudlands-fe/src/features/voice/voice-settings-service.ts. -->
+
+**Settings → Inputs → Voice Dictation** (`/settings?tab=input#voice`) offers
+**Local Whisper** next to the ElevenLabs, OpenAI, and fal.ai providers. It transcribes on the
+computer running Intent's background service, with no API key, and the audio never
+leaves that computer. Pick a model and select **Download** first: **Base** (148 MB)
+is the default; **Tiny** is fastest, **Small** and **Large v3 Turbo** (574 MB) are
+more accurate but slower, and models marked English only ignore the language
+setting. Progress shows while the model downloads; **Delete** removes it. Dictation
+with Local Whisper fails with a prompt to download the model until the selected one
+is ready. The first dictation after a restart takes a moment longer while the model
+loads. Local Whisper is available when Intent's background service runs on macOS or
+Linux; it is not offered on Windows, on an orchestrator, or with an older
+background service. Older versions may differ.
+
 ## Suggest as you type
 
 Open **Settings → Inputs → Autocomplete** (`/settings?tab=input#autocomplete`) and

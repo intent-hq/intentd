@@ -1091,11 +1091,14 @@ async fn process_captured_frame(
                 })
                 .await;
                 bound = outcome.bound;
-                client::with_runtime_capabilities(
-                    outcome.frame,
-                    api.daemon_mode(),
-                    control.and_then(|c| c.startup_status()).is_some(),
-                    api.remote_machines_capability(),
+                client::with_local_whisper(
+                    client::with_runtime_capabilities(
+                        outcome.frame,
+                        api.daemon_mode(),
+                        control.and_then(|c| c.startup_status()).is_some(),
+                        api.remote_machines_capability(),
+                    ),
+                    api.local_whisper_capability(),
                 )
             })
             .await;

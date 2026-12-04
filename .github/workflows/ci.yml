@@ -575,6 +575,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # openssl-sys needs the OpenSSL headers. GitHub-hosted and intent-cache images
       # ship libssl-dev, so this is normally a no-op; the install path needs
       # passwordless sudo, which intent-cache slots do not have.
@@ -919,6 +921,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Install libssl-dev if missing
         run: |
           if ! pkg-config --exists openssl; then
@@ -986,6 +990,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`) and the
       # target's C compiler. Retries cover concurrent apt runs (see `check`).
       - name: Install MinGW-w64 and libssl-dev if missing
@@ -1053,6 +1059,9 @@ jobs:
       CC_aarch64_apple_darwin: ${{ github.workspace }}/scripts/macos-lint-cc.sh
       CXX_aarch64_apple_darwin: ${{ github.workspace }}/scripts/macos-lint-cc.sh
       AR_aarch64_apple_darwin: ar
+      # Lint never links: skip whisper.cpp's C++ build, which needs the
+      # macOS SDK. Only whisper-rs-sys and whisper-rs read DOCS_RS.
+      DOCS_RS: 1
     steps:
       - uses: actions/setup-python@v6
         with:
@@ -1065,6 +1074,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # The host build scripts need OpenSSL headers (as in `check`); the
       # stub compiler needs the host cc, and openssl-src's build perl and make.
       - name: Install libssl-dev if missing
@@ -1299,6 +1310,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Resolve pinned Rust channel
         if: needs.release-fast-path.outputs.fast_path != 'true'
         id: toolchain
@@ -1566,6 +1579,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # Persistent target dir outside the work dir on the single-slot
       # self-hosted runner (see the `check` job's comment). Under Git Bash
       # $HOME is an MSYS-style path cargo (spawned from the default pwsh
@@ -1682,6 +1697,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # See the `check` job's comment on the OpenSSL headers.
       - name: Install libssl-dev if missing
         run: |
@@ -1844,6 +1861,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # See the `check` job's comment on the OpenSSL headers.
       - name: Install libssl-dev if missing
         run: |
@@ -1947,8 +1966,10 @@ jobs:
     if: ${{ !cancelled() && needs.route.result == 'success' && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && needs.release-fast-path.outputs.fast_path != 'true')) }}
     runs-on: ${{ fromJSON(needs.route.outputs.slots || '{}')['coverage-changed'] || fromJSON('["warp-ubuntu-2404-x64-16x"]') }}
     # A multi-crate selection compiles and runs each scope sequentially.
-    # Shared-runner coverage can exceed 30 minutes while still making progress.
-    timeout-minutes: 60
+    # Shared-runner coverage can exceed 30 minutes while still making progress;
+    # a Cargo.lock or manifest change selects the full suite (~55 minutes).
+    # Test phases (75 + 8) plus 2 minutes, per scripts/test-ci-test-policy.py.
+    timeout-minutes: 85
     env:
       # WarpBuild runners preset NODE_OPTIONS (GitHub-hosted runners do not), and
       # the ACP callback fixture refuses any NODE_OPTIONS injection; clear it so
@@ -1995,6 +2016,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # PRs check out GitHub's synthetic merge commit: its second parent is
       # the PR head and its first parent the base tip it merged against —
       # never pull_request.base.sha, which is not guaranteed to be that
@@ -2143,7 +2166,9 @@ jobs:
         id: home-intent
         run: python3 -I -B scripts/home-intent-guard.py snapshot "$RUNNER_TEMP/home-intent-changed.json"
       - name: Run changed tests under llvm-cov
-        timeout-minutes: 50
+        # The full suite (selected by a lockfile or manifest change) needs
+        # ~55 minutes instrumented; 50 timed it out (intentd#4046).
+        timeout-minutes: 75
         if: steps.select.outputs.has_selection == 'true'
         # Armed bound-caller seam — see coverage-e2e's run step. The
         # script also enforces the same policy at its test launch boundary.
@@ -2593,6 +2618,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       # Job-private, unmanaged install: keeps cargo-dist out of a home
       # directory that a persistent runner may share between jobs. Cached by
       # the dist config; install-cargo-dist.sh checks the version and builds
@@ -2873,6 +2900,8 @@ jobs:
           INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}
           INTENT_SCCACHE_MODE: ${{ vars.INTENT_SCCACHE_MODE }}
         run: python3 scripts/setup-sccache.py
+      - name: Ensure CMake (whisper.cpp build)
+        run: python3 scripts/ensure-cmake.py
       - name: Resolve pinned Rust channel
         id: toolchain
         shell: bash

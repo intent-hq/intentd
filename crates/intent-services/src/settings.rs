@@ -2272,9 +2272,9 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
         enumerated(
             "voice.provider",
             "Voice provider",
-            "Active speech-to-text provider for voice.transcribe",
+            "Active speech-to-text provider for voice.transcribe (whisper runs locally, no API key)",
             "voice",
-            &["elevenlabs", "openai", "fal"],
+            &["elevenlabs", "openai", "fal", "whisper"],
             "elevenlabs",
         ),
         string(
@@ -2317,6 +2317,14 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "voice",
             intent_voice::providers::fal::MODELS,
             intent_voice::providers::fal::SCRIBE_V2,
+        ),
+        enumerated(
+            crate::voice_ops::WHISPER_MODEL_SETTING_PATH,
+            "Whisper model",
+            "Local model used by the whisper provider; download it with voice.whisperModels.download",
+            "voice",
+            intent_voice::whisper::MODEL_IDS,
+            intent_voice::whisper::DEFAULT_MODEL,
         ),
         number(
             "voice.workspaceVocabulary.maxTerms",
@@ -4890,6 +4898,7 @@ mod tests {
             "voice.language",
             "voice.openai.model",
             "voice.fal.model",
+            "voice.whisper.model",
             "voice.workspaceVocabulary.maxTerms",
             "voice.vocabulary",
             "context.enabled",
