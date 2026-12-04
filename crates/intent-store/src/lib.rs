@@ -1602,6 +1602,10 @@ async fn pending_migrations(pool: &sqlx::SqlitePool) -> usize {
         .count()
 }
 
+#[cfg_attr(
+    not(all(unix, debug_assertions)),
+    expect(clippy::unused_async, reason = "only the debug unix test gate awaits")
+)]
 async fn enter_preparing_step(
     startup: Option<&intent_core::startup::StartupStatus>,
     step: intent_core::startup::PreparingStep,
