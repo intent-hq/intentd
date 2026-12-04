@@ -1923,7 +1923,7 @@ in the HUD and Dock.
 
 ## Archive, auto-archive and disk cleanup
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{home-workspace-menu.ts,HomeWorkspaceControls.svelte}; src/lib/components/modals/RetireWorkspaceConfirmDialog.svelte; src/lib/components/settings/GitWorkspaceSettings.svelte; src/features/settings/{StorageSettings.svelte,StorageDiskChart.svelte}; messages/en.json. Daemon: workspace.archive, workspace.retire, workspace.update `autoArchiveDisabled`, storage.status, storage.scan, storage.delete, storage.runCleanup, packages/intentd/crates/intent-services/src/{archive_script,auto_archive,retire,auto_retire,local_work,storage_guard}.rs. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/{home-workspace-menu.ts,HomeWorkspaceControls.svelte}; src/lib/components/modals/RetireWorkspaceConfirmDialog.svelte; src/lib/components/settings/GitWorkspaceSettings.svelte; messages/en.json. Daemon: workspace.archive, workspace.retire, workspace.update `autoArchiveDisabled`, storage.status, storage.scan, storage.delete, storage.runCleanup, packages/intentd/crates/intent-services/src/{archive_script,auto_archive,retire,auto_retire,local_work,storage_guard}.rs. -->
 
 In **Home → Workspaces**, right-click a workspace and choose **Archive Workspace**.
 A workspace's top tab, its card, and the workspace sidebar's **⋯** menu list the same
@@ -1990,19 +1990,19 @@ hour, and skips workspaces with uncommitted changes or with unpushed commits in 
 nested repository (such as a submodule), unless Intent saw those commits merged in a
 pull request; CoW and Direct workspaces get the stricter check above.
 
-For broader temporary-work cleanup and disk pressure monitoring, open **Settings →
-Storage** (`/settings?tab=storage#storage`; older versions may differ). It shows
-current temporary disk usage, a dual-axis chart of available disk space (left axis)
-and consumption rate (right axis), and a prioritized list of safe-to-delete
-Intent-managed directories (stale OS temp files, orphaned staging folders, logs,
-per-repo caches, untracked build artifacts in idle or archived workspaces, and clean
-archived workspaces) that you can delete manually. Workspaces in active use, actual
-source repositories, git-tracked build directories, and workspaces with uncommitted
-or unpushed work are never included. **Proactive disk cleanup** (`storage.autoCleanupEnabled`)
-is off by default; when turned on, Intent deletes prioritized items automatically if
-available space falls below the threshold (default 10 GiB) or the consumption rate
-predicts running out within the configured horizon (default 4 hours), stopping once
-target free space (default 20 GiB) is reached.
+For broader temporary-work cleanup and disk pressure monitoring, apps with the
+**Settings → Storage** tab show current temporary disk usage, a dual-axis chart of
+available disk space (left axis) and consumption rate (right axis), and a prioritized
+list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
+staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
+workspaces, and clean archived workspaces) that you can delete manually; older
+versions without that tab still apply configured `storage.*` settings in `config.toml`.
+Workspaces in active use, actual source repositories, git-tracked build directories,
+and workspaces with uncommitted or unpushed work are never included. **Proactive disk
+cleanup** (`storage.autoCleanupEnabled`) is off by default; when turned on, Intent
+deletes prioritized items automatically if available space falls below the threshold
+(default 10 GiB) or the consumption rate predicts running out within the configured
+horizon (default 4 hours), stopping once target free space (default 20 GiB) is reached.
 
 A purged workspace still shows as archived and its history stays readable.
 Unarchiving it, or sending a message, recreates it from a fresh checkout of the
