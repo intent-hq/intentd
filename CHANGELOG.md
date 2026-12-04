@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.351] - 2026-12-04
+
+### 🚀 Features
+
+- Support fal.ai dictation ([#4065](https://github.com/intent-hq/intentd/pull/4065))
+- *(startup)* Name the slow preparing steps in startup status ([#4075](https://github.com/intent-hq/intentd/pull/4075))
+
+### 🐛 Bug Fixes
+
+- *(skills)* List global skills in the Assistant's prompt ([#4067](https://github.com/intent-hq/intentd/pull/4067))
+- *(sitter)* Respawn intentd after any exit the sitter did not request ([#4072](https://github.com/intent-hq/intentd/pull/4072))
+
+
 ## [0.11.350] - 2026-12-04
 
 ### 🚀 Features
