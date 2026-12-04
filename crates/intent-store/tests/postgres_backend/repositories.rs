@@ -666,6 +666,78 @@ fn count(stats: &[intent_core::transfer::TransferTableStat], table: &str) -> i64
         .row_count
 }
 
+parity_test!(
+    /// An archive cannot vouch that this daemon composed a message: import
+    /// drops every daemon-only field the history rule drops
+    /// (`intent_core::daemon_only_metadata`) from stored messages and queued
+    /// sends.
+    transfer_import_drops_unvouched_daemon_only_metadata,
+    |store, tenant| {
+        use intent_core::daemon_only_metadata::{testing, MetadataSource};
+        workspace(&store, "ws-fm", tenant).await;
+        session(&store, "ws-fm", "ag-fm", tenant).await;
+        let agent = AgentId("ag-fm".into());
+        let forged = testing::forged("lineage_message");
+        let message = store
+            .append_agent_message_with_metadata(
+                &agent,
+                "user",
+                &serde_json::json!("hi"),
+                Some(&forged),
+                T0,
+            )
+            .await
+            .unwrap();
+        store.load_all_agent_queues().await.unwrap();
+        let queued = intent_store::AgentQueueRow {
+            id: "q-fm".into(),
+            agent_id: agent.clone(),
+            position: 0,
+            payload: serde_json::json!({ "content": "hi", "messageMetadata": forged }),
+            created_at: T0.into(),
+            turn_id: "turn-fm".into(),
+        };
+        store
+            .sync_agent_queue(&agent, &[queued], &[])
+            .await
+            .unwrap();
+
+        let rows = store.transfer_export_rows(&wid("ws-fm")).await.unwrap();
+        let imported = renamed(
+            &rows,
+            &[
+                ("ws-fm", "ws-fm2"),
+                ("ag-fm", "ag-fm2"),
+                (message.id.as_str(), "m-fm2"),
+                ("q-fm", "q-fm2"),
+            ],
+        );
+        store.transfer_import_rows(&imported).await.unwrap();
+
+        let copy = AgentId("ag-fm2".into());
+        let messages = store
+            .get_agent_session_with_transcript(&copy)
+            .await
+            .unwrap()
+            .messages;
+        let metadata = messages[0].metadata.clone().expect("message metadata");
+        let queue = store.load_all_agent_queues().await.unwrap();
+        let payload = &queue
+            .iter()
+            .find(|row| row.agent_id == copy)
+            .expect("imported queue row")
+            .payload;
+        for (at, metadata) in [
+            ("message", &metadata),
+            ("queue", &payload["messageMetadata"]),
+        ] {
+            let survivors = testing::survivors(metadata, MetadataSource::History);
+            assert!(survivors.is_empty(), "{at}: {survivors:?} in {metadata}");
+            assert_eq!(metadata["keep"], 1, "{at}: {metadata}");
+        }
+    }
+);
+
 parity_test!(transfer_rows_export_and_import, |store, tenant| {
     workspace(&store, "ws-tr", tenant).await;
     session(&store, "ws-tr", "ag-tr", tenant).await;

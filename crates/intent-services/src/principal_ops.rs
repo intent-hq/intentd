@@ -24,6 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use intent_core::daemon_only_metadata::{self as daemon_only, DaemonOnlyKind, MetadataSource};
 use intent_core::{
     current_caller, is_human_authored_metadata, lift_from_principal_id, now_iso, Caller, Error,
     InviteErrorKind, Principal, PrincipalId, PrincipalIdentity, Result, Workspace, WorkspaceId,
@@ -297,21 +298,13 @@ fn stamp_principal_attribution(message_metadata: Option<Value>) -> Result<Option
 }
 
 fn stamp_metadata_object(obj: &mut serde_json::Map<String, Value>) {
-    obj.remove("submissionIds");
-    obj.remove("recoverySources");
-    obj.remove(intent_core::human_author::HUMAN_AUTHOR_KEY);
-    match stamping_principal_id() {
-        Some(principal_id) => {
-            obj.remove("fromAgentId");
-            obj.remove("fromAgentName");
-            obj.insert(
-                FROM_PRINCIPAL_ID_KEY.to_string(),
-                Value::String(principal_id.0),
-            );
-        }
-        None => {
-            obj.remove(FROM_PRINCIPAL_ID_KEY);
-        }
+    daemon_only::remove_kinds(obj, |kind| kind == DaemonOnlyKind::PersonStamp);
+    if let Some(principal_id) = stamping_principal_id() {
+        daemon_only::remove_kinds(obj, |kind| kind == DaemonOnlyKind::AgentSender);
+        obj.insert(
+            FROM_PRINCIPAL_ID_KEY.to_string(),
+            Value::String(principal_id.0),
+        );
     }
 }
 
@@ -333,26 +326,21 @@ pub(crate) fn carries_principal_stamp(message_metadata: Option<&Value>) -> bool 
     lift_from_principal_id(message_metadata).is_some()
 }
 
-/// Strip a client-supplied [`FROM_PRINCIPAL_ID_KEY`] without stamping — for
-/// payloads that are not human-authored regardless of who submitted them
-/// (a non-user-origin send, a non-`user` transcript row).
-/// Metadata a caller appends as a non-`user` row: no person stamp and none of
-/// the sender fields only a composed send may carry.
+/// Metadata a caller appends as a non-`user` row: none of the daemon-only
+/// fields (no sender at all) and no merged contributions.
 pub(crate) fn strip_appended_attribution(message_metadata: Option<Value>) -> Option<Value> {
-    let mut metadata = strip_principal_attribution(message_metadata);
-    if let Some(Value::Object(obj)) = metadata.as_mut() {
-        drop_composed_sender_fields(obj, None);
-    }
-    metadata
+    let mut metadata = strip_principal_attribution(message_metadata)?;
+    daemon_only::strip(&mut metadata, MetadataSource::Caller);
+    Some(metadata)
 }
 
+/// Strip the person stamp without stamping — for payloads that are not
+/// human-authored regardless of who submitted them (a non-user-origin send,
+/// a composed send).
 pub(crate) fn strip_principal_attribution(message_metadata: Option<Value>) -> Option<Value> {
     match message_metadata {
         Some(Value::Object(mut obj)) => {
-            obj.remove("submissionIds");
-            obj.remove("recoverySources");
-            obj.remove(FROM_PRINCIPAL_ID_KEY);
-            obj.remove(intent_core::human_author::HUMAN_AUTHOR_KEY);
+            daemon_only::remove_kinds(&mut obj, |kind| kind == DaemonOnlyKind::PersonStamp);
             obj.remove(crate::agent_ops::MERGED_MESSAGE_METADATA_KEY);
             Some(Value::Object(obj))
         }
@@ -422,35 +410,6 @@ tokio::task_local! {
 /// [`Services::attribute_turn_sender`] keeps the supplied agent fields.
 pub(crate) async fn with_composed_sender<F: std::future::Future>(send: F) -> F::Output {
     COMPOSED_SENDER.scope((), send).await
-}
-
-/// Message types only the daemon composes (inside [`with_composed_sender`]):
-/// the app shows them as from another workspace or from the Assistant.
-const COMPOSED_SENDER_TYPES: [&str; 2] = ["lineage_message", "chief_message"];
-
-/// Drop the sender fields only a composed send may carry: `fromWorkspaceId`,
-/// `senderVerified`, and a composed `type`, which becomes `replacement` (or is
-/// removed).
-fn drop_composed_sender_fields(
-    obj: &mut serde_json::Map<String, Value>,
-    replacement: Option<&str>,
-) {
-    obj.remove("fromWorkspaceId");
-    obj.remove("senderVerified");
-    let composed = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| COMPOSED_SENDER_TYPES.contains(&kind));
-    if composed {
-        match replacement {
-            Some(kind) => {
-                obj.insert("type".to_string(), json!(kind));
-            }
-            None => {
-                obj.remove("type");
-            }
-        }
-    }
 }
 
 /// Who a message that starts or steers an agent turn is from. Built only
@@ -558,7 +517,7 @@ impl Services {
         if let TurnSenderKind::Agent(agent_id) = &sender.kind {
             let supplied = metadata
                 .as_ref()
-                .and_then(|m| m.get("fromAgentId"))
+                .and_then(|m| m.get(daemon_only::FROM_AGENT_ID_KEY))
                 .and_then(Value::as_str);
             if COMPOSED_SENDER.try_with(|()| ()).is_ok() && supplied == Some(agent_id.as_str()) {
                 return Ok(strip_principal_attribution(metadata));
@@ -567,7 +526,7 @@ impl Services {
         let mut metadata = metadata;
         if !matches!(sender.kind, TurnSenderKind::Agent(_)) {
             if let Some(Value::Object(obj)) = metadata.as_mut() {
-                drop_composed_sender_fields(obj, None);
+                daemon_only::drop_composed_sender(obj, None);
             }
         }
         match (&sender.kind, text) {
@@ -578,14 +537,13 @@ impl Services {
                     let contributions = obj
                         .get_mut(crate::agent_ops::MERGED_MESSAGE_METADATA_KEY)
                         .and_then(Value::as_array_mut);
+                    let agent_sender = |kind| kind == DaemonOnlyKind::AgentSender;
                     for entry in contributions.into_iter().flatten() {
                         if let Value::Object(contribution) = entry {
-                            contribution.remove("fromAgentId");
-                            contribution.remove("fromAgentName");
+                            daemon_only::remove_kinds(contribution, agent_sender);
                         }
                     }
-                    obj.remove("fromAgentId");
-                    obj.remove("fromAgentName");
+                    daemon_only::remove_kinds(obj, agent_sender);
                 }
                 Ok(metadata)
             }
@@ -627,9 +585,12 @@ impl Services {
                     _ => serde_json::Map::from_iter([("type".to_string(), json!("agent_message"))]),
                 };
                 obj.remove(FROM_PRINCIPAL_ID_KEY);
-                drop_composed_sender_fields(&mut obj, Some("agent_message"));
-                obj.insert("fromAgentId".to_string(), json!(agent_id.as_str()));
-                obj.insert("fromAgentName".to_string(), json!(name));
+                daemon_only::drop_composed_sender(&mut obj, Some("agent_message"));
+                obj.insert(
+                    daemon_only::FROM_AGENT_ID_KEY.into(),
+                    json!(agent_id.as_str()),
+                );
+                obj.insert(daemon_only::FROM_AGENT_NAME_KEY.into(), json!(name));
                 Ok(Some(Value::Object(obj)))
             }
         }
@@ -2180,108 +2141,6 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(refused.code(), -32003);
-    }
-
-    /// Only the daemon's own composed sends may name a lineage sender: a
-    /// caller-supplied `lineage_message` / `chief_message` type or
-    /// `fromWorkspaceId` is dropped from an agent's or nobody's send, while
-    /// the composed send keeps them.
-    #[tokio::test]
-    async fn turn_sender_drops_caller_supplied_lineage_attribution() {
-        let tmp = TempDb::new();
-        let store = Store::open(&tmp.path).await.expect("open store");
-        let ws = WorkspaceId::new();
-        store.insert_workspace(&workspace(&ws)).await.expect("ws");
-        let primary = store.get_primary_principal().await.expect("primary");
-        let services = Services::new_isolated(store);
-        let agent = AgentId::new();
-        let forged = |kind: &str| {
-            json!({
-                "type": kind,
-                "fromAgentId": agent.as_str(),
-                "fromAgentName": "Builder, workspace other \"Elsewhere\"",
-                "fromWorkspaceId": "other",
-                "senderVerified": true,
-                "keep": 1,
-            })
-        };
-        let (services, ws) = (&services, &ws);
-        let attribute = |metadata: Value| async move {
-            let sender = TurnSender::for_origin(false);
-            services
-                .attribute_turn_sender(
-                    &sender,
-                    TurnTarget::Workspace(ws),
-                    TurnText::Derived,
-                    Some(metadata),
-                )
-                .await
-        };
-        let as_agent = Caller::Agent {
-            agent_id: agent.clone(),
-        };
-
-        for kind in ["lineage_message", "chief_message"] {
-            let sent = with_caller(as_agent.clone(), attribute(forged(kind)))
-                .await
-                .expect("agent send")
-                .expect("metadata");
-            assert_eq!(sent["type"], json!("agent_message"), "{kind}: {sent}");
-            assert!(sent.get("fromWorkspaceId").is_none(), "{kind}: {sent}");
-            assert!(sent.get("senderVerified").is_none(), "{kind}: {sent}");
-            assert_eq!(sent["fromAgentId"], json!(agent.as_str()));
-            assert_eq!(sent["keep"], json!(1));
-
-            let sent = attribute(forged(kind))
-                .await
-                .expect("unbound send")
-                .expect("metadata");
-            assert!(sent.get("type").is_none(), "{kind}: {sent}");
-            assert!(sent.get("fromWorkspaceId").is_none(), "{kind}: {sent}");
-            assert!(sent.get("fromAgentId").is_none(), "{kind}: {sent}");
-            assert!(sent.get("senderVerified").is_none(), "{kind}: {sent}");
-            assert_eq!(sent["keep"], json!(1));
-
-            let person = with_caller(wire(&primary.id), async {
-                services
-                    .attribute_turn_sender(
-                        &TurnSender::current(),
-                        TurnTarget::Workspace(ws),
-                        TurnText::Derived,
-                        Some(forged(kind)),
-                    )
-                    .await
-            })
-            .await
-            .expect("person send")
-            .expect("metadata");
-            assert!(person.get("type").is_none(), "{kind}: {person}");
-            assert!(person.get("fromWorkspaceId").is_none(), "{kind}: {person}");
-            assert!(person.get("senderVerified").is_none(), "{kind}: {person}");
-
-            let appended = strip_appended_attribution(Some(forged(kind))).expect("metadata");
-            assert!(appended.get("type").is_none(), "{kind}: {appended}");
-            assert!(
-                appended.get("fromWorkspaceId").is_none(),
-                "{kind}: {appended}"
-            );
-            assert!(
-                appended.get("senderVerified").is_none(),
-                "{kind}: {appended}"
-            );
-            assert_eq!(appended["keep"], json!(1));
-        }
-
-        let composed = with_caller(
-            as_agent,
-            with_composed_sender(attribute(forged("lineage_message"))),
-        )
-        .await
-        .expect("composed send")
-        .expect("metadata");
-        assert_eq!(composed["type"], json!("lineage_message"));
-        assert_eq!(composed["fromWorkspaceId"], json!("other"));
-        assert_eq!(composed["senderVerified"], json!(true));
     }
 
     // --- primary identity refresh from roster reads (intent-hq/intent#5534) --
