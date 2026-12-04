@@ -164,6 +164,7 @@ mod pending_delete_sweep;
 pub mod replica;
 pub mod self_fence;
 pub mod settings_store_follower;
+mod storage_guard;
 pub mod tx_events;
 mod workspace_mutations;
 
@@ -1600,6 +1601,7 @@ pub struct Services {
     /// blocking pool, so serving the method never blocks a call (first
     /// compute omits and backfills). Shared across clones.
     disk_usage: ProcessLocal<Arc<disk_usage::DiskUsageCache>>,
+    storage_guard: ProcessLocal<Arc<storage_guard::StorageGuard>>,
     /// Cached agent.list message projections per workspace. Invalidated on
     /// message append / session create+delete so focus-time list bursts hit
     /// memory instead of re-running the `SQLite` JSON window.
@@ -2531,6 +2533,10 @@ impl Services {
             disk_usage: ProcessLocal::new(
                 "disk_usage",
                 Arc::new(disk_usage::DiskUsageCache::new()),
+            ),
+            storage_guard: ProcessLocal::new(
+                "storage_guard",
+                Arc::new(storage_guard::StorageGuard::new()),
             ),
             agent_list_cache: ProcessLocal::new(
                 "agent_list_cache",
@@ -21390,6 +21396,44 @@ impl WorkspaceApi for Services {
                 None => pool.stop_all().await,
             };
             Ok(serde_json::json!({ "stopped": stopped }))
+        })
+    }
+
+    fn storage_status(&self, range_hours: Option<u32>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_status_op(range_hours).await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.status: {e}")))
+        })
+    }
+
+    fn storage_scan(&self, force: bool) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_scan_op(force)?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.scan: {e}")))
+        })
+    }
+
+    fn storage_delete(&self, item_ids: Vec<String>) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self.storage_delete_op(item_ids).await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.delete: {e}")))
+        })
+    }
+
+    fn storage_run_cleanup(
+        &self,
+        dry_run: bool,
+        include_archived_workspaces: Option<bool>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let res = self
+                .storage_run_cleanup_op(dry_run, include_archived_workspaces)
+                .await?;
+            serde_json::to_value(res)
+                .map_err(|e| Error::Internal(format!("serialize storage.runCleanup: {e}")))
         })
     }
 

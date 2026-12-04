@@ -906,12 +906,46 @@ impl Default for ContextSettings {
     }
 }
 
-/// `[storage]` — storage locations (`storage.*`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// `[storage]` — storage locations and proactive disk cleanup (`storage.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct StorageSettings {
     /// `storage.dataDir` — daemon data directory.
     pub data_dir: Option<String>,
+    /// `storage.autoCleanupEnabled` — enable proactive disk cleanup when space
+    /// is low or predicted to run out (off by default).
+    pub auto_cleanup_enabled: bool,
+    /// `storage.lowSpaceThresholdGb` — available GiB below which proactive
+    /// cleanup triggers.
+    pub low_space_threshold_gb: u32,
+    /// `storage.targetFreeSpaceGb` — target available GiB to reach when
+    /// proactive cleanup runs.
+    pub target_free_space_gb: u32,
+    /// `storage.predictHorizonHours` — trigger proactive cleanup when the
+    /// current consumption rate predicts running out within this many hours.
+    pub predict_horizon_hours: u32,
+    /// `storage.idleArtifactAgeHours` — minimum idle hours before untracked
+    /// build artifacts inside non-archived workspaces become eligible.
+    pub idle_artifact_age_hours: u32,
+    /// `storage.autoCleanupIncludeArchivedWorkspaces` — allow proactive
+    /// cleanup to also retire clean archived workspaces (Tier 5) when Tiers
+    /// 1-4 are not enough.
+    pub auto_cleanup_include_archived_workspaces: bool,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            auto_cleanup_enabled: crate::storage::DEFAULT_STORAGE_AUTO_CLEANUP_ENABLED,
+            low_space_threshold_gb: crate::storage::DEFAULT_STORAGE_LOW_SPACE_THRESHOLD_GB,
+            target_free_space_gb: crate::storage::DEFAULT_STORAGE_TARGET_FREE_SPACE_GB,
+            predict_horizon_hours: crate::storage::DEFAULT_STORAGE_PREDICT_HORIZON_HOURS,
+            idle_artifact_age_hours: crate::storage::DEFAULT_STORAGE_IDLE_ARTIFACT_AGE_HOURS,
+            auto_cleanup_include_archived_workspaces:
+                crate::storage::DEFAULT_STORAGE_AUTO_CLEANUP_INCLUDE_ARCHIVED,
+        }
+    }
 }
 
 /// `[workspaces]` — workspace roots (`workspaces.*`).
@@ -1893,6 +1927,62 @@ impl SettingsFile {
                 ),
             ));
         }
+        let low_gb = self.storage.low_space_threshold_gb;
+        if !(crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MIN
+            ..=crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MAX)
+            .contains(&low_gb)
+        {
+            return Err(bad(
+                "storage.lowSpaceThresholdGb",
+                &format!(
+                    "must be between {} and {}, got {low_gb}",
+                    crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MIN,
+                    crate::storage::STORAGE_LOW_SPACE_THRESHOLD_GB_MAX
+                ),
+            ));
+        }
+        let target_gb = self.storage.target_free_space_gb;
+        if !(crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MIN
+            ..=crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MAX)
+            .contains(&target_gb)
+        {
+            return Err(bad(
+                "storage.targetFreeSpaceGb",
+                &format!(
+                    "must be between {} and {}, got {target_gb}",
+                    crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MIN,
+                    crate::storage::STORAGE_TARGET_FREE_SPACE_GB_MAX
+                ),
+            ));
+        }
+        let horizon_h = self.storage.predict_horizon_hours;
+        if !(crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MIN
+            ..=crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MAX)
+            .contains(&horizon_h)
+        {
+            return Err(bad(
+                "storage.predictHorizonHours",
+                &format!(
+                    "must be between {} and {}, got {horizon_h}",
+                    crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MIN,
+                    crate::storage::STORAGE_PREDICT_HORIZON_HOURS_MAX
+                ),
+            ));
+        }
+        let idle_h = self.storage.idle_artifact_age_hours;
+        if !(crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MIN
+            ..=crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MAX)
+            .contains(&idle_h)
+        {
+            return Err(bad(
+                "storage.idleArtifactAgeHours",
+                &format!(
+                    "must be between {} and {}, got {idle_h}",
+                    crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MIN,
+                    crate::storage::STORAGE_IDLE_ARTIFACT_AGE_HOURS_MAX
+                ),
+            ));
+        }
         // No `0`/unlimited value: the per-run cap is the disk-growth guard.
         let script_bytes = self.scripts.output_max_bytes_per_run;
         if !(SCRIPT_OUTPUT_MAX_BYTES_PER_RUN_MIN..=SCRIPT_OUTPUT_MAX_BYTES_PER_RUN_MAX)
@@ -2292,6 +2382,18 @@ allowIndexing = true
 [storage]
 # Data directory -- daemon data directory.
 # dataDir = "/path/to/data"
+# Proactive disk cleanup -- delete prioritized temporary artifacts when space is low.
+autoCleanupEnabled = false
+# Low-space threshold (GiB) -- trigger proactive cleanup below this free space.
+lowSpaceThresholdGb = 10
+# Target free space (GiB) -- stop proactive cleanup once free space reaches this target.
+targetFreeSpaceGb = 20
+# Predictive horizon (hours) -- trigger cleanup if consumption rate predicts running out within this window.
+predictHorizonHours = 4
+# Idle artifact age (hours) -- minimum idle hours before non-archived workspace build artifacts are eligible.
+idleArtifactAgeHours = 24
+# Include clean archived workspaces in proactive cleanup when caches and build artifacts are not enough.
+autoCleanupIncludeArchivedWorkspaces = false
 
 [workspaces]
 # Workspaces root -- root directory for workspaces.

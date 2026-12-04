@@ -115,6 +115,7 @@ const SITES: &[(&str, Class)] = &[
     ),
     ("crates/intent-services/src/rtk.rs", PROBE),
     ("crates/intent-services/src/session_import.rs", GIT),
+    ("crates/intent-services/src/storage_guard.rs", GIT),
     ("crates/intent-services/src/unsloth_server.rs", Workload),
     (
         "crates/intent-sourcecontrol/src/gh_sync.rs",

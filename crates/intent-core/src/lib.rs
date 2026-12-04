@@ -84,6 +84,7 @@ pub mod settings_file;
 pub mod shutdown;
 pub mod slug;
 pub mod startup;
+pub mod storage;
 pub mod tailcat;
 pub mod tenant_fence;
 pub mod test_isolation;

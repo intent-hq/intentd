@@ -1515,6 +1515,7 @@ async fn dispatch(
             crate::stack_frame::boxed_await(|| providers_methods(api, method, params)).await
         }
         "unsloth" => crate::stack_frame::boxed_await(|| unsloth_methods(api, method, params)).await,
+        "storage" => crate::stack_frame::boxed_await(|| storage_methods(api, method, params)).await,
         "voice" => crate::stack_frame::boxed_await(|| voice_methods(api, method, params)).await,
         "input" => crate::stack_frame::boxed_await(|| input_methods(api, method, params)).await,
         "accept-changes" => {
@@ -5985,6 +5986,70 @@ async fn unsloth_methods(
             };
             let r = api.unsloth_stop(repo_id).await.map_err(domain_to_rpc)?;
             Ok(r)
+        }
+        _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+async fn storage_methods(
+    api: &dyn WorkspaceApi,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, RpcErr> {
+    match method {
+        "storage.status" => {
+            let range_hours = match params.get("rangeHours") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| invalid_params("rangeHours must be a positive integer"))?;
+                    Some(n)
+                }
+            };
+            api.storage_status(range_hours).await.map_err(domain_to_rpc)
+        }
+        "storage.scan" => {
+            let force = match params.get("force") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid_params("force must be a boolean")),
+            };
+            api.storage_scan(force).await.map_err(domain_to_rpc)
+        }
+        "storage.delete" => {
+            let arr = params
+                .get("itemIds")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_params("Missing required parameter: itemIds"))?;
+            let mut item_ids = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| invalid_params("itemIds entries must be strings"))?;
+                item_ids.push(s.to_string());
+            }
+            api.storage_delete(item_ids).await.map_err(domain_to_rpc)
+        }
+        "storage.runCleanup" => {
+            let dry_run = match params.get("dryRun") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(invalid_params("dryRun must be a boolean")),
+            };
+            let include_archived = match params.get("includeArchivedWorkspaces") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err(invalid_params(
+                        "includeArchivedWorkspaces must be a boolean",
+                    ));
+                }
+            };
+            api.storage_run_cleanup(dry_run, include_archived)
+                .await
+                .map_err(domain_to_rpc)
         }
         _ => Err(rpc(METHOD_NOT_FOUND, "Method not found")),
     }

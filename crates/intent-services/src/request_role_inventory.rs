@@ -238,6 +238,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("github_api_base_uri", Handle),
     ("gitlab_api_base_uri", Handle),
     ("disk_usage", Local),
+    ("storage_guard", Local),
     ("agent_list_cache", Local),
     ("turn_attachments", Local),
     ("periodic_commit_hold", TestSeam),

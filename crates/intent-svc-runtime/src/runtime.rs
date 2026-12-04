@@ -1899,6 +1899,19 @@ impl RuntimePort for RuntimeFeature {
         })
     }
 
+    fn try_guard_workspace_no_running_scripts<'a>(
+        &'a self,
+        svc: &'a Services,
+        workspace_id: &'a WorkspaceId,
+    ) -> BoxFuture<'a, Option<Box<dyn ScriptsClosing>>> {
+        Box::pin(async move {
+            svc.script_manager()
+                .try_guard_no_running_scripts(workspace_id)
+                .await
+                .map(|guard| Box::new(guard) as Box<dyn ScriptsClosing>)
+        })
+    }
+
     fn hydrate_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, Result<usize>> {
         Box::pin(async move {
             svc.script_manager().recover_monitors().await?;
@@ -1942,6 +1955,11 @@ impl RuntimePort for RuntimeFeature {
 
     fn workspace_scripts_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool {
         script_ops::workspace_command_running(&svc.runtime().scripts, workspace_id)
+    }
+
+    fn workspace_any_script_running(&self, svc: &Services, workspace_id: &WorkspaceId) -> bool {
+        svc.script_manager()
+            .workspace_has_live_scripts(workspace_id)
     }
 
     fn stop_all_scripts<'a>(&'a self, svc: &'a Services) -> BoxFuture<'a, (usize, usize)> {

@@ -271,7 +271,8 @@ fn remove_entry(path: &Path) {
 }
 
 /// The folder [`AgentTempDir::for_agent`] uses for `agent_key` under `root`.
-fn agent_dir_path(root: &Path, agent_key: &str) -> PathBuf {
+#[must_use]
+pub fn agent_dir_path(root: &Path, agent_key: &str) -> PathBuf {
     let hash = fnv1a64(agent_key.as_bytes()) & 0xffff_ffff_ffff;
     root.join(format!("{AGENT_TMP_DIR_PREFIX}{hash:012x}"))
 }

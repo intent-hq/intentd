@@ -455,6 +455,10 @@ read specialist.get
 read specialist.list
 read stats.getRateHistory
 read stats.getUsage
+mutating storage.delete
+mutating storage.runCleanup
+mutating storage.scan
+read storage.status
 read system.capabilities
 forbidden-to-agent system.gitCredential
 mutating system.requestUpdate

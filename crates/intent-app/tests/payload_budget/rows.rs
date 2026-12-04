@@ -2050,6 +2050,14 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Fixed("/running"))],
         ),
         fixed(
+            "storage.status",
+            "Downsampled disk space history (<=288 points) and capped reclaimable inventory (<=200 items).",
+            vec![
+                v("default", json!({}), Fixed("/inventory")),
+                v("maxRange", json!({ "rangeHours": 720 }), Fixed("/inventory")),
+            ],
+        ),
+        fixed(
             "voice.getWorkspaceVocabulary",
             "Derived vocabulary terms; capped by the deriver (default 50).",
             vec![v("default", w.clone(), Items("/terms", 40))],

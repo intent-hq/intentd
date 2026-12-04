@@ -465,6 +465,10 @@ specialist.get refuse
 specialist.list refuse
 stats.getRateHistory refuse
 stats.getUsage refuse
+storage.delete refuse
+storage.runCleanup refuse
+storage.scan refuse
+storage.status refuse
 system.capabilities local
 system.gitCredential refuse
 system.requestUpdate refuse
