@@ -1638,7 +1638,7 @@ async fn a_warm_copy_checks_more_ignored_directories_than_a_pipe_holds() {
     let worktree = ignoring(fixture.checkout("second").await, "gen-*/\n");
 
     let copied = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(60)),
         fixture.cache.warm_copy("repo-1", &worktree, &[]),
     )
     .await

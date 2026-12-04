@@ -124,7 +124,8 @@ async fn a_later_checkout_starts_with_the_warm_build_output() {
     let output = setup["output"].as_str().unwrap();
     assert!(output.contains("warm-miss"), "{output}");
     assert!(!output.contains("Copied the warm build output"), "{output}");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline =
+        std::time::Instant::now() + common::test_timeout(std::time::Duration::from_secs(60));
     while published_marker(&node_dir).is_none() {
         assert!(
             std::time::Instant::now() < deadline,
