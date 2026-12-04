@@ -276,6 +276,50 @@ pub fn upload_pack_command(repository: &Path) -> Command {
     command
 }
 
+/// Where a machine cache keeps GitHub's default branch
+/// ([`seed`]): outside every agent's prefix, so head never sees it, while
+/// git still offers its history as `have`s when it fetches from head.
+pub const SEED_REF: &str = "refs/intent/forge-seed/HEAD";
+
+/// How long one [`seed`] may run before the machine fetches everything
+/// from head instead.
+pub const SEED_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Points [`seed`] at another host than `https://github.com/`, like head's
+/// forge refresh: the e2e tests use a local stand-in. The token is then
+/// not offered.
+pub const GIT_BASE_ENV: &str = "INTENTD_GITHUB_GIT_BASE_URL";
+
+/// Machine side: fetch GitHub's default branch of `url` into the bare
+/// `cache` under [`SEED_REF`], with `token` offered to github.com only.
+/// Bounded by [`SEED_TIMEOUT`]; a killed fetch leaves the cache as it was.
+///
+/// # Errors
+///
+/// `node-git-failed` when the fetch fails or times out.
+pub async fn seed(cache: &Path, url: &str, token: Option<&str>) -> Result<()> {
+    let (url, token) = match std::env::var(GIT_BASE_ENV) {
+        Ok(base) if !base.is_empty() => (url.replacen("https://github.com/", &base, 1), None),
+        _ => (url.to_owned(), token),
+    };
+    let mut fetch = git_in(cache, token);
+    fetch
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-gc",
+        ])
+        .arg(&url)
+        .arg(format!("+HEAD:{SEED_REF}"));
+    tokio::time::timeout(SEED_TIMEOUT, run(fetch))
+        .await
+        .map_err(|_| Error::Internal("node-git-failed: the GitHub fetch timed out".into()))?
+        .map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::default_branch;

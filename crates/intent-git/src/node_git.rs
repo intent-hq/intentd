@@ -1340,6 +1340,27 @@ pub struct Checkout {
     /// restored on top. It is pinned on head under
     /// [`AgentRemote::unapplied_ref`] and readable from the worktree.
     pub unrestored_wip: Option<String>,
+    /// How much the cache's object store grew while fetching from head.
+    pub fetched_bytes: u64,
+}
+
+/// The GitHub repositories a new checkout's caches may be seeded from
+/// ([`CheckoutCache::seed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForgeSeed {
+    /// The superproject: `https://github.com/<owner>/<repo>.git`.
+    pub url: String,
+    /// `(moduleKey, url)` of each submodule on GitHub.
+    pub modules: Vec<(String, String)>,
+}
+
+/// What [`CheckoutCache::seed`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seeded {
+    /// Repositories fetched from GitHub.
+    pub fetched: usize,
+    /// Repositories whose GitHub fetch failed: head sends them whole.
+    pub failed: usize,
 }
 
 /// The node's per-repository bare caches, holding every agent worktree.
@@ -1396,6 +1417,77 @@ impl CheckoutCache {
         let _serial = self.lock.lock().await;
         self.checkout_repository(&cache, remote, worktree, None)
             .await
+    }
+
+    /// Before [`Self::checkout`]: fetch GitHub's default branch into each
+    /// cache (the superproject's and each of `pins` with a URL in `seed`)
+    /// that lacks the commit it is about to check out, all at once, so head
+    /// then sends only what GitHub does not have. A failure only means head
+    /// sends that repository whole; it is counted and logged. `starting`
+    /// runs once, before the first fetch.
+    pub async fn seed(
+        &self,
+        repo_key: &str,
+        base: &str,
+        pins: &[SubmodulePin],
+        seed: &ForgeSeed,
+        token: Option<&str>,
+        starting: &(dyn Fn() + Send + Sync),
+    ) -> Seeded {
+        let mut wanted = Vec::new();
+        if let Ok(cache) = self.cache(repo_key) {
+            wanted.push((cache, seed.url.as_str(), base));
+        }
+        for pin in pins {
+            let url = seed
+                .modules
+                .iter()
+                .find(|(key, _)| *key == pin.module_key)
+                .map(|(_, url)| url.as_str());
+            if let (Some(url), Ok(cache)) = (url, self.module_cache(repo_key, &pin.module_key)) {
+                wanted.push((cache, url, pin.commit.as_str()));
+            }
+        }
+        let _serial = self.lock.lock().await;
+        let mut seeded = Seeded::default();
+        let mut fetches = tokio::task::JoinSet::new();
+        for (cache, url, commit) in wanted {
+            if is_cache(&cache) {
+                if self.has_commit(&cache, commit).await {
+                    continue;
+                }
+            } else if let Err(error) = self.init_cache(&cache).await {
+                tracing::warn!(%error, "node git: could not create a cache to seed");
+                seeded.failed += 1;
+                continue;
+            }
+            if fetches.is_empty() {
+                starting();
+            }
+            let url = url.to_owned();
+            let token = token.map(str::to_owned);
+            fetches.spawn(async move { forge::seed(&cache, &url, token.as_deref()).await });
+        }
+        while let Some(outcome) = fetches.join_next().await {
+            match outcome {
+                Ok(Ok(())) => seeded.fetched += 1,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "node git: could not seed a cache from GitHub");
+                    seeded.failed += 1;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "node git: a GitHub seed task ended early");
+                    seeded.failed += 1;
+                }
+            }
+        }
+        seeded
+    }
+
+    async fn has_commit(&self, cache: &Path, commit: &str) -> bool {
+        let mut command = self.git.command(cache);
+        command.args(["cat-file", "-e", &format!("{commit}^{{commit}}")]);
+        run(command).await.is_ok()
     }
 
     /// Node side, after [`Self::checkout`] (nodeProtocol 10): check out each
@@ -1883,6 +1975,7 @@ impl CheckoutCache {
         let prefix = remote.ref_prefix();
         let url = self.git.remote_url(remote);
         let refspec = format!("+{prefix}*:{prefix}*");
+        let before = object_bytes(&cache).await;
         self.git
             .git(
                 &cache,
@@ -1897,6 +1990,7 @@ impl CheckoutCache {
                 ],
             )
             .await?;
+        let fetched_bytes = object_bytes(&cache).await.saturating_sub(before);
         let resolve = |kind: AgentRef| {
             let name = format!("{}^{{commit}}", remote.ref_name(kind));
             let mut command = self.git.command(&cache);
@@ -1961,6 +2055,7 @@ impl CheckoutCache {
             base,
             at,
             unrestored_wip,
+            fetched_bytes,
         })
     }
 
@@ -2080,6 +2175,27 @@ fn io(error: std::io::Error) -> Error {
 
 /// Whether `dir` is a bare cache git accepts: a killed `git init` can leave
 /// `HEAD` without `objects`.
+/// The size of `cache`'s object store, in bytes.
+async fn object_bytes(cache: &Path) -> u64 {
+    fn walk(dir: &Path) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_dir() => walk(&entry.path()),
+                Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.len()),
+                _ => 0,
+            })
+            .sum()
+    }
+    let objects = cache.join("objects");
+    tokio::task::spawn_blocking(move || walk(&objects))
+        .await
+        .unwrap_or(0)
+}
+
 fn is_cache(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir()
 }
