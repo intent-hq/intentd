@@ -417,7 +417,7 @@ const STEPS: &[(&str, Step)] = &[
     // never a config.toml under its directory.
     ("intent_services::SettingsRegistry::load", Wired("SettingsRegistry::load_from_store")),
     ("Store::prepare_for_daemon", Wired("Store::try_open_postgres_owned")),
-    ("prepared.open", Wired("Store::try_open_postgres_owned")),
+    ("prepared.open_observed", Wired("Store::try_open_postgres_owned")),
     ("RpcLimiter::new", Wired("RpcLimiter::new")),
     ("AsyncTokenStore::new", Wired("AsyncTokenStore::new")),
     ("WsApiServer::new_startup", Wired("WsApiServer::new_with_reverse")),
