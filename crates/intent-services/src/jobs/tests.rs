@@ -225,7 +225,12 @@ async fn a_due_job_runs_once_and_is_due_again_after_its_period() {
     assert_eq!(*probe.attempts.lock().unwrap(), vec![1]);
     assert_eq!(status.attempt, 0);
     assert_eq!(status.last_error, None);
-    assert_within(status.due_in, HOUR.saturating_sub(SLACK), HOUR, "due after its period");
+    assert_within(
+        status.due_in,
+        HOUR.saturating_sub(SLACK),
+        HOUR,
+        "due after its period",
+    );
     let lease = services
         .store()
         .acquire_job_lease("test.once", "", HOUR, 1)
