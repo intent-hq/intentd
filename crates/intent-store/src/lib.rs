@@ -743,11 +743,24 @@ impl PreparedDaemonStore {
     /// # Errors
     /// Returns initialization errors, preserving the database ownership guard.
     pub async fn open(self) -> Result<Store> {
+        self.open_observed(None).await
+    }
+
+    /// [`Self::open`], naming the slow preparing steps (leftover WAL replay,
+    /// pending migrations) on `startup` while they run.
+    ///
+    /// # Errors
+    /// Returns initialization errors, preserving the database ownership guard.
+    pub async fn open_observed(
+        self,
+        startup: Option<intent_core::startup::StartupStatus>,
+    ) -> Result<Store> {
         // SQLite initialization callbacks retain ownership even if this caller
         // disappears, matching open_for_daemon's existing cancellation guarantee.
         intent_core::spawn_detached(crate::SqliteStore::finish_owned_startup(
             self.physical,
             self.owner,
+            startup,
         ))
         .await
         .map_err(|e| Error::Internal(format!("daemon database initialization task failed: {e}")))?
@@ -924,14 +937,15 @@ impl Store {
 
 impl crate::SqliteStore {
     pub async fn open(db_path: &Path) -> Result<Self> {
-        Self::open_with_owner(db_path, None).await
+        Self::open_with_owner(db_path, None, None).await
     }
 
     async fn open_with_owner(
         db_path: &Path,
         owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+        startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
-        let wal_replay = replay_leftover_wal(db_path, owner.clone()).await;
+        let wal_replay = replay_leftover_wal(db_path, owner.clone(), startup.as_ref()).await;
         let write_pool = match &owner {
             Some(_) => connect_write_owned(db_path, WRITE_ACQUIRE_TIMEOUT, owner.clone()).await?,
             None => connect_write_with_acquire_timeout(db_path, WRITE_ACQUIRE_TIMEOUT).await?,
@@ -949,8 +963,30 @@ impl crate::SqliteStore {
                 tracing::warn!(%error, "closing the WAL replay connection failed");
             }
         }
+        let pending = pending_migrations(&write_pool).await;
+        let started = std::time::Instant::now();
+        if pending > 0 {
+            tracing::info!(pending, "applying pending database migrations");
+            enter_preparing_step(
+                startup.as_ref(),
+                intent_core::startup::PreparingStep::MigratingDatabase,
+            )
+            .await;
+        }
         // Run migrations on the write pool (migrations are write operations).
-        MIGRATOR.run(&write_pool).await.map_err(|e| match e {
+        let migrated = MIGRATOR.run(&write_pool).await;
+        if pending > 0 {
+            if let Some(status) = &startup {
+                status.preparing_step(None);
+            }
+            tracing::info!(
+                pending,
+                ok = migrated.is_ok(),
+                elapsed_ms = elapsed_ms(started),
+                "finished applying database migrations"
+            );
+        }
+        migrated.map_err(|e| match e {
             sqlx::migrate::MigrateError::VersionMissing(version) => Error::Internal(format!(
                 "database schema is newer than this intentd build (found applied \
                  migration {version} not known to this build); downgrades are \
@@ -1012,8 +1048,9 @@ impl crate::SqliteStore {
     async fn finish_owned_startup(
         physical: std::path::PathBuf,
         owner: std::sync::Arc<daemon_ownership::DaemonOwnership>,
+        startup: Option<intent_core::startup::StartupStatus>,
     ) -> Result<Self> {
-        let store = Self::open_with_owner(&physical, Some(owner)).await?;
+        let store = Self::open_with_owner(&physical, Some(owner), startup).await?;
         // No Store has escaped this constructor yet, and the OS lock excludes
         // competing daemon startups. The delete trigger rebalances byte counts.
         let reaped = sqlx::query(
@@ -1535,6 +1572,76 @@ async fn with_wal_progress<T>(
 async fn replay_leftover_wal(
     db_path: &Path,
     owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    startup: Option<&intent_core::startup::StartupStatus>,
+) -> Option<sqlx::SqliteConnection> {
+    let conn = replay_leftover_wal_inner(db_path, owner, startup).await;
+    if let Some(status) = startup {
+        status.preparing_step(None);
+    }
+    conn
+}
+
+/// Migrations this build would apply. An unmigrated (new) database counts
+/// none: creating it is not a slow upgrade worth naming. A recorded but
+/// failed (dirty) migration is not pending: the run refuses it at once.
+async fn pending_migrations(pool: &sqlx::SqlitePool) -> usize {
+    let Ok(rows) = sqlx::query("SELECT version FROM _sqlx_migrations")
+        .fetch_all(pool)
+        .await
+    else {
+        return 0;
+    };
+    let applied: std::collections::HashSet<i64> =
+        rows.iter().map(|row| row.get::<i64, _>(0)).collect();
+    if applied.is_empty() {
+        return 0;
+    }
+    MIGRATOR
+        .iter()
+        .filter(|m| m.migration_type.is_up_migration() && !applied.contains(&m.version))
+        .count()
+}
+
+#[cfg_attr(
+    not(all(unix, debug_assertions)),
+    expect(clippy::unused_async, reason = "only the debug unix test gate awaits")
+)]
+async fn enter_preparing_step(
+    startup: Option<&intent_core::startup::StartupStatus>,
+    step: intent_core::startup::PreparingStep,
+) {
+    let Some(status) = startup else { return };
+    status.preparing_step(Some(step));
+    #[cfg(all(unix, debug_assertions))]
+    preparing_step_test_gate(step).await;
+}
+
+/// Debug-only subprocess seam: hold a named preparing step until the test
+/// releases it, so status can be observed while the step is current.
+#[cfg(all(unix, debug_assertions))]
+async fn preparing_step_test_gate(step: intent_core::startup::PreparingStep) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(path) = std::env::var_os("INTENTD_TEST_PREPARING_STEP_GATE") else {
+        return;
+    };
+    let stage = match step {
+        intent_core::startup::PreparingStep::RecoveringDatabase => b'r',
+        intent_core::startup::PreparingStep::MigratingDatabase => b'm',
+    };
+    let held = async {
+        let mut gate = tokio::net::UnixStream::connect(path).await?;
+        gate.write_u8(stage).await?;
+        gate.read_u8().await
+    };
+    if let Err(error) = held.await {
+        tracing::warn!(%error, "preparing step test gate failed");
+    }
+}
+
+async fn replay_leftover_wal_inner(
+    db_path: &Path,
+    owner: Option<std::sync::Arc<daemon_ownership::DaemonOwnership>>,
+    startup: Option<&intent_core::startup::StartupStatus>,
 ) -> Option<sqlx::SqliteConnection> {
     use sqlx::ConnectOptions;
 
@@ -1550,6 +1657,11 @@ async fn replay_leftover_wal(
         checkpoint,
         "replaying the SQLite WAL left by the previous run before startup"
     );
+    enter_preparing_step(
+        startup,
+        intent_core::startup::PreparingStep::RecoveringDatabase,
+    )
+    .await;
     let started = std::time::Instant::now();
     let opts = retain_owner(
         SqliteConnectOptions::new()

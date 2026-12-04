@@ -25,6 +25,15 @@ pub enum FinalizingStep {
     Services,
 }
 
+/// A named slow step inside preparing. Each is one opaque `SQLite` operation,
+/// so it carries no counts or estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreparingStep {
+    RecoveringDatabase,
+    MigratingDatabase,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartupProgress {
@@ -53,6 +62,8 @@ pub struct StartupSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finalizing_step: Option<FinalizingStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preparing_step: Option<PreparingStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<StartupFailure>,
 }
 
@@ -72,6 +83,7 @@ struct State {
     terminal: Option<Instant>,
     phase: StartupPhase,
     step: Option<FinalizingStep>,
+    preparing_step: Option<PreparingStep>,
     progress: Option<StartupProgress>,
     pending: Option<StartupProgress>,
     estimator: estimate::Estimator,
@@ -110,6 +122,7 @@ impl StartupStatus {
                 terminal: None,
                 phase: StartupPhase::Preparing,
                 step: None,
+                preparing_step: None,
                 progress: None,
                 pending: None,
                 estimator: estimate::Estimator::default(),
@@ -159,6 +172,9 @@ impl StartupStatus {
                 .then(|| s.estimator.estimate(end))
                 .flatten(),
             finalizing_step: s.step,
+            preparing_step: (s.phase == StartupPhase::Preparing)
+                .then_some(s.preparing_step)
+                .flatten(),
             failure: (s.phase == StartupPhase::Failed).then_some(StartupFailure {
                 code: "startup-failed",
                 message: "Daemon startup failed. Check daemon logs.",
@@ -214,6 +230,20 @@ impl StartupStatus {
         }
     }
 
+    /// Name (or clear) the slow preparing step now running. Ignored outside
+    /// preparing; a change resets work age but not phase elapsed time.
+    pub fn preparing_step(&self, step: Option<PreparingStep>) {
+        let mut s = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.phase != StartupPhase::Preparing || s.preparing_step == step {
+            return;
+        }
+        s.preparing_step = step;
+        s.changed = Instant::now();
+    }
+
     pub fn finalizing(&self, step: FinalizingStep) {
         self.transition(StartupPhase::Finalizing, Some(step));
     }
@@ -255,6 +285,7 @@ impl StartupStatus {
         }
         s.phase = phase;
         s.step = step;
+        s.preparing_step = None;
         s.changed = now;
         s.published = now;
         s.progress = s.pending;
@@ -273,6 +304,31 @@ fn millis(d: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparing_step_is_preparing_only_and_resets_work_age() {
+        let status = StartupStatus::new();
+        let start = status.0.lock().unwrap().started;
+        status.preparing_step(Some(PreparingStep::MigratingDatabase));
+        let changed = status.0.lock().unwrap().changed;
+        let s = status.snapshot_at(changed + Duration::from_millis(50));
+        assert_eq!(s.preparing_step, Some(PreparingStep::MigratingDatabase));
+        assert_eq!(s.progress_age_ms, 50);
+        assert_eq!(status.0.lock().unwrap().phase_started, start);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["preparingStep"], "migratingDatabase");
+        assert!(json.get("progress").is_none());
+        status.preparing_step(None);
+        assert!(serde_json::to_value(status.snapshot())
+            .unwrap()
+            .get("preparingStep")
+            .is_none());
+        status.preparing_step(Some(PreparingStep::RecoveringDatabase));
+        status.finalizing(FinalizingStep::Services);
+        assert_eq!(status.snapshot().preparing_step, None);
+        status.preparing_step(Some(PreparingStep::MigratingDatabase));
+        assert_eq!(status.snapshot().preparing_step, None);
+    }
 
     #[test]
     fn work_age_throttling_and_terminal_snapshots() {
