@@ -14,12 +14,16 @@
 # (intentd Actions run 47331266031). zig supplies the musl C/C++ toolchain and
 # static libc++; cargo-zigbuild's CMake toolchain file also marks whisper.cpp as
 # cross-compiled, which keeps GGML_NATIVE (-march=native) out of the binary.
+# ggml then also leaves AVX/AVX2/FMA/F16C off, so local Whisper on this leg
+# runs baseline x86_64 SIMD: portable, but slower than a host-tuned build.
 #
 # How: write a `cargo` shim in $RUNNER_TEMP and prepend it through
 # $GITHUB_PATH. The shim turns `cargo build ...` into
 # `cargo-zigbuild zigbuild ...`; every other subcommand, and cargo-zigbuild's
 # own nested `cargo` calls (marked by INTENT_ZIGBUILD_SHIM), reach the real
-# cargo unchanged.
+# cargo unchanged. Only a literal first argument `build` is rerouted (what
+# cargo-dist 0.32 runs); any other form reaches plain cargo and fails loudly on
+# the missing musl C++ compiler again instead of building something different.
 set -euo pipefail
 
 targets=${1:?usage: zigbuild-x86-64-musl.sh <matrix targets>}
@@ -42,15 +46,16 @@ zigbuild=$(command -v cargo-zigbuild) || {
 
 shim_dir="$RUNNER_TEMP/intent-zigbuild-shim"
 mkdir -p "$shim_dir"
-cat >"$shim_dir/cargo" <<EOF
-#!/bin/sh
-# Written by intent-hq/intentd scripts/zigbuild-x86-64-musl.sh.
-if [ "\$1" = build ] && [ -z "\${INTENT_ZIGBUILD_SHIM:-}" ]; then
-  shift
-  INTENT_ZIGBUILD_SHIM=1 exec "$zigbuild" zigbuild "\$@"
-fi
-exec "$real_cargo" "\$@"
-EOF
+# printf %q quotes the resolved paths, so any path characters are safe.
+{
+  echo '#!/usr/bin/env bash'
+  echo '# Written by intent-hq/intentd scripts/zigbuild-x86-64-musl.sh.'
+  echo 'if [ "${1:-}" = build ] && [ -z "${INTENT_ZIGBUILD_SHIM:-}" ]; then'
+  echo '  shift'
+  printf '  INTENT_ZIGBUILD_SHIM=1 exec %q zigbuild "$@"\n' "$zigbuild"
+  echo 'fi'
+  printf 'exec %q "$@"\n' "$real_cargo"
+} >"$shim_dir/cargo"
 chmod 0755 "$shim_dir/cargo"
 echo "$shim_dir" >>"$GITHUB_PATH"
 echo "zigbuild-x86-64-musl: 'cargo build' now runs '$zigbuild zigbuild' (real cargo: $real_cargo)"

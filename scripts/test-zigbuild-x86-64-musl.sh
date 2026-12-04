@@ -11,12 +11,12 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 setup() {
   rm -rf "$tmp/case" && mkdir -p "$tmp/case/bin" "$tmp/case/runner"
-  : >"$tmp/case/github_path"
+  echo /earlier/entry >"$tmp/case/github_path"
   : >"$tmp/case/log"
   for tool in cargo cargo-zigbuild; do
     cat >"$tmp/case/bin/$tool" <<STUB
 #!/bin/sh
-echo "$tool shim=\${INTENT_ZIGBUILD_SHIM:-} \$*" >>"$tmp/case/log"
+{ printf '%s shim=%s' "$tool" "\${INTENT_ZIGBUILD_SHIM:-}"; printf ' [%s]' "\$@"; echo; } >>"$tmp/case/log"
 STUB
     chmod +x "$tmp/case/bin/$tool"
   done
@@ -31,7 +31,7 @@ run_script() {
 for target in aarch64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin; do
   setup
   run_script "$target" >/dev/null
-  [ ! -s "$tmp/case/github_path" ] || fail "$target must not touch GITHUB_PATH"
+  [ "$(cat "$tmp/case/github_path")" = /earlier/entry ] || fail "$target must not touch GITHUB_PATH"
   [ ! -e "$tmp/case/runner/intent-zigbuild-shim" ] || fail "$target must not write a shim"
 done
 
@@ -39,14 +39,17 @@ done
 setup
 run_script x86_64-unknown-linux-musl >/dev/null
 shim_dir="$tmp/case/runner/intent-zigbuild-shim"
-[ "$(cat "$tmp/case/github_path")" = "$shim_dir" ] || fail "GITHUB_PATH should hold the shim dir"
+[ "$(cat "$tmp/case/github_path")" = "/earlier/entry
+$shim_dir" ] || fail "GITHUB_PATH should keep earlier entries and append the shim dir"
 : >"$tmp/case/log"
 "$shim_dir/cargo" build --profile=dist --target=x86_64-unknown-linux-musl "--features=a b"
 "$shim_dir/cargo" metadata --format-version 1
 INTENT_ZIGBUILD_SHIM=1 "$shim_dir/cargo" build --target=x86_64-unknown-linux-musl
-expected="cargo-zigbuild shim=1 zigbuild --profile=dist --target=x86_64-unknown-linux-musl --features=a b
-cargo shim= metadata --format-version 1
-cargo shim=1 build --target=x86_64-unknown-linux-musl"
+"$shim_dir/cargo"
+expected="cargo-zigbuild shim=1 [zigbuild] [--profile=dist] [--target=x86_64-unknown-linux-musl] [--features=a b]
+cargo shim= [metadata] [--format-version] [1]
+cargo shim=1 [build] [--target=x86_64-unknown-linux-musl]
+cargo shim= []"
 [ "$(cat "$tmp/case/log")" = "$expected" ] || fail "unexpected shim routing:
 $(cat "$tmp/case/log")"
 
