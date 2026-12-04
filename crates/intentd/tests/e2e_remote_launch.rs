@@ -40,6 +40,7 @@ mod file_pull;
 mod first_agent_naming;
 mod forge_fetch;
 mod forge_push;
+mod forge_seed;
 mod forge_token;
 mod git_env;
 mod git_identity;

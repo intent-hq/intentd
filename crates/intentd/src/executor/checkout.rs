@@ -6,7 +6,7 @@
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
@@ -14,7 +14,7 @@ use intent_core::node_link::{
     forge_agent_branch, forge_home_branch, ForgeFetchModule, ForgeLaunch, HomeRef, SubmodulePin,
 };
 use intent_core::{AgentId, BoxFuture, HomeId, WorkspaceId};
-use intent_git::node_git::{self, AgentRemote, CheckoutCache, ModuleCheckout};
+use intent_git::node_git::{self, AgentRemote, CheckoutCache, ForgeSeed, ModuleCheckout};
 
 use super::storage::{ProviderSession, Storage};
 
@@ -53,13 +53,16 @@ pub(super) trait Checkouts: Send + Sync {
     /// (nodeProtocol 10) checked out at their pins. A relaunched agent
     /// (same id) keeps the checkout it already has, with its work; one whose
     /// checkout was removed starts from its saved `head` ref with its saved
-    /// `wip` changes restored on top, in every repository.
+    /// `wip` changes restored on top, in every repository. A new checkout
+    /// with `seed` first fetches from GitHub what its caches lack, with the
+    /// machine's forge token, so head sends only the rest.
     fn prepare<'a>(
         &'a self,
         agent_id: &'a AgentId,
         workspace_id: &'a WorkspaceId,
         base: (&'a str, &'a str),
         submodules: &'a [SubmodulePin],
+        seed: Option<(&'a ForgeSeed, Option<&'a str>)>,
         progress: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Prepared>>;
 
@@ -269,6 +272,7 @@ impl Checkouts for GitCheckouts {
         workspace_id: &'a WorkspaceId,
         (base_commit, repo_key): (&'a str, &'a str),
         submodules: &'a [SubmodulePin],
+        seed: Option<(&'a ForgeSeed, Option<&'a str>)>,
         progress: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Prepared>> {
         Box::pin(async move {
@@ -278,12 +282,36 @@ impl Checkouts for GitCheckouts {
             let fresh = !worktree.join(".git").exists();
             let mut notices = Vec::new();
             if fresh {
+                if let Some((seed, token)) = seed {
+                    let started = Instant::now();
+                    let seeded = self
+                        .cache
+                        .seed(repo_key, base_commit, submodules, seed, token, &|| {
+                            progress("Fetching from GitHub…");
+                        })
+                        .await;
+                    if seeded.fetched > 0 {
+                        progress(&format!(
+                            "Fetched from GitHub in {}s",
+                            started.elapsed().as_secs()
+                        ));
+                    }
+                    if seeded.failed > 0 {
+                        progress("Could not fetch from GitHub; fetching it from the backend");
+                    }
+                }
                 progress("Fetching the checkout…");
+                let started = Instant::now();
                 let checkout = self
                     .cache
                     .checkout(repo_key, &remote, &worktree)
                     .await
                     .context("fetch the agent's refs from head")?;
+                progress(&format!(
+                    "Fetched {} from the backend in {}s",
+                    size(checkout.fetched_bytes),
+                    started.elapsed().as_secs()
+                ));
                 if checkout.base != base_commit {
                     self.discard(&worktree).await;
                     anyhow::bail!(
@@ -652,6 +680,17 @@ impl GitCheckouts {
     }
 }
 
+/// `bytes` for a progress line.
+fn size(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if bytes < MIB {
+        format!("{} KiB", bytes.div_ceil(1024))
+    } else {
+        let tenths = bytes * 10 / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    }
+}
+
 /// Where an agent's submodule pins are kept: beside its worktree, in its
 /// own storage directory, so neither a push nor the agent sees them.
 fn pins_file(worktree: &Path) -> PathBuf {
@@ -931,6 +970,7 @@ impl Checkouts for PlainCheckouts {
         _workspace_id: &'a WorkspaceId,
         _base: (&'a str, &'a str),
         submodules: &'a [SubmodulePin],
+        _seed: Option<(&'a ForgeSeed, Option<&'a str>)>,
         progress: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Prepared>> {
         Box::pin(async move {

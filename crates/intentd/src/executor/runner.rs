@@ -1998,6 +1998,29 @@ impl Runner {
         }
     }
 
+    /// The GitHub repositories `agent`'s new checkout may be seeded from:
+    /// its workspace's (top-level `forge` or sub-agent `forgeFetch`) and
+    /// each submodule's the launch named.
+    fn forge_seed(agent: &Agent) -> Option<intent_git::node_git::ForgeSeed> {
+        let url = agent
+            .forge
+            .as_ref()
+            .map(|forge| forge.remote_url.clone())
+            .or_else(|| {
+                agent
+                    .forge_fetch
+                    .as_ref()
+                    .map(|fetch| fetch.remote_url.clone())
+            })?;
+        let modules = agent
+            .forge_modules
+            .iter()
+            .chain(&agent.forge_fetch_modules)
+            .map(|module| (module.module_key.clone(), module.remote_url.clone()))
+            .collect();
+        Some(intent_git::node_git::ForgeSeed { url, modules })
+    }
+
     /// Spawn the provider, set up its ACP session, then wait for it to exit
     /// or be stopped. Always ends with exactly one exit mark and frees the
     /// agent's capacity slot.
@@ -2034,6 +2057,8 @@ impl Runner {
                 } else {
                     self.await_pending_removal(&agent.id).await;
                 }
+                let seed = Self::forge_seed(&agent);
+                let token = self.inner.head.forge().get();
                 self.inner
                     .checkouts
                     .prepare(
@@ -2041,6 +2066,8 @@ impl Runner {
                         &agent.workspace_id,
                         (&agent.base_commit, &agent.repo_key),
                         &agent.submodules,
+                        seed.as_ref()
+                            .map(|seed| (seed, token.as_deref().map(String::as_str))),
                         &progress,
                     )
                     .await
