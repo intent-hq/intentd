@@ -220,7 +220,9 @@ pub const IDEMPOTENCY_REAP_JOB: &str = "store.idempotency-reap";
 /// job row that exists keeps its due time across restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TenantSweepTiming {
-    /// Delay before the first retention run, clear of the startup burst.
+    /// Delay before a new tenant's first retention run, clear of the
+    /// startup burst. A restart keeps the job's due time instead, so an
+    /// overdue retention runs on the runner's first pass.
     pub retention_start_delay: StdDuration,
     /// The wait between two retention runs; `None` derives it from the
     /// tenant's `events.streamRetentionHours`, read live each run
@@ -1029,7 +1031,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tenant_retention_job_runs_next_after_the_live_interval() {
+    async fn the_tenant_retention_job_runs_next_after_the_interval_of_its_settings() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("retention-job.db"))
             .await
@@ -1070,6 +1072,7 @@ mod tests {
         let retention = crate::jobs::JobHandler::spec(&EventRetentionJob::new(timing));
         assert_eq!(retention.kind, EVENT_RETENTION_JOB);
         assert_eq!(retention.first_delay, StdDuration::from_secs(30));
+        assert_eq!(retention.period, Some(RETENTION_MAX_INTERVAL));
         let reap = crate::jobs::JobHandler::spec(&IdempotencyReapJob::new(timing));
         assert_eq!(reap.kind, IDEMPOTENCY_REAP_JOB);
         assert_eq!(reap.first_delay, StdDuration::ZERO);

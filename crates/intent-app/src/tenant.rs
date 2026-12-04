@@ -315,9 +315,9 @@ pub fn start_background(
 /// reaper ([`intent_services::retention::IdempotencyReapJob`]), on `timing`.
 /// Only a [`TenantRuntime`] starts it; the desktop daemon runs its own
 /// sweep loops from `intentd` main (with `SQLite` pool maintenance), so
-/// [`start_background`] leaves it out. `None` when `startup_work` refuses,
-/// and on a replica, which runs no jobs
-/// ([`Services::spawn_job_runner`] refuses there).
+/// [`start_background`] leaves it out. `None` when `startup_work` refuses
+/// (nothing is counted), and on a replica, which runs no jobs
+/// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 #[must_use]
 pub fn start_job_runner(
     services: &Services,
