@@ -1,0 +1,557 @@
+//! The job runner on `SQLite` (one process): what it runs, what it records,
+//! and how it stops. The two-handle and tenant-state tests run on Postgres
+//! (`intentd-orchestrator/tests/job_runner.rs`).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use intent_core::{Error, Result};
+use intent_store::{JobSeed, JobState, Store};
+use tokio::sync::{watch, Notify};
+
+use super::{
+    jittered, job_retry_after, JobContext, JobFuture, JobHandler, JobLimits, JobNext, JobSpec,
+    DEFAULT_MAX_ATTEMPTS,
+};
+use crate::replica::ReplicaState;
+use crate::Services;
+
+const HOUR: Duration = Duration::from_secs(3600);
+/// Slack for the time between a store call and the read that checks it.
+const SLACK: Duration = Duration::from_secs(30);
+
+fn wait() -> Duration {
+    intentd_test_support::test_timeout(Duration::from_secs(20))
+}
+
+/// Polls fast, so a test waits on the runner, not its sleep.
+fn fast() -> JobLimits {
+    JobLimits {
+        tenant_cap: 2,
+        poll_min: Duration::from_millis(10),
+        poll_max: Duration::from_millis(50),
+        stop_grace: Duration::from_secs(5),
+    }
+}
+
+async fn services() -> (tempfile::TempDir, Services) {
+    let dir = crate::test_support::test_tempdir("intentd-jobs-");
+    let store = Store::open(&dir.path().join("db.sqlite")).await.unwrap();
+    (dir, Services::new_isolated(store))
+}
+
+/// What a [`Probe`] run does.
+#[derive(Clone)]
+enum Behavior {
+    Succeed(JobNext),
+    Fail,
+    /// Signals `started`, then waits forever; sets `dropped` when the run is
+    /// dropped.
+    Block {
+        started: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+    },
+}
+
+/// A handler that counts its runs and behaves as told.
+struct Probe {
+    spec: JobSpec,
+    runs: Arc<AtomicU32>,
+    behavior: Behavior,
+    /// The attempt each run saw.
+    attempts: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl Probe {
+    fn new(spec: JobSpec, behavior: Behavior) -> Arc<Self> {
+        Arc::new(Self {
+            spec,
+            runs: Arc::default(),
+            behavior,
+            attempts: Arc::default(),
+        })
+    }
+
+    fn runs(&self) -> u32 {
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl JobHandler for Probe {
+    fn spec(&self) -> JobSpec {
+        self.spec.clone()
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.attempts.lock().unwrap().push(ctx.run().attempt);
+        let behavior = self.behavior.clone();
+        Box::pin(async move {
+            match behavior {
+                Behavior::Succeed(next) => Ok(next),
+                Behavior::Fail => Err(Error::Internal("probe failed".into())),
+                Behavior::Block { started, dropped } => {
+                    let _flag = DropFlag(dropped);
+                    started.notify_one();
+                    std::future::pending::<Result<JobNext>>().await
+                }
+            }
+        })
+    }
+}
+
+fn periodic(kind: &str) -> JobSpec {
+    JobSpec::periodic(kind, HOUR)
+}
+
+fn blocking() -> (Behavior, Arc<Notify>, Arc<AtomicBool>) {
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    (
+        Behavior::Block {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        },
+        started,
+        dropped,
+    )
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(wait(), async {
+        while !done() {
+            // timing-guard: poll interval while waiting for the runner
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+async fn until_status(
+    store: &Store,
+    kind: &str,
+    what: &str,
+    mut done: impl FnMut(&intent_store::JobStatus) -> bool,
+) -> intent_store::JobStatus {
+    tokio::time::timeout(wait(), async {
+        loop {
+            if let Some(status) = store.job_status(kind, "").await.unwrap() {
+                if done(&status) {
+                    return status;
+                }
+            }
+            // timing-guard: poll interval while waiting for the runner
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+fn assert_within(actual: Duration, low: Duration, high: Duration, what: &str) {
+    assert!(
+        low <= actual && actual <= high,
+        "{what}: {actual:?} not in {low:?}..={high:?}"
+    );
+}
+
+fn handlers(probes: &[&Arc<Probe>]) -> Vec<Arc<dyn JobHandler>> {
+    probes
+        .iter()
+        .map(|p| Arc::clone(*p) as Arc<dyn JobHandler>)
+        .collect()
+}
+
+#[test]
+fn the_retry_delay_has_ten_percent_jitter_and_stays_bounded() {
+    assert_eq!(
+        jittered(Duration::from_secs(100), 0.0),
+        Duration::from_secs(90)
+    );
+    assert_eq!(
+        jittered(Duration::from_secs(100), 0.5),
+        Duration::from_secs(100)
+    );
+    assert_eq!(
+        jittered(Duration::from_secs(100), 1.0),
+        Duration::from_secs(110)
+    );
+    assert_eq!(
+        jittered(intent_store::JOB_DELAY_MAX, 1.0),
+        intent_store::JOB_DELAY_MAX,
+        "never past the store's limit"
+    );
+    for attempt in 1..=12 {
+        let base = intent_store::job_retry_delay(attempt, HOUR);
+        let delay = job_retry_after(attempt, Some(HOUR));
+        assert_within(delay, base * 9 / 10, base * 11 / 10, "jittered retry");
+    }
+    let one_shot = job_retry_after(30, None);
+    assert!(
+        one_shot <= HOUR * 11 / 10,
+        "a one-shot job backs off to an hour"
+    );
+}
+
+#[tokio::test]
+async fn a_due_job_runs_once_and_is_due_again_after_its_period() {
+    let (_dir, services) = services().await;
+    let probe = Probe::new(periodic("test.once"), Behavior::Succeed(JobNext::Period));
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .expect("an owner starts the runner");
+
+    let status = until_status(services.store(), "test.once", "the run to finish", |s| {
+        s.finished
+    })
+    .await;
+    // timing-guard: several polls, to see that the runner does not run it again
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        probe.runs(),
+        1,
+        "a done job is not due again before its period"
+    );
+    assert_eq!(*probe.attempts.lock().unwrap(), vec![1]);
+    assert_eq!(status.attempt, 0);
+    assert_eq!(status.last_error, None);
+    assert_within(status.due_in, HOUR.saturating_sub(SLACK), HOUR, "due after its period");
+    let lease = services
+        .store()
+        .acquire_job_lease("test.once", "", HOUR, 1)
+        .await
+        .unwrap();
+    assert!(lease.is_some(), "the runner released the job lease");
+    runner.abort();
+}
+
+#[tokio::test]
+async fn the_handler_sets_the_next_delay() {
+    let (_dir, services) = services().await;
+    let next = Duration::from_secs(300);
+    let probe = Probe::new(
+        periodic("test.next"),
+        Behavior::Succeed(JobNext::After(next)),
+    );
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    let status = until_status(services.store(), "test.next", "the run", |s| s.finished).await;
+    assert_within(
+        status.due_in,
+        next.saturating_sub(SLACK),
+        next,
+        "due after the handler's delay",
+    );
+    runner.abort();
+}
+
+#[tokio::test]
+async fn a_failure_backs_off_with_jitter() {
+    let (_dir, services) = services().await;
+    let probe = Probe::new(periodic("test.fail"), Behavior::Fail);
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    let status = until_status(services.store(), "test.fail", "the failure", |s| s.finished).await;
+    assert_eq!(status.attempt, 1);
+    assert!(status
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("probe failed"));
+    assert_eq!(
+        status.state,
+        JobState::Scheduled,
+        "a periodic job never goes dead"
+    );
+    // 30 s ± 10 %, less the time since the finish.
+    assert_within(
+        status.due_in,
+        Duration::from_secs(22),
+        Duration::from_secs(33),
+        "the first retry delay",
+    );
+    assert_eq!(probe.runs(), 1);
+    runner.abort();
+}
+
+#[tokio::test]
+async fn a_one_shot_job_goes_dead_after_its_max_attempts() {
+    let (_dir, services) = services().await;
+    let spec = JobSpec::one_shot("test.one-shot", "").with_max_attempts(1);
+    let probe = Probe::new(spec, Behavior::Fail);
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    let status = until_status(services.store(), "test.one-shot", "the job to die", |s| {
+        s.state == JobState::Dead
+    })
+    .await;
+    assert_eq!(status.attempt, 1);
+    assert!(status
+        .last_error
+        .as_deref()
+        .unwrap()
+        .contains("probe failed"));
+    assert_eq!(probe.runs(), 1);
+    runner.abort();
+}
+
+#[tokio::test]
+async fn a_one_shot_job_past_its_max_attempts_goes_dead_without_running() {
+    let (_dir, services) = services().await;
+    let store = services.store();
+    let kind = "test.crashed";
+    store
+        .ensure_job(&JobSeed {
+            kind,
+            key: "",
+            period: None,
+            first_delay: Duration::ZERO,
+            payload: None,
+        })
+        .await
+        .unwrap();
+    // Two runs that never finished (a crash each), due again at once.
+    for _ in 0..2 {
+        let lease = store
+            .acquire_job_lease(kind, "", HOUR, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .start_job(&lease, Duration::ZERO)
+            .await
+            .unwrap()
+            .unwrap();
+        store.release_lease(lease).await.unwrap();
+    }
+    let probe = Probe::new(
+        JobSpec::one_shot(kind, "").with_max_attempts(2),
+        Behavior::Succeed(JobNext::Period),
+    );
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    let status = until_status(store, kind, "the job to die", |s| s.state == JobState::Dead).await;
+    assert_eq!(
+        probe.runs(),
+        0,
+        "a job past its attempts does not run again"
+    );
+    assert!(status.last_error.unwrap().contains("attempts"));
+    runner.abort();
+}
+
+#[tokio::test]
+async fn a_one_shot_job_that_succeeds_is_deleted() {
+    let (_dir, services) = services().await;
+    let probe = Probe::new(
+        JobSpec::one_shot("test.once-only", "k1"),
+        Behavior::Succeed(JobNext::Period),
+    );
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    until("the one-shot run", || probe.runs() == 1).await;
+    tokio::time::timeout(wait(), async {
+        while services
+            .store()
+            .job_status("test.once-only", "k1")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            // timing-guard: poll interval while waiting for the runner
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the row goes on success");
+    runner.abort();
+}
+
+#[tokio::test]
+async fn a_drain_stops_the_runner_and_releases_the_running_job_lease() {
+    let (_dir, services) = services().await;
+    let (behavior, started, dropped) = blocking();
+    let probe = Probe::new(periodic("test.block"), behavior);
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    tokio::time::timeout(wait(), started.notified())
+        .await
+        .expect("the handler starts");
+
+    services.settings_tasks.close();
+    tokio::time::timeout(wait(), runner)
+        .await
+        .expect("the drain stops the runner")
+        .unwrap();
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the running handler was cancelled"
+    );
+    let status = services
+        .store()
+        .job_status("test.block", "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.finished, "a cancelled run records no result");
+    assert_eq!(status.attempt, 1, "it counts as an attempt");
+    assert!(
+        services
+            .store()
+            .acquire_job_lease("test.block", "", HOUR, 1)
+            .await
+            .unwrap()
+            .is_some(),
+        "the stopping runner released the job lease"
+    );
+}
+
+#[tokio::test]
+async fn an_aborted_runner_cancels_its_running_handlers() {
+    let (_dir, services) = services().await;
+    let (behavior, started, dropped) = blocking();
+    let probe = Probe::new(periodic("test.abort"), behavior);
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    tokio::time::timeout(wait(), started.notified())
+        .await
+        .expect("the handler starts");
+    runner.abort();
+    until("the handler to be dropped", || {
+        dropped.load(Ordering::SeqCst)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_local_cap_limits_concurrent_runs() {
+    let (_dir, services) = services().await;
+    let (first, started_a, _) = blocking();
+    let (second, started_b, _) = blocking();
+    let a = Probe::new(periodic("test.cap-a"), first);
+    let b = Probe::new(periodic("test.cap-b"), second);
+    let limits = JobLimits {
+        tenant_cap: 1,
+        ..fast()
+    };
+    let runner = services
+        .spawn_job_runner(handlers(&[&a, &b]), limits)
+        .unwrap();
+    tokio::select! {
+        () = started_a.notified() => {}
+        () = started_b.notified() => {}
+        () = tokio::time::sleep(wait()) => panic!("no job started"),
+    }
+    // timing-guard: several polls, to see that the runner starts no second job
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(a.runs() + b.runs(), 1, "one running job under a cap of 1");
+    runner.abort();
+}
+
+#[tokio::test]
+async fn a_failed_seed_does_not_stop_the_other_jobs() {
+    let (_dir, services) = services().await;
+    services
+        .store()
+        .ensure_job(&JobSeed {
+            kind: "test.reshaped",
+            key: "",
+            period: None,
+            first_delay: HOUR,
+            payload: None,
+        })
+        .await
+        .unwrap();
+    let reshaped = Probe::new(
+        periodic("test.reshaped"),
+        Behavior::Succeed(JobNext::Period),
+    );
+    let fine = Probe::new(periodic("test.fine"), Behavior::Succeed(JobNext::Period));
+    let runner = services
+        .spawn_job_runner(handlers(&[&reshaped, &fine]), fast())
+        .unwrap();
+    until("the other job to run", || fine.runs() == 1).await;
+    assert!(!runner.is_finished(), "the runner keeps running");
+    assert_eq!(reshaped.runs(), 0);
+    runner.abort();
+}
+
+#[tokio::test]
+async fn jobs_of_other_kinds_are_left_alone() {
+    let (_dir, services) = services().await;
+    services
+        .store()
+        .ensure_job(&JobSeed {
+            kind: "test.unknown",
+            key: "",
+            period: Some(HOUR),
+            first_delay: Duration::ZERO,
+            payload: None,
+        })
+        .await
+        .unwrap();
+    let known = Probe::new(periodic("test.known"), Behavior::Succeed(JobNext::Period));
+    let runner = services
+        .spawn_job_runner(handlers(&[&known]), fast())
+        .unwrap();
+    until("the known job to run", || known.runs() == 1).await;
+    let unknown = services
+        .store()
+        .job_status("test.unknown", "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!unknown.started, "no handler, no run");
+    runner.abort();
+}
+
+#[tokio::test]
+async fn a_replica_starts_no_runner() {
+    let (_dir, services) = services().await;
+    let (_holder, watching) = watch::channel(Some("orch-a".to_owned()));
+    let replica = services.with_replica(ReplicaState::new(watching));
+    let probe = Probe::new(periodic("test.replica"), Behavior::Succeed(JobNext::Period));
+    assert!(replica
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .is_none());
+    assert_eq!(replica.replica().unwrap().refused_starts(), 1);
+    assert!(
+        replica
+            .store()
+            .job_status("test.replica", "")
+            .await
+            .unwrap()
+            .is_none(),
+        "a replica seeds no job"
+    );
+    assert_eq!(probe.runs(), 0);
+}
+
+#[test]
+fn spec_defaults() {
+    let spec = JobSpec::periodic("test.defaults", HOUR);
+    assert_eq!(spec.lease_ttl, Duration::from_secs(60));
+    assert_eq!(spec.max_attempts, DEFAULT_MAX_ATTEMPTS);
+    assert_eq!(spec.first_delay, Duration::ZERO);
+    assert_eq!(spec.period, Some(HOUR));
+    assert_eq!(JobLimits::default().tenant_cap, 2);
+    assert_eq!(JobLimits::default().poll_max, Duration::from_secs(30));
+    assert_eq!(JobLimits::default().poll_min, Duration::from_secs(1));
+}

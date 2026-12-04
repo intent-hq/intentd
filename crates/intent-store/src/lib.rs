@@ -138,8 +138,8 @@ mod host_membership_repo;
 mod idempotency_repo;
 mod job_repo;
 pub use job_repo::{
-    job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_ERROR_MAX_BYTES,
-    JOB_LEASE_SCOPE_PREFIX,
+    job_retry_delay, DueJob, JobResult, JobRun, JobSeed, JobState, JobStatus, JOB_DELAY_MAX,
+    JOB_ERROR_MAX_BYTES, JOB_LEASE_SCOPE_PREFIX,
 };
 mod identity_transition_repo;
 pub use idempotency_repo::{IdempotencyClaim, IdempotencyReservation, IDEMPOTENCY_CLAIM_TTL};
