@@ -153,7 +153,7 @@ async fn a_due_job_runs_once_across_two_runners() {
     runner_b.abort();
 }
 
-/// Every `intent*` event, as `(level, rendered fields)`.
+/// Every event of the job runner, as `(level, rendered fields)`.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<(tracing::Level, String)>>>);
 
@@ -167,7 +167,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
             }
         }
         let meta = event.metadata();
-        if !meta.target().starts_with("intent") {
+        if !meta.target().starts_with("intent_services::jobs") {
             return;
         }
         let mut fields = Fields(format!("{}: ", meta.target()));
@@ -239,4 +239,43 @@ async fn a_closing_tenant_takes_no_job_until_it_opens_again() {
     })
     .await;
     runner.abort();
+}
+
+/// A pass stalled on the store does not hold up the drain: while another
+/// session holds the tenant's writer lock, the runner's first seed waits on
+/// it (up to the 15 s writer budget), and closing the settings tasks still
+/// stops the runner at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_drain_stops_a_runner_whose_pass_waits_on_the_store() {
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-stalled-{}", run_id());
+    let services = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await);
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tenant_writer WHERE tenant_id = $1 FOR UPDATE")
+        .bind(&tenant)
+        .fetch_one(&mut *held)
+        .await
+        .expect("hold the tenant writer lock");
+
+    let runs = Arc::new(AtomicU32::new(0));
+    let runner = services
+        .spawn_job_runner(
+            vec![Arc::new(Counter {
+                kind: "test.stalled".into(),
+                runs: Arc::clone(&runs),
+                hold: Duration::ZERO,
+            })],
+            fast(),
+        )
+        .unwrap();
+    // timing-guard: let the first pass reach the locked seed; the test holds either way
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    services.begin_settings_shutdown();
+    // fixed-deadline: allow — stays under the 15 s writer wait budget the stalled seed waits on
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("the drain stops the runner while its pass waits on the store")
+        .unwrap();
+    held.rollback().await.unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
 }

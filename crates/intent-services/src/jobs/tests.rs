@@ -560,3 +560,112 @@ fn spec_defaults() {
     assert_eq!(JobLimits::default().poll_max, Duration::from_secs(30));
     assert_eq!(JobLimits::default().poll_min, Duration::from_secs(1));
 }
+
+/// Due rows of kinds this runner has no handler for (a retired kind, a newer
+/// release's kind) never move; more of them than the due list holds must not
+/// hide this runner's own jobs.
+#[tokio::test]
+async fn due_rows_of_other_kinds_do_not_hide_this_runners_jobs() {
+    let (_dir, services) = services().await;
+    let limits = fast();
+    let rows = limits.tenant_cap * 4 + 1;
+    for n in 0..rows {
+        let key = format!("k{n}");
+        services
+            .store()
+            .ensure_job(&JobSeed {
+                kind: "test.gone",
+                key: &key,
+                period: Some(HOUR),
+                first_delay: Duration::ZERO,
+                payload: None,
+            })
+            .await
+            .unwrap();
+    }
+    // timing-guard: the retired rows must be due before the known one (SQLite due times are in ms)
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let known = Probe::new(periodic("test.known"), Behavior::Succeed(JobNext::Period));
+    let runner = services
+        .spawn_job_runner(handlers(&[&known]), limits)
+        .unwrap();
+    until("the known job to run", || known.runs() == 1).await;
+    runner.abort();
+}
+
+/// The settings drain waits for a running job: by the time
+/// `shutdown_settings` returns, the run was cancelled and its lease
+/// released, so the store can close after it.
+#[tokio::test]
+async fn the_settings_drain_waits_for_running_jobs_to_release_their_leases() {
+    let (_dir, services) = services().await;
+    let (behavior, started, dropped) = blocking();
+    let probe = Probe::new(periodic("test.drained"), behavior);
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    tokio::time::timeout(wait(), started.notified())
+        .await
+        .expect("the handler starts");
+
+    tokio::time::timeout(wait(), services.shutdown_settings())
+        .await
+        .expect("the drain finishes");
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the drain waited for the run to be cancelled"
+    );
+    assert!(
+        services
+            .store()
+            .acquire_job_lease("test.drained", "", HOUR, 1)
+            .await
+            .unwrap()
+            .is_some(),
+        "the drain waited for the run's lease to be released"
+    );
+    tokio::time::timeout(wait(), runner)
+        .await
+        .expect("the runner stops")
+        .unwrap();
+}
+
+/// A handler that asks to run again at once still waits `poll_min`: the
+/// runner never spins on the store.
+#[tokio::test]
+async fn a_zero_next_delay_waits_at_least_poll_min() {
+    let (_dir, services) = services().await;
+    let limits = JobLimits {
+        poll_min: Duration::from_millis(200),
+        poll_max: Duration::from_secs(1),
+        ..fast()
+    };
+    let probe = Probe::new(
+        periodic("test.eager"),
+        Behavior::Succeed(JobNext::After(Duration::ZERO)),
+    );
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), limits)
+        .unwrap();
+    until("the first run", || probe.runs() >= 1).await;
+    // timing-guard: a window of a few poll_min periods, to count the runs in it
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let runs = probe.runs();
+    assert!(runs <= 5, "{runs} runs in about 0.5 s at a 200 ms floor");
+    runner.abort();
+}
+
+/// A one-shot job with `max_attempts` 0 still gets one run.
+#[tokio::test]
+async fn a_one_shot_job_always_gets_one_attempt() {
+    let (_dir, services) = services().await;
+    let probe = Probe::new(
+        JobSpec::one_shot("test.zero-attempts", "").with_max_attempts(0),
+        Behavior::Succeed(JobNext::Period),
+    );
+    let runner = services
+        .spawn_job_runner(handlers(&[&probe]), fast())
+        .unwrap();
+    until("the run", || probe.runs() == 1).await;
+    runner.abort();
+}

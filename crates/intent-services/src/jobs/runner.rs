@@ -4,23 +4,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use intent_core::caller::{with_caller, Caller};
 use intent_core::Error;
 use intent_store::{DueJob, JobResult, LeaseKeeper, Store, JOB_DELAY_MAX};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
+use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 
 use super::{job_retry_after, JobContext, JobHandler, JobLimits, JobNext, JobSpec};
 use crate::Services;
 
-/// Why the runner stops before its next pass, or how long it sleeps.
+/// What a pass found.
 enum Pass {
-    /// Sleep this long.
+    /// Sleep this long before the next pass.
     Sleep(Duration),
     /// The tenant is not open: take nothing until it is.
     NotOpen,
     /// This process no longer owns the tenant: stop.
     NotOwner,
+    /// The drain began: stop.
+    Draining,
 }
 
 /// What a store error means for the runner.
@@ -47,14 +48,44 @@ struct Kind {
     seeded: bool,
 }
 
+/// The runs this runner started (on the settings task group, so the drain
+/// waits for them); dropping the runner aborts them.
+#[derive(Default)]
+struct Runs(Vec<JoinHandle<()>>);
+
+impl Drop for Runs {
+    fn drop(&mut self) {
+        for run in &self.0 {
+            run.abort();
+        }
+    }
+}
+
+/// Wakes the runner when a run ends, however it ends (a panic or an abort
+/// included), so its slot is used again at once.
+struct Ended(Arc<Notify>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!("job runner: a job run panicked; its lease lapses");
+        }
+        self.0.notify_one();
+    }
+}
+
 pub(super) struct JobRunner {
     services: Services,
     store: Store,
     kinds: HashMap<String, Kind>,
     limits: JobLimits,
     slots: Arc<Semaphore>,
-    running: JoinSet<()>,
+    runs: Runs,
+    ended: Arc<Notify>,
     stop: watch::Sender<bool>,
+    /// A job lease the pass in flight holds and has not handed to a run
+    /// yet: a stop that cuts the pass short releases it.
+    pending: Option<LeaseKeeper>,
     /// Whether the last pass found the tenant not open (logged once).
     closed: bool,
 }
@@ -72,7 +103,8 @@ impl JobRunner {
         };
         let mut kinds = HashMap::new();
         for handler in handlers {
-            let spec = handler.spec();
+            let mut spec = handler.spec();
+            spec.max_attempts = spec.max_attempts.max(1);
             if kinds.contains_key(&spec.kind) {
                 tracing::warn!(
                     kind = spec.kind,
@@ -96,9 +128,10 @@ impl JobRunner {
             kinds,
             limits,
             slots: Arc::new(Semaphore::new(slots)),
-            // request-scope: allow — the runner is owner work started by spawn_daemon (which records the tripwire); its runs bind Caller::Daemon
-            running: JoinSet::new(),
+            runs: Runs::default(),
+            ended: Arc::new(Notify::new()),
             stop: watch::channel(false).0,
+            pending: None,
             closed: false,
         }
     }
@@ -113,8 +146,11 @@ impl JobRunner {
         };
         tokio::pin!(fenced);
         let services = self.services.clone();
+        let ended = Arc::clone(&self.ended);
         let mut sleep = Duration::ZERO;
         loop {
+            // Every wait and every pass races the drain and the fence, so a
+            // pass stalled on the store does not hold up either.
             tokio::select! {
                 biased;
                 () = services.settings_tasks.closed() => break,
@@ -122,18 +158,22 @@ impl JobRunner {
                     tracing::info!("job runner: the tenant's fence fired; stopping");
                     break;
                 }
-                Some(ended) = self.running.join_next() => {
-                    if let Err(e) = ended {
-                        if e.is_panic() {
-                            tracing::error!(error = %e, "job runner: a job run panicked; its lease lapses");
-                        }
-                    }
-                }
+                () = ended.notified() => {}
                 () = tokio::time::sleep(sleep) => {}
             }
-            sleep = match self.pass().await {
+            let pass = tokio::select! {
+                biased;
+                () = services.settings_tasks.closed() => break,
+                () = &mut fenced => {
+                    tracing::info!("job runner: the tenant's fence fired; stopping");
+                    break;
+                }
+                pass = self.pass() => pass,
+            };
+            sleep = match pass {
                 Pass::Sleep(sleep) => sleep,
                 Pass::NotOpen => self.limits.poll_max,
+                Pass::Draining => break,
                 Pass::NotOwner => {
                     tracing::info!("job runner: this process no longer owns the tenant; stopping");
                     break;
@@ -143,24 +183,32 @@ impl JobRunner {
         self.shut_down().await;
     }
 
-    /// The drain: tell the runs to stop and release their leases, then
-    /// drop whatever is left after the grace.
+    /// Tells the runs to stop and release their leases, releases a lease a
+    /// cut-short pass held, and waits for the runs up to the grace; the
+    /// runs still going then are aborted (their leases lapse).
     async fn shut_down(mut self) {
         self.stop.send_replace(true);
-        let drained = tokio::time::timeout(self.limits.stop_grace, async {
-            while self.running.join_next().await.is_some() {}
+        let grace = self.limits.stop_grace;
+        if let Some(keeper) = self.pending.take() {
+            let _ = tokio::time::timeout(grace, keeper.release(&self.store)).await;
+        }
+        let runs = &mut self.runs.0;
+        let drained = tokio::time::timeout(grace, async {
+            for run in runs.iter_mut() {
+                let _ = run.await;
+            }
         })
         .await;
         if drained.is_err() {
             tracing::warn!(
-                running = self.running.len(),
-                "job runner: runs did not stop within the grace; dropping them (their leases lapse)"
+                "job runner: runs did not stop within the grace; aborting them (their leases lapse)"
             );
-            self.running.abort_all();
         }
+        // Dropping `self.runs` aborts whatever is left.
     }
 
     async fn pass(&mut self) -> Pass {
+        self.runs.0.retain(|run| !run.is_finished());
         match self.pass_inner().await {
             Pass::NotOpen => {
                 if !self.closed {
@@ -179,12 +227,23 @@ impl JobRunner {
         }
     }
 
+    /// The kinds this runner runs (seeded, with a handler).
+    fn runnable(&self) -> Vec<String> {
+        self.kinds
+            .iter()
+            .filter(|(_, kind)| kind.seeded)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     async fn pass_inner(&mut self) -> Pass {
         if let Some(stop) = self.seed().await {
             return stop;
         }
+        let runnable = self.runnable();
+        let kinds: Vec<&str> = runnable.iter().map(String::as_str).collect();
         let limit = self.limits.tenant_cap.saturating_mul(4);
-        let due = match self.store.due_jobs(limit).await {
+        let due = match self.store.due_jobs(&kinds, limit).await {
             Ok(due) => due,
             Err(e) => {
                 tracing::warn!(error = %e, "job runner: reading the due jobs failed");
@@ -192,9 +251,6 @@ impl JobRunner {
             }
         };
         for job in due {
-            if !self.kinds.get(&job.kind).is_some_and(|k| k.seeded) {
-                continue;
-            }
             let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
                 break;
             };
@@ -202,10 +258,10 @@ impl JobRunner {
                 return stop;
             }
         }
-        match self.store.next_job_due_in().await {
-            // Something is due that this pass could not take (held by
-            // another runner, no free slot, no handler): look again later;
-            // a run that ends here wakes the runner sooner.
+        match self.store.next_job_due_in(&kinds).await {
+            // A job is due that this pass could not take (another runner
+            // holds it, or no slot was free): look again later; a run that
+            // ends here wakes the runner sooner.
             Ok(Some(due_in)) if due_in.is_zero() => Pass::Sleep(self.limits.poll_max),
             Ok(Some(due_in)) => {
                 Pass::Sleep(due_in.clamp(self.limits.poll_min, self.limits.poll_max))
@@ -247,9 +303,12 @@ impl JobRunner {
         None
     }
 
-    /// Takes the due `job`: its lease, then its start, then a run on its
-    /// own task holding `slot`.
+    /// Takes the due `job`: its lease, then its start, then a run on the
+    /// settings task group holding `slot`.
     async fn take(&mut self, job: &DueJob, slot: OwnedSemaphorePermit) -> Option<Pass> {
+        if self.services.settings_tasks.is_closed() {
+            return Some(Pass::Draining);
+        }
         let kind = self.kinds.get(&job.kind)?;
         let spec = kind.spec.clone();
         let handler = Arc::clone(&kind.handler);
@@ -268,7 +327,9 @@ impl JobRunner {
                 return None;
             }
         };
-        let keeper = LeaseKeeper::keep(self.store.clone(), lease);
+        let keeper = self
+            .pending
+            .insert(LeaseKeeper::keep(self.store.clone(), lease));
         let retry_after = job_retry_after(job.attempt.saturating_add(1), spec.period);
         let started = {
             let held = keeper.lease().await;
@@ -277,6 +338,7 @@ impl JobRunner {
                 None => Ok(None),
             }
         };
+        let keeper = self.pending.take()?;
         let run = match started {
             Ok(Some(run)) => run,
             Ok(None) => {
@@ -310,29 +372,51 @@ impl JobRunner {
             fence: keeper.fence(),
             run,
         };
-        let stop = self.stop.subscribe();
-        self.running.spawn(with_caller(
-            Caller::Daemon,
-            run_one(self.store.clone(), handler, spec, keeper, ctx, stop, slot),
-        ));
-        None
+        let one = run_one(
+            self.services.clone(),
+            handler,
+            spec.max_attempts,
+            keeper,
+            ctx,
+            self.stop.subscribe(),
+            self.limits.poll_min,
+        );
+        let ended = Ended(Arc::clone(&self.ended));
+        let spawned = self.services.settings_tasks.spawn_draining(async move {
+            let _slot = slot;
+            let _ended = ended;
+            one.await;
+        });
+        match spawned {
+            Some(run) => {
+                self.runs.0.push(run);
+                None
+            }
+            // The drain began after the check above: the run never starts
+            // (its future, holding the lease, is dropped; the start counted
+            // as an attempt and the job is due at its retry time).
+            None => Some(Pass::Draining),
+        }
     }
 }
 
 /// One run: the handler under the lease's write guard, until it ends, the
-/// lease is lost or the runner stops; then its result and the release.
+/// lease is lost, or the runner or the drain stops it; then its result and
+/// the release.
 async fn run_one(
-    store: Store,
+    services: Services,
     handler: Arc<dyn JobHandler>,
-    spec: JobSpec,
+    max_attempts: u32,
     keeper: LeaseKeeper,
     ctx: JobContext,
     mut stop: watch::Receiver<bool>,
-    _slot: OwnedSemaphorePermit,
+    next_min: Duration,
 ) {
+    let store = services.store().clone();
     let run = ctx.run().clone();
     let ran = tokio::select! {
         biased;
+        () = services.settings_tasks.closed() => None,
         _ = stop.wait_for(|stop| *stop) => None,
         () = keeper.fired() => {
             tracing::info!(kind = run.kind, key = run.key, "job runner: the job lease was lost; the run records nothing");
@@ -348,7 +432,7 @@ async fn run_one(
         Ok(next) => JobResult::Done {
             next: match next {
                 JobNext::Period => None,
-                JobNext::After(after) => Some(after.min(JOB_DELAY_MAX)),
+                JobNext::After(after) => Some(after.clamp(next_min, JOB_DELAY_MAX)),
             },
         },
         Err(e) => {
@@ -358,7 +442,7 @@ async fn run_one(
                 tracing::warn!(kind = run.kind, key = run.key, attempt = run.attempt, error = %e, "job run failed");
             }
             let error = e.to_string();
-            if run.period.is_none() && run.attempt >= spec.max_attempts {
+            if run.period.is_none() && run.attempt >= max_attempts {
                 JobResult::Dead { error }
             } else {
                 JobResult::Failed {

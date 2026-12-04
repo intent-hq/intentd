@@ -7,37 +7,48 @@
 //! runner ([`Services::spawn_job_runner`]) seeds every handler's job, then
 //! in each pass:
 //!
-//! 1. reads the due jobs, the oldest due first;
-//! 2. for each job it has a handler and a free local slot for, acquires the
-//!    job lease (`None` while another run holds it, or while the tenant
-//!    holds [`JobLimits::tenant_cap`] job leases in any process) and keeps
-//!    it renewed ([`LeaseKeeper`]);
+//! 1. reads the due jobs of its kinds, the oldest due first (due rows of
+//!    other kinds, such as a retired kind, never fill the list);
+//! 2. for each job it has a free local slot for, acquires the job lease
+//!    (`None` while another run holds it, or while the tenant holds
+//!    [`JobLimits::tenant_cap`] job leases in any process) and keeps it
+//!    renewed ([`LeaseKeeper`]);
 //! 3. starts the run under the lease, which makes the job due again at its
-//!    retry time should the run never finish (a crash, a lost lease);
-//! 4. runs the handler inside the lease's write guard, and records the
-//!    result and the next due time;
+//!    retry time should the run never finish (a crash, a lost lease, a
+//!    stop);
+//! 4. runs the handler on the settings task group, inside the lease's write
+//!    guard, and records the result and the next due time;
 //! 5. sleeps until the next job is due, between [`JobLimits::poll_min`] and
 //!    [`JobLimits::poll_max`] (another process may add or move jobs), or
 //!    until a run ends.
 //!
 //! Policy lives here, not in the store: the retry delay (the store's
-//! [`job_retry_delay`], capped at the period or an hour, ±10 % jitter) and
-//! [`JobSpec::max_attempts`] for a one-shot job. A periodic job never gives
-//! up. Delivery is at least once, so every handler must be safe to repeat.
+//! [`job_retry_delay`], capped at the period or an hour, ±10 % jitter),
+//! [`JobSpec::max_attempts`] for a one-shot job, and a floor of
+//! [`JobLimits::poll_min`] on a handler's next delay. A periodic job never
+//! gives up. Delivery is at least once, so every handler must be safe to
+//! repeat.
 //!
-//! Stopping:
-//! - the drain (the settings task group closes): the runner takes no more
-//!   jobs, cancels the running handlers at their next await and releases
-//!   their leases (bounded by [`JobLimits::stop_grace`]); a cancelled run
-//!   records no result and is due again at its retry time;
-//! - the tenant's self-fence, or a write refused with `NotOwner`: the runner
-//!   stops, and its running handlers are dropped (their leases lapse);
-//! - an abort (`JoinHandle::abort`): the running handlers are dropped with
-//!   it;
-//! - a tenant that is not open (`TenantClosed`): the runner takes no job,
+//! Stopping. Every wait and every pass races the drain and the tenant's
+//! fence, so a pass stalled on the store holds up neither.
+//! - The drain (the settings task group closes): the runner takes no more
+//!   jobs, and each running handler is cancelled at its next await and
+//!   releases its lease. The runs are tasks of the settings task group, so
+//!   the drain (`Services::shutdown_settings`) waits for them before the
+//!   store closes. A cancelled run records no result and is due again at
+//!   its retry time.
+//! - The tenant's self-fence, or a write refused with `NotOwner`: the runner
+//!   stops and tells its runs to stop and release their leases, waiting up
+//!   to [`JobLimits::stop_grace`]; a release the fence refuses leaves the
+//!   lease to lapse by its TTL.
+//! - A lease the stopped pass had just acquired is released too, unless the
+//!   stop cut the acquire itself short: that lease lapses by its TTL.
+//! - An abort (`JoinHandle::abort`): the runs are aborted with it, and
+//!   their leases lapse.
+//! - A tenant that is not open (`TenantClosed`): the runner takes no job,
 //!   logs that at INFO once, and polls every [`JobLimits::poll_max`] until
-//!   the tenant opens again;
-//! - a lost job lease: its handler is dropped and records nothing.
+//!   the tenant opens again.
+//! - A lost job lease: its handler is dropped and records nothing.
 //!
 //! A replica never runs jobs: [`Services::spawn_job_runner`] refuses to
 //! start there ([`Services::refuse_owner_start`]).
@@ -87,7 +98,9 @@ pub struct JobSpec {
     /// The job lease's TTL.
     pub lease_ttl: Duration,
     /// A one-shot job goes dead once this many runs failed or never
-    /// finished. A periodic job ignores it.
+    /// finished (at least 1). A run cancelled by a drain or a lost lease
+    /// counts too, so a long one-shot job interrupted by this many restarts
+    /// goes dead. A periodic job ignores it.
     pub max_attempts: u32,
     /// Input for the run (JSON), kept from the first seed.
     pub payload: Option<String>,
@@ -103,7 +116,10 @@ impl JobSpec {
         }
     }
 
-    /// A one-shot job (`kind`, `key`), due at once.
+    /// A one-shot job (`kind`, `key`), due at once. A runner seeds its
+    /// handlers' jobs each time it starts, so a handler's one-shot job runs
+    /// once per runner start (its row goes on success); a dead one stays
+    /// dead.
     #[must_use]
     pub fn one_shot(kind: &str, key: &str) -> Self {
         Self {
@@ -190,8 +206,11 @@ impl JobContext {
 }
 
 /// One kind of job. Its run must be safe to repeat (delivery is at least
-/// once); the runner runs it inside the job lease's write guard, so a run
-/// whose lease was lost writes nothing.
+/// once). The runner runs it inside the job lease's write guard, so on
+/// Postgres a run whose lease was lost writes nothing (`LeaseLost`); the
+/// `SQLite` store does not guard writes by lease (one process per file). A
+/// task the handler spawns leaves the guard unless it inherits it
+/// (`intent_store::inherit_lease_write_guards`).
 pub trait JobHandler: Send + Sync + 'static {
     /// The job this handler runs; read once, when the runner starts.
     fn spec(&self) -> JobSpec;
@@ -206,13 +225,14 @@ pub struct JobLimits {
     /// Concurrent job runs of the tenant across every process (the store
     /// counts live job leases) and in this runner.
     pub tenant_cap: u32,
-    /// The shortest sleep between two passes.
+    /// The shortest sleep between two passes, and the shortest next delay
+    /// a handler gets.
     pub poll_min: Duration,
     /// The longest sleep between two passes, so the runner sees jobs that
     /// another process added or moved.
     pub poll_max: Duration,
-    /// How long a drain waits for the running handlers to release their
-    /// leases before it drops them.
+    /// How long a stopping runner waits for its runs to release their
+    /// leases before it aborts them.
     pub stop_grace: Duration,
 }
 
