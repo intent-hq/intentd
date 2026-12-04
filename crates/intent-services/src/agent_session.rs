@@ -2890,14 +2890,15 @@ impl Services {
 
     /// Arm the reminder turn for `jobs` when any of them was not reminded
     /// before; `false` when every job already was (each job is reminded
-    /// once) or the turn ending is itself a reminder turn (an agent that
-    /// answers a reminder by starting another job is not reminded again).
-    /// Jobs that stopped running are forgotten.
+    /// once) or `reminder_turn` (the turn ending is itself a reminder turn:
+    /// an agent that answers a reminder by starting another job is not
+    /// reminded again). Jobs that stopped running are forgotten.
     pub(crate) fn arm_background_job_reminder(
         &self,
         agent_id: &AgentId,
         generation: &str,
         jobs: &[crate::agent_workers::RunningWorker],
+        reminder_turn: bool,
     ) -> bool {
         let keys: HashSet<String> = jobs
             .iter()
@@ -2908,7 +2909,6 @@ impl Services {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = map.entry(agent_id.clone()).or_default();
-        let reminder_turn = std::mem::take(&mut state.reminder_turn);
         state.reminded.retain(|k| keys.contains(k));
         if reminder_turn || keys.is_subset(&state.reminded) {
             state.reminded.extend(keys);
@@ -2939,14 +2939,28 @@ impl Services {
         }
     }
 
-    /// Take the armed reminder turn for `agent_id`, if any. Worker-abort
-    /// paths also call this to discard a stale reminder.
+    /// Take the armed reminder turn for `agent_id`, if any, and clear the
+    /// reminder-turn marker. Worker-abort paths also call this to discard
+    /// stale reminder state.
     pub(crate) fn take_background_job_reminder(&self, agent_id: &AgentId) -> Option<String> {
         self.background_job_reminders
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(agent_id)
-            .and_then(|state| state.armed.take())
+            .and_then(|state| {
+                state.reminder_turn = false;
+                state.armed.take()
+            })
+    }
+
+    /// Whether the turn now ending is a reminder turn; clears the marker, so
+    /// it never outlives that turn.
+    pub(crate) fn take_background_job_reminder_turn(&self, agent_id: &AgentId) -> bool {
+        self.background_job_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(agent_id)
+            .is_some_and(|state| std::mem::take(&mut state.reminder_turn))
     }
 
     /// Record that the turn worker is injecting a reminder turn: that turn's
@@ -5267,7 +5281,8 @@ impl Services {
         // every job was reminded, the idle carries `unwatchedBackgroundJobs`
         // so the parent's wake flags the stall. A monitor-wake turn
         // (`required`) has no worker to inject the reminder, so it only
-        // stamps.
+        // stamps. The reminder-turn marker is consumed on every turn end.
+        let reminder_turn = self.take_background_job_reminder_turn(agent_id);
         let unwatched_jobs = if matches!(&result, Ok(stop) if *stop != StopReason::Cancelled)
             && !truncation_redrive
             && !questions_persisted
@@ -5279,7 +5294,7 @@ impl Services {
         };
         let background_job_reminder = !required
             && unwatched_jobs.as_ref().is_some_and(|(generation, jobs)| {
-                self.arm_background_job_reminder(agent_id, generation, jobs)
+                self.arm_background_job_reminder(agent_id, generation, jobs, reminder_turn)
             });
         // Abnormal finish reason (PROTOCOL §7): a turn that resolved with a
         // non-`end_turn` stop reason (`refusal`, `max_tokens`,
