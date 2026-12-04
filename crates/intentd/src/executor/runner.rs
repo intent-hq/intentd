@@ -2006,9 +2006,6 @@ impl Runner {
         }
     }
 
-    /// The GitHub repositories `agent`'s new checkout may be seeded from:
-    /// its workspace's (top-level `forge` or sub-agent `forgeFetch`) and
-    /// each submodule's the launch named.
     /// After a new checkout of `agent`'s own with a warm script: build the
     /// repository's warm template in the background when one is due, at
     /// the agent's base and pins, so later checkouts start warm. One build
@@ -2040,6 +2037,9 @@ impl Runner {
         });
     }
 
+    /// The GitHub repositories `agent`'s new checkout may be seeded from:
+    /// its workspace's (top-level `forge` or sub-agent `forgeFetch`) and
+    /// each submodule's the launch named.
     fn forge_seed(agent: &Agent) -> Option<intent_git::node_git::ForgeSeed> {
         let url = agent
             .forge

@@ -22,6 +22,13 @@ const WARM_DIRS: &str = ".warm";
 /// The template's state file, in its `.warm` folder.
 const STATE_FILE: &str = "state.json";
 
+/// The last failed build, in the `.warm` folder: the same script is not
+/// tried again before `refreshHours`.
+const FAILED_FILE: &str = "failed.json";
+
+/// The prefix an old template is renamed to before it is deleted.
+const OLD_PREFIX: &str = ".old-";
+
 /// Test seam: copy bytes where the disk cannot copy on write, so a test
 /// on such a disk (Linux CI's ext4) still covers warm checkouts. Never set
 /// it in production: a byte copy of build output can be very large.
@@ -37,6 +44,14 @@ struct WarmState {
     script_sha256: String,
     /// When it was built, in seconds since the Unix epoch.
     built_at: u64,
+}
+
+/// The last failed build of a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WarmFailed {
+    script_sha256: String,
+    failed_at: u64,
 }
 
 /// What [`CheckoutCache::warm_copy`] did.
@@ -98,15 +113,26 @@ impl CheckoutCache {
 
     /// Whether `repo_key` needs a new template for `script`: it has none,
     /// its template was built with another script, or it is at least
-    /// `refresh_hours` old.
+    /// `refresh_hours` old. A build of `script` that failed less than
+    /// `refresh_hours` ago is not tried again yet.
     #[must_use]
     pub fn warm_build_due(&self, repo_key: &str, script: &str, refresh_hours: u32) -> bool {
+        let max_age = Duration::from_secs(u64::from(refresh_hours.max(1)) * 3600).as_secs();
+        let hash = script_sha256(script);
+        let failed = self
+            .warm_dir(repo_key)
+            .ok()
+            .and_then(|dir| std::fs::read(dir.join(FAILED_FILE)).ok())
+            .and_then(|body| serde_json::from_slice::<WarmFailed>(&body).ok());
+        if failed.is_some_and(|failed| {
+            failed.script_sha256 == hash && now_secs().saturating_sub(failed.failed_at) < max_age
+        }) {
+            return false;
+        }
         let Some(state) = self.warm_state(repo_key) else {
             return true;
         };
-        let max_age = Duration::from_secs(u64::from(refresh_hours.max(1)) * 3600);
-        state.script_sha256 != script_sha256(script)
-            || now_secs().saturating_sub(state.built_at) >= max_age.as_secs()
+        state.script_sha256 != hash || now_secs().saturating_sub(state.built_at) >= max_age
     }
 
     /// Copy the ignored directories of `repo_key`'s template into the new
@@ -143,7 +169,12 @@ impl CheckoutCache {
             } else {
                 template.join(root)
             };
-            if !from.join(".git").exists() {
+            let to = if root.is_empty() {
+                worktree.to_path_buf()
+            } else {
+                worktree.join(root)
+            };
+            if !from.join(".git").exists() || !to.join(".git").exists() {
                 continue;
             }
             let mut list = self.git.command(&from);
@@ -161,6 +192,7 @@ impl CheckoutCache {
                     "node-git-failed: list the warm template's ignored files in {root:?}"
                 )));
             }
+            let mut candidates = Vec::new();
             for entry in output.stdout.split(|byte| *byte == 0) {
                 let Ok(entry) = std::str::from_utf8(entry) else {
                     continue;
@@ -192,8 +224,20 @@ impl CheckoutCache {
                 {
                     continue;
                 }
-                wanted.push(path);
+                candidates.push((dir.to_owned(), path));
             }
+            // Only what the checkout ignores too: its own ignore rules may
+            // differ from the template's commit, and a copy must never show
+            // up as untracked.
+            let ignored = self
+                .ignored_dirs(&to, candidates.iter().map(|(dir, _)| dir.as_str()))
+                .await?;
+            wanted.extend(
+                candidates
+                    .into_iter()
+                    .filter(|(dir, _)| ignored.contains(dir))
+                    .map(|(_, path)| path),
+            );
         }
         let worktree = worktree.to_path_buf();
         let copied = tokio::task::spawn_blocking(move || {
@@ -220,6 +264,48 @@ impl CheckoutCache {
         .await
         .map_err(|error| Error::Internal(format!("warm copy task: {error}")))??;
         Ok(Some(WarmCopied { dirs: copied }))
+    }
+
+    /// Which of `dirs` (relative to the work tree `repo`) `repo`'s own
+    /// ignore rules ignore, as directories.
+    async fn ignored_dirs<'d>(
+        &self,
+        repo: &Path,
+        dirs: impl Iterator<Item = &'d str>,
+    ) -> Result<std::collections::HashSet<String>> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut input = Vec::new();
+        for dir in dirs {
+            input.extend_from_slice(dir.as_bytes());
+            input.extend_from_slice(b"/\0");
+        }
+        if input.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut check = self.git.command(repo);
+        check
+            .args(["check-ignore", "--stdin", "-z"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = check.spawn().map_err(io)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&input).await.map_err(io)?;
+        }
+        let output = child.wait_with_output().await.map_err(io)?;
+        // 1: none of them is ignored.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(Error::Internal(
+                "node-git-failed: check the checkout's ignore rules".into(),
+            ));
+        }
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .filter_map(|entry| entry.strip_suffix('/'))
+            .map(str::to_owned)
+            .collect())
     }
 
     /// Build a new template of `repo_key` at `base`, with `pins` (whose
@@ -260,27 +346,56 @@ impl CheckoutCache {
                     script_sha256: script_sha256(script),
                     built_at: now_secs(),
                 };
-                write_state(&dir, &state)?;
+                write_json(&dir, STATE_FILE, &state)?;
+                let _ = std::fs::remove_file(dir.join(FAILED_FILE));
                 true
             }
-            Ok(()) => false,
-            Err(error) => {
-                tracing::warn!(%error, "node git: could not add the warm template");
+            added => {
+                if let Err(error) = added {
+                    tracing::warn!(%error, "node git: could not add the warm template");
+                }
+                let failed = WarmFailed {
+                    script_sha256: script_sha256(script),
+                    failed_at: now_secs(),
+                };
+                write_json(&dir, FAILED_FILE, &failed)?;
                 false
             }
         };
-        // Every build but the published one goes, once no copy reads it.
+        // Every build but the published one goes: renamed aside while no
+        // copy reads it, then deleted without holding up copies.
         let keep = self.warm_state(repo_key).map(|state| state.build);
+        let mut old = Vec::new();
         {
             let _writing = self.warm.write().await;
             for entry in std::fs::read_dir(&dir).map_err(io)?.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if entry.path().is_dir() && keep.as_deref() != Some(name.as_str()) {
-                    if let Err(error) = std::fs::remove_dir_all(entry.path()) {
-                        tracing::warn!(%error, "node git: could not delete an old warm template");
+                if !entry.path().is_dir() || keep.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                if name.starts_with(OLD_PREFIX) {
+                    old.push(entry.path());
+                    continue;
+                }
+                let aside = dir.join(format!("{OLD_PREFIX}{name}"));
+                match std::fs::rename(entry.path(), &aside) {
+                    Ok(()) => old.push(aside),
+                    Err(error) => {
+                        tracing::warn!(%error, "node git: could not set an old warm template aside");
                     }
                 }
             }
+        }
+        let deleted = tokio::task::spawn_blocking(move || {
+            for path in old {
+                if let Err(error) = std::fs::remove_dir_all(&path) {
+                    tracing::warn!(%error, "node git: could not delete an old warm template");
+                }
+            }
+        })
+        .await;
+        if let Err(error) = deleted {
+            tracing::warn!(%error, "node git: the warm template delete task failed");
         }
         let _serial = self.lock.lock().await;
         self.prune_cache(&cache).await?;
@@ -341,13 +456,13 @@ impl CheckoutCache {
     }
 }
 
-/// Publish `state` in `dir`: written aside, then renamed over.
-fn write_state(dir: &Path, state: &WarmState) -> Result<()> {
-    let body = serde_json::to_vec(state)
-        .map_err(|error| Error::Internal(format!("encode the warm state: {error}")))?;
-    let staged = dir.join(format!(".{STATE_FILE}.tmp"));
+/// Write `value` to `dir/name`: written aside, then renamed over.
+fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    let body = serde_json::to_vec(value)
+        .map_err(|error| Error::Internal(format!("encode {name}: {error}")))?;
+    let staged = dir.join(format!(".{name}.tmp"));
     std::fs::write(&staged, body).map_err(io)?;
-    std::fs::rename(&staged, dir.join(STATE_FILE)).map_err(io)
+    std::fs::rename(&staged, dir.join(name)).map_err(io)
 }
 
 /// Copy `from` to the new `to`: on write, or bytes under [`BYTE_COPY_ENV`].

@@ -1397,6 +1397,15 @@ fn allow_warm_byte_copy() {
 
 const WARM: &str = "warm script";
 
+/// `worktree`, ignoring `rules` as its own `.gitignore` would.
+fn ignoring(worktree: std::path::PathBuf, rules: &str) -> std::path::PathBuf {
+    let exclude = git(&worktree, &["rev-parse", "--git-path", "info/exclude"]);
+    let exclude = worktree.join(exclude);
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(exclude, rules).unwrap();
+    worktree
+}
+
 /// A warm template whose script left an ignored directory, an ignored
 /// file and an untracked directory that is not ignored.
 async fn warm_template(fixture: &Fixture) {
@@ -1432,7 +1441,7 @@ async fn a_new_checkout_gets_only_the_warm_templates_ignored_directories() {
     fixture.checkout("first").await;
     warm_template(&fixture).await;
 
-    let worktree = fixture.checkout("second").await;
+    let worktree = ignoring(fixture.checkout("second").await, "node_modules/\n");
     let copied = fixture
         .cache
         .warm_copy("repo-1", &worktree, &[])
@@ -1445,7 +1454,24 @@ async fn a_new_checkout_gets_only_the_warm_templates_ignored_directories() {
     );
     assert!(!worktree.join("build.log").exists(), "an ignored file");
     assert!(!worktree.join("scratch").exists(), "not ignored");
-    assert!(!worktree.join(".gitignore").exists(), "not ignored");
+}
+
+#[tokio::test]
+async fn a_warm_copy_skips_what_the_checkout_does_not_ignore() {
+    allow_warm_byte_copy();
+    let fixture = Fixture::new();
+    fixture.checkout("first").await;
+    warm_template(&fixture).await;
+    let worktree = fixture.checkout("second").await;
+
+    let copied = fixture
+        .cache
+        .warm_copy("repo-1", &worktree, &[])
+        .await
+        .unwrap();
+    assert_eq!(copied, Some(WarmCopied { dirs: 0 }));
+    assert!(!worktree.join("node_modules").exists());
+    assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
 }
 
 #[tokio::test]
@@ -1454,7 +1480,7 @@ async fn a_warm_copy_never_replaces_what_the_checkout_has() {
     let fixture = Fixture::new();
     fixture.checkout("first").await;
     warm_template(&fixture).await;
-    let worktree = fixture.checkout("second").await;
+    let worktree = ignoring(fixture.checkout("second").await, "node_modules/\n");
     std::fs::create_dir_all(worktree.join("node_modules")).unwrap();
     std::fs::write(worktree.join("node_modules/own"), "mine\n").unwrap();
 
@@ -1488,7 +1514,7 @@ async fn a_warm_copy_never_writes_through_a_symlink_in_the_checkout() {
         .await
         .unwrap();
     assert!(built);
-    let worktree = fixture.checkout("second").await;
+    let worktree = ignoring(fixture.checkout("second").await, "node_modules/\n");
     let outside = fixture.node.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::os::unix::fs::symlink(&outside, worktree.join("app")).unwrap();
@@ -1535,7 +1561,7 @@ async fn a_failed_warm_script_keeps_the_previous_template() {
     );
     assert_eq!(worktrees.matches("worktree ").count(), 3, "{worktrees}");
 
-    let worktree = fixture.checkout("second").await;
+    let worktree = ignoring(fixture.checkout("second").await, "node_modules/\n");
     fixture
         .cache
         .warm_copy("repo-1", &worktree, &[])
@@ -1561,4 +1587,28 @@ async fn a_warm_template_is_due_when_missing_old_or_built_by_another_script() {
     std::fs::write(&state, body.to_string()).unwrap();
     assert!(fixture.cache.warm_build_due("repo-1", WARM, 24));
     assert!(!fixture.cache.warm_build_due("repo-1", WARM, 48));
+}
+
+#[tokio::test]
+async fn a_failed_warm_script_is_not_run_again_until_the_refresh_interval() {
+    allow_warm_byte_copy();
+    let fixture = Fixture::new();
+    fixture.checkout("first").await;
+    let failed = fixture
+        .cache
+        .warm_build("repo-1", &fixture.base, &[], WARM, async |_| false)
+        .await
+        .unwrap();
+    assert!(!failed);
+    assert!(!fixture.cache.warm_build_due("repo-1", WARM, 24));
+    assert!(fixture.cache.warm_build_due("repo-1", "fixed script", 24));
+    let marker = fixture.node.path().join("cache/repo-1.warm/failed.json");
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    body["failedAt"] = serde_json::json!(body["failedAt"].as_u64().unwrap() - 24 * 3600);
+    std::fs::write(&marker, body.to_string()).unwrap();
+    assert!(fixture.cache.warm_build_due("repo-1", WARM, 24));
+
+    warm_template(&fixture).await;
+    assert!(!marker.exists(), "a published build clears the failure");
 }
