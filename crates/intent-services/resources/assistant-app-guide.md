@@ -1195,8 +1195,8 @@ an agent is a particular conversation doing work.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/components/chat/questions/QuestionWizard.svelte. -->
 
-Pending agent questions appear in a decision card in the condensed conversation;
-in full transcript view they open above the composer. Paste images into
+Pending agent questions open above the composer; with **Collapse intermediate
+output** on, they appear under the agent's message instead. Paste images into
 **Or type your own answer…** to attach removable previews and send them with your
 answers, with or without text.
 
@@ -1208,93 +1208,43 @@ message is present, **Up Arrow** in an empty composer edits that message first.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/TipTapEditor.svelte; src/lib/utils/user-message-presentation.ts. -->
 
-<!-- LiveRequestConversation.svelte renders ordinary transcripts without inventing
-request lifecycle or causal ownership. RequestConversation.svelte's explicit
-request-status pills and late-request routing still require authoritative inputs;
-do not promote those unavailable states as normal chat options. -->
+With **Collapse intermediate output** on, your own messages stay as full bubbles.
+While the agent works, a **Working** row shows the elapsed time and a short preview
+of its latest activity; when it finishes, the work folds behind **Worked for**
+above the final reply. Select either row to read the full trace. A prompt stays
+pinned at the top while you read its reply.
 
-Your own messages remain full user bubbles throughout the condensed conversation.
-In these unreleased test builds, live and completed work use a compact
-elapsed-time control. Progress text stays inside the work disclosure while
-the agent works or after an interruption; interrupted text uses the same quiet
-style. While work is active, its preview uses the same fading edges as grouped
-activity and follows the latest lines. Scroll within it to review recent activity;
-select the work control to read the full original trace. The final successful
-reply stays visible outside the disclosure. A prompt
-pins while you read its reply.
-In unreleased test builds, automatic updates use compact, muted rows with the same
-icons as their watch tray rows: an hourglass for hooks, a terminal for scripts, the PR
-icon for PRs, and the sending agent's avatar for agent messages. Each delivered update
-remains available in its own row. Titles describe what happened,
-such as **#232 got a new comment** or **!18 checks restarted**; the full project
-identity stays available in the original details and accessible names. Script rows
-show their reported outcome; agent rows name the agent and its reported action.
-A compact summary shows the update count and latest title. Select it to open every
-update, and select it again to close the list. While the agent responds to a
-notification, its collapsed row shows a loader and a rolling preview of current work. Completion
-bookkeeping with no report or reply stays out of the summary and its count;
-message links, search, and full transcript view can still reveal the originals.
-Open a trigger title to see each original event and paired response in order.
-An open row keeps its title and time visible at the top as you
-read the indented details below it; work details appear only when the agent used
-tools or reasoning. Automatic updates cannot hide the first answer
-to your request: a reply written while updates arrived stays with your message.
-Rows with recorded failures remain visible when older updates are hidden.
-Each row opens and closes independently, so several responses can stay open.
-Use **Tab** to focus a title and **Enter** or **Space** to open or close its row.
-In these unreleased test builds, opening **Task updated** shows task titles and
-statuses from the delivered snapshot directly, with the event time. Select a task
-title to open its note in the corresponding workspace. A recorded status change
-can show the previous → current status and the named person or agent when supplied;
-a snapshot reports current status only. Removed tasks are counted as removed.
-Failed runs use a distinct error icon in their own update rows; the group summary
-stays neutral. Run IDs and output instructions stay in each update's details until opened;
-search opens the matching details. Work for each reply is available independently.
-Unknown historical updates are kept in chronological order; the app does not label their request
-as done or assign them to a different request.
-Pending questions and proposals remain visible outside quiet update groups.
-Search and message links open the group and work details containing the original
-content. Source details, message actions, waits, failures, and recovery controls
-remain available. File-change and commit links stay with their original reply.
-Work durations are rounded to one unit. System interruption notices
-use a quiet marked row between replies.
-In unreleased test builds, the utility controls above the composer form one
-rounded watch tray. Its bottom row has one text category per kind that has items:
-PRs, Hooks, Scripts, Agents (watched agents and background tasks), Updates, and
-Events, each with a small count. At rest the tray is only as wide as its
-categories; it widens while you hover, focus, or open it. In a narrow chat the categories stay on one
-line and scroll sideways, with a soft fade on the side that has more. Hover or focus a category
-to open its list under a plain heading inside the tray; moving to another category slides the list over,
-and the tray closes shortly after the pointer leaves. Click a category to keep it open, and click it again or press
-**Escape** to close it. Use the arrow keys to move between categories, **Up** to
-enter the list, and **Down** to return. Each row shows the item's title and its
-status; statuses that need you, such as failing checks, appear in full contrast,
-and a category with such an item shows a small dot. The conversation scrolls softly
-under the tray, and the button that jumps to the latest message sits at the
-right end of the category row. Select a row to open its details card with the
-title, the main status, and its actions. In a PR or MR card, select the title to
-open it in the app; the corner control opens it in your browser. **Check & send**
-runs a fresh check and sends pending updates, and the eye icon stops watching. A
-hook card shows its next run, interval, expiry, and run count on one line. Agent
-rows show each agent's avatar and status and open that agent. **Updates** holds
-background notifications from scripts, watches, and other agents waiting for the
-assistant. Updates and past events list one row each with their age; open one to
-see its result. Script and hook updates show their reported status; PR and MR
-details keep their review link. Agent messages and reports keep their authored
-content.
-Unavailable actions remain disabled. For all intermediate messages, tool calls,
-and reasoning inline, turn on **Settings → Appearance → Show full
-transcript**. Automatic updates show their source category inline in both views. This
-choice is saved on this device; previously saved transcript choices are kept.
+Automatic updates from hooks, scripts, PRs, and other agents collapse into one
+muted row with the update count and latest title. Select it to list every update,
+and select an update's title to see the original event and the agent's response.
+Each update uses the same icon as its watch tray row; failed runs show an error
+icon. The agent's closing answer to a run of updates, and any reply with images,
+files, or a question for you, appears below the row; short "no change" notes stay
+inside it. Updates never hide the reply to your own request. Pending proposals
+are listed in the watch tray. Search and message links open the rows that
+contain the match.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/{ChatPanel,LiveRequestConversation,RequestBackgroundGroup,RequestReply,ConversationResponse,ConversationResponseSegment,WorkActivitySummary,WorkActivityPreview,CylinderScroller,AutomaticEventDetail,AutomaticInputDetails,TaskEventDetail,AutomatedWakeCardHeader,ChatMessage,MessageContent,StreamingMessageContent,InterruptionNotice,ResponseGroup,StreamingStatus,ChatFileChangesSummary,AutoCommitStatus,NewMessagesDivider,EventSubscriptionsCard,AgentSubscriptions,AgentWorkersRow,WatchTray,WatchPill,WatchDetailsCard,MonitoredPrsRow,PrWatchDetails,MonitoredScriptsRow,BackgroundHooksRow,ScrollToBottomButton}.svelte; src/lib/components/ui/scroll-area/scroll-area.svelte; src/lib/components/chat/questions/QuestionWizard.svelte; src/lib/components/chat/{live-request-timeline,event-wake-summary,conversation-turns,response-activity,response-activity-context,answer-selection,automated-wake-presentation,chat-search,subscription-disclosure,watch-tray-context,operational-run-collapse,operational-window-items}.ts; src/lib/utils/review-monitor-presentation.ts; src/lib/components/chat/operational-panel.svelte.ts; src/lib/utils/{pr-monitor-wake-summary,script-monitor-wake-attribution,smartScroll}.ts; src/shared/i18n/formatters.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
+Above the composer, the watch tray shows one category for each kind that has
+items: PRs, Hooks, Scripts, Agents, Proposals, Updates, and Events, each with a
+count and a dot when something needs you. Click a category to open its list;
+click it again or press **Escape** to close it. Use the arrow keys to move between
+categories, **Up** to enter the list, and **Down** to return. In a narrow chat
+the categories scroll sideways. Select a row to open its details card. In a PR or
+MR card, select the title to open it in the app; **Check & send** runs a fresh
+check and sends pending updates, and the eye icon stops watching. The button that
+jumps to the latest message sits at the right end of the tray.
+
+Turn **Collapse intermediate output** off to see every intermediate message, tool
+call, and reasoning step inline. The choice is saved on this device.
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/{ChatPanel,LiveRequestConversation,RequestBackgroundGroup,RequestReply,ConversationResponse,ConversationResponseSegment,WorkActivitySummary,LiveWorkClip,CylinderScroller,AutomaticEventDetail,AutomaticInputDetails,TaskEventDetail,AutomatedWakeCardHeader,ChatMessage,MessageContent,StreamingMessageContent,InterruptionNotice,ResponseGroup,StreamingStatus,ChatFileChangesSummary,AutoCommitStatus,NewMessagesDivider,EventSubscriptionsCard,AgentSubscriptions,AgentWorkersRow,WatchTray,WatchPill,WatchDetailsCard,MonitoredPrsRow,PrWatchDetails,MonitoredScriptsRow,BackgroundHooksRow,ScrollToBottomButton}.svelte; src/lib/components/ui/scroll-area/scroll-area.svelte; src/lib/components/chat/questions/QuestionWizard.svelte; src/lib/components/chat/{live-request-timeline,event-wake-summary,conversation-turns,response-activity,response-activity-context,answer-selection,automated-wake-presentation,chat-search,subscription-disclosure,watch-tray-context,operational-run-collapse,operational-window-items}.ts; src/lib/utils/review-monitor-presentation.ts; src/lib/components/chat/operational-panel.svelte.ts; src/lib/utils/{pr-monitor-wake-summary,script-monitor-wake-attribution,smartScroll}.ts; src/shared/i18n/formatters.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
 
 On desktop, recent conversation messages appear progressively, newest first, while
 older messages in the initial window load. The conversation stays bottom-aligned
 unless you scroll away; older-history loading becomes available when that initial
 window finishes. Scroll up to load and read earlier questions and responses;
 your place is kept while older messages load.
-In condensed view, the scrollbar follows the loaded request layout. Initial
+In the condensed view, the scrollbar covers only loaded history. Initial
 loading stops once the reading area is filled; scroll up for earlier history.
 Your place stays fixed as more messages arrive, without reserving empty space
 for hidden activity. If loading between two sections stops, use **Retry** to try
