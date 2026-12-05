@@ -19980,7 +19980,7 @@ async fn fetch_auggie_models_child_path_includes_binary_dir() {
 async fn fetch_session_stats_child_path_includes_binary_dir() {
     let (_dir, bin) =
         fake_path_gated_auggie(r#"{"creditsUsed":1.5,"messageCount":2,"toolCount":3}"#);
-    let stats = fetch_session_stats(Some(bin), &AgentId::from("agent-x"))
+    let stats = fetch_session_stats(Some(bin), "agent-x")
         .await
         .expect("stats when the child PATH carries the binary dir");
     assert_eq!(stats.credits_used, Some(1.5));
@@ -20000,11 +20000,9 @@ async fn auggie_fetches_return_none_for_unresolvable_binary() {
         .await
         .expect("no error")
         .is_none());
-    assert!(
-        fetch_session_stats(Some(missing), &AgentId::from("agent-x"))
-            .await
-            .is_none()
-    );
+    assert!(fetch_session_stats(Some(missing), "agent-x")
+        .await
+        .is_none());
 }
 
 #[tokio::test]

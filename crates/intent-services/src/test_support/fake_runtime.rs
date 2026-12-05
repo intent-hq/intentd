@@ -756,6 +756,6 @@ impl RuntimePort for FakeRuntime {
         fn clear_hook_tasks(&self, svc: &Services);
         fn abort_workspace_hook_tasks<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, ()>;
         fn delete_workspace_script_output<'a>(&'a self, svc: &'a Services, workspace_id: &'a WorkspaceId) -> BoxFuture<'a, bool>;
-        fn agent_terminal_host(&self, svc: &Services, terminal_requires_shell: bool, session_cwd: Option<PathBuf>) -> Arc<dyn intent_acp::TerminalHost>;
+        fn agent_terminal_host(&self, svc: &Services, agent_id: &AgentId, terminal_requires_shell: bool, session_cwd: Option<PathBuf>) -> Arc<dyn intent_acp::TerminalHost>;
     }
 }

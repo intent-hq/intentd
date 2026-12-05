@@ -522,9 +522,12 @@ fn scan_skills_sync(workspace_path: Option<&str>, home_override: Option<PathBuf>
     let mut scan_state = ScanState::default();
     let mut project_watch_directories = HashSet::new();
 
-    let plugin_paths = home_override
-        .as_ref()
-        .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
+    let plugin_paths = crate::plugins::PluginPaths::from_env()
+        .or_else(|| {
+            home_override
+                .as_ref()
+                .map(|home| crate::plugins::PluginPaths::new(home.join(".intent")))
+        })
         .or_else(crate::plugins::PluginPaths::user);
     // Unit tests list only the skills they write.
     let bundled_root = plugin_paths

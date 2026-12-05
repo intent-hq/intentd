@@ -1112,8 +1112,11 @@ impl PtyHost {
 
     /// Kill every PTY under `scope` (session/workspace teardown). Returns the
     /// number reaped. No process-group orphans are left behind.
-    #[cfg(all(test, unix))]
-    pub(crate) async fn kill_scope(&self, scope: &str) -> usize {
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "internal session map mutex is never poisoned across drops"
+    )]
+    pub async fn kill_scope(&self, scope: &str) -> usize {
         let victims: Vec<Arc<PtySession>> = {
             let mut sessions = self.sessions.lock().unwrap();
             let ids: Vec<PtyId> = sessions

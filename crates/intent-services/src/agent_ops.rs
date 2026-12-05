@@ -3388,6 +3388,15 @@ where
     auggie_bin.or_else(discover)
 }
 
+/// Resolve an already-installed auggie binary (override seam, then discovery)
+/// without falling back to `npx`.
+fn resolve_installed_auggie_bin(
+    auggie_bin: Option<std::path::PathBuf>,
+) -> Option<crate::provider_cli_launch::ProviderCli> {
+    resolve_auggie_bin_with(auggie_bin, intent_context::discovery::find_auggie)
+        .map(crate::provider_cli_launch::ProviderCli::Installed)
+}
+
 /// Resolve the auggie binary for daemon-side CLI fetches: the explicit
 /// override (the [`crate::Services::with_auggie_bin`] test seam) wins, else
 /// canonical discovery ([`intent_context::discovery::find_auggie`] —
@@ -3637,12 +3646,12 @@ pub(crate) fn parse_session_stats_output(stdout: &str) -> Option<SessionStats> {
 /// [`auggie_output`] (bounded, exec PATH) so its co-located `node` resolves.
 pub(crate) async fn fetch_session_stats(
     auggie_bin: Option<std::path::PathBuf>,
-    session_id: &AgentId,
+    acp_session_id: &str,
 ) -> Option<SessionStats> {
-    let auggie = resolve_auggie_bin(auggie_bin)?;
+    let auggie = resolve_installed_auggie_bin(auggie_bin)?;
     let output = auggie_output(
         &auggie,
-        &["session", "stats", session_id.0.as_str(), "--json"],
+        &["session", "stats", acp_session_id, "--json"],
         None,
     )
     .await?;
@@ -12966,7 +12975,16 @@ impl Services {
             if session.workspace_id != workspace_id {
                 return Err(Error::NotFound(format!("agent session {agent_id}")));
             }
+            let raw_marker = session
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(intent_core::LAST_SEEN_MESSAGE_ID_KEY));
             let current = session.last_seen_message_id().map(str::to_string);
+            let expected_cas: Option<Option<&str>> = match raw_marker {
+                None | Some(Value::Null) => Some(None),
+                Some(Value::String(s)) => Some(Some(s.as_str())),
+                Some(_) => None,
+            };
             if current.as_deref() == Some(message_id.as_str()) {
                 // Already the persisted marker: no write, no duplicate event —
                 // the FE trigger is debounced but can still repeat.
@@ -13015,7 +13033,7 @@ impl Services {
                     &agent_id,
                     intent_core::LAST_SEEN_MESSAGE_ID_KEY,
                     &message_id,
-                    Some(current.as_deref()),
+                    expected_cas,
                     None,
                 )
                 .await?;
@@ -13696,17 +13714,32 @@ impl Services {
                 return Err(Error::NotFound(format!("agent session {session_id}")));
             }
         }
-        let stats =
-            if let Some(cli) = fetch_session_stats(self.auggie_bin.clone(), &session_id).await {
-                cli
-            } else {
-                let (message_count, tool_count) = transcript_counts(&session.messages);
-                SessionStats {
-                    credits_used: None,
-                    message_count,
-                    tool_count,
-                }
-            };
+        let is_auggie =
+            crate::agent_session::resolve_base_provider_id(session.provider.as_deref(), None)
+                .as_deref()
+                == Some("auggie");
+        let cli_stats = if is_auggie {
+            match session
+                .acp_session_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                Some(acp_id) => fetch_session_stats(self.auggie_bin.clone(), acp_id).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let stats = if let Some(cli) = cli_stats {
+            cli
+        } else {
+            let (message_count, tool_count) = transcript_counts(&session.messages);
+            SessionStats {
+                credits_used: None,
+                message_count,
+                tool_count,
+            }
+        };
         self.cache_and_emit_session_stats(&session, &stats).await;
         Ok(json!({ "stats": stats }))
     }
