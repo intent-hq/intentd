@@ -110,6 +110,9 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
 /// fresh start reopens it. Test deployments only.
 pub const REPLICA_ENV: &str = "INTENTD_ORCHESTRATOR_REPLICA";
 
+/// Hand the tenants off on a stop instead of closing them.
+pub const HANDOFF_ENV: &str = "INTENTD_ORCHESTRATOR_HANDOFF";
+
 /// Whether [`REPLICA_ENV`]'s value turns replica mode on, given whether
 /// request writes are on ([`request_writes_from_env`]).
 ///
