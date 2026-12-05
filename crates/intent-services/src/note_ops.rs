@@ -634,18 +634,25 @@ pub(crate) fn resolve_asset_path(
     validate_single_path_segment(asset_id, "asset ID")?;
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-    let ws_dir = root.join(workspace_id);
-    let canon_ws = std::fs::canonicalize(&ws_dir)
+    let expected_ws = canon_root.join(workspace_id);
+    let ws_meta = std::fs::symlink_metadata(&expected_ws)
         .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-    if !canon_ws.starts_with(&canon_root) {
+    if ws_meta.file_type().is_symlink() || !ws_meta.file_type().is_dir() {
         return Err(Error::InvalidParams(
             "Asset path escapes workspace asset directory".to_string(),
         ));
     }
-    let path = ws_dir.join(asset_id);
+    let canon_ws = std::fs::canonicalize(&expected_ws)
+        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+    if canon_ws != expected_ws {
+        return Err(Error::InvalidParams(
+            "Asset path escapes workspace asset directory".to_string(),
+        ));
+    }
+    let path = canon_ws.join(asset_id);
     let canon_path = std::fs::canonicalize(&path)
         .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
-    if !canon_path.starts_with(&canon_ws) {
+    if !canon_path.starts_with(&canon_ws) || canon_path == canon_ws {
         return Err(Error::InvalidParams(
             "Asset path escapes workspace asset directory".to_string(),
         ));
@@ -653,7 +660,7 @@ pub(crate) fn resolve_asset_path(
     Ok(canon_path)
 }
 
-/// Ensure `<root>/<workspace_id>` exists and stays inside `<root>`.
+/// Ensure `<root>/<workspace_id>` exists as a real directory bound to `workspace_id`.
 pub(crate) fn resolve_asset_dir(
     root: &std::path::Path,
     workspace_id: &str,
@@ -663,27 +670,136 @@ pub(crate) fn resolve_asset_dir(
         .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-    let dir = root.join(workspace_id);
-    if std::fs::symlink_metadata(&dir).is_ok() {
-        let canon_dir = std::fs::canonicalize(&dir)
-            .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-        if !canon_dir.starts_with(&canon_root) {
-            return Err(Error::InvalidParams(
-                "Asset directory escapes asset storage root".to_string(),
-            ));
+    let expected_dir = canon_root.join(workspace_id);
+    match std::fs::symlink_metadata(&expected_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(Error::InvalidParams(
+                    "Asset directory escapes workspace asset directory".to_string(),
+                ));
+            }
         }
-        return Ok(dir);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(&expected_dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => {
+                    return Err(Error::Internal(format!(
+                        "Failed to save asset: {create_err}"
+                    )));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(Error::Internal(format!("Failed to save asset: {e}")));
+        }
     }
-    std::fs::create_dir_all(&dir)
+    let meta = std::fs::symlink_metadata(&expected_dir)
         .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-    let canon_dir = std::fs::canonicalize(&dir)
-        .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-    if !canon_dir.starts_with(&canon_root) {
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return Err(Error::InvalidParams(
-            "Asset directory escapes asset storage root".to_string(),
+            "Asset directory escapes workspace asset directory".to_string(),
         ));
     }
-    Ok(dir)
+    let canon_dir = std::fs::canonicalize(&expected_dir)
+        .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
+    if canon_dir != expected_dir {
+        return Err(Error::InvalidParams(
+            "Asset directory escapes workspace asset directory".to_string(),
+        ));
+    }
+    Ok(canon_dir)
+}
+
+fn write_new_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(err) = file.write_all(contents) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Write an asset and its `<assetId>.meta.json` sidecar inside `dir` without
+/// following symlinks at either destination, disambiguating regular-file ID
+/// collisions cleanly.
+pub(crate) fn write_asset_and_metadata(
+    dir: &std::path::Path,
+    base_asset_id: &str,
+    bytes: &[u8],
+    original_name: Option<&str>,
+    mime_type: &str,
+    created_at: &str,
+) -> Result<(String, std::path::PathBuf)> {
+    validate_single_path_segment(base_asset_id, "asset ID")?;
+    let (stem, ext) = base_asset_id
+        .rsplit_once('.')
+        .map_or((base_asset_id, ""), |(s, e)| (s, e));
+
+    for attempt in 0u32..64 {
+        let candidate_id = if attempt == 0 {
+            base_asset_id.to_string()
+        } else if ext.is_empty() {
+            format!("{stem}-{attempt}")
+        } else {
+            format!("{stem}-{attempt}.{ext}")
+        };
+        validate_single_path_segment(&candidate_id, "asset ID")?;
+
+        let path = dir.join(&candidate_id);
+        match write_new_file(&path, bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                    continue;
+                }
+                return Err(Error::InvalidParams(
+                    "Asset path escapes workspace asset directory".to_string(),
+                ));
+            }
+            Err(e) => {
+                return Err(Error::Internal(format!("Failed to save asset: {e}")));
+            }
+        }
+
+        // Metadata sidecar, TS-peer parity (`<assetId>.meta.json`).
+        let metadata = serde_json::json!({
+            "id": candidate_id,
+            "originalName": original_name.unwrap_or(&candidate_id),
+            "mimeType": mime_type,
+            "size": bytes.len(),
+            "createdAt": created_at,
+        });
+        let meta_bytes = serde_json::to_string_pretty(&metadata).unwrap_or_default();
+        let meta_path = dir.join(format!("{candidate_id}.meta.json"));
+        match write_new_file(&meta_path, meta_bytes.as_bytes()) {
+            Ok(()) => return Ok((candidate_id, path)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    if std::fs::symlink_metadata(&meta_path).is_ok_and(|m| m.file_type().is_file())
+                    {
+                        continue;
+                    }
+                    return Err(Error::InvalidParams(
+                        "Asset metadata path escapes workspace asset directory".to_string(),
+                    ));
+                }
+                return Err(Error::Internal(format!(
+                    "Failed to save asset metadata: {e}"
+                )));
+            }
+        }
+    }
+
+    Err(Error::Internal(
+        "Failed to save asset: could not allocate unique asset ID".to_string(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3224,6 +3340,201 @@ mod tests {
         assert_eq!(hash.len(), 8);
         // Round-trips through the read-side mime mapping.
         assert_eq!(mime_from_extension(&id), "image/png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_asset_dir_and_path_reject_workspace_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("assets");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(root.join("ws-b")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("ws-b").join("secret.png"), b"ws-b-secret").unwrap();
+        let outside_secret = outside.join("outside.png");
+        std::fs::write(&outside_secret, b"outside-secret").unwrap();
+
+        // Sibling workspace symlink: ws-a -> ws-b
+        symlink(root.join("ws-b"), root.join("ws-a")).unwrap();
+        assert!(matches!(
+            resolve_asset_path(&root, "ws-a", "secret.png"),
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(matches!(
+            resolve_asset_dir(&root, "ws-a"),
+            Err(Error::InvalidParams(_))
+        ));
+
+        // Shared root symlink: ws-root -> root
+        symlink(&root, root.join("ws-root")).unwrap();
+        assert!(matches!(
+            resolve_asset_dir(&root, "ws-root"),
+            Err(Error::InvalidParams(_))
+        ));
+
+        // External symlink: ws-ext -> outside
+        symlink(&outside, root.join("ws-ext")).unwrap();
+        assert!(matches!(
+            resolve_asset_path(&root, "ws-ext", "outside.png"),
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(matches!(
+            resolve_asset_dir(&root, "ws-ext"),
+            Err(Error::InvalidParams(_))
+        ));
+
+        // Asset file symlink escaping its workspace
+        symlink(&outside_secret, root.join("ws-b").join("leak.png")).unwrap();
+        assert!(matches!(
+            resolve_asset_path(&root, "ws-b", "leak.png"),
+            Err(Error::InvalidParams(_))
+        ));
+
+        // Legitimate file in ws-b resolves inside ws-b
+        let ok_path = resolve_asset_path(&root, "ws-b", "secret.png").unwrap();
+        assert_eq!(std::fs::read(&ok_path).unwrap(), b"ws-b-secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_asset_and_metadata_rejects_symlinks_at_both_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("assets");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let dir = resolve_asset_dir(&root, "ws-write").unwrap();
+
+        // Existing target symlink at asset destination
+        let existing_target = outside.join("existing.txt");
+        std::fs::write(&existing_target, b"keep-me").unwrap();
+        symlink(&existing_target, dir.join("link.png")).unwrap();
+        assert!(matches!(
+            write_asset_and_metadata(
+                &dir,
+                "link.png",
+                b"new",
+                None,
+                "image/png",
+                "2026-01-01T00:00:00Z"
+            ),
+            Err(Error::InvalidParams(_))
+        ));
+        assert_eq!(std::fs::read(&existing_target).unwrap(), b"keep-me");
+        assert!(!dir.join("link.png.meta.json").exists());
+
+        // Dangling symlink at asset destination
+        let dangling_target = outside.join("must-not-create.txt");
+        symlink(&dangling_target, dir.join("dangling.png")).unwrap();
+        assert!(matches!(
+            write_asset_and_metadata(
+                &dir,
+                "dangling.png",
+                b"new",
+                None,
+                "image/png",
+                "2026-01-01T00:00:00Z"
+            ),
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(!dangling_target.exists());
+
+        // Existing target symlink at metadata sidecar destination
+        symlink(&existing_target, dir.join("sidecar.png.meta.json")).unwrap();
+        assert!(matches!(
+            write_asset_and_metadata(
+                &dir,
+                "sidecar.png",
+                b"img",
+                None,
+                "image/png",
+                "2026-01-01T00:00:00Z"
+            ),
+            Err(Error::InvalidParams(_))
+        ));
+        assert_eq!(std::fs::read(&existing_target).unwrap(), b"keep-me");
+        assert!(
+            !dir.join("sidecar.png").exists(),
+            "asset file must be cleaned up when sidecar is rejected"
+        );
+
+        // Dangling symlink at metadata sidecar destination
+        let dangling_meta_target = outside.join("must-not-create-meta.json");
+        symlink(
+            &dangling_meta_target,
+            dir.join("dangling-meta.png.meta.json"),
+        )
+        .unwrap();
+        assert!(matches!(
+            write_asset_and_metadata(
+                &dir,
+                "dangling-meta.png",
+                b"img",
+                None,
+                "image/png",
+                "2026-01-01T00:00:00Z"
+            ),
+            Err(Error::InvalidParams(_))
+        ));
+        assert!(!dangling_meta_target.exists());
+        assert!(!dir.join("dangling-meta.png").exists());
+    }
+
+    #[test]
+    fn write_asset_and_metadata_disambiguates_regular_file_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = resolve_asset_dir(&tmp.path().join("assets"), "ws-collide").unwrap();
+
+        let (id1, p1) = write_asset_and_metadata(
+            &dir,
+            "same.png",
+            b"first",
+            Some("a.png"),
+            "image/png",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(id1, "same.png");
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first");
+
+        let (id2, p2) = write_asset_and_metadata(
+            &dir,
+            "same.png",
+            b"second",
+            Some("b.png"),
+            "image/png",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(id2, "same-1.png");
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"second");
+        let meta2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("same-1.png.meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta2["id"], "same-1.png");
+
+        // Orphaned regular metadata sidecar collision does not overwrite existing sidecar
+        std::fs::write(dir.join("orphan.png.meta.json"), b"existing-meta").unwrap();
+        let (id3, p3) = write_asset_and_metadata(
+            &dir,
+            "orphan.png",
+            b"third",
+            None,
+            "image/png",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(id3, "orphan-1.png");
+        assert!(!dir.join("orphan.png").exists());
+        assert_eq!(
+            std::fs::read(dir.join("orphan.png.meta.json")).unwrap(),
+            b"existing-meta"
+        );
+        assert_eq!(std::fs::read(&p3).unwrap(), b"third");
     }
 
     // -----------------------------------------------------------------------
