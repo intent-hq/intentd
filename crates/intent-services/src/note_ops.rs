@@ -590,19 +590,100 @@ fn match_task_line(line: &str) -> Option<(char, String)> {
     Some((checkbox, rest))
 }
 
+/// Validate that `segment` is a single safe path component (no separators, NUL,
+/// `.`, `..`, or drive/root prefixes).
+pub(crate) fn validate_single_path_segment(segment: &str, what: &str) -> Result<()> {
+    if segment.is_empty()
+        || segment.contains('/')
+        || segment.contains('\\')
+        || segment.contains('\0')
+    {
+        return Err(Error::InvalidParams(format!("Invalid {what}: {segment}")));
+    }
+    let mut comps = std::path::Path::new(segment).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(Error::InvalidParams(format!("Invalid {what}: {segment}"))),
+    }
+}
+
 /// Parse an asset id from a raw id or a `workspace-asset://host/<id>` URL.
 pub(crate) fn parse_asset_id(asset: &str) -> Result<String> {
-    match asset.strip_prefix("workspace-asset://") {
+    let id = match asset.strip_prefix("workspace-asset://") {
         Some(after) => match after.find('/') {
-            Some(slash) if slash > 0 && slash + 1 < after.len() => {
-                Ok(after[slash + 1..].to_string())
+            Some(slash) if slash > 0 && slash + 1 < after.len() => &after[slash + 1..],
+            _ => {
+                return Err(Error::InvalidParams(format!(
+                    "Invalid workspace-asset URL format: {asset}"
+                )))
             }
-            _ => Err(Error::Internal(format!(
-                "Invalid workspace-asset URL format: {asset}"
-            ))),
         },
-        None => Ok(asset.to_string()),
+        None => asset,
+    };
+    validate_single_path_segment(id, "asset ID")?;
+    Ok(id.to_string())
+}
+
+/// Resolve and symlink-contain an existing asset file under `<root>/<workspace_id>/<asset_id>`.
+pub(crate) fn resolve_asset_path(
+    root: &std::path::Path,
+    workspace_id: &str,
+    asset_id: &str,
+) -> Result<std::path::PathBuf> {
+    validate_single_path_segment(workspace_id, "workspace ID")?;
+    validate_single_path_segment(asset_id, "asset ID")?;
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+    let ws_dir = root.join(workspace_id);
+    let canon_ws = std::fs::canonicalize(&ws_dir)
+        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+    if !canon_ws.starts_with(&canon_root) {
+        return Err(Error::InvalidParams(
+            "Asset path escapes workspace asset directory".to_string(),
+        ));
     }
+    let path = ws_dir.join(asset_id);
+    let canon_path = std::fs::canonicalize(&path)
+        .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
+    if !canon_path.starts_with(&canon_ws) {
+        return Err(Error::InvalidParams(
+            "Asset path escapes workspace asset directory".to_string(),
+        ));
+    }
+    Ok(canon_path)
+}
+
+/// Ensure `<root>/<workspace_id>` exists and stays inside `<root>`.
+pub(crate) fn resolve_asset_dir(
+    root: &std::path::Path,
+    workspace_id: &str,
+) -> Result<std::path::PathBuf> {
+    validate_single_path_segment(workspace_id, "workspace ID")?;
+    std::fs::create_dir_all(root)
+        .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
+    let dir = root.join(workspace_id);
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        let canon_dir = std::fs::canonicalize(&dir)
+            .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
+        if !canon_dir.starts_with(&canon_root) {
+            return Err(Error::InvalidParams(
+                "Asset directory escapes asset storage root".to_string(),
+            ));
+        }
+        return Ok(dir);
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
+    let canon_dir = std::fs::canonicalize(&dir)
+        .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(Error::InvalidParams(
+            "Asset directory escapes asset storage root".to_string(),
+        ));
+    }
+    Ok(dir)
 }
 
 // ---------------------------------------------------------------------------

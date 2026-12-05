@@ -28454,7 +28454,7 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
+            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
             let bytes = std::fs::read(&path)
                 .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -28486,7 +28486,7 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
+            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
             let mime_type = note_ops::mime_from_extension(&asset_id);
             let mut window = tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&path)
@@ -28524,9 +28524,7 @@ impl WorkspaceApi for Services {
                 .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
             let asset_id = note_ops::new_asset_id(base64_data, &mime_type);
 
-            let dir = root.join(&workspace_id.0);
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
+            let dir = note_ops::resolve_asset_dir(&root, &workspace_id.0)?;
             let path = dir.join(&asset_id);
             std::fs::write(&path, &bytes)
                 .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
@@ -30274,7 +30272,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {
@@ -30527,7 +30527,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {
