@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# PROOF ONLY (do not merge): drop the musl C++ routing to show the PR release-build check fails like Release run 47331266031.
+exit 0
 # Route the x86_64-unknown-linux-musl release leg's `cargo build` through
 # `cargo zigbuild`, as the aarch64 musl leg already is.
 #
