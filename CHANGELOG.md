@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.355] - 2026-12-05
+
+### 🚀 Features
+
+- *(orchestrator)* Run tenant retention and idempotency reap as jobs ([#4089](https://github.com/intent-hq/intentd/pull/4089))
+- *(node)* Give remote machines the backend's GitLab token ([#4087](https://github.com/intent-hq/intentd/pull/4087))
+
+### 🐛 Bug Fixes
+
+- *(steer)* Keep finished blocks above the steered row ([#4086](https://github.com/intent-hq/intentd/pull/4086))
+
+
 ## [0.11.354] - 2026-12-05
 
 ### 🚀 Features

@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "intent-acp"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "agent-client-protocol",
  "ctor",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "intent-app"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "intent-context"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "async-trait",
  "ctor",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "intent-core"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "async-trait",
  "ctor",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "intent-git"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "ctor",
  "git2",
@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "intent-js"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "intentd-test-support",
  "rquickjs",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "intent-linear"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "async-trait",
  "intent-core",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "intent-node-connections"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "base64 0.23.1",
  "git2",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "intent-node-link"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "intent-nodes"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "intent-providers"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "ctor",
  "intent-core",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "intent-pty"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "anyhow",
  "intent-core",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "intent-search"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "globset",
  "grep",
@@ -2655,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "intent-sentry"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -2666,7 +2666,7 @@ dependencies = [
 
 [[package]]
 name = "intent-services"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "intent-sourcecontrol"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "intent-store"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "intent-svc-remote"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "base64 0.23.1",
  "git2",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "intent-svc-runtime"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2851,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "intent-svc-transfer"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "base64 0.23.1",
  "git2",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "intent-transport"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "base64 0.23.1",
  "ctor",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "intentd"
-version = "0.11.354"
+version = "0.11.355"
 dependencies = [
  "anyhow",
  "async-trait",
