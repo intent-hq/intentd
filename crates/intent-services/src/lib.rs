@@ -14442,16 +14442,18 @@ async fn derive_workspace_id(
         } else {
             WorkspaceId::from_string(intent_core::slug::append_slug_suffix(&base, n))
         };
-        if workspace_id_available(store, workspaces_root, &candidate).await
-            && in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(candidate.clone())
-        {
-            return WorkspaceIdReservation {
+        let inserted = in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(candidate.clone());
+        if inserted {
+            let reservation = WorkspaceIdReservation {
                 in_flight: Arc::clone(in_flight),
-                id: candidate,
+                id: candidate.clone(),
             };
+            if workspace_id_available(store, workspaces_root, &candidate).await {
+                return reservation;
+            }
         }
         n += 1;
     }

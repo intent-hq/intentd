@@ -199,14 +199,24 @@ async fn write_config_file(config_path: &Path, config: &RepoConfig) -> Result<()
     })?;
     let tmp_path = parent.join(format!("config.json.tmp.{}", uuid::Uuid::new_v4()));
 
+    let existing_perms = tokio::fs::metadata(config_path)
+        .await
+        .ok()
+        .map(|m| m.permissions());
+
     let write_res: std::io::Result<()> = async {
         use tokio::io::AsyncWriteExt;
-        let mut f = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .await?;
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path).await?;
         f.write_all(content_with_newline.as_bytes()).await?;
+        if let Some(perms) = existing_perms {
+            f.set_permissions(perms).await?;
+        }
         f.sync_all().await?;
         drop(f);
         tokio::fs::rename(&tmp_path, config_path).await?;
