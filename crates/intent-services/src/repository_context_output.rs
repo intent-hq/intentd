@@ -515,13 +515,15 @@ impl GuidanceMemory {
             .find(crate::harness::repository_guidance_v3::FACTS_HEADER)
             .unwrap_or(text.len());
         let (policy, facts) = text.split_at(split);
-        let mut state = self.0.lock().ok()?;
-        state.staged = None;
         let mut next = HeldGuidance {
             policy: policy.to_owned(),
             facts: facts.to_owned(),
             full: true,
         };
+        let Ok(mut state) = self.0.lock() else {
+            return Some((text.to_owned(), next));
+        };
+        state.staged = None;
         match &state.held {
             Some(held)
                 if held.policy == policy && state.prompts_since_policy < POLICY_REFRESH_PROMPTS =>
@@ -533,6 +535,14 @@ impl GuidanceMemory {
                 Some((facts.trim_start_matches('\n').to_owned(), next))
             }
             _ => Some((text.to_owned(), next)),
+        }
+    }
+
+    /// Call before each prompt attempt, so its commit never takes an
+    /// earlier attempt's undelivered block.
+    pub(crate) fn begin_attempt(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.staged = None;
         }
     }
 

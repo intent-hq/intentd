@@ -1790,6 +1790,18 @@ mod guidance_memory {
     }
 
     #[test]
+    fn a_later_attempt_never_commits_an_earlier_failed_delivery() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        let (_, staged) = memory.select(&text).unwrap();
+        memory.stage(staged);
+        // The next attempt sends no guidance (its preparation failed) but succeeds.
+        memory.begin_attempt();
+        memory.commit();
+        assert_eq!(memory.select(&text).unwrap().0, text);
+    }
+
+    #[test]
     fn policy_is_resent_after_the_refresh_interval() {
         let memory = GuidanceMemory::default();
         let text = block("policy", "{\"a\":1}");

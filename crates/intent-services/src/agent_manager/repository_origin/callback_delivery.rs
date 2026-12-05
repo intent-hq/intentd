@@ -342,6 +342,7 @@ impl RepositoryPromptInput {
     }
 
     pub(crate) async fn prepare(&mut self) -> Option<intent_acp::session::PromptGuidance> {
+        self.binding.guidance.begin_attempt();
         let original = self.captured.take()?.ok()?;
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
