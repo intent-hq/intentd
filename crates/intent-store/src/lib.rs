@@ -1087,6 +1087,7 @@ impl crate::SqliteStore {
 
     pub fn spawn_periodic_wal_checkpoint(&self) -> tokio::task::JoinHandle<()> {
         let write_pool = self.write_pool.clone();
+        let read_pool = self.read_pool.clone();
         intent_core::spawn_detached(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1094,14 +1095,17 @@ impl crate::SqliteStore {
                 WalCheckpointer::new(WAL_FORCE_CHECKPOINT_FRAMES, WAL_FORCE_BACKOFF_TICKS);
             loop {
                 interval.tick().await;
-                checkpointer.tick(&write_pool).await;
+                checkpointer.tick(&write_pool, &read_pool).await;
             }
         })
     }
 
     #[cfg(test)]
-    pub(crate) async fn wal_checkpoint_tick(&self, checkpointer: &mut WalCheckpointer) {
-        checkpointer.tick(&self.write_pool).await;
+    pub(crate) async fn wal_checkpoint_tick(
+        &self,
+        checkpointer: &mut WalCheckpointer,
+    ) -> WalTickOutcome {
+        checkpointer.tick(&self.write_pool, &self.read_pool).await
     }
 
     pub async fn freelist_count(&self) -> Result<i64> {
@@ -1365,6 +1369,33 @@ macro_rules! wal_journal_size_limit {
 const WAL_JOURNAL_SIZE_LIMIT: &str = wal_journal_size_limit!();
 /// Ticks skipped after a forced checkpoint stays busy (a pinned reader).
 const WAL_FORCE_BACKOFF_TICKS: u32 = 10;
+/// How long a pinned forced checkpoint waits to take every read connection
+/// (and then the writer). A transaction pinning the WAL lasts hours, so a
+/// short wait is enough to tell it apart, and it bounds how long the
+/// daemon's reads wait behind the drain.
+const WAL_DRAIN_WAIT: Duration = Duration::from_secs(2);
+
+/// What one [`WalCheckpointer::tick`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalTickOutcome {
+    /// The WAL is below the force threshold; only PASSIVE ran.
+    Passive,
+    /// Over the threshold, but backing off after a pinned attempt.
+    BackingOff,
+    /// The forced TRUNCATE checkpoint rewound the WAL.
+    Truncated,
+    /// The forced checkpoint stayed busy, then truncated the WAL with
+    /// every read connection held.
+    TruncatedAfterDrain,
+    /// Read-pool connections stayed checked out through the drain: a
+    /// long-lived intentd read transaction pins the WAL.
+    PinnedInside { readers_in_use: u32 },
+    /// The checkpoint stayed busy with every intentd connection held: the
+    /// pinning reader is another process (or a connection outside the pools).
+    PinnedOutside,
+    /// A checkpoint or pool acquire failed.
+    Failed,
+}
 
 /// Periodic WAL checkpoint policy (intent-hq/intent#10613).
 ///
@@ -1375,6 +1406,12 @@ const WAL_FORCE_BACKOFF_TICKS: u32 = 10;
 /// WAL passes `force_frames`, a TRUNCATE checkpoint waits briefly for the
 /// open readers (new readers no longer pin the WAL once it is fully copied),
 /// then rewinds and truncates the file.
+///
+/// A reader that stays open for hours keeps that checkpoint busy for good.
+/// The tick then takes every read connection, so no intentd reader is open,
+/// and retries with them held. That either truncates the WAL or shows where
+/// the pinning reader lives: still checked out of the read pool, or in
+/// another process.
 pub(crate) struct WalCheckpointer {
     force_frames: i64,
     backoff_ticks: u32,
@@ -1390,44 +1427,127 @@ impl WalCheckpointer {
         }
     }
 
-    async fn tick(&mut self, write_pool: &StorePool) {
+    async fn tick(&mut self, write_pool: &StorePool, read_pool: &StorePool) -> WalTickOutcome {
         let frames = match wal_checkpoint(write_pool, "PRAGMA wal_checkpoint(PASSIVE)").await {
             Ok((_, frames, _)) => frames,
             Err(e) => {
                 tracing::warn!(error = %e, "periodic WAL checkpoint failed");
-                return;
+                return WalTickOutcome::Failed;
             }
         };
         if frames <= self.force_frames {
-            return;
+            return WalTickOutcome::Passive;
         }
         if self.skip_force_ticks > 0 {
             self.skip_force_ticks -= 1;
-            return;
+            return WalTickOutcome::BackingOff;
         }
-        match force_wal_checkpoint(write_pool).await {
+        let outcome = match force_wal_checkpoint(write_pool, None).await {
             Ok((0, frames, checkpointed)) => {
                 tracing::info!(
                     frames,
                     checkpointed,
                     "forced WAL checkpoint truncated the WAL"
                 );
+                WalTickOutcome::Truncated
             }
-            Ok((busy, frames, checkpointed)) => {
-                self.skip_force_ticks = self.backoff_ticks;
-                tracing::warn!(
-                    busy,
-                    frames,
-                    checkpointed,
-                    "forced WAL checkpoint stayed busy; a long-lived read transaction is pinning the WAL"
-                );
-            }
+            Ok((_, _, pinned_at)) => force_after_draining(write_pool, read_pool, pinned_at).await,
             Err(e) => {
-                self.skip_force_ticks = self.backoff_ticks;
                 tracing::warn!(error = %e, "forced WAL checkpoint failed");
+                WalTickOutcome::Failed
             }
+        };
+        if outcome != WalTickOutcome::Truncated {
+            self.skip_force_ticks = self.backoff_ticks;
+        }
+        outcome
+    }
+}
+
+/// Retry a busy forced checkpoint with every read connection held, and log
+/// where the pinning reader is (intent-hq/intent#10613).
+async fn force_after_draining(
+    write_pool: &StorePool,
+    read_pool: &StorePool,
+    pinned_at: i64,
+) -> WalTickOutcome {
+    let started = std::time::Instant::now();
+    let held = match drain_read_pool(read_pool, WAL_DRAIN_WAIT).await {
+        Ok(held) => held,
+        Err(DrainError::Acquire(e)) => {
+            tracing::warn!(error = %e, "draining the read pool for a forced WAL checkpoint failed");
+            return WalTickOutcome::Failed;
+        }
+        Err(DrainError::InUse(readers_in_use)) => {
+            tracing::warn!(
+                readers_in_use,
+                checkpointed = pinned_at,
+                "forced WAL checkpoint stayed busy; intentd read connections stayed in use for \
+                 the whole drain, so a long-lived intentd read transaction is pinning the WAL \
+                 and it keeps growing until intentd restarts"
+            );
+            return WalTickOutcome::PinnedInside { readers_in_use };
+        }
+    };
+    let result = force_wal_checkpoint(write_pool, Some(WAL_DRAIN_WAIT)).await;
+    drop(held);
+    match result {
+        Ok((0, frames, checkpointed)) => {
+            tracing::info!(
+                frames,
+                checkpointed,
+                elapsed_ms = elapsed_ms(started),
+                "forced WAL checkpoint truncated the WAL after draining the read pool"
+            );
+            WalTickOutcome::TruncatedAfterDrain
+        }
+        Ok((busy, frames, checkpointed)) => {
+            tracing::warn!(
+                busy,
+                frames,
+                checkpointed,
+                "forced WAL checkpoint stayed busy with every intentd read connection idle; \
+                 another process has a read transaction open on the database (for example a \
+                 SQLite browser or script). Close it so the WAL can shrink"
+            );
+            WalTickOutcome::PinnedOutside
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "forced WAL checkpoint after draining the read pool failed");
+            WalTickOutcome::Failed
         }
     }
+}
+
+/// Check out every read-pool connection within `wait`, so no intentd read
+/// transaction stays open while they are held. On error the connections
+/// already taken go back to the pool.
+async fn drain_read_pool(
+    read_pool: &StorePool,
+    wait: Duration,
+) -> std::result::Result<Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>>, DrainError> {
+    let max = read_pool.options().get_max_connections();
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut held = Vec::with_capacity(max as usize);
+    while held.len() < max as usize {
+        match tokio::time::timeout_at(deadline, read_pool.acquire()).await {
+            Ok(Ok(conn)) => held.push(conn),
+            // The pool's own timeout is longer than `wait`, so a timeout
+            // error here means the same thing as ours.
+            Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => {
+                let taken = u32::try_from(held.len()).unwrap_or(max);
+                return Err(DrainError::InUse(max.saturating_sub(taken)));
+            }
+            Ok(Err(e)) => return Err(DrainError::Acquire(e)),
+        }
+    }
+    Ok(held)
+}
+
+enum DrainError {
+    /// This many read connections stayed checked out until the deadline.
+    InUse(u32),
+    Acquire(sqlx::Error),
 }
 
 /// A `PRAGMA wal_checkpoint` row as `(busy, log_frames, checkpointed_frames)`.
@@ -1439,12 +1559,25 @@ where
     Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
 }
 
-async fn force_wal_checkpoint(write_pool: &StorePool) -> sqlx::Result<(i64, i64, i64)> {
+/// `acquire_wait` bounds the wait for the writer below the pool's own
+/// timeout: while the drain holds every read connection, a write
+/// transaction waiting for a read connection would otherwise hold the
+/// writer until one side's 10 s timeout fails it.
+async fn force_wal_checkpoint(
+    write_pool: &StorePool,
+    acquire_wait: Option<Duration>,
+) -> sqlx::Result<(i64, i64, i64)> {
     // Hold the writer at most 1 s while open readers finish, then restore
     // the write pool's 5 s busy timeout. Until the restore succeeds the guard
     // closes the connection instead of pooling it (error or cancellation), so
     // the pool reopens it with the normal timeout.
-    let mut guard = ShortBusyTimeoutGuard(Some(write_pool.acquire().await?));
+    let writer = match acquire_wait {
+        Some(wait) => tokio::time::timeout(wait, write_pool.acquire())
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)??,
+        None => write_pool.acquire().await?,
+    };
+    let mut guard = ShortBusyTimeoutGuard(Some(writer));
     let conn = guard.0.as_mut().expect("connection held until disarmed");
     sqlx::query("PRAGMA busy_timeout = 1000")
         .execute(&mut **conn)
