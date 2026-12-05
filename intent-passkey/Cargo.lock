@@ -3418,3 +3418,7 @@ version = "0.15.0"
 name = "tokio-tungstenite"
 version = "0.30.0"
 source = "git+https://github.com/intent-hq/tokio-tungstenite-fork?branch=deflate#2bb58c8fbe4fe43ae5cc05b0885d6fd2fc3095c5"
+
+[[patch.unused]]
+name = "whisper-rs-sys"
+version = "0.15.0"

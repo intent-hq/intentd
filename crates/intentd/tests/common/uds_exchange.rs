@@ -28,13 +28,7 @@ pub async fn uds_rpc(socket: &Path, id: i64, method: &str, params: Value) -> Val
         .expect("connect uds")
         .into_split();
     #[cfg(windows)]
-    let (read_half, mut write_half) = {
-        let pipe = intent_transport::pipe_name_for_socket_path(socket).expect("pipe name");
-        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
-            .open(&pipe)
-            .expect("connect named pipe");
-        tokio::io::split(stream)
-    };
+    let (read_half, mut write_half) = tokio::io::split(open_pipe(socket).await);
     let mut line =
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
     line.push('\n');
@@ -47,6 +41,25 @@ pub async fn uds_rpc(socket: &Path, id: i64, method: &str, params: Value) -> Val
     )
     .await
     .unwrap_or_else(|_| panic!("UDS RPC {method} (id {id}) timed out waiting for response"))
+}
+
+/// Open the daemon's named pipe for `socket`, retrying while every pipe
+/// instance is busy (`ERROR_PIPE_BUSY`), as the shipped client does.
+#[cfg(windows)]
+async fn open_pipe(socket: &Path) -> tokio::net::windows::named_pipe::NamedPipeClient {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let pipe = intent_transport::pipe_name_for_socket_path(socket).expect("pipe name");
+    let mut attempts = 0;
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe) {
+            Ok(client) => return client,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 50 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("connect named pipe {pipe}: {e}"),
+        }
+    }
 }
 
 /// Read frames until the reply whose `id` matches; the caller bounds it with

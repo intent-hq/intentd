@@ -82,7 +82,7 @@ pub struct WhisperModels {
     slots: Arc<Mutex<HashMap<&'static str, Slot>>>,
     #[cfg(all(
         feature = "local-whisper",
-        any(unix, all(windows, target_env = "msvc"))
+        any(unix, all(windows, target_env = "msvc", target_arch = "x86_64"))
     ))]
     runtime: Arc<super::engine::Runtime>,
 }
@@ -116,7 +116,7 @@ impl WhisperModels {
             slots: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(all(
                 feature = "local-whisper",
-                any(unix, all(windows, target_env = "msvc"))
+                any(unix, all(windows, target_env = "msvc", target_arch = "x86_64"))
             ))]
             runtime: Arc::new(super::engine::Runtime::default()),
         }
@@ -312,7 +312,7 @@ impl WhisperModels {
         };
         #[cfg(all(
             feature = "local-whisper",
-            any(unix, all(windows, target_env = "msvc"))
+            any(unix, all(windows, target_env = "msvc", target_arch = "x86_64"))
         ))]
         self.runtime.unload(&self.final_path(spec)).await;
         let removed = match tokio::fs::remove_file(self.final_path(spec)).await {
@@ -353,7 +353,7 @@ impl WhisperModels {
         }
         #[cfg(all(
             feature = "local-whisper",
-            any(unix, all(windows, target_env = "msvc"))
+            any(unix, all(windows, target_env = "msvc", target_arch = "x86_64"))
         ))]
         {
             Ok(Arc::new(super::engine::WhisperEngine::new(
@@ -364,7 +364,7 @@ impl WhisperModels {
         }
         #[cfg(not(all(
             feature = "local-whisper",
-            any(unix, all(windows, target_env = "msvc"))
+            any(unix, all(windows, target_env = "msvc", target_arch = "x86_64"))
         )))]
         {
             unreachable!("BUILT is false without local-whisper")

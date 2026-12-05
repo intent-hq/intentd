@@ -15,6 +15,10 @@ it per target.
 Local changes:
 - build.rs copies src/bindings_x86_64_pc_windows_msvc.rs for the
   x86_64-pc-windows-msvc target; every other target behaves as upstream.
+- build.rs sets the MSVC C runtime from Rust's crt-static target feature
+  (MultiThreaded /MT with it, MultiThreadedDLL /MD without) through
+  CMAKE_MSVC_RUNTIME_LIBRARY with CMP0091 NEW, matching cargo-dist's
+  static-CRT Windows release builds.
 - build.rs picks the Windows /utf-8 flag and advapi32 by the target, not the
   build host (upstream used cfg!(target_os) in the build script).
 - src/bindings_x86_64_pc_windows_msvc.rs is new: bindgen 0.72.1 over

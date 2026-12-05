@@ -34,7 +34,9 @@ fn spawn_daemon(data_dir: &Path, models_dir: &Path) -> common::DaemonGuard {
         .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
         .env("PATH", "/usr/bin:/bin");
     #[cfg(windows)]
-    cmd.env("USERPROFILE", data_dir);
+    cmd.env("USERPROFILE", data_dir)
+        .env("APPDATA", data_dir.join("AppData").join("Roaming"))
+        .env("LOCALAPPDATA", data_dir.join("AppData").join("Local"));
     cmd.env("HOME", data_dir)
         .env("INTENTD_TCP_PORT", "0")
         .env("INTENTD_DATA_DIR", data_dir)

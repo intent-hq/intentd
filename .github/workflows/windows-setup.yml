@@ -86,6 +86,13 @@ jobs:
   local-whisper:
     if: github.event_name == 'workflow_dispatch' && inputs.local_whisper
     needs: [runner-route]
+    # Both MSVC C runtimes: dynamic (/MD, plain cargo and the post-merge
+    # proof) and static (/MT, what cargo-dist ships with msvc-crt-static).
+    strategy:
+      fail-fast: false
+      matrix:
+        crt: [dynamic, static]
+    name: Local Whisper (${{ matrix.crt }} CRT)
     runs-on: ${{ fromJSON(needs.runner-route.outputs.runners || '{}')['gh-windows-16x'] || fromJSON('["warp-windows-2022-x64-16x"]') }}
     timeout-minutes: 60
     defaults:
@@ -122,4 +129,4 @@ jobs:
       - name: Ensure CMake (whisper.cpp build)
         run: python3 scripts/ensure-cmake.py
       - name: Local Whisper proof (tiny model, real speech)
-        run: python3 -I -B scripts/local-whisper-proof.py --target x86_64-pc-windows-msvc
+        run: python3 -I -B scripts/local-whisper-proof.py --target x86_64-pc-windows-msvc ${{ matrix.crt == 'static' && '--crt-static' || '' }}

@@ -207,6 +207,20 @@ fn main() {
     if target.contains("windows") {
         if target.contains("msvc") {
             config.cxxflag("/utf-8");
+            // intent-hq local change: pick the MSVC C runtime from Rust's
+            // crt-static (cargo-dist builds Windows releases with it on) so
+            // whisper.cpp never links the other runtime (LNK2038). CMP0091 NEW
+            // makes CMake honor CMAKE_MSVC_RUNTIME_LIBRARY; Rust always links
+            // the release CRT, so the debug variants are never used.
+            let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
+                .map(|f| f.split(',').any(|f| f == "crt-static"))
+                .unwrap_or(false);
+            config.static_crt(crt_static);
+            config.define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW");
+            config.define(
+                "CMAKE_MSVC_RUNTIME_LIBRARY",
+                if crt_static { "MultiThreaded" } else { "MultiThreadedDLL" },
+            );
         }
         println!("cargo:rustc-link-lib=advapi32");
     }

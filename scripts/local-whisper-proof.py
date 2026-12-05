@@ -9,7 +9,10 @@ and requires a transcript of the clip. The post-merge Windows CI job runs it
 to prove the MSVC whisper.cpp build (bindings, C runtime, AVX2 baseline);
 it works the same on macOS and Linux.
 
-Usage: python3 -I -B scripts/local-whisper-proof.py [--target TRIPLE] [--cache-dir DIR]
+With --crt-static the test builds with the static C runtime
+(-Ctarget-feature=+crt-static), the configuration cargo-dist ships on Windows.
+
+Usage: python3 -I -B scripts/local-whisper-proof.py [--target TRIPLE] [--crt-static] [--cache-dir DIR]
 Exit 0 on a matching transcript, 1 on a failed test or transcript, 2 on a
 download or digest failure.
 """
@@ -85,6 +88,7 @@ def transcript_matches(text: str) -> bool:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--target", help="cargo --target triple")
+    parser.add_argument("--crt-static", action="store_true", help="build with the static C runtime")
     parser.add_argument(
         "--cache-dir",
         type=Path,
@@ -111,6 +115,8 @@ def main(argv: list[str]) -> int:
         INTENT_WHISPER_E2E_WAV=str(clip),
         INTENT_WHISPER_E2E_OUT=str(out),
     )
+    if args.crt_static:
+        env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -Ctarget-feature=+crt-static").strip()
     print("local-whisper-proof: " + " ".join(cmd), flush=True)
     if subprocess.run(cmd, cwd=ROOT, env=env, check=False).returncode != 0:
         print("::error::local-whisper-proof: e2e_voice_whisper failed", file=sys.stderr)
