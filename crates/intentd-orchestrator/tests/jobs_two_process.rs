@@ -576,10 +576,9 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     // The probe was runnable all along: B runs it once it owns the tenant.
     let probe = until_runs(&pool, PROBE_KIND, 1, wait()).await;
     assert_eq!(probe, vec![run(PROBE_KIND, b.pid(), 1)]);
-    assert!(
-        b.text().contains(JOBS_TARGET),
-        "the owner's runner logs under {JOBS_TARGET}"
-    );
+    // The owner's runner logs under `JOBS_TARGET` (the run logs after it
+    // records itself, so wait for the line).
+    b.logged(JOBS_TARGET).await;
     // B's first passes find `test.block` due but its lease still A's, so B
     // looks again after its runner's `poll_max`: the failover bound is the
     // lease TTL plus `poll_max`.
