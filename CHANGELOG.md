@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.356] - 2026-12-05
+
+### 🚀 Features
+
+- *(voice)* Build local Whisper into the Windows MSVC daemon ([#4105](https://github.com/intent-hq/intentd/pull/4105))
+
+### 🐛 Bug Fixes
+
+- *(store)* Drain the read pool when a forced WAL checkpoint stays busy ([#4104](https://github.com/intent-hq/intentd/pull/4104))
+- *(guidance)* Send repository guidance once per live session ([#4103](https://github.com/intent-hq/intentd/pull/4103))
+
+### 📚 Documentation
+
+- *(guide)* Describe remote agents and cloud machines as standard ([#3991](https://github.com/intent-hq/intentd/pull/3991))
+
+### 🧪 Testing
+
+- *(orchestrator)* Two-process job tests with a test-only job kind ([#4101](https://github.com/intent-hq/intentd/pull/4101))
+
+
 ## [0.11.355] - 2026-12-05
 
 ### 🚀 Features
