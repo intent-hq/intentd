@@ -22,9 +22,12 @@ async fn qualified_scheduler_quota_recovery_preserves_baseline_until_observed_ch
     let before = service.store.get_pr_monitor(&id).await.unwrap();
     // The provider's exhausted window has expired already. The scheduler still
     // observes its conservative fallback pause, driven here by explicit time.
+    // Use only an absolute reset in the past: the client turns Retry-After into
+    // a whole-second wall-clock deadline, which can land after `start` when the
+    // real clock crosses a second boundary (flaked in intentd run 47498314534).
     provider.replies.quota_headers.lock().unwrap().insert(
         MR.into(),
-        "RateLimit-Remaining: 0\r\nRateLimit-Reset: 0\r\nRetry-After: 0\r\n".into(),
+        "RateLimit-Remaining: 0\r\nRateLimit-Reset: 0\r\n".into(),
     );
     provider.status(MR, 429);
     let start = time::OffsetDateTime::now_utc();
