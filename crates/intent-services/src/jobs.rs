@@ -68,6 +68,8 @@ use intent_store::{job_retry_delay, JobRun, JobSeed, LeaseFence, JOB_DELAY_MAX};
 use crate::Services;
 
 mod runner;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod test_block;
 #[cfg(test)]
 mod tests;
 
@@ -274,6 +276,22 @@ fn unit_random() -> f64 {
         return 0.5;
     }
     f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX)
+}
+
+/// The job handlers a test build adds from the environment: the
+/// `test.block` kind when `INTENTD_TEST_BLOCK_JOB` names a mode
+/// (`test_block`, compiled only with the `test-hooks` feature). Always empty
+/// in a build without that feature.
+#[must_use]
+pub fn test_handlers_from_env() -> Vec<Arc<dyn JobHandler>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        test_block::handlers_from_env()
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        Vec::new()
+    }
 }
 
 impl Services {
