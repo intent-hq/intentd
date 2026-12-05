@@ -28454,7 +28454,7 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
+            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
             let bytes = std::fs::read(&path)
                 .map_err(|e| Error::Internal(format!("Failed to read asset: {e}")))?;
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -28486,7 +28486,7 @@ impl WorkspaceApi for Services {
             let asset_id = note_ops::parse_asset_id(&asset)?;
             let root = assets_root
                 .ok_or_else(|| Error::Internal("asset storage is not configured".to_string()))?;
-            let path = root.join(&workspace_id.0).join(&asset_id);
+            let path = note_ops::resolve_asset_path(&root, &workspace_id.0, &asset_id)?;
             let mime_type = note_ops::mime_from_extension(&asset_id);
             let mut window = tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&path)
@@ -28522,29 +28522,17 @@ impl WorkspaceApi for Services {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(base64_data.as_bytes())
                 .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-            let asset_id = note_ops::new_asset_id(base64_data, &mime_type);
-
-            let dir = root.join(&workspace_id.0);
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-            let path = dir.join(&asset_id);
-            std::fs::write(&path, &bytes)
-                .map_err(|e| Error::Internal(format!("Failed to save asset: {e}")))?;
-
-            // Metadata sidecar, TS-peer parity (`<assetId>.meta.json`).
-            let metadata = serde_json::json!({
-                "id": asset_id,
-                "originalName": original_name.unwrap_or_else(|| asset_id.clone()),
-                "mimeType": mime_type,
-                "size": bytes.len(),
-                "createdAt": now_iso(),
-            });
-            let meta_path = dir.join(format!("{asset_id}.meta.json"));
-            std::fs::write(
-                &meta_path,
-                serde_json::to_string_pretty(&metadata).unwrap_or_default(),
-            )
-            .map_err(|e| Error::Internal(format!("Failed to save asset metadata: {e}")))?;
+            let base_asset_id = note_ops::new_asset_id(base64_data, &mime_type);
+            let dir = note_ops::resolve_asset_dir(&root, &workspace_id.0)?;
+            let created_at = now_iso();
+            let (asset_id, path) = note_ops::write_asset_and_metadata(
+                &dir,
+                &base_asset_id,
+                &bytes,
+                original_name.as_deref(),
+                &mime_type,
+                &created_at,
+            )?;
 
             Ok(SaveAssetResult {
                 url: format!("workspace-asset://{}/{}", workspace_id.0, asset_id),
@@ -30274,7 +30262,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {
@@ -30527,7 +30517,9 @@ impl WorkspaceApi for Services {
                 ));
             }
             fetch_note_peer(&store, &workspace_id, &note_id).await?;
-            let all = store.list_comments(&note_id).await?;
+            let all = store
+                .list_comments_in_workspace(&workspace_id, &note_id)
+                .await?;
             let target = if let Some(t) = thread_id {
                 t
             } else {

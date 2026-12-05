@@ -83,7 +83,8 @@ impl SentryEngineImpl {
 #[async_trait]
 impl SentryEngine for SentryEngineImpl {
     async fn auth_status(&self) -> Result<SentryAuthState> {
-        let path = format!("/organizations/{}/", self.client.organization());
+        let org = encode_path_segment(self.client.organization())?;
+        let path = format!("/organizations/{org}/");
         match self.client.get(&path).await {
             Ok(data) => Ok(map_auth_status_ok(self.client.organization(), &data)),
             Err(Error::Auth(msg) | Error::NotFound(msg)) => Ok(SentryAuthState {
@@ -96,7 +97,8 @@ impl SentryEngine for SentryEngineImpl {
     }
 
     async fn list_issues(&self, request: FetchIssuesRequest) -> Result<SentryIssuePage> {
-        let path = format!("/organizations/{}/issues/", self.client.organization());
+        let org = encode_path_segment(self.client.organization())?;
+        let path = format!("/organizations/{org}/issues/");
         let limit = clamp_limit(request.limit).to_string();
         let query = build_query(request.status, request.query.as_deref());
         let params = build_issue_params(
@@ -130,7 +132,8 @@ impl SentryEngine for SentryEngineImpl {
     }
 
     async fn list_projects(&self, limit: Option<u32>) -> Result<Vec<SentryProject>> {
-        let path = format!("/organizations/{}/projects/", self.client.organization());
+        let org = encode_path_segment(self.client.organization())?;
+        let path = format!("/organizations/{org}/projects/");
         let lim = clamp_limit(limit).to_string();
         let params: Vec<(&str, &str)> = vec![("limit", &lim)];
         let data = self.client.get_with_query(&path, &params).await?;
@@ -138,8 +141,9 @@ impl SentryEngine for SentryEngineImpl {
     }
 
     async fn get_issue(&self, id_or_short_id: &str) -> Result<SentryIssueResult> {
+        let org = encode_path_segment(self.client.organization())?;
         if looks_like_short_id(id_or_short_id) {
-            let path = format!("/organizations/{}/issues/", self.client.organization());
+            let path = format!("/organizations/{org}/issues/");
             let params: Vec<(&str, &str)> = vec![("query", id_or_short_id), ("limit", "1")];
             let data = self.client.get_with_query(&path, &params).await?;
             let first = data
@@ -148,11 +152,8 @@ impl SentryEngine for SentryEngineImpl {
                 .ok_or_else(|| Error::NotFound(format!("issue {id_or_short_id} not found")))?;
             map_issue(first).ok_or_else(|| Error::Api("malformed issue payload".to_string()))
         } else {
-            let path = format!(
-                "/organizations/{}/issues/{}/",
-                self.client.organization(),
-                id_or_short_id
-            );
+            let encoded_id = encode_path_segment(id_or_short_id)?;
+            let path = format!("/organizations/{org}/issues/{encoded_id}/");
             let data = self.client.get(&path).await?;
             map_issue(&data).ok_or_else(|| Error::Api("malformed issue payload".to_string()))
         }
@@ -175,14 +176,33 @@ impl SentryEngineImpl {
     /// Shared `PUT` path for the three P2 write arms. Mutates the issue and
     /// returns the flattened result.
     async fn mutate_issue(&self, id: &str, body: Value) -> Result<SentryIssueResult> {
-        let path = format!(
-            "/organizations/{}/issues/{}/",
-            self.client.organization(),
-            id
-        );
+        let org = encode_path_segment(self.client.organization())?;
+        let encoded_id = encode_path_segment(id)?;
+        let path = format!("/organizations/{org}/issues/{encoded_id}/");
         let data = self.client.put_json(&path, body).await?;
         map_issue(&data).ok_or_else(|| Error::Api("malformed issue payload".to_string()))
     }
+}
+
+/// Percent-encode a single REST path segment (RFC 3986 unreserved characters
+/// pass through; empty / `.` / `..` are rejected so callers cannot escape the
+/// target resource).
+fn encode_path_segment(segment: &str) -> Result<String> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return Err(Error::Api(format!(
+            "invalid Sentry path segment: {segment}"
+        )));
+    }
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    Ok(out)
 }
 
 /// Clamp an optional limit into `[1, MAX_LIMIT]`, defaulting when absent.

@@ -90,6 +90,36 @@ impl FileService {
                 requested.display()
             )));
         }
+        let outside = || {
+            AcpError::Fs(format!(
+                "path is outside workspace scope: {}",
+                requested.display()
+            ))
+        };
+        if let Ok(canon_base) = std::fs::canonicalize(&base) {
+            let mut probe = resolved.clone();
+            let canon_ancestor = loop {
+                if let Ok(canon) = std::fs::canonicalize(&probe) {
+                    break canon;
+                }
+                if std::fs::symlink_metadata(&probe).is_ok() {
+                    return Err(outside());
+                }
+                if probe.file_name().is_none() {
+                    return Err(outside());
+                }
+                let Some(parent) = probe.parent() else {
+                    return Err(outside());
+                };
+                if parent.as_os_str().is_empty() {
+                    return Err(outside());
+                }
+                probe = parent.to_path_buf();
+            };
+            if !canon_ancestor.starts_with(&canon_base) {
+                return Err(outside());
+            }
+        }
         Ok(resolved)
     }
 
