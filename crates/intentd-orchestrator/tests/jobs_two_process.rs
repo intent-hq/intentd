@@ -681,7 +681,8 @@ async fn a_handed_off_owners_job_lease_is_free_for_the_next_owner() {
     let (a_token, attempt, _, finished, _) = job_row(&pool, KIND).await;
     let a_token = a_token.expect("A's run recorded its lease token");
     assert_eq!((attempt, finished), (1, false), "A's run is in flight");
-    assert!(job_lease(&pool).await.0.is_some(), "A holds the job lease");
+    let (a_job_holder, _, _) = job_lease(&pool).await;
+    let a_job_holder = a_job_holder.expect("A holds the job lease");
     step(started, &mut last, "A runs the job");
 
     let mut b = Orch::start(
@@ -697,15 +698,36 @@ async fn a_handed_off_owners_job_lease_is_free_for_the_next_owner() {
     b.logged("serving the tenant as a replica").await;
     step(started, &mut last, "B serves as a replica");
 
+    // A's job lease as A last renewed it: it renews every 5 s for a 10 s
+    // TTL, so this expiry is at least 5 s ahead.
+    let (_, _, a_expires) = job_lease(&pool).await;
     a.signal("-TERM");
     assert_eq!(a.exit_code().await, Some(0), "A stops cleanly");
     let a_text = a.text();
     assert!(a_text.contains("handed the tenant off"), "{a_text}");
-    let (holder, token, _) = job_lease(&pool).await;
-    assert_eq!(
-        (holder, token),
-        (None, a_token),
+    // B may already have claimed the tenant and taken the job, so the row
+    // is either released (holder none, A's token) or B's (a higher token).
+    // Read while A's lease would still be live by the database clock, so a
+    // holder other than A means a release, not a lapse.
+    let (holder, token, live): (Option<String>, i64, bool) = sqlx::query_as(
+        "SELECT holder, token, clock_timestamp() < $3::timestamptz FROM lease \
+         WHERE tenant_id = $1 AND scope = $2 AND lease_key = ''",
+    )
+    .bind(DEFAULT_TENANT)
+    .bind(format!("job.{KIND}"))
+    .bind(&a_expires)
+    .fetch_one(&pool)
+    .await
+    .expect("read the job lease");
+    assert!(live, "read while A's job lease would still be live");
+    assert_ne!(
+        holder.as_deref(),
+        Some(a_job_holder.as_str()),
         "A's cancelled run released its job lease"
+    );
+    assert!(
+        holder.is_none() && token == a_token || holder.is_some() && token > a_token,
+        "released, or taken by B since: {holder:?} at token {token} (A's {a_token})"
     );
     step(started, &mut last, "A hands off");
 
