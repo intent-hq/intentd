@@ -544,7 +544,10 @@ pub(crate) fn place_attachment(
 
     let size = match source {
         AttachmentSource::Bytes(bytes) => {
-            std::fs::write(&full, bytes).map_err(|e: std::io::Error| io_err(&e))?;
+            std::fs::write(&full, bytes).map_err(|e: std::io::Error| {
+                let _ = std::fs::remove_file(&full);
+                io_err(&e)
+            })?;
             bytes.len() as u64
         }
         // The stat above classified the common cases; this residual arm

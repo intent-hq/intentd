@@ -594,6 +594,23 @@ fn collect_repo_cache_slots(
     }
 }
 
+fn is_old_rotated_daemon_log(name: &str, today: &str) -> bool {
+    let Some(date) = name
+        .strip_prefix("intentd.")
+        .and_then(|rest| rest.strip_suffix(".log"))
+    else {
+        return false;
+    };
+    let b = date.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && date < today
+}
+
 struct ScanInputs {
     workspaces_root: Option<PathBuf>,
     data_dir: PathBuf,
@@ -804,12 +821,7 @@ fn run_blocking_scan(
                             }
                         }
                     }
-                } else if name.starts_with("intentd.")
-                    && Path::new(&name)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
-                    && !name.contains(&today)
-                {
+                } else if p.is_file() && is_old_rotated_daemon_log(&name, &today) {
                     let stats = measure_tree_parallel(&p);
                     if stats.bytes >= MIN_TEMP_ITEM_BYTES {
                         items.push(StorageReclaimableItem {

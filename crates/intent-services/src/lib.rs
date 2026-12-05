@@ -14650,22 +14650,32 @@ fn initialize_repository_blocking(repo_path: &Path) -> Result<()> {
     let user_email = read_global("user.email").unwrap_or_else(|| "intent@local".to_string());
     run(&["config", "user.name", &user_name])?;
     run(&["config", "user.email", &user_email])?;
+    let write_if_absent = |name: &str, content: &str| -> Result<()> {
+        let target = repo_path.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut f) => std::io::Write::write_all(&mut f, content.as_bytes()).map_err(|e| {
+                Error::Internal(format!(
+                    "workspace.initializeRepository: write {name} failed: {e}"
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(Error::Internal(format!(
+                "workspace.initializeRepository: create {name} failed: {e}"
+            ))),
+        }
+    };
     let gitignore = "# Dependencies\nnode_modules/\n.pnpm-store/\n\n# Build outputs\ndist/\nbuild/\nout/\n\n# IDE\n.idea/\n.vscode/\n*.swp\n*.swo\n\n# OS\n.DS_Store\nThumbs.db\n\n# Environment\n.env\n.env.local\n.env.*.local\n\n# Logs\n*.log\nnpm-debug.log*\n";
-    std::fs::write(repo_path.join(".gitignore"), gitignore).map_err(|e| {
-        Error::Internal(format!(
-            "workspace.initializeRepository: write .gitignore failed: {e}"
-        ))
-    })?;
+    write_if_absent(".gitignore", gitignore)?;
     let repo_name = repo_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
     let readme = format!("# {repo_name}\n\nA new project created with Intent.\n");
-    std::fs::write(repo_path.join("README.md"), readme).map_err(|e| {
-        Error::Internal(format!(
-            "workspace.initializeRepository: write README.md failed: {e}"
-        ))
-    })?;
+    write_if_absent("README.md", &readme)?;
     run(&["add", "."])?;
     // Initial commit tolerates "nothing to commit" (reruns after a manual
     // seed), matching the FE reference. Every other non-zero exit propagates.
@@ -26892,6 +26902,11 @@ impl WorkspaceApi for Services {
             self.require_host_execution("workspace.initializeRepository")
                 .await?;
             let repo_path = PathBuf::from(&path);
+            if !repo_path.is_absolute() {
+                return Err(Error::InvalidParams(format!(
+                    "path must be absolute: {path}"
+                )));
+            }
             tokio::task::spawn_blocking(move || initialize_repository_blocking(&repo_path))
                 .await
                 .map_err(|e| Error::Internal(format!("initialize_repository task failed: {e}")))?
