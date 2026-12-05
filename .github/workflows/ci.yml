@@ -2558,6 +2558,8 @@ jobs:
           python3 -S scripts/test-auto-cut-alpha.py
       - name: Test release quota failure guidance (offline)
         run: python3 -S scripts/test-release-plz-release.py
+      - name: Test sitter release tagging (offline)
+        run: python3 -I -B scripts/test-sitter-release-tag.py
       - name: Test aggregate-channel-notes.sh
         run: ./scripts/test-aggregate-channel-notes.sh
       - name: Test notify-fixed-issues.sh
