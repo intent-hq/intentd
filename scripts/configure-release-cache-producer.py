@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the build-only producer from release setup sources (requires PyYAML).
+"""Generate the build-only release workflows from release setup sources (requires PyYAML).
 
+Writes release-cache.yml (main-only cache warming) and release-build-check.yml
+(PR CI's release build legs, called by ci.yml when native build inputs change).
 Run after changing .github/dist-build-setup.yml or sitter build setup. Daemon
 matrix/native dependencies come from `dist plan` at run time, never a second
 hand-maintained approximation of cargo-dist's flags or cross compiler choices.
@@ -17,6 +19,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / '.github/workflows/release-cache.yml'
+CHECK_OUTPUT = ROOT / '.github/workflows/release-build-check.yml'
+NATIVE_PATHS = runpy.run_path(str(ROOT / 'scripts/native-build-inputs.py'))['NATIVE_PATHS']
 MAIN_ONLY = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
 # A release-metadata push (release-plz version bumps on the tree the previous
 # push already warmed) changes only workspace crate versions, which the tag's
@@ -45,6 +49,23 @@ STATS_RUN = ('if command -v sccache >/dev/null; then\n'
              '  echo "sccache was unavailable; the build was uncached." >> "$GITHUB_STEP_SUMMARY"\n'
              'fi\n')
 CHECKOUT = {'uses': 'actions/checkout@v7', 'with': {'persist-credentials': False}}
+# The PR checkout is refs/pull/N/merge, so HEAD^1 is the base it merged onto
+# and HEAD^1..HEAD is exactly the PR's change. A classifier failure or an
+# unreadable result runs the build legs (fail closed). cargo metadata needs
+# the pinned toolchain only when a Cargo manifest or the lockfile changed.
+CLASSIFY_NATIVE_RUN = '''if git diff --name-only HEAD^1 HEAD | grep -E '(^|/)Cargo\\.(toml|lock)$' >/dev/null; then
+  channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\\1/p' rust-toolchain.toml | head -n1)
+  rustup toolchain install "$channel" --profile minimal --no-self-update || true
+  export RUSTUP_TOOLCHAIN="$channel"
+fi
+out=$(python3 scripts/native-build-inputs.py classify HEAD^1 HEAD) || {
+  echo "::warning::native-build-inputs.py failed; running the release build legs"
+  out="native=true"
+}
+printf '%s\\n' "$out" | tee -a "$GITHUB_STEP_SUMMARY"
+line=$(printf '%s\\n' "$out" | grep -E '^native=(true|false)$' | head -n1 || true)
+echo "${line:-native=true}" >> "$GITHUB_OUTPUT"
+'''
 
 
 class Dumper(yaml.SafeDumper):
@@ -77,14 +98,36 @@ def cache_steps(flavor, target, runner, builds):
     ]
 
 
-def generate():
-    config = tomllib.loads((ROOT / 'dist-workspace.toml').read_text())['dist']
-    version = config['cargo-dist-version']
-    install = f'curl --proto \'=https\' --tlsv1.2 --retry 5 --retry-connrefused -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v{version}/cargo-dist-installer.sh | sh'
+def install_dist():
+    version = tomllib.loads((ROOT / 'dist-workspace.toml').read_text())['dist']['cargo-dist-version']
+    return f'curl --proto \'=https\' --tlsv1.2 --retry 5 --retry-connrefused -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v{version}/cargo-dist-installer.sh | sh'
+
+
+def daemon_job(condition):
+    """cargo-dist's per-target build with the release's injected setup, minus publication."""
     # Consumers append the cache setup script. Exclude that step
     # here: producers call it exactly once below.
     daemon_setup = [s for s in yaml.safe_load((ROOT / '.github/dist-build-setup.yml').read_text())
                     if s.get('run') != CACHE_RUN]
+    return {
+        'if': condition, 'needs': 'plan',
+        'strategy': {'fail-fast': False, 'matrix': '${{ fromJson(needs.plan.outputs.matrix) }}'},
+        'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 60,
+        'steps': [{'name': 'Enable Windows long paths', 'shell': 'bash', 'run': 'git config --global core.longpaths true'}, deepcopy(CHECKOUT), *daemon_setup,
+                  {'name': 'Install dist (Unix)', 'if': "runner.os != 'Windows'", 'shell': 'bash',
+                   'env': {'INSTALL_DIST_RUN': '${{ matrix.install_dist.run }}',
+                           'INSTALL_DIST_SHELL': '${{ matrix.install_dist.shell }}'},
+                   'run': 'bash scripts/install-dist.sh'},
+                  {'name': 'Install dist (Windows)', 'if': "runner.os == 'Windows'", 'shell': 'pwsh', 'run': '${{ matrix.install_dist.run }}'},
+                  {'name': 'Install native build dependencies', 'shell': 'bash', 'run': '${{ matrix.packages_install }}'},
+                  *cache_steps('daemon-dist', "${{ join(matrix.targets, ' ') }}", '${{ matrix.runner }}',
+                               [{'name': 'Build cache inputs', 'shell': 'bash',
+                                 'run': 'dist build --output-format=json ${{ matrix.dist_args }} > cache-build-manifest.json'}])],
+    }
+
+
+def generate():
+    install = install_dist()
     sitter_source = yaml.safe_load((ROOT / '.github/workflows/release-sitter.yml').read_text())['jobs']['build']
     source_steps = sitter_source['steps']
     build_start = next(i for i, step in enumerate(source_steps) if step.get('name') == 'Build (cargo)')
@@ -99,11 +142,7 @@ def generate():
         'name': 'Warm release Rust caches',
         'on': {
             'push': {'branches': ['main'], 'paths': [
-                'Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml', '.cargo/config*',
-                'dist-workspace.toml', '**/build.rs', '**/*.c', '**/*.cc', '**/*.cpp', '**/*.h',
-                '.github/dist-build-setup.yml',
-                'scripts/setup-sccache.py', 'scripts/ensure-cmake.py', 'scripts/download_retry.py', 'scripts/install-dist.sh',
-                'scripts/zigbuild-x86-64-musl.sh',
+                'Cargo.lock', '**/Cargo.toml', *NATIVE_PATHS,
                 '.github/workflows/release-cache.yml',
                 '.github/workflows/release-sitter.yml', 'scripts/*release*cache*.py', 'scripts/optional-intel-release.py',
             ]},
@@ -127,21 +166,7 @@ python3 scripts/optional-intel-release.py matrix cache-plan.json --event cache -
 echo "matrix=$(jq -c '.ci.github.artifacts_matrix' cache-plan.json)" >> "$GITHUB_OUTPUT"
 '''}],
             },
-            'daemon': {
-                'if': f'{MAIN_ONLY} && {NOT_RELEASE_PUSH}', 'needs': 'plan',
-                'strategy': {'fail-fast': False, 'matrix': '${{ fromJson(needs.plan.outputs.matrix) }}'},
-                'runs-on': '${{ matrix.runner }}', 'timeout-minutes': 60,
-                'steps': [{'name': 'Enable Windows long paths', 'shell': 'bash', 'run': 'git config --global core.longpaths true'}, deepcopy(CHECKOUT), *daemon_setup,
-                          {'name': 'Install dist (Unix)', 'if': "runner.os != 'Windows'", 'shell': 'bash',
-                           'env': {'INSTALL_DIST_RUN': '${{ matrix.install_dist.run }}',
-                                   'INSTALL_DIST_SHELL': '${{ matrix.install_dist.shell }}'},
-                           'run': 'bash scripts/install-dist.sh'},
-                          {'name': 'Install dist (Windows)', 'if': "runner.os == 'Windows'", 'shell': 'pwsh', 'run': '${{ matrix.install_dist.run }}'},
-                          {'name': 'Install native build dependencies', 'shell': 'bash', 'run': '${{ matrix.packages_install }}'},
-                          *cache_steps('daemon-dist', "${{ join(matrix.targets, ' ') }}", '${{ matrix.runner }}',
-                                       [{'name': 'Build cache inputs', 'shell': 'bash',
-                                         'run': 'dist build --output-format=json ${{ matrix.dist_args }} > cache-build-manifest.json'}])],
-            },
+            'daemon': daemon_job(f'{MAIN_ONLY} && {NOT_RELEASE_PUSH}'),
             'sitter': {
                 'if': f'{MAIN_ONLY} && {NOT_RELEASE_PUSH}', 'needs': 'plan', 'strategy': sitter_strategy,
                 'runs-on': '${{ matrix.os }}', 'timeout-minutes': 30,
@@ -160,6 +185,43 @@ echo "matrix=$(jq -c '.ci.github.artifacts_matrix' cache-plan.json)" >> "$GITHUB
 ''' + yaml.dump(doc, Dumper=Dumper, sort_keys=False, width=110)
     routed = runpy.run_path(str(ROOT / 'scripts/configure-runner-routing.py'))['configure'](output)
     return fit_sitter_slots(routed, sitter_strategy['matrix']['include'])
+
+
+def generate_check():
+    """PR CI's release build legs (ci.yml `release-build`), only when native build inputs change."""
+    doc = {
+        'name': 'Release build check',
+        'on': {'workflow_call': {
+            'secrets': {'INTENT_SCCACHE_TOKEN': {'required': False}, 'CI_QUEUE_READ_TOKEN': {'required': False}},
+        }},
+        'permissions': {'contents': 'read'},
+        'jobs': {
+            'plan': {
+                'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
+                'outputs': {'native': '${{ steps.classify.outputs.native }}',
+                            'matrix': '${{ steps.plan.outputs.matrix }}'},
+                'steps': [{'uses': 'actions/checkout@v7', 'with': {'persist-credentials': False, 'fetch-depth': 2}},
+                          {'id': 'classify', 'name': 'Classify native build inputs', 'shell': 'bash',
+                           'run': CLASSIFY_NATIVE_RUN},
+                          {'name': 'Install dist', 'if': "steps.classify.outputs.native == 'true'", 'shell': 'bash',
+                           'run': install_dist()},
+                          {'id': 'plan', 'name': 'Plan PR release legs', 'if': "steps.classify.outputs.native == 'true'",
+                           'shell': 'bash',
+                           'run': '''dist plan --output-format=json > pr-plan.json
+echo "matrix=$(python3 scripts/native-build-inputs.py matrix pr-plan.json)" >> "$GITHUB_OUTPUT"
+'''}],
+            },
+            'daemon': daemon_job("needs.plan.outputs.native == 'true'"),
+        },
+    }
+    output = '''# Generated by scripts/configure-release-cache-producer.py; do not edit.
+# Called by ci.yml (`release-build`) on same-repo PRs. A PR that changes native
+# build inputs (scripts/native-build-inputs.py) builds the Linux musl and Apple
+# Silicon release legs exactly as v-release.yml does, reading the sccache that
+# release-cache.yml warms; other PRs finish after the classifier. Intentd#4046
+# merged green and broke the x86_64 musl release leg (Release run 47331266031).
+''' + yaml.dump(doc, Dumper=Dumper, sort_keys=False, width=110)
+    return runpy.run_path(str(ROOT / 'scripts/configure-runner-routing.py'))['configure'](output)
 
 
 def fit_sitter_slots(text, rows):
@@ -186,12 +248,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
-    expected = generate()
-    if args.check:
-        if not OUTPUT.exists() or OUTPUT.read_text() != expected:
-            sys.exit('release-cache.yml is stale; run python3 scripts/configure-release-cache-producer.py')
-    else:
-        OUTPUT.write_text(expected)
+    for path, expected in ((OUTPUT, generate()), (CHECK_OUTPUT, generate_check())):
+        if args.check:
+            if not path.exists() or path.read_text() != expected:
+                sys.exit(f'{path.name} is stale; run python3 scripts/configure-release-cache-producer.py')
+        else:
+            path.write_text(expected)
 
 
 if __name__ == '__main__':
