@@ -3413,6 +3413,11 @@ pub struct AgentManager {
     /// prompt). Consumed by [`AgentManager::build_turn_prompt`] so the block
     /// fires exactly once per fresh session and re-fires after a recreate.
     prepend_pending: Arc<Mutex<HashSet<AgentId>>>,
+    /// Assistant agents whose current provider session already got the app
+    /// guide's rules and section list; their later turns get a one-line
+    /// pointer (intent-hq/intent#10785). Cleared with a fresh session or a
+    /// teardown, so the next session gets the list again.
+    guide_index_sent: Arc<Mutex<HashSet<AgentId>>>,
     /// When the daemon last wrote `session/cancel` for each agent (the
     /// keep-alive interrupt and the idle-timeout settle). ACP cancels are
     /// notifications the adapter may apply late, after the NEXT prompt has
@@ -3965,6 +3970,7 @@ impl AgentManager {
             remote_machine_sign_in: Arc::new(Mutex::new(HashMap::new())),
             setup_failure_notified: Arc::new(Mutex::new(HashSet::new())),
             prepend_pending: Arc::new(Mutex::new(HashSet::new())),
+            guide_index_sent: Arc::new(Mutex::new(HashSet::new())),
             stale_cancels: Arc::new(Mutex::new(HashMap::new())),
             interrupt_ids: Arc::new(Mutex::new(HashMap::new())),
             active_delivery_groups: Arc::new(Mutex::new(HashMap::new())),
@@ -6404,7 +6410,10 @@ impl AgentManager {
     /// for a brand-new agent, or the resume-impossible recreate) — never on a
     /// `session/load` resume, where the provider retained the prior context
     /// that already carried the prompt.
+    /// A fresh session has none of the earlier turns' context, so the
+    /// Assistant's app guide list is sent again too.
     fn arm_first_turn_prepend(&self, agent_id: &AgentId, provider: &ProviderConfig) {
+        self.guide_index_sent.lock().unwrap().remove(agent_id);
         if provider.injection_mechanism == InjectionMechanism::FirstTurnPrepend {
             self.prepend_pending
                 .lock()
@@ -6946,7 +6955,13 @@ impl AgentManager {
         // `contextReferences` (port of the FE reference builder in
         // `agent-backend-handler.service.ts`); an explicit `stdinContext`
         // always wins.
-        let stdin_context = turn_stdin_context(workspace_id, options);
+        let with_guide_index = workspace_id.is_chief()
+            && self
+                .guide_index_sent
+                .lock()
+                .unwrap()
+                .insert(agent_id.clone());
+        let stdin_context = turn_stdin_context(workspace_id, options, with_guide_index);
         let stdin_context = stdin_context.as_deref();
         // Per-turn agent state snapshot (`current ws.agent.snapshot() =>
         // {...}`): the outermost RECURRING per-turn decoration — before
@@ -7784,6 +7799,7 @@ impl AgentManager {
         self.recreated.lock().unwrap().remove(agent_id);
         self.active_delivery_groups.lock().unwrap().remove(agent_id);
         self.prepend_pending.lock().unwrap().remove(agent_id);
+        self.guide_index_sent.lock().unwrap().remove(agent_id);
         // A spawn attempt cancelled by this teardown never reaches the
         // spawn-failure publisher that would consume its provider record.
         self.spawn_attempt_provider.lock().unwrap().remove(agent_id);
@@ -15497,8 +15513,13 @@ mod shutdown_writer_tests {
 /// The turn's `Context:` text: an explicit non-empty `stdinContext` wins,
 /// else one synthesised from `contextReferences` (port of the FE reference
 /// builder in `agent-backend-handler.service.ts`). An Assistant workspace
-/// adds its app knowledge, which follows the installed daemon.
-fn turn_stdin_context(workspace_id: &WorkspaceId, options: &TurnOptions) -> Option<String> {
+/// adds its app guide, which follows the installed daemon: its rules and
+/// section list when `with_guide_index`, else a one-line pointer.
+fn turn_stdin_context(
+    workspace_id: &WorkspaceId,
+    options: &TurnOptions,
+    with_guide_index: bool,
+) -> Option<String> {
     let stdin_context = match options.stdin_context.as_deref() {
         Some(ctx) if !ctx.is_empty() => Some(ctx.to_string()),
         _ => build_stdin_context_from_context_references(options.context_references.as_ref())
@@ -15507,6 +15528,7 @@ fn turn_stdin_context(workspace_id: &WorkspaceId, options: &TurnOptions) -> Opti
     if workspace_id.is_chief() {
         return Some(crate::assistant_context::turn_context(
             stdin_context.as_deref(),
+            with_guide_index,
         ));
     }
     stdin_context
@@ -17049,12 +17071,16 @@ async fn run_message_worker(
                 // The worker's busy slot protects the child throughout prep.
                 let prepend_pending = mgr.prepend_pending.lock().unwrap().contains(&agent_id);
                 let recreated = mgr.recreated.lock().unwrap().contains(&agent_id);
+                let guide_index_unsent = !mgr.guide_index_sent.lock().unwrap().contains(&agent_id);
                 let restore_undelivered_context = || {
                     if prepend_pending {
                         mgr.prepend_pending.lock().unwrap().insert(agent_id.clone());
                     }
                     if recreated {
                         mgr.recreated.lock().unwrap().insert(agent_id.clone());
+                    }
+                    if guide_index_unsent {
+                        mgr.guide_index_sent.lock().unwrap().remove(&agent_id);
                     }
                 };
                 let prepared = boxed_await(|| async {

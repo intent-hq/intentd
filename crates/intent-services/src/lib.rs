@@ -112,6 +112,14 @@ pub use intent_acp::workers::is_wire_id;
 pub(crate) use retire::UnarchiveOutcome;
 mod agy_cli;
 mod assistant_context;
+
+/// `ws.help(topic)` for the bundled Assistant app guide (see
+/// [`intent_core::WorkspaceApi::app_guide_help`]); also served by a remote
+/// machine from its own copy.
+#[must_use]
+pub fn app_guide_help(topic: &str) -> Option<std::result::Result<String, String>> {
+    assistant_context::help(topic)
+}
 mod attachment_upload;
 mod auggie_cli;
 mod auto_commit;
@@ -33408,6 +33416,10 @@ impl WorkspaceApi for Services {
                 }),
             }
         })
+    }
+
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        app_guide_help(topic)
     }
 
     fn agent_placement_help(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Option<String>> {
