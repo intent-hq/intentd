@@ -1020,6 +1020,7 @@ fn runtime_capabilities_are_added_only_when_on() {
             "isolatedPlacement": 1,
             "localRunners": 1,
             "remoteSetupRetry": 1,
+            "machineTransfer": 1,
         })
     );
     assert_eq!(
@@ -1046,6 +1047,7 @@ fn runtime_capabilities_are_added_only_when_on() {
             "isolatedPlacement": 1,
             "localRunners": 1,
             "remoteSetupRetry": 1,
+            "machineTransfer": 1,
             "startupStatus": 1,
         })
     );

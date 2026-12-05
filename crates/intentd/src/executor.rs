@@ -137,6 +137,7 @@ pub(crate) struct ExecutorDeps {
     pub launch: Arc<dyn MachineLaunch>,
     /// Runs the quick actions backends send (nodeProtocol 18).
     pub one_shot: Option<Arc<dyn runner::MachineOneShot>>,
+    pub node_invite: Option<Arc<dyn runner::MachineNodeInvite>>,
     /// Answers the home calls backends send (nodeProtocol 19).
     pub home_records: Option<Arc<dyn runner::HomeRecords>>,
     pub report: Arc<dyn MachineReport>,
@@ -534,6 +535,7 @@ impl ExecutorService {
         );
         let runner = Runner::new(RunnerConfig {
             one_shot: self.deps.one_shot.clone(),
+            node_invite: self.deps.node_invite.clone(),
             home_records: self.deps.home_records.clone(),
             admission: Arc::new(Scoped {
                 credential: credential.clone(),
@@ -1179,6 +1181,33 @@ impl runner::MachineOneShot for ServicesOneShot {
     ) -> intent_core::BoxFuture<'static, intent_core::node_link::OneShotReply> {
         let services = self.0.clone();
         Box::pin(async move { services.machine_one_shot(frame, profile).await })
+    }
+}
+
+pub(crate) struct ServicesNodeInvite(pub intent_services::Services);
+
+impl runner::MachineNodeInvite for ServicesNodeInvite {
+    fn mint(
+        &self,
+        request: intent_core::node_link::NodeInviteRequest,
+    ) -> intent_core::BoxFuture<'static, intent_core::node_link::NodeInviteReply> {
+        let services = self.0.clone();
+        Box::pin(async move {
+            match services.mint_delegated_node_invite(request.label).await {
+                Ok(uri) => intent_core::node_link::NodeInviteReply {
+                    request_id: request.request_id,
+                    outcome: intent_core::node_link::NodeInviteOutcome::Created,
+                    uri: Some(intent_core::node_link::SecretValue::from(uri.as_str())),
+                    error: None,
+                },
+                Err((code, message)) => intent_core::node_link::NodeInviteReply {
+                    request_id: request.request_id,
+                    outcome: intent_core::node_link::NodeInviteOutcome::Refused,
+                    uri: None,
+                    error: Some(format!("{code}: {message}")),
+                },
+            }
+        })
     }
 }
 
@@ -2040,6 +2069,7 @@ pub(crate) async fn start_in_daemon(parts: DaemonParts<'_>) -> Option<Arc<Execut
                 parts.services.may_spawn_provider_locally(),
             )),
             one_shot: Some(Arc::new(ServicesOneShot(parts.services.clone()))),
+            node_invite: Some(Arc::new(ServicesNodeInvite(parts.services.clone()))),
             home_records: Some(home_records),
             report: report.clone(),
             executable,

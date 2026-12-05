@@ -13,8 +13,8 @@
 use intent_core::node_link::{
     FinalPush, LeaseBinding, LinkChannel, LinkFrame, LinkHello, LinkOutcome, LinkRpcError,
     MachineCapabilities, PushWipResult, SkillsReply, StopId, StopOutcome, CHECKOUT_FILES_PROTOCOL,
-    FINAL_STOP_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL, NODE_LINK_PROTOCOLS,
-    ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
+    FINAL_STOP_PROTOCOL, FORGE_TOKEN_PROTOCOL, HOMES_PROTOCOL, NODE_INVITE_PROTOCOL,
+    NODE_LINK_PROTOCOLS, ONE_SHOT_PROTOCOL, SETUP_RETRY_PROTOCOL, SKILLS_PROTOCOL,
 };
 use intent_core::nodes::NodeCounter;
 use intent_core::AgentId;
@@ -434,6 +434,26 @@ pub(super) async fn serve_link(
                     if let Some(reply) = apply_setup_retry(&runner, &binding, closed, retry).await {
                         let _ = link.send(&reply).await;
                     }
+                });
+            }
+            // Mints a short-lived single-use node invite for machine transfer (nodeProtocol 25).
+            LinkEvent::Frame(LinkFrame::NodeInvite(request))
+                if protocol >= NODE_INVITE_PROTOCOL =>
+            {
+                let replaced = {
+                    let gate = runner.link_gate().lock().await;
+                    admit(gate.as_ref(), &binding, link.is_closed()) == Admission::Replaced
+                };
+                if replaced {
+                    tracing::debug!("node: dropping a nodeInvite from a replaced link");
+                    continue;
+                }
+                let link = link.clone();
+                let runner = runner.clone();
+                // caller-binding: allow — answers one delegated node invite on its link
+                tokio::spawn(async move {
+                    let reply = runner.node_invite(request).await;
+                    let _ = link.send(&LinkFrame::NodeInviteReply(reply)).await;
                 });
             }
             // Reads a piece of an agent's checkout for another agent's pull

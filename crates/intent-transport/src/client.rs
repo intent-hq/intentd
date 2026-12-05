@@ -240,6 +240,9 @@ pub(crate) fn with_runtime_capabilities(
                 // `agent.retrySetup`: a remote agent's failed setup runs
                 // again in its kept checkout (nodeProtocol 22).
                 capabilities["remoteSetupRetry"] = json!(1);
+                // Machine transfer: copy-only transfer of runners, cloud
+                // entries, order/strategy, and saved hosts.
+                capabilities["machineTransfer"] = json!(1);
             }
             // Guided provider auth flow (§5.62): served by regular daemons
             // (never orchestrators or node-mode hosts).

@@ -397,6 +397,8 @@ router remoteMachines.refresh
 router remoteMachines.remove
 router remoteMachines.setOrder
 router remoteMachines.setStrategy
+router remoteMachines.transferExport
+router remoteMachines.transferImport
 router repo.list
 router repo.remove
 router repo.warmCache
@@ -407,6 +409,10 @@ router repoConfig.save
 router rules.get
 router rules.list
 router rules.update
+router savedHosts.exportSecrets
+router savedHosts.list
+router savedHosts.remove
+router savedHosts.upsert
 router script.archive
 router script.create
 router script.get

@@ -6889,6 +6889,21 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `savedHosts.*` (machine transfer saved-hosts registry, owner-only):
+    /// `method` is `list`, `upsert`, `remove`, or `exportSecrets`.
+    fn saved_hosts(
+        &self,
+        method: &'static str,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async move {
+            Err(Error::Internal(format!(
+                "WorkspaceApi::saved_hosts({method}) not implemented"
+            )))
+        })
+    }
+
     /// `invite.inspect` (multiplayer w4, unauthenticated `/invite`
     /// endpoint): validate `(invite_id, secret, scope)` — the
     /// [`crate::InviteErrorKind`] refusals for an unknown / expired /

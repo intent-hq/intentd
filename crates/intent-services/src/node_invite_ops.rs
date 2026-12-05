@@ -129,6 +129,94 @@ impl Services {
         Ok(result)
     }
 
+    /// Mint a short-lived (300 s), single-use `intent://node` invite on behalf
+    /// of an already-authenticated backend over `nodeProtocol 25` (`nodeInvite`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `(code, message)` when this daemon runs in orchestrator mode,
+    /// has no advertised reachability routes, or cannot persist the invite.
+    pub async fn mint_delegated_node_invite(
+        &self,
+        label: Option<String>,
+    ) -> std::result::Result<String, (String, String)> {
+        use intent_core::node_link::node_invite_link_codes;
+        if self.refuse_in_orchestrator_mode("nodeInvite").is_err() {
+            return Err((
+                node_invite_link_codes::ORCHESTRATOR_MODE.into(),
+                "This machine runs as an orchestrator and cannot mint a runner invite.".into(),
+            ));
+        }
+        let routes = match self.machine_routes.get() {
+            Some(source) => source.machine_routes().await.map_err(|error| {
+                (
+                    node_invite_link_codes::NO_ROUTE.into(),
+                    format!("Listener routes unavailable: {error}"),
+                )
+            })?,
+            None => {
+                return Err((
+                    node_invite_link_codes::NO_ROUTE.into(),
+                    "This machine has no executor listener.".into(),
+                ));
+            }
+        };
+        if routes.hosts.is_empty() && routes.tc_address.is_none() {
+            return Err((
+                node_invite_link_codes::NO_ROUTE.into(),
+                "This machine has no routable address or Tailcat tunnel.".into(),
+            ));
+        }
+        let clean_label = label
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                if value.len() <= MAX_CLAIM_TEXT_BYTES {
+                    value
+                } else {
+                    let mut end = MAX_CLAIM_TEXT_BYTES;
+                    while !value.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    value[..end].to_owned()
+                }
+            });
+        let secret = random_token().map_err(|error| {
+            (
+                node_invite_link_codes::FAILED.into(),
+                format!("Invite secret unavailable: {error}"),
+            )
+        })?;
+        let invite = NodeInvite {
+            id: format!("ni-{}", uuid::Uuid::new_v4()),
+            label: clean_label,
+            created_at: now_iso(),
+            expires_at: iso_ms_from_now(MIN_EXPIRES_SECS.saturating_mul(1000)),
+            used_at: None,
+            credential_id: None,
+            revoked_at: None,
+        };
+        self.store
+            .insert_node_invite(&invite, &crate::invite_ops::hash_secret(&secret))
+            .await
+            .map_err(|error| {
+                (
+                    node_invite_link_codes::FAILED.into(),
+                    format!("Failed to persist delegated invite: {error}"),
+                )
+            })?;
+        let uri = NodeInviteLink {
+            hosts: routes.hosts,
+            port: routes.port,
+            fingerprint: routes.fingerprint,
+            invite_id: invite.id,
+            secret,
+            tc_address: routes.tc_address,
+        }
+        .to_uri();
+        Ok(uri)
+    }
+
     /// `executor.revoke { inviteId }`: see
     /// [`intent_core::WorkspaceApi::executor_invite_revoke`].
     pub(crate) async fn executor_invite_revoke_op(&self, invite_id: &str) -> Result<Value> {

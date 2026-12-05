@@ -457,6 +457,8 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             "remoteMachines.setStrategy",
             json!({ "strategy": "leastBusy" }),
         ),
+        ("remoteMachines.transferExport", json!({})),
+        ("remoteMachines.transferImport", json!({})),
         ("repo.list", json!({})),
         ("repo.remove", json!({ "path": dir })),
         (
@@ -475,6 +477,10 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             "rules.update",
             json!({ "workspaceId": ws, "ruleType": "agents", "content": "" }),
         ),
+        ("savedHosts.exportSecrets", json!({})),
+        ("savedHosts.list", json!({})),
+        ("savedHosts.remove", json!({ "id": "sh-1" })),
+        ("savedHosts.upsert", json!({ "hosts": [] })),
         (
             "script.archive",
             json!({"workspaceId": ws, "scriptIds": ["s1"]}),

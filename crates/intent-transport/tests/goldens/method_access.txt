@@ -389,6 +389,8 @@ remoteMachines.refresh guest=refused member=refused chat=none
 remoteMachines.remove guest=refused member=refused chat=none
 remoteMachines.setOrder guest=refused member=refused chat=none
 remoteMachines.setStrategy guest=refused member=refused chat=none
+remoteMachines.transferExport guest=refused member=refused chat=none
+remoteMachines.transferImport guest=refused member=refused chat=none
 repo.list guest=refused member=allowed chat=none
 repo.remove guest=refused member=refused chat=none
 repo.warmCache guest=refused member=allowed chat=none
@@ -399,6 +401,10 @@ repoConfig.save guest=refused member=allowed chat=none
 rules.get guest=allowed member=allowed chat=none
 rules.list guest=refused member=allowed chat=none
 rules.update guest=refused member=refused chat=none
+savedHosts.exportSecrets guest=refused member=refused chat=none
+savedHosts.list guest=refused member=refused chat=none
+savedHosts.remove guest=refused member=refused chat=none
+savedHosts.upsert guest=refused member=refused chat=none
 script.archive guest=refused member=allowed chat=none
 script.create guest=refused member=allowed chat=none
 script.get guest=allowed member=allowed chat=none

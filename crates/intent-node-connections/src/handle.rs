@@ -135,6 +135,12 @@ pub trait MachineAgents: Send + Sync {
         setup: intent_core::node_link::SetupCommand,
         wait: Duration,
     ) -> BoxFuture<'a, Result<intent_core::node_link::SetupRetryReply>>;
+    /// Ask the runner for a short-lived single-use `intent://node` invite (`nodeInvite`).
+    fn node_invite(
+        &self,
+        label: Option<String>,
+        wait: Duration,
+    ) -> BoxFuture<'_, Result<intent_core::node_link::NodeInviteReply>>;
 }
 
 /// The machine's homes, and the terminals and scripts that run in them.
@@ -345,6 +351,13 @@ impl MachineAgents for RemoteNode {
         wait: Duration,
     ) -> BoxFuture<'a, Result<intent_core::node_link::SetupRetryReply>> {
         Box::pin(RemoteNode::setup_retry(self, id, setup, wait))
+    }
+    fn node_invite(
+        &self,
+        label: Option<String>,
+        wait: Duration,
+    ) -> BoxFuture<'_, Result<intent_core::node_link::NodeInviteReply>> {
+        Box::pin(RemoteNode::node_invite(self, label, wait))
     }
 }
 
