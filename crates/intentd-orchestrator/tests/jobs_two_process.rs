@@ -652,12 +652,14 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
 /// A hand-off stop of the owner mid-run (`INTENTD_ORCHESTRATOR_HANDOFF`):
 /// its drain closes the settings task group and waits for the job runner
 /// and its runs before anything is aborted, so the blocked run is cancelled
-/// and releases its job lease, which is free as soon as A exits (an aborted
-/// run would hold it until its TTL). B, a replica, claims the tenant and
-/// runs the job again as its second attempt under a higher token; the
-/// tenant stays open throughout. The difference between the runner's
-/// graceful stop and its abort is pinned by
-/// `job_runner::a_graceful_stop_releases_the_job_lease_of_a_run_in_flight`.
+/// and releases its job lease. No other process runs yet, so the row read
+/// after A exits is A's own: released (no holder; a lapsed lease keeps its
+/// holder), at A's token. B then starts, claims the released tenant at once
+/// and runs the job again as its second attempt under a higher token, with
+/// no job lease to wait out; the tenant stays open throughout. (A replica
+/// claiming after a hand-off is `owner_handoff.rs`; the runner's graceful
+/// stop against its abort is
+/// `job_runner::a_graceful_stop_releases_the_job_lease_of_a_run_in_flight`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handed_off_owners_job_lease_is_free_for_the_next_owner() {
     let Some(base) = url() else { return };
@@ -681,58 +683,28 @@ async fn a_handed_off_owners_job_lease_is_free_for_the_next_owner() {
     let (a_token, attempt, _, finished, _) = job_row(&pool, KIND).await;
     let a_token = a_token.expect("A's run recorded its lease token");
     assert_eq!((attempt, finished), (1, false), "A's run is in flight");
-    let (a_job_holder, _, _) = job_lease(&pool).await;
-    let a_job_holder = a_job_holder.expect("A holds the job lease");
+    assert!(job_lease(&pool).await.0.is_some(), "A holds the job lease");
     step(started, &mut last, "A runs the job");
+
+    a.signal("-TERM");
+    assert_eq!(a.exit_code().await, Some(0), "A stops cleanly");
+    let a_text = a.text();
+    assert!(a_text.contains("handed the tenant off"), "{a_text}");
+    let (holder, token, _) = job_lease(&pool).await;
+    assert_eq!(
+        (holder, token),
+        (None, a_token),
+        "A's cancelled run released its job lease"
+    );
+    step(started, &mut last, "A hands off");
 
     let mut b = Orch::start(
         &url,
         dir.path(),
         "orch-b",
-        &[
-            (BLOCK_ENV, "block"),
-            (REPLICA_ENV, "1"),
-            (CLAIM_WAIT_ENV, "0"),
-        ],
+        &[(BLOCK_ENV, "block"), (CLAIM_WAIT_ENV, "0")],
     );
-    b.logged("serving the tenant as a replica").await;
-    step(started, &mut last, "B serves as a replica");
-
-    // A's job lease as A last renewed it: it renews every 5 s for a 10 s
-    // TTL, so this expiry is at least 5 s ahead.
-    let (_, _, a_expires) = job_lease(&pool).await;
-    a.signal("-TERM");
-    assert_eq!(a.exit_code().await, Some(0), "A stops cleanly");
-    let a_text = a.text();
-    assert!(a_text.contains("handed the tenant off"), "{a_text}");
-    // B may already have claimed the tenant and taken the job, so the row
-    // is either released (holder none, A's token) or B's (a higher token).
-    // Read while A's lease would still be live by the database clock, so a
-    // holder other than A means a release, not a lapse.
-    let (holder, token, live): (Option<String>, i64, bool) = sqlx::query_as(
-        "SELECT holder, token, clock_timestamp() < $3::timestamptz FROM lease \
-         WHERE tenant_id = $1 AND scope = $2 AND lease_key = ''",
-    )
-    .bind(DEFAULT_TENANT)
-    .bind(format!("job.{KIND}"))
-    .bind(&a_expires)
-    .fetch_one(&pool)
-    .await
-    .expect("read the job lease");
-    assert!(live, "read while A's job lease would still be live");
-    assert_ne!(
-        holder.as_deref(),
-        Some(a_job_holder.as_str()),
-        "A's cancelled run released its job lease"
-    );
-    assert!(
-        holder.is_none() && token == a_token || holder.is_some() && token > a_token,
-        "released, or taken by B since: {holder:?} at token {token} (A's {a_token})"
-    );
-    step(started, &mut last, "A hands off");
-
-    b.logged("the replica claimed the tenant: serving it as its owner")
-        .await;
+    b.logged("serving the tenant").await;
     let both = until_runs(&pool, KIND, 2, wait()).await;
     assert_eq!(
         both,
