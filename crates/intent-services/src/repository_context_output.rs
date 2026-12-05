@@ -440,6 +440,14 @@ impl RepositoryPromptContext {
     }
 
     pub(crate) fn prepare(self) -> BoxFuture<'static, Option<intent_acp::session::PromptGuidance>> {
+        self.prepare_for(None)
+    }
+
+    /// With `memory`, send only what this live provider session lacks.
+    pub(crate) fn prepare_for(
+        self,
+        memory: Option<Arc<GuidanceMemory>>,
+    ) -> BoxFuture<'static, Option<intent_acp::session::PromptGuidance>> {
         let entry = self.original.construction_check();
         Box::pin(async move {
             entry.ok()?;
@@ -457,20 +465,116 @@ impl RepositoryPromptContext {
                 .run(Box::pin(async { Ok(render_original(&facts).await) }))
                 .await
                 .ok()??;
+            let (text, delivery) = match memory {
+                Some(memory) => {
+                    let (text, staged) = memory.select(&text)?;
+                    (text, Some((memory, staged)))
+                }
+                None => (text, None),
+            };
             let prepared = Arc::new(prepared.map(|_| ()));
             intent_acp::session::PromptGuidance::new(
                 text,
                 Box::new(PromptAdmission {
                     original: self.original,
                     optional: ContextOptional { prepared, facts },
+                    delivery: Mutex::new(delivery),
                 }),
             )
         })
     }
 }
+
+/// Resend the policy after this many delivered prompts, so a provider that
+/// compacted its history away gets it back.
+pub(crate) const POLICY_REFRESH_PROMPTS: u32 = 10;
+
+/// What one live provider session already holds (intent-hq/intent#10786).
+/// A new process or session starts empty and gets the full block again.
+#[derive(Default)]
+pub(crate) struct GuidanceMemory(Mutex<MemoryState>);
+
+#[derive(Default)]
+struct MemoryState {
+    held: Option<HeldGuidance>,
+    staged: Option<HeldGuidance>,
+    prompts_since_policy: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HeldGuidance {
+    policy: String,
+    facts: String,
+    full: bool,
+}
+
+impl GuidanceMemory {
+    /// The part of `text` the session still lacks, or `None` when it holds all of it.
+    pub(crate) fn select(&self, text: &str) -> Option<(String, HeldGuidance)> {
+        let split = text
+            .find(crate::harness::repository_guidance_v3::FACTS_HEADER)
+            .unwrap_or(text.len());
+        let (policy, facts) = text.split_at(split);
+        let mut next = HeldGuidance {
+            policy: policy.to_owned(),
+            facts: facts.to_owned(),
+            full: true,
+        };
+        let Ok(mut state) = self.0.lock() else {
+            return Some((text.to_owned(), next));
+        };
+        state.staged = None;
+        match &state.held {
+            Some(held)
+                if held.policy == policy && state.prompts_since_policy < POLICY_REFRESH_PROMPTS =>
+            {
+                if held.facts == facts {
+                    return None;
+                }
+                next.full = false;
+                Some((facts.trim_start_matches('\n').to_owned(), next))
+            }
+            _ => Some((text.to_owned(), next)),
+        }
+    }
+
+    /// Call before each prompt attempt, so its commit never takes an
+    /// earlier attempt's undelivered block.
+    pub(crate) fn begin_attempt(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.staged = None;
+        }
+    }
+
+    pub(crate) fn stage(&self, guidance: HeldGuidance) {
+        if let Ok(mut state) = self.0.lock() {
+            state.staged = Some(guidance);
+        }
+    }
+
+    /// Call once the provider accepted the prompt.
+    pub(crate) fn commit(&self) {
+        let Ok(mut state) = self.0.lock() else {
+            return;
+        };
+        match state.staged.take() {
+            Some(staged) if staged.full => {
+                state.prompts_since_policy = 1;
+                state.held = Some(staged);
+            }
+            Some(staged) => {
+                state.prompts_since_policy += 1;
+                state.held = Some(staged);
+            }
+            None => state.prompts_since_policy += 1,
+        }
+    }
+}
+
 struct PromptAdmission {
     original: PromptOrigin,
     optional: ContextOptional,
+    delivery: Mutex<Option<(Arc<GuidanceMemory>, HeldGuidance)>>,
 }
 impl AcpPromptAdmission for PromptAdmission {
     fn admit<'a>(
@@ -487,14 +591,22 @@ impl AcpPromptAdmission for PromptAdmission {
                 OptionalContextOrigin::Prompt(self.original.original()),
                 &self.optional,
                 |include| {
-                    packet.transfer(
+                    let outcome = packet.transfer(
                         original,
                         if include {
                             PromptVariant::WithGuidance
                         } else {
                             PromptVariant::Base
                         },
-                    )
+                    );
+                    if include && matches!(outcome, AcpPromptAdmissionOutcome::Transferred(_)) {
+                        if let Some((memory, staged)) =
+                            self.delivery.lock().ok().and_then(|mut d| d.take())
+                        {
+                            memory.stage(staged);
+                        }
+                    }
+                    outcome
                 },
             )));
             run.await.unwrap_or(AcpPromptAdmissionOutcome::OmitOptional)

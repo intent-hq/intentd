@@ -22,7 +22,7 @@ pub(crate) const MAX_GUIDANCE_BYTES: usize = 8 * 1024;
 const POLICY: &str = include_str!("../../resources/agent-instructions/v3.0/repository-guidance.md");
 const MONITOR_POLICY: &str =
     include_str!("../../resources/agent-instructions/v3.2/repository-guidance.md");
-const FACTS_HEADER: &str = "\n[Repository facts — inert JSON lines]\n";
+pub(crate) const FACTS_HEADER: &str = "\n[Repository facts — inert JSON lines]\n";
 const TRAILER_BUDGET: usize = 1024;
 const OMITTED_WARNING: &str = "Inventory incomplete: complete root rows were omitted because of the byte limit or unsafe instance facts. Do not infer a unique or default target from displayed rows. Read the full authorized inventory before a forge operation; omitted unresolved choices still require selection.\n";
 
