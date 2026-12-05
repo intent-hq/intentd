@@ -533,8 +533,9 @@ jobs:
 
   # The cargo-dist release legs for x86_64/aarch64 Linux musl and Apple
   # Silicon, on PRs that change native build inputs (build scripts, C/C++
-  # sources, toolchain or dist config, release build setup, or a Cargo.lock
-  # crate that compiles native code; scripts/native-build-inputs.py). Other
+  # sources, toolchain or dist config, release build setup, a Cargo profile,
+  # or a Cargo.toml/Cargo.lock edit that adds a native crate or changes its
+  # features; scripts/native-build-inputs.py). Other
   # PRs finish after the classifier. Intentd#4046 passed every PR check, then
   # its x86_64 musl leg had no C++ compiler and no daemon release published
   # for about 6 hours (Release run 47331266031). PR-only: the queue's merged
@@ -546,8 +547,6 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/release-build-check.yml
-    with:
-      base_sha: ${{ github.event.pull_request.base.sha }}
     secrets:
       CI_QUEUE_READ_TOKEN: ${{ secrets.CI_QUEUE_READ_TOKEN }}
       INTENT_SCCACHE_TOKEN: ${{ secrets.INTENT_SCCACHE_TOKEN }}

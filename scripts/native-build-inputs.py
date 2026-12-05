@@ -9,11 +9,15 @@ published for about 6 hours.
 `classify BASE HEAD` prints `native=true|false` and one `reason=` line per hit:
   * a changed path matches NATIVE_PATHS (build scripts, C sources, toolchain
     and cargo-dist config, release build setup);
-  * Cargo.lock adds or changes an external package that compiles native code:
-    it has a build script and is a -sys crate, declares `links`, or has a
-    native build-dependency (cc, cmake, bindgen, ...), or it is one of those
-    builder crates. Build scripts come from `cargo metadata` at HEAD, i.e. the
-    default-feature graph that cargo-dist builds.
+  * a Cargo.toml or Cargo.lock change alters the native crates cargo-dist
+    builds for a PR target: one is added, or its enabled features change.
+    `cargo metadata --filter-platform` gives that default-feature graph at
+    base and HEAD. Cargo.lock is resolved with every feature, so a feature or
+    target-table edit on a crate already locked shows only here. A crate is
+    native when it has a build script and is a -sys crate, declares `links`
+    or has a native build-dependency (cc, cmake, bindgen, ...), or when it is
+    one of those builder crates or a -src crate of bundled C sources;
+  * the root Cargo.toml's [profile] tables change (LTO, codegen, linking).
 Callers treat a non-zero exit as `native=true`.
 
 `matrix PLAN` prints the `dist plan` artifacts matrix cut to PR_TARGETS.
@@ -22,8 +26,10 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,12 +76,6 @@ def git(*args):
     return subprocess.run(['git', *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
 
 
-def lock_packages(text):
-    if text is None:
-        return set()
-    return {(p['name'], p['version'], p['source']) for p in tomllib.loads(text).get('package', []) if p.get('source')}
-
-
 def show(rev, path):
     result = subprocess.run(['git', 'show', f'{rev}:{path}'], cwd=ROOT, capture_output=True, text=True)
     return result.stdout if result.returncode == 0 else None
@@ -84,6 +84,8 @@ def show(rev, path):
 def native_package(package):
     if package['name'] in BUILDERS:
         return 'native build tool'
+    if package['name'].endswith('-src'):
+        return 'bundled native sources'
     if not any('custom-build' in target['kind'] for target in package['targets']):
         return None
     if package['name'].endswith('-sys'):
@@ -94,28 +96,58 @@ def native_package(package):
     return f"build script uses {', '.join(tools)}" if tools else None
 
 
-def metadata():
-    out = subprocess.run(['cargo', 'metadata', '--format-version', '1', '--locked'], cwd=ROOT, check=True,
-                         capture_output=True, text=True).stdout
-    return json.loads(out)['packages']
+def native_graph(root, target):
+    """{(name, version, source): (features, why)} for native crates cargo builds for target."""
+    out = subprocess.run(['cargo', 'metadata', '--format-version', '1', '--locked', '--filter-platform', target,
+                          '--manifest-path', str(Path(root) / 'Cargo.toml')],
+                         cwd=root, check=True, capture_output=True, text=True).stdout
+    data = json.loads(out)
+    packages = {p['id']: p for p in data['packages']}
+    graph = {}
+    for node in data['resolve']['nodes']:
+        package = packages[node['id']]
+        why = package.get('source') and native_package(package)
+        if why:
+            graph[(package['name'], package['version'], package['source'])] = (sorted(node.get('features', [])), why)
+    return graph
 
 
-def classify(base, head, load_metadata=metadata):
+def graph_changes(base):
+    worktree = Path(tempfile.mkdtemp(prefix='native-build-base-'))
+    try:
+        git('worktree', 'add', '--detach', '--force', str(worktree), base)
+        reasons = []
+        for target in PR_TARGETS:
+            before, after = native_graph(worktree, target), native_graph(ROOT, target)
+            for key, (features, why) in sorted(after.items()):
+                name, version, _ = key
+                if key not in before:
+                    reasons.append(f'Cargo graph ({target}): {name} {version} added ({why})')
+                elif before[key][0] != features:
+                    old = ', '.join(before[key][0])
+                    reasons.append(f"Cargo graph ({target}): {name} {version} features [{old}] -> [{', '.join(features)}]")
+        return reasons
+    finally:
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(worktree)], cwd=ROOT, capture_output=True)
+        shutil.rmtree(worktree, ignore_errors=True)
+
+
+def profiles(rev):
+    text = show(rev, 'Cargo.toml')
+    return tomllib.loads(text).get('profile') if text else None
+
+
+def classify(base, head):
     reasons = []
     changed = [line for line in git('diff', '--name-only', '--no-renames', base, head).splitlines() if line]
     for path in changed:
         hit = next((p for p, regex in PATTERNS if regex.match(path)), None)
         if hit:
             reasons.append(f'{path} matches {hit}')
-    if 'Cargo.lock' in changed:
-        added = lock_packages(show(head, 'Cargo.lock')) - lock_packages(show(base, 'Cargo.lock'))
-        if added:
-            by_key = {(p['name'], p['version']): p for p in load_metadata() if p.get('source')}
-            for name, version, _ in sorted(added):
-                package = by_key.get((name, version))
-                why = package and native_package(package)
-                if why:
-                    reasons.append(f'Cargo.lock: {name} {version} ({why})')
+    if 'Cargo.toml' in changed and profiles(base) != profiles(head):
+        reasons.append('Cargo.toml: [profile] changed')
+    if any(Path(path).name in ('Cargo.toml', 'Cargo.lock') for path in changed):
+        reasons.extend(graph_changes(base))
     return reasons
 
 

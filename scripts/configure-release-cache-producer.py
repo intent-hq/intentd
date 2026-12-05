@@ -49,15 +49,16 @@ STATS_RUN = ('if command -v sccache >/dev/null; then\n'
              '  echo "sccache was unavailable; the build was uncached." >> "$GITHUB_STEP_SUMMARY"\n'
              'fi\n')
 CHECKOUT = {'uses': 'actions/checkout@v7', 'with': {'persist-credentials': False}}
-# A classifier failure or unreadable result runs the build legs (fail closed).
-# cargo metadata needs the pinned toolchain only when Cargo.lock changed.
-CLASSIFY_NATIVE_RUN = '''git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
-if ! git diff --quiet "$BASE_SHA" HEAD -- Cargo.lock; then
+# The PR checkout is refs/pull/N/merge, so HEAD^1 is the base it merged onto
+# and HEAD^1..HEAD is exactly the PR's change. A classifier failure or an
+# unreadable result runs the build legs (fail closed). cargo metadata needs
+# the pinned toolchain only when a Cargo manifest or the lockfile changed.
+CLASSIFY_NATIVE_RUN = '''if git diff --name-only HEAD^1 HEAD | grep -E '(^|/)Cargo\\.(toml|lock)$' >/dev/null; then
   channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\\1/p' rust-toolchain.toml | head -n1)
   rustup toolchain install "$channel" --profile minimal --no-self-update || true
   export RUSTUP_TOOLCHAIN="$channel"
 fi
-out=$(python3 scripts/native-build-inputs.py classify "$BASE_SHA" HEAD) || {
+out=$(python3 scripts/native-build-inputs.py classify HEAD^1 HEAD) || {
   echo "::warning::native-build-inputs.py failed; running the release build legs"
   out="native=true"
 }
@@ -191,8 +192,6 @@ def generate_check():
     doc = {
         'name': 'Release build check',
         'on': {'workflow_call': {
-            'inputs': {'base_sha': {'type': 'string', 'required': True,
-                                    'description': 'Pull request base commit to classify the diff against'}},
             'secrets': {'INTENT_SCCACHE_TOKEN': {'required': False}, 'CI_QUEUE_READ_TOKEN': {'required': False}},
         }},
         'permissions': {'contents': 'read'},
@@ -201,9 +200,9 @@ def generate_check():
                 'runs-on': 'ubuntu-24.04', 'timeout-minutes': 10,
                 'outputs': {'native': '${{ steps.classify.outputs.native }}',
                             'matrix': '${{ steps.plan.outputs.matrix }}'},
-                'steps': [deepcopy(CHECKOUT),
+                'steps': [{'uses': 'actions/checkout@v7', 'with': {'persist-credentials': False, 'fetch-depth': 2}},
                           {'id': 'classify', 'name': 'Classify native build inputs', 'shell': 'bash',
-                           'env': {'BASE_SHA': '${{ inputs.base_sha }}'}, 'run': CLASSIFY_NATIVE_RUN},
+                           'run': CLASSIFY_NATIVE_RUN},
                           {'name': 'Install dist', 'if': "steps.classify.outputs.native == 'true'", 'shell': 'bash',
                            'run': install_dist()},
                           {'id': 'plan', 'name': 'Plan PR release legs', 'if': "steps.classify.outputs.native == 'true'",

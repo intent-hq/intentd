@@ -13,32 +13,61 @@ SCRIPT = ROOT / 'scripts/native-build-inputs.py'
 REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 
 
-def lock(*packages):
-    text = 'version = 4\n'
-    for name, version, source in packages:
-        text += f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
-        if source:
-            text += f'source = "{source}"\n'
-    return text
+TARGETS = ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl', 'aarch64-apple-darwin']
 
 
-def package(name, version, build=False, links=None, build_deps=()):
+def package(name, version, build=False, links=None, build_deps=(), features=()):
     targets = [{'kind': ['lib'], 'name': name}]
     if build:
         targets.append({'kind': ['custom-build'], 'name': 'build-script-build'})
-    return {'name': name, 'version': version, 'source': REGISTRY, 'links': links, 'targets': targets,
-            'dependencies': [{'name': d, 'kind': 'build'} for d in build_deps]}
+    return {'id': f'{name} {version}', 'name': name, 'version': version, 'source': REGISTRY, 'links': links,
+            'targets': targets, 'dependencies': [{'name': d, 'kind': 'build'} for d in build_deps],
+            '_features': list(features)}
+
+
+def metadata(*packages):
+    """cargo metadata JSON: workspace member plus the given resolved packages."""
+    member = {'id': 'intentd 1.0.0', 'name': 'intentd', 'version': '1.0.0', 'source': None, 'links': None,
+              'targets': [{'kind': ['custom-build'], 'name': 'build-script-build'}], 'dependencies': []}
+    nodes = [{'id': p['id'], 'features': p['_features']} for p in packages] + [{'id': member['id'], 'features': []}]
+    return {'packages': [{k: v for k, v in p.items() if k != '_features'} for p in packages] + [member],
+            'resolve': {'nodes': nodes}}
+
+
+# Answers `cargo metadata [--filter-platform T] --manifest-path M`: the base
+# worktree (any manifest outside the repo root) reads base*.json, the repo
+# head*.json; a per-target file overrides the shared one.
+FAKE_CARGO = """#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+if not args or args[0] != 'metadata' or '--locked' not in args:
+    sys.exit(99)
+target = args[args.index('--filter-platform') + 1] if '--filter-platform' in args else ''
+manifest = os.path.realpath(args[args.index('--manifest-path') + 1])
+side = 'head' if os.path.dirname(manifest) == os.path.realpath(sys.argv[0] + '/../..') else 'base'
+data = os.path.realpath(sys.argv[0] + '/../../metadata')
+for name in (f'{side}-{target}.json', f'{side}.json'):
+    if os.path.exists(os.path.join(data, name)):
+        sys.stdout.write(open(os.path.join(data, name)).read())
+        sys.exit(0)
+print('no fake metadata', file=sys.stderr)
+sys.exit(101)
+"""
 
 
 class Repo:
     def __init__(self, tmp):
-        self.root = Path(tmp)
-        (self.root / 'scripts').mkdir()
+        self.root = Path(tmp) / 'repo'
+        (self.root / 'scripts').mkdir(parents=True)
         shutil.copy(SCRIPT, self.root / 'scripts')
         self.bin = self.root / 'bin'
         self.bin.mkdir()
+        (self.root / 'metadata').mkdir()
+        (self.root / '.gitignore').write_text('bin/\nmetadata/\n')
         self.git('init', '-q', '-b', 'main')
-        self.write('Cargo.lock', lock(('intentd', '1.0.0', None), ('serde', '1.0.0', REGISTRY)))
+        self.write('Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n\n[profile.dist]\ninherits = "release"\nlto = "thin"\n')
+        self.write('Cargo.lock', 'version = 4\n')
+        self.write('crates/intentd/Cargo.toml', '[package]\nname = "intentd"\n')
         self.write('crates/intentd/src/lib.rs', '')
         self.base = self.commit()
 
@@ -55,18 +84,20 @@ class Repo:
         self.git('commit', '-q', '--allow-empty', '-m', 'c')
         return self.git('rev-parse', 'HEAD')
 
-    def cargo(self, packages=None, fail=False):
+    def cargo(self, fail=False, **graphs):
+        """graphs: base=..., head=..., or head_<target with _>=... metadata dicts."""
         script = self.bin / 'cargo'
-        if fail:
-            script.write_text('#!/bin/sh\necho "cargo metadata failed" >&2\nexit 101\n')
-        else:
-            data = self.root / 'metadata.json'
-            data.write_text(json.dumps({'packages': packages}))
-            script.write_text(f'#!/bin/sh\n[ "$1" = metadata ] || exit 99\ncat "{data}"\n')
+        script.write_text('#!/bin/sh\necho "cargo metadata failed" >&2\nexit 101\n' if fail else FAKE_CARGO)
         script.chmod(0o755)
+        for old in (self.root / 'metadata').iterdir():
+            old.unlink()
+        for key, data in graphs.items():
+            side, _, target = key.partition('_')
+            name = f"{side}-{target.replace('_', '-')}.json" if target else f'{side}.json'
+            (self.root / 'metadata' / name).write_text(json.dumps(data))
 
     def run(self, *args):
-        env = {'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': str(self.root),
+        env = {'PATH': f'{self.bin}:/usr/bin:/bin', 'HOME': str(self.root.parent),
                **{k: v for k, v in os.environ.items() if k == 'LD_LIBRARY_PATH'}}
         return subprocess.run(['python3', '-I', '-B', 'scripts/native-build-inputs.py', *args],
                               cwd=self.root, env=env, capture_output=True, text=True)
@@ -87,9 +118,12 @@ class Classify(unittest.TestCase):
         # Any metadata read must be declared by the test.
         self.repo.cargo(fail=True)
 
-    def test_rust_source_change_skips(self):
+    def bump(self, path='Cargo.lock', text='version = 4\n# changed\n'):
+        self.repo.write(path, text)
+        self.repo.commit()
+
+    def test_rust_source_change_skips_without_reading_metadata(self):
         self.repo.write('crates/intentd/src/lib.rs', 'pub fn f() {}\n')
-        self.repo.write('crates/intentd/Cargo.toml', '[package]\nname = "intentd"\n')
         self.repo.commit()
         self.assertEqual(self.repo.classify(), ('native=false', []))
 
@@ -113,46 +147,69 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.repo.classify()[0], 'native=true')
 
     def test_added_native_crates_run(self):
+        serde = package('serde', '1.0.0', build=True)
         cases = [
             (package('whisper-rs-sys', '0.14.0', build=True, links='whisper', build_deps=['cmake', 'bindgen']),
              '-sys crate with a build script'),
             (package('ring', '0.17.0', build=True, links='ring_core_0_17'), 'build script links ring_core_0_17'),
             (package('zstd-safe', '7.0.0', build=True, build_deps=['cc']), 'build script uses cc'),
             (package('cc', '1.2.0'), 'native build tool'),
+            # Vendored C sources without a build script of their own (openssl-src).
+            (package('openssl-src', '300.5.0'), 'bundled native sources'),
         ]
         for meta, why in cases:
             with self.subTest(crate=meta['name']):
                 self.repo.base = self.repo.git('rev-parse', 'HEAD')
-                self.repo.write('Cargo.lock', lock(('intentd', '1.0.0', None), ('serde', '1.0.0', REGISTRY),
-                                                   (meta['name'], meta['version'], REGISTRY)))
-                self.repo.commit()
-                self.repo.cargo([package('serde', '1.0.0', build=True), meta])
-                self.assertEqual(self.repo.classify(),
-                                 ('native=true', [f"Cargo.lock: {meta['name']} {meta['version']} ({why})"]))
-                self.repo.write('Cargo.lock', lock(('intentd', '1.0.0', None), ('serde', '1.0.0', REGISTRY)))
-                self.repo.commit()
+                self.bump(text=f'version = 4\n# {meta["name"]}\n')
+                self.repo.cargo(base=metadata(serde), head=metadata(serde, meta))
+                native, reasons = self.repo.classify()
+                self.assertEqual(native, 'native=true')
+                self.assertIn(f"{meta['name']} {meta['version']} added ({why})", reasons[0])
 
-    def test_pure_rust_lock_changes_skip(self):
-        # serde has a build script but compiles no native code; windows-sys
-        # is a -sys crate without one; tokio-x is not in the default graph.
-        self.repo.write('Cargo.lock', lock(('intentd', '1.0.0', None), ('serde', '1.0.1', REGISTRY),
-                                           ('windows-sys', '0.61.0', REGISTRY), ('tokio-x', '1.0.0', REGISTRY)))
-        self.repo.commit()
-        self.repo.cargo([package('serde', '1.0.1', build=True), package('windows-sys', '0.61.0')])
-        self.assertEqual(self.repo.classify(), ('native=false', []))
+    def test_feature_change_on_a_locked_native_crate_runs(self):
+        # Cargo.lock is resolved with every feature, so turning on whisper-rs-sys's
+        # openmp feature changes only Cargo.toml (the #4046 shape the lock misses).
+        sys_crate = dict(build=True, links='whisper', build_deps=['cmake'])
+        self.bump('crates/intentd/Cargo.toml', '[package]\nname = "intentd"\n# features = ["openmp"]\n')
+        self.repo.cargo(base=metadata(package('whisper-rs-sys', '0.15.0', **sys_crate)),
+                        head=metadata(package('whisper-rs-sys', '0.15.0', features=['openmp'], **sys_crate)))
+        native, reasons = self.repo.classify()
+        self.assertEqual(native, 'native=true')
+        self.assertIn('whisper-rs-sys 0.15.0 features [] -> [openmp]', reasons[0])
 
-    def test_workspace_version_bump_never_reads_metadata(self):
-        # release-plz PRs bump only path packages; cargo stays the failing fake.
-        self.repo.write('Cargo.lock', lock(('intentd', '1.0.1', None), ('serde', '1.0.0', REGISTRY)))
-        self.repo.commit()
+    def test_target_table_change_runs_for_that_target_only(self):
+        sys_crate = package('libz-sys', '1.1.0', build=True, links='z')
+        self.bump('crates/intentd/Cargo.toml', '[package]\nname = "intentd"\n# [target.aarch64]\n')
+        self.repo.cargo(base=metadata(), head=metadata(), head_aarch64_unknown_linux_musl=metadata(sys_crate))
+        native, reasons = self.repo.classify()
+        self.assertEqual(native, 'native=true')
+        self.assertEqual(reasons, ['Cargo graph (aarch64-unknown-linux-musl): libz-sys 1.1.0 added '
+                                   '(-sys crate with a build script)'])
+
+    def test_release_profile_change_runs(self):
+        self.bump('Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n\n[profile.dist]\ninherits = "release"\nlto = "fat"\n')
+        self.repo.cargo(base=metadata(), head=metadata())
+        self.assertEqual(self.repo.classify(), ('native=true', ['Cargo.toml: [profile] changed']))
+
+    def test_pure_rust_graph_changes_skip(self):
+        # serde has a build script but compiles no native code; windows-sys is a
+        # -sys crate without one; a removed native crate builds nothing new.
+        self.bump()
+        self.repo.cargo(base=metadata(package('serde', '1.0.0', build=True), package('libz-sys', '1.1.0', build=True)),
+                        head=metadata(package('serde', '1.0.1', build=True), package('windows-sys', '0.61.0')))
         self.assertEqual(self.repo.classify(), ('native=false', []))
 
     def test_metadata_failure_exits_non_zero(self):
-        self.repo.write('Cargo.lock', lock(('intentd', '1.0.0', None), ('serde', '1.0.1', REGISTRY)))
-        self.repo.commit()
+        self.bump()
         result = self.repo.run('classify', self.repo.base, 'HEAD')
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('native=false', result.stdout)
+
+    def test_base_worktree_is_removed(self):
+        self.bump()
+        self.repo.cargo(base=metadata(), head=metadata())
+        self.repo.classify()
+        self.assertEqual(len(self.repo.git('worktree', 'list').splitlines()), 1)
 
     def test_unknown_base_exits_non_zero(self):
         result = self.repo.run('classify', 'f' * 40, 'HEAD')

@@ -155,10 +155,14 @@ class PullRequestReleaseBuild(unittest.TestCase):
         paths = workflow('release-cache.yml')['on']['push']['paths']
         self.assertEqual([p for p in paths if p in native], native)
 
-    def test_ci_calls_it_on_pull_requests_with_the_base_commit(self):
+    def test_ci_calls_it_on_pull_requests(self):
         job = workflow('ci.yml')['jobs']['release-build']
         self.assertEqual(job['uses'], './.github/workflows/release-build-check.yml')
-        self.assertEqual(job['with'], {'base_sha': '${{ github.event.pull_request.base.sha }}'})
+        self.assertNotIn('with', job)
+        # HEAD^1 of refs/pull/N/merge is the base the PR merged onto.
+        plan = workflow('release-build-check.yml')['jobs']['plan']
+        checkout = next(s for s in plan['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+        self.assertEqual(checkout['with']['fetch-depth'], 2)
         self.assertEqual(job['permissions'], {'contents': 'read', 'actions': 'read'})
         self.assertEqual(set(job['secrets']), {'CI_QUEUE_READ_TOKEN', 'INTENT_SCCACHE_TOKEN'})
 
@@ -176,7 +180,6 @@ class PullRequestReleaseBuild(unittest.TestCase):
                 out, summary = tmp / 'out', tmp / 'summary'
                 subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', body], cwd=tmp, check=True, capture_output=True,
                                env={'PATH': os.environ['PATH'], 'GITHUB_OUTPUT': str(out), 'GITHUB_STEP_SUMMARY': str(summary),
-                                    'BASE_SHA': 'a' * 40,
                                     **{k: v for k, v in os.environ.items() if k == 'LD_LIBRARY_PATH'}})
                 self.assertEqual(out.read_text(), f'native={expected}\n')
 
