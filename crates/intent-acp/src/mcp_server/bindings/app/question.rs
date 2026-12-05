@@ -8,7 +8,9 @@
 //! the dispatch host denies their frames with a redirect to
 //! `ws.agent.requestDiscussion` / `ws.agent.reportToParent` (see
 //! `dispatch::SUB_AGENT_QUESTION_DENIED`) — the gate never reaches this
-//! module. One question per `ask` call; the model
+//! module. `list` / `dismiss` read and withdraw the caller's own pending
+//! questions through [`WorkspaceApi`] (`dismiss` clears all of them, with no
+//! user-dismissal notice). One question per `ask` call; the model
 //! calls it once per question. Each call registers ONE turn attachment under
 //! [`AttachmentPolicy::AtTurnEnd`], so every question asked during a turn
 //! lands as a trailing `application/vnd.intent.question+json` resource block
@@ -31,7 +33,7 @@ use std::sync::Arc;
 
 use intent_core::{
     new_attachment_id, AgentId, AttachmentPolicy, TurnAttachment, TurnAttachmentRegistry,
-    ATTACHMENT_ID_KEY,
+    WorkspaceApi, WorkspaceId, ATTACHMENT_ID_KEY,
 };
 use serde_json::{json, Map, Value};
 
@@ -41,6 +43,8 @@ pub(crate) const PRELUDE: &str = r"
     ws.app.question = {
         // spec: { header, question, options: [{ label, description? }], explanation?, multiSelect? }
         ask: (spec) => host({ method: 'app.question.ask', args: { question: spec } }),
+        list: () => host({ method: 'app.question.list', args: {} }),
+        dismiss: () => host({ method: 'app.question.dismiss', args: {} }),
     };
 ";
 
@@ -50,7 +54,9 @@ pub const QUESTION_RESOURCE_MIME_TYPE: &str = "application/vnd.intent.question+j
 /// Unlike the other `app/*` submodules there is no chief gate — see the
 /// module docs. Registration needs the turn-attachment registry and the
 /// calling agent, threaded in from the dispatch layer.
-pub(crate) fn dispatch(
+pub(crate) async fn dispatch(
+    api: &Arc<dyn WorkspaceApi>,
+    workspace_id: &WorkspaceId,
     registry: Option<&Arc<TurnAttachmentRegistry>>,
     caller: Option<&AgentId>,
     method: &str,
@@ -58,6 +64,19 @@ pub(crate) fn dispatch(
 ) -> Result<Value, String> {
     match method {
         "ask" => ask(registry, caller, args),
+        "list" | "dismiss" => {
+            let caller = caller.ok_or_else(|| {
+                format!("ws.app.question.{method} requires an agent caller identity")
+            })?;
+            let result = if method == "list" {
+                api.agent_question_list(workspace_id.clone(), caller.clone())
+                    .await
+            } else {
+                api.agent_question_dismiss(workspace_id.clone(), caller.clone())
+                    .await
+            };
+            result.map_err(|e| e.to_string())
+        }
         other => Err(format!("host: unknown method `app.question.{other}`")),
     }
 }
@@ -104,7 +123,7 @@ fn ask(
     Ok(json!({
         "ok": true,
         "attachmentId": attachment_id,
-        "message": "Question queued — it will be shown to the user when this turn ends. Ask any remaining questions now (one ask() call each), then finish the turn. The user's answers arrive as the next user message as plain-text Q:/A: pairs, with (skipped) for questions the user skipped."
+        "message": "Question queued — it will be shown to the user when this turn ends. Ask any remaining questions now (one ask() call each), then finish the turn. The user's answers arrive as the next user message as plain-text Q:/A: pairs, with (skipped) for questions the user skipped. If they become moot, withdraw them all with ws.app.question.dismiss()."
     }))
 }
 
@@ -192,6 +211,25 @@ mod tests {
 
     fn agent() -> AgentId {
         AgentId::from_string("agent-test")
+    }
+
+    struct FakeApi;
+    impl WorkspaceApi for FakeApi {}
+
+    /// The binding's async dispatch driven to completion against an API with
+    /// no list/dismiss support (the `ask` path never touches it).
+    fn dispatch(
+        registry: Option<&Arc<TurnAttachmentRegistry>>,
+        caller: Option<&AgentId>,
+        method: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let api: Arc<dyn WorkspaceApi> = Arc::new(FakeApi);
+        let ws = WorkspaceId::from_string("ws-test");
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(super::dispatch(&api, &ws, registry, caller, method, args))
     }
 
     fn valid_question() -> Value {
@@ -353,11 +391,6 @@ mod tests {
     /// (no chief gate) while its other `app.*` calls stay gated.
     #[tokio::test]
     async fn non_chief_agent_can_ask_through_app_dispatch() {
-        use intent_core::{WorkspaceApi, WorkspaceId};
-
-        struct FakeApi;
-        impl WorkspaceApi for FakeApi {}
-
         let api: Arc<dyn WorkspaceApi> = Arc::new(FakeApi);
         let non_chief = WorkspaceId::from_string("amber-forest");
         let registry = Arc::new(TurnAttachmentRegistry::new());

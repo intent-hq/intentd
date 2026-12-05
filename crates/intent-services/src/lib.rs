@@ -34942,6 +34942,28 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn agent_question_list(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_question_list_op(workspace_id, agent_id).await
+        })
+    }
+
+    fn agent_question_dismiss(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_agent_member(&agent_id).await?;
+            self.agent_question_dismiss_op(workspace_id, agent_id).await
+        })
+    }
+
     fn agent_cancel_subscriptions(
         &self,
         workspace_id: WorkspaceId,

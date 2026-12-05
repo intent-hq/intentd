@@ -1789,6 +1789,8 @@ an agent is a particular conversation doing work.
 
 When answering agent questions above the composer, paste images into **Or type your own answer…** to attach removable previews and send them with your answers, with or without text.
 
+If you answer an agent's questions in a normal message instead, the agent can withdraw its open questions itself and the question cards disappear. Older versions may keep the cards until you answer or dismiss them.
+
 In an empty composer, press **Up Arrow** to recall a previous prompt. Recalled
 prompts use the visible message text, without hidden sender or delivery metadata.
 At the start of the text, **Up Arrow** moves to an older prompt; at the end,

@@ -4088,6 +4088,17 @@ pub(crate) fn question_block_count_in(blocks: &[Value]) -> usize {
         .count()
 }
 
+/// One `ws.app.question.list` entry from a question resource payload (the
+/// canonical JSON `ws.app.question.ask` stored), tagged with its `state`.
+fn question_list_entry(text: &str, state: &str) -> Value {
+    let mut entry = serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    entry["state"] = json!(state);
+    entry
+}
+
 /// `true` iff a message's content-block array carries at least one pending
 /// question resource block.
 pub(crate) fn has_question_blocks(content: &Value) -> bool {
@@ -12057,6 +12068,19 @@ impl Services {
         &self,
         agent_id: &AgentId,
     ) -> Result<usize> {
+        Ok(self
+            .try_pending_question_message(agent_id)
+            .await?
+            .map_or(0, |msg| question_block_count(&msg.content)))
+    }
+
+    /// The assistant message whose shown questions are still pending — the
+    /// persisted marker (or its legacy tail derivation) minus the dismissal
+    /// marker. A marker naming a message that no longer exists is `None`.
+    async fn try_pending_question_message(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentMessage>> {
         let session = self.store.get_agent_session_summary(agent_id).await?;
         let pending = if session.pending_questions_marker_written() {
             session.pending_questions_message_id().map(str::to_string)
@@ -12069,19 +12093,12 @@ impl Services {
             pending
         };
         let Some(pending) = pending else {
-            return Ok(0);
+            return Ok(None);
         };
         if session.dismissed_questions_message_id() == Some(pending.as_str()) {
-            return Ok(0);
+            return Ok(None);
         }
-        let Some(msg) = self
-            .store
-            .get_agent_message_by_id(agent_id, &pending)
-            .await?
-        else {
-            return Ok(0);
-        };
-        Ok(question_block_count(&msg.content))
+        self.store.get_agent_message_by_id(agent_id, &pending).await
     }
 
     /// This agent's structured questions currently pending — the
@@ -12715,26 +12732,9 @@ impl Services {
         // ever written (the empty string is the authoritative clear),
         // omitted for legacy marker-less sessions. Unconditional: the last
         // dismissal wins, matching the single-slot marker semantics.
-        let dismissed = {
-            let lock = self.pending_question_mutation_locks.lock_for(&agent_id);
-            let _guard = lock.lock().await;
-            let dismiss = |session: &AgentSession| {
-                let mut data = json!({ "dismissedQuestionsMessageId": message_id });
-                if session.pending_questions_marker_written() {
-                    data["pendingQuestionsMessageId"] =
-                        json!(session.pending_questions_message_id().unwrap_or_default());
-                }
-                Some((
-                    MetadataKeys::default().set_metadata_key(
-                        intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
-                        json!(message_id),
-                    ),
-                    data,
-                ))
-            };
-            self.edit_agent_metadata_announced(&workspace_id, &agent_id, dismiss)
-                .await
-        };
+        let dismissed = self
+            .persist_questions_dismissal(&workspace_id, &agent_id, &message_id)
+            .await;
         if let Err(e) = dismissed {
             // Release the notice claim so a retried dismissal (after this
             // store failure) still delivers the notice.
@@ -12778,6 +12778,122 @@ impl Services {
             "success": true,
             "dismissedQuestionsMessageId": message_id,
         }))
+    }
+
+    /// Persist the dismissal marker for `message_id` together with its
+    /// self-contained `agent:updated` (one store transaction; see
+    /// [`Services::agent_dismiss_questions_op`]), under the per-agent
+    /// pending-question mutation lock.
+    async fn persist_questions_dismissal(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+        message_id: &str,
+    ) -> Result<bool> {
+        let lock = self.pending_question_mutation_locks.lock_for(agent_id);
+        let _guard = lock.lock().await;
+        let dismiss = |session: &AgentSession| {
+            let mut data = json!({ "dismissedQuestionsMessageId": message_id });
+            if session.pending_questions_marker_written() {
+                data["pendingQuestionsMessageId"] =
+                    json!(session.pending_questions_message_id().unwrap_or_default());
+            }
+            Some((
+                MetadataKeys::default().set_metadata_key(
+                    intent_core::DISMISSED_QUESTIONS_MESSAGE_ID_KEY,
+                    json!(message_id),
+                ),
+                data,
+            ))
+        };
+        self.edit_agent_metadata_announced(workspace_id, agent_id, dismiss)
+            .await
+    }
+
+    /// `ws.app.question.list` (PROTOCOL §5.5): the caller's own pending
+    /// structured questions. `queued` ones were asked earlier in this turn and
+    /// wait for the turn-end drain; `shown` ones sit on the pending question
+    /// message (`messageId`) awaiting an answer or dismissal.
+    pub(crate) async fn agent_question_list_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> Result<Value> {
+        self.require_own_session(&workspace_id, &agent_id).await?;
+        let shown = self.try_pending_question_message(&agent_id).await?;
+        let mut questions: Vec<Value> = shown
+            .as_ref()
+            .and_then(|msg| msg.content.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|b| {
+                b.pointer("/resource/mimeType").and_then(Value::as_str)
+                    == Some(intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE)
+            })
+            .filter_map(|b| b.pointer("/resource/text").and_then(Value::as_str))
+            .map(|text| question_list_entry(text, "shown"))
+            .collect();
+        questions.extend(
+            self.turn_attachments
+                .pending_by_mime(
+                    &agent_id,
+                    intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE,
+                )
+                .iter()
+                .map(|a| question_list_entry(&a.text, "queued")),
+        );
+        let mut out = json!({ "ok": true, "questions": questions });
+        if let Some(msg) = shown {
+            out["messageId"] = json!(msg.id);
+        }
+        Ok(out)
+    }
+
+    /// `ws.app.question.dismiss` (PROTOCOL §5.5): withdraw ALL of the caller's
+    /// pending structured questions — drop the ones queued in this turn and
+    /// write the existing dismissal marker on the shown set, so clients hide
+    /// the cards on the same `agent:updated` a user Dismiss emits. The agent
+    /// withdrew them itself, so no questions-dismissed notice is delivered and
+    /// the message's secret requests stay pending; the notice claim is taken
+    /// so a later stale user Dismiss of the same set stays silent too.
+    pub(crate) async fn agent_question_dismiss_op(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> Result<Value> {
+        self.require_own_session(&workspace_id, &agent_id).await?;
+        let mut dismissed = self.turn_attachments.remove_by_mime(
+            &agent_id,
+            intent_acp::mcp_server::QUESTION_RESOURCE_MIME_TYPE,
+        );
+        let shown = self.try_pending_question_message(&agent_id).await?;
+        let mut out = json!({ "ok": true });
+        if let Some(msg) = shown {
+            self.persist_questions_dismissal(&workspace_id, &agent_id, &msg.id)
+                .await?;
+            if let Err(e) = self.store.claim_dismissal_notice(&agent_id, &msg.id).await {
+                tracing::warn!(agent_id = %agent_id, error = %e, "model question dismissal: notice claim failed");
+            }
+            self.maybe_emit_display_status_changed(&workspace_id).await;
+            dismissed += question_block_count(&msg.content);
+            out["messageId"] = json!(msg.id);
+        }
+        out["dismissed"] = json!(dismissed);
+        Ok(out)
+    }
+
+    /// The caller's session must belong to `workspace_id` (`NotFound`
+    /// otherwise — defense-in-depth against bare-id probes).
+    async fn require_own_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        agent_id: &AgentId,
+    ) -> Result<()> {
+        let session = self.store.get_agent_session_summary(agent_id).await?;
+        if &session.workspace_id != workspace_id {
+            return Err(Error::NotFound(format!("agent session {agent_id}")));
+        }
+        Ok(())
     }
 
     /// `agent.markSeen` (PROTOCOL §5.5): persist the per-conversation seen
