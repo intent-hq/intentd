@@ -382,6 +382,27 @@ pub(crate) fn placeholder_keys(content: &Value) -> Vec<(i64, &'static str)> {
         .collect()
 }
 
+/// Staged-body moves of a steer split's closed row (PROTOCOL §5.5): `(old,
+/// new)` block ordinals, where `new < old`. Sorted by `old` so each update
+/// lands on a key the earlier ones already freed.
+pub(crate) fn ordinal_moves(moves: &[(usize, usize)]) -> Vec<(i64, i64)> {
+    let ordinal = |i: usize| i64::try_from(i).unwrap_or(i64::MAX);
+    let mut moves: Vec<(i64, i64)> = moves
+        .iter()
+        .map(|&(old, new)| (ordinal(old), ordinal(new)))
+        .collect();
+    moves.sort_unstable();
+    moves
+}
+
+/// Where a staged row at `ordinal` sits once `moves` apply.
+pub(crate) fn moved_ordinal(moves: &[(i64, i64)], ordinal: i64) -> i64 {
+    moves
+        .iter()
+        .find(|(old, _)| *old == ordinal)
+        .map_or(ordinal, |(_, new)| *new)
+}
+
 /// Compress `json` with zlib when that is smaller; otherwise store raw.
 pub(crate) fn encode_body(json: &[u8]) -> (&'static str, Vec<u8>) {
     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());

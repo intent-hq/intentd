@@ -418,7 +418,7 @@ impl PgStore {
             content,
             metadata,
             created_at,
-            false,
+            None,
             role_origin(role),
             None,
         )
@@ -437,7 +437,7 @@ impl PgStore {
         origin: UsageMessageOrigin,
     ) -> Result<AgentMessage> {
         self.append_agent_message_inner(
-            agent_id, id, role, content, metadata, created_at, false, origin, None,
+            agent_id, id, role, content, metadata, created_at, None, origin, None,
         )
         .await
     }
@@ -464,7 +464,7 @@ impl PgStore {
             content,
             metadata,
             created_at,
-            false,
+            None,
             origin,
             Some(lease),
         )
@@ -527,8 +527,31 @@ impl PgStore {
             content,
             metadata,
             created_at,
-            true,
+            Some(&[]),
             role_origin(role),
+            None,
+        )
+        .await
+    }
+
+    pub async fn append_split_agent_message(
+        &self,
+        agent_id: &AgentId,
+        id: &str,
+        content: &serde_json::Value,
+        metadata: Option<&serde_json::Value>,
+        created_at: &str,
+        payload_moves: &[(usize, usize)],
+    ) -> Result<AgentMessage> {
+        self.append_agent_message_inner(
+            agent_id,
+            id,
+            "assistant",
+            content,
+            metadata,
+            created_at,
+            Some(payload_moves),
+            UsageMessageOrigin::Agent,
             None,
         )
         .await
@@ -551,7 +574,8 @@ impl PgStore {
     }
 
     /// Shared body of the appends; `prestaged` adopts payload rows staged
-    /// under `id` and deletes the ones the final content no longer uses.
+    /// under `id`, after moving the listed `(old, new)` ordinals, and deletes
+    /// the ones the final content no longer uses.
     #[expect(clippy::too_many_arguments)]
     async fn append_agent_message_inner(
         &self,
@@ -561,7 +585,7 @@ impl PgStore {
         content: &serde_json::Value,
         metadata: Option<&serde_json::Value>,
         created_at: &str,
-        prestaged: bool,
+        prestaged: Option<&[(usize, usize)]>,
         origin: UsageMessageOrigin,
         guard: Option<&Lease>,
     ) -> Result<AgentMessage> {
@@ -605,7 +629,20 @@ impl PgStore {
         .map_err(internal("message provenance read failed"))?;
         let seq: i64 = col(&row, "next")?;
         let usage_model: String = col(&row, "model")?;
-        let stale_keys: Vec<(i64, String)> = if prestaged {
+        let stale_keys: Vec<(i64, String)> = if let Some(moves) = prestaged {
+            for (old, new) in payload::ordinal_moves(moves) {
+                sqlx::query(
+                    "UPDATE agent_message_payload SET block_ordinal = $3 \
+                     WHERE tenant_id = $1 AND message_id = $2 AND block_ordinal = $4",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(new)
+                .bind(old)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal("move prestaged payload failed"))?;
+            }
             let staged: Vec<(i64, String)> = sqlx::query_as(
                 "SELECT block_ordinal, kind FROM agent_message_payload \
                  WHERE tenant_id = $1 AND message_id = $2",
