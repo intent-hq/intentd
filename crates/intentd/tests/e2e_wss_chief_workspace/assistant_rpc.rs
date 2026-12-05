@@ -79,6 +79,35 @@ const GATE_CODE: &str = r"
     return { rpcGate: true, type: typeof ws.rpc, raw };
 ";
 
+const RULES_EDIT_CODE: &str = r"
+    const before = await ws.rpc.call('rules.get', {
+        workspaceId: 'global',
+        ruleType: 'base-system-prompt',
+    });
+    const nextContent = `${before.result.content}\nAlways prefer TypeScript.`;
+    const pending = await ws.rpc.call('rules.update', {
+        workspaceId: 'global',
+        ruleType: 'base-system-prompt',
+        content: nextContent,
+        enabled: true,
+    });
+    return { rpcRulesEdit: true, before, pending };
+";
+
+const RULES_NOOP_CODE: &str = r"
+    const before = await ws.rpc.call('rules.get', {
+        workspaceId: 'global',
+        ruleType: 'base-system-prompt',
+    });
+    const pending = await ws.rpc.call('rules.update', {
+        workspaceId: 'global',
+        ruleType: 'base-system-prompt',
+        content: before.result.content,
+        enabled: false,
+    });
+    return { rpcRulesNoop: true, pending };
+";
+
 /// Phase 3 parity: the bindings `ws.rpc` replaced, as an Assistant sub-agent
 /// (which keeps them) still calls them.
 const PARITY_OLD_CODE: &str = r"
@@ -142,6 +171,8 @@ async fn start(data_dir: &Path) -> (Daemon, Ws) {
             rule("RPC_GATE", GATE_CODE),
             rule("RPC_PARITY_OLD", PARITY_OLD_CODE),
             rule("RPC_PARITY_NEW", PARITY_NEW_CODE),
+            rule("RPC_RULES_EDIT", RULES_EDIT_CODE),
+            rule("RPC_RULES_NOOP", RULES_NOOP_CODE),
         ],
     })
     .to_string();
@@ -593,4 +624,167 @@ async fn assistant_rpc_replaces_the_older_bindings_over_wss() {
             "{path}: {stub}"
         );
     }
+}
+
+/// Find the persisted proposal payload JSON for `proposal_id` across tool-result blocks.
+async fn find_proposal_payload(ws: &mut Ws, id: i64, agent_id: &str, proposal_id: &str) -> Value {
+    let conversation = rpc(
+        ws,
+        id,
+        "agent.getConversation",
+        json!({ "agentId": agent_id }),
+    )
+    .await;
+    let mut next_id = id + 1;
+    for msg in conversation["messages"].as_array().into_iter().flatten() {
+        for block in msg["contentBlocks"].as_array().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let (Some(message_id), Some(block_id)) = (msg["id"].as_str(), block["id"].as_str())
+            else {
+                continue;
+            };
+            next_id += 1;
+            let full = rpc(
+                ws,
+                next_id,
+                "agent.getMessageBlock",
+                json!({ "agentId": agent_id, "messageId": message_id, "blockId": block_id }),
+            )
+            .await;
+            for item in full["block"]["output"].as_array().into_iter().flatten() {
+                if item["type"] != "resource" {
+                    continue;
+                }
+                let Some(raw) = item["resource"]["text"].as_str() else {
+                    continue;
+                };
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                    if parsed["applyToolCallId"] == proposal_id {
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
+    panic!("proposal {proposal_id} resource block not found");
+}
+
+#[tokio::test]
+async fn assistant_rpc_proposes_and_applies_global_instructions_edit_with_diff() {
+    if gate("Assistant global instructions edit").is_none() {
+        return;
+    }
+    let data_dir = temp_data_dir();
+    let (_daemon, mut ws) = start(data_dir.path()).await;
+    let assistant = create_agent(
+        &mut ws,
+        1,
+        CHIEF_WORKSPACE_ID,
+        "Instructions Assistant",
+        false,
+    )
+    .await;
+
+    rpc(
+        &mut ws,
+        2,
+        "rules.update",
+        json!({
+            "workspaceId": "global",
+            "ruleType": "base-system-prompt",
+            "content": "Keep replies concise.",
+            "enabled": true,
+        }),
+    )
+    .await;
+
+    let edit = run_tool(
+        &mut ws,
+        100,
+        CHIEF_WORKSPACE_ID,
+        &assistant,
+        "RPC_RULES_EDIT",
+        "rpcRulesEdit",
+    )
+    .await;
+    assert_eq!(edit["before"]["ok"], true, "{edit}");
+    assert_eq!(edit["before"]["result"]["content"], "Keep replies concise.");
+    assert_eq!(edit["pending"]["status"], "pending-approval", "{edit}");
+    let proposal_id = edit["pending"]["proposalId"]
+        .as_str()
+        .expect("proposal id")
+        .to_string();
+
+    let proposal = find_proposal_payload(&mut ws, 500, &assistant, &proposal_id).await;
+    assert_eq!(proposal["kind"], "rpc-call");
+    assert_eq!(proposal["preview"]["title"], "Update global instructions");
+    let call = &proposal["payload"]["calls"][0];
+    assert_eq!(call["method"], "rules.update");
+    assert_eq!(
+        call["diff"],
+        json!({
+            "fileName": "Global instructions",
+            "language": "markdown",
+            "oldContent": "Keep replies concise.",
+            "newContent": "Keep replies concise.\nAlways prefer TypeScript.",
+        })
+    );
+
+    // Nothing has changed before approval.
+    let before_approve = rpc(
+        &mut ws,
+        600,
+        "rules.get",
+        json!({ "workspaceId": "global", "ruleType": "base-system-prompt" }),
+    )
+    .await;
+    assert_eq!(before_approve["content"], "Keep replies concise.");
+
+    // Approve applies the edit and notifies the Assistant.
+    let approved = resolve(&mut ws, 700, &assistant, &proposal_id, "approve").await;
+    assert_eq!(approved["outcome"], "applied", "{approved}");
+    assert_eq!(approved["items"][0]["status"], "done", "{approved}");
+
+    let after_approve = rpc(
+        &mut ws,
+        800,
+        "rules.get",
+        json!({ "workspaceId": "global", "ruleType": "base-system-prompt" }),
+    )
+    .await;
+    assert_eq!(
+        after_approve["content"],
+        "Keep replies concise.\nAlways prefer TypeScript."
+    );
+    assert_eq!(after_approve["enabled"], true);
+
+    let applied_notice = notice(&mut ws, 900, &assistant, &proposal_id).await;
+    assert_eq!(applied_notice["metadata"]["outcome"], "applied");
+    assert!(applied_notice["contentBlocks"][0]["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("Update global instructions")));
+
+    // When content is unchanged (only toggling enabled), diff is omitted so raw params render directly.
+    let noop = run_tool(
+        &mut ws,
+        1100,
+        CHIEF_WORKSPACE_ID,
+        &assistant,
+        "RPC_RULES_NOOP",
+        "rpcRulesNoop",
+    )
+    .await;
+    let noop_id = noop["pending"]["proposalId"]
+        .as_str()
+        .expect("noop id")
+        .to_string();
+    let noop_proposal = find_proposal_payload(&mut ws, 1500, &assistant, &noop_id).await;
+    assert!(
+        noop_proposal["payload"]["calls"][0].get("diff").is_none(),
+        "identical content should omit diff: {noop_proposal}"
+    );
+    let rejected = resolve(&mut ws, 1600, &assistant, &noop_id, "reject").await;
+    assert_eq!(rejected["outcome"], "dismissed", "{rejected}");
 }
