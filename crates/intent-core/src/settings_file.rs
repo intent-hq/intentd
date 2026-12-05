@@ -637,6 +637,10 @@ pub struct GitlabSettings {
     /// API calls to the bound host (test seam); never changes the reported
     /// `host`.
     pub api_base_url: Option<String>,
+    /// `sourceControl.gitlab.shareTokenWithRemoteMachines` — hand the
+    /// backend's GitLab token to its remote machines, where every remote
+    /// agent gets it as `GITLAB_TOKEN` (nodeProtocol 24). Off sends none.
+    pub share_token_with_remote_machines: bool,
 }
 
 impl Default for GitlabSettings {
@@ -646,6 +650,7 @@ impl Default for GitlabSettings {
             instance_base_url: None,
             oauth_client_id: String::new(),
             api_base_url: None,
+            share_token_with_remote_machines: true,
         }
     }
 }
@@ -2319,6 +2324,10 @@ oauthClientId = ""
 # GitLab API base URL -- optional origin override for API calls to the bound
 # host (test seam); never changes the reported host. Unset means the host.
 # apiBaseUrl = "https://gitlab.acme.internal"
+# Share the GitLab token with remote machines -- every remote agent gets the
+# backend's GitLab token as GITLAB_TOKEN, and agents of a GitLab workspace can
+# push and use glab there. Off sends the machines none.
+shareTokenWithRemoteMachines = true
 
 [identity]
 # Identity provider -- the linked forge the primary user's identity is keyed

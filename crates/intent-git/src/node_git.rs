@@ -1345,14 +1345,30 @@ pub struct Checkout {
     pub fetched_bytes: u64,
 }
 
-/// The GitHub repositories a new checkout's caches may be seeded from
+/// The forge repositories a new checkout's caches may be seeded from
 /// ([`CheckoutCache::seed`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForgeSeed {
-    /// The superproject: `https://github.com/<owner>/<repo>.git`.
+    /// The superproject: `https://github.com/<owner>/<repo>.git`, or with
+    /// [`Self::gitlab`] `https://<root>/<project path>.git`.
     pub url: String,
-    /// `(moduleKey, url)` of each submodule on GitHub.
+    /// `(moduleKey, url)` of each submodule on the same forge.
     pub modules: Vec<(String, String)>,
+    /// The GitLab instance root the URLs are under (nodeProtocol 24);
+    /// `None` for GitHub.
+    pub gitlab: Option<String>,
+}
+
+impl ForgeSeed {
+    /// The forge's name for the setup output.
+    #[must_use]
+    pub fn forge_name(&self) -> &'static str {
+        if self.gitlab.is_some() {
+            "GitLab"
+        } else {
+            "GitHub"
+        }
+    }
 }
 
 /// What [`CheckoutCache::seed`] did.
@@ -1423,7 +1439,7 @@ impl CheckoutCache {
             .await
     }
 
-    /// Before [`Self::checkout`]: fetch GitHub's default branch into each
+    /// Before [`Self::checkout`]: fetch the forge's default branch into each
     /// cache (the superproject's and each of `pins` with a URL in `seed`)
     /// that lacks the commit it is about to check out, all at once, so head
     /// then sends only what that branch lacks. A failure only means head
@@ -1474,8 +1490,15 @@ impl CheckoutCache {
             }
             let url = url.to_owned();
             let token = token.map(|token| Zeroizing::new(token.to_owned()));
+            let gitlab = seed.gitlab.clone();
             fetches.spawn(async move {
-                forge::seed(&cache, &url, token.as_deref().map(String::as_str)).await
+                forge::seed(
+                    &cache,
+                    &url,
+                    token.as_deref().map(String::as_str),
+                    gitlab.as_deref(),
+                )
+                .await
             });
         }
         drop(serial);
@@ -1483,11 +1506,11 @@ impl CheckoutCache {
             match outcome {
                 Ok(Ok(())) => seeded.fetched += 1,
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "node git: could not seed a cache from GitHub");
+                    tracing::warn!(%error, "node git: could not seed a cache from the forge");
                     seeded.failed += 1;
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "node git: a GitHub seed task ended early");
+                    tracing::warn!(%error, "node git: a forge seed task ended early");
                     seeded.failed += 1;
                 }
             }

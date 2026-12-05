@@ -342,20 +342,23 @@ impl Checkouts for GitCheckouts {
             if fresh {
                 if let Some((seed, token)) = seed {
                     let started = Instant::now();
+                    let forge = seed.forge_name();
                     let seeded = self
                         .cache
                         .seed(repo_key, base_commit, submodules, seed, token, &|| {
-                            progress("Fetching from GitHub…");
+                            progress(&format!("Fetching from {forge}…"));
                         })
                         .await;
                     if seeded.fetched > 0 {
                         progress(&format!(
-                            "Fetched from GitHub in {}s",
+                            "Fetched from {forge} in {}s",
                             started.elapsed().as_secs()
                         ));
                     }
                     if seeded.failed > 0 {
-                        progress("Could not fetch from GitHub; fetching it from the backend");
+                        progress(&format!(
+                            "Could not fetch from {forge}; fetching it from the backend"
+                        ));
                     }
                 }
                 progress("Fetching the checkout…");

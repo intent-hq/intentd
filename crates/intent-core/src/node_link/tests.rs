@@ -95,11 +95,12 @@ fn the_daemon_to_daemon_link_speaks_protocols_7_to_16() {
     // of an agent's checkout files, 17 sub-agent fetch through the backend,
     // 18 an orchestrator's quick actions on the machine, 19 workspace
     // homes, 20 run exit reasons, 21 the provider session `_meta`, 22 the
-    // setup retry, 23 `forge` in a home; a protocol-7 peer still binds and
-    // runs agents.
-    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 23 });
+    // setup retry, 23 `forge` in a home, 24 the GitLab token and forge; a
+    // protocol-7 peer still binds and runs agents.
+    assert_eq!(NODE_LINK_PROTOCOLS, ProtocolRange { min: 7, max: 24 });
     assert_eq!(SETUP_RETRY_PROTOCOL, 22);
     assert_eq!(HOME_FORGE_PROTOCOL, 23);
+    assert_eq!(GITLAB_FORGE_PROTOCOL, 24);
     assert_eq!(ONE_SHOT_PROTOCOL, 18);
     assert_eq!(SCRIPT_PROTOCOL, 8);
     assert_eq!(FINAL_STOP_PROTOCOL, 9);
@@ -2336,6 +2337,7 @@ fn launch_forge_in_a_home_needs_protocol_23_and_forge_modules_ride_with_forge() 
     command.forge = Some(Box::new(ForgeLaunch {
         remote_url: "https://github.com/o/root.git".into(),
         branch: "main".into(),
+        gitlab: None,
     }));
     assert_eq!(
         LinkFrame::Launch(command.clone()).min_protocol(),
@@ -2457,6 +2459,7 @@ fn launch_forge_is_optional_and_needs_protocol_15() {
     command.forge = Some(Box::new(ForgeLaunch {
         remote_url: "https://github.com/o/r.git".into(),
         branch: "feat/x".into(),
+        gitlab: None,
     }));
     let forged = LinkFrame::Launch(command);
     let value = serde_json::to_value(&forged).unwrap();
@@ -2486,6 +2489,7 @@ fn forge_launch_normalizes_github_origins_and_refuses_the_rest() {
             Some(ForgeLaunch {
                 remote_url: "https://github.com/acme/widget.git".into(),
                 branch: "feat/x".into(),
+                gitlab: None,
             }),
             "{origin}"
         );
@@ -2509,8 +2513,198 @@ fn forge_launch_normalizes_github_origins_and_refuses_the_rest() {
     let bad_url = ForgeLaunch {
         remote_url: "https://github.com/acme/widget.git/../x.git".into(),
         branch: "main".into(),
+        gitlab: None,
     };
     assert!(!bad_url.is_valid());
+}
+
+#[test]
+fn gitlab_roots_are_bare_lowercase_hosts_with_an_optional_port_and_path() {
+    for root in [
+        "gitlab.com",
+        "gitlab.acme.test:8443",
+        "gitlab.acme.test:8443/gitlab",
+        "10.0.0.5/a/b",
+    ] {
+        assert!(gitlab_root_valid(root), "{root}");
+    }
+    for root in [
+        "",
+        "github.com",
+        "GitLab.com",
+        "https://gitlab.com",
+        "user@gitlab.com",
+        "gitlab.com/",
+        "gitlab.com//x",
+        "gitlab.com/../x",
+        "gitlab.com/./x",
+        "gitlab.com:",
+        "gitlab.com:abc",
+        "gitlab.com:0",
+        "gitlab.com:65536",
+        "github.com:443",
+        "gitlab.com?x",
+        "gitlab.com#x",
+        "gitlab.com/%2e",
+        "gitlab.com/a\\b",
+        "gitlab .com",
+        "-gitlab.com",
+    ] {
+        assert!(!gitlab_root_valid(root), "{root:?}");
+    }
+    assert!(!gitlab_root_valid(&"a".repeat(2049)));
+    assert_eq!(
+        gitlab_root_authority("gitlab.acme.test:8443/gitlab"),
+        "gitlab.acme.test:8443"
+    );
+}
+
+#[test]
+fn gitlab_origins_normalize_under_their_root_and_the_rest_are_refused() {
+    let root = "gitlab.com";
+    for origin in [
+        "https://gitlab.com/acme/tools/widget.git",
+        "https://gitlab.com/acme/tools/widget",
+        "git@gitlab.com:acme/tools/widget.git",
+        "ssh://git@gitlab.com/acme/tools/widget.git",
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main"),
+            Some(ForgeLaunch {
+                remote_url: "https://gitlab.com/acme/tools/widget.git".into(),
+                branch: "main".into(),
+                gitlab: Some(root.into()),
+            }),
+            "{origin}"
+        );
+    }
+    for origin in [
+        "https://github.com/acme/widget.git",
+        "https://gitlab.example.invalid/acme/widget.git",
+        "https://gitlab.com/widget.git",
+        "https://gitlab.com/acme/../widget.git",
+        "https://gitlab.com/acme/.hidden.git",
+        "git@gitlab.example.invalid:acme/widget.git",
+        "/srv/acme/widget.git",
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main"),
+            None,
+            "{origin}"
+        );
+    }
+    // A self-managed root with a port and an installation path.
+    let root = "gitlab.acme.test:8443/gitlab";
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://gitlab.acme.test:8443/gitlab/team/app.git",
+            root,
+            "main"
+        )
+        .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab("https://gitlab.acme.test:8443/team/app.git", root, "main"),
+        None
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main")
+            .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    // SSH paths never hold the installation path: a group named like it
+    // keeps its segment, and a lookalike prefix is not stripped.
+    for (origin, url) in [
+        (
+            "ssh://git@gitlab.acme.test/gitlab/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlab/app.git",
+        ),
+        (
+            "ssh://git@gitlab.acme.test:2222/gitlabx/team/app.git",
+            "https://gitlab.acme.test:8443/gitlab/gitlabx/team/app.git",
+        ),
+    ] {
+        assert_eq!(
+            ForgeLaunch::for_gitlab(origin, root, "main").map(|forge| forge.remote_url),
+            Some(url.into()),
+            "{origin}"
+        );
+    }
+    // HTTPS: userinfo dropped and the host compared case-insensitively;
+    // a lookalike installation prefix is refused.
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://ci:tok@GitLab.Acme.Test:8443/gitlab/team/app",
+            root,
+            "main"
+        )
+        .map(|forge| forge.remote_url),
+        Some("https://gitlab.acme.test:8443/gitlab/team/app.git".into())
+    );
+    assert_eq!(
+        ForgeLaunch::for_gitlab(
+            "https://gitlab.acme.test:8443/gitlabx/team/app.git",
+            root,
+            "main"
+        ),
+        None
+    );
+    let forge = ForgeLaunch::for_gitlab("git@gitlab.acme.test:team/app.git", root, "main").unwrap();
+    assert_eq!(
+        forge.credential_root(),
+        "https://gitlab.acme.test:8443/gitlab"
+    );
+    assert_eq!(forge.forge_name(), "GitLab");
+    // A GitLab URL without its root, or a root that does not match, is invalid.
+    let mismatched = ForgeLaunch {
+        gitlab: Some("gitlab.example.invalid".into()),
+        ..forge
+    };
+    assert!(!mismatched.is_valid());
+}
+
+#[test]
+fn a_gitlab_forge_and_a_gitlab_token_need_protocol_24() {
+    let LinkFrame::Launch(mut command) = every_frame()
+        .into_iter()
+        .find(|frame| matches!(frame, LinkFrame::Launch(c) if c.checkout.is_none() && c.mcp_proxies.is_empty() && c.checkout_of.is_none()))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    command.forge = Some(Box::new(
+        ForgeLaunch::for_gitlab("https://gitlab.com/acme/widget.git", "gitlab.com", "main")
+            .unwrap(),
+    ));
+    command.forge_modules = vec![ForgeFetchModule {
+        path: "lib".into(),
+        module_key: "lib".into(),
+        remote_url: "https://gitlab.com/acme/lib.git".into(),
+    }];
+    assert!(command.forge_modules_valid());
+    let mut github_module = command.clone();
+    github_module.forge_modules[0].remote_url = "https://github.com/acme/lib.git".into();
+    assert!(!github_module.forge_modules_valid());
+    let forged = LinkFrame::Launch(command);
+    assert_eq!(forged.min_protocol(), GITLAB_FORGE_PROTOCOL);
+    let value = serde_json::to_value(&forged).unwrap();
+    assert_eq!(value["forge"]["gitlab"], "gitlab.com");
+    assert_eq!(
+        LinkFrame::decode(value.to_string().as_bytes()).unwrap(),
+        forged
+    );
+    let token = |host: &str| {
+        LinkFrame::ForgeToken(ForgeToken {
+            request_id: LinkId::new_v4(),
+            host: host.into(),
+            token: None,
+        })
+        .min_protocol()
+    };
+    assert_eq!(token(FORGE_HOST_GITHUB), FORGE_TOKEN_PROTOCOL);
+    assert_eq!(token("gitlab.com"), GITLAB_FORGE_PROTOCOL);
+    const { assert!(NODE_LINK_PROTOCOLS.max >= GITLAB_FORGE_PROTOCOL) };
 }
 
 /// `launch.gitIdentity` is optional on the open launch body: absent from the

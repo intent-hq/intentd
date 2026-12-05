@@ -346,6 +346,11 @@ enum Command {
         /// The machine's per-backend helper socket, with `--node`.
         #[arg(long, value_name = "PATH")]
         socket: Option<std::path::PathBuf>,
+        /// With `--node` (nodeProtocol 24): the GitLab instance root this
+        /// helper was configured for; the machine answers only while it
+        /// holds the token for exactly that root.
+        #[arg(long, value_name = "ROOT", requires = "node")]
+        gitlab_root: Option<String>,
     },
     /// WSAPI-1 spike: evaluate an `(async () => { <code> })()` snippet in an
     /// isolated QuickJS context with a wall-clock timeout, and print the
@@ -614,9 +619,10 @@ async fn async_main(cli: Cli, store_backend: Option<store_backend::StoreBackend>
                 operation,
                 node,
                 socket,
+                gitlab_root,
             } => match socket.filter(|_| node) {
                 Some(socket) => {
-                    git_credential::run_node(&operation, &socket).await;
+                    git_credential::run_node(&operation, &socket, gitlab_root.as_deref()).await;
                     ExitCode::SUCCESS
                 }
                 None => cmd_git_credential(&operation).await,

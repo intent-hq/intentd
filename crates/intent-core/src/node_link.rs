@@ -80,16 +80,18 @@ fn is_false(value: &bool) -> bool {
 /// 20 adds the exit reason of a script or terminal ([`EXIT_REASON_PROTOCOL`]);
 /// 21 adds the provider session `_meta` of a launch ([`SESSION_META_PROTOCOL`]);
 /// 22 adds the setup retry ([`SETUP_RETRY_PROTOCOL`]); 23 adds `forge` for
-/// a top-level agent in a home checkout ([`HOME_FORGE_PROTOCOL`]);
+/// a top-level agent in a home checkout ([`HOME_FORGE_PROTOCOL`]); 24
+/// adds the backend's GitLab token and a GitLab `forge`
+/// ([`GITLAB_FORGE_PROTOCOL`]);
 /// each keeps everything the one before has. Neither 6 nor the single-node
 /// 5 ever shipped, and a protocol-6 peer cannot confirm a stop, so this
-/// build speaks 7 to 23: a backend never takes a stop as confirmed by a machine
+/// build speaks 7 to 24: a backend never takes a stop as confirmed by a machine
 /// that cannot acknowledge it. The
 /// prepared enrollment-based versions 2-4 in monorepo
 /// `docs/protocol/node-link.md` are a different protocol. Within a version,
 /// later additions are optional with defaults, so peers on different builds
 /// interoperate inside their common range.
-pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 23 };
+pub const NODE_LINK_PROTOCOLS: ProtocolRange = ProtocolRange { min: 7, max: 24 };
 
 /// The first protocol with reads of an agent's checkout files for
 /// `ws.file.pull`: the [`LinkFrame::CheckoutRead`] /
@@ -150,6 +152,12 @@ pub const SETUP_RETRY_PROTOCOL: u32 = 22;
 /// only on a link that negotiated this protocol; below, the agent fetches
 /// through the backend as before ([`LaunchCommand::forge_fetch`]).
 pub const HOME_FORGE_PROTOCOL: u32 = 23;
+
+/// The first protocol where the backend hands the machine its GitLab token:
+/// a [`LinkFrame::ForgeToken`] whose `host` is the bound GitLab instance
+/// root ([`gitlab_root_valid`]) and [`ForgeLaunch::gitlab`]. The backend
+/// sends neither on a link that negotiated less.
+pub const GITLAB_FORGE_PROTOCOL: u32 = 24;
 
 /// A home frame for a `homeId` the machine does not hold, or that is not in
 /// the bound hello's `leaseHomes`.
@@ -1863,9 +1871,14 @@ impl GitIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ForgeLaunch {
-    /// `https://github.com/<owner>/<repo>.git`.
+    /// `https://github.com/<owner>/<repo>.git`, or with [`Self::gitlab`]
+    /// `https://<root>/<project path>.git`.
     pub remote_url: String,
     pub branch: String,
+    /// nodeProtocol 24: the GitLab instance root (as [`ForgeToken::host`])
+    /// `remote_url` is on; `None` for GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitlab: Option<String>,
 }
 
 impl ForgeLaunch {
@@ -1879,17 +1892,173 @@ impl ForgeLaunch {
         let launch = Self {
             remote_url: format!("https://github.com/{}/{}.git", repo.owner, repo.name),
             branch: branch.to_owned(),
+            gitlab: None,
+        };
+        launch.is_valid().then_some(launch)
+    }
+
+    /// The forge member for a workspace whose checkout's `origin` is a
+    /// project under the GitLab instance `root` ([`gitlab_root_valid`]):
+    /// `None` unless it is, normalized to its HTTPS URL, and `branch` is a
+    /// valid branch name.
+    #[must_use]
+    pub fn for_gitlab(origin: &str, root: &str, branch: &str) -> Option<Self> {
+        let launch = Self {
+            remote_url: gitlab_remote_url(origin, root)?,
+            branch: branch.to_owned(),
+            gitlab: Some(root.to_owned()),
         };
         launch.is_valid().then_some(launch)
     }
 
     /// Whether `remote_url` has the form `https://github.com/<owner>/<repo>.git`
-    /// and `branch` is a valid branch name; a launch with any other fails
-    /// with `node-checkout-failed`.
+    /// (or, with [`Self::gitlab`], is a project under that root) and
+    /// `branch` is a valid branch name; a launch with any other fails with
+    /// `node-checkout-failed`.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        github_owner_repo(&self.remote_url).is_some() && valid_branch_name(&self.branch)
+        let url = match &self.gitlab {
+            None => github_owner_repo(&self.remote_url).is_some(),
+            Some(root) => gitlab_project(&self.remote_url, root).is_some(),
+        };
+        url && valid_branch_name(&self.branch)
     }
+
+    /// The `https://<host>` (GitHub) or `https://<root>` (GitLab) prefix
+    /// the agent's credential helper is for.
+    #[must_use]
+    pub fn credential_root(&self) -> String {
+        match &self.gitlab {
+            None => format!("https://{FORGE_HOST_GITHUB}"),
+            Some(root) => format!("https://{root}"),
+        }
+    }
+
+    /// The forge's name for the agent's notices and setup output.
+    #[must_use]
+    pub fn forge_name(&self) -> &'static str {
+        if self.gitlab.is_some() {
+            "GitLab"
+        } else {
+            "GitHub"
+        }
+    }
+}
+
+/// Whether `root` names a GitLab instance root as [`ForgeToken::host`]
+/// carries it (node-link.md § GitLab on the machine, item 1): a lowercase
+/// host, an optional port and an optional installation path, with no
+/// scheme, userinfo, query, fragment, `%`, backslash, whitespace, control
+/// characters or empty, `.` or `..` segments, at most 2048 bytes, and not
+/// `github.com`.
+#[must_use]
+pub fn gitlab_root_valid(root: &str) -> bool {
+    if root.is_empty()
+        || root.len() > 2048
+        || root.eq_ignore_ascii_case(FORGE_HOST_GITHUB)
+        || root
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "@?#%\\".contains(c))
+    {
+        return false;
+    }
+    let mut parts = root.split('/');
+    let authority = parts.next().unwrap_or_default();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let host_ok = !host.is_empty()
+        && host != FORGE_HOST_GITHUB
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
+    let port_ok = port.is_none_or(|port| {
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0)
+    });
+    host_ok && port_ok && parts.all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// The `host[:port]` of a GitLab instance `root`.
+#[must_use]
+pub fn gitlab_root_authority(root: &str) -> &str {
+    root.split('/').next().unwrap_or_default()
+}
+
+/// The project path of `url` when it is `https://<root>/<path>.git` with a
+/// path of at least two segments of `[A-Za-z0-9._-]`, none starting with
+/// `.`, under a valid GitLab `root`.
+fn gitlab_project<'a>(url: &'a str, root: &str) -> Option<&'a str> {
+    if !gitlab_root_valid(root) {
+        return None;
+    }
+    let path = url
+        .strip_prefix("https://")?
+        .strip_prefix(root)?
+        .strip_prefix('/')?
+        .strip_suffix(".git")?;
+    let segment = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (path.split('/').count() >= 2 && path.split('/').all(segment)).then_some(path)
+}
+
+/// `origin` (an HTTPS, SSH or scp-style git URL) normalized to
+/// `https://<root>/<project path>.git` when it names a project under the
+/// GitLab instance `root`; `None` otherwise. An HTTPS origin must be under
+/// the root (its host compared case-insensitively, any userinfo dropped);
+/// an SSH or scp-style origin matches on the host alone, and its path is
+/// the project path as is (GitLab SSH paths never hold the installation
+/// path).
+#[must_use]
+pub fn gitlab_remote_url(origin: &str, root: &str) -> Option<String> {
+    if !gitlab_root_valid(root) {
+        return None;
+    }
+    let authority = gitlab_root_authority(root);
+    let host = authority.split(':').next().unwrap_or_default();
+    let origin = origin.trim();
+    let path = if let Some(rest) = origin.strip_prefix("https://") {
+        let (origin_authority, rest) = rest.split_once('/')?;
+        let origin_authority = origin_authority
+            .rsplit_once('@')
+            .map_or(origin_authority, |(_, after)| after);
+        if !origin_authority.eq_ignore_ascii_case(authority) {
+            return None;
+        }
+        let install = root.strip_prefix(authority).unwrap_or_default();
+        let install = install.trim_start_matches('/');
+        let rest = if install.is_empty() {
+            rest
+        } else {
+            rest.strip_prefix(install)?.strip_prefix('/')?
+        };
+        rest.to_owned()
+    } else if let Some(rest) = origin.strip_prefix("ssh://") {
+        let rest = rest.split_once('@').map_or(rest, |(_, after)| after);
+        let (ssh_authority, path) = rest.split_once('/')?;
+        let ssh_host = ssh_authority.split(':').next().unwrap_or_default();
+        if !ssh_host.eq_ignore_ascii_case(host) {
+            return None;
+        }
+        path.to_owned()
+    } else {
+        let (user_host, path) = origin.split_once(':')?;
+        let ssh_host = user_host.split_once('@').map_or(user_host, |(_, h)| h);
+        if path.starts_with('/') || !ssh_host.eq_ignore_ascii_case(host) {
+            return None;
+        }
+        path.to_owned()
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let url = format!("https://{root}/{path}.git");
+    gitlab_project(&url, root).is_some().then_some(url)
 }
 
 /// [`LaunchCommand::forge_fetch`] (nodeProtocol 17): the GitHub repository a
@@ -1949,6 +2118,18 @@ impl ForgeFetchModule {
             remote_url: remote.remote_url,
         })
     }
+
+    /// The entry for the submodule at `path` whose repository is
+    /// `module_key` and whose `origin` is `origin`: `None` unless that names
+    /// a project under the GitLab instance `root`.
+    #[must_use]
+    pub fn for_gitlab(path: &str, module_key: &str, origin: &str, root: &str) -> Option<Self> {
+        Some(Self {
+            path: path.to_owned(),
+            module_key: module_key.to_owned(),
+            remote_url: gitlab_remote_url(origin, root)?,
+        })
+    }
 }
 
 impl LaunchCommand {
@@ -1977,23 +2158,27 @@ impl LaunchCommand {
             self.forge_fetch
                 .as_ref()
                 .map(|root| root.remote_url.as_str()),
+            None,
             &self.forge_fetch_modules,
         )
     }
 
     /// Whether [`Self::forge_modules`] may be used, as
-    /// [`Self::forge_fetch_modules_valid`] with [`Self::forge`] as the root.
+    /// [`Self::forge_fetch_modules_valid`] with [`Self::forge`] as the root;
+    /// with a GitLab `forge`, each entry's URL is a project under the same
+    /// GitLab root.
     #[must_use]
     pub fn forge_modules_valid(&self) -> bool {
         modules_valid(
             self.forge.as_ref().map(|root| root.remote_url.as_str()),
+            self.forge.as_ref().and_then(|root| root.gitlab.as_deref()),
             &self.forge_modules,
         )
     }
 }
 
 /// See [`LaunchCommand::forge_fetch_modules_valid`].
-fn modules_valid(root: Option<&str>, modules: &[ForgeFetchModule]) -> bool {
+fn modules_valid(root: Option<&str>, gitlab: Option<&str>, modules: &[ForgeFetchModule]) -> bool {
     if modules.is_empty() {
         return true;
     }
@@ -2006,7 +2191,10 @@ fn modules_valid(root: Option<&str>, modules: &[ForgeFetchModule]) -> bool {
     modules.iter().all(|module| {
         safe_relative_path(&module.path)
             && safe_ref_component(&module.module_key)
-            && github_owner_repo(&module.remote_url).is_some()
+            && match gitlab {
+                None => github_owner_repo(&module.remote_url).is_some(),
+                Some(gitlab) => gitlab_project(&module.remote_url, gitlab).is_some(),
+            }
             && paths.insert(module.path.as_str())
             && keys.insert(module.module_key.as_str())
             && urls.insert(module.remote_url.as_str())
@@ -3061,6 +3249,15 @@ impl LinkFrame {
     #[must_use]
     pub fn min_protocol(&self) -> u32 {
         match self {
+            Self::ForgeToken(token) if token.host != FORGE_HOST_GITHUB => GITLAB_FORGE_PROTOCOL,
+            Self::Launch(command)
+                if command
+                    .forge
+                    .as_ref()
+                    .is_some_and(|forge| forge.gitlab.is_some()) =>
+            {
+                GITLAB_FORGE_PROTOCOL
+            }
             Self::Launch(command)
                 if command.forge.is_some()
                     && command
