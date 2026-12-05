@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.354] - 2026-12-05
+
+### 🚀 Features
+
+- *(storage)* Add disk space monitor and prioritized cleanup ([#4068](https://github.com/intent-hq/intentd/pull/4068))
+
+### 📚 Documentation
+
+- Explain the runner order switch ([#4069](https://github.com/intent-hq/intentd/pull/4069))
+
+
 ## [0.11.353] - 2026-12-04
 
 ### 🚀 Features
