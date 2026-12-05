@@ -2676,6 +2676,8 @@ jobs:
         run: ./scripts/test-ci-lld-retry.sh
       - name: Test apt-retry.sh
         run: ./scripts/test-apt-retry.sh
+      - name: Test apt-foreign-arch.sh
+        run: ./scripts/test-apt-foreign-arch.sh
       - name: Test ci-killed-rustc-retry.sh
         run: ./scripts/test-ci-killed-rustc-retry.sh
       - name: Test macos-lint-cc.sh
