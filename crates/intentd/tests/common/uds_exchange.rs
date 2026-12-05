@@ -55,6 +55,7 @@ async fn open_pipe(socket: &Path) -> tokio::net::windows::named_pipe::NamedPipeC
             Ok(client) => return client,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 50 => {
                 attempts += 1;
+                // timing-guard: a busy named pipe signals no event to await; back off briefly and reopen.
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             Err(e) => panic!("connect named pipe {pipe}: {e}"),
