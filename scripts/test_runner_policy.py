@@ -19,6 +19,7 @@ HOSTED_CONTROL = {('retire-obsolete-merge-runs.yml', 'cleanup'), ('retirement-cr
 # runner (`cloud`: WarpBuild or GitHub) while macOS and Windows legs stay routed.
 HOSTED_LINUX = {
     ('release-cache.yml', 'daemon'): 'apt configuration and retrying apt-get shim',
+    ('release-build-check.yml', 'daemon'): 'apt configuration and retrying apt-get shim (same job as release-cache.yml)',
     ('release-sitter.yml', 'build'): 'installs qemu-user-static for the aarch64 smoke test',
     ('v-release.yml', 'build-local-artifacts'): 'cargo-dist apt configuration and cross-build packages',
 }
