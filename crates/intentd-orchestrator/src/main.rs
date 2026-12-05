@@ -97,6 +97,16 @@ const _: () = assert!(
     "the shutdown budgets must fit inside the stop grace"
 );
 
+// A drain waits for the job runner first (`ServedTenant::drain`), at most
+// its worst case: a runner whose runs take that long (their cancellation
+// waits on the store) leaves the rest of the drain less time, and the fence
+// then refuses what the rest still writes, as any overrun drain does. The
+// runs end at their next await, so the usual wait is a few milliseconds.
+const _: () = assert!(
+    intent_app::tenant::DEFAULT_JOB_RUNNER_STOP_BUDGET.as_millis() < DRAIN_BUDGET.as_millis(),
+    "the job runner's stop must fit inside the drain"
+);
+
 fn main() -> ExitCode {
     // The PTY workload shim: a contained terminal runs as
     // `/proc/self/exe cgroup-exec …`, which joins its cgroup and execs.

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use intent_app::tenant::JobRunnerSlot;
 use intent_core::Result;
 use intent_services::jobs::{JobContext, JobFuture, JobHandler, JobLimits, JobNext, JobSpec};
 use intent_services::Services;
@@ -278,4 +279,67 @@ async fn the_drain_stops_a_runner_whose_pass_waits_on_the_store() {
         .unwrap();
     held.rollback().await.unwrap();
     assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+/// The live job leases of `tenant` (any holder).
+async fn live_job_leases(pool: &PgPool, tenant: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM lease WHERE tenant_id = $1 AND scope LIKE 'job.%' \
+         AND holder IS NOT NULL AND expires_at > clock_timestamp()",
+    )
+    .bind(tenant)
+    .fetch_one(pool)
+    .await
+    .expect("count the live job leases")
+}
+
+/// Start a runner whose one job runs for an hour, and wait until the run
+/// holds its job lease.
+async fn runner_mid_run(pool: &PgPool, tenant: &str) -> (Services, JobRunnerSlot) {
+    let services = Services::new_isolated(open_as_process(pool, tenant, "process-a").await);
+    let runs = Arc::new(AtomicU32::new(0));
+    let runner = services.spawn_job_runner(
+        vec![Arc::new(Counter {
+            kind: "test.long".into(),
+            runs: Arc::clone(&runs),
+            hold: HOUR,
+        })],
+        fast(),
+    );
+    let slot = JobRunnerSlot::new(runner, &fast());
+    until("the run to start", || runs.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(
+        live_job_leases(pool, tenant).await,
+        1,
+        "the run holds its lease"
+    );
+    (services, slot)
+}
+
+/// A graceful stop of the tenant's runner (`JobRunnerSlot::stop`, which a
+/// drain runs before the loops' abort) lets the run in flight release its
+/// job lease, so the next owner takes the job at once instead of after the
+/// lease TTL. The fence's abort leaves it held until the TTL: the case the
+/// graceful stop must not fall back to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graceful_stop_releases_the_job_lease_of_a_run_in_flight() {
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-graceful-{}", run_id());
+    let (services, slot) = runner_mid_run(&pool, &tenant).await;
+    slot.stop(&services).await;
+    assert!(slot.abort_handle().is_none(), "the runner ended");
+    assert_eq!(
+        live_job_leases(&pool, &tenant).await,
+        0,
+        "the run released its job lease"
+    );
+
+    let aborted = format!("job-runner-aborted-{}", run_id());
+    let (_services, slot) = runner_mid_run(&pool, &aborted).await;
+    slot.abort().await;
+    assert_eq!(
+        live_job_leases(&pool, &aborted).await,
+        1,
+        "an aborted run keeps its lease until the TTL"
+    );
 }
