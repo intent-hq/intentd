@@ -19,7 +19,7 @@ use crate::repository_admission::read_request::RepositoryReadOwner;
 use crate::repository_admission::request_context::RepositoryCallbackContext;
 use crate::repository_admission::{AdmissionError, AdmissionResult};
 use crate::repository_context_live::RepositoryContextOwner;
-use crate::repository_context_output::RepositoryPromptContext;
+use crate::repository_context_output::{GuidanceMemory, RepositoryPromptContext};
 use crate::Services;
 
 use super::{RepositoryOrigin, SessionAttempt};
@@ -113,6 +113,7 @@ impl ServerBlueprint {
             requires_callback_ack: false,
             acknowledged: AtomicBool::new(false),
             retired: AtomicBool::new(false),
+            guidance: Arc::default(),
         }))
     }
 
@@ -208,6 +209,7 @@ impl EndpointBlueprint {
             requires_callback_ack: true,
             acknowledged: AtomicBool::new(false),
             retired: AtomicBool::new(false),
+            guidance: Arc::default(),
         }))
     }
 
@@ -239,6 +241,7 @@ pub(super) struct LiveContext {
     requires_callback_ack: bool,
     acknowledged: AtomicBool,
     retired: AtomicBool,
+    guidance: Arc<GuidanceMemory>,
 }
 
 impl LiveContext {
@@ -340,9 +343,17 @@ impl RepositoryPromptInput {
 
     pub(crate) async fn prepare(&mut self) -> Option<intent_acp::session::PromptGuidance> {
         let original = self.captured.take()?.ok()?;
-        tokio::time::timeout(std::time::Duration::from_secs(1), original.prepare())
-            .await
-            .ok()?
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            original.prepare_for(Some(self.binding.guidance.clone())),
+        )
+        .await
+        .ok()?
+    }
+
+    /// The provider accepted this turn's prompt, with any guidance it carried.
+    pub(crate) fn guidance_delivered(&self) {
+        self.binding.guidance.commit();
     }
 
     pub(crate) fn recapture(&mut self) {

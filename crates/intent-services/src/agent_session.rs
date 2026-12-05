@@ -5066,6 +5066,12 @@ impl Services {
                 _ => break attempt_result,
             }
         };
+        // Streamed output also proves the provider holds the prompt.
+        if result.is_ok() || any_update_received {
+            if let Some(captured) = local.as_ref().and_then(|input| input.captured.as_ref()) {
+                captured.guidance_delivered();
+            }
+        }
         // Drain updates buffered before the prompt response resolved. Each
         // drained note is streamed activity that arrived BEFORE the prompt
         // settled (`prompt_fut` can win the `select!` while updates sit

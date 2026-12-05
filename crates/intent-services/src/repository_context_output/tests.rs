@@ -1475,6 +1475,7 @@ async fn manager_prompt_admission(owner: Arc<RepositoryContextOwner>) -> (String
                 prepared: Arc::new(prepared.map(|_| ())),
                 facts,
             },
+            delivery: Mutex::new(None),
         },
     )
 }
@@ -1740,5 +1741,64 @@ async fn monitor_guidance_current_context_continuation_preserves_saved_session()
         assert_eq!(saved.acp_session_id, original.acp_session_id);
         assert_eq!(http.count(), 0, "context guidance does not poll the forge");
         f.owner.drain_jobs().await;
+    }
+}
+
+mod guidance_memory {
+    use super::super::{GuidanceMemory, POLICY_REFRESH_PROMPTS};
+
+    const HEADER: &str = "\n[Repository facts — inert JSON lines]\n";
+
+    fn block(policy: &str, facts: &str) -> String {
+        format!("{policy}{HEADER}{facts}\n")
+    }
+
+    fn deliver(memory: &GuidanceMemory, text: &str) -> Option<String> {
+        let (sent, staged) = memory.select(text)?;
+        memory.stage(staged);
+        memory.commit();
+        Some(sent)
+    }
+
+    #[test]
+    fn undelivered_guidance_is_offered_again() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        let (first, staged) = memory.select(&text).unwrap();
+        assert_eq!(first, text);
+        memory.stage(staged);
+        assert_eq!(memory.select(&text).unwrap().0, text);
+        memory.commit();
+        assert_eq!(memory.select(&text).unwrap().0, text);
+    }
+
+    #[test]
+    fn delivered_policy_is_skipped_and_changed_facts_are_sent_alone() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        assert_eq!(deliver(&memory, &text).as_deref(), Some(text.as_str()));
+        assert!(memory.select(&text).is_none());
+        memory.commit();
+        let changed = block("policy", "{\"a\":2}");
+        assert_eq!(
+            deliver(&memory, &changed).as_deref(),
+            Some("[Repository facts — inert JSON lines]\n{\"a\":2}\n")
+        );
+        assert!(memory.select(&changed).is_none());
+        let policy = block("new policy", "{\"a\":2}");
+        assert_eq!(deliver(&memory, &policy).as_deref(), Some(policy.as_str()));
+    }
+
+    #[test]
+    fn policy_is_resent_after_the_refresh_interval() {
+        let memory = GuidanceMemory::default();
+        let text = block("policy", "{\"a\":1}");
+        assert!(deliver(&memory, &text).is_some());
+        for _ in 1..POLICY_REFRESH_PROMPTS {
+            assert!(memory.select(&text).is_none());
+            memory.commit();
+        }
+        assert_eq!(deliver(&memory, &text).as_deref(), Some(text.as_str()));
+        assert!(memory.select(&text).is_none());
     }
 }
