@@ -2,30 +2,36 @@
 //! tenant: `orch-a` holds the tenant lease and runs its jobs, `orch-b`
 //! serves the tenant as a replica (`INTENTD_ORCHESTRATOR_REPLICA=1`).
 //!
-//! The test-only job kind `test.block` (`intent_services::jobs::test_block`,
-//! compiled with intent-services' `test-hooks` feature, which this crate's
-//! tests turn on) runs in a process started with `INTENTD_TEST_BLOCK_JOB`:
-//! each run appends `{pid, attempt}` to the `test.block.runs` setting under
-//! its job lease, then blocks (`block`) or succeeds with its next run an
-//! hour away (`finish`). Its job lease TTL is 3 s and its period 2 s.
+//! The test-only job kinds (`intent_services::jobs::test_block`) are
+//! compiled with intent-services' `test-hooks` feature. This crate enables
+//! it only as a dev-dependency, and Cargo unifies dev-dependency features
+//! into the binary it builds for these tests (`CARGO_BIN_EXE_…`), never
+//! into a release build. A process started with `INTENTD_TEST_BLOCK_JOB`
+//! runs them: `block` runs `test.block`, whose runs block; `finish` runs
+//! `test.block` and `test.probe`, whose runs succeed with their next run an
+//! hour away. Each run appends `{kind, pid, attempt}` to the
+//! `test.block.runs` setting under its job lease. Lease TTL 10 s, period
+//! 2 s.
 //!
-//! 1. A runs `test.block` (it blocks, holding the job lease) and its store
-//!    sweeps (the seeded old rows go).
-//! 2. B, a replica started with the job switched on too, runs none: it
-//!    holds no lease, counts no refused owner start, and the job has one
-//!    run.
+//! 1. A (`block`) runs `test.block` (it blocks, holding the job lease) and
+//!    its store sweeps (the seeded old rows go).
+//! 2. B, a replica started with `finish`, runs no job: the `test.probe` job
+//!    is seeded due and only B has its handler, yet it never starts while
+//!    B is a replica, and B holds no lease.
 //! 3. A is killed (SIGKILL; its tenant lease is lapsed by hand, standing in
 //!    for the tenant TTL, but its job lease is left to lapse by its own
-//!    TTL). B claims the tenant and its runner runs the job again only
-//!    after A's job lease expired: two runs in all, the second as attempt 2
-//!    (the crash counted) under a higher lease token, and one finished
-//!    result that is not repeated. B's first pass finds the job's lease
-//!    still live and looks again after its runner's `poll_max` (30 s), so
+//!    TTL). B claims the tenant: it runs the probe at once (so step 2's
+//!    probe was runnable), and runs `test.block` again only after A's job
+//!    lease expired: two runs in all, the second as attempt 2 (the crash
+//!    counted) under a higher lease token, and one finished result with
+//!    its next run an hour away. B's first passes find `test.block`'s lease
+//!    still live and look again after its runner's `poll_max` (30 s), so
 //!    this step takes about that long.
 //!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (the
 //! `store-postgres` CI job sets both); skipped without the URL unless
-//! `INTENT_STORE_REQUIRE_PG=1`.
+//! `INTENT_STORE_REQUIRE_PG=1`. The test database is dropped on success;
+//! a failed run's is dropped by a later run once it is an hour old.
 #![cfg(all(feature = "postgres", unix))]
 
 use std::path::{Path, PathBuf};
@@ -40,11 +46,12 @@ use intentd_orchestrator::{CLAIM_WAIT_ENV, DEFAULT_TENANT, REPLICA_ENV, REQUEST_
 use intentd_test_support::GuardedChild;
 use serde_json::Value;
 
-/// The test job's switch, kind and marker
+/// The test jobs' switch, kinds and marker
 /// (`intent_services::jobs::test_block`), as literals so this file builds
 /// without them.
 const BLOCK_ENV: &str = "INTENTD_TEST_BLOCK_JOB";
 const KIND: &str = "test.block";
+const PROBE_KIND: &str = "test.probe";
 const RUNS_SETTING: &str = "test.block.runs";
 
 /// One step's budget.
@@ -327,15 +334,16 @@ async fn sweepable_left(pool: &PgPool) -> Vec<String> {
     rows
 }
 
-/// One run of the test job, as it recorded itself.
+/// One run of a test job, as it recorded itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Run {
+    kind: String,
     pid: u32,
     attempt: u32,
 }
 
-/// The runs the test job recorded, in order.
-async fn runs(pool: &PgPool) -> Vec<Run> {
+/// The runs of `kind` the test jobs recorded, in order.
+async fn runs(pool: &PgPool, kind: &str) -> Vec<Run> {
     let value: Option<String> =
         sqlx::query_scalar("SELECT value FROM settings WHERE tenant_id = $1 AND key = $2")
             .bind(DEFAULT_TENANT)
@@ -349,16 +357,26 @@ async fn runs(pool: &PgPool) -> Vec<Run> {
     let list: Vec<Value> = serde_json::from_str(&value).expect("runs are a JSON list");
     list.iter()
         .map(|run| Run {
+            kind: run["kind"].as_str().expect("kind").to_owned(),
             pid: u32::try_from(run["pid"].as_u64().expect("pid")).unwrap(),
             attempt: u32::try_from(run["attempt"].as_u64().expect("attempt")).unwrap(),
         })
+        .filter(|run| run.kind == kind)
         .collect()
 }
 
-async fn until_runs(pool: &PgPool, count: usize, budget: Duration) -> Vec<Run> {
+fn run(kind: &str, pid: u32, attempt: u32) -> Run {
+    Run {
+        kind: kind.to_owned(),
+        pid,
+        attempt,
+    }
+}
+
+async fn until_runs(pool: &PgPool, kind: &str, count: usize, budget: Duration) -> Vec<Run> {
     tokio::time::timeout(budget, async {
         loop {
-            let now = runs(pool).await;
+            let now = runs(pool, kind).await;
             if now.len() >= count {
                 return now;
             }
@@ -367,18 +385,20 @@ async fn until_runs(pool: &PgPool, count: usize, budget: Duration) -> Vec<Run> {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("the test job never recorded {count} runs"))
+    .unwrap_or_else(|_| panic!("{kind} never recorded {count} runs"))
 }
 
-/// The job row's last lease token, attempt and whether its last run
-/// finished.
-async fn job_row(pool: &PgPool) -> (Option<i64>, i32, bool) {
+/// `kind`'s job row: last lease token, attempt, whether a run started,
+/// whether its last run finished, and whether it is due more than half an
+/// hour from now (by the database clock).
+async fn job_row(pool: &PgPool, kind: &str) -> (Option<i64>, i32, bool, bool, bool) {
     sqlx::query_as(
-        "SELECT last_token, attempt, last_finished_at IS NOT NULL FROM job \
-         WHERE tenant_id = $1 AND kind = $2 AND job_key = ''",
+        "SELECT last_token, attempt, last_started_at IS NOT NULL, \
+         last_finished_at IS NOT NULL, due_at > clock_timestamp() + interval '30 minutes' \
+         FROM job WHERE tenant_id = $1 AND kind = $2 AND job_key = ''",
     )
     .bind(DEFAULT_TENANT)
-    .bind(KIND)
+    .bind(kind)
     .fetch_one(pool)
     .await
     .expect("read the job row")
@@ -398,15 +418,6 @@ async fn job_lease(pool: &PgPool) -> (Option<String>, i64, String) {
     .expect("read the job lease")
 }
 
-async fn leases_held_by(pool: &PgPool, holder: &str) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM lease WHERE tenant_id = $1 AND holder = $2")
-        .bind(DEFAULT_TENANT)
-        .bind(holder)
-        .fetch_one(pool)
-        .await
-        .expect("count the lease rows")
-}
-
 /// Every holder of a lease row, held or lapsed but not released.
 async fn lease_holders(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
@@ -416,6 +427,21 @@ async fn lease_holders(pool: &PgPool) -> Vec<String> {
     .fetch_all(pool)
     .await
     .expect("read the lease holders")
+}
+
+/// Seed `kind`'s job row due now (periodic, `period`). A runner seeding it
+/// later keeps the due time.
+async fn seed_due_job(store: &Store, kind: &str, period: Duration) {
+    store
+        .ensure_job(&JobSeed {
+            kind,
+            key: "",
+            period: Some(period),
+            first_delay: Duration::ZERO,
+            payload: None,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("seed {kind} due now: {e}"));
 }
 
 fn step(started: Instant, last: &mut Instant, name: &str) {
@@ -449,17 +475,10 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     .expect("open the tenant");
     seed_sweepable_rows(&pool).await;
     // Event retention's first run is 30 s after its row is seeded; seed it
-    // due now (a row keeps its due time), as an overdue sweep would be.
-    store
-        .ensure_job(&JobSeed {
-            kind: "store.event-retention",
-            key: "",
-            period: Some(Duration::from_secs(3600)),
-            first_delay: Duration::ZERO,
-            payload: None,
-        })
-        .await
-        .expect("seed the retention job due now");
+    // due now, as an overdue sweep would be. The probe is due now and only
+    // a `finish` process (B) can run it.
+    seed_due_job(&store, "store.event-retention", Duration::from_secs(3600)).await;
+    seed_due_job(&store, PROBE_KIND, Duration::from_secs(2)).await;
     drop(store);
     let dir = tempfile::tempdir().unwrap();
     intentd_test_support::record_test_tempdir(dir.path());
@@ -469,15 +488,9 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     // run.
     let mut a = Orch::start(&url, dir.path(), "orch-a", &[(BLOCK_ENV, "block")]);
     a.logged("serving the tenant").await;
-    let first = until_runs(&pool, 1, wait()).await;
-    assert_eq!(
-        first,
-        vec![Run {
-            pid: a.pid(),
-            attempt: 1
-        }]
-    );
-    let (a_token, attempt, finished) = job_row(&pool).await;
+    let first = until_runs(&pool, KIND, 1, wait()).await;
+    assert_eq!(first, vec![run(KIND, a.pid(), 1)]);
+    let (a_token, attempt, _, finished, _) = job_row(&pool, KIND).await;
     let a_token = a_token.expect("A's run recorded its lease token");
     assert_eq!((attempt, finished), (1, false), "A's run is in flight");
     // A job lease's holder is the store's process token, not the instance.
@@ -494,7 +507,8 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     .expect("A's sweeps removed the old rows");
     step(started, &mut last, "A runs the job");
 
-    // 2. B, a replica with the job switched on, runs none.
+    // 2. B, a replica with the jobs switched on, runs none: not even the
+    // probe, which is due, free and has a handler only in B.
     let mut b = Orch::start(
         &url,
         dir.path(),
@@ -507,12 +521,20 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     );
     let _logs = LogOnPanic(vec![a.log.clone(), b.log.clone()]);
     b.logged("serving the tenant as a replica").await;
+    // Two watcher polls after B serves: a runner there would have taken the
+    // probe on its first pass. A replica builds no tenant runtime, so it
+    // reaches no owner starter to refuse either.
     assert_eq!(b.refused_starts_after_now().await, 0);
-    assert_eq!(leases_held_by(&pool, "orch-b").await, 0);
+    let probe = job_row(&pool, PROBE_KIND).await;
+    assert!(
+        !probe.2,
+        "the probe never started on the replica: {probe:?}"
+    );
+    assert!(runs(&pool, PROBE_KIND).await.is_empty());
     let mut holders = lease_holders(&pool).await;
     holders.retain(|h| h != "orch-a" && *h != a_job_holder);
     assert!(holders.is_empty(), "B holds no lease: {holders:?}");
-    assert_eq!(runs(&pool).await.len(), 1, "B ran no job");
+    assert_eq!(runs(&pool, KIND).await.len(), 1, "B ran no job");
     step(started, &mut last, "the replica runs none");
 
     // 3. A is killed mid-run. Its tenant lease is lapsed by hand; its job
@@ -534,33 +556,27 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
         .logged("the replica claimed the tenant: serving it as its owner")
         .await;
     assert!(!text.contains(" ERROR "), "{text}");
-    // B's first pass finds the job due but its lease still A's, so B looks
-    // again after its runner's `poll_max`: the failover bound is the lease
-    // TTL plus `poll_max`.
+    // The probe was runnable all along: B runs it once it owns the tenant.
+    let probe = until_runs(&pool, PROBE_KIND, 1, wait()).await;
+    assert_eq!(probe, vec![run(PROBE_KIND, b.pid(), 1)]);
+    // B's first passes find `test.block` due but its lease still A's, so B
+    // looks again after its runner's `poll_max`: the failover bound is the
+    // lease TTL plus `poll_max`.
     let claimed_at = Instant::now();
-    let both = until_runs(&pool, 2, wait() + JobLimits::default().poll_max).await;
+    let both = until_runs(&pool, KIND, 2, wait() + JobLimits::default().poll_max).await;
     eprintln!(
         "B ran the job {} ms after its claim",
         claimed_at.elapsed().as_millis()
     );
     assert_eq!(
         both,
-        vec![
-            Run {
-                pid: a.pid(),
-                attempt: 1
-            },
-            Run {
-                pid: b.pid(),
-                attempt: 2
-            },
-        ],
+        vec![run(KIND, a.pid(), 1), run(KIND, b.pid(), 2)],
         "B's run is the job's second attempt"
     );
     let finished = tokio::time::timeout(wait(), async {
         loop {
-            let row = job_row(&pool).await;
-            if row.2 {
+            let row = job_row(&pool, KIND).await;
+            if row.3 {
                 return row;
             }
             // timing-guard: poll until B's run recorded its result
@@ -588,11 +604,10 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     );
     step(started, &mut last, "B runs the job after the lapse");
 
-    // B's success is recorded once: no further run within several polls.
-    // timing-guard: a window longer than the runner's poll and the job's period
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(runs(&pool).await.len(), 2, "the job ran once on B");
-    assert_eq!(job_row(&pool).await, (Some(b_token), 0, true));
+    // B's success is recorded once, and the job is next due an hour away
+    // (the handler's next delay), by the database clock.
+    assert!(finished.4, "B's run set its next run an hour away");
+    assert_eq!(runs(&pool, KIND).await.len(), 2, "the job ran once on B");
 
     b.signal("-TERM");
     assert_eq!(b.exit_code().await, Some(0));

@@ -1,18 +1,22 @@
-//! `test.block`: a job kind for the two-process job tests
+//! Test-only job kinds for the two-process job tests
 //! (`intentd-orchestrator/tests/jobs_two_process.rs`), compiled only with
-//! the `test-hooks` feature. A process runs it when started with
+//! the `test-hooks` feature. A process runs them when started with
 //! [`TEST_BLOCK_ENV`] set ([`handlers_from_env`]):
 //!
-//! - `block`: each run records itself, then blocks until it is dropped (the
-//!   process is killed, the lease is lost, or the runner stops);
-//! - `finish`: each run records itself and succeeds, its next run an hour
-//!   away.
+//! - `block`: [`KIND`], whose runs record themselves and then block until
+//!   they are dropped (the process is killed, the lease is lost, or the
+//!   runner stops);
+//! - `finish`: [`KIND`] and [`PROBE_KIND`], whose runs record themselves
+//!   and succeed, their next run an hour away. Only a `finish` process has
+//!   a [`PROBE_KIND`] handler, so a test that seeds that job due can tell
+//!   which process runs it.
 //!
-//! A run records itself by appending `{"pid", "attempt"}` to the
+//! A run records itself by appending `{"kind", "pid", "attempt"}` to the
 //! [`RUNS_SETTING`] setting, a JSON list, under the job lease's write
-//! guard. The job is periodic ([`PERIOD`], also its retry cap) with a short
-//! lease ([`LEASE_TTL`]), so a killed runner's job is due and its lease
-//! lapses within seconds.
+//! guard. Both jobs are periodic ([`PERIOD`], also the retry cap), so a
+//! killed runner's job is due again within seconds; [`LEASE_TTL`] stays
+//! well above the keeper's renewal at half of it, so a live run keeps its
+//! lease on a loaded runner.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,16 +30,19 @@ use super::{JobContext, JobFuture, JobHandler, JobNext, JobSpec};
 /// process runs no test job.
 pub const TEST_BLOCK_ENV: &str = "INTENTD_TEST_BLOCK_JOB";
 
-/// The job's kind (key `""`).
+/// The job a `block` or `finish` process runs (key `""`).
 pub const KIND: &str = "test.block";
+
+/// The job only a `finish` process runs (key `""`).
+pub const PROBE_KIND: &str = "test.probe";
 
 /// The setting each run appends itself to.
 pub const RUNS_SETTING: &str = "test.block.runs";
 
-/// The job lease's TTL.
-pub const LEASE_TTL: Duration = Duration::from_secs(3);
+/// The job leases' TTL.
+pub const LEASE_TTL: Duration = Duration::from_secs(10);
 
-/// The job's period, so its retry delay is at most this (±10 %).
+/// The jobs' period, so a retry delay is at most this (±10 %).
 pub const PERIOD: Duration = Duration::from_secs(2);
 
 /// What a run does after it recorded itself.
@@ -53,55 +60,68 @@ impl Mode {
             _ => None,
         }
     }
+
+    /// The kinds a process in this mode runs.
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Block => &[KIND],
+            Self::Finish => &[KIND, PROBE_KIND],
+        }
+    }
 }
 
-/// The `test.block` handler.
+/// The handler of one test kind.
 pub struct TestBlockJob {
+    kind: &'static str,
     mode: Mode,
 }
 
 impl TestBlockJob {
     #[must_use]
-    pub fn new(mode: Mode) -> Self {
-        Self { mode }
+    pub fn new(kind: &'static str, mode: Mode) -> Self {
+        Self { kind, mode }
     }
 }
 
-/// The test job's handler when [`TEST_BLOCK_ENV`] names a mode; none
+/// The test jobs' handlers when [`TEST_BLOCK_ENV`] names a mode; none
 /// otherwise.
 #[must_use]
 pub fn handlers_from_env() -> Vec<Arc<dyn JobHandler>> {
-    std::env::var(TEST_BLOCK_ENV)
+    let Some(mode) = std::env::var(TEST_BLOCK_ENV)
         .ok()
         .and_then(|value| Mode::parse(&value))
-        .map(|mode| vec![Arc::new(TestBlockJob::new(mode)) as Arc<dyn JobHandler>])
-        .unwrap_or_default()
+    else {
+        return Vec::new();
+    };
+    mode.kinds()
+        .iter()
+        .map(|kind| Arc::new(TestBlockJob::new(kind, mode)) as Arc<dyn JobHandler>)
+        .collect()
 }
 
 impl JobHandler for TestBlockJob {
     fn spec(&self) -> JobSpec {
-        JobSpec::periodic(KIND, PERIOD).with_lease_ttl(LEASE_TTL)
+        JobSpec::periodic(self.kind, PERIOD).with_lease_ttl(LEASE_TTL)
     }
 
     fn run(&self, ctx: JobContext) -> JobFuture {
-        let mode = self.mode;
+        let (kind, mode) = (self.kind, self.mode);
         Box::pin(async move {
+            // A read-modify-write, safe here only because the tests run one
+            // test job at a time (a run of `PROBE_KIND` and one of `KIND`
+            // never overlap in them); not a pattern for concurrent jobs.
             let store = ctx.services().store();
             let mut runs: Vec<Value> = match store.get_setting(RUNS_SETTING).await? {
                 Some(value) => serde_json::from_str(&value)
                     .map_err(|e| Error::Internal(format!("{RUNS_SETTING}: {e}")))?,
                 None => Vec::new(),
             };
-            runs.push(json!({ "pid": std::process::id(), "attempt": ctx.run().attempt }));
+            let attempt = ctx.run().attempt;
+            runs.push(json!({ "kind": kind, "pid": std::process::id(), "attempt": attempt }));
             store
                 .set_setting(RUNS_SETTING, &Value::Array(runs).to_string())
                 .await?;
-            tracing::info!(
-                kind = KIND,
-                attempt = ctx.run().attempt,
-                ?mode,
-                "test job ran"
-            );
+            tracing::info!(kind, attempt, ?mode, "test job ran");
             match mode {
                 Mode::Block => std::future::pending().await,
                 Mode::Finish => Ok(JobNext::After(Duration::from_secs(3600))),
@@ -123,12 +143,20 @@ mod tests {
     }
 
     #[test]
-    fn the_job_is_periodic_with_a_short_lease() {
-        let spec = TestBlockJob::new(Mode::Block).spec();
-        assert_eq!(spec.kind, KIND);
-        assert_eq!(spec.key, "");
-        assert_eq!(spec.period, Some(PERIOD));
-        assert_eq!(spec.lease_ttl, LEASE_TTL);
-        assert_eq!(spec.first_delay, Duration::ZERO);
+    fn only_a_finish_process_runs_the_probe() {
+        assert_eq!(Mode::Block.kinds(), &[KIND]);
+        assert_eq!(Mode::Finish.kinds(), &[KIND, PROBE_KIND]);
+    }
+
+    #[test]
+    fn the_jobs_are_periodic_with_a_lease_well_above_renewal() {
+        for kind in [KIND, PROBE_KIND] {
+            let spec = TestBlockJob::new(kind, Mode::Finish).spec();
+            assert_eq!(spec.kind, kind);
+            assert_eq!(spec.key, "");
+            assert_eq!(spec.period, Some(PERIOD));
+            assert_eq!(spec.lease_ttl, LEASE_TTL);
+            assert_eq!(spec.first_delay, Duration::ZERO);
+        }
     }
 }
