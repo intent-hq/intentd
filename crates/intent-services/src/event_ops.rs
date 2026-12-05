@@ -163,8 +163,8 @@ pub(crate) fn file_activity_named(ev: &Event) -> FileActivity {
 
 /// Group events by `actor.id` into [`AgentActivity`] rows, preserving first-seen
 /// order (`getAgentActivity`). Events lacking an `actor.id` are skipped;
-/// `lastActive` ends at the last-iterated event's timestamp and `filesModified`
-/// is de-duplicated in insertion order — both faithful to the TS.
+/// `lastActive` keeps the latest event timestamp for each actor and
+/// `filesModified` is de-duplicated in insertion order.
 pub(crate) fn aggregate_agent_activity(events: &[Event]) -> Vec<AgentActivity> {
     let mut order: Vec<String> = Vec::new();
     let mut map: HashMap<String, AgentActivity> = HashMap::new();
@@ -185,7 +185,16 @@ pub(crate) fn aggregate_agent_activity(events: &[Event]) -> Vec<AgentActivity> {
             }
         });
         entry.event_count += 1;
-        entry.last_active.clone_from(&ev.timestamp);
+        let is_newer = match (
+            intent_core::clock::parse_iso(&ev.timestamp),
+            intent_core::clock::parse_iso(&entry.last_active),
+        ) {
+            (Some(cand), Some(cur)) => cand > cur,
+            _ => ev.timestamp > entry.last_active,
+        };
+        if is_newer {
+            entry.last_active.clone_from(&ev.timestamp);
+        }
         if ev.event_type == AGENT_TOOL_CALL {
             entry.tool_calls += 1;
             if let Some(files) = ev.data.get("filesModified").and_then(Value::as_array) {

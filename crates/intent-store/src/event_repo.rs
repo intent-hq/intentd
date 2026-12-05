@@ -32,6 +32,7 @@ pub(crate) const EPHEMERAL_TYPE_PREFIXES: &[&str] = &[
     intent_core::events::AGENT_STREAM_PREFIX,
     "file:",
     "host:exec:",
+    "search:",
 ];
 
 /// Exact event types the ephemeral retention sweep removes.

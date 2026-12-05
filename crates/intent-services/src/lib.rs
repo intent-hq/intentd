@@ -13033,11 +13033,10 @@ impl Services {
                 let rev = expected_version.ok_or_else(|| {
                     Error::Internal("linked task recovery requires an observed revision".into())
                 })?;
-                if store
+                let Some(new_rev) = store
                     .update_note_metadata_if_agent_linked(&write_lane, &note, rev, agent_id)
                     .await?
-                    .is_none()
-                {
+                else {
                     drop(write_lane);
                     // A changed note or session link is an ordinary race: no task
                     // events, checkbox materialization, or side effects may fire.
@@ -13056,7 +13055,8 @@ impl Services {
                             "Task or agent link changed; recovery did not resume this task.".into(),
                         ),
                     });
-                }
+                };
+                note.rev = new_rev;
                 break (note, previous_status, now);
             }
             self.park_note_metadata_write(attempt).await;
@@ -13064,7 +13064,10 @@ impl Services {
                 .update_note_metadata_versioned(&write_lane, &note, expected_version)
                 .await
             {
-                Ok(_) => break (note, previous_status, now),
+                Ok(new_rev) => {
+                    note.rev = new_rev;
+                    break (note, previous_status, now);
+                }
                 Err(e)
                     if retry_metadata_conflict(
                         &e,
@@ -13564,6 +13567,7 @@ async fn append_primitive(
     )
     .await?;
     drop(write_lane);
+    services.schedule_line_attribution_recompute(&note.workspace_id, &note.id);
     publish_event(
         bus,
         note_change_event(
@@ -15685,6 +15689,18 @@ fn compute_ready_task_ids(notes: &[Note]) -> Vec<String> {
         }
     }
     // flattenTaskTree: only non-terminal task notes participate, keyed by parent.
+    // A task whose parent is not itself a non-terminal task note (e.g. a child
+    // of the ordinary `spec` note) starts at the root level so it is visited.
+    let non_terminal_task_ids: HashSet<&str> = notes
+        .iter()
+        .filter(|n| {
+            n.metadata
+                .task
+                .as_ref()
+                .is_some_and(|t| !is_terminal_task_status(t.status))
+        })
+        .map(|n| n.id.as_str())
+        .collect();
     let mut children: HashMap<Option<&str>, Vec<&Note>> = HashMap::new();
     for n in notes {
         if n.metadata
@@ -15692,7 +15708,11 @@ fn compute_ready_task_ids(notes: &[Note]) -> Vec<String> {
             .as_ref()
             .is_some_and(|t| !is_terminal_task_status(t.status))
         {
-            let parent = n.parent_id.as_ref().map(intent_core::NoteId::as_str);
+            let parent = n
+                .parent_id
+                .as_ref()
+                .map(intent_core::NoteId::as_str)
+                .filter(|p| non_terminal_task_ids.contains(p));
             children.entry(parent).or_default().push(n);
         }
     }
@@ -19101,26 +19121,16 @@ impl Services {
                     cancelled = true;
                     break;
                 }
-                if let Err(e) = bus
-                    .publish(&search_result_event(&ws, &stream_request_id, chunk))
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to publish search:result");
-                }
+                let _ = bus.publish_transient(&search_result_event(&ws, &stream_request_id, chunk));
                 emitted += chunk.len();
                 tokio::time::sleep(STREAM_BATCH_DELAY).await;
             }
-            if let Err(e) = bus
-                .publish(&search_done_event(
-                    &ws,
-                    &stream_request_id,
-                    emitted,
-                    cancelled,
-                ))
-                .await
-            {
-                tracing::warn!(error = %e, "failed to publish search:done");
-            }
+            let _ = bus.publish_transient(&search_done_event(
+                &ws,
+                &stream_request_id,
+                emitted,
+                cancelled,
+            ));
             registry.unregister(&stream_request_id);
         });
         serde_json::json!({ "requestId": request_id, "matches": [] })
@@ -27691,6 +27701,17 @@ impl WorkspaceApi for Services {
                         &note.workspace_id.clone(),
                         &note.id.clone(),
                     );
+                    publish_event(
+                        bus.as_ref(),
+                        note_change_event(
+                            &note.workspace_id,
+                            &note.id,
+                            &note.title,
+                            NOTE_CREATED,
+                            "create",
+                        ),
+                    )
+                    .await;
                     let mut note = note;
                     let outcome = services
                         .auto_convert_task_blocks_after_write(
@@ -27703,17 +27724,6 @@ impl WorkspaceApi for Services {
                     if let Some(refetched) = outcome.refetched_note {
                         note = refetched;
                     }
-                    publish_event(
-                        bus.as_ref(),
-                        note_change_event(
-                            &note.workspace_id,
-                            &note.id,
-                            &note.title,
-                            NOTE_CREATED,
-                            "create",
-                        ),
-                    )
-                    .await;
                     Ok(NoteCreateResult {
                         note,
                         converted_count: outcome.converted_count,
@@ -29259,43 +29269,40 @@ impl WorkspaceApi for Services {
                     (Some(existing), Some(deps)) => existing.depends_on != *deps,
                     _ => false,
                 };
-                match note.metadata.task.clone() {
-                    // Already a task with a changing status → preserve other fields.
-                    Some(mut existing) if existing.status != new_status => {
+                // Already a task → preserve existing metadata fields whether or
+                // not the status changes; apply explicitly supplied params.
+                if let Some(mut existing) = note.metadata.task.clone() {
+                    if existing.status == new_status {
+                        if !acceptance_criteria.is_empty() {
+                            existing
+                                .acceptance_criteria
+                                .clone_from(&acceptance_criteria);
+                        }
+                        if let Some(est) = &effort {
+                            existing.estimated_effort = Some(est.clone());
+                        }
+                    } else {
                         apply_status_transition(&mut existing, new_status, &now);
-                        if let Some(deps) = depends_on {
-                            existing.depends_on = deps;
-                        }
-                        if let Some(conflicts) = conflicts_with {
-                            existing.conflicts_with = conflicts;
-                        }
-                        note.metadata.task = Some(existing);
                     }
-                    // Fresh task (or same status) → set the markAsTask metadata.
-                    // Omitted relation params keep an existing task's relations
-                    // (same contract as the changing-status arm above).
-                    existing => {
-                        let mut task = TaskMetadata {
-                            status: new_status,
-                            acceptance_criteria: acceptance_criteria.clone(),
-                            estimated_effort: effort.clone(),
-                            depends_on: depends_on.unwrap_or_else(|| {
-                                existing
-                                    .as_ref()
-                                    .map(|t| t.depends_on.clone())
-                                    .unwrap_or_default()
-                            }),
-                            conflicts_with: conflicts_with.unwrap_or_else(|| {
-                                existing
-                                    .as_ref()
-                                    .map(|t| t.conflicts_with.clone())
-                                    .unwrap_or_default()
-                            }),
-                            ..Default::default()
-                        };
-                        apply_status_transition(&mut task, new_status, &now);
-                        note.metadata.task = Some(task);
+                    if let Some(deps) = depends_on {
+                        existing.depends_on = deps;
                     }
+                    if let Some(conflicts) = conflicts_with {
+                        existing.conflicts_with = conflicts;
+                    }
+                    note.metadata.task = Some(existing);
+                } else {
+                    // Fresh task → initialize TaskMetadata from params.
+                    let mut task = TaskMetadata {
+                        status: new_status,
+                        acceptance_criteria: acceptance_criteria.clone(),
+                        estimated_effort: effort.clone(),
+                        depends_on: depends_on.unwrap_or_default(),
+                        conflicts_with: conflicts_with.unwrap_or_default(),
+                        ..Default::default()
+                    };
+                    apply_status_transition(&mut task, new_status, &now);
+                    note.metadata.task = Some(task);
                 }
                 note.updated_at = now.clone();
                 self.park_note_metadata_write(attempt).await;
