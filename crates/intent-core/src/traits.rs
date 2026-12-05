@@ -2618,6 +2618,14 @@ pub trait WorkspaceApi: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// `ws.help(topic)` for the bundled Assistant app guide: `"guide"`,
+    /// `"guide.<section>"` or `"guide <words>"`. `None` when `topic` is not
+    /// a guide topic or this API has no guide.
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        let _ = topic;
+        None
+    }
+
     /// Whether this agent's `ws.help("workspace")` documents
     /// `ws.workspace.retrySetup()`: a remote agent on a machine whose link to
     /// its backend has the setup retry. Only such an agent can use it, so

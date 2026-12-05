@@ -33361,6 +33361,10 @@ impl WorkspaceApi for Services {
         })
     }
 
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        crate::assistant_context::help(topic)
+    }
+
     fn agent_placement_help(&self, workspace_id: WorkspaceId) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move {
             self.require_member(&workspace_id).await.ok()?;

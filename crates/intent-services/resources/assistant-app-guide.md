@@ -1,12 +1,10 @@
 # Intent app guide for the Assistant
 
-This bundled guide describes the app shipped with the daemon build supplying it. Use this copy instead of
-earlier copies in the conversation for UI facts; preserve the user's customized
+This bundled guide describes the app shipped with the daemon build supplying it. Use its current
+sections instead of earlier answers or copies in the conversation for UI facts; preserve the user's customized
 Assistant behavior. It describes supported paths, not the user's current settings,
 connection, permissions, or installed frontend version. Read live tools when those
 facts matter, and explain any mismatch with the user's actual UI.
-
-## Features ready for users
 
 Keep ordinary answers and recommendations focused on supported features ready for
 users. Do not proactively mention or recommend unfinished, experimental, Labs-only,
@@ -18,6 +16,13 @@ When the user explicitly asks about an experiment, or is developing or testing i
 answer honestly, label its experimental status, and explain known limits. Do not deny
 that it exists or present it as ready for general use. Ordinary setup or permission
 requirements do not, by themselves, make a supported feature experimental.
+
+<!-- Maintainers: the text above the first `##` heading reaches every Assistant
+session with the list of `##` headings; the Assistant reads each section on demand
+with ws.help("guide.<heading-slug>"). Keep this opening to rules for every answer,
+and keep headings unique and descriptive. -->
+
+## Features ready for users
 
 Multiplayer is always on: there is no switch to enable or disable it, and opening an
 invitation link joins directly without an enable step. Invitation prompts appear in
