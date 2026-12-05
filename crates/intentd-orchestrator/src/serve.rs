@@ -1365,8 +1365,9 @@ impl ServedTenant {
 
     /// Drain the tenant's work as `intentd` drains its own on shutdown
     /// ([`intent_app::shutdown`]), while its writes still land: close its
-    /// client connections and admission, join its startup reconcile, stop
-    /// its PTYs and host commands, record its running turns as interrupted,
+    /// client connections and admission, let its job runner stop (its runs
+    /// release their job leases), join its startup reconcile, stop its
+    /// PTYs and host commands, record its running turns as interrupted,
     /// stop its agent deliveries and loops, then drain its store writers. Run it
     /// before firing the fence of a graceful stop; it does nothing once
     /// the fence fired (every write is refused by then). `streams` are the
@@ -1382,6 +1383,7 @@ impl ServedTenant {
         let agents = self.agents.clone();
         let connections = self.runtime.connections().clone();
         let reconcile = self.runtime.drain_reconcile();
+        let jobs = self.runtime.stop_job_runner(&self.services);
         let loops = self.runtime.stop_loops();
         let settings_follower = self.settings_follower.clone();
         async move {
@@ -1393,6 +1395,10 @@ impl ServedTenant {
             intent_app::shutdown::close_admission(&services, &agents, streams);
             // No settings adoption runs past the drain.
             settings_follower.stop().await;
+            // The job runner ends on its own, its runs releasing their job
+            // leases, before anything aborts it (`loops` below): the next
+            // owner takes those jobs at once.
+            jobs.await;
             // Before the checkpoint: no startup sweep starts work after it.
             reconcile.await;
             services.shutdown_pty_sessions().await;

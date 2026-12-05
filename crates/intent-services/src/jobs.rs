@@ -45,10 +45,14 @@
 //!   lapses by its TTL instead when the stop cuts short its acquire, its
 //!   release, or a result write in the pass.
 //! - An abort (`JoinHandle::abort`): the runs are aborted with it, and
-//!   their leases lapse. A tenant runtime's stop (`intent_app::tenant`,
-//!   its loops' stop on a graceful stop and on the fence) aborts the
-//!   runner this way, so a run in flight then holds its job lease, and one
-//!   of the tenant's [`JobLimits::tenant_cap`] places, until its TTL.
+//!   their leases lapse. A graceful stop of a tenant runtime
+//!   (`intent_app::tenant::JobRunnerSlot::stop`) closes the settings task
+//!   group first and waits for the runner to end on its own, aborting it
+//!   only past its own worst case (twice [`JobLimits::stop_grace`], plus a
+//!   margin), so the next owner takes its jobs at once. The fence's stop aborts the runner
+//!   (the fence refuses the releases anyway), so a run in flight then
+//!   holds its job lease, and one of the tenant's [`JobLimits::tenant_cap`]
+//!   places, until its TTL.
 //! - A tenant that is not open (`TenantClosed`): the runner takes no job,
 //!   logs that at INFO once, and polls every [`JobLimits::poll_max`] until
 //!   the tenant opens again.
@@ -83,6 +87,9 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 
 /// The retry cap of a one-shot job (a periodic job's is its period).
 const ONE_SHOT_RETRY_CAP: Duration = Duration::from_secs(3600);
+
+/// The default [`JobLimits::stop_grace`].
+pub const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// One run of a job: its result is the next delay.
 pub type JobFuture = Pin<Box<dyn Future<Output = Result<JobNext>> + Send>>;
@@ -248,7 +255,7 @@ impl Default for JobLimits {
             tenant_cap: 2,
             poll_min: Duration::from_secs(1),
             poll_max: Duration::from_secs(30),
-            stop_grace: Duration::from_secs(5),
+            stop_grace: DEFAULT_STOP_GRACE,
         }
     }
 }
