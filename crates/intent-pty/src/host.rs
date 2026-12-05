@@ -1112,10 +1112,6 @@ impl PtyHost {
 
     /// Kill every PTY under `scope` (session/workspace teardown). Returns the
     /// number reaped. No process-group orphans are left behind.
-    #[expect(
-        clippy::missing_panics_doc,
-        reason = "internal session map mutex is never poisoned across drops"
-    )]
     pub async fn kill_scope(&self, scope: &str) -> usize {
         self.kill_scopes(&[scope]).await
     }
