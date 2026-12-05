@@ -1103,17 +1103,23 @@ fn commit(
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
-    match files {
-        Some(files) if !files.is_empty() => {
+    let named_files: Option<&[String]> = files.filter(|f| !f.is_empty());
+    match named_files {
+        Some(files) => {
             let mut args = vec!["add", "--"];
             args.extend(files.iter().map(String::as_str));
             checked(&args)?;
         }
-        _ => {
+        None => {
             checked(&["add", "-A"])?;
         }
     }
-    if git(&["diff", "--cached", "--quiet"])?.status.success() {
+    let mut diff_args = vec!["diff", "--cached", "--quiet"];
+    if let Some(files) = named_files {
+        diff_args.push("--");
+        diff_args.extend(files.iter().map(String::as_str));
+    }
+    if git(&diff_args)?.status.success() {
         return Err(Error::InvalidParams("nothing to commit".into()));
     }
     let mut args = Vec::new();
@@ -1126,6 +1132,10 @@ fn commit(
         ]);
     }
     args.extend(["commit", "--quiet", "-m", message]);
+    if let Some(files) = named_files {
+        args.push("--");
+        args.extend(files.iter().map(String::as_str));
+    }
     checked(&args)?;
     let hash = checked(&["rev-parse", "HEAD"])?;
     let changed = checked(&[

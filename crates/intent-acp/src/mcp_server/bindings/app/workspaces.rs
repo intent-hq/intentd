@@ -564,7 +564,12 @@ fn is_owner_repo_shorthand(s: &str) -> bool {
                 part.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
             };
-            !owner.is_empty() && !repo.is_empty() && valid(owner) && valid(repo)
+            !owner.is_empty()
+                && !repo.is_empty()
+                && !matches!(owner, "." | "..")
+                && !matches!(repo, "." | "..")
+                && valid(owner)
+                && valid(repo)
         }
         _ => false,
     }

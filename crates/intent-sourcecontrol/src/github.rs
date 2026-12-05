@@ -2312,9 +2312,10 @@ impl SourceControl for GitHubSourceControl {
             // queries through `/search/issues` (parity with the FE
             // `searchGitHubPullRequests`).
             let state = match query.state {
+                Some(PrState::Open) => "open",
                 Some(PrState::Closed) => "closed",
                 Some(PrState::Merged) => "merged",
-                _ => "open",
+                None => "all",
             };
             let scope = search_scope(repo, &query.extra_repos);
             let items = self

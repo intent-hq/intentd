@@ -1120,7 +1120,7 @@ impl<'a> RulesService<'a> {
                 "ruleType must not be empty".to_string(),
             ));
         }
-        if content.len() > MAX_RULE_CONTENT_LEN {
+        if content.encode_utf16().count() > MAX_RULE_CONTENT_LEN {
             return Err(Error::InvalidParams(format!(
                 "rule content exceeds {MAX_RULE_CONTENT_LEN} characters"
             )));

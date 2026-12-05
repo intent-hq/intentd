@@ -1837,6 +1837,7 @@ pub struct Services {
     /// front door observes one set.
     pending_workspace_deletes: ProcessLocal<delete_grace::OwnedPendingDeletes>,
     workspace_mutations: workspace_mutations::WorkspaceMutations,
+    in_flight_workspace_ids: ProcessLocal<Arc<Mutex<HashSet<WorkspaceId>>>>,
     startup_resume_candidates: ProcessLocal<Arc<Mutex<HashSet<AgentId>>>>,
     #[cfg(test)]
     interrupted_list_park: Option<Arc<runtime_config::SupervisePark>>,
@@ -2641,6 +2642,7 @@ impl Services {
                 pending_deletes.clone(),
             ),
             workspace_mutations: workspace_mutations::WorkspaceMutations::default(),
+            in_flight_workspace_ids: ProcessLocal::new("in_flight_workspace_ids", Arc::default()),
             startup_resume_candidates: ProcessLocal::new(
                 "startup_resume_candidates",
                 Arc::default(),
@@ -14410,23 +14412,46 @@ fn assert_hermetic_root_absent() {
 /// on disk — so ids are never recycled across delete/recreate (FE
 /// `recentlyDeletedWorkspaces` parity: reuse would collide the old
 /// workspace's agent streams and file paths with the new one's).
+struct WorkspaceIdReservation {
+    in_flight: Arc<Mutex<HashSet<WorkspaceId>>>,
+    id: WorkspaceId,
+}
+
+impl Drop for WorkspaceIdReservation {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 async fn derive_workspace_id(
     store: &Store,
     initial_prompt: Option<&str>,
     workspaces_root: &Path,
-) -> WorkspaceId {
+    in_flight: &Arc<Mutex<HashSet<WorkspaceId>>>,
+) -> WorkspaceIdReservation {
     let base = initial_prompt
         .and_then(intent_core::slug::extract_local_slug)
         .unwrap_or_else(intent_core::slug::generate_workspace_slug);
-    let candidate = WorkspaceId::from_string(base.clone());
-    if workspace_id_available(store, workspaces_root, &candidate).await {
-        return candidate;
-    }
-    let mut n: u32 = 2;
+    let mut n: u32 = 1;
     loop {
-        let candidate = WorkspaceId::from_string(intent_core::slug::append_slug_suffix(&base, n));
-        if workspace_id_available(store, workspaces_root, &candidate).await {
-            return candidate;
+        let candidate = if n == 1 {
+            WorkspaceId::from_string(base.clone())
+        } else {
+            WorkspaceId::from_string(intent_core::slug::append_slug_suffix(&base, n))
+        };
+        if workspace_id_available(store, workspaces_root, &candidate).await
+            && in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(candidate.clone())
+        {
+            return WorkspaceIdReservation {
+                in_flight: Arc::clone(in_flight),
+                id: candidate,
+            };
         }
         n += 1;
     }
@@ -24263,16 +24288,18 @@ impl WorkspaceApi for Services {
                     // tombstone, or leftover directory) so the on-disk
                     // directory reflects intent and deleted ids are never
                     // recycled.
-                    let id = boxed_await(|| {
+                    let id_reservation = boxed_await(|| {
                         derive_workspace_id(
                             &store,
                             planned_initial_agent
                                 .as_ref()
                                 .and_then(|(_, prompt, _)| prompt.as_deref()),
                             &workspaces_root,
+                            &services.in_flight_workspace_ids,
                         )
                     })
                     .await;
+                    let id = id_reservation.id.clone();
                     if let Some(checkout) = &native_checkout {
                         boxed_await(|| checkout.current()).await?;
                         checkout.configure(&mut input, &workspaces_root, &id)?;
@@ -39948,24 +39975,45 @@ impl Services {
         };
         match sc.merge_pr(&repo_ref, pr_number, method, options).await {
             Ok(outcome) => {
-                ws.pr_status = Some(intent_core::PullRequestStatus::Merged);
-                if let Some(info) = ws.active_pull_request.as_mut() {
-                    info.status = intent_core::PullRequestStatus::Merged;
-                    info.is_in_merge_queue = None;
+                let is_active = ws
+                    .active_pull_request
+                    .as_ref()
+                    .is_some_and(|p| p.number == pr_number)
+                    || (ws.active_pull_request.is_none() && ws.pr_number == Some(pr_number));
+                let mut changed = false;
+                if is_active {
+                    ws.pr_status = Some(intent_core::PullRequestStatus::Merged);
+                    if let Some(info) = ws.active_pull_request.as_mut() {
+                        info.status = intent_core::PullRequestStatus::Merged;
+                        info.is_in_merge_queue = None;
+                    }
+                    // Mirror the merged status into the daemon-owned list so the
+                    // pr:updated payload below is internally consistent.
+                    if let Some(mut info) = ws.active_pull_request.clone() {
+                        pr_ops::upsert_pr_info(&mut ws.pull_requests, &mut info);
+                    }
+                    changed = true;
+                } else if let Some(entry) = ws
+                    .pull_requests
+                    .as_mut()
+                    .and_then(|prs| prs.iter_mut().find(|p| p.number == pr_number))
+                {
+                    entry.status = intent_core::PullRequestStatus::Merged;
+                    entry.is_in_merge_queue = None;
+                    changed = true;
                 }
-                // Mirror the merged status into the daemon-owned list so the
-                // pr:updated payload below is internally consistent.
-                if let Some(mut info) = ws.active_pull_request.clone() {
-                    pr_ops::upsert_pr_info(&mut ws.pull_requests, &mut info);
+                if changed {
+                    ws.updated_at = now_iso();
+                    if let Ok(branch) = self.store.update_workspace(&ws).await {
+                        ws.branch = branch;
+                    }
+                    publish_event(self.event_bus.as_ref(), pr_updated_event(&ws)).await;
+                    self.maybe_emit_display_status_changed(&workspace_id).await;
                 }
-                ws.updated_at = now_iso();
-                if let Ok(branch) = self.store.update_workspace(&ws).await {
-                    ws.branch = branch;
+                if is_active {
+                    self.ac_move_stage(&workspace_id, "pull_request", "merged")
+                        .await;
                 }
-                publish_event(self.event_bus.as_ref(), pr_updated_event(&ws)).await;
-                self.maybe_emit_display_status_changed(&workspace_id).await;
-                self.ac_move_stage(&workspace_id, "pull_request", "merged")
-                    .await;
                 let step = accept_changes::step(
                     "merge",
                     "Merge PR",
