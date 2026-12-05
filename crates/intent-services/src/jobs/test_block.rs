@@ -11,9 +11,9 @@
 //!   a [`PROBE_KIND`] handler, so a test that seeds that job due can tell
 //!   which process runs it.
 //!
-//! A run records itself by appending `{"kind", "pid", "attempt"}` to the
-//! [`RUNS_SETTING`] setting, a JSON list, under the job lease's write
-//! guard. Both jobs are periodic ([`PERIOD`], also the retry cap), so a
+//! A run records itself by appending `{"kind", "pid", "attempt"}` to its
+//! kind's setting ([`runs_setting`]), a JSON list, under the job lease's
+//! write guard. Both jobs are periodic ([`PERIOD`], also the retry cap), so a
 //! killed runner's job is due again within seconds; [`LEASE_TTL`] stays
 //! well above the keeper's renewal at half of it, so a live run keeps its
 //! lease on a loaded runner.
@@ -36,8 +36,12 @@ pub const KIND: &str = "test.block";
 /// The job only a `finish` process runs (key `""`).
 pub const PROBE_KIND: &str = "test.probe";
 
-/// The setting each run appends itself to.
-pub const RUNS_SETTING: &str = "test.block.runs";
+/// The setting each run of `kind` appends itself to: one per kind, so runs
+/// of the two kinds, which may overlap, never write the same row.
+#[must_use]
+pub fn runs_setting(kind: &str) -> String {
+    format!("{kind}.runs")
+}
 
 /// The job leases' TTL.
 pub const LEASE_TTL: Duration = Duration::from_secs(10);
@@ -107,19 +111,20 @@ impl JobHandler for TestBlockJob {
     fn run(&self, ctx: JobContext) -> JobFuture {
         let (kind, mode) = (self.kind, self.mode);
         Box::pin(async move {
-            // A read-modify-write, safe here only because the tests run one
-            // test job at a time (a run of `PROBE_KIND` and one of `KIND`
-            // never overlap in them); not a pattern for concurrent jobs.
+            // A read-modify-write, safe only because the setting is this
+            // kind's and its job lease runs one run of the kind at a time;
+            // not a pattern for writes shared across jobs.
             let store = ctx.services().store();
-            let mut runs: Vec<Value> = match store.get_setting(RUNS_SETTING).await? {
+            let setting = runs_setting(kind);
+            let mut runs: Vec<Value> = match store.get_setting(&setting).await? {
                 Some(value) => serde_json::from_str(&value)
-                    .map_err(|e| Error::Internal(format!("{RUNS_SETTING}: {e}")))?,
+                    .map_err(|e| Error::Internal(format!("{setting}: {e}")))?,
                 None => Vec::new(),
             };
             let attempt = ctx.run().attempt;
             runs.push(json!({ "kind": kind, "pid": std::process::id(), "attempt": attempt }));
             store
-                .set_setting(RUNS_SETTING, &Value::Array(runs).to_string())
+                .set_setting(&setting, &Value::Array(runs).to_string())
                 .await?;
             tracing::info!(kind, attempt, ?mode, "test job ran");
             match mode {
@@ -140,6 +145,12 @@ mod tests {
         assert_eq!(Mode::parse("finish"), Some(Mode::Finish));
         assert_eq!(Mode::parse(""), None);
         assert_eq!(Mode::parse("1"), None);
+    }
+
+    #[test]
+    fn each_kind_records_its_runs_in_its_own_setting() {
+        assert_eq!(runs_setting(KIND), "test.block.runs");
+        assert_eq!(runs_setting(PROBE_KIND), "test.probe.runs");
     }
 
     #[test]

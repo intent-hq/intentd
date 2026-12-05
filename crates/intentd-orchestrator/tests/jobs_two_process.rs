@@ -9,15 +9,16 @@
 //! into a release build. A process started with `INTENTD_TEST_BLOCK_JOB`
 //! runs them: `block` runs `test.block`, whose runs block; `finish` runs
 //! `test.block` and `test.probe`, whose runs succeed with their next run an
-//! hour away. Each run appends `{kind, pid, attempt}` to the
-//! `test.block.runs` setting under its job lease. Lease TTL 10 s, period
+//! hour away. Each run appends `{kind, pid, attempt}` to its kind's
+//! `<kind>.runs` setting under its job lease. Lease TTL 10 s, period
 //! 2 s.
 //!
 //! 1. A (`block`) runs `test.block` (it blocks, holding the job lease) and
 //!    its store sweeps (the seeded old rows go).
-//! 2. B, a replica started with `finish`, runs no job: the `test.probe` job
-//!    is seeded due and only B has its handler, yet it never starts while
-//!    B is a replica, and B holds no lease.
+//! 2. B, a replica started with `finish`, runs no job runner: its log has
+//!    no job runner line (a runner there would log at its first pass, even
+//!    to stop), the `test.probe` job, seeded due with a handler only in B,
+//!    never starts, and B holds no lease.
 //! 3. A is killed (SIGKILL; its tenant lease is lapsed by hand, standing in
 //!    for the tenant TTL, but its job lease is left to lapse by its own
 //!    TTL). B claims the tenant: it runs the probe at once (so step 2's
@@ -52,7 +53,14 @@ use serde_json::Value;
 const BLOCK_ENV: &str = "INTENTD_TEST_BLOCK_JOB";
 const KIND: &str = "test.block";
 const PROBE_KIND: &str = "test.probe";
-const RUNS_SETTING: &str = "test.block.runs";
+/// The log target of the job runner and the test jobs: a runner logs under
+/// it on its first pass, whether it runs a job or stops.
+const JOBS_TARGET: &str = "intent_services::jobs";
+
+/// The setting `kind`'s runs append themselves to.
+fn runs_setting(kind: &str) -> String {
+    format!("{kind}.runs")
+}
 
 /// One step's budget.
 fn wait() -> Duration {
@@ -347,7 +355,7 @@ async fn runs(pool: &PgPool, kind: &str) -> Vec<Run> {
     let value: Option<String> =
         sqlx::query_scalar("SELECT value FROM settings WHERE tenant_id = $1 AND key = $2")
             .bind(DEFAULT_TENANT)
-            .bind(RUNS_SETTING)
+            .bind(runs_setting(kind))
             .fetch_optional(pool)
             .await
             .expect("read the runs");
@@ -355,14 +363,16 @@ async fn runs(pool: &PgPool, kind: &str) -> Vec<Run> {
         return Vec::new();
     };
     let list: Vec<Value> = serde_json::from_str(&value).expect("runs are a JSON list");
-    list.iter()
+    let runs: Vec<Run> = list
+        .iter()
         .map(|run| Run {
             kind: run["kind"].as_str().expect("kind").to_owned(),
             pid: u32::try_from(run["pid"].as_u64().expect("pid")).unwrap(),
             attempt: u32::try_from(run["attempt"].as_u64().expect("attempt")).unwrap(),
         })
-        .filter(|run| run.kind == kind)
-        .collect()
+        .collect();
+    assert!(runs.iter().all(|run| run.kind == kind), "{kind}: {runs:?}");
+    runs
 }
 
 fn run(kind: &str, pid: u32, attempt: u32) -> Run {
@@ -521,10 +531,17 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     );
     let _logs = LogOnPanic(vec![a.log.clone(), b.log.clone()]);
     b.logged("serving the tenant as a replica").await;
-    // Two watcher polls after B serves: a runner there would have taken the
-    // probe on its first pass. A replica builds no tenant runtime, so it
+    // Two watcher polls after B serves. A job runner started there would
+    // log under `JOBS_TARGET` on its first pass (its seed is an owner write,
+    // refused on a replica with a "no longer owns the tenant" stop), and
+    // the probe has never started. A replica builds no tenant runtime, so it
     // reaches no owner starter to refuse either.
     assert_eq!(b.refused_starts_after_now().await, 0);
+    let text = b.text();
+    assert!(
+        !text.contains(JOBS_TARGET),
+        "no job runner on the replica:\n{text}"
+    );
     let probe = job_row(&pool, PROBE_KIND).await;
     assert!(
         !probe.2,
@@ -559,6 +576,10 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     // The probe was runnable all along: B runs it once it owns the tenant.
     let probe = until_runs(&pool, PROBE_KIND, 1, wait()).await;
     assert_eq!(probe, vec![run(PROBE_KIND, b.pid(), 1)]);
+    assert!(
+        b.text().contains(JOBS_TARGET),
+        "the owner's runner logs under {JOBS_TARGET}"
+    );
     // B's first passes find `test.block` due but its lease still A's, so B
     // looks again after its runner's `poll_max`: the failover bound is the
     // lease TTL plus `poll_max`.
