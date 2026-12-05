@@ -65,9 +65,14 @@ pub(crate) async fn dispatch(
     match method {
         "ask" => ask(registry, caller, args),
         "list" | "dismiss" => {
-            let caller = caller.ok_or_else(|| {
-                format!("ws.app.question.{method} requires an agent caller identity")
-            })?;
+            // Same live-turn requirement as `ask`: hooks get no registry, and a
+            // hook's dismiss would drop the questions its agent's turn queued.
+            let (Some(_), Some(caller)) = (registry, caller) else {
+                return Err(format!(
+                    "ws.app.question.{method} is only available from a live agent turn \
+                     (no turn-attachment registry or caller agent is wired)"
+                ));
+            };
             let result = if method == "list" {
                 api.agent_question_list(workspace_id.clone(), caller.clone())
                     .await
@@ -378,6 +383,17 @@ mod tests {
         assert!(dispatch(None, Some(&agent()), "ask", &args).is_err());
         assert!(dispatch(Some(&registry), None, "ask", &args).is_err());
         assert!(registry.finish_turn(&agent()).is_empty());
+    }
+
+    #[test]
+    fn list_and_dismiss_require_a_live_turn() {
+        let registry = Arc::new(TurnAttachmentRegistry::new());
+        for method in ["list", "dismiss"] {
+            for (reg, caller) in [(None, Some(agent())), (Some(&registry), None)] {
+                let err = dispatch(reg, caller.as_ref(), method, &json!({})).unwrap_err();
+                assert!(err.contains("live agent turn"), "{method}: {err}");
+            }
+        }
     }
 
     #[test]

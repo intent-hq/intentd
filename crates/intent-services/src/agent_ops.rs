@@ -12733,7 +12733,7 @@ impl Services {
         // omitted for legacy marker-less sessions. Unconditional: the last
         // dismissal wins, matching the single-slot marker semantics.
         let dismissed = self
-            .persist_questions_dismissal(&workspace_id, &agent_id, &message_id)
+            .persist_questions_dismissal(&workspace_id, &agent_id, &message_id, false)
             .await;
         if let Err(e) = dismissed {
             // Release the notice claim so a retried dismissal (after this
@@ -12783,16 +12783,25 @@ impl Services {
     /// Persist the dismissal marker for `message_id` together with its
     /// self-contained `agent:updated` (one store transaction; see
     /// [`Services::agent_dismiss_questions_op`]), under the per-agent
-    /// pending-question mutation lock.
+    /// pending-question mutation lock. With `only_if_pending`, nothing is
+    /// written (`Ok(false)`) unless `message_id` is still the pending marker
+    /// at commit time, so a stale read cannot overwrite a newer set's state.
     async fn persist_questions_dismissal(
         &self,
         workspace_id: &WorkspaceId,
         agent_id: &AgentId,
         message_id: &str,
+        only_if_pending: bool,
     ) -> Result<bool> {
         let lock = self.pending_question_mutation_locks.lock_for(agent_id);
         let _guard = lock.lock().await;
         let dismiss = |session: &AgentSession| {
+            if only_if_pending
+                && session.pending_questions_marker_written()
+                && session.pending_questions_message_id() != Some(message_id)
+            {
+                return None;
+            }
             let mut data = json!({ "dismissedQuestionsMessageId": message_id });
             if session.pending_questions_marker_written() {
                 data["pendingQuestionsMessageId"] =
@@ -12869,8 +12878,15 @@ impl Services {
         let shown = self.try_pending_question_message(&agent_id).await?;
         let mut out = json!({ "ok": true });
         if let Some(msg) = shown {
-            self.persist_questions_dismissal(&workspace_id, &agent_id, &msg.id)
-                .await?;
+            self.park_pending_marker_mutation("model-dismiss", &msg.id)
+                .await;
+            if !self
+                .persist_questions_dismissal(&workspace_id, &agent_id, &msg.id, true)
+                .await?
+            {
+                out["dismissed"] = json!(dismissed);
+                return Ok(out);
+            }
             if let Err(e) = self.store.claim_dismissal_notice(&agent_id, &msg.id).await {
                 tracing::warn!(agent_id = %agent_id, error = %e, "model question dismissal: notice claim failed");
             }
