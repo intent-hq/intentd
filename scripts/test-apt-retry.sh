@@ -157,13 +157,13 @@ expect_out "apt_install: apt-get update still failing after 6 attempts"
 
 scenario "held broken packages (mirrors out of step) explains and retries"
 plan 2 100 "$held_broken"
-run source pkg-config libudev-dev:arm64
+run source pkg-config=1.8.1-2build1 libudev-dev:arm64
 expect_rc 0
-expect_calls "$update;$install pkg-config libudev-dev:arm64;$update;$install pkg-config libudev-dev:arm64;"
+expect_calls "$update;$install pkg-config=1.8.1-2build1 libudev-dev:arm64;$update;$install pkg-config=1.8.1-2build1 libudev-dev:arm64;"
 expect_sleeps "10 "
-[ "$(cat "$SIMS")" = "install -s --no-install-recommends pkg-config libudev-dev:arm64" ] ||
+[ "$(cat "$SIMS")" = "install -s --no-install-recommends pkg-config=1.8.1-2build1 libudev-dev:arm64" ] ||
   fail "$name: simulated $(cat "$SIMS")"
-expect_out "apt_install: apt cannot resolve: pkg-config libudev-dev:arm64"
+expect_out "apt_install: apt cannot resolve: pkg-config=1.8.1-2build1 libudev-dev:arm64"
 expect_out "libudev-dev:arm64 : Depends: libudev1:arm64 (= 255.4-1ubuntu8.19) but 255.4-1ubuntu8.18 is to be installed"
 expect_out "policy libudev1:amd64: Candidate"
 expect_out "policy libudev1:arm64: Candidate"
@@ -178,6 +178,7 @@ expect_rc 100
 expect_calls "$update;$install libudev-dev:arm64;$update;$install libudev-dev:arm64;"
 expect_sleeps "5 "
 expect_out "apt_install: apt-get install still failing after 2 attempts"
+[ "$(wc -l <"$SIMS" | tr -d ' ')" = 1 ] || fail "$name: explained $(wc -l <"$SIMS") times, want once"
 
 scenario "APT_RETRY_DELAYS sets the window"
 plan 1 100 "$mirror_sync"
