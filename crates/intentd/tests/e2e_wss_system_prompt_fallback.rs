@@ -1104,7 +1104,7 @@ async fn assistant_reads_app_guide_sections_over_wss() {
         .flat_map(|m| m["contentBlocks"].as_array().unwrap())
         .filter(|b| b["type"] == "text")
         .map(|b| b["text"].as_str().unwrap())
-        .last()
+        .next_back()
         .expect("guide receipt");
     let receipt: Value = serde_json::from_str(answer).expect("receipt json");
     let text = |key: &str| receipt[key].as_str().unwrap_or_default().to_string();
