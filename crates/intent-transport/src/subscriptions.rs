@@ -20,13 +20,13 @@ use intent_core::events::{
     AGENT_COMPLETED, AGENT_CREATED, AGENT_DELETED, AGENT_FAILED, AGENT_IDLE, AGENT_MESSAGE,
     AGENT_RENAMED, AGENT_RESTORED, AGENT_RETIRED, AGENT_STARTED, AGENT_STATUS_CHANGED,
     AGENT_STREAM_END, AGENT_TOOL_CALL, AGENT_UPDATED, CHAT_STREAM_DELTA, COMMENT_ADDED,
-    COMMENT_DELETED, GIT_ROOT_REGISTERED, GIT_ROOT_UNREGISTERED, GIT_ROOT_UPDATED, NOTE_CREATED,
-    NOTE_DELETED, NOTE_PRESENCE, NOTE_UPDATED, PR_LINKED, PR_MONITOR_CANCELLED, PR_MONITOR_CHANGED,
-    PR_MONITOR_COMPLETED, PR_MONITOR_REGISTERED, PR_UNLINKED, PR_UPDATED, TASK_STATUS_CHANGED,
-    WORKSPACE_ACTIVITY_CHANGED, WORKSPACE_ATTENTION_CHANGED,
-    WORKSPACE_BACKGROUND_TASKS_RUNNING_CHANGED, WORKSPACE_CREATED, WORKSPACE_DELETED,
-    WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_SCRIPTS_RUNNING_CHANGED, WORKSPACE_UPDATED,
-    WORKSPACE_WAITING_CHANGED,
+    COMMENT_DELETED, COMMENT_RESOLVED, GIT_ROOT_REGISTERED, GIT_ROOT_UNREGISTERED,
+    GIT_ROOT_UPDATED, NOTE_CREATED, NOTE_DELETED, NOTE_PRESENCE, NOTE_UPDATED, PR_LINKED,
+    PR_MONITOR_CANCELLED, PR_MONITOR_CHANGED, PR_MONITOR_COMPLETED, PR_MONITOR_REGISTERED,
+    PR_UNLINKED, PR_UPDATED, TASK_STATUS_CHANGED, WORKSPACE_ACTIVITY_CHANGED,
+    WORKSPACE_ATTENTION_CHANGED, WORKSPACE_BACKGROUND_TASKS_RUNNING_CHANGED, WORKSPACE_CREATED,
+    WORKSPACE_DELETED, WORKSPACE_DISPLAY_STATUS_CHANGED, WORKSPACE_SCRIPTS_RUNNING_CHANGED,
+    WORKSPACE_UPDATED, WORKSPACE_WAITING_CHANGED,
 };
 use intent_core::{
     extract_spec_task_ids, note_list_slim_row, now_iso, AgentId, AgentLite, ConversationProjection,
@@ -999,7 +999,7 @@ pub(crate) fn channel_event_types(channel: Channel) -> Vec<String> {
             PR_MONITOR_COMPLETED,
             PR_MONITOR_CANCELLED,
         ],
-        Channel::Comment => &[COMMENT_ADDED, COMMENT_DELETED],
+        Channel::Comment => &[COMMENT_ADDED, COMMENT_DELETED, COMMENT_RESOLVED],
         // The chat channel is the one consumer of the content-bearing
         // `chat:stream:delta` firehose (CS-0); the forwarder additionally
         // filters these to one agent by `sessionId == agentId`.
@@ -2947,14 +2947,16 @@ pub(crate) async fn comment_delta(
     note_id: &NoteId,
     event: &Event,
 ) -> Option<Value> {
-    if !matches!(event.event_type.as_str(), COMMENT_ADDED | COMMENT_DELETED) {
+    if !matches!(
+        event.event_type.as_str(),
+        COMMENT_ADDED | COMMENT_DELETED | COMMENT_RESOLVED
+    ) {
         return None;
     }
     let event_note = event.data.get("noteId").and_then(Value::as_str)?;
     if event_note != note_id.as_str() {
         return None;
     }
-    let comment_id = event.data.get("commentId").and_then(Value::as_str)?;
     let result = api
         .comment_list(
             workspace_id.clone(),
@@ -2977,6 +2979,15 @@ pub(crate) async fn comment_delta(
             None => Some(json!({ "removedIds": [thread_id] })),
         };
     }
+    if event.event_type == COMMENT_RESOLVED {
+        let thread_id = event.data.get("threadId").and_then(Value::as_str)?;
+        let thread = result
+            .threads
+            .into_iter()
+            .find(|t| t.thread_id == thread_id)?;
+        return Some(json!({ "updated": [serde_json::to_value(thread).ok()?] }));
+    }
+    let comment_id = event.data.get("commentId").and_then(Value::as_str)?;
     let thread = result.threads.into_iter().find(|t| {
         t.comments
             .as_ref()

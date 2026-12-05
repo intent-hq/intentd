@@ -7,12 +7,28 @@
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
-/// Current UTC time as an RFC-3339 string.
+fn format_utc_fixed9(dt: OffsetDateTime) -> String {
+    let utc = dt.to_offset(time::UtcOffset::UTC);
+    let year = utc.year();
+    if !(0..=9999).contains(&year) {
+        return utc.format(&Rfc3339).unwrap_or_default();
+    }
+    format!(
+        "{year:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.nanosecond(),
+    )
+}
+
+/// Current UTC time as an RFC-3339 string with fixed 9-digit fractional seconds
+/// so lexicographic string ordering matches chronological order.
 #[must_use]
 pub fn now_iso() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    format_utc_fixed9(OffsetDateTime::now_utc())
 }
 
 /// Current UTC time as whole milliseconds since the Unix epoch. Backs the
@@ -51,16 +67,12 @@ pub fn iso_from_unix_secs(secs: i64) -> String {
 /// `new Date(Date.now() - minutesAgo * 60 * 1000).toISOString()`.
 #[must_use]
 pub fn iso_minutes_ago(minutes: i64) -> String {
-    (OffsetDateTime::now_utc() - Duration::minutes(minutes))
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    format_utc_fixed9(OffsetDateTime::now_utc() - Duration::minutes(minutes))
 }
 
 /// UTC timestamp `ms` milliseconds in the future, as an RFC-3339 string. Backs
 /// the delete grace window's `deleteAt` deadline (`now + undoDelayMs`, §5.1).
 #[must_use]
 pub fn iso_ms_from_now(ms: u64) -> String {
-    (OffsetDateTime::now_utc() + Duration::milliseconds(ms.cast_signed()))
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    format_utc_fixed9(OffsetDateTime::now_utc() + Duration::milliseconds(ms.cast_signed()))
 }
