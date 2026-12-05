@@ -327,10 +327,13 @@ pub fn start_job_runner(
     if !startup_work.allowed() {
         return None;
     }
-    let handlers: Vec<Arc<dyn intent_services::jobs::JobHandler>> = vec![
+    let mut handlers: Vec<Arc<dyn intent_services::jobs::JobHandler>> = vec![
         Arc::new(EventRetentionJob::new(timing)),
         Arc::new(IdempotencyReapJob::new(timing)),
     ];
+    // The two-process job tests' `test.block` kind; none in a production
+    // build (intent-services without `test-hooks`).
+    handlers.extend(intent_services::jobs::test_handlers_from_env());
     services.spawn_job_runner(handlers, timing.limits)
 }
 
