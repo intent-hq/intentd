@@ -64,25 +64,36 @@ pub(crate) async fn dispatch(
 ) -> Result<Value, String> {
     match method {
         "ask" => ask(registry, caller, args),
-        "list" | "dismiss" => {
-            // Same live-turn requirement as `ask`: hooks get no registry, and a
-            // hook's dismiss would drop the questions its agent's turn queued.
-            let (Some(_), Some(caller)) = (registry, caller) else {
-                return Err(format!(
-                    "ws.app.question.{method} is only available from a live agent turn \
-                     (no turn-attachment registry or caller agent is wired)"
-                ));
-            };
-            let result = if method == "list" {
-                api.agent_question_list(workspace_id.clone(), caller.clone())
-                    .await
-            } else {
-                api.agent_question_dismiss(workspace_id.clone(), caller.clone())
-                    .await
-            };
-            result.map_err(|e| e.to_string())
+        "list" => {
+            let caller = live_turn_caller(registry, caller, method)?;
+            api.agent_question_list(workspace_id.clone(), caller.clone())
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "dismiss" => {
+            let caller = live_turn_caller(registry, caller, method)?;
+            api.agent_question_dismiss(workspace_id.clone(), caller.clone())
+                .await
+                .map_err(|e| e.to_string())
         }
         other => Err(format!("host: unknown method `app.question.{other}`")),
+    }
+}
+
+/// The caller of a `list` / `dismiss` frame, under the same live-turn
+/// requirement as `ask`: hooks get no registry, and a hook's dismiss would
+/// drop the questions its agent's turn just queued.
+fn live_turn_caller<'a>(
+    registry: Option<&Arc<TurnAttachmentRegistry>>,
+    caller: Option<&'a AgentId>,
+    method: &str,
+) -> Result<&'a AgentId, String> {
+    match (registry, caller) {
+        (Some(_), Some(caller)) => Ok(caller),
+        _ => Err(format!(
+            "ws.app.question.{method} is only available from a live agent turn \
+             (no turn-attachment registry or caller agent is wired)"
+        )),
     }
 }
 

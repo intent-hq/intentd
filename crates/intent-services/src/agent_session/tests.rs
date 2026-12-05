@@ -13290,7 +13290,7 @@ async fn live_turn_slot_hides_held_text_but_interrupt_keeps_it() {
 /// The model's `ws.app.question.dismiss()` reads set A, then pauses before its
 /// dismissal write. Set B is shown and the user dismisses it in that window.
 /// When the model's call resumes it must not write A over B's dismissal (B's
-/// cards and needs_attention would come back) nor report withdrawing A.
+/// cards and `needs_attention` would come back) nor report withdrawing A.
 #[tokio::test]
 async fn model_dismiss_cannot_overwrite_newer_dismissal() {
     let (_tmp, services, bus, agent_id, workspace_id) = setup().await;

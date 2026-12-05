@@ -151,7 +151,7 @@ Parameters:
 Namespaces (index — full signatures in API below):
   ws.help(namespace?) — index or namespace docs
   ws.workspace.* — info, title, status
-  ws.app.question.* — ask, list and dismiss your questions to the user
+  ws.app.question.* — ask the user questions
   ws.note.* — notes; the spec is note id "spec"
   ws.discussion.* — Labs chats
   ws.comment.* — note comment threads
@@ -189,9 +189,9 @@ API:
   ws.workspace.proposeSibling({ title, initialPrompt, specialist?, baseRef?, repository? }) → { ok, proposalId, proposal, ... }  // Propose separate follow-up work for user approval. Supply a title and self-contained initialPrompt. The repository defaults to the current one and accepts a GitHub repository URL or owner/name. The created workspace records this one as its parent. Foreground top-level agents only.
   ws.workspace.applyProposal(proposalIdOrIdempotencyKey, { userRequested: true, title?, initialPrompt? }) → { ok, proposalId, outcome, workspace, initialAgent?, overrides?, alreadyResolved?, resolveWarning? }  // Apply one of YOUR OWN pending sibling-workspace proposals on the user's explicit chat instruction (`userRequested: true` is a required attestation). Creates exactly the workspace the proposal card would — `workspace` is `{ id, title, branch?, path?, link, markdownLink }` (share `markdownLink` to point the user at it); the stored idempotencyKey is reused, so agent Apply, card Apply and card Retry converge on one workspace — and marks the card applied. `title` / `initialPrompt` optionally override those two proposal fields (the result's `overrides` names them); repository, baseRef and specialist stay locked to the proposal. A proposal emitted in the CURRENT turn is pending only at turn end, so end your turn and wait for the user's instruction first. An already-applied id returns `alreadyResolved: true` without creating again; a dismissed one is refused; address a resolved proposal by proposalId — the idempotencyKey only matches while pending. Foreground top-level agents only.
 
-  ws.app.question.ask({ header, question, options, explanation?, multiSelect? }) → { ok, attachmentId, message }  // Ask the user ONE structured clarifying question. REQUIRED: `header` (short topic label), `question` (the prompt text), and `options` — an array of at least 2 OBJECTS [{ label, description? }] (NOT bare strings); do NOT add an "Other" option, a free-form answer is always offered automatically. Example: ws.app.question.ask({ header: "Auth method", question: "Which auth should the endpoint use?", options: [{ label: "OAuth", description: "OAuth 2.0 flow" }, { label: "API key", description: "Static key in header" }] }). Call once per question (aim for at most ~4 questions per turn); `multiSelect: true` lets the user pick several. Questions are presented when your turn ends; the answers arrive as plain-text Q:/A: pairs in the next user message ("(skipped)" for skipped questions). Ask all your questions, then finish the turn. A plain typed reply does not clear them.
-  ws.app.question.list() → { ok, questions, messageId? }  // Your own pending questions: `state: "queued"` (asked this turn, shown when it ends) or `state: "shown"` (on message `messageId`, waiting for the user). `numQuestionsAsked` in your snapshot counts them.
-  ws.app.question.dismiss() → { ok, dismissed, messageId? }  // Withdraw ALL your pending questions (queued and shown); the cards disappear. Use it when the user answered in plain text or the questions no longer matter. Sends no notice.
+  ws.app.question.ask({ header, question, options, explanation?, multiSelect? }) → { ok, attachmentId, message }  // Ask the user ONE structured clarifying question. REQUIRED: `header` (short topic label), `question` (the prompt text), and `options` — an array of at least 2 OBJECTS [{ label, description? }] (NOT bare strings); do NOT add an "Other" option, a free-form answer is always offered automatically. Example: ws.app.question.ask({ header: "Auth method", question: "Which auth should the endpoint use?", options: [{ label: "OAuth", description: "OAuth 2.0 flow" }, { label: "API key", description: "Static key in header" }] }). Call once per question (aim for at most ~4 questions per turn); `multiSelect: true` lets the user pick several. Questions are presented when your turn ends; the answers arrive as plain-text Q:/A: pairs in the next user message ("(skipped)" for skipped questions). Ask all your questions, then finish the turn.
+  ws.app.question.list() → { ok, questions, messageId? }  // Your pending questions. Each has `state` "queued" (asked this turn) or "shown" (on message `messageId`).
+  ws.app.question.dismiss() → { ok, dismissed, messageId? }  // Withdraw all your pending questions. Their cards disappear; use it after a plain-text answer, which does not clear them.
 
   ws.note.read(id, { startLine?, maxLines? }?) → { id, title, content, rawContent, tags, totalLines, ... }  // Read a note. Use id=`spec` for the workspace spec. `content` is a DISPLAY rendering with line numbers like `   1 | text` — never write it back; `rawContent` is the editable Markdown to use for read-modify-write (the write ops reject numbered content).
     For a large note, page by line: `startLine` (default 1) and `maxLines` (default to end) are 1-based like `editLines`, and only those lines are returned. Each must be a positive safe integer or a numeric string like `'2'`; `null` / `undefined` count as omitted and any other value is an error. The result adds `startLine`, `endLine` (last line returned), `truncated` (lines before or after omitted), `rev` and `updatedAt` (compare across pages to detect edits). `startLine` past the last line is an error. A single very long line is still returned whole.
@@ -457,7 +457,7 @@ Namespaces (index — full signatures in API below):
   ws.workspace.* — info, title, status
   ws.rpc.* — any daemon JSON-RPC (preferred; changes need approval)
   ws.app.* — agents, chats, mcp, proposal, settings, specialists, ui, workspaces
-  ws.app.question.* — ask, list and dismiss your questions to the user
+  ws.app.question.* — ask the user questions
   ws.note.* — notes; the spec is note id "spec"
   ws.comment.* — note comment threads
   ws.task.* — task notes + checkboxes
@@ -516,9 +516,9 @@ API:
   ws.app.mcp.setServerEnabled(serverId, enabled) → { status }  // Assistant workspace only. Enable/connect or disable/stop a saved MCP server app-wide when requested. Respects the global MCP setting; does not change mcp.enableUserServers.
   ws.app.mcp.getServerStatus(serverId) → { status }  // Assistant workspace only. Read the live MCP connection state. For auth_required, open Connections → MCP servers with ws.app.ui.navigate('/settings?tab=connections#mcp-servers') and ask the user to complete the existing sign-in flow. For an enabled server that stays stopped, check mcp.enableUserServers with ws.app.settings.get. Never request OAuth tokens in chat or report a saved definition as connected without checking status.
   ws.app.proposal.show(proposal) → ProposalCard  // Assistant workspace only. Render an app-level proposal card in chat.
-  ws.app.question.ask({ header, question, options, explanation?, multiSelect? }) → { ok, attachmentId, message }  // Ask the user ONE structured clarifying question. REQUIRED: `header` (short topic label), `question` (the prompt text), and `options` — an array of at least 2 OBJECTS [{ label, description? }] (NOT bare strings); do NOT add an "Other" option, a free-form answer is always offered automatically. Example: ws.app.question.ask({ header: "Auth method", question: "Which auth should the endpoint use?", options: [{ label: "OAuth", description: "OAuth 2.0 flow" }, { label: "API key", description: "Static key in header" }] }). Call once per question (aim for at most ~4 questions per turn); `multiSelect: true` lets the user pick several. Questions are presented when your turn ends; the answers arrive as plain-text Q:/A: pairs in the next user message ("(skipped)" for skipped questions). Ask all your questions, then finish the turn. A plain typed reply does not clear them.
-  ws.app.question.list() → { ok, questions, messageId? }  // Your own pending questions: `state: "queued"` (asked this turn, shown when it ends) or `state: "shown"` (on message `messageId`, waiting for the user). `numQuestionsAsked` in your snapshot counts them.
-  ws.app.question.dismiss() → { ok, dismissed, messageId? }  // Withdraw ALL your pending questions (queued and shown); the cards disappear. Use it when the user answered in plain text or the questions no longer matter. Sends no notice.
+  ws.app.question.ask({ header, question, options, explanation?, multiSelect? }) → { ok, attachmentId, message }  // Ask the user ONE structured clarifying question. REQUIRED: `header` (short topic label), `question` (the prompt text), and `options` — an array of at least 2 OBJECTS [{ label, description? }] (NOT bare strings); do NOT add an "Other" option, a free-form answer is always offered automatically. Example: ws.app.question.ask({ header: "Auth method", question: "Which auth should the endpoint use?", options: [{ label: "OAuth", description: "OAuth 2.0 flow" }, { label: "API key", description: "Static key in header" }] }). Call once per question (aim for at most ~4 questions per turn); `multiSelect: true` lets the user pick several. Questions are presented when your turn ends; the answers arrive as plain-text Q:/A: pairs in the next user message ("(skipped)" for skipped questions). Ask all your questions, then finish the turn.
+  ws.app.question.list() → { ok, questions, messageId? }  // Your pending questions. Each has `state` "queued" (asked this turn) or "shown" (on message `messageId`).
+  ws.app.question.dismiss() → { ok, dismissed, messageId? }  // Withdraw all your pending questions. Their cards disappear; use it after a plain-text answer, which does not clear them.
   ws.app.settings.list({ includeValues?, category? }?) → settings[]  // List schema-backed persisted user settings, optionally with current values.
   ws.app.settings.get(path) → setting  // Read a persisted user setting by schema path; sensitive values are redacted.
   ws.app.settings.propose(changes[] | { changes }) → ProposalCard  // Preview settings changes with a diff; never auto-applies. Only settings with proposable: true; values are checked against the definition.
@@ -2654,7 +2654,10 @@ mod tests {
     // Raised from 24_600 for workspace lineage: `ws.crossWorkspace.listAgents`,
     // `readConversation` and `send` (~370 bytes, one short first sentence
     // each) let a child workspace read and message its parent.
-    const CONDENSED_DESCRIPTION_BUDGET: usize = 25_000;
+    // Raised from 25_000 for `ws.app.question.list` and `dismiss` (~176
+    // bytes, first sentences cut to a few words) so an agent can see and
+    // withdraw its own pending questions.
+    const CONDENSED_DESCRIPTION_BUDGET: usize = 25_200;
 
     /// Bytes desktop-control signatures may add on top of the rest.
     const DESKTOP_SIGNATURES_ALLOWANCE: usize = 1_500;
