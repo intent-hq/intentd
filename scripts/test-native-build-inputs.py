@@ -130,7 +130,9 @@ class Classify(unittest.TestCase):
     def test_native_paths_run(self):
         for path in ['crates/whisper/build.rs', 'vendor/ggml/src/ggml.cpp', 'scripts/zigbuild-x86-64-musl.sh',
                      '.github/dist-build-setup.yml', 'dist-workspace.toml', '.cargo/config.toml',
-                     'rust-toolchain.toml', '.github/workflows/release-build-check.yml']:
+                     'rust-toolchain.toml', '.github/workflows/release-build-check.yml',
+                     'vendor/whisper-rs-sys/src/bindings_x86_64_pc_windows_msvc.rs',
+                     'vendor/whisper-rs-sys/whisper.cpp/CMakeLists.txt']:
             with self.subTest(path=path):
                 self.repo.base = self.repo.git('rev-parse', 'HEAD')
                 self.repo.write(path, 'x\n')

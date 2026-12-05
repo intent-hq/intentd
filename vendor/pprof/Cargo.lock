@@ -1677,3 +1677,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 name = "tokio-tungstenite"
 version = "0.30.0"
 source = "git+https://github.com/intent-hq/tokio-tungstenite-fork?branch=deflate#79abf1c8d20309fbd2649d008d05b456bdc748d2"
+
+[[patch.unused]]
+name = "whisper-rs-sys"
+version = "0.15.0"

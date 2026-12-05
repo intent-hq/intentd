@@ -7,6 +7,8 @@ exclude = ["vendor/pprof"]
 # Also cover --manifest-path builds launched outside this directory, where
 # Cargo does not discover .cargo/config.toml (which covers package verification).
 pprof = { path = "vendor/pprof" }
+# MSVC bindings for local Whisper on Windows. See vendor/whisper-rs-sys/ORIGIN.
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
 
 [workspace.package]
 edition = "2021"

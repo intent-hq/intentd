@@ -42,6 +42,9 @@ NATIVE_PATHS = [
     '.github/dist-build-setup.yml',
     'scripts/setup-sccache.py', 'scripts/ensure-cmake.py', 'scripts/download_retry.py', 'scripts/install-dist.sh',
     'scripts/zigbuild-x86-64-musl.sh', 'scripts/build-intent-passkey.sh',
+    # Vendored crates (whisper-rs-sys bundles whisper.cpp's CMake, .inc and
+    # .metal sources and checked-in bindings that the globs above miss).
+    'vendor/**',
 ]
 # The PR check proves itself when its own definition changes.
 CHECK_PATHS = [
@@ -60,6 +63,9 @@ def glob_regex(pattern):
         if pattern.startswith('**/', i):
             out += '(?:.*/)?'
             i += 3
+        elif pattern.startswith('**', i):
+            out += '.*'
+            i += 2
         elif pattern[i] == '*':
             out += '[^/]*'
             i += 1

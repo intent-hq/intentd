@@ -25,6 +25,7 @@ name: Warm release Rust caches
     - scripts/install-dist.sh
     - scripts/zigbuild-x86-64-musl.sh
     - scripts/build-intent-passkey.sh
+    - vendor/**
     - .github/workflows/release-cache.yml
     - .github/workflows/release-sitter.yml
     - scripts/*release*cache*.py
