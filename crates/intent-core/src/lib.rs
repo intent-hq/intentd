@@ -1,3 +1,4 @@
+// PROOF ONLY (do not merge): Rust-only change; the PR release-build check must skip the build legs.
 //! intent-core — domain vocabulary for intentd.
 //!
 //! Leaf crate: it depends on no other workspace crate (§3.2 rule 1). It defines
