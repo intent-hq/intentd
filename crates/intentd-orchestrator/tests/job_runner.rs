@@ -327,7 +327,9 @@ async fn a_graceful_stop_releases_the_job_lease_of_a_run_in_flight() {
     let tenant = format!("job-runner-graceful-{}", run_id());
     let (services, slot) = runner_mid_run(&pool, &tenant).await;
     slot.stop(&services).await;
-    assert!(slot.abort_handle().is_none(), "the runner ended");
+    // The runner is gone (ended or aborted); the lease count below tells
+    // which: an abort would leave the lease live.
+    assert!(slot.abort_handle().is_none(), "the runner was stopped");
     assert_eq!(
         live_job_leases(&pool, &tenant).await,
         0,

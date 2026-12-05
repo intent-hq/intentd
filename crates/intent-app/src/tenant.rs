@@ -913,8 +913,14 @@ mod tests {
         while lock(&loops.job_runner.handle).is_some() {
             tokio::task::yield_now().await;
         }
-        // Returns without waiting for the graceful stop's hour-long budget.
-        loops.stop().await;
+        // Returns without waiting for the graceful stop's hour-long budget:
+        // a regression fails here instead of hanging.
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(5)),
+            loops.stop(),
+        )
+        .await
+        .expect("the fence's stop does not wait for the graceful join");
         graceful
             .await
             .expect("the graceful stop returns once aborted");
