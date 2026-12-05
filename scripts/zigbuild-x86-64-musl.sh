@@ -12,10 +12,10 @@
 # whisper.cpp (intent-voice `local-whisper`) is C++, so whisper-rs-sys failed
 # to find x86_64-linux-musl-g++ and the v0.11.352 Release run failed
 # (intentd Actions run 47331266031). zig supplies the musl C/C++ toolchain and
-# static libc++; cargo-zigbuild's CMake toolchain file also marks whisper.cpp as
-# cross-compiled, which keeps GGML_NATIVE (-march=native) out of the binary.
-# ggml then also leaves AVX/AVX2/FMA/F16C off, so local Whisper on this leg
-# runs baseline x86_64 SIMD: portable, but slower than a host-tuned build.
+# static libc++. GGML_NATIVE (-march=native) stays off, and the explicit
+# GGML_AVX/AVX2/FMA/F16C/BMI2/SSE42 settings in .cargo/config.toml [env] still
+# apply under zigbuild: ggml-cpu builds with -mavx2 -mfma -mf16c (v0.11.354's
+# binary has FMA and F16C instructions; v0.11.351, before Whisper, has none).
 #
 # How: write a `cargo` shim in $RUNNER_TEMP and prepend it through
 # $GITHUB_PATH. The shim turns `cargo build ...` into
