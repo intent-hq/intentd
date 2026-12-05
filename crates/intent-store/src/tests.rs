@@ -7188,9 +7188,15 @@ async fn forced_wal_checkpoint_blames_a_reader_outside_intentd() {
         .unwrap();
     write_wal_frames(&store, 100).await;
 
+    let size_before = store.read_pool().size();
     let mut checkpointer = crate::WalCheckpointer::new(16, 0);
     let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
     assert_eq!(outcome, crate::WalTickOutcome::PinnedOutside);
+    assert_eq!(
+        store.read_pool().size(),
+        size_before,
+        "the drain only takes idle connections, so a partly filled pool is not counted"
+    );
 
     sqlx::query("ROLLBACK").execute(&mut outside).await.unwrap();
     outside.close().await.unwrap();
@@ -7254,19 +7260,38 @@ async fn forced_wal_checkpoint_truncates_after_draining_the_read_pool() {
         .unwrap();
     write_wal_frames(&store, 100).await;
 
-    let max = store.read_pool().options().get_max_connections();
+    // One idle read connection beside the held one: the drain takes it first.
+    sqlx::query("SELECT 1")
+        .execute(store.read_pool())
+        .await
+        .unwrap();
     let read_pool = store.read_pool().clone();
-    let release = tokio::spawn(async move {
-        // The drain has opened every other read connection and waits for this one.
-        while read_pool.size() < max || read_pool.num_idle() > 0 {
+    let idle_then_taken = async move {
+        while read_pool.num_idle() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        while read_pool.num_idle() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let release = tokio::spawn(async move {
+        tokio::time::timeout(
+            intentd_test_support::test_timeout(std::time::Duration::from_secs(30)),
+            idle_then_taken,
+        )
+        .await
+        .expect("the drain never took the idle read connection");
         held.rollback().await.unwrap();
     });
-    let mut checkpointer = crate::WalCheckpointer::new(16, 0);
+    let mut checkpointer = crate::WalCheckpointer::new(16, 0).with_drain_wait(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(60)),
+    );
     let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
+    if outcome != crate::WalTickOutcome::TruncatedAfterDrain {
+        release.abort();
+        panic!("expected TruncatedAfterDrain, got {outcome:?}");
+    }
     release.await.unwrap();
-    assert_eq!(outcome, crate::WalTickOutcome::TruncatedAfterDrain);
     assert_eq!(std::fs::metadata(&wal_path).map_or(0, |m| m.len()), 0);
 }
 
