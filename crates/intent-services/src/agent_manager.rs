@@ -17071,12 +17071,16 @@ async fn run_message_worker(
                 // The worker's busy slot protects the child throughout prep.
                 let prepend_pending = mgr.prepend_pending.lock().unwrap().contains(&agent_id);
                 let recreated = mgr.recreated.lock().unwrap().contains(&agent_id);
+                let guide_index_unsent = !mgr.guide_index_sent.lock().unwrap().contains(&agent_id);
                 let restore_undelivered_context = || {
                     if prepend_pending {
                         mgr.prepend_pending.lock().unwrap().insert(agent_id.clone());
                     }
                     if recreated {
                         mgr.recreated.lock().unwrap().insert(agent_id.clone());
+                    }
+                    if guide_index_unsent {
+                        mgr.guide_index_sent.lock().unwrap().remove(&agent_id);
                     }
                 };
                 let prepared = boxed_await(|| async {

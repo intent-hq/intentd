@@ -393,7 +393,7 @@ async fn dispatch_binding(
     args: &Value,
 ) -> Result<Option<Value>, String> {
     if let Some(rest) = method.strip_prefix("help.") {
-        if rest == "get" {
+        if rest == "get" && workspace_id.is_chief() {
             if let Some(guide) = opt_str(args, "namespace")
                 .as_deref()
                 .and_then(|topic| api.app_guide_help(topic))

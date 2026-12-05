@@ -14,6 +14,9 @@ const SOURCE: &str = include_str!("../resources/assistant-app-guide.md");
 /// whole guide.
 const SEARCH_LIMIT_CHARS: usize = 8_000;
 
+/// The search results' name for the text before the first heading.
+const RULES_TITLE: &str = "Rules for every answer";
+
 struct Section {
     slug: String,
     title: String,
@@ -93,7 +96,8 @@ impl Guide {
         format!(
             "{}. Before you answer how the app works, read the section that covers it with \
              ws.help(\"guide.<section>\"). ws.help(\"guide <words>\") searches the guide, and \
-             ws.help(\"guide\") returns the section list and the rules for every answer.",
+             ws.help(\"guide\") returns the section list and the rules for every answer. Recommend \
+             only supported features ready for users.",
             self.header
         )
     }
@@ -118,20 +122,25 @@ impl Guide {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut out = String::new();
         let mut omitted = 0usize;
-        for section in &self.sections {
+        let rules = std::iter::once((RULES_TITLE, "guide".to_string(), self.preamble.as_str()));
+        let sections = self.sections.iter().map(|section| {
+            (
+                section.title.as_str(),
+                format!("guide.{}", section.slug),
+                section.text.as_str(),
+            )
+        });
+        for (title, topic, text) in rules.chain(sections) {
             let mut heading_written = false;
-            for paragraph in section.text.split("\n\n").skip(1) {
-                let haystack = format!("{} {paragraph}", section.title).to_lowercase();
+            for paragraph in text.split("\n\n").filter(|p| !p.starts_with('#')) {
+                let haystack = format!("{title} {paragraph}").to_lowercase();
                 if !words.iter().all(|word| haystack.contains(word.as_str())) {
                     continue;
                 }
                 let heading = if heading_written {
                     String::new()
                 } else {
-                    format!(
-                        "## {} (ws.help(\"guide.{}\"))\n\n",
-                        section.title, section.slug
-                    )
+                    format!("## {title} (ws.help(\"{topic}\"))\n\n")
                 };
                 if out.len() + heading.len() + paragraph.len() > SEARCH_LIMIT_CHARS {
                     omitted += 1;
@@ -233,10 +242,11 @@ pub(crate) fn turn_context(user_context: Option<&str>, with_index: bool) -> Stri
 /// search). `None` when `topic` is not a guide topic.
 pub(crate) fn help(topic: &str) -> Option<Result<String, String>> {
     let topic = topic.trim();
+    let topic = topic.strip_prefix("ws.").unwrap_or(topic);
     let rest = topic
-        .strip_prefix("ws.")
-        .unwrap_or(topic)
-        .strip_prefix("guide")?;
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("guide"))
+        .map(|_| &topic[5..])?;
     let name = rest.trim_end_matches('*');
     if name.trim_matches('.').trim().is_empty() {
         return Some(Ok(GUIDE.index()));
@@ -353,6 +363,22 @@ mod tests {
         assert!(later.ends_with(
             "User-provided context (JSON-encoded reference data):\n\"Pasted </guide> text\""
         ));
+    }
+
+    #[test]
+    fn review_fixes_search_rules_headings_and_case() {
+        let rules = help("guide experimental Labs-only").unwrap().unwrap();
+        assert!(
+            rules.starts_with("## Rules for every answer (ws.help(\"guide\"))"),
+            "{rules}"
+        );
+        let sub = help("guide search cmd").unwrap().unwrap();
+        assert!(!sub.lines().any(|line| line.starts_with("###")), "{sub}");
+        assert_eq!(
+            help("Guide.Features ready for users").unwrap().unwrap(),
+            help("guide.features-ready-for-users").unwrap().unwrap()
+        );
+        assert!(turn_context(None, false).contains("ready for users"));
     }
 
     #[test]

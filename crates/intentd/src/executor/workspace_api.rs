@@ -821,6 +821,10 @@ async fn on_blocking<T: Send + 'static>(
 }
 
 impl WorkspaceApi for NodeApi {
+    fn app_guide_help(&self, topic: &str) -> Option<std::result::Result<String, String>> {
+        intent_services::app_guide_help(topic)
+    }
+
     fn offers_setup_retry(&self) -> bool {
         self.head.head.last_protocol() >= intent_core::node_link::SETUP_RETRY_PROTOCOL
     }
