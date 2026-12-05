@@ -110,8 +110,33 @@ pub fn request_writes_from_env(raw: Option<&str>) -> Result<bool, String> {
 /// fresh start reopens it. Test deployments only.
 pub const REPLICA_ENV: &str = "INTENTD_ORCHESTRATOR_REPLICA";
 
-/// Hand the tenants off on a stop instead of closing them.
+/// What a stop (Ctrl-C or SIGTERM) does with each tenant it stopped
+/// cleanly: `1`/`true` hands it off (the lease is released with the tenant
+/// still open, so a replica claims it at once), `0`/`false` or unset closes
+/// it (`Closing`, then `Closed`, which stops its replicas). Read once at
+/// start ([`handoff_from_env`]).
 pub const HANDOFF_ENV: &str = "INTENTD_ORCHESTRATOR_HANDOFF";
+
+/// What a stop does with each tenant it stopped cleanly ([`HANDOFF_ENV`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopMode {
+    /// Close the tenant: its replicas stop, and the next start reopens it.
+    Close,
+    /// Release the lease with the tenant still open: a replica claims it.
+    Handoff,
+}
+
+/// The stop mode from [`HANDOFF_ENV`]'s value: unset or blank closes.
+///
+/// # Errors
+/// When a set value is not `1`/`true`/`0`/`false`.
+pub fn handoff_from_env(raw: Option<&str>) -> Result<StopMode, String> {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None | Some("0" | "false") => Ok(StopMode::Close),
+        Some("1" | "true") => Ok(StopMode::Handoff),
+        Some(other) => Err(format!("{HANDOFF_ENV}: {other:?} is not 1/true/0/false")),
+    }
+}
 
 /// Whether [`REPLICA_ENV`]'s value turns replica mode on, given whether
 /// request writes are on ([`request_writes_from_env`]).
@@ -370,6 +395,25 @@ mod tests {
         }
         let bad = replica_from_env(Some("yes"), true).unwrap_err();
         assert!(bad.contains("is not 1/true/0/false"), "{bad}");
+    }
+
+    #[test]
+    fn the_handoff_switch_is_off_by_default_and_strict() {
+        for off in [None, Some(""), Some(" "), Some("0"), Some("false")] {
+            assert_eq!(handoff_from_env(off).unwrap(), StopMode::Close, "{off:?}");
+        }
+        for on in ["1", "true", " 1 "] {
+            assert_eq!(
+                handoff_from_env(Some(on)).unwrap(),
+                StopMode::Handoff,
+                "{on}"
+            );
+        }
+        let bad = handoff_from_env(Some("yes")).unwrap_err();
+        assert!(
+            bad.contains(HANDOFF_ENV) && bad.contains("is not 1/true/0/false"),
+            "{bad}"
+        );
     }
 
     #[test]

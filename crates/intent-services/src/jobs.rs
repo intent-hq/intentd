@@ -45,10 +45,14 @@
 //!   lapses by its TTL instead when the stop cuts short its acquire, its
 //!   release, or a result write in the pass.
 //! - An abort (`JoinHandle::abort`): the runs are aborted with it, and
-//!   their leases lapse. A tenant runtime's stop (`intent_app::tenant`,
-//!   its loops' stop on a graceful stop and on the fence) aborts the
-//!   runner this way, so a run in flight then holds its job lease, and one
-//!   of the tenant's [`JobLimits::tenant_cap`] places, until its TTL.
+//!   their leases lapse. A graceful stop of a tenant runtime
+//!   (`intent_app::tenant::TenantRuntime::stop_job_runner`) closes the
+//!   settings task group first and waits for the runner to end on its own,
+//!   aborting it only past [`JobLimits::stop_grace`] plus a margin, so the
+//!   next owner takes its jobs at once. The fence's stop aborts the runner
+//!   (the fence refuses the releases anyway), so a run in flight then
+//!   holds its job lease, and one of the tenant's [`JobLimits::tenant_cap`]
+//!   places, until its TTL.
 //! - A tenant that is not open (`TenantClosed`): the runner takes no job,
 //!   logs that at INFO once, and polls every [`JobLimits::poll_max`] until
 //!   the tenant opens again.

@@ -184,12 +184,7 @@ fn sigterm(child: &GuardedChild) {
 /// Wait until `tenant`'s lease is held by `holder`; whether that happened
 /// while `deadline` (the stopped owner's last lease expiry) was still ahead
 /// by the database clock.
-async fn held_by_before(
-    pool: &PgPool,
-    tenant: &str,
-    holder: &str,
-    deadline: &str,
-) -> bool {
+async fn held_by_before(pool: &PgPool, tenant: &str, holder: &str, deadline: &str) -> bool {
     tokio::time::timeout(wait(), async {
         loop {
             if tenant_holder(pool, tenant).await.as_deref() == Some(holder) {
@@ -233,7 +228,11 @@ async fn a_handoff_stop_hands_the_tenant_to_a_replica() {
 
     let last_expiry = tenant_lease_expiry(&pool, &tenant).await;
     sigterm(&owner);
-    assert_eq!(exit_code(&mut owner).await, Some(0), "the owner stops cleanly");
+    assert_eq!(
+        exit_code(&mut owner).await,
+        Some(0),
+        "the owner stops cleanly"
+    );
     let a_text = std::fs::read_to_string(&a_log).unwrap();
     assert!(
         a_text.contains("handed the tenant off"),
@@ -247,7 +246,11 @@ async fn a_handoff_stop_hands_the_tenant_to_a_replica() {
         held_by_before(&pool, &tenant, &b, &last_expiry).await,
         "the replica claimed a released lease, not a lapsed one"
     );
-    let b_text = logged(&b_log, "the replica claimed the tenant: serving it as its owner").await;
+    let b_text = logged(
+        &b_log,
+        "the replica claimed the tenant: serving it as its owner",
+    )
+    .await;
     assert!(
         !b_text.contains("the tenant is closed: this replica stops serving it"),
         "{b_text}"
@@ -296,7 +299,11 @@ async fn a_close_stop_still_stops_the_replicas() {
     assert_eq!(exit_code(&mut owner).await, Some(0));
     assert_eq!(exit_code(&mut replica).await, Some(1), "the replica stops");
     assert_eq!(tenant_state(&pool, &tenant).await, "closed");
-    assert_eq!(leases_held_by(&pool, &tenant, &b).await, 0, "B claimed nothing");
+    assert_eq!(
+        leases_held_by(&pool, &tenant, &b).await,
+        0,
+        "B claimed nothing"
+    );
     let b_text = std::fs::read_to_string(&b_log).unwrap();
     assert!(
         b_text.contains("the tenant is closed: this replica stops serving it"),

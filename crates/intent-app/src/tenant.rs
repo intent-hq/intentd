@@ -474,6 +474,13 @@ pub struct TenantRuntime {
 #[derive(Clone, Default)]
 struct Loops {
     running: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// The job runner ([`start_job_runner`]), kept apart from the other
+    /// loops so a graceful stop can let it end on its own
+    /// ([`Self::stop_job_runner`]) before anything aborts it.
+    job_runner: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// How long [`Self::stop_job_runner`] waits for the runner: its runs'
+    /// stop grace, plus a margin for its own release.
+    job_runner_budget: Duration,
     /// Held while a stop joins the loops: a stop that overlaps it waits
     /// for the same joins.
     joining: Arc<tokio::sync::Mutex<()>>,
@@ -482,13 +489,42 @@ struct Loops {
 impl Loops {
     async fn stop(&self) {
         let _joining = self.joining.lock().await;
+        let job_runner = lock(&self.job_runner).take();
         let loops = std::mem::take(&mut *lock(&self.running));
-        for handle in loops {
+        for handle in job_runner.into_iter().chain(loops) {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    /// Wait for the job runner to end on its own, within
+    /// [`Self::job_runner_budget`]; past it, abort it. The caller closes
+    /// the settings task group first: the runner then takes no more jobs,
+    /// tells its runs to stop and waits for them to release their job
+    /// leases, so the next owner takes those jobs at once instead of after
+    /// their lease TTL. An abort leaves them to lapse.
+    async fn stop_job_runner(&self) {
+        let _joining = self.joining.lock().await;
+        let Some(mut handle) = lock(&self.job_runner).take() else {
+            return;
+        };
+        if tokio::time::timeout(self.job_runner_budget, &mut handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                budget_ms = self.job_runner_budget.as_millis(),
+                "the job runner did not stop in time; aborting it (its job leases lapse)"
+            );
             handle.abort();
             let _ = handle.await;
         }
     }
 }
+
+/// The margin [`Loops::stop_job_runner`] adds to the runs' stop grace, for
+/// the runner's own lease release.
+const JOB_RUNNER_STOP_MARGIN: Duration = Duration::from_secs(1);
 
 /// The tenant's startup recovery (the completion reconcile, then the
 /// interrupted-agent resume): run one after the other, stopped between
@@ -631,22 +667,27 @@ impl TenantRuntime {
         });
         restore_registries(services, startup_work, orchestration).await;
         let mut background = start_background(services, data_dir, startup_work, orchestration);
-        background
-            .loops
-            .extend(start_job_runner(services, startup_work, sweeps));
+        let job_runner = start_job_runner(services, startup_work, sweeps);
         let loops = background
             .loops
             .iter()
+            .chain(job_runner.as_ref())
             .map(JoinHandle::abort_handle)
             .collect();
         // The loops stay with the runtime, so a graceful stop can end them
         // before it drains the store writers (`Self::stop_loops`).
         let running = Loops {
             running: Arc::new(Mutex::new(std::mem::take(&mut background.loops))),
+            job_runner: Arc::new(Mutex::new(job_runner)),
+            job_runner_budget: sweeps
+                .limits
+                .stop_grace
+                .saturating_add(JOB_RUNNER_STOP_MARGIN),
             joining: Arc::default(),
         };
         let mut tasks: Vec<AbortHandle> = lock(&running.running)
             .iter()
+            .chain(lock(&running.job_runner).as_ref())
             .map(JoinHandle::abort_handle)
             .collect();
         for task in background.into_tasks() {
@@ -685,6 +726,25 @@ impl TenantRuntime {
     pub fn stop_loops(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let running = self.running.clone();
         async move { running.stop().await }
+    }
+
+    /// Stop the job runner cooperatively, as a graceful stop does before
+    /// [`Self::stop_loops`]: close `services`' settings task group (the
+    /// drain), then wait for the runner to end, its runs having released
+    /// their job leases, so the next owner (a replica that claims the
+    /// tenant, or the next start) takes those jobs at once. Past its budget
+    /// (the runs' stop grace plus a margin) the runner is aborted and its
+    /// leases lapse after their TTL. A no-op once it stopped.
+    pub fn stop_job_runner(
+        &self,
+        services: &Services,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let services = services.clone();
+        let running = self.running.clone();
+        async move {
+            services.begin_settings_shutdown();
+            running.stop_job_runner().await;
+        }
     }
 
     /// Reconcile the completion bookkeeping restored at start
@@ -761,6 +821,63 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    fn loops_with_job_runner(runner: JoinHandle<()>, budget: Duration) -> Loops {
+        Loops {
+            job_runner: Arc::new(Mutex::new(Some(runner))),
+            job_runner_budget: budget,
+            ..Loops::default()
+        }
+    }
+
+    /// A graceful stop lets the job runner finish its own stop (its runs
+    /// releasing their job leases) instead of aborting it part-way, as the
+    /// loops' stop does.
+    #[tokio::test]
+    async fn the_job_runner_stops_on_its_own_before_any_abort() {
+        let released = Arc::new(AtomicBool::new(false));
+        let release = released.clone();
+        let runner = tokio::spawn(async move {
+            // The runner's shutdown: a few awaits (its runs' lease
+            // releases) after the drain began.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            release.store(true, Ordering::SeqCst);
+        });
+        let loops = loops_with_job_runner(runner, Duration::from_secs(3600));
+        loops.stop_job_runner().await;
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the runner ended on its own"
+        );
+        // The loops' stop finds no runner left to abort.
+        assert!(lock(&loops.job_runner).is_none());
+        loops.stop().await;
+    }
+
+    /// Past its budget the runner is aborted (its job leases lapse), so a
+    /// stuck runner cannot hold up the drain.
+    #[tokio::test]
+    async fn a_job_runner_past_its_budget_is_aborted() {
+        let runner = tokio::spawn(std::future::pending::<()>());
+        let probe = runner.abort_handle();
+        let loops = loops_with_job_runner(runner, Duration::from_millis(10));
+        loops.stop_job_runner().await;
+        assert!(probe.is_finished(), "the runner was aborted");
+    }
+
+    /// The fence's path (the loops' stop) still aborts the runner.
+    #[tokio::test]
+    async fn the_loops_stop_aborts_the_job_runner() {
+        let runner = tokio::spawn(std::future::pending::<()>());
+        let probe = runner.abort_handle();
+        let loops = loops_with_job_runner(runner, Duration::from_secs(3600));
+        loops.stop().await;
+        assert!(probe.is_finished());
+        // A later cooperative stop is a no-op.
+        loops.stop_job_runner().await;
+    }
 
     /// The fence's drain tells the reconcile to stop and waits until it
     /// has: an operation it already admitted finishes first.
