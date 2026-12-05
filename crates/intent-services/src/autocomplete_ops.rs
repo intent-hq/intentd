@@ -296,7 +296,56 @@ fn strip_echo<'a>(text: &str, reply: &'a str) -> &'a str {
             return rest.trim_start();
         }
     }
+    strip_trailing_echo(text, reply)
+}
+
+/// Drop the longest run of whole words at the start of `reply` that repeats
+/// the last words of `text`, compared case-insensitively (draft `nudges on
+/// the watch`, reply `on the watch` → `""`). What follows keeps its leading
+/// whitespace so [`fix_leading_space`] can space it.
+fn strip_trailing_echo<'a>(text: &str, reply: &'a str) -> &'a str {
+    let draft: Vec<&str> = text.split_whitespace().collect();
+    let words = word_spans(reply, draft.len());
+    for count in (1..=words.len()).rev() {
+        let tail = &draft[draft.len() - count..];
+        let repeats = tail
+            .iter()
+            .zip(&words[..count])
+            .all(|(d, &(start, end))| eq_ci(d, &reply[start..end]));
+        if repeats {
+            return &reply[words[count - 1].1..];
+        }
+    }
     reply
+}
+
+/// Byte spans of the first `max` whitespace-separated words of `s`.
+fn word_spans(s: &str, max: usize) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, c) in s.char_indices() {
+        if spans.len() == max {
+            break;
+        }
+        match (c.is_whitespace(), start) {
+            (true, Some(begin)) => {
+                spans.push((begin, i));
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
+        }
+    }
+    if let (Some(begin), true) = (start, spans.len() < max) {
+        spans.push((begin, s.len()));
+    }
+    spans
+}
+
+fn eq_ci(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// `reply` without its leading `prefix`, compared char by char in lower

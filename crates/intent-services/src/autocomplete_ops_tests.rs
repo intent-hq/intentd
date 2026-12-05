@@ -254,6 +254,37 @@ fn clean_reply_cases() {
         ("empty reply", "Fix ", "", ""),
         ("whitespace reply", "Fix ", "   ", ""),
         ("echo only", "Fix the", "Fix the", ""),
+        (
+            "trailing words echoed",
+            "gentle (haptic) nudges on the watch",
+            "on the watch",
+            "",
+        ),
+        (
+            "trailing words echoed then continued",
+            "nudges on the watch",
+            " on the watch and phone",
+            " and phone",
+        ),
+        (
+            "trailing echo case-insensitive after draft space",
+            "Fix THE ",
+            "the build",
+            "build",
+        ),
+        ("single trailing word echoed", "Fix the", " the build", " build"),
+        (
+            "partial word overlap kept",
+            "Open the",
+            " theme settings",
+            " theme settings",
+        ),
+        (
+            "non-trailing words kept",
+            "nudges on the watch",
+            " and the phone",
+            " and the phone",
+        ),
         ("blank first line", "Fix ", "\nsecond line", ""),
     ];
     for (name, text, reply, expected) in cases {
