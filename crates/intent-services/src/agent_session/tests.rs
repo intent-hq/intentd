@@ -13286,3 +13286,63 @@ async fn live_turn_slot_hides_held_text_but_interrupt_keeps_it() {
     assert_eq!(last["type"], "text");
     assert_eq!(last["text"], "::browser-comp");
 }
+
+/// The model's `ws.app.question.dismiss()` reads set A, then pauses before its
+/// dismissal write. Set B is shown and the user dismisses it in that window.
+/// When the model's call resumes it must not write A over B's dismissal (B's
+/// cards and `needs_attention` would come back) nor report withdrawing A.
+#[tokio::test]
+async fn model_dismiss_cannot_overwrite_newer_dismissal() {
+    let (_tmp, services, bus, agent_id, workspace_id) = setup().await;
+    services
+        .agent_append_message_op(
+            agent_id.clone(),
+            "assistant".to_string(),
+            question_blocks(),
+            None,
+        )
+        .await
+        .expect("append question A");
+    let park = Arc::new(crate::PendingMarkerMutationPark::new("model-dismiss"));
+    let services = services.with_pending_marker_mutation_park(Arc::clone(&park));
+    let dismissing = {
+        let services = services.clone();
+        let (agent_id, workspace_id) = (agent_id.clone(), workspace_id.clone());
+        tokio::spawn(async move {
+            services
+                .agent_question_dismiss_op(workspace_id, agent_id)
+                .await
+        })
+    };
+    park.point.wait_reached().await;
+
+    let newer = services
+        .agent_append_message_op(
+            agent_id.clone(),
+            "assistant".to_string(),
+            question_blocks(),
+            None,
+        )
+        .await
+        .expect("append question B");
+    let newer_id = newer["message"]["id"].as_str().unwrap().to_string();
+    services
+        .agent_dismiss_questions_op(workspace_id.clone(), agent_id.clone(), newer_id.clone())
+        .await
+        .expect("user dismisses B");
+    park.point.release();
+    let result = dismissing.await.unwrap().expect("model dismiss succeeds");
+
+    assert_eq!(result["dismissed"], 0, "{result}");
+    assert!(result.get("messageId").is_none(), "{result}");
+    let session = bus
+        .store()
+        .get_agent_session_with_transcript(&agent_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.dismissed_questions_message_id(),
+        Some(newer_id.as_str()),
+        "B's dismissal survives the stale model dismiss"
+    );
+}

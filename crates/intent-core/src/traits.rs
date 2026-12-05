@@ -3709,6 +3709,38 @@ pub trait WorkspaceApi: Send + Sync {
         })
     }
 
+    /// `ws.app.question.list` (MCP-only, PROTOCOL §5.5): the calling agent's
+    /// own pending structured questions — those queued earlier in the current
+    /// turn and those shown on the pending question message.
+    fn agent_question_list(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_question_list not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `ws.app.question.dismiss` (MCP-only, PROTOCOL §5.5): withdraw ALL of the
+    /// calling agent's pending structured questions, without the user-facing
+    /// questions-dismissed notice.
+    fn agent_question_dismiss(
+        &self,
+        workspace_id: WorkspaceId,
+        agent_id: AgentId,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (workspace_id, agent_id);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::agent_question_dismiss not implemented".to_string(),
+            ))
+        })
+    }
+
     /// `agent.listInterrupted`: list pending interrupted agents (INT-41,
     /// agent-resumption phase 1). Returns joined data: agent ID, workspace info,
     /// agent name, prev status, interrupted timestamp. Sessions deleted since

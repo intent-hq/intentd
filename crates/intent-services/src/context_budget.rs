@@ -86,22 +86,24 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
 /// Intent apps), and the `setStatusMessage` `{ done? }` option and
 /// `workDone` result (+22 chars), and the workspace-lineage map entries and
 /// `details()` fields (+54 chars; children read and message their parent),
-/// and 3.20's "Link other agents" section in `common.md` (+373 chars).
+/// and 3.20's "Link other agents" section in `common.md` (+373 chars),
+/// and the `ws.app.question.{ask, list, dismiss}` map entry (+7 chars; agents
+/// list and withdraw their own pending questions).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_402, 26_491),
-    ("claude-code", 28_681, 26_770),
-    ("codex", 28_402, 26_491),
-    ("cortex", 28_402, 26_491),
-    ("opencode", 28_402, 26_491),
-    ("unsloth", 28_402, 26_491),
-    ("pi", 28_402, 26_491),
-    ("droid", 28_681, 26_770),
-    ("grok", 28_681, 26_770),
-    ("antigravity", 28_402, 26_491),
-    ("cursor", 28_630, 26_719),
-    ("dsh", 28_402, 26_491),
-    ("mock", 28_402, 26_491),
+    ("auggie", 28_409, 26_491),
+    ("claude-code", 28_688, 26_770),
+    ("codex", 28_409, 26_491),
+    ("cortex", 28_409, 26_491),
+    ("opencode", 28_409, 26_491),
+    ("unsloth", 28_409, 26_491),
+    ("pi", 28_409, 26_491),
+    ("droid", 28_688, 26_770),
+    ("grok", 28_688, 26_770),
+    ("antigravity", 28_409, 26_491),
+    ("cursor", 28_637, 26_719),
+    ("dsh", 28_409, 26_491),
+    ("mock", 28_409, 26_491),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the
