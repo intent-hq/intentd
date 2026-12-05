@@ -15,7 +15,8 @@
 # - an `install` that apt cannot resolve ("held broken packages"): during a
 #   publish the amd64 archive and the arm64 ports mirror can carry different
 #   versions of a Multi-Arch: same library, which apt refuses to mix
-#   (intentd#4094's merge_group runs on 2026-12-05). The first such failure
+#   (intentd#4094's merge_group runs on 2026-12-05; apt-foreign-arch.sh now
+#   keeps that gap to Canonical's own publish lag). The first such failure
 #   prints apt's unmet dependencies and `apt-cache policy` for every package
 #   they name, so the log says which versions disagree.
 # Any other failure (no passwordless sudo, an unknown package) fails at once

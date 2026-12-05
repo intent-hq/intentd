@@ -41,7 +41,7 @@ NATIVE_PATHS = [
     '**/build.rs', '**/*.c', '**/*.cc', '**/*.cpp', '**/*.h',
     '.github/dist-build-setup.yml',
     'scripts/setup-sccache.py', 'scripts/ensure-cmake.py', 'scripts/download_retry.py', 'scripts/install-dist.sh',
-    'scripts/zigbuild-x86-64-musl.sh', 'scripts/build-intent-passkey.sh',
+    'scripts/zigbuild-x86-64-musl.sh', 'scripts/build-intent-passkey.sh', 'scripts/apt-foreign-arch.sh',
     # Vendored crates (whisper-rs-sys bundles whisper.cpp's CMake, .inc and
     # .metal sources and checked-in bindings that the globs above miss).
     'vendor/**',

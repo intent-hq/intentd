@@ -10,7 +10,8 @@
 # present on every desktop Linux that runs the Intent AppImage, so the sidecar
 # links them dynamically against glibc. The
 # x86_64 runner builds aarch64 with Debian multiarch (gcc cross + arm64 -dev
-# packages from ports.ubuntu.com).
+# packages from ports.ubuntu.com; apt-foreign-arch.sh says why amd64 then also
+# comes from archive.ubuntu.com).
 #
 # Usage: scripts/build-intent-passkey.sh <dist target triple>
 # Needs passwordless sudo for apt-get unless the -dev packages are installed.
@@ -36,29 +37,9 @@ host_arch=$(uname -m)
 # shellcheck source=scripts/apt-retry.sh
 . "$root/scripts/apt-retry.sh"
 
-# Restricts the existing Ubuntu sources to the host architecture and adds the
-# mirror that carries $deb_arch, so `apt-get install pkg:$deb_arch` resolves.
-enable_foreign_arch() {
-  local host_deb codename mirror suites
-  host_deb=$(dpkg --print-architecture)
-  codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
-  sudo -n dpkg --add-architecture "$deb_arch"
-  if [ -f /etc/apt/sources.list.d/ubuntu.sources ] &&
-    ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
-    sudo -n sed -i "/^Types:/a Architectures: $host_deb" /etc/apt/sources.list.d/ubuntu.sources
-  fi
-  if [ -f /etc/apt/sources.list ]; then
-    sudo -n sed -i -E "s/^deb (http|https|mirror)/deb [arch=$host_deb] \1/" /etc/apt/sources.list
-  fi
-  case "$deb_arch" in
-    amd64 | i386) mirror=http://archive.ubuntu.com/ubuntu ;;
-    *) mirror=http://ports.ubuntu.com/ubuntu-ports ;;
-  esac
-  suites="$codename $codename-updates $codename-security"
-  printf 'Types: deb\nURIs: %s\nSuites: %s\nComponents: main universe\nArchitectures: %s\n' \
-    "$mirror" "$suites" "$deb_arch" |
-    sudo -n tee "/etc/apt/sources.list.d/intent-passkey-$deb_arch.sources" >/dev/null
-}
+# enable_foreign_arch: the cross leg's arm64 (or amd64) apt sources.
+# shellcheck source=scripts/apt-foreign-arch.sh
+. "$root/scripts/apt-foreign-arch.sh"
 
 # libpam0g-dev ships no pkg-config file, so look for its linker symlink.
 has_pam() { [ -e "/usr/lib/$arch-linux-gnu/libpam.so" ]; }
@@ -70,7 +51,7 @@ if [ "$host_arch" = "$arch" ]; then
 else
   if ! PKG_CONFIG_LIBDIR="/usr/lib/$arch-linux-gnu/pkgconfig" pkg-config --exists dbus-1 libudev ||
     ! has_pam || ! command -v "$arch-linux-gnu-gcc" >/dev/null; then
-    enable_foreign_arch
+    enable_foreign_arch "$deb_arch"
     apt_install pkg-config "gcc-${arch//_/-}-linux-gnu" "libc6-dev-$deb_arch-cross" \
       "libdbus-1-dev:$deb_arch" "libudev-dev:$deb_arch" "libpam0g-dev:$deb_arch"
   fi
