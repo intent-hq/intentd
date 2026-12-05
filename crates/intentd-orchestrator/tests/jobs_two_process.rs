@@ -29,6 +29,11 @@
 //!    still live and look again after its runner's `poll_max` (30 s), so
 //!    this step takes about that long.
 //!
+//! A second test hands the tenant off instead
+//! (`INTENTD_ORCHESTRATOR_HANDOFF`): A stops gracefully mid-run, its run is
+//! cancelled and releases its job lease (no lease row left to lapse), and B,
+//! which claims the tenant, runs the job again as its second attempt.
+//!
 //! Needs `--features postgres` and `INTENT_STORE_TEST_PG_URL` (the
 //! `store-postgres` CI job sets both); skipped without the URL unless
 //! `INTENT_STORE_REQUIRE_PG=1`. The test database is dropped on success;
@@ -43,7 +48,9 @@ use intent_services::jobs::JobLimits;
 use intent_store::postgres::{self, PgPool, PostgresOptions, TenantId, WriterLimits};
 use intent_store::{JobSeed, OrchestratorOnly, Store};
 use intentd_orchestrator::serve::REPLICA_TOTALS_TARGET;
-use intentd_orchestrator::{CLAIM_WAIT_ENV, DEFAULT_TENANT, REPLICA_ENV, REQUEST_WRITES_ENV};
+use intentd_orchestrator::{
+    CLAIM_WAIT_ENV, DEFAULT_TENANT, HANDOFF_ENV, REPLICA_ENV, REQUEST_WRITES_ENV,
+};
 use intentd_test_support::GuardedChild;
 use serde_json::Value;
 
@@ -177,6 +184,7 @@ impl Orch {
             .env("INTENTD_SECRETS_KEY_ID", "test")
             .env_remove(REPLICA_ENV)
             .env_remove(BLOCK_ENV)
+            .env_remove(HANDOFF_ENV)
             // A replica needs it; an owner is unchanged by it.
             .env(REQUEST_WRITES_ENV, "1")
             .stdin(Stdio::null())
@@ -628,6 +636,97 @@ async fn a_killed_owners_job_runs_again_on_the_next_owner_after_its_lease_lapses
     // (the handler's next delay), by the database clock.
     assert!(finished.4, "B's run set its next run an hour away");
     assert_eq!(runs(&pool, KIND).await.len(), 2, "the job ran once on B");
+
+    b.signal("-TERM");
+    assert_eq!(b.exit_code().await, Some(0));
+    step(started, &mut last, "B stops");
+
+    pool.close().await;
+    let server = postgres::connect(&base, 1)
+        .await
+        .expect("connect to server");
+    drop_database(&server, &database).await;
+    server.close().await;
+}
+
+/// A hand-off stop of the owner mid-run (`INTENTD_ORCHESTRATOR_HANDOFF`):
+/// its drain closes the settings task group and waits for the job runner
+/// and its runs before anything is aborted, so the blocked run is cancelled
+/// and releases its job lease, which is free as soon as A exits (an aborted
+/// run would hold it until its TTL). B, a replica, claims the tenant and
+/// runs the job again as its second attempt under a higher token; the
+/// tenant stays open throughout. The difference between the runner's
+/// graceful stop and its abort is pinned by
+/// `job_runner::a_graceful_stop_releases_the_job_lease_of_a_run_in_flight`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_off_owners_job_lease_is_free_for_the_next_owner() {
+    let Some(base) = url() else { return };
+    let started = Instant::now();
+    let mut last = started;
+    let (database, url) = fresh_database(&base).await;
+    let pool = postgres::connect(&url, 4).await.expect("connect");
+    postgres::migrate(&pool).await.expect("migrate");
+    let dir = tempfile::tempdir().unwrap();
+    intentd_test_support::record_test_tempdir(dir.path());
+
+    let mut a = Orch::start(
+        &url,
+        dir.path(),
+        "orch-a",
+        &[(BLOCK_ENV, "block"), (HANDOFF_ENV, "1")],
+    );
+    a.logged("serving the tenant").await;
+    let first = until_runs(&pool, KIND, 1, wait()).await;
+    assert_eq!(first, vec![run(KIND, a.pid(), 1)]);
+    let (a_token, attempt, _, finished, _) = job_row(&pool, KIND).await;
+    let a_token = a_token.expect("A's run recorded its lease token");
+    assert_eq!((attempt, finished), (1, false), "A's run is in flight");
+    assert!(job_lease(&pool).await.0.is_some(), "A holds the job lease");
+    step(started, &mut last, "A runs the job");
+
+    let mut b = Orch::start(
+        &url,
+        dir.path(),
+        "orch-b",
+        &[
+            (BLOCK_ENV, "block"),
+            (REPLICA_ENV, "1"),
+            (CLAIM_WAIT_ENV, "0"),
+        ],
+    );
+    b.logged("serving the tenant as a replica").await;
+    step(started, &mut last, "B serves as a replica");
+
+    a.signal("-TERM");
+    assert_eq!(a.exit_code().await, Some(0), "A stops cleanly");
+    let a_text = a.text();
+    assert!(a_text.contains("handed the tenant off"), "{a_text}");
+    let (holder, token, _) = job_lease(&pool).await;
+    assert_eq!(
+        (holder, token),
+        (None, a_token),
+        "A's cancelled run released its job lease"
+    );
+    step(started, &mut last, "A hands off");
+
+    b.logged("the replica claimed the tenant: serving it as its owner")
+        .await;
+    let both = until_runs(&pool, KIND, 2, wait()).await;
+    assert_eq!(
+        both,
+        vec![run(KIND, a.pid(), 1), run(KIND, b.pid(), 2)],
+        "B runs the job again as its second attempt"
+    );
+    let (b_token, attempt, _, _, _) = job_row(&pool, KIND).await;
+    assert!(b_token.expect("B's token") > a_token);
+    assert_eq!(attempt, 2);
+    let state: String = sqlx::query_scalar("SELECT state FROM tenant_writer WHERE tenant_id = $1")
+        .bind(DEFAULT_TENANT)
+        .fetch_one(&pool)
+        .await
+        .expect("read the tenant state");
+    assert_eq!(state, "open");
+    step(started, &mut last, "B runs the job");
 
     b.signal("-TERM");
     assert_eq!(b.exit_code().await, Some(0));
