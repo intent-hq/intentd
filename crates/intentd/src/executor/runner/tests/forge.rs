@@ -279,7 +279,7 @@ async fn an_unusable_forge_member_fails_the_launch() {
     for (id, is_sub_agent, forge) in cases {
         let mut command = launch(id);
         command.is_sub_agent = is_sub_agent;
-        command.forge = Some(Box::new(forge));
+        command.forge = Some(forge);
         h.runner.launch(command).await;
         let all = wait_for(&h.runner, "exit", exited(id)).await;
         let error = exit_error(find(&all, exited(id))).unwrap();

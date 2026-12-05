@@ -1682,9 +1682,6 @@ impl Runner {
             warm,
             labels,
         } = command;
-        let git_identity = git_identity.map(|identity| *identity);
-        let forge = forge.map(|forge| *forge);
-        let forge_fetch = forge_fetch.map(|fetch| *fetch);
         let prepared = checkout.is_some();
         let both = prepared && checkout_of.is_some();
         let setup = checkout
@@ -1722,7 +1719,7 @@ impl Runner {
         }
         // An agent sharing the workspace's home checkout (nodeProtocol 19)
         // has no checkout owner agent: it works in the home's.
-        let (checkout_of, home) = match checkout_of.map(|of| *of) {
+        let (checkout_of, home) = match checkout_of {
             None => (None, None),
             Some(CheckoutOf::Agent(owner)) => (Some(owner), None),
             Some(CheckoutOf::Home(home)) if home.workspace_id == workspace_id => (None, Some(home)),
@@ -1820,15 +1817,15 @@ impl Runner {
             workspace_id: workspace_id.clone(),
             provider: provider.clone(),
             model: model.clone(),
-            reasoning_effort: reasoning_effort.map(String::from),
-            labels: *labels,
+            reasoning_effort,
+            labels,
             root_pid: Mutex::new(None),
             base_commit,
             repo_key,
             submodules,
             prepared,
             setup,
-            warm: warm.map(|warm| *warm),
+            warm,
             setup_output: Mutex::new(None),
             setup_view: Arc::default(),
             gates: workspace_api::Gates {
@@ -1838,7 +1835,7 @@ impl Runner {
                 // the condensed reference the compact description points at.
                 compact_tool_descriptions,
                 mcp_proxies,
-                harness_version: harness_version.map(String::from),
+                harness_version,
                 git_identity: git_identity.clone(),
             },
             worktree: Mutex::new(None),
@@ -1847,7 +1844,7 @@ impl Runner {
             new_machine: new_machine.map(|machine| machine.0),
             resumed_from_disk,
             load_recorded: std::sync::atomic::AtomicBool::new(resumed_from_disk),
-            session_meta: session_meta.map(|meta| *meta).unwrap_or_default(),
+            session_meta: session_meta.unwrap_or_default(),
             skills_catalog: Mutex::new(None),
             wip: self.push_lock(checkout_of.as_ref().unwrap_or(&agent_id)),
             checkout_of: checkout_of.clone(),
