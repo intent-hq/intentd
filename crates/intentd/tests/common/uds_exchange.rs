@@ -8,19 +8,33 @@
 //! or fail (intent-hq/intent#8199). Correlate by `id` like the shipped CLI
 //! (`intentd::client::exchange`): skip only id-less notifications, and fail on
 //! EOF, a foreign-id frame, or one overall read timeout.
+//!
+//! On Windows the same exchange runs over the daemon's named pipe for
+//! `socket` (the local control transport there).
 
 use std::path::Path;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::time::timeout;
 
-/// Send one request on a fresh UDS connection and return the reply whose `id`
+/// Send one request on a fresh local control connection (UDS on Unix, the
+/// named pipe for `socket` on Windows) and return the reply whose `id`
 /// matches, skipping interleaved id-less notifications.
 pub async fn uds_rpc(socket: &Path, id: i64, method: &str, params: Value) -> Value {
-    let stream = UnixStream::connect(socket).await.expect("connect uds");
-    let (read_half, mut write_half) = stream.into_split();
+    #[cfg(unix)]
+    let (read_half, mut write_half) = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("connect uds")
+        .into_split();
+    #[cfg(windows)]
+    let (read_half, mut write_half) = {
+        let pipe = intent_transport::pipe_name_for_socket_path(socket).expect("pipe name");
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&pipe)
+            .expect("connect named pipe");
+        tokio::io::split(stream)
+    };
     let mut line =
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
     line.push('\n');
@@ -56,7 +70,7 @@ pub async fn read_reply<R: AsyncBufRead + Unpin>(reader: &mut R, id: i64, method
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tokio::net::UnixListener;

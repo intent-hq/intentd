@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Make `cmake` available to the build: whisper.cpp (intent-voice's
-`local-whisper`, Unix targets only) is configured with it.
+`local-whisper`, Unix and Windows MSVC targets) is configured with it.
 
-A no-op when `cmake` is already on PATH or on Windows (no engine there).
-Otherwise installs the pinned CMake wheel for this user with pip, which needs
-no sudo (self-hosted slots have none), and falls back to Kitware's release
-archive when pip is unavailable. Under GitHub Actions the new bin directory is
-appended to $GITHUB_PATH for the following steps.
+A no-op when `cmake` is already on PATH. Otherwise installs the pinned CMake
+wheel for this user with pip, which needs no sudo (self-hosted slots have
+none), and falls back to Kitware's release archive on Linux and macOS when pip
+is unavailable. Under GitHub Actions the new bin directory is appended to
+$GITHUB_PATH for the following steps.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import urllib.request
 from pathlib import Path
 
 VERSION = "3.31.6"
+CMAKE_EXE = "cmake.exe" if sys.platform == "win32" else "cmake"
 
 _spec = importlib.util.spec_from_file_location("download_retry", Path(__file__).with_name("download_retry.py"))
 download_retry = importlib.util.module_from_spec(_spec)
@@ -35,7 +36,7 @@ def export_path(bindir: Path) -> None:
     if github_path:
         with open(github_path, "a", encoding="utf-8") as fh:
             fh.write(f"{bindir}\n")
-    print(f"ensure-cmake: using {bindir / 'cmake'}")
+    print(f"ensure-cmake: using {bindir / CMAKE_EXE}")
 
 
 def via_pip() -> Path | None:
@@ -44,7 +45,7 @@ def via_pip() -> Path | None:
     if subprocess.run(cmd, env=env, check=False).returncode != 0:
         return None
     bindir = Path(sysconfig.get_path("scripts", f"{os.name}_user"))
-    return bindir if (bindir / "cmake").exists() else None
+    return bindir if (bindir / CMAKE_EXE).exists() else None
 
 
 def via_archive() -> Path | None:
@@ -81,9 +82,6 @@ def via_archive() -> Path | None:
 
 
 def main() -> int:
-    if sys.platform == "win32":
-        print("ensure-cmake: Windows builds do not compile whisper.cpp")
-        return 0
     found = shutil.which("cmake")
     if found:
         print(f"ensure-cmake: {found} already on PATH")

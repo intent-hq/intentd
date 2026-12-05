@@ -14,7 +14,7 @@ pub mod claude_npx;
 pub mod codex_npx;
 pub mod fake_relay;
 pub mod submodule_repo;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod uds_exchange;
 
 use std::fmt::Write as _;
@@ -410,10 +410,10 @@ pub fn registry_with_default_provider(
 /// Wait until a freshly spawned `intentd serve` child serves application RPCs on
 /// its UDS `socket`, budgeted by [`daemon_startup_timeout`]. Fails fast —
 /// panicking with the daemon log — if the child exits before listening, so
-/// tests don't keep polling a dead daemon for the full window. Unix-only
-/// (UDS); gated so test binaries without `#![cfg(unix)]` still compile
-/// `common` on non-Unix targets and keep the ctor guard.
-#[cfg(unix)]
+/// tests don't keep polling a dead daemon for the full window. Unix (UDS)
+/// and Windows (the named pipe for `socket`); gated so test binaries still
+/// compile `common` on other targets and keep the ctor guard.
+#[cfg(any(unix, windows))]
 pub async fn await_daemon_listening(
     child: &mut std::process::Child,
     socket: &Path,

@@ -5,9 +5,12 @@
 //!
 //! With `INTENT_WHISPER_E2E_MODEL` (the real `ggml-tiny.bin`) and
 //! `INTENT_WHISPER_E2E_WAV` (16-bit speech WAV) set, the last leg transcribes
-//! real speech and writes the transcript to `INTENT_WHISPER_E2E_OUT` when set.
+//! real speech and writes the transcript to `INTENT_WHISPER_E2E_OUT` when set
+//! (`scripts/local-whisper-proof.py` provides both, and runs this on Windows).
+//!
+//! Runs on Unix over the UDS and on Windows over the daemon's named pipe.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use crate::common;
 use crate::common::uds_exchange::uds_rpc;
@@ -16,19 +19,23 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use base64::Engine as _;
-use intentd_test_support::GuardedChild;
 use serde_json::{json, Value};
 
 const TINY_FILE: &str = "ggml-tiny.bin";
 const TINY_SIZE: u64 = 77_691_713;
 
-fn spawn_daemon(data_dir: &Path, models_dir: &Path) -> GuardedChild {
+fn spawn_daemon(data_dir: &Path, models_dir: &Path) -> common::DaemonGuard {
     let log = std::fs::File::create(data_dir.join("daemon.log")).unwrap();
     let mut cmd = common::hermetic_serve_command(data_dir);
+    // Windows keeps the inherited environment: a process without SystemRoot
+    // and friends cannot load its networking or crypto providers.
+    #[cfg(unix)]
     cmd.env_clear()
         .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
-        .env("HOME", data_dir)
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", "/usr/bin:/bin");
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", data_dir);
+    cmd.env("HOME", data_dir)
         .env("INTENTD_TCP_PORT", "0")
         .env("INTENTD_DATA_DIR", data_dir)
         .env("INTENTD_WORKSPACES_DIR", data_dir.join("workspaces"))
@@ -37,7 +44,7 @@ fn spawn_daemon(data_dir: &Path, models_dir: &Path) -> GuardedChild {
         .stdout(Stdio::null())
         .stderr(log);
     common::hermetic_fixture_identity(&mut cmd, data_dir);
-    GuardedChild::spawn(&mut cmd).expect("spawn intentd serve")
+    common::DaemonGuard::process_only(common::spawn_guarded(&mut cmd).expect("spawn intentd serve"))
 }
 
 /// 0.5 s of 16 kHz mono 16-bit silence.
@@ -90,11 +97,15 @@ async fn local_whisper_models_and_transcribe_over_the_wire() {
         eprintln!("skipping: built without local-whisper");
         return;
     }
+    #[cfg(unix)]
     let dir = common::test_tempdir_in("/tmp", "itd-whisper-");
+    #[cfg(windows)]
+    let dir = common::test_tempdir("itd-whisper-");
     let models_dir: PathBuf = dir.path().join("models");
     let mut daemon = spawn_daemon(dir.path(), &models_dir);
     let socket = dir.path().join("intentd.sock");
-    common::await_daemon_listening(&mut daemon, &socket, &dir.path().join("daemon.log")).await;
+    common::await_daemon_listening(daemon.child_mut(), &socket, &dir.path().join("daemon.log"))
+        .await;
 
     let hello = uds_rpc(
         &socket,

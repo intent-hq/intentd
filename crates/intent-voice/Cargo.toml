@@ -19,18 +19,19 @@ tracing = { workspace = true }
 async-trait = "0.1"
 sha2 = "0.11"
 
-# Local Whisper builds on macOS (with Metal) and other Unix targets. Windows
-# is excluded: whisper-rs-sys's shipped bindings assume LP64, and generating
-# LLP64 ones needs libclang plus the Windows headers on every builder.
+# Local Whisper builds on macOS (with Metal), other Unix targets and Windows
+# MSVC. The MSVC bindings come from the vendored whisper-rs-sys
+# (vendor/whisper-rs-sys/ORIGIN). Windows GNU stays without it: only the
+# Linux cross lint builds that target, with no C++ toolchain for whisper.cpp.
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend", "metal"] }
 
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+[target.'cfg(any(all(unix, not(target_os = "macos")), all(windows, target_env = "msvc")))'.dependencies]
 whisper-rs = { version = "0.16", optional = true, features = ["tracing_backend"] }
 
 [features]
 default = ["local-whisper"]
-# In-process whisper.cpp for the `whisper` provider (Unix targets only).
+# In-process whisper.cpp for the `whisper` provider (Unix and Windows MSVC).
 # Without it the provider reports `Unsupported` and the daemon does not
 # advertise `localWhisper`.
 local-whisper = ["dep:whisper-rs"]
