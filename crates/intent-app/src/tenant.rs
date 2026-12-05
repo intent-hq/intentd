@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFence;
-use intent_services::retention::TenantSweepTiming;
+use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::Services;
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -46,13 +46,14 @@ pub const LOOPS: usize = 13;
 /// in node mode too.
 pub const UPKEEP_LOOPS: usize = 1;
 
-/// The store sweeps a [`TenantRuntime`] adds to [`start_background`]'s
-/// loops ([`start_store_sweeps`]): event retention and the idempotency
-/// reaper. The desktop daemon starts its own from `intentd` main.
-pub const STORE_SWEEP_LOOPS: usize = 2;
+/// The job runner a [`TenantRuntime`] adds to [`start_background`]'s loops
+/// ([`start_job_runner`]). It runs the tenant's store sweeps as jobs: event
+/// retention and the idempotency reaper. The desktop daemon runs its own
+/// sweep loops from `intentd` main.
+pub const JOB_RUNNER_LOOPS: usize = 1;
 
 /// How many loops a [`TenantRuntime`] keeps when both admissions allow them.
-pub const TENANT_LOOPS: usize = LOOPS + STORE_SWEEP_LOOPS;
+pub const TENANT_LOOPS: usize = LOOPS + JOB_RUNNER_LOOPS;
 
 /// Restore the registries a restart left in the store, before any listener
 /// serves: event subscriptions, scripts, background hooks and PR monitors
@@ -308,36 +309,29 @@ pub fn start_background(
     }
 }
 
-/// Start the tenant's store sweeps under `startup_work` (backend upkeep):
-/// the event retention loop and the idempotency reaper loop
-/// (`intent_services::retention`), on `services`' store and settings.
-/// Only a [`TenantRuntime`] starts them; the desktop daemon runs its own
-/// from `intentd` main (with `SQLite` pool maintenance), so
-/// [`start_background`] leaves them out.
+/// Start the tenant's job runner under `startup_work` (backend upkeep),
+/// with the store sweeps as its jobs: event retention
+/// ([`intent_services::retention::EventRetentionJob`]) and the idempotency
+/// reaper ([`intent_services::retention::IdempotencyReapJob`]), on `timing`.
+/// Only a [`TenantRuntime`] starts it; the desktop daemon runs its own
+/// sweep loops from `intentd` main (with `SQLite` pool maintenance), so
+/// [`start_background`] leaves it out. `None` when `startup_work` refuses
+/// (nothing is counted), and on a replica, which runs no jobs
+/// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 #[must_use]
-pub fn start_store_sweeps(
+pub fn start_job_runner(
     services: &Services,
     startup_work: &impl Admission,
     timing: TenantSweepTiming,
-) -> Vec<JoinHandle<()>> {
-    // The lease holder runs the tenant's store sweeps, never a replica.
-    if services.refuse_owner_start("start_store_sweeps") {
-        return Vec::new();
+) -> Option<JoinHandle<()>> {
+    if !startup_work.allowed() {
+        return None;
     }
-    let retention_store = services.store().clone();
-    let settings = services.settings_registry();
-    let reap_store = services.store().clone();
-    vec![
-        startup_work.spawn(|| {
-            intent_services::retention::spawn_tenant_retention_loop(
-                retention_store,
-                settings,
-                timing,
-            )
-        }),
-        startup_work
-            .spawn(|| intent_services::retention::spawn_tenant_reap_loop(reap_store, timing)),
-    ]
+    let handlers: Vec<Arc<dyn intent_services::jobs::JobHandler>> = vec![
+        Arc::new(EventRetentionJob::new(timing)),
+        Arc::new(IdempotencyReapJob::new(timing)),
+    ];
+    services.spawn_job_runner(handlers, timing.limits)
 }
 
 /// The handles of what [`start_background`] started.
@@ -577,8 +571,9 @@ impl TenantRuntime {
     /// and loop started here is cancelled, then the PTYs, the host
     /// commands and the agent manager are shut down).
     ///
-    /// Beyond [`start_background`] it runs the tenant's store sweeps
-    /// ([`start_store_sweeps`]) on their default timing.
+    /// Beyond [`start_background`] it runs the tenant's job runner, with
+    /// the store sweeps as jobs ([`start_job_runner`]), on their default
+    /// timing.
     pub async fn start(
         services: &Services,
         data_dir: &Path,
@@ -597,7 +592,7 @@ impl TenantRuntime {
         .await
     }
 
-    /// [`Self::start`], with the store sweeps on `sweeps`' timing.
+    /// [`Self::start`], with the store sweep jobs on `sweeps`' timing.
     pub async fn start_with_sweeps(
         services: &Services,
         data_dir: &Path,
@@ -635,7 +630,7 @@ impl TenantRuntime {
         let mut background = start_background(services, data_dir, startup_work, orchestration);
         background
             .loops
-            .extend(start_store_sweeps(services, startup_work, sweeps));
+            .extend(start_job_runner(services, startup_work, sweeps));
         let loops = background
             .loops
             .iter()

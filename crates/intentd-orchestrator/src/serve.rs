@@ -145,7 +145,7 @@ pub async fn serve_tenant(
     .await
 }
 
-/// [`serve_tenant`], with the tenant's store sweeps (event retention and
+/// [`serve_tenant`], with the tenant's store sweep jobs (event retention and
 /// the idempotency reaper) on `sweeps`' timing.
 ///
 /// # Errors
