@@ -13020,23 +13020,36 @@ impl Services {
             // `dismissedQuestionsMessageId` — are preserved; only
             // `metadata` is touched so the stored `system_prompt`
             // survives), conditioned on the marker still holding the value
-            // the gate above was computed against. `updated_at` is
-            // deliberately NOT refreshed: reading a conversation is not
+            // the gate above was computed against. For a malformed non-string
+            // marker, repair conditionally on the key still being non-string
+            // so a concurrent valid advance is never overwritten. `updated_at`
+            // is deliberately NOT refreshed: reading a conversation is not
             // activity, and a bump here would move the session's served
             // `lastActivity` and the derived workspace `lastActivity`,
             // re-sorting the workspace merely for being opened
             // (intent-hq/intent#1466).
-            let wrote = self
-                .store
-                .set_agent_session_metadata_key(
-                    &workspace_id,
-                    &agent_id,
-                    intent_core::LAST_SEEN_MESSAGE_ID_KEY,
-                    &message_id,
-                    expected_cas,
-                    None,
-                )
-                .await?;
+            let wrote = if let Some(expected) = expected_cas {
+                self.store
+                    .set_agent_session_metadata_key(
+                        &workspace_id,
+                        &agent_id,
+                        intent_core::LAST_SEEN_MESSAGE_ID_KEY,
+                        &message_id,
+                        Some(expected),
+                        None,
+                    )
+                    .await?
+            } else {
+                self.store
+                    .set_agent_session_metadata_key_if_non_string(
+                        &workspace_id,
+                        &agent_id,
+                        intent_core::LAST_SEEN_MESSAGE_ID_KEY,
+                        &message_id,
+                        None,
+                    )
+                    .await?
+            };
             if !wrote {
                 // Marker moved underneath us: re-read and re-gate.
                 continue;

@@ -2415,6 +2415,34 @@ impl PgStore {
         Ok(true)
     }
 
+    pub async fn set_agent_session_metadata_key_if_non_string(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let Some(stored) = self.stored_metadata(&mut tx, workspace_id, id).await? else {
+            return Err(not_found(id));
+        };
+        let is_non_string_present = extractable_metadata(stored.as_deref())?
+            .as_ref()
+            .and_then(|meta| get_key(meta, key))
+            .is_some_and(|v| !matches!(v, Value::Null | Value::String(_)));
+        if !is_non_string_present {
+            tx.commit().await.map_err(db)?;
+            return Ok(false);
+        }
+        let mut doc = metadata_object(stored.as_deref())?;
+        set_key(&mut doc, key, Value::from(value));
+        self.write_metadata(&mut tx, workspace_id, id, Some(&encode(doc)?), updated_at)
+            .await?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
     pub async fn take_agent_session_metadata_key(
         &self,
         workspace_id: &WorkspaceId,

@@ -7692,12 +7692,11 @@ impl AgentManager {
         if !children.is_empty() {
             RuntimeTeardown::kill_trees(children).await;
         }
-        for id in agent_ids {
-            self.services
-                .pty()
-                .kill_scope(&crate::feature_ports::agent_terminal_scope(id))
-                .await;
-        }
+        let scopes: Vec<String> = agent_ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         fence
     }
 
@@ -14509,12 +14508,11 @@ impl AgentManager {
             }
         }
         RuntimeTeardown::kill_trees(children).await;
-        for id in &ids {
-            self.services
-                .pty()
-                .kill_scope(&crate::feature_ports::agent_terminal_scope(id))
-                .await;
-        }
+        let scopes: Vec<String> = ids
+            .iter()
+            .map(crate::feature_ports::agent_terminal_scope)
+            .collect();
+        self.services.pty().kill_scopes(&scopes).await;
         // The daemon-managed Unsloth server is not an agent child — tear it
         // down explicitly so a clean shutdown never orphans it.
         self.unsloth.shutdown().await;

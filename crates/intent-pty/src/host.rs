@@ -1117,11 +1117,26 @@ impl PtyHost {
         reason = "internal session map mutex is never poisoned across drops"
     )]
     pub async fn kill_scope(&self, scope: &str) -> usize {
+        self.kill_scopes(&[scope]).await
+    }
+
+    /// Kill every tracked PTY whose scope is in `scopes`. Teardowns run
+    /// concurrently so draining multiple PTYs (across one or many agents)
+    /// stays inside a single SIGTERM grace window.
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "internal session map mutex is never poisoned across drops"
+    )]
+    pub async fn kill_scopes<S: AsRef<str>>(&self, scopes: &[S]) -> usize {
+        if scopes.is_empty() {
+            return 0;
+        }
+        let scope_set: std::collections::HashSet<&str> = scopes.iter().map(AsRef::as_ref).collect();
         let victims: Vec<Arc<PtySession>> = {
             let mut sessions = self.sessions.lock().unwrap();
             let ids: Vec<PtyId> = sessions
                 .iter()
-                .filter(|(_, s)| s.scope == scope)
+                .filter(|(_, s)| scope_set.contains(s.scope.as_str()))
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter()
@@ -1129,8 +1144,14 @@ impl PtyHost {
                 .collect()
         };
         let count = victims.len();
+        let mut teardowns = tokio::task::JoinSet::new();
         for session in victims {
-            teardown(&session).await;
+            teardowns.spawn(async move { teardown(&session).await });
+        }
+        while let Some(res) = teardowns.join_next().await {
+            if let Err(e) = res {
+                tracing::warn!(error = %e, "pty teardown task failed during kill_scopes");
+            }
         }
         count
     }

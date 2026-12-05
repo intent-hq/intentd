@@ -2647,6 +2647,26 @@ impl Store {
         dispatch!(self, backend => backend.set_agent_session_metadata_key(workspace_id, id, key, value, expected, updated_at).await)
     }
 
+    /// Conditionally overwrite `key` with string `value` only if `key` is
+    /// currently stored as a non-null, non-string JSON value (e.g. a malformed
+    /// numeric/boolean/object marker). Returns `Ok(false)` if another writer
+    /// already repaired or removed the key, so concurrent callers re-read and
+    /// apply normal guarded CAS logic instead of overwriting a valid value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::NotFound` if the agent session does not exist in the workspace; `Error::Internal` if the database operation fails.
+    pub async fn set_agent_session_metadata_key_if_non_string(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        dispatch!(self, backend => backend.set_agent_session_metadata_key_if_non_string(workspace_id, id, key, value, updated_at).await)
+    }
+
     /// Atomically read and remove one string-valued session metadata key:
     /// `Ok(Some(value))` for exactly one caller per stored value (the removal
     /// is CAS-guarded on the value just read, so two racing takers never both
@@ -5365,6 +5385,58 @@ impl crate::SqliteStore {
                 if exists.is_some() {
                     return Ok(false);
                 }
+            }
+            return Err(Error::NotFound(format!("agent session {id}")));
+        }
+        Ok(true)
+    }
+
+    pub async fn set_agent_session_metadata_key_if_non_string(
+        &self,
+        workspace_id: &WorkspaceId,
+        id: &AgentId,
+        key: &str,
+        value: &str,
+        updated_at: Option<&str>,
+    ) -> Result<bool> {
+        let rows = sqlx::query(
+            "UPDATE agent_session SET \
+             metadata = json_set(\
+                 CASE \
+                     WHEN metadata IS NULL THEN '{}' \
+                     WHEN json_type(metadata) = 'object' THEN metadata \
+                     ELSE json_object('priorNonObjectMetadata', json(metadata)) \
+                 END, \
+                 '$.' || ?, ?), \
+             updated_at = COALESCE(?, updated_at) \
+             WHERE id = ? AND workspace_id = ? \
+               AND json_valid(metadata) \
+               AND json_type(metadata, '$.' || ?) IS NOT NULL \
+               AND json_type(metadata, '$.' || ?) NOT IN ('text', 'null')",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(updated_at)
+        .bind(&id.0)
+        .bind(&workspace_id.0)
+        .bind(key)
+        .bind(key)
+        .execute(self.write_pool())
+        .await
+        .map_err(|e| Error::Internal(format!("repair agent session metadata key failed: {e}")))?
+        .rows_affected();
+        if rows == 0 {
+            let exists =
+                sqlx::query("SELECT 1 FROM agent_session WHERE id = ? AND workspace_id = ?")
+                    .bind(&id.0)
+                    .bind(&workspace_id.0)
+                    .fetch_optional(self.read_pool())
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!("agent session existence check failed: {e}"))
+                    })?;
+            if exists.is_some() {
+                return Ok(false);
             }
             return Err(Error::NotFound(format!("agent session {id}")));
         }
