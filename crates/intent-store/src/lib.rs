@@ -1389,15 +1389,16 @@ pub(crate) enum WalTickOutcome {
     BackingOff,
     /// The forced TRUNCATE checkpoint rewound the WAL.
     Truncated,
-    /// The forced checkpoint stayed busy; after the drain showed no old
-    /// reader in the read pool, a second one rewound the WAL.
+    /// The forced checkpoint stayed busy; after the drain saw every earlier
+    /// intentd read end, a second one rewound the WAL.
     TruncatedAfterDrain,
     /// The old pin is gone, but short readers kept the second checkpoint
     /// busy; the next tick retries.
     BusyAfterDrain,
-    /// Read-pool connections stayed checked out through the drain: a
-    /// long-lived intentd read transaction pins the WAL.
-    PinnedInside { readers_in_use: u32 },
+    /// Read-pool connections stayed checked out (or still opening) through
+    /// the drain. A long-lived intentd read transaction would do this, but
+    /// so would a connection whose setup outlasts the drain: inconclusive.
+    DrainTimedOut { connections_busy: u32 },
     /// No read-pool connection was left from before the drain, yet the
     /// checkpoint still stopped at the pinned frame: the reader is another
     /// process, or a connection outside the read pool.
@@ -1420,9 +1421,9 @@ pub(crate) enum WalTickOutcome {
 /// The tick then drains the read pool: it waits until every read connection
 /// is idle or its own, so every intentd read that was open before has
 /// ended. It hands them back at once, copies the WAL with a
-/// PASSIVE checkpoint, and retries the TRUNCATE. Where the copy stops shows
-/// where the pinning reader lives: checked out of the read pool, or in
-/// another process.
+/// PASSIVE checkpoint, and retries the TRUNCATE. An unfinished copy that
+/// still stops at the pinned frame shows the reader is not intentd's; a
+/// drain that times out points at a long-lived intentd reader.
 pub(crate) struct WalCheckpointer {
     force_frames: i64,
     backoff_ticks: u32,
@@ -1482,7 +1483,7 @@ impl WalCheckpointer {
             }
         };
         self.skip_force_ticks = match outcome {
-            WalTickOutcome::PinnedInside { .. } | WalTickOutcome::PinnedOutside => {
+            WalTickOutcome::DrainTimedOut { .. } | WalTickOutcome::PinnedOutside => {
                 self.pinned_in_a_row = self.pinned_in_a_row.saturating_add(1);
                 let doublings = self.pinned_in_a_row.saturating_sub(1).min(31);
                 self.backoff_ticks
@@ -1513,16 +1514,16 @@ async fn force_after_draining(
     match drain_read_pool(read_pool, drain_wait).await {
         Ok(()) => {}
         Err(DrainError::Closed) => return WalTickOutcome::Failed,
-        Err(DrainError::InUse(readers_in_use)) => {
+        Err(DrainError::InUse(connections_busy)) => {
             tracing::warn!(
-                readers_in_use,
+                connections_busy,
                 frames,
                 checkpointed = pinned_at,
-                "forced WAL checkpoint stayed busy; at least this many intentd read connections \
-                 stayed checked out for the whole drain, so a long-lived intentd read \
-                 transaction is most likely pinning the WAL"
+                "forced WAL checkpoint stayed busy, and intentd read connections stayed checked \
+                 out or opening for the whole drain; a long-lived intentd read transaction is \
+                 the likely cause, but this attempt cannot rule out slow connection setup"
             );
-            return WalTickOutcome::PinnedInside { readers_in_use };
+            return WalTickOutcome::DrainTimedOut { connections_busy };
         }
     }
     // Every intentd read open before the drain has ended. A reader started
@@ -1535,11 +1536,15 @@ async fn force_after_draining(
             return WalTickOutcome::Failed;
         }
     };
-    // A smaller log means SQLite rewound the WAL meanwhile.
-    if copied.0 >= frames && copied.1 <= pinned_at {
+    // Only an unfinished copy that has not moved shows an outside reader: a
+    // busy TRUNCATE may have copied every frame and waited only on a reader
+    // at the newest frame, which has ended. A smaller log means SQLite
+    // rewound the WAL meanwhile.
+    let (log, checkpointed) = copied;
+    if log >= frames && checkpointed < log && checkpointed <= pinned_at {
         tracing::warn!(
-            frames = copied.0,
-            checkpointed = copied.1,
+            frames = log,
+            checkpointed,
             "WAL checkpoint stayed pinned with no intentd read open from before; another \
              process (or a connection outside the read pool) holds a read transaction on the \
              database, for example a SQLite browser or script. Close it so the WAL can shrink"
@@ -1578,8 +1583,9 @@ async fn force_after_draining(
 /// taken as they appear so other readers cannot reuse them; the drain never
 /// opens one, so slow connection setup is never counted as a reader. The
 /// held connections go back to the pool on return. `InUse` carries the
-/// fewest connections seen checked out by others; a pinning reader is one of
-/// them at every sample.
+/// fewest connections seen checked out by others or still opening (`SQLx`
+/// counts a connection in `size` before its setup ends); a pinning reader is
+/// one of them at every sample.
 async fn drain_read_pool(
     read_pool: &StorePool,
     wait: Duration,
@@ -1613,7 +1619,7 @@ async fn drain_read_pool(
 }
 
 enum DrainError {
-    /// At least this many read connections stayed checked out until the deadline.
+    /// At least this many read connections stayed checked out or opening until the deadline.
     InUse(u32),
     Closed,
 }

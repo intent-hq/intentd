@@ -7229,7 +7229,9 @@ async fn forced_wal_checkpoint_counts_a_stuck_intentd_reader() {
     let outcome = store.sqlite().wal_checkpoint_tick(&mut checkpointer).await;
     assert_eq!(
         outcome,
-        crate::WalTickOutcome::PinnedInside { readers_in_use: 1 }
+        crate::WalTickOutcome::DrainTimedOut {
+            connections_busy: 1
+        }
     );
 
     stuck.rollback().await.unwrap();
@@ -7245,20 +7247,39 @@ async fn forced_wal_checkpoint_counts_a_stuck_intentd_reader() {
 }
 
 /// A reader that outlives the forced checkpoint's busy wait but returns
-/// while the drain waits for it: the checkpoint retried with every read
-/// connection held truncates the WAL.
+/// while the drain waits for it: the retried checkpoint truncates the WAL.
 #[tokio::test]
 async fn forced_wal_checkpoint_truncates_after_draining_the_read_pool() {
+    truncate_after_draining(false).await;
+}
+
+/// The busy TRUNCATE copied every frame and waited only on a reader at the
+/// newest frame. Once the drain sees it end, the unchanged but complete copy
+/// is no sign of an outside reader: the retry truncates.
+#[tokio::test]
+async fn forced_wal_checkpoint_retries_a_fully_copied_wal_after_the_drain() {
+    truncate_after_draining(true).await;
+}
+
+/// Hold a read-pool transaction opened before the second batch of writes,
+/// or after both (`at_newest_frame`), and release it once the drain has
+/// taken the idle read connection.
+async fn truncate_after_draining(at_newest_frame: bool) {
     let tmp = TempDb::new();
     let wal_path = PathBuf::from(format!("{}-wal", tmp.path.display()));
     let store = store_with_wal_frames(&tmp).await;
     write_wal_frames(&store, 0).await;
+    if at_newest_frame {
+        write_wal_frames(&store, 100).await;
+    }
     let mut held = store.read_pool().begin().await.unwrap();
     sqlx::query("SELECT count(*) FROM wal_load")
         .fetch_one(&mut *held)
         .await
         .unwrap();
-    write_wal_frames(&store, 100).await;
+    if !at_newest_frame {
+        write_wal_frames(&store, 100).await;
+    }
 
     // One idle read connection beside the held one: the drain takes it first.
     sqlx::query("SELECT 1")
