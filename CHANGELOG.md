@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.357] - 2026-12-05
+
+### 🚀 Features
+
+- *(orchestrator)* Hand the tenant off to a replica on a graceful stop ([#4100](https://github.com/intent-hq/intentd/pull/4100))
+- Let agents list and dismiss their own structured questions ([#4106](https://github.com/intent-hq/intentd/pull/4106))
+
+
 ## [0.11.356] - 2026-12-05
 
 ### 🚀 Features
