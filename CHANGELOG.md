@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.358] - 2026-12-05
+
+### 🐛 Bug Fixes
+
+- Harden attachment cleanup, repo init, Linux CoW modes, and log scan ([#4112](https://github.com/intent-hq/intentd/pull/4112))
+- *(security)* Harden asset paths, comment scope, git discard, ACP fs, Sentry URLs, and relay URL ([#4111](https://github.com/intent-hq/intentd/pull/4111))
+- Resolve note, task, comment, timestamp, and event bus bugs ([#4113](https://github.com/intent-hq/intentd/pull/4113))
+
+
 ## [0.11.357] - 2026-12-05
 
 ### 🚀 Features
