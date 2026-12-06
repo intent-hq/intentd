@@ -45,6 +45,16 @@ pub fn activity_lock(state_path: &Path) -> io::Result<ActivityLock> {
         .and_then(|lock| lock.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock)))
 }
 
+/// Blocking exclusive lock on `lock_path` across processes on every
+/// platform (`flock` on Unix, `LockFileEx` on Windows).
+///
+/// # Errors
+/// Returns an I/O error if the lock cannot be created or acquired.
+pub fn exclusive_lock(lock_path: &Path) -> io::Result<ActivityLock> {
+    ActivityLock::acquire(lock_path, true)
+        .and_then(|lock| lock.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock)))
+}
+
 /// Non-blocking [`activity_lock`]: `None` while another holder has it.
 ///
 /// # Errors

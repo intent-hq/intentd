@@ -102,10 +102,20 @@ pub fn load_telemetry(path: &Path) -> Option<bool> {
     table.get("telemetry")?.as_bool()
 }
 
+/// Load the `self_update = true|false` switch (sitter self-update, see
+/// [`crate::self_update`]). Like [`load_telemetry`], anything missing or
+/// malformed yields `None` (self-update stays on), silently.
+#[must_use]
+pub fn load_self_update(path: &Path) -> Option<bool> {
+    let contents = fs::read_to_string(path).ok()?;
+    let table = toml::from_str::<toml::Table>(&contents).ok()?;
+    table.get("self_update")?.as_bool()
+}
+
 /// Persist `channel` as the config pin (creating parent directories),
 /// rewriting the whole file via a temp file + rename so a crash never
-/// leaves a truncated `config.toml`. A `telemetry` setting already in the
-/// file is kept.
+/// leaves a truncated `config.toml`. `telemetry` and `self_update` settings
+/// already in the file are kept.
 ///
 /// # Errors
 ///
@@ -117,7 +127,10 @@ pub fn save_channel(path: &Path, channel: Channel) -> io::Result<()> {
     let telemetry = load_telemetry(path)
         .map(|telemetry| format!("telemetry = {telemetry}\n"))
         .unwrap_or_default();
-    let contents = format!("channel = \"{channel}\"\n{telemetry}");
+    let self_update = load_self_update(path)
+        .map(|enabled| format!("self_update = {enabled}\n"))
+        .unwrap_or_default();
+    let contents = format!("channel = \"{channel}\"\n{telemetry}{self_update}");
     let tmp = path.with_extension("toml.tmp");
     fs::write(&tmp, contents)?;
     fs::rename(&tmp, path)?;
@@ -205,6 +218,17 @@ mod tests {
             fs::write(&path, contents).unwrap();
             assert_eq!(load_telemetry(&path), expected, "{contents}");
         }
+    }
+
+    #[test]
+    fn save_channel_keeps_self_update_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "self_update = false\ntelemetry = false\n").unwrap();
+        save_channel(&path, Channel::Beta).unwrap();
+        assert_eq!(load_channel(&path), Some(Channel::Beta));
+        assert_eq!(load_self_update(&path), Some(false));
+        assert_eq!(load_telemetry(&path), Some(false));
     }
 
     #[test]

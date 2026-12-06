@@ -15,7 +15,8 @@
 # * publishes a GitHub Release on the tag (never marked "latest", so daemon
 #   releases keep `releases/latest` semantics) and refreshes the fixed
 #   `sitter-latest` release so stable install URLs exist (including the
-#   scripts/install.sh + scripts/install.ps1 one-line installer scripts)
+#   scripts/install.sh + scripts/install.ps1 one-line installer scripts and
+#   the sitter.json manifest installed sitters poll to update themselves)
 #
 # Packaging jobs hang off `publish` (the fan-in):
 #
@@ -333,6 +334,13 @@ jobs:
           # stable and current.
           gh release upload sitter-latest scripts/install.sh scripts/install.ps1 \
             --repo "$GITHUB_REPOSITORY" --clobber
+          # Self-update manifest the sitter polls (sitter-latest/sitter.json):
+          # archive URLs point at this repo's immutable sitter-vX.Y.Z release,
+          # uploaded by the step above. The mirror job writes the mirror's
+          # own copy, pointing at the mirror.
+          ./scripts/make-channel-manifest.sh "$TAG" sitter "$RUNNER_TEMP/sitter.json"
+          gh release upload sitter-latest "$RUNNER_TEMP/sitter.json" \
+            --repo "$GITHUB_REPOSITORY" --clobber
           # Re-stamp published_at so the fixed release reflects this refresh
           # (GitHub never updates it on asset uploads).
           ./scripts/refresh-release-published-at.sh sitter-latest "$GITHUB_REPOSITORY"
@@ -367,7 +375,7 @@ jobs:
       # Sitter release assets: platform archives plus versioned and
       # constant-named .deb packages, each with a .sha256 sidecar, plus the
       # one-line installer scripts (sitter-latest only; no sidecars).
-      SITTER_ASSET_REGEX: ^(intentd-[a-z0-9_]+-[a-z0-9-]+\.(tar\.xz|tar\.gz|zip)|intentd_([^_]+_)?(amd64|arm64)\.deb|install\.(sh|ps1))(\.sha256)?$
+      SITTER_ASSET_REGEX: ^(intentd-[a-z0-9_]+-[a-z0-9-]+\.(tar\.xz|tar\.gz|zip)|intentd_([^_]+_)?(amd64|arm64)\.deb|install\.(sh|ps1)|sitter\.json)(\.sha256)?$
     steps:
       - uses: actions/checkout@v7
         with:
@@ -411,6 +419,12 @@ jobs:
           PRUNE_STALE: "true"
         run: |
           ./scripts/mirror-release-assets.sh sitter-latest
+          # The copied sitter.json points at this repo; point the mirror's at
+          # the mirror's sitter-vX.Y.Z release, mirrored in the step above.
+          ASSET_REPO="$DEST_REPO" \
+            ./scripts/make-channel-manifest.sh "$TAG" sitter "$RUNNER_TEMP/sitter.json"
+          GH_TOKEN="$DEST_GH_TOKEN" \
+            gh release upload sitter-latest "$RUNNER_TEMP/sitter.json" --repo "$DEST_REPO" --clobber
           # Re-stamp published_at on the mirrored fixed release too.
           GH_TOKEN="$DEST_GH_TOKEN" \
             ./scripts/refresh-release-published-at.sh sitter-latest "$DEST_REPO"

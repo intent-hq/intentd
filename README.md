@@ -432,6 +432,15 @@ literally (`intentd -- restart` sends `restart` to the daemon).
 - If a `serve` update check fails (e.g. offline), the sitter falls back to the last
   installed daemon; only a first `serve` with nothing installed and no network exits
   with an error.
+- The sitter updates **itself** on the same checks (and on `intentd update`): it reads
+  `sitter-latest/sitter.json` on the public mirror and, when a newer sitter is
+  published, verifies its sha256 and writes it over its own binary. Nothing restarts;
+  the new sitter runs the next time the service starts. This applies only to
+  `install.sh` / `install.ps1` and direct-download installs in a directory the user
+  can write. Homebrew and `.deb` installs log that a newer sitter is available and
+  how to upgrade (`brew upgrade intentd`, or the new `.deb`); cargo build outputs are
+  never touched. Opt out with `INTENTD_SITTER_SELF_UPDATE=0` or `self_update = false`
+  in `<data-dir>/sitter/config.toml`.
 
 ## Quickstart
 
