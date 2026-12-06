@@ -15372,8 +15372,11 @@ mod kill_sweep_tests {
         assert!(confirm_tree_exit(&mut leader, pgid, &[other_pid], grace).await);
     }
 
-    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
     async fn confirm_tree_exit_observes_already_exited_child_past_deadline() {
+        use nix::errno::Errno;
+        use nix::sys::wait::{waitid, Id, WaitPidFlag};
         use nix::unistd::Pid;
 
         let mut child = tokio::process::Command::new("true")
@@ -15381,19 +15384,26 @@ mod kill_sweep_tests {
             .spawn()
             .unwrap();
         let pgid = Pid::from_raw(child.id().unwrap().cast_signed());
-        // Wait for `true` to exit without reaping it via `child.wait()`, then
-        // pass a zero grace window to simulate a scheduler/SIGSTOP stall across
-        // the deadline before Tokio delivers SIGCHLD.
-        let deadline = tokio::time::Instant::now()
-            + intentd_test_support::test_timeout(Duration::from_secs(5));
+        // Wait for `true` to exit without reaping it and without yielding to
+        // Tokio's I/O driver, so `child.wait()`'s pidfd readiness has not been
+        // polled yet when `timeout_at` hits `Duration::ZERO` (simulating a
+        // scheduler/SIGSTOP stall across the deadline before epoll runs).
         loop {
-            if let Ok(Some(_)) = child.try_wait() {
-                break;
+            match waitid(Id::Pid(pgid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+                Ok(_) => break,
+                Err(Errno::EINTR) => continue,
+                Err(e) => panic!("waitid failed: {e}"),
             }
-            assert!(tokio::time::Instant::now() < deadline, "true never exited");
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert!(
+            child.id().is_some(),
+            "child must remain unreaped before confirm_tree_exit"
+        );
         assert!(confirm_tree_exit(&mut child, pgid, &[], Duration::ZERO).await);
+        assert!(
+            child.id().is_none(),
+            "confirm_tree_exit's try_wait fallback must reap the exited child"
+        );
     }
 
     /// Children that survive SIGTERM, each its own process-group leader:
