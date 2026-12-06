@@ -14,6 +14,7 @@
 //! replies. In `setupToken` mode the captured token is persisted directly into
 //! [`crate::provider_profiles`] from inside the daemon.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -59,8 +60,12 @@ static NEXT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
 
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https://[^\s"'<>]+"#).expect("valid url regex"));
+static OAUTH_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"https://[^\s"'<>]*/oauth/[^\s"'<>]*"#).expect("valid oauth url regex")
+});
 static SETUP_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bsk-ant-oat\d*-[A-Za-z0-9_-]{16,}\b").expect("valid setup token regex")
+    Regex::new(r"(?:^|[^A-Za-z0-9_-])(sk-ant-oat\d*-[A-Za-z0-9_-]{16,})")
+        .expect("valid setup token regex")
 });
 static ANY_ANTHROPIC_SECRET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"sk-ant-[A-Za-z0-9_-]+").expect("valid secret regex"));
@@ -70,6 +75,10 @@ static QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(code|state|token|access_token|refresh_token)=[^&\s]+")
         .expect("valid query secret regex")
 });
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +198,8 @@ struct ActiveFlow {
     snapshot: AuthFlowSnapshot,
     pty_id: Option<PtyId>,
     cancel_notify: Arc<Notify>,
+    committing_or_committed: bool,
+    submitted_secrets: Arc<std::sync::Mutex<Vec<Zeroizing<String>>>>,
 }
 
 /// Shared daemon state for `providers.authFlow.*` (§5.62).
@@ -202,6 +213,7 @@ pub(crate) struct ProviderAuthFlowState {
 
 struct ProviderAuthFlowInner {
     pty_host: Arc<PtyHost>,
+    commit_lock: Mutex<()>,
     active: Mutex<Option<ActiveFlow>>,
     flow_timeout: Duration,
     #[cfg(test)]
@@ -215,6 +227,7 @@ impl ProviderAuthFlowState {
         Self {
             inner: Arc::new(ProviderAuthFlowInner {
                 pty_host: Arc::new(PtyHost::new()),
+                commit_lock: Mutex::new(()),
                 active: Mutex::new(None),
                 flow_timeout: DEFAULT_FLOW_TIMEOUT,
                 #[cfg(test)]
@@ -225,7 +238,7 @@ impl ProviderAuthFlowState {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_cli_override(&self, path: Option<PathBuf>) {
         *self.inner.cli_override.lock().unwrap() = path;
     }
@@ -239,6 +252,7 @@ impl ProviderAuthFlowState {
 
     /// Reap any active auth PTY on daemon shutdown.
     pub(crate) async fn shutdown(&self) {
+        let _commit_guard = self.inner.commit_lock.lock().await;
         let cancel = {
             let mut slot = self.inner.active.lock().await;
             slot.take().map(|flow| flow.cancel_notify)
@@ -477,13 +491,36 @@ fn parse_submitted_code(raw: &str) -> Result<SubmittedInput> {
     Ok(SubmittedInput::RawCode(trimmed.to_owned()))
 }
 
-/// Scrub Anthropic tokens, Bearer headers, and OAuth `code`/`state` query
-/// parameters from any diagnostic string before surfacing it on the wire.
-pub(crate) fn redact_diagnostic(raw: &str) -> Option<String> {
-    let step1 = ANY_ANTHROPIC_SECRET_RE.replace_all(raw, "[REDACTED]");
+fn redact_line(raw: &str) -> String {
+    let step0 = OAUTH_URL_RE.replace_all(raw, "[REDACTED_URL]");
+    let step1 = ANY_ANTHROPIC_SECRET_RE.replace_all(&step0, "[REDACTED]");
     let step2 = BEARER_RE.replace_all(&step1, "Bearer [REDACTED]");
-    let step3 = QUERY_SECRET_RE.replace_all(&step2, "$1=[REDACTED]");
-    let collapsed = step3
+    QUERY_SECRET_RE
+        .replace_all(&step2, "$1=[REDACTED]")
+        .into_owned()
+}
+
+/// Scrub Anthropic tokens, Bearer headers, outbound OAuth URLs, OAuth
+/// `code`/`state` query parameters, and any caller-supplied submitted secrets
+/// from a diagnostic string before surfacing it on the wire.
+#[cfg(test)]
+pub(crate) fn redact_diagnostic(raw: &str) -> Option<String> {
+    redact_diagnostic_with_secrets(raw, &[])
+}
+
+pub(crate) fn redact_diagnostic_with_secrets(
+    raw: &str,
+    extra_secrets: &[Zeroizing<String>],
+) -> Option<String> {
+    let mut scrubbed = raw.to_owned();
+    for secret in extra_secrets {
+        let s = secret.as_str();
+        if s.len() >= 3 && scrubbed.contains(s) {
+            scrubbed = scrubbed.replace(s, "[REDACTED]");
+        }
+    }
+    let redacted = redact_line(&scrubbed);
+    let collapsed = redacted
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -512,10 +549,17 @@ pub(crate) struct ClaudeOutputParser {
     mode: AuthFlowMode,
     esc_state: EscState,
     utf8_carry: Vec<u8>,
-    /// Accumulated clean text (bounded tail; secrets scrubbed immediately).
-    clean_tail: String,
-    /// Scratch line buffer used for URL / token / prompt detection.
-    scan_buf: String,
+    /// Bounded queue of already-redacted completed lines.
+    redacted_lines: VecDeque<String>,
+    redacted_bytes: usize,
+    /// Current incomplete line held until newline/delimiter so tokens split
+    /// across PTY chunks are redacted as a single unbroken sequence.
+    pending_line: Zeroizing<String>,
+    /// True while discarding the tail of an oversized secret word on a single
+    /// newline-free line until the next whitespace delimiter.
+    overflow_redacting: bool,
+    /// Scratch buffer used for URL / token / prompt detection.
+    scan_buf: Zeroizing<String>,
     pub(crate) manual_auth_url: Option<String>,
     pub(crate) accepts_code: bool,
     pub(crate) setup_token: Option<Zeroizing<String>>,
@@ -542,12 +586,72 @@ impl ClaudeOutputParser {
             mode,
             esc_state: EscState::Ground,
             utf8_carry: Vec::new(),
-            clean_tail: String::new(),
-            scan_buf: String::new(),
+            redacted_lines: VecDeque::new(),
+            redacted_bytes: 0,
+            pending_line: Zeroizing::new(String::new()),
+            overflow_redacting: false,
+            scan_buf: Zeroizing::new(String::new()),
             manual_auth_url: None,
             accepts_code: false,
             setup_token: None,
             subscription_required: false,
+        }
+    }
+
+    fn push_redacted_line(&mut self, line: String) {
+        if line.is_empty() {
+            return;
+        }
+        self.redacted_bytes += line.len() + 1;
+        self.redacted_lines.push_back(line);
+        while self.redacted_bytes > MAX_PARSER_TAIL_BYTES {
+            if let Some(front) = self.redacted_lines.pop_front() {
+                self.redacted_bytes = self.redacted_bytes.saturating_sub(front.len() + 1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn flush_pending_line(&mut self) {
+        if !self.pending_line.is_empty() {
+            let line = redact_line(&self.pending_line);
+            self.pending_line.clear();
+            self.push_redacted_line(line);
+        }
+        self.overflow_redacting = false;
+    }
+
+    fn ingest_diagnostic_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch == '\n' {
+                self.flush_pending_line();
+                continue;
+            }
+            if self.overflow_redacting {
+                if ch.is_whitespace() {
+                    self.overflow_redacting = false;
+                    self.pending_line.push(ch);
+                }
+                continue;
+            }
+            self.pending_line.push(ch);
+            if self.pending_line.len() > MAX_PARSER_TAIL_BYTES {
+                if let Some(ws_idx) = self.pending_line.rfind(char::is_whitespace) {
+                    let prefix = self.pending_line[..ws_idx].to_owned();
+                    let tail = self.pending_line[ws_idx + 1..].to_owned();
+                    let redacted_prefix = redact_line(&prefix);
+                    self.push_redacted_line(redacted_prefix);
+                    self.pending_line.clear();
+                    self.pending_line.push_str(&tail);
+                } else {
+                    // Single unbroken word exceeds MAX_PARSER_TAIL_BYTES.
+                    let redacted = redact_line(&self.pending_line);
+                    self.push_redacted_line(redacted);
+                    self.pending_line.clear();
+                    self.overflow_redacting = true;
+                }
+            }
         }
     }
 
@@ -557,7 +661,7 @@ impl ClaudeOutputParser {
         combined.extend_from_slice(bytes);
         self.utf8_carry.clear();
 
-        let mut decoded = String::new();
+        let mut decoded = Zeroizing::new(String::new());
         let mut slice: &[u8] = &combined;
         while !slice.is_empty() {
             match std::str::from_utf8(slice) {
@@ -583,7 +687,7 @@ impl ClaudeOutputParser {
             }
         }
 
-        let mut emitted = String::new();
+        let mut emitted = Zeroizing::new(String::new());
         for ch in decoded.chars() {
             self.process_char(ch, &mut emitted);
         }
@@ -594,36 +698,41 @@ impl ClaudeOutputParser {
         self.scan_buf.push_str(&emitted);
         let mut delta = ParseDelta::default();
 
-        // 1. Capture setup-token FIRST and scrub it before retaining anything.
-        // Require at least one trailing delimiter byte during streaming so a
-        // PTY chunk boundary mid-token never truncates the captured secret.
+        // 1. Capture setup-token FIRST and scrub it from scan_buf immediately.
+        // Require a trailing non-token delimiter byte during streaming so a
+        // PTY chunk boundary mid-token (including right after `-`) never
+        // truncates the captured secret.
         if self.mode == AuthFlowMode::SetupToken && self.setup_token.is_none() {
-            if let Some(m) = SETUP_TOKEN_RE.find(&self.scan_buf) {
-                if m.end() < self.scan_buf.len() {
-                    self.setup_token = Some(Zeroizing::new(m.as_str().to_owned()));
-                    delta.token_captured = true;
+            if let Some(caps) = SETUP_TOKEN_RE.captures(&self.scan_buf) {
+                if let Some(m) = caps.get(1) {
+                    if let Some(&next) = self.scan_buf.as_bytes().get(m.end()) {
+                        if !is_token_byte(next) {
+                            self.setup_token = Some(Zeroizing::new(m.as_str().to_owned()));
+                            delta.token_captured = true;
+                            let scrubbed = ANY_ANTHROPIC_SECRET_RE
+                                .replace_all(&self.scan_buf, "[REDACTED]")
+                                .into_owned();
+                            *self.scan_buf = scrubbed;
+                        }
+                    }
                 }
             }
         }
 
-        // Scrub any sk-ant-* secret from both buffers immediately.
-        let scrubbed_emitted = ANY_ANTHROPIC_SECRET_RE.replace_all(&emitted, "[REDACTED]");
-        self.clean_tail.push_str(&scrubbed_emitted);
-        if self.clean_tail.len() > MAX_PARSER_TAIL_BYTES {
-            let mut cut = self.clean_tail.len() - MAX_PARSER_TAIL_BYTES;
-            while cut < self.clean_tail.len() && !self.clean_tail.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.clean_tail.drain(..cut);
-        }
+        // Line-buffered diagnostic ingestion so split secrets are redacted across chunks.
+        self.ingest_diagnostic_text(&emitted);
 
-        // 2. Manual auth URL from stdout.
+        // 2. Manual auth URL from stdout. Require at least one trailing
+        // delimiter byte during streaming so a chunk split mid-URL does not
+        // latch a truncated manualAuthUrl.
         if self.manual_auth_url.is_none() {
             for m in URL_RE.find_iter(&self.scan_buf) {
-                if let Some(valid) = validate_auth_url(m.as_str()) {
-                    self.manual_auth_url = Some(valid.url);
-                    delta.snapshot_changed = true;
-                    break;
+                if m.end() < self.scan_buf.len() {
+                    if let Some(valid) = validate_auth_url(m.as_str()) {
+                        self.manual_auth_url = Some(valid.url);
+                        delta.snapshot_changed = true;
+                        break;
+                    }
                 }
             }
         }
@@ -654,16 +763,17 @@ impl ClaudeOutputParser {
             }
         }
 
-        // Keep scan_buf bounded while preserving tail for split URLs/tokens.
+        // Keep scan_buf bounded on a whitespace boundary while preserving any
+        // in-progress trailing token/URL.
         if self.scan_buf.len() > MAX_PARSER_TAIL_BYTES * 2 {
-            let scrubbed_scan = ANY_ANTHROPIC_SECRET_RE
-                .replace_all(&self.scan_buf, "[REDACTED]")
-                .into_owned();
-            let mut cut = scrubbed_scan.len().saturating_sub(MAX_PARSER_TAIL_BYTES);
-            while cut < scrubbed_scan.len() && !scrubbed_scan.is_char_boundary(cut) {
-                cut += 1;
+            let target_cut = self.scan_buf.len().saturating_sub(MAX_PARSER_TAIL_BYTES);
+            let cut = self.scan_buf[target_cut..]
+                .find(char::is_whitespace)
+                .map_or(self.scan_buf.len(), |rel| target_cut + rel + 1);
+            if cut > 0 && cut <= self.scan_buf.len() {
+                let tail = self.scan_buf[cut..].to_owned();
+                *self.scan_buf = tail;
             }
-            scrubbed_scan[cut..].clone_into(&mut self.scan_buf);
         }
 
         delta
@@ -712,18 +822,52 @@ impl ClaudeOutputParser {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn redacted_diagnostic(&self) -> Option<String> {
-        redact_diagnostic(&self.clean_tail)
+        self.redacted_diagnostic_with_secrets(&[])
     }
 
-    /// Finalize token capture at EOF when the CLI exited without a trailing
-    /// newline after printing the setup token.
+    pub(crate) fn redacted_diagnostic_with_secrets(
+        &self,
+        extra_secrets: &[Zeroizing<String>],
+    ) -> Option<String> {
+        let mut combined = String::with_capacity(self.redacted_bytes + self.pending_line.len() + 1);
+        for line in &self.redacted_lines {
+            combined.push_str(line);
+            combined.push('\n');
+        }
+        if !self.pending_line.is_empty() {
+            combined.push_str(&redact_line(&self.pending_line));
+        }
+        redact_diagnostic_with_secrets(&combined, extra_secrets)
+    }
+
+    /// Finalize token and URL capture at EOF when the CLI exited without a
+    /// trailing newline.
     pub(crate) fn finish(&mut self) {
         if self.mode == AuthFlowMode::SetupToken && self.setup_token.is_none() {
-            if let Some(m) = SETUP_TOKEN_RE.find(&self.scan_buf) {
-                self.setup_token = Some(Zeroizing::new(m.as_str().to_owned()));
+            if let Some(caps) = SETUP_TOKEN_RE.captures(&self.scan_buf) {
+                if let Some(m) = caps.get(1) {
+                    let tok = m.as_str();
+                    if !tok.ends_with('-') {
+                        self.setup_token = Some(Zeroizing::new(tok.to_owned()));
+                        let scrubbed = ANY_ANTHROPIC_SECRET_RE
+                            .replace_all(&self.scan_buf, "[REDACTED]")
+                            .into_owned();
+                        *self.scan_buf = scrubbed;
+                    }
+                }
             }
         }
+        if self.manual_auth_url.is_none() {
+            for m in URL_RE.find_iter(&self.scan_buf) {
+                if let Some(valid) = validate_auth_url(m.as_str()) {
+                    self.manual_auth_url = Some(valid.url);
+                    break;
+                }
+            }
+        }
+        self.flush_pending_line();
     }
 }
 
@@ -790,7 +934,19 @@ fn write_browser_shim(dir: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let path = dir.join("browser-shim.cmd");
-        let script = "@echo off\r\nif not \"%INTENT_AUTH_URL_FILE%\"==\"\" (\r\n  echo %~1>\"%INTENT_AUTH_URL_FILE%\"\r\n)\r\nexit /b 0\r\n";
+        let script = concat!(
+            "@echo off\r\n",
+            "setlocal DisableDelayedExpansion\r\n",
+            "if \"%INTENT_AUTH_URL_FILE%\"==\"\" exit /b 0\r\n",
+            "if \"%~1\"==\"\" exit /b 0\r\n",
+            "set \"URL=%~1\"\r\n",
+            "set \"OUT=%INTENT_AUTH_URL_FILE%\"\r\n",
+            "set \"TMP=%INTENT_AUTH_URL_FILE%.tmp\"\r\n",
+            "setlocal EnableDelayedExpansion\r\n",
+            ">\"!TMP!\" (echo(!URL!)\r\n",
+            "move /y \"!TMP!\" \"!OUT!\" >nul\r\n",
+            "exit /b 0\r\n",
+        );
         std::fs::write(&path, script)
             .map_err(|e| Error::Internal(format!("write browser shim failed: {e}")))?;
         Ok(path)
@@ -906,13 +1062,17 @@ impl Services {
         };
 
         let state = (*self.provider_auth_flow).clone();
+        let submitted_secrets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let previous = {
+            let _commit_guard = state.inner.commit_lock.lock().await;
             let mut slot = state.inner.active.lock().await;
             slot.replace(ActiveFlow {
                 generation,
                 snapshot: snapshot.clone(),
                 pty_id: None,
                 cancel_notify: cancel_notify.clone(),
+                committing_or_committed: false,
+                submitted_secrets: submitted_secrets.clone(),
             })
         };
 
@@ -934,6 +1094,7 @@ impl Services {
             req,
             target_config_dir,
             cancel_notify,
+            submitted_secrets,
         ));
 
         Ok(snapshot.to_json())
@@ -967,7 +1128,7 @@ impl Services {
         let parsed = parse_submitted_code(&code)?;
         let state = (*self.provider_auth_flow).clone();
 
-        let (pty_id, callback_port) = {
+        let (pty_id, callback_port, submitted_secrets) = {
             let slot = state.inner.active.lock().await;
             let Some(active) = slot.as_ref() else {
                 return Err(flow_not_waiting(&flow_id));
@@ -980,7 +1141,20 @@ impl Services {
             let Some(pty_id) = active.pty_id else {
                 return Err(flow_not_waiting(&flow_id));
             };
-            (pty_id, active.snapshot.callback_port)
+            (
+                pty_id,
+                active.snapshot.callback_port,
+                active.submitted_secrets.clone(),
+            )
+        };
+
+        let record_secret = |val: &str| {
+            let trimmed = val.trim();
+            if trimmed.len() >= 3 {
+                if let Ok(mut guard) = submitted_secrets.lock() {
+                    guard.push(Zeroizing::new(trimmed.to_owned()));
+                }
+            }
         };
 
         match parsed {
@@ -988,6 +1162,12 @@ impl Services {
                 query,
                 code_hash_state,
             } => {
+                record_secret(&query);
+                record_secret(&code_hash_state);
+                if let Some((c, s)) = code_hash_state.split_once('#') {
+                    record_secret(c);
+                    record_secret(s);
+                }
                 if let Some(port) = callback_port {
                     if matches!(replay_loopback_callback(port, &query).await, Ok(true)) {
                         return Ok(json!({ "ok": true, "accepted": true }));
@@ -997,6 +1177,11 @@ impl Services {
                 state.inner.pty_host.write(pty_id, line.as_bytes())?;
             }
             SubmittedInput::RawCode(raw) => {
+                record_secret(&raw);
+                if let Some((c, s)) = raw.split_once('#') {
+                    record_secret(c);
+                    record_secret(s);
+                }
                 let line = Zeroizing::new(format!("{raw}\r"));
                 state.inner.pty_host.write(pty_id, line.as_bytes())?;
             }
@@ -1046,10 +1231,12 @@ impl Services {
         let state = (*self.provider_auth_flow).clone();
 
         let cancelled_info = {
+            let _commit_guard = state.inner.commit_lock.lock().await;
             let mut slot = state.inner.active.lock().await;
             match slot.as_mut() {
                 Some(active)
                     if !active.snapshot.phase.is_terminal()
+                        && !active.committing_or_committed
                         && flow_id
                             .as_deref()
                             .is_none_or(|wanted| active.snapshot.flow_id == wanted) =>
@@ -1101,6 +1288,9 @@ async fn update_active_snapshot(
             return false;
         }
         if mutate(&mut active.snapshot) {
+            if active.snapshot.phase.is_terminal() {
+                active.pty_id = None;
+            }
             Some(active.snapshot.clone())
         } else {
             None
@@ -1142,6 +1332,7 @@ async fn run_auth_flow(
     req: StartRequest,
     target_config_dir: Option<PathBuf>,
     cancel_notify: Arc<Notify>,
+    submitted_secrets: Arc<std::sync::Mutex<Vec<Zeroizing<String>>>>,
 ) {
     let binary = match resolve_claude_binary(&state).await {
         Ok(bin) => bin,
@@ -1305,13 +1496,17 @@ async fn run_auth_flow(
             }
             () = &mut deadline => {
                 let _ = state.inner.pty_host.kill(pty_id).await;
+                let diag = {
+                    let secrets = submitted_secrets.lock().unwrap();
+                    parser.redacted_diagnostic_with_secrets(&secrets)
+                };
                 let _ = update_active_snapshot(&services, &state, generation, |s| {
                     s.phase = AuthFlowPhase::TimedOut;
                     s.accepts_code = false;
                     s.error = Some(AuthFlowError {
                         code: "timed-out".to_owned(),
                         message: "Claude sign-in timed out before completing.".to_owned(),
-                        diagnostic: parser.redacted_diagnostic(),
+                        diagnostic: diag,
                     });
                     true
                 }).await;
@@ -1380,30 +1575,43 @@ async fn run_auth_flow(
     }
     parser.finish();
 
-    // Check if cancelled concurrently before finishing.
-    {
-        let slot = state.inner.active.lock().await;
-        if !matches!(
-            slot.as_ref(),
-            Some(active)
-                if active.generation == generation && !active.snapshot.phase.is_terminal()
-        ) {
-            let _ = state.inner.pty_host.kill(pty_id).await;
-            return;
-        }
-    }
+    // Always release the exited/finished PTY session from our private PtyHost.
+    let _ = state.inner.pty_host.kill(pty_id).await;
+
+    let captured_token = parser.setup_token.take();
+    let redacted_diag = || {
+        let secrets = submitted_secrets.lock().unwrap();
+        parser.redacted_diagnostic_with_secrets(&secrets)
+    };
 
     match req.mode {
         AuthFlowMode::SetupToken => {
-            if let Some(token) = parser.setup_token.take() {
-                // Reap the CLI cleanly now that we have the token.
-                let _ = state.inner.pty_host.kill(pty_id).await;
-                let _ = update_active_snapshot(&services, &state, generation, |s| {
-                    s.phase = AuthFlowPhase::Verifying;
-                    s.accepts_code = false;
-                    true
-                })
-                .await;
+            if let Some(token) = captured_token {
+                // Serialize cancellation / replacement starts against persisting
+                // the captured setup token so a cancelled flow never writes a
+                // profile and an already-persisted profile is never reported as
+                // cancelled.
+                let commit_guard = state.inner.commit_lock.lock().await;
+                let verifying_snapshot = {
+                    let mut slot = state.inner.active.lock().await;
+                    match slot.as_mut() {
+                        Some(active)
+                            if active.generation == generation
+                                && !active.snapshot.phase.is_terminal() =>
+                        {
+                            active.committing_or_committed = true;
+                            active.pty_id = None;
+                            active.snapshot.phase = AuthFlowPhase::Verifying;
+                            active.snapshot.accepts_code = false;
+                            Some(active.snapshot.clone())
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(verifying_snapshot) = verifying_snapshot else {
+                    return;
+                };
+                publish_flow_event(&services, &verifying_snapshot).await;
 
                 let saved = services
                     .persist_claude_setup_token_profile(
@@ -1416,6 +1624,7 @@ async fn run_auth_flow(
                     .await;
                 match saved {
                     Ok((profile_id, provider_ref)) => {
+                        drop(commit_guard);
                         let identity =
                             probe_claude_identity(&services, &state, &provider_ref).await;
                         let _ = update_active_snapshot(&services, &state, generation, |s| {
@@ -1438,6 +1647,7 @@ async fn run_auth_flow(
                             None,
                         )
                         .await;
+                        drop(commit_guard);
                     }
                 }
             } else {
@@ -1457,7 +1667,7 @@ async fn run_auth_flow(
                     generation,
                     code,
                     message,
-                    parser.redacted_diagnostic(),
+                    redacted_diag(),
                 )
                 .await;
             }
@@ -1484,18 +1694,21 @@ async fn run_auth_flow(
                     generation,
                     code,
                     message,
-                    parser.redacted_diagnostic(),
+                    redacted_diag(),
                 )
                 .await;
                 return;
             }
 
-            let _ = update_active_snapshot(&services, &state, generation, |s| {
+            if !update_active_snapshot(&services, &state, generation, |s| {
                 s.phase = AuthFlowPhase::Verifying;
                 s.accepts_code = false;
                 true
             })
-            .await;
+            .await
+            {
+                return;
+            }
 
             let target_ref = req.profile_id.as_ref().map_or_else(
                 || "claude-code".to_owned(),

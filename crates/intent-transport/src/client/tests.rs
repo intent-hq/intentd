@@ -994,7 +994,7 @@ fn runtime_capabilities_are_added_only_when_on() {
             false,
             false
         )),
-        json!({ "liveState": true })
+        json!({ "liveState": true, "providerAuthFlow": 1 })
     );
     assert_eq!(
         caps(with_runtime_capabilities(
@@ -1005,6 +1005,7 @@ fn runtime_capabilities_are_added_only_when_on() {
         )),
         json!({
             "liveState": true,
+            "providerAuthFlow": 1,
             "remoteLinkTraffic": 1,
             "remoteMachines": 1,
             "remoteInitialAgent": 1,
@@ -1028,6 +1029,7 @@ fn runtime_capabilities_are_added_only_when_on() {
         )),
         json!({
             "liveState": true,
+            "providerAuthFlow": 1,
             "remoteLinkTraffic": 1,
             "remoteMachines": 1,
             "remoteInitialAgent": 1,
@@ -1042,6 +1044,26 @@ fn runtime_capabilities_are_added_only_when_on() {
             "remoteSetupRetry": 1,
             "startupStatus": 1,
         })
+    );
+    assert_eq!(
+        caps(with_runtime_capabilities(
+            Some(ok.clone()),
+            DaemonMode::Orchestrator,
+            false,
+            false
+        ))
+        .get("providerAuthFlow"),
+        None
+    );
+    assert_eq!(
+        caps(with_runtime_capabilities(
+            Some(ok.clone()),
+            DaemonMode::Node,
+            false,
+            false
+        ))
+        .get("providerAuthFlow"),
+        None
     );
     let homes = |mode: DaemonMode, remote: bool| {
         caps(with_runtime_capabilities(

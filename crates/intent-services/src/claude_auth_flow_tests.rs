@@ -1,7 +1,9 @@
 //! Unit and PTY integration tests for `providers.authFlow.*` (PROTOCOL §5.62).
 
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use intent_core::{Error, WorkspaceApi as _};
@@ -9,7 +11,9 @@ use intent_store::Store;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::events::{EventBus, Subscription, SubscriptionFilter};
+use crate::events::EventBus;
+#[cfg(unix)]
+use crate::events::{Subscription, SubscriptionFilter};
 use crate::settings::InMemorySecretStore;
 use crate::test_support::test_tempdir;
 use crate::tests::TempDb;
@@ -19,8 +23,10 @@ const FAKE_SETUP_TOKEN: &str = "sk-ant-oat01-TESTSECRETTOKEN1234567890abcdef";
 
 struct Fixture {
     _db: TempDb,
+    #[cfg_attr(not(unix), allow(dead_code))]
     root: tempfile::TempDir,
     svc: Services,
+    #[cfg(unix)]
     bus: EventBus,
 }
 
@@ -45,10 +51,12 @@ impl Fixture {
             _db: db,
             root,
             svc,
+            #[cfg(unix)]
             bus,
         }
     }
 
+    #[cfg(unix)]
     fn subscribe(&self) -> Subscription {
         self.bus.subscribe(SubscriptionFilter {
             event_types: vec![PROVIDERS_AUTH_FLOW_CHANGED.to_string()],
@@ -66,6 +74,7 @@ impl Fixture {
     }
 }
 
+#[cfg(unix)]
 async fn recv_flow_events_until(
     sub: &mut Subscription,
     mut pred: impl FnMut(&Value) -> bool,
@@ -209,22 +218,46 @@ fn parser_handles_ink_csi_cursor_forward_osc8_links_and_split_tokens() {
     );
     assert!(parser.accepts_code);
 
-    // Token split past the 16-char minimum must wait for a trailing delimiter
-    // so a PTY boundary mid-token never truncates the captured secret.
-    let part1 = format!("Your token is:\r\n{}", &FAKE_SETUP_TOKEN[..32]);
-    let part2 = format!("{}\r\nDone.\r\n", &FAKE_SETUP_TOKEN[32..]);
+    // Token split right after an internal hyphen past the 16-char minimum must
+    // NOT capture prematurely, and neither fragment may leak into diagnostics.
+    let hyphen_token = "sk-ant-oat01-FIRSTHALF12345678-SECONDHALF987654";
+    let part1 = format!("Your token is:\r\n{}", &hyphen_token[..31]); // ends right on '-'
+    let part2 = format!("{}\r\nDone.\r\n", &hyphen_token[31..]);
     let d2 = parser.push_bytes(part1.as_bytes());
-    assert!(!d2.token_captured);
+    assert!(!d2.token_captured, "must not capture prematurely at hyphen");
+    // Even while incomplete, the partial token must already be redacted.
+    let mid_diag = parser.redacted_diagnostic().unwrap_or_default();
+    assert!(
+        !mid_diag.contains("FIRSTHALF"),
+        "prefix leaked mid-stream: {mid_diag}"
+    );
     let d3 = parser.push_bytes(part2.as_bytes());
     assert!(d3.token_captured);
     assert_eq!(
         parser.setup_token.as_deref().map(String::as_str),
-        Some(FAKE_SETUP_TOKEN)
+        Some(hyphen_token)
     );
     let diag = parser.redacted_diagnostic().unwrap_or_default();
     assert!(
-        !diag.contains("TESTSECRETTOKEN"),
-        "token leaked into diagnostic: {diag}"
+        !diag.contains("FIRSTHALF") && !diag.contains("SECONDHALF"),
+        "split token fragment leaked into diagnostic: {diag}"
+    );
+}
+
+#[test]
+fn parser_waits_for_delimiter_before_locking_in_split_manual_url() {
+    let mut parser = ClaudeOutputParser::new(AuthFlowMode::AuthLogin);
+    let d1 = parser.push_bytes(b"Open: https://claude.ai/oauth/authorize?z-first");
+    assert!(
+        parser.manual_auth_url.is_none(),
+        "must not capture truncated URL before delimiter"
+    );
+    assert!(!d1.snapshot_changed);
+    let d2 = parser.push_bytes(b"SecondPart\r\n");
+    assert!(d2.snapshot_changed);
+    assert_eq!(
+        parser.manual_auth_url.as_deref(),
+        Some("https://claude.ai/oauth/authorize?z-firstSecondPart")
     );
 }
 
@@ -514,4 +547,63 @@ time.sleep(60)
     })
     .await;
     assert_eq!(ev["phase"], "cancelled");
+}
+
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn failed_flow_redacts_echoed_submitted_code_and_oauth_urls_from_diagnostic() {
+    let fx = Fixture::new().await;
+    let script = fx.write_fake_cli(
+        "fake-claude-echo-fail",
+        r#"#!/usr/bin/env python3
+import sys
+print("Open https://claude.ai/oauth/authorize?z-secret-outbound&state=outboundstate123", flush=True)
+print("Paste code here if prompted > ", end="", flush=True)
+line = sys.stdin.readline().strip()
+print(f"OAuth exchange rejected for input {line}", flush=True)
+sys.exit(1)
+"#,
+    );
+    fx.svc.provider_auth_flow.set_cli_override(Some(script));
+
+    let mut sub = fx.subscribe();
+    let started = fx
+        .svc
+        .provider_auth_flow_start(json!({
+            "providerId": "claude-code",
+            "mode": "authLogin"
+        }))
+        .await
+        .expect("start");
+    let flow_id = started["flowId"].as_str().unwrap().to_owned();
+
+    let _ = recv_flow_events_until(&mut sub, |d| {
+        d["flowId"] == flow_id
+            && d["phase"] == "awaiting_browser"
+            && d["acceptsCode"] == json!(true)
+    })
+    .await;
+
+    fx.svc
+        .provider_auth_flow_submit_code(flow_id.clone(), "rawcode999#rawstate888".into())
+        .await
+        .expect("submitCode");
+
+    let (failed, _) = recv_flow_events_until(&mut sub, |d| {
+        d["flowId"] == flow_id && d["phase"] == "failed"
+    })
+    .await;
+    let diag = failed["error"]["diagnostic"].as_str().unwrap_or_default();
+    assert!(
+        !diag.contains("rawcode999") && !diag.contains("rawstate888"),
+        "echoed submitCode leaked into diagnostic: {diag}"
+    );
+    assert!(
+        !diag.contains("outboundstate123") && !diag.contains("z-secret-outbound"),
+        "outbound /oauth/ URL leaked into diagnostic: {diag}"
+    );
+    assert!(
+        diag.contains("[REDACTED]"),
+        "expected redaction marker: {diag}"
+    );
 }
