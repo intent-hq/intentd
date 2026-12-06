@@ -24677,6 +24677,337 @@ mod file_tracking {
         assert_eq!(commits.len(), 2, "no new commit must have landed");
     }
 
+    /// Explicit `files` naming a registered submodule root (under relative,
+    /// trailing-slash, `./`, absolute, or mixed-list spellings) must fail
+    /// before touching the index or advancing HEAD, naming `gitRootId` so the
+    /// caller can commit inside that root instead; committing with `gitRootId`
+    /// and paths relative to that root must still succeed.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_registered_submodule_root_and_allows_git_root_id()
+    {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "packages/sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_dir = repo.dir.join("packages").join("sub");
+        let reg = svc
+            .git_root_register(
+                ws.clone(),
+                "packages/sub".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+
+        // Move the submodule HEAD off the parent's pinned commit AND leave
+        // uncommitted edits inside the submodule — the exact failure mode
+        // where a parent commit on `packages/sub` would silently advance the
+        // gitlink pin while leaving the real edits uncommitted.
+        commit_file(&sub_dir, "upstream.txt", "upstream\n", "advance sub");
+        std::fs::write(sub_dir.join("edit.txt"), "uncommitted edit\n").unwrap();
+        std::fs::write(repo.dir.join("top.txt"), "top-level edit\n").unwrap();
+        let parent_head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for spelling in [
+            "packages/sub".to_string(),
+            "packages/sub/".to_string(),
+            "./packages/sub".to_string(),
+            sub_dir.to_string_lossy().to_string(),
+        ] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "sub edits".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(vec![spelling.clone()]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains(&spelling), "{spelling}: names path: {msg}");
+            assert!(
+                msg.contains(root_id.as_str()),
+                "{spelling}: names gitRootId: {msg}"
+            );
+            assert!(
+                msg.contains("gitRootId"),
+                "{spelling}: instructs passing gitRootId: {msg}"
+            );
+        }
+
+        // Mixed list with a regular parent file is rejected atomically.
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "mixed".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["top.txt".to_string(), "packages/sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(root_id.as_str()), "got: {err}");
+
+        let parent_head_after = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+        assert_eq!(parent_head_before, parent_head_after, "parent HEAD moved");
+        let parent_st = intent_git::status::status(&repo.dir).unwrap();
+        assert!(
+            parent_st
+                .files
+                .iter()
+                .any(|f| f.path == "top.txt" && !f.staged),
+            "top.txt must remain unstaged: {parent_st:?}"
+        );
+        let sub_st = intent_git::status::status(&sub_dir).unwrap();
+        assert!(
+            sub_st.files.iter().any(|f| f.path == "edit.txt"),
+            "submodule dirty file must survive: {sub_st:?}"
+        );
+
+        // Committing with `gitRootId` and paths relative to that root works.
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "feat: edit inside sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["edit.txt".to_string()]),
+                false,
+                Some(root_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["edit.txt".to_string()]);
+        assert_eq!(ok.file_count, 1);
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before,
+            "parent HEAD stays untouched when committing to gitRootId"
+        );
+    }
+
+    /// Explicit `files` naming an unregistered submodule gitlink is refused
+    /// with instructions to register it and use `gitRootId`; an intentional
+    /// staged-index `userRequested: true` checkpoint (no `files`) still works.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_unregistered_submodule_gitlink() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let sub_dir = repo.dir.join("sub");
+        commit_file(&sub_dir, "next.txt", "next\n", "advance sub");
+        std::fs::write(sub_dir.join("dirty.txt"), "dirty\n").unwrap();
+        let head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        let err = svc
+            .git_agent_commit(
+                ws.clone(),
+                "try commit sub".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["sub".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("sub"), "names submodule: {msg}");
+        assert!(msg.contains("registerRoot"), "advises registerRoot: {msg}");
+        assert!(msg.contains("gitRootId"), "advises gitRootId: {msg}");
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            head_before,
+            "no commit must have landed"
+        );
+
+        // Explicitly staging the gitlink and running a staged-only
+        // `userRequested: true` commit (no `files`) still allows a deliberate
+        // pointer update.
+        intent_git::stage::stage(&repo.dir, &["sub".to_string()]).unwrap();
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "bump sub pointer".to_string(),
+                None,
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["sub".to_string()]);
+    }
+
+    /// Explicit `files` naming a non-submodule nested git repo registered as a
+    /// git root (either the root directory itself or a file inside it) is
+    /// refused with its `gitRootId`; committing with `gitRootId` succeeds.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_nested_non_submodule_registered_root() {
+        let repo = init_git_repo();
+        let nested = repo.dir.join("vendor").join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        {
+            let nested_git = Repository::init(&nested).unwrap();
+            let mut cfg = nested_git.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
+        commit_file(&nested, "seed.txt", "seed\n", "seed nested");
+
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let reg = svc
+            .git_root_register(
+                ws.clone(),
+                "vendor/nested".to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+        std::fs::write(nested.join("inner.txt"), "hello\n").unwrap();
+        let parent_head_before = intent_git::history::history(&repo.dir, 1).unwrap()[0]
+            .hash
+            .clone();
+
+        for path in ["vendor/nested", "vendor/nested/inner.txt"] {
+            let err = svc
+                .git_agent_commit(
+                    ws.clone(),
+                    "nested edit".to_string(),
+                    Some(AgentId::from("agent-a")),
+                    None,
+                    Some(vec![path.to_string()]),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains(root_id.as_str()), "{path}: {msg}");
+            assert!(msg.contains("gitRootId"), "{path}: {msg}");
+        }
+        assert_eq!(
+            intent_git::history::history(&repo.dir, 1).unwrap()[0].hash,
+            parent_head_before
+        );
+
+        let ok = svc
+            .git_agent_commit(
+                ws,
+                "nested commit".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["inner.txt".to_string()]),
+                false,
+                Some(root_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.files, vec!["inner.txt".to_string()]);
+    }
+
+    /// When a submodule is registered as a git root, naming a file strictly
+    /// inside it keeps the submodule-internal error and includes its `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_submodule_internal_path_includes_git_root_id() {
+        let repo = init_git_repo();
+        let child = init_git_repo();
+        add_submodule(&repo.dir, &child.dir, "sub");
+        let (_t, svc, ws) = svc_with_repo(&repo).await;
+        let reg = svc
+            .git_root_register(ws.clone(), "sub".to_string(), AgentId::from("agent-a"))
+            .await
+            .unwrap();
+        let root_id = WorkspaceGitRootId(reg["id"].as_str().unwrap().to_string());
+        std::fs::write(repo.dir.join("sub").join("inner.txt"), "changed\n").unwrap();
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "explicit sub internal".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["sub/inner.txt".to_string()]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("sub/inner.txt"), "{msg}");
+        assert!(msg.contains("submodule 'sub'"), "{msg}");
+        assert!(
+            msg.contains("Commit these changes from within the submodule repo"),
+            "{msg}"
+        );
+        assert!(msg.contains(root_id.as_str()), "names gitRootId: {msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
+    /// Targeting an outer registered root with `files` naming a nested
+    /// registered root inside it fails naming the inner root's `gitRootId`.
+    #[intent_test_macros::daemon_test]
+    async fn agent_commit_explicit_files_rejects_nested_root_inside_target_root() {
+        let primary = init_git_repo();
+        let outer = init_git_repo();
+        let inner_src = init_git_repo();
+        add_submodule(&outer.dir, &inner_src.dir, "inner");
+        let inner_dir = outer.dir.join("inner");
+        commit_file(&inner_dir, "bump.txt", "bump\n", "bump inner");
+        std::fs::write(inner_dir.join("edit.txt"), "dirty\n").unwrap();
+
+        let (_t, svc, ws) = svc_with_repo(&primary).await;
+        let outer_reg = svc
+            .git_root_register(
+                ws.clone(),
+                outer.dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let outer_id = WorkspaceGitRootId(outer_reg["id"].as_str().unwrap().to_string());
+        let inner_reg = svc
+            .git_root_register(
+                ws.clone(),
+                inner_dir.to_string_lossy().to_string(),
+                AgentId::from("agent-a"),
+            )
+            .await
+            .unwrap();
+        let inner_id = WorkspaceGitRootId(inner_reg["id"].as_str().unwrap().to_string());
+
+        let err = svc
+            .git_agent_commit(
+                ws,
+                "outer commit naming inner".to_string(),
+                Some(AgentId::from("agent-a")),
+                None,
+                Some(vec!["inner".to_string()]),
+                false,
+                Some(outer_id),
+            )
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains(inner_id.as_str()), "names inner root: {msg}");
+        assert!(msg.contains("gitRootId"), "{msg}");
+    }
+
     /// A `userRequested` no-files checkpoint still commits only the
     /// already-staged paths — no attribution filter, no agent-id requirement
     /// (unchanged behavior).

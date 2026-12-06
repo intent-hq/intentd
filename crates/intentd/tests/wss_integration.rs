@@ -15402,6 +15402,151 @@ async fn wss_git_agent_commit_in_registered_root_round_trip() {
     srv.ws.stop().await;
 }
 
+/// Over WSS, `git.agentCommit` refuses explicit `files` naming a registered
+/// git root inside the primary repo (even when the submodule's HEAD moved off
+/// the parent pin and dirty edits sit inside it), naming `gitRootId` in the
+/// error, while committing with that `gitRootId` and relative `files` succeeds.
+#[intent_test_macros::daemon_test]
+async fn wss_git_agent_commit_rejects_registered_root_in_files_and_accepts_git_root_id() {
+    let srv = start(WsOptions::default()).await;
+
+    let repo_dir = test_tempdir("intentd-wssrootguard-");
+    let repo = repo_dir.path().join("super");
+    let child_origin = repo_dir.path().join("child");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&child_origin).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .expect("run git")
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    let rev_parse_head = |dir: &std::path::Path| -> String {
+        String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_string()
+    };
+    for dir in [&repo, &child_origin] {
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+        git(dir, &["add", "seed.txt"]);
+        git(dir, &["commit", "-q", "-m", "seed"]);
+    }
+    git(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child_origin.to_str().unwrap(),
+            "packages/sub",
+        ],
+    );
+    git(&repo, &["commit", "-q", "-m", "add submodule"]);
+
+    let sub = repo.join("packages/sub");
+    std::fs::write(sub.join("upstream.txt"), "upstream\n").unwrap();
+    git(&sub, &["add", "upstream.txt"]);
+    git(&sub, &["commit", "-q", "-m", "advance sub"]);
+    std::fs::write(sub.join("dirty.txt"), "edit inside sub\n").unwrap();
+
+    let create_frame = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"workspace.create","params":{{"title":"WSS rootGuard WS","worktreePath":"{}","path":"{}"}}}}"#,
+        repo.display(),
+        repo.display(),
+    );
+    let created = wss_call(srv.port, srv.cfg.clone(), &create_frame).await;
+    let ws_id = created["result"]["workspace"]["id"]
+        .as_str()
+        .expect("ws id")
+        .to_string();
+
+    let ts = now_iso();
+    let root = intent_core::WorkspaceGitRoot {
+        id: intent_core::WorkspaceGitRootId::new(),
+        workspace_id: WorkspaceId::from(ws_id.as_str()),
+        path: std::fs::canonicalize(&sub)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        source: intent_core::WorkspaceGitRootSource::Agent,
+        repo_owner: None,
+        repo_name: None,
+        registered_by_agent_ids: vec![intent_core::AgentId::from("agent-1")],
+        registered_commit_sha: None,
+        pr_number: None,
+        pr_url: None,
+        pr_status: None,
+        pull_requests: None,
+        created_at: ts.clone(),
+        updated_at: ts,
+    };
+    srv.store
+        .upsert_workspace_git_root(&root)
+        .await
+        .expect("register root");
+
+    let parent_head_before = rev_parse_head(&repo);
+    let sub_head_before = rev_parse_head(&sub);
+
+    let rejected = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"git.agentCommit","params":{{"workspaceId":"{ws_id}","message":"commit sub","files":["packages/sub"]}}}}"#
+        ),
+    )
+    .await;
+    assert_eq!(rejected["error"]["code"], -32603, "{rejected}");
+    let msg = rejected["error"]["data"]
+        .as_str()
+        .or_else(|| rejected["error"]["message"].as_str())
+        .unwrap_or_default();
+    assert!(msg.contains("packages/sub"), "names path: {rejected}");
+    assert!(
+        msg.contains(root.id.as_str()),
+        "names gitRootId: {rejected}"
+    );
+    assert!(msg.contains("gitRootId"), "advises gitRootId: {rejected}");
+    assert_eq!(rev_parse_head(&repo), parent_head_before);
+    assert_eq!(rev_parse_head(&sub), sub_head_before);
+
+    let committed = wss_call(
+        srv.port,
+        srv.cfg.clone(),
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"git.agentCommit","params":{{"workspaceId":"{ws_id}","message":"commit inside sub","files":["dirty.txt"],"gitRootId":"{}"}}}}"#,
+            root.id.as_str()
+        ),
+    )
+    .await;
+    assert_eq!(committed["result"]["ok"], true, "{committed}");
+    assert_eq!(
+        committed["result"]["files"],
+        serde_json::json!(["dirty.txt"])
+    );
+    assert_eq!(rev_parse_head(&repo), parent_head_before);
+    assert_ne!(rev_parse_head(&sub), sub_head_before);
+
+    srv.ws.stop().await;
+}
+
 /// `git.diffs` with the §5.6 `paths` narrowing param over WSS: the daemon
 /// prunes the unstaged walk to exactly the requested workspace-relative files,
 /// the legacy single `path` unions with `paths`, an absolute path under the

@@ -235,7 +235,8 @@ fn meaningful_components(p: &Path) -> impl Iterator<Item = std::path::Component<
 /// name the same file on disk. Both sides are read through
 /// [`meaningful_components`], so a `./`-prefixed spelling matches exactly like
 /// its bare form.
-fn strip_prefix_components(
+#[must_use]
+pub fn strip_prefix_components(
     target: &Path,
     prefix: &Path,
     ignore_case: bool,
@@ -288,6 +289,27 @@ pub fn submodule_containing<'a>(
     None
 }
 
+/// When `rel_path` names one of `submodules` exactly (the gitlink path itself,
+/// rather than something inside it), returns the matched submodule path.
+/// Spelling-insensitive in the same way as [`submodule_containing`]: `sub/`,
+/// `sub/.` and `./sub` all match `sub`, and `ignore_case` folds case where the
+/// filesystem does.
+#[must_use]
+pub fn submodule_exact<'a>(
+    submodules: &'a std::collections::BTreeSet<String>,
+    rel_path: &str,
+    ignore_case: bool,
+) -> Option<&'a str> {
+    let target = Path::new(rel_path);
+    submodules
+        .iter()
+        .find(|sm| {
+            strip_prefix_components(target, Path::new(sm), ignore_case)
+                .is_some_and(|rest| rest.as_os_str().is_empty())
+        })
+        .map(String::as_str)
+}
+
 /// Whether `rel_path` names one of `submodules` exactly (the gitlink path
 /// itself, rather than something inside it). Spelling-insensitive in the same
 /// way as [`submodule_containing`]: `sub/`, `sub/.` and `./sub` all name the
@@ -297,11 +319,7 @@ pub(crate) fn is_submodule_path(
     rel_path: &str,
     ignore_case: bool,
 ) -> bool {
-    let target = Path::new(rel_path);
-    submodules.iter().any(|sm| {
-        strip_prefix_components(target, Path::new(sm), ignore_case)
-            .is_some_and(|rest| rest.as_os_str().is_empty())
-    })
+    submodule_exact(submodules, rel_path, ignore_case).is_some()
 }
 
 /// Refuse any of `paths` that lies strictly inside a registered submodule,
@@ -524,6 +542,26 @@ mod tests {
         assert!(!is_submodule_path(&sms, "subdir", false));
         assert!(is_submodule_path(&sms, "SUB/", true));
         assert!(!is_submodule_path(&sms, "SUB/", false));
+    }
+
+    #[test]
+    fn submodule_exact_returns_matched_gitlink_path() {
+        let sms = submodules(&["sub", "packages/nested"]);
+        for spelling in ["sub", "sub/", "sub/.", "./sub", "./sub/", "sub/./"] {
+            assert_eq!(
+                submodule_exact(&sms, spelling, false),
+                Some("sub"),
+                "must match {spelling}"
+            );
+        }
+        assert_eq!(
+            submodule_exact(&sms, "./packages/nested/", false),
+            Some("packages/nested")
+        );
+        assert_eq!(submodule_exact(&sms, "sub/a.txt", false), None);
+        assert_eq!(submodule_exact(&sms, "subdir", false), None);
+        assert_eq!(submodule_exact(&sms, "SUB/", true), Some("sub"));
+        assert_eq!(submodule_exact(&sms, "SUB/", false), None);
     }
 
     /// Relative paths pass through; an absolute in-worktree path is stripped
