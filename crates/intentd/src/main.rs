@@ -2875,9 +2875,10 @@ async fn cmd_serve_owned(
     // row is first seeded) and the token-usage reconciliation scan
     // (§5.23/§19.1; every 300 s, the first 300 s after its job row is first
     // seeded). The rows keep their due times across restarts. The drain
-    // (`close_admission`) stops the runner and waits for a run in flight
-    // before the store closes; joined before the loops stop. Node mode runs
-    // only the attachment sweep.
+    // (`close_admission`) cancels a run in flight (it records nothing and is
+    // due again at its retry time) and the runner is joined before the loops
+    // stop, long before the store closes. Node mode runs only the attachment
+    // sweep.
     let job_runner = intent_app::tenant::JobRunnerSlot::new(
         intent_app::tenant::start_daemon_job_runner(
             &services,

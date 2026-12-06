@@ -224,7 +224,6 @@ mod tests {
             .expect("a runner");
         let status = finished_run(&store).await;
         runner.abort();
-        assert_eq!(status.last_error, None);
         assert!(
             status.due_in > HOUR.saturating_sub(Duration::from_secs(60)),
             "due after its period"

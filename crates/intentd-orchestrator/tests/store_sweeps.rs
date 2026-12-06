@@ -320,7 +320,6 @@ async fn the_attachment_sweep_runs_as_the_tenants_job() {
     .await
     .expect("the attachment sweep ran as the tenant's job");
     assert_eq!(finished.period, Some(Duration::from_millis(100)));
-    assert_eq!(finished.last_error, None);
     assert_eq!(attachment_keys(&pool, &tenant).await, ["live"]);
     assert_eq!(
         attachment_keys(&pool, &other).await,

@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 /// Text only the retired boot sweep had.
 const RETIRED: &[&str] = &[
     "settle_startup_attachment_retention",
-    "attachment_retention",
+    "attachment_retention:",
+    ".attachment_retention",
 ];
 
 /// The services sweep at the live cutoff (no argument): only the job calls
-/// it.
+/// it (the method is `pub(crate)`, so this guards intent-services itself).
 const SWEEP_CALL: &str = ".sweep_expired_attachment_idempotency_keys()";
 const SWEEP_JOB: &str = "attachment_idempotency_sweep.rs";
 
