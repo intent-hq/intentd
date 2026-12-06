@@ -789,6 +789,20 @@ impl Store {
             .map(Self::from_sqlite)
     }
 
+    /// Open an isolated, migrated in-memory `SQLite` database for tests that do
+    /// not exercise on-disk WAL or fsync behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the in-memory database cannot be opened or
+    /// migrations fail.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_in_memory() -> Result<Self> {
+        crate::SqliteStore::open_in_memory()
+            .await
+            .map(Self::from_sqlite)
+    }
+
     /// Open for exclusive daemon startup, sweeping dead-turn payloads before
     /// returning a usable Store. Ownership survives every Store/pool clone and
     /// checked-out or detached connection, including pending `SQLite` worker work.
@@ -946,6 +960,42 @@ impl Store {
 impl crate::SqliteStore {
     pub async fn open(db_path: &Path) -> Result<Self> {
         Self::open_with_owner(db_path, None, None).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn open_in_memory() -> Result<Self> {
+        let opts = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .acquire_timeout(WRITE_ACQUIRE_TIMEOUT)
+            .connect_with(opts)
+            .await
+            .map_err(|e| Error::Internal(format!("failed to open in-memory store: {e}")))?;
+        MIGRATOR
+            .run(&pool)
+            .await
+            .map_err(|e| Error::Internal(format!("migrations failed: {e}")))?;
+        Ok(Self {
+            repository_lifecycle: repository_lifecycle::in_memory_domain(),
+            task_event_baselines: std::sync::Arc::default(),
+            task_events_enabled: std::sync::Arc::default(),
+            note_write_lanes: std::sync::Arc::default(),
+            leases: crate::lease_repo::LocalLeases::default(),
+            write_pool: StorePool::new(pool.clone(), false).for_writes(),
+            read_pool: StorePool::new(pool, false),
+            _daemon_owner: None,
+            browser_tab_displayed: browser_tab_repo::DisplayedOverlay::default(),
+            desktop_writes: desktop_repo::DesktopWrites::default(),
+            #[cfg(test)]
+            desktop_delete_barrier: std::sync::Arc::default(),
+            #[cfg(test)]
+            export_author_barrier: std::sync::Arc::default(),
+        })
     }
 
     async fn open_with_owner(

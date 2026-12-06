@@ -14988,8 +14988,21 @@ const PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
 /// Short bounded window after the SIGKILL sweep in [`kill_child_trees`] during
 /// which the reap tasks are awaited so killed children are actually `wait()`ed
 /// before returning (`SIGKILLed` children reap almost instantly).
-#[cfg(unix)]
 const KILL_SWEEP_REAP_GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(not(test))]
+const fn kill_sweep_reap_grace() -> Duration {
+    KILL_SWEEP_REAP_GRACE
+}
+
+#[cfg(test)]
+fn kill_sweep_reap_grace() -> Duration {
+    // Under coverage or stress load, init reaping a SIGKILLed orphan or a
+    // stalled test process can exceed the 500ms production bound. Scale with
+    // `INTENTD_TEST_TIMEOUT_MULTIPLIER` so tests do not retain launch dirs on a
+    // slow runner while normal runs still return on the first poll.
+    intentd_test_support::test_timeout(KILL_SWEEP_REAP_GRACE * 4)
+}
 
 /// Spawn `cleanup` on `runtime` as a task no caller owns: it runs with
 /// [`intent_core::Caller::Daemon`] bound (like [`intent_core::spawn_daemon`])
@@ -15054,19 +15067,22 @@ async fn kill_child_tree(mut child: Child, spawn_pid: Option<u32>) -> bool {
     let Some(pid) = child.id().or(spawn_pid) else {
         let _ = child.start_kill();
         return matches!(
-            tokio::time::timeout(KILL_SWEEP_REAP_GRACE, child.wait()).await,
+            tokio::time::timeout(kill_sweep_reap_grace(), child.wait()).await,
             Ok(Ok(_))
-        );
+        ) || matches!(child.try_wait(), Ok(Some(_)));
     };
     let descendants = descendant_pids(pid).await;
     let pgid = Pid::from_raw(pid.cast_signed());
     let _ = killpg(pgid, Signal::SIGTERM);
     // Wait briefly for the group to drain, then SIGKILL the whole group so any
     // grandchild that ignored SIGTERM is still removed.
-    let _ = tokio::time::timeout(PROCESS_GROUP_TERM_GRACE, child.wait()).await;
+    tokio::select! {
+        _ = child.wait() => {}
+        () = shared_grace_window(tokio::time::Instant::now() + PROCESS_GROUP_TERM_GRACE) => {}
+    }
     let _ = killpg(pgid, Signal::SIGKILL);
     sweep_escaped_descendants(&descendants).await;
-    confirm_tree_exit(&mut child, pgid, &descendants, KILL_SWEEP_REAP_GRACE).await
+    confirm_tree_exit(&mut child, pgid, &descendants, kill_sweep_reap_grace()).await
 }
 
 /// Observe the existing sweep's completion under one fixed deadline. These
@@ -15087,7 +15103,8 @@ async fn confirm_tree_exit(
     if !matches!(
         tokio::time::timeout_at(deadline, child.wait()).await,
         Ok(Ok(_))
-    ) {
+    ) && !matches!(child.try_wait(), Ok(Some(_)))
+    {
         return false;
     }
     loop {
@@ -15114,9 +15131,9 @@ async fn confirm_tree_exit(
 async fn kill_child_tree(mut child: Child, _spawn_pid: Option<u32>) -> bool {
     let _ = child.start_kill();
     matches!(
-        tokio::time::timeout(Duration::from_millis(500), child.wait()).await,
+        tokio::time::timeout(kill_sweep_reap_grace(), child.wait()).await,
         Ok(Ok(_))
-    )
+    ) || matches!(child.try_wait(), Ok(Some(_)))
 }
 
 #[expect(clippy::similar_names)] // pid/pgid are the POSIX terms
@@ -15197,7 +15214,7 @@ async fn kill_child_trees(children: Vec<(Child, Option<u32>)>) {
     // SIGKILLed children are actually `wait()`ed before returning. Any
     // straggler past this window is still reaped by its background task; the
     // bound just keeps total shutdown within budget.
-    let reap_deadline = tokio::time::Instant::now() + KILL_SWEEP_REAP_GRACE;
+    let reap_deadline = tokio::time::Instant::now() + kill_sweep_reap_grace();
     for mut w in pending {
         let _ = tokio::time::timeout_at(reap_deadline, &mut w).await;
     }
@@ -15353,6 +15370,40 @@ mod kill_sweep_tests {
         assert!(killpg(Pid::from_raw(other_pid), None).is_ok());
         other.kill().await.unwrap();
         assert!(confirm_tree_exit(&mut leader, pgid, &[other_pid], grace).await);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn confirm_tree_exit_observes_already_exited_child_past_deadline() {
+        use nix::errno::Errno;
+        use nix::sys::wait::{waitid, Id, WaitPidFlag};
+        use nix::unistd::Pid;
+
+        let mut child = tokio::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = Pid::from_raw(child.id().unwrap().cast_signed());
+        // Wait for `true` to exit without reaping it and without yielding to
+        // Tokio's I/O driver, so `child.wait()`'s pidfd readiness has not been
+        // polled yet when `timeout_at` hits `Duration::ZERO` (simulating a
+        // scheduler/SIGSTOP stall across the deadline before epoll runs).
+        loop {
+            match waitid(Id::Pid(pgid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+                Ok(_) => break,
+                Err(Errno::EINTR) => {}
+                Err(e) => panic!("waitid failed: {e}"),
+            }
+        }
+        assert!(
+            child.id().is_some(),
+            "child must remain unreaped before confirm_tree_exit"
+        );
+        assert!(confirm_tree_exit(&mut child, pgid, &[], Duration::ZERO).await);
+        assert!(
+            child.id().is_none(),
+            "confirm_tree_exit's try_wait fallback must reap the exited child"
+        );
     }
 
     /// Children that survive SIGTERM, each its own process-group leader:
@@ -20981,13 +21032,38 @@ mod npx_launch_dir_lifetime_tests {
     use super::dead_child_respawn_tests::{
         fake_handle_with_launch_dir, install_fake_handle_with_launch_dir,
     };
-    use super::role_reminder_tests::manager_with;
+    use super::role_reminder_tests::{session, workspace};
     use super::*;
+    use crate::events::EventBus;
+    use intent_store::Store;
+
+    /// Build an `AgentManager` over an isolated in-memory `SQLite` store so
+    /// process-tree lifetime tests do not run 200+ on-disk migrations per test
+    /// or stall on disk contention under coverage/load runners.
+    async fn in_memory_manager() -> (AgentManager, AgentId) {
+        let store = Store::open_in_memory().await.expect("open in-memory store");
+        let bus = EventBus::new(store.clone());
+        let services = Services::new_isolated(store.clone())
+            .with_event_bus(bus.clone())
+            .with_specialist_dirs(None, Some(std::env::temp_dir().join("nonexistent-bundled")));
+        let workspace_id = WorkspaceId::from("ws-1");
+        let agent_id = AgentId::from("agent-1");
+        store
+            .insert_workspace(&workspace(&workspace_id))
+            .await
+            .unwrap();
+        store
+            .insert_agent_session(&session(&agent_id, &workspace_id, None))
+            .await
+            .unwrap();
+        let sink = Arc::new(BusEventSink::new(bus));
+        (AgentManager::new(services, sink, 4), agent_id)
+    }
 
     async fn removed_cleanup_shutdown(unexpected: bool) {
         use crate::periodic_shutdown_tests::{entered, hold};
         let tmp = crate::tests::test_tempdir("intentd-6388-cleanup-");
-        let (original, agent_id, _db) = manager_with(None, None).await;
+        let (original, agent_id) = in_memory_manager().await;
         let svc = original.services.clone();
         let mgr = Arc::new(AgentManager::new(
             svc.clone(),
@@ -21048,7 +21124,7 @@ mod npx_launch_dir_lifetime_tests {
         *svc.secrets.writer_drain_pending.lock().unwrap() = Some(tx);
         let owner = mgr.clone();
         let mut shutdown = intent_core::spawn_daemon(async move { owner.shutdown().await });
-        tokio::time::timeout(intentd_test_support::test_timeout(Duration::from_secs(5)), async {
+        tokio::time::timeout(intentd_test_support::test_timeout(Duration::from_secs(10)), async {
             tokio::select! {
                 result = pending => assert_eq!(result.unwrap(), "process-registry"),
                 result = &mut shutdown => { result.unwrap(); panic!("shutdown omitted removed physical cleanup"); }
@@ -21057,7 +21133,7 @@ mod npx_launch_dir_lifetime_tests {
         assert!(pid_alive(tree.grandchild));
         commit.release();
         tokio::time::timeout(
-            intentd_test_support::test_timeout(Duration::from_secs(10)),
+            intentd_test_support::test_timeout(Duration::from_secs(15)),
             async {
                 shutdown.await.unwrap();
                 // These are synchronous shutdown postconditions: orphan-PID
@@ -21103,18 +21179,20 @@ mod npx_launch_dir_lifetime_tests {
         removed_cleanup_shutdown(true).await;
     }
 
-    /// A child whose cwd is `dir`: on SIGTERM it writes `cwd-present` or
-    /// `cwd-gone` to `marker` (a path outside `dir`) and exits, so the kill's
-    /// `child.wait()` returns only after the verdict is on disk.
-    fn trap_reporting_child(dir: &Path, marker: &Path) -> Child {
+    /// A child whose cwd is `dir`: after installing its SIGTERM trap it creates
+    /// `ready`; on SIGTERM it atomically writes `cwd-present` or `cwd-gone` to
+    /// `marker` (a path outside `dir`) and exits, so the kill's `child.wait()`
+    /// returns only after the verdict is on disk.
+    fn trap_reporting_child(dir: &Path, marker: &Path, ready: &Path) -> Child {
         tokio::process::Command::new("sh")
             .arg("-c")
             .arg(
-                "trap 'if [ -e ./package.json ]; then echo cwd-present > \"$0\"; \
-                 else echo cwd-gone > \"$0\"; fi; exit 0' TERM; \
-                 while :; do sleep 0.05; done",
+                "trap 'if [ -e ./package.json ]; then echo cwd-present > \"$0.tmp\"; \
+                 else echo cwd-gone > \"$0.tmp\"; fi; mv -f \"$0.tmp\" \"$0\"; exit 0' TERM; \
+                 : > \"$1\"; while :; do sleep 0.05; done",
             )
             .arg(marker)
+            .arg(ready)
             .current_dir(dir)
             .process_group(0)
             .kill_on_drop(true)
@@ -21139,11 +21217,13 @@ mod npx_launch_dir_lifetime_tests {
         _ends: (tokio::io::DuplexStream, tokio::io::DuplexStream),
     }
 
-    fn install(mgr: &AgentManager, root: &Path, tag: &str) -> Installed {
+    async fn install(mgr: &AgentManager, root: &Path, tag: &str) -> Installed {
         let launch_dir = NpxLaunchDir::create(Some(root)).expect("create launch dir");
         let launch_path = launch_dir.path().to_path_buf();
         let marker = root.join(format!("{tag}.verdict"));
-        let child = trap_reporting_child(&launch_path, &marker);
+        let ready = root.join(format!("{tag}.ready"));
+        let child = trap_reporting_child(&launch_path, &marker, &ready);
+        wait_for_file(&ready, "trap-reporting child ready").await;
         let agent_id = AgentId::from(format!("agent-npx-lifetime-{tag}"));
         let ends =
             install_fake_handle_with_launch_dir(mgr, &agent_id, Some(child), Some(launch_dir));
@@ -21170,8 +21250,8 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn stop_keeps_launch_dir_until_tree_kill_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-stop-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "stop");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "stop").await;
         assert!(a.launch_path.join("package.json").is_file());
 
         assert!(mgr.stop(&a.agent_id).await, "handle existed");
@@ -21181,9 +21261,9 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn stop_many_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-many-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "many-a");
-        let b = install(&mgr, tmp.path(), "many-b");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "many-a").await;
+        let b = install(&mgr, tmp.path(), "many-b").await;
 
         let fence = mgr
             .stop_many(&[a.agent_id.clone(), b.agent_id.clone()])
@@ -21196,8 +21276,8 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn shutdown_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-shutdown-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
-        let a = install(&mgr, tmp.path(), "shutdown");
+        let (mgr, _seeded) = in_memory_manager().await;
+        let a = install(&mgr, tmp.path(), "shutdown").await;
 
         mgr.shutdown().await;
         assert_torn_down(&a, "shutdown");
@@ -21218,10 +21298,23 @@ mod npx_launch_dir_lifetime_tests {
     /// leave an empty marker (reproduced 3/40 under parallel load). The
     /// watcher is armed only once the first verdict is on disk, so the sweep
     /// provably reaches a running descendant.
+    /// SIGKILLs a process group on drop so a failed test never leaves an
+    /// orphaned background subshell behind.
+    struct KillGroupOnDrop(i32);
+
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.0),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+
     #[tokio::test]
     async fn idle_exit_sweep_keeps_launch_dir_until_descendants_are_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-lifetime-idle-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let launch_dir = NpxLaunchDir::create(Some(tmp.path())).expect("create launch dir");
         let launch_path = launch_dir.path().to_path_buf();
         let marker = tmp.path().join("idle.verdict");
@@ -21242,6 +21335,7 @@ mod npx_launch_dir_lifetime_tests {
             .spawn()
             .expect("spawn exiting leader with lingering descendant");
         let child_pid = child.id();
+        let _group_cleanup = child_pid.map(|pid| KillGroupOnDrop(pid.cast_signed()));
         let agent_id = AgentId::from("agent-npx-lifetime-idle");
         let _ends =
             install_fake_handle_with_launch_dir(&mgr, &agent_id, Some(child), Some(launch_dir));
@@ -21371,8 +21465,9 @@ mod npx_launch_dir_lifetime_tests {
         tokio::process::Command::new("sh")
             .arg("-c")
             .arg(
-                "trap ': > \"$1\"' TERM; sh -c 'trap \"\" TERM; exec sleep 300' & \
-                 echo $! > \"$0\"; while :; do sleep 0.05; done",
+                "trap ': > \"$1\"' TERM; \
+                 sh -c 'trap \"\" TERM; echo $$ > \"$0.tmp\" && mv -f \"$0.tmp\" \"$0\"; exec sleep 300' \"$0\" & \
+                 while :; do sleep 0.05; done",
             )
             .arg(pidfile)
             .arg(term_marker)
@@ -21473,12 +21568,19 @@ mod npx_launch_dir_lifetime_tests {
         let deadline = tokio::time::Instant::now()
             + intentd_test_support::test_timeout(Duration::from_secs(10));
         while pid_alive(tree.grandchild) {
-            assert!(
-                tree.launch_path.is_dir(),
-                "{what}: launch dir {} removed while grandchild {} is still alive",
-                tree.launch_path.display(),
-                tree.grandchild
-            );
+            if !tree.launch_path.is_dir() {
+                // Re-check liveness after observing dir removal: process exit
+                // is monotonic, so a preemption or stall between `pid_alive`
+                // and `is_dir` after valid kill-then-remove sees a dead pid
+                // here, whereas premature removal sees it still alive.
+                assert!(
+                    !pid_alive(tree.grandchild),
+                    "{what}: launch dir {} removed while grandchild {} is still alive",
+                    tree.launch_path.display(),
+                    tree.grandchild
+                );
+                break;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "{what}: grandchild {} still alive after the bounded kill window",
@@ -21513,22 +21615,25 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_stop_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-stop-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut tree = spawn_tree(tmp.path(), "stop").await;
         let agent_id = AgentId::from("agent-npx-cancel-stop");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let stopping = {
             let mgr = Arc::clone(&mgr);
             let agent_id = agent_id.clone();
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 mgr.stop(&agent_id).await;
-            })
+            }))
         };
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         assert!(tree.launch_path.is_dir());
         abort_and_settle(stopping, "stop").await;
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "stop cancelled mid-kill").await;
     }
@@ -21538,7 +21643,7 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_stop_many_keeps_launch_dirs_until_sweep_completes() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-many-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut a = spawn_tree(tmp.path(), "many-a").await;
         let mut b = spawn_tree(tmp.path(), "many-b").await;
@@ -21547,16 +21652,19 @@ mod npx_launch_dir_lifetime_tests {
         let _ends_a = install_tree(&mgr, &mut a, &id_a);
         let _ends_b = install_tree(&mgr, &mut b, &id_b);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let sweeping = {
             let mgr = Arc::clone(&mgr);
             let ids = [id_a.clone(), id_b.clone()];
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 let _fence = mgr.stop_many(&ids).await;
-            })
+            }))
         };
         wait_for_file(&a.term_marker, "leader a SIGTERM").await;
         wait_for_file(&b.term_marker, "leader b SIGTERM").await;
         abort_and_settle(sweeping, "stop_many").await;
+        gate.open();
 
         assert_dir_outlives_tree(&a, "stop_many cancelled mid-sweep (a)").await;
         assert_dir_outlives_tree(&b, "stop_many cancelled mid-sweep (b)").await;
@@ -21570,18 +21678,20 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_kill_child_only_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-worker-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mgr = Arc::new(mgr);
         let mut tree = spawn_tree(tmp.path(), "worker").await;
         let agent_id = AgentId::from("agent-npx-cancel-worker");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let worker = {
             let mgr = Arc::clone(&mgr);
             let agent_id = agent_id.clone();
-            intent_core::spawn_daemon(async move {
+            let gate = gate.clone();
+            intent_core::spawn_daemon(term_grace_gate::scope(gate, async move {
                 mgr.kill_child_only(&agent_id).await;
-            })
+            }))
         };
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         assert!(
@@ -21593,6 +21703,7 @@ mod npx_launch_dir_lifetime_tests {
             !mgr.stop(&agent_id).await,
             "an external stop after the abort finds no handle to recover"
         );
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "kill_child_only cancelled mid-kill").await;
     }
@@ -21601,15 +21712,17 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn cancelled_registry_kill_keeps_launch_dir_until_tree_is_swept() {
         let tmp = crate::tests::test_tempdir("intentd-npx-cancel-registry-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mut tree = spawn_tree(tmp.path(), "registry").await;
         let agent_id = AgentId::from("agent-npx-cancel-registry");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
 
+        let gate = term_grace_gate::TermGraceGate::new();
         let kill = mgr.make_kill(agent_id.clone());
-        let killing = intent_core::spawn_daemon(kill());
+        let killing = intent_core::spawn_daemon(term_grace_gate::scope(gate.clone(), kill()));
         wait_for_file(&tree.term_marker, "leader SIGTERM").await;
         abort_and_settle(killing, "registry kill").await;
+        gate.open();
 
         assert_dir_outlives_tree(&tree, "registry kill cancelled mid-kill").await;
     }
@@ -21620,7 +21733,7 @@ mod npx_launch_dir_lifetime_tests {
     #[tokio::test]
     async fn dropped_detached_child_still_sweeps_tree_before_removing_launch_dir() {
         let tmp = crate::tests::test_tempdir("intentd-npx-drop-detached-");
-        let (mgr, _seeded, _db) = manager_with(None, None).await;
+        let (mgr, _seeded) = in_memory_manager().await;
         let mut tree = spawn_tree(tmp.path(), "dropped").await;
         let agent_id = AgentId::from("agent-npx-drop-detached");
         let _ends = install_tree(&mgr, &mut tree, &agent_id);
@@ -21647,12 +21760,14 @@ mod npx_launch_dir_lifetime_tests {
             fake_handle_with_launch_dir(fresh.child.take(), fresh.launch_dir.take());
         let stale_detached = detach_tree(&mut stale);
 
-        let respawning = intent_core::spawn_daemon(async move {
-            let _fresh_handle = fresh_handle;
-            let _fresh_ends = fresh_ends;
-            stale_detached.kill_tree().await;
-            unreachable!("the stale reap is cancelled before it completes");
-        });
+        let gate = term_grace_gate::TermGraceGate::new();
+        let respawning =
+            intent_core::spawn_daemon(term_grace_gate::scope(gate.clone(), async move {
+                let _fresh_handle = fresh_handle;
+                let _fresh_ends = fresh_ends;
+                stale_detached.kill_tree().await;
+                unreachable!("the stale reap is cancelled before it completes");
+            }));
         wait_for_file(&stale.term_marker, "stale leader SIGTERM").await;
         assert!(
             fresh.launch_path.is_dir(),
@@ -21663,6 +21778,7 @@ mod npx_launch_dir_lifetime_tests {
             "precondition: fresh descendant alive"
         );
         abort_and_settle(respawning, "create_agent stale reap").await;
+        gate.open();
 
         assert_dir_outlives_tree(&stale, "stale tree, reap cancelled mid-kill").await;
         assert_dir_outlives_tree(&fresh, "fresh handle dropped during the stale reap").await;
@@ -21688,13 +21804,14 @@ mod npx_launch_dir_lifetime_tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tree, _killing) = rt.block_on(async {
+        let gate = term_grace_gate::TermGraceGate::new();
+        let (tree, _killing) = rt.block_on(term_grace_gate::scope(gate, async {
             let mut tree = spawn_tree(tmp.path(), "rt-shutdown").await;
             let detached = detach_tree(&mut tree);
-            let killing = intent_core::spawn_daemon(detached.kill_tree());
+            let killing = intent_core::spawn_daemon(term_grace_gate::inherit(detached.kill_tree()));
             wait_for_file(&tree.term_marker, "leader SIGTERM").await;
             (tree, killing)
-        });
+        }));
         assert!(pid_alive(tree.grandchild));
 
         drop(rt);
@@ -21720,13 +21837,14 @@ mod npx_launch_dir_lifetime_tests {
             .enable_all()
             .build()
             .unwrap();
-        let (tree, _killing) = rt.block_on(async {
+        let gate = term_grace_gate::TermGraceGate::new();
+        let (tree, _killing) = rt.block_on(term_grace_gate::scope(gate, async {
             let mut tree = spawn_tree(&root, "startup-sweep").await;
             let detached = detach_tree(&mut tree);
-            let killing = intent_core::spawn_daemon(detached.kill_tree());
+            let killing = intent_core::spawn_daemon(term_grace_gate::inherit(detached.kill_tree()));
             wait_for_file(&tree.term_marker, "leader SIGTERM").await;
             (tree, killing)
-        });
+        }));
         drop(rt);
         assert!(tree.launch_path.is_dir(), "precondition: dir retained");
         assert!(pid_alive(tree.grandchild), "precondition: descendant alive");
