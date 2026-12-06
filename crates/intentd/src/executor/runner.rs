@@ -136,6 +136,16 @@ pub(crate) struct ProviderLaunch {
     pub extra_env: BTreeMap<String, String>,
 }
 
+impl ProviderLaunch {
+    /// True when this launch spawns via `npx` rather than a resolved binary
+    /// (matches [`SpawnOptions::via_npx`]).
+    pub(super) fn via_npx(&self) -> bool {
+        self.binary.is_none()
+            && self.npx_fallback_binary.is_some()
+            && self.npx_fallback_package.is_some()
+    }
+}
+
 /// The machine's shared agent limits, which local agents count against
 /// too. A launch they deny is refused, never queued.
 pub(crate) trait Admission: Send + Sync {
@@ -379,6 +389,7 @@ const COLD_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(90);
 /// See [`Inner::start_timeouts`].
 struct StartTimeouts {
     warm: Duration,
+    warm_npx: Duration,
     cold: Duration,
     /// A link bound and no provider has started since.
     cold_pending: bool,
@@ -387,9 +398,11 @@ struct StartTimeouts {
 impl Default for StartTimeouts {
     fn default() -> Self {
         let warm = intent_acp::initialize_timeout();
+        let warm_npx = warm.max(intent_acp::NPX_INITIALIZE_TIMEOUT);
         Self {
             warm,
-            cold: warm.max(COLD_INITIALIZE_TIMEOUT),
+            warm_npx,
+            cold: warm_npx.max(COLD_INITIALIZE_TIMEOUT),
             cold_pending: false,
         }
     }
@@ -1140,6 +1153,14 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn elapsed_ms(since: tokio::time::Instant) -> u64 {
+    duration_ms(since.elapsed())
+}
+
 /// Provider callbacks have no client on the node; events are only logged.
 struct NodeSink;
 
@@ -1295,21 +1316,26 @@ impl Runner {
     }
 
     /// The `initialize` timeout for a provider starting now: the cold one
-    /// for the first start since a link bound, never for a second start.
-    fn initialize_timeout(&self, second: bool) -> Duration {
+    /// for the first start since a link bound, never for a second start;
+    /// warm npx launches get at least [`intent_acp::NPX_INITIALIZE_TIMEOUT`].
+    fn initialize_timeout(&self, second: bool, via_npx: bool) -> Duration {
         let mut timeouts = lock(&self.inner.start_timeouts);
         if !second && std::mem::take(&mut timeouts.cold_pending) {
             timeouts.cold
+        } else if via_npx {
+            timeouts.warm_npx
         } else {
             timeouts.warm
         }
     }
 
-    /// Replace the `initialize` timeouts.
+    /// Replace the `initialize` timeouts. Warm npx launches keep at least
+    /// [`intent_acp::NPX_INITIALIZE_TIMEOUT`].
     #[cfg(test)]
     pub(super) fn set_initialize_timeouts(&self, warm: Duration, cold: Duration) {
         let mut timeouts = lock(&self.inner.start_timeouts);
         timeouts.warm = warm;
+        timeouts.warm_npx = warm.max(intent_acp::NPX_INITIALIZE_TIMEOUT);
         timeouts.cold = cold;
     }
 
@@ -2102,6 +2128,7 @@ impl Runner {
         ready: watch::Sender<Option<Arc<Ready>>>,
         mut stop: oneshot::Receiver<()>,
     ) {
+        let launch_started = tokio::time::Instant::now();
         let output = agent.prepared.then(|| {
             let output = SetupOutput::new(agent.id.clone(), self.inner.head.clone());
             *lock(&agent.setup_output) = Some(output.clone());
@@ -2244,6 +2271,14 @@ impl Runner {
                 unrestored,
                 fresh,
             })) => {
+                tracing::info!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    fresh,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    "node: agent start step prepared"
+                );
+                let setup_started = tokio::time::Instant::now();
                 *lock(&agent.worktree) = Some(cwd.clone());
                 *lock(&agent.tmp) = Some(tmp.clone());
                 let mut settled = match &output {
@@ -2263,6 +2298,14 @@ impl Runner {
                 if output.is_some() && !settled.stopped {
                     unsent_submodules(&mut settled, &cwd).await;
                 }
+                tracing::info!(
+                    agent = %agent.id,
+                    provider = %agent.provider,
+                    stopped = settled.stopped,
+                    elapsed_ms = elapsed_ms(launch_started),
+                    step_ms = elapsed_ms(setup_started),
+                    "node: agent start step setup done"
+                );
                 // Shown before a retry can start (it needs `setup_output`
                 // cleared), so the retry's state is never overwritten.
                 agent.setup_view.set_overlay(settled.overlay.take());
@@ -2289,6 +2332,7 @@ impl Runner {
                     if let Some(socket) = &forge_socket {
                         helper_env.extend(Self::forge_fetch_env(&agent, socket));
                     }
+                    let ws_api_started = tokio::time::Instant::now();
                     self.find_skills(&agent, &cwd).await;
                     match workspace_api::serve(
                         &agent.id,
@@ -2304,7 +2348,17 @@ impl Runner {
                             "{}: the workspace API server did not start: {error}",
                             codes::START
                         ))),
-                        Ok((bridge, mcp)) => Ok((bridge, mcp, cwd, tmp, helper_env)),
+                        Ok((bridge, mcp)) => {
+                            tracing::info!(
+                                agent = %agent.id,
+                                provider = %agent.provider,
+                                mcp_servers = mcp.len(),
+                                elapsed_ms = elapsed_ms(launch_started),
+                                step_ms = elapsed_ms(ws_api_started),
+                                "node: agent start step workspace API served"
+                            );
+                            Ok((bridge, mcp, cwd, tmp, helper_env))
+                        }
                     }
                 }
             }
@@ -2313,7 +2367,10 @@ impl Runner {
             Err(error) => (None, error),
             Ok((bridge, mcp, cwd, tmp, helper_env)) => {
                 let mut retried = false;
+                let via_npx = launch.via_npx();
                 let result = loop {
+                    let attempt_num: u8 = if retried { 2 } else { 1 };
+                    let spawn_started = tokio::time::Instant::now();
                     let spawned = self.start(
                         &agent,
                         (&launch, profile.as_ref()),
@@ -2325,7 +2382,18 @@ impl Runner {
                         Ok(spawned) => spawned,
                         Err(error) => break (None, Some(format!("{}: {error}", codes::START))),
                     };
-                    let timeout = self.initialize_timeout(retried);
+                    let timeout = self.initialize_timeout(retried, via_npx);
+                    tracing::info!(
+                        agent = %agent.id,
+                        provider = %agent.provider,
+                        attempt = attempt_num,
+                        pid = child.id(),
+                        via_npx,
+                        timeout_ms = duration_ms(timeout),
+                        elapsed_ms = elapsed_ms(launch_started),
+                        step_ms = elapsed_ms(spawn_started),
+                        "node: agent start step provider spawned"
+                    );
                     let outcome = self
                         .attempt(
                             &agent,
@@ -2334,6 +2402,7 @@ impl Runner {
                             &mut stop,
                             &ready,
                             (&cwd, mcp.clone()),
+                            (launch_started, attempt_num),
                         )
                         .await;
                     serve.abort();
@@ -3049,6 +3118,10 @@ impl Runner {
 
     /// Supervise one start of the provider, then clean up after it: its
     /// process tree, and whatever it left behind.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private step of run_agent over its locals"
+    )]
     async fn attempt(
         &self,
         agent: &Agent,
@@ -3057,6 +3130,7 @@ impl Runner {
         stop: &mut oneshot::Receiver<()>,
         ready: &watch::Sender<Option<Arc<Ready>>>,
         (cwd, mcp): (&std::path::Path, Vec<intent_acp::session::McpServer>),
+        timing: (tokio::time::Instant, u8),
     ) -> Outcome {
         // Read before waiting: a reaped child no longer reports it, and its
         // process group can outlive it.
@@ -3086,6 +3160,7 @@ impl Runner {
                 ready,
                 (cwd, mcp),
                 (pid, &agent.descendants),
+                timing,
             )
             .await;
         if let Some(tracker) = tracker {
@@ -3116,6 +3191,7 @@ impl Runner {
         ready: &watch::Sender<Option<Arc<Ready>>>,
         (cwd, mcp): (&std::path::Path, Vec<intent_acp::session::McpServer>),
         (pid, descendants): (Option<u32>, &Descendants),
+        (launch_started, attempt_num): (tokio::time::Instant, u8),
     ) -> Outcome {
         // The agent's workspace MCP server and its proxied user servers ride
         // `session/new`, which every ACP agent accepts stdio servers on.
@@ -3131,22 +3207,81 @@ impl Runner {
                 recorded.provider == agent.provider && recorded.model == agent.model
             });
         let setup = async {
+            let init_started = tokio::time::Instant::now();
+            tracing::info!(
+                agent = %agent.id,
+                provider = %agent.provider,
+                attempt = attempt_num,
+                pid,
+                timeout_ms = duration_ms(initialize_timeout),
+                elapsed_ms = elapsed_ms(launch_started),
+                "node: agent start step initialize sent"
+            );
             let handshake =
-                intent_acp::handshake_within(connection, &launch.config, initialize_timeout)
-                    .await?;
+                match intent_acp::handshake_within(connection, &launch.config, initialize_timeout)
+                    .await
+                {
+                    Ok(handshake) => {
+                        tracing::info!(
+                            agent = %agent.id,
+                            provider = %agent.provider,
+                            attempt = attempt_num,
+                            pid,
+                            elapsed_ms = elapsed_ms(launch_started),
+                            step_ms = elapsed_ms(init_started),
+                            "node: agent start step initialize answered"
+                        );
+                        handshake
+                    }
+                    Err(error) => {
+                        let stderr: Vec<String> = connection
+                            .recent_stderr()
+                            .into_iter()
+                            .map(|line| agent.redactor.text(line))
+                            .collect();
+                        let timed_out = matches!(
+                            &error,
+                            intent_acp::AcpError::Timeout(method) if method == "initialize"
+                        );
+                        tracing::warn!(
+                            agent = %agent.id,
+                            provider = %agent.provider,
+                            attempt = attempt_num,
+                            pid,
+                            timed_out,
+                            elapsed_ms = elapsed_ms(launch_started),
+                            step_ms = elapsed_ms(init_started),
+                            stderr_lines = stderr.len(),
+                            stderr = ?stderr,
+                            "node: agent start step initialize failed"
+                        );
+                        return Err(error);
+                    }
+                };
+            let session_started = tokio::time::Instant::now();
             if let Some(recorded) = recorded
                 .filter(|_| intent_acp::session::supports_load_session(&handshake.initialize))
             {
                 match load_recorded(agent, connection, cwd, mcp.clone(), &recorded.session_id).await
                 {
                     Ok(options) => {
-                        return Ok((recorded.session_id, options, Some(recorded.effort_default)))
+                        tracing::info!(
+                            agent = %agent.id,
+                            provider = %agent.provider,
+                            attempt = attempt_num,
+                            pid,
+                            elapsed_ms = elapsed_ms(launch_started),
+                            step_ms = elapsed_ms(session_started),
+                            "node: agent start step session/load done"
+                        );
+                        return Ok((recorded.session_id, options, Some(recorded.effort_default)));
                     }
                     Err(error) => {
                         tracing::warn!(agent = %agent.id, %error, "node: could not load the agent's provider session; starting a new one");
                     }
                 }
             }
+            let session_new_started = tokio::time::Instant::now();
             let session = intent_acp::session::new_session(
                 connection,
                 cwd,
@@ -3154,6 +3289,15 @@ impl Runner {
                 agent.session_meta.new.clone(),
             )
             .await?;
+            tracing::info!(
+                agent = %agent.id,
+                provider = %agent.provider,
+                attempt = attempt_num,
+                pid,
+                elapsed_ms = elapsed_ms(launch_started),
+                step_ms = elapsed_ms(session_new_started),
+                "node: agent start step session/new done"
+            );
             let options = session
                 .config_options
                 .map(|options| serde_json::json!(options));
