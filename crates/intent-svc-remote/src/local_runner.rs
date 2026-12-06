@@ -102,7 +102,15 @@ pub(crate) async fn ensure(feature: &RemoteFeature, svc: &Services) -> Result<Op
     };
     let mut process = feature.local_runner.process.lock().await;
     let ready = async {
-        let status = match call(&dir, "system.status", None).await {
+        // `intentd call` on a folder with no runner writes default settings
+        // (listener off), which `prepare` would then keep: ask only a runner
+        // that has a socket.
+        let running = if dir.join("intentd.sock").exists() {
+            call(&dir, "system.status", None).await
+        } else {
+            Err(Error::Internal("the runner is not running".into()))
+        };
+        let status = match running {
             Ok(status) if port_of(&status).is_some() => status,
             _ => {
                 prepare(&dir)?;
@@ -168,9 +176,11 @@ async fn wait_listening(
         .map_or(START_WAIT, Duration::from_secs);
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        if let Ok(status) = call(dir, "system.status", None).await {
-            if port_of(&status).is_some() {
-                return Ok(status);
+        if dir.join("intentd.sock").exists() {
+            if let Ok(status) = call(dir, "system.status", None).await {
+                if port_of(&status).is_some() {
+                    return Ok(status);
+                }
             }
         }
         if let Some(Ok(Some(exit))) = process.as_mut().map(|child| child.try_wait()) {
