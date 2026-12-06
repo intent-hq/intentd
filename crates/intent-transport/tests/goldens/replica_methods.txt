@@ -32,6 +32,7 @@ agent.getQueue refuse
 agent.getSession refuse
 agent.getSessionStats refuse
 agent.getSubscriptions refuse
+agent.handOff refuse
 agent.importSession refuse
 agent.importableSessions.list refuse
 agent.list refuse

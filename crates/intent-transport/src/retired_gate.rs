@@ -34,6 +34,7 @@ pub(crate) const RETIRED_GATED_METHODS: &[&str] = &[
     "agent.dismissQuestions",
     "agent.editAndRegenerate",
     "agent.editQueuedMessage",
+    "agent.handOff",
     "agent.importSession",
     "agent.queueMessage",
     "agent.removeQueuedMessage",

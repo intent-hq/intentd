@@ -70,6 +70,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("agent.getSession", ReadOnly),
     ("agent.getSessionStats", ReadOnly),
     ("agent.getSubscriptions", ReadOnly),
+    ("agent.handOff", OwnerOnly),
     ("agent.importSession", OwnerOnly),
     ("agent.importableSessions.list", ReadOnly),
     ("agent.list", ReadOnly),

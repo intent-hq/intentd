@@ -3829,6 +3829,14 @@ async fn agent_methods(
                 .await
                 .map_err(domain_to_rpc)
         }
+        "agent.handOff" => {
+            if let Some(message) = intent_core::placement::misplaced_member(params) {
+                return Err(invalid_params(message));
+            }
+            api.agent_hand_off(Value::Object(params.clone()))
+                .await
+                .map_err(domain_to_rpc)
+        }
         "agent.markSeen" => {
             let agent_id = require_agent_id(params)?;
             let message_id = require_str_param(params, "messageId")?;

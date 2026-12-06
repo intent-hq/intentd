@@ -859,6 +859,56 @@ impl Services {
         Some(id)
     }
 
+    /// Move `from`'s in-memory watches to `to` (`agent.handOff`): the watches
+    /// it holds (renamed to `to_name`) and the watches on it, plus its
+    /// delegation groups and its membership in others'. Returns how many
+    /// watches moved and the changed groups, for the caller to persist.
+    pub(crate) fn transfer_watches_in_memory(
+        &self,
+        from: &AgentId,
+        to: &AgentId,
+        to_name: &str,
+    ) -> (usize, Vec<DelegationGroup>) {
+        let mut registry = self
+            .agent_subscriptions
+            .lock()
+            .expect("agent subscription registry poisoned");
+        let mut moved = 0;
+        for watch in &mut registry.subscriptions {
+            if &watch.parent_agent_id == from {
+                watch.parent_agent_id = to.clone();
+                to_name.clone_into(&mut watch.parent_agent_name);
+                moved += 1;
+            }
+            if &watch.child_agent_id == from {
+                watch.child_agent_id = to.clone();
+                moved += 1;
+            }
+        }
+        let mut groups = Vec::new();
+        for group in &mut registry.delegation_groups {
+            let mut changed = false;
+            if &group.parent_agent_id == from {
+                group.parent_agent_id = to.clone();
+                changed = true;
+            }
+            for list in [
+                &mut group.expected_agent_ids,
+                &mut group.completed_agent_ids,
+                &mut group.deleted_agent_ids,
+            ] {
+                for id in list.iter_mut().filter(|id| *id == from) {
+                    *id = to.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                groups.push(group.clone());
+            }
+        }
+        (moved, groups)
+    }
+
     /// All watches registered by `parent_agent_id`, regardless of workspace
     /// (consumed by `agent.getSubscriptions` + delivery/cleanup).
     pub(crate) fn list_watches_for_parent(

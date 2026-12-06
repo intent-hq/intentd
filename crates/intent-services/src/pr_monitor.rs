@@ -5561,6 +5561,25 @@ impl Services {
     /// — it no longer owns the monitor — so the same deferral backstop as
     /// `cancelled`/`completed` runs afterwards: a child whose last monitor
     /// just left it must settle its parent's deferred completion watch.
+    /// Announce a monitor that `agent.handOff` moved from `former` to its
+    /// new owner: `prMonitor:registered` with `adoptedFrom`, as an adoption.
+    /// The former owner is not woken: it is about to retire.
+    pub(crate) async fn announce_transferred_pr_monitor(
+        &self,
+        monitor_id: &intent_core::PrMonitorId,
+        former: &AgentId,
+    ) {
+        let Ok(monitor) = self.store.get_pr_monitor(monitor_id).await else {
+            return;
+        };
+        self.emit_pr_monitor_event(
+            PR_MONITOR_REGISTERED,
+            &monitor,
+            Some(json!({ "adoptedFrom": former.0 })),
+        )
+        .await;
+    }
+
     async fn wake_former_owner_after_transfer(&self, former: &PrMonitor, adopter: &AgentId) {
         let label = monitor_label(former);
         let message =
