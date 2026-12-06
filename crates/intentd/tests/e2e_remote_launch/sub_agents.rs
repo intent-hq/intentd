@@ -729,7 +729,12 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
     let (_head, port, cfg, ws_id) = start_backend_with(
         &head_dir,
         &repo,
-        &[("MOCK_AGENT_SCRIPT_PATH", fixture.as_str())],
+        // A local mock reaches `ws.*` only through `session/new`'s
+        // `mcpServers`, which it gets with this flag.
+        &[
+            ("MOCK_AGENT_SCRIPT_PATH", fixture.as_str()),
+            ("MOCK_AGENT_SESSION_MCP", "1"),
+        ],
     )
     .await;
     let mut rpc_ws = connect(port, cfg.clone()).await;
@@ -809,15 +814,23 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
         runner_dir.join("runner.json").exists(),
         "the runner lives under the backend's data dir"
     );
+    // One folder per credential (beside it, on macOS, its short socket).
     let credentials: Vec<_> = std::fs::read_dir(runner_dir.join("executor"))
         .unwrap()
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
         .collect();
     assert_eq!(credentials.len(), 1, "one credential: {credentials:?}");
     let homes: Vec<_> = children
         .iter()
         .map(|(child_id, text)| {
-            let home = agent_home(&runner_dir, &credentials[0], child_id);
+            // The runner inherits the backend's work base
+            // (`INTENTD_EXECUTOR_WORK_DIR`, `<home>/.intentd/w` outside
+            // tests), under its own credential's folder.
+            let record = agent_record(&runner_dir, &credentials[0], child_id);
+            let home = std::path::PathBuf::from(std::fs::read_to_string(record.join("home")).unwrap());
+            assert!(home.starts_with(head_dir.join("w")), "{}", home.display());
             assert!(
                 text.contains(&*home.to_string_lossy()),
                 "{child_id} works in {}: {text}",
@@ -838,10 +851,24 @@ async fn a_local_agents_isolated_sub_agents_run_on_the_local_runner() {
     assert_eq!(runners.len(), 1, "the runner is paired once: {machines}");
     assert_eq!(runners[0]["id"], nodes[0].as_str(), "{machines}");
 
+    // The copy is a snapshot on the children's own refs: the workspace keeps
+    // the edit, nothing is staged or changed in tracked files, and the
+    // branch never carries the snapshot (the parent's turn-end auto-commit
+    // may have committed `parent.txt`).
+    let workspace = Path::new(&parent_path);
     assert_eq!(
-        git(Path::new(&parent_path), &["status", "--porcelain"]).trim(),
-        "?? parent.txt",
-        "the copy leaves the workspace checkout and its index as they were"
+        std::fs::read_to_string(workspace.join("parent.txt")).unwrap(),
+        "from parent"
+    );
+    let status = git(workspace, &["status", "--porcelain"]);
+    assert!(
+        status.lines().all(|line| line.starts_with("?? ")),
+        "the copy leaves the workspace checkout and its index as they were: {status}"
+    );
+    let branch = git(workspace, &["log", "--format=%s", "HEAD"]);
+    assert!(
+        !branch.lines().any(|subject| subject.starts_with("WIP")),
+        "the snapshot stays off the branch: {branch}"
     );
 }
 
@@ -874,7 +901,7 @@ async fn an_isolated_create_never_falls_back_to_a_shared_checkout() {
     let count = |listed: &Value| listed["agents"].as_array().map_or(0, Vec::len);
     let before = count(&ok(&mut rpc_ws, 90, "agent.list", json!({ "workspaceId": ws_id })).await);
 
-    let elsewhere = if cfg!(target_os = "windows") { "linux" } else { "windows" };
+    let elsewhere = if cfg!(target_os = "linux") { "macos" } else { "linux" };
     let refused = rpc(
         &mut rpc_ws,
         2,
