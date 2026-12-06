@@ -154,9 +154,22 @@ async fn a_due_job_runs_once_across_two_runners() {
     runner_b.abort();
 }
 
-/// Every event of the job runner, as `(level, rendered fields)`.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<(tracing::Level, String)>>>);
+/// Every event of the job runner (or of the targets under `prefix`), as
+/// `(level, rendered fields)`.
+#[derive(Clone)]
+struct Captured(Arc<Mutex<Vec<(tracing::Level, String)>>>, &'static str);
+
+impl Default for Captured {
+    fn default() -> Self {
+        Self::under("intent_services::jobs")
+    }
+}
+
+impl Captured {
+    fn under(prefix: &'static str) -> Self {
+        Self(Arc::default(), prefix)
+    }
+}
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
@@ -168,7 +181,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Captured {
             }
         }
         let meta = event.metadata();
-        if !meta.target().starts_with("intent_services::jobs") {
+        if !meta.target().starts_with(self.1) {
             return;
         }
         let mut fields = Fields(format!("{}: ", meta.target()));
@@ -470,10 +483,16 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
 }
 
 /// The auto-archive's flip runs inside the job lease's write guard (with
-/// the archive fence's): a sweep whose job lease another process took
-/// archives nothing (`LeaseLost`), and its run records no result.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// the archive fence's), though on a writer task of its own: a sweep whose
+/// job lease another process took archives nothing (`LeaseLost`), stops at
+/// the first workspace, and its run records no result.
+// Current thread: the archive task runs on this thread, under the
+// thread-local subscriber that captures its logs.
+#[tokio::test]
 async fn an_auto_archive_that_lost_its_job_lease_archives_nothing() {
+    let captured = Captured::under("intent_services::auto_archive");
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
     let Some(pool) = pool().await else { return };
     let tenant = format!("job-runner-archive-guard-{}", run_id());
     let dir = tempfile::tempdir().unwrap();
@@ -536,5 +555,18 @@ async fn an_auto_archive_that_lost_its_job_lease_archives_nothing() {
         .unwrap()
         .unwrap();
     assert!(!status.finished, "the lost run records no result");
+    let lost: Vec<_> = captured
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, fields)| fields.contains("lease lost; stopping"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        lost.len(),
+        1,
+        "the archive failed with LeaseLost and the sweep stopped there: {lost:?}"
+    );
     runner.abort();
 }

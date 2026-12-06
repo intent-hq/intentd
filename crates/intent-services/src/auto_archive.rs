@@ -134,8 +134,9 @@ pub(crate) enum IdleArchive {
     NoLongerDue,
     AgentRunning,
     Failed,
-    /// The archive failed with `LeaseLost`: the job lease (or the archive
-    /// fence) is gone, and every later write would fail the same way.
+    /// The archive failed with `LeaseLost`: the job lease or the
+    /// workspace's archive fence is gone. The sweep stops there (a lost job
+    /// lease fails every later write); the rest wait for the next run.
     LeaseLost,
 }
 
@@ -191,7 +192,8 @@ impl Services {
 
     /// [`Self::sweep_auto_archive_after`] under a job lease's `fence`: the
     /// sweep stops before the next workspace once the fence fired, the
-    /// drain began, or an archive failed with `LeaseLost`.
+    /// drain began, or an archive failed with `LeaseLost` (logged as
+    /// `"auto-archive: lease lost; stopping"`).
     async fn sweep_auto_archive_fenced(
         &self,
         days: Option<u32>,
@@ -255,7 +257,26 @@ impl Services {
                 report.skipped += 1;
                 continue;
             }
-            match self.archive_if_still_idle(&ws.id, cutoff).await {
+            // The archive runs on a writer task of its own, which inherits
+            // the job lease's write guard, so a run the job runner drops
+            // (its lease lost, the drain) cannot cut an archive short
+            // between its commit and its tail: the task finishes it.
+            let this = self.clone();
+            let id = ws.id.clone();
+            let Some(archive) =
+                self.store_tasks
+                    .spawn_draining(intent_store::inherit_lease_write_guards(async move {
+                        this.archive_if_still_idle(&id, cutoff).await
+                    }))
+            else {
+                // The writer tasks are closed: the daemon is stopping.
+                break;
+            };
+            let outcome = archive.await.unwrap_or_else(|e| {
+                tracing::warn!(workspace = %ws.id, error = %e, "auto-archive: archive task failed");
+                IdleArchive::Failed
+            });
+            match outcome {
                 IdleArchive::Archived => {
                     report.archived += 1;
                     tracing::info!(
