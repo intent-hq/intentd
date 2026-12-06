@@ -35,6 +35,24 @@ impl RepositoryConnectionDirectory {
         self.provider_clock.lock().unwrap().clone()
     }
 
+    /// The wall time GitLab clients built here use: the test provider clock
+    /// when one is set, else the system clock. Code that judges a provider
+    /// quota deadline compares it against this, never a separate clock.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "only test builds carry the provider clock read here"
+        )
+    )]
+    pub(crate) fn wall_now(&self) -> std::time::SystemTime {
+        #[cfg(test)]
+        if let Some(clock) = self.provider_clock() {
+            return clock();
+        }
+        std::time::SystemTime::now()
+    }
+
     pub(crate) fn reserve_mutation(
         &self,
         kind: RepositoryMutationKind,

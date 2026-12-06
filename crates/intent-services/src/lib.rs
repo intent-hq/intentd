@@ -128,6 +128,7 @@ mod bundled_cli;
 mod capability;
 #[doc(hidden)]
 pub mod checkout_transfer;
+mod claude_account_models;
 #[cfg(all(test, unix))]
 mod claude_adapter_contract;
 mod clone_ops;
@@ -334,7 +335,7 @@ mod runtime_config;
 mod sender_attribution_tests;
 mod work_leases;
 pub mod worktree_presence;
-pub use feature_ports::CommandScriptActivity;
+pub use feature_ports::{agent_terminal_scope, CommandScriptActivity};
 mod search_ops;
 pub mod secret_requests;
 mod sentry_ops;
@@ -22656,8 +22657,18 @@ impl WorkspaceApi for Services {
             // auto-commit) never sees the agent's edit. FE/user writes (no
             // agent caller) stay unattributed.
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "modified")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "modified",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -22685,8 +22696,18 @@ impl WorkspaceApi for Services {
             let result = file_ops::create_bytes(&root, &path, &content)?;
             // Attribution as for `file_write` (monorepo#939).
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "added")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "added",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -22743,8 +22764,18 @@ impl WorkspaceApi for Services {
             // Attribution (monorepo#939): agent-context deletes land on
             // `tracked_changes` like the ACP `file:changed` delete action does.
             if let Some(agent) = caller_agent_id.as_ref() {
-                record_agent_file_mutation(&store, &workspace_id, agent, &root, &path, "deleted")
-                    .await;
+                let default_provider =
+                    crate::agent_session::derived_default_provider(&self.effective_settings());
+                record_agent_file_mutation(
+                    &store,
+                    &workspace_id,
+                    agent,
+                    default_provider.as_deref(),
+                    &root,
+                    &path,
+                    "deleted",
+                )
+                .await;
             }
             Ok(result)
         })
@@ -22819,11 +22850,14 @@ impl WorkspaceApi for Services {
                             "file.rename: attributing a large directory move"
                         );
                     }
+                    let default_provider =
+                        crate::agent_session::derived_default_provider(&self.effective_settings());
                     for rel in moved {
                         record_agent_file_mutation(
                             &store,
                             &workspace_id,
                             agent,
+                            default_provider.as_deref(),
                             &root,
                             &format!("{old_path}/{rel}"),
                             "deleted",
@@ -22833,6 +22867,7 @@ impl WorkspaceApi for Services {
                             &store,
                             &workspace_id,
                             agent,
+                            default_provider.as_deref(),
                             &root,
                             &format!("{new_path}/{rel}"),
                             "added",
@@ -22840,10 +22875,13 @@ impl WorkspaceApi for Services {
                         .await;
                     }
                 } else {
+                    let default_provider =
+                        crate::agent_session::derived_default_provider(&self.effective_settings());
                     record_agent_file_mutation(
                         &store,
                         &workspace_id,
                         agent,
+                        default_provider.as_deref(),
                         &root,
                         &old_path,
                         "deleted",
@@ -22853,6 +22891,7 @@ impl WorkspaceApi for Services {
                         &store,
                         &workspace_id,
                         agent,
+                        default_provider.as_deref(),
                         &root,
                         &new_path,
                         "added",
@@ -40977,6 +41016,7 @@ async fn record_agent_file_mutation(
     store: &Store,
     workspace_id: &WorkspaceId,
     agent: &AgentId,
+    configured_default: Option<&str>,
     root: &str,
     path: &str,
     fallback_status: &str,
@@ -41066,6 +41106,7 @@ async fn record_agent_file_mutation(
         store,
         workspace_id,
         Some(agent.as_str()),
+        configured_default,
         lines_added,
         lines_deleted,
     )

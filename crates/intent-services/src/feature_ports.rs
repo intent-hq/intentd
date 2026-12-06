@@ -1077,14 +1077,21 @@ pub trait RuntimePort: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<HostExecutionContext>>;
 
     /// The ACP terminal host an agent session's provider drives: PTY
-    /// terminals on the shared host, spawned through a shell when
-    /// `terminal_requires_shell`, defaulting to `session_cwd`.
+    /// terminals on the shared host, scoped to `agent_id`, spawned through a
+    /// shell when `terminal_requires_shell`, defaulting to `session_cwd`.
     fn agent_terminal_host(
         &self,
         svc: &Services,
+        agent_id: &AgentId,
         terminal_requires_shell: bool,
         session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost>;
+}
+
+/// Deterministic `PtyHost` scope for ACP terminals spawned by `agent_id`.
+#[must_use]
+pub fn agent_terminal_scope(agent_id: &AgentId) -> String {
+    format!("agent:{}", agent_id.0)
 }
 
 /// A workspace's script closing mark ([`RuntimePort::close_workspace_scripts`]):
@@ -2828,6 +2835,7 @@ impl RuntimePort for UnavailableRuntime {
     fn agent_terminal_host(
         &self,
         _svc: &Services,
+        _agent_id: &AgentId,
         _terminal_requires_shell: bool,
         _session_cwd: Option<PathBuf>,
     ) -> Arc<dyn intent_acp::TerminalHost> {
