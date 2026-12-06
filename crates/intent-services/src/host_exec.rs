@@ -420,6 +420,9 @@ fn build_command_with_captured(
     for (k, v) in intent_git::identity::commit_identity_env(cwd_resolved) {
         cmd.env(k, v);
     }
+    // Strip macOS launchd's `XPC_FLAGS` before applying caller overrides so
+    // inherited launchd state does not break child DNS resolution.
+    cmd.env_remove(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV);
     for (k, v) in &args.env {
         cmd.env(k, v);
     }
@@ -1078,6 +1081,40 @@ mod tests {
             envs.get("INTENT_TEST_OVERRIDDEN").map(String::as_str),
             Some("caller-wins"),
             "caller env wins over captured"
+        );
+    }
+
+    #[test]
+    fn build_command_scrubs_launchd_xpc_flags_unless_caller_overrides() {
+        let mut captured = BTreeMap::new();
+        captured.insert(
+            intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV.to_string(),
+            "0x2".to_string(),
+        );
+        let args = HostExecArgs {
+            command: "echo".to_string(),
+            args: vec![],
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: None,
+            workspace_id: None,
+        };
+        let cmd = build_command_with_captured(&args, None, &captured);
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+
+        let override_args = HostExecArgs {
+            env: btree(&[(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV, "explicit")]),
+            ..args
+        };
+        let override_cmd = build_command_with_captured(&override_args, None, &captured);
+        assert_eq!(
+            cmd_envs(&override_cmd)
+                .get(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV)
+                .map(String::as_str),
+            Some("explicit")
         );
     }
 
