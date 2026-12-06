@@ -2128,6 +2128,36 @@ mod session_tests {
         assert!(meta_call.name_authoritative);
         assert_eq!(meta_call.input["summary"], "Read workspace details");
 
+        // A flat Antigravity 1.5.25+ MCP call carrying an object-valued
+        // `arguments` parameter alongside sibling parameters must preserve the
+        // complete flat input instead of treating it as the legacy envelope.
+        let agy_flat_with_arguments_param = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "mcp-flat-args-param-1",
+            "title": "Run mcp_custom_dispatch",
+            "kind": "other",
+            "status": "pending",
+            "rawInput": {
+                "arguments": { "flag": true },
+                "target": "prod",
+                "toolSummary": "Dispatch action"
+            },
+            "_meta": {
+                "is_mcp_tool_call": true,
+                "mcp": { "tool": "dispatch", "server": "custom" }
+            }
+        });
+        let Some(MappedUpdate::ToolCall(flat_args_call)) = session::map_session_update(
+            &serde_json::from_value(agy_flat_with_arguments_param).unwrap(),
+        ) else {
+            panic!("tool call expected")
+        };
+        assert_eq!(flat_args_call.tool_name, "custom_dispatch");
+        assert!(flat_args_call.name_authoritative);
+        assert_eq!(flat_args_call.input["arguments"], json!({ "flag": true }));
+        assert_eq!(flat_args_call.input["target"], "prod");
+        assert_eq!(flat_args_call.input["toolSummary"], "Dispatch action");
+
         // A foreign Antigravity MCP tool whose arguments happen to look like
         // workspace_api keeps its authoritative `{server}_{tool}` name.
         let agy_foreign = json!({

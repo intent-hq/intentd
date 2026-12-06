@@ -973,25 +973,31 @@ fn resolve_input_and_name(
                 .and_then(Value::as_str),
         ) {
             let rewritten = format!("{server}_{tool}");
-            let title_matches = title == rewritten
-                || strip_run_mcp_title_wrapper(title)
-                    .strip_prefix("mcp_")
-                    .is_some_and(|rest| rest == rewritten);
-            if title_matches {
-                if let Some(arguments) = raw_input
-                    .and_then(|v| v.get("arguments"))
-                    .and_then(Value::as_object)
-                {
-                    let mut input = arguments.clone();
-                    if let Some(acp_title) = raw_input.and_then(|v| v.get("_acpTitle")) {
-                        input.insert("_acpTitle".into(), acp_title.clone());
+            let is_legacy_title = title == rewritten;
+            let is_flat_mcp_title = strip_run_mcp_title_wrapper(title)
+                .strip_prefix("mcp_")
+                .is_some_and(|rest| rest == rewritten);
+            if is_legacy_title {
+                if let Some(obj) = raw_input.and_then(Value::as_object) {
+                    if let Some(arguments) = obj.get("arguments").and_then(Value::as_object) {
+                        if obj
+                            .keys()
+                            .all(|k| matches!(k.as_str(), "arguments" | "_acpTitle"))
+                        {
+                            let mut input = arguments.clone();
+                            if let Some(acp_title) = obj.get("_acpTitle") {
+                                input.insert("_acpTitle".into(), acp_title.clone());
+                            }
+                            return (
+                                Value::Object(input),
+                                strip_workspace_mcp_affix(&rewritten),
+                                true,
+                            );
+                        }
                     }
-                    return (
-                        Value::Object(input),
-                        strip_workspace_mcp_affix(&rewritten),
-                        true,
-                    );
                 }
+            }
+            if is_legacy_title || is_flat_mcp_title {
                 return (
                     raw_input.cloned().unwrap_or(Value::Null),
                     strip_workspace_mcp_affix(&rewritten),
