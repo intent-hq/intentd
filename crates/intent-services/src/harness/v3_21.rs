@@ -1,8 +1,8 @@
-//! Harness 3.21: 3.20 with one common-layer addition. `### Isolated
-//! sub-agents` tells agents to pass `isolated: true` when parallel
-//! sub-agents would collide, instead of making worktrees by hand (methods/
-//! nodes.md "Isolated sub-agents"). Sessions stamped 3.20 and older keep the
-//! previous `common.md`.
+//! Harness 3.21: 3.20 with one common-layer sentence under "Delegating
+//! Tasks": pass `isolated: true` when parallel sub-agents would collide,
+//! instead of making worktrees by hand (methods/nodes.md "Isolated
+//! sub-agents"). The refusal and per-task details live in `ws.help("agent")`.
+//! Sessions stamped 3.20 and older keep the previous `common.md`.
 
 use super::{Doctrine, HarnessEntry};
 
@@ -38,17 +38,16 @@ mod tests {
         assert_eq!(V3_21.workspace, V3_20.workspace);
         assert_eq!(V3_21.chat, V3_20.chat);
 
-        let section = "### Isolated sub-agents\n";
-        assert!(!V3_20.common.contains(section));
-        assert!(V3_21.common.contains(section));
-        assert!(V3_21.common.contains("`isolated: true`"));
-        assert!(V3_21.common.contains("`no-isolated-place`"));
-
-        let start = V3_21.common.find(section).expect("section");
-        let end = V3_21.common[start..]
-            .find("Keep delegated tasks visible")
-            .expect("next paragraph")
-            + start;
+        let sentence = "Sub-agents share your checkout: when parallel ones would collide on \
+                        files, builds or ports, pass `isolated: true` instead of making \
+                        worktrees.\n\n";
+        assert!(!V3_20.common.contains("`isolated: true`"));
+        let start = V3_21.common.find(sentence).expect("isolation sentence");
+        assert!(
+            V3_21.common[start + sentence.len()..].starts_with("Keep delegated tasks visible"),
+            "the sentence closes the delegation guidance"
+        );
+        let end = start + sentence.len();
         let without = format!("{}{}", &V3_21.common[..start], &V3_21.common[end..]);
         assert_eq!(without, V3_20.common);
     }

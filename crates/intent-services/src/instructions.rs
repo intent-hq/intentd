@@ -742,7 +742,7 @@ mod tests {
     /// The current common body: harness 3.20 keeps 3.13's trimmed doctrine
     /// (3.10's cuts plus 3.11's released inline-visuals guidance) and adds
     /// "Link other agents" beside "Link other workspaces".
-    const COMMON_LATEST: &str = V3_20.common;
+    const COMMON_LATEST: &str = V3_21.common;
 
     #[test]
     fn discussion_guidance_reaches_interactive_roles_and_respects_attention_gate() {
@@ -774,7 +774,7 @@ mod tests {
             "ws.agent.reportBlocker(reason)",
         ];
         let latest = crate::harness::latest_entry().doctrine.instructions;
-        assert!(std::ptr::eq(latest, &raw const V3_20));
+        assert!(std::ptr::eq(latest, &raw const V3_21));
         for (set, guidance_list, waiting) in [
             (&V3_8, V3_8_GUIDANCE, true),
             (latest, V3_10_GUIDANCE, false),

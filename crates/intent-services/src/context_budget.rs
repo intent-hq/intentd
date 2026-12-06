@@ -68,11 +68,12 @@ const REALISTIC_MAX_RATIO: f64 = 0.5;
 /// chars; intentd#3949), and the `setStatusMessage` `{ done? }` option and
 /// `workDone` result in the compact reference (+22 chars), and the
 /// workspace-lineage map entries and `details()` fields (+54 chars), and
-/// 3.20's "Link other agents" section in `common.md` (+373 chars). Revisit if
+/// 3.20's "Link other agents" section in `common.md` (+373 chars), and
+/// 3.21's isolated sub-agents sentence (+144 chars). Revisit if
 /// either CLI's native load can be confirmed: add it to `native_rules` and drop
 /// its row.
 const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
-    &[("droid", 59_183, 57_272), ("grok", 59_183, 57_272)];
+    &[("droid", 59_275, 57_364), ("grok", 59_275, 57_364)];
 
 /// Clean-fixture ceiling per provider: `(provider, top-level chars,
 /// sub-agent chars)`. Measured on harness 3.12: the 3.10 compact ws.*
@@ -86,22 +87,23 @@ const REALISTIC_INJECTED_RULES_CEILING: &[(&str, usize, usize)] =
 /// Intent apps), and the `setStatusMessage` `{ done? }` option and
 /// `workDone` result (+22 chars), and the workspace-lineage map entries and
 /// `details()` fields (+54 chars; children read and message their parent),
-/// and 3.20's "Link other agents" section in `common.md` (+373 chars).
+/// and 3.20's "Link other agents" section in `common.md` (+373 chars),
+/// and 3.21's isolated sub-agents sentence (+144 chars).
 /// Lower each row again as further cuts land.
 const CLEAN_CEILING: &[(&str, usize, usize)] = &[
-    ("auggie", 28_402, 26_491),
-    ("claude-code", 28_681, 26_770),
-    ("codex", 28_402, 26_491),
-    ("cortex", 28_402, 26_491),
-    ("opencode", 28_402, 26_491),
-    ("unsloth", 28_402, 26_491),
-    ("pi", 28_402, 26_491),
-    ("droid", 28_681, 26_770),
-    ("grok", 28_681, 26_770),
-    ("antigravity", 28_402, 26_491),
-    ("cursor", 28_630, 26_719),
-    ("dsh", 28_402, 26_491),
-    ("mock", 28_402, 26_491),
+    ("auggie", 28_546, 26_635),
+    ("claude-code", 28_825, 26_914),
+    ("codex", 28_546, 26_635),
+    ("cortex", 28_546, 26_635),
+    ("opencode", 28_546, 26_635),
+    ("unsloth", 28_546, 26_635),
+    ("pi", 28_546, 26_635),
+    ("droid", 28_825, 26_914),
+    ("grok", 28_825, 26_914),
+    ("antigravity", 28_546, 26_635),
+    ("cursor", 28_774, 26_863),
+    ("dsh", 28_546, 26_635),
+    ("mock", 28_546, 26_635),
 ];
 
 /// Where the fixtures' paths appear to live, so sizes do not depend on the
