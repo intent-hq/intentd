@@ -16974,7 +16974,13 @@ async fn run_message_worker(
         tracing::debug!(agent = %agent_id, compaction = %turn.id, "compaction turn starting");
         compaction::CompactionGuard::new(&mgr.services, &agent_id)
     });
+    // Whether the worker's latest turn was a compaction: a compaction-only
+    // worker (`agent.compact` with no `thenMessage`, every auto-compaction)
+    // gives the user nothing new to read, so it raises no Unread mark at the
+    // end (PROTOCOL §5.5). A later real turn from the drain clears it.
+    let mut last_turn_was_compaction: bool;
     'outer: loop {
+        last_turn_was_compaction = options.compaction.is_some();
         mgr.track_discussion_turn(&agent_id, &options);
         if crate::discussion_activity::is_discussion(options.message_metadata.as_ref()) {
             let turn = options.turn_id.as_deref().expect("discussion turn id");
@@ -18524,7 +18530,9 @@ async fn run_message_worker(
     // but only for TOP-LEVEL FOREGROUND agents (monorepo#1781): a delegated
     // child or background agent's completion is surfaced to its
     // parent/coordinator, not the user.
-    if boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await {
+    if !last_turn_was_compaction
+        && boxed_await(|| should_raise_turn_end_unread(&mgr.services, &agent_id)).await
+    {
         if let Err(e) = boxed_await(|| {
             mgr.services
                 .raise_attention(&workspace_id, WorkspaceAttention::Unread)
