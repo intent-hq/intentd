@@ -7251,6 +7251,44 @@ async fn forced_wal_checkpoint_closes_an_idle_read_connection_left_in_a_transact
     );
 }
 
+/// A stale read names the statements that opened its transaction, even after
+/// later statements ran inside it; a new transaction replaces them.
+#[tokio::test]
+async fn stale_read_connection_reports_the_statements_that_opened_it() {
+    let tmp = TempDb::new();
+    let store = store_with_wal_frames(&tmp).await;
+    let mut conn = store.read_pool().acquire().await.unwrap();
+    sqlx::query("SELECT 1").fetch_one(&mut *conn).await.unwrap();
+    assert!(crate::open_read_state(&mut conn).await.unwrap().is_none());
+
+    sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::query("SELECT count(*) FROM wal_load")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 2").fetch_one(&mut *conn).await.unwrap();
+    let open = crate::open_read_state(&mut conn)
+        .await
+        .unwrap()
+        .expect("the BEGIN left a transaction open");
+    assert!(open.explicit_transaction);
+    assert_eq!(open.opened_by, "BEGIN | SELECT count(*) FROM wal_load");
+
+    sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+    sqlx::query("SELECT 3").fetch_one(&mut *conn).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::query("SELECT count(*) + 4 FROM wal_load")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let open = crate::open_read_state(&mut conn)
+        .await
+        .unwrap()
+        .expect("the second BEGIN left a transaction open");
+    assert_eq!(open.opened_by, "BEGIN | SELECT count(*) + 4 FROM wal_load");
+    sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+}
+
 /// A read-pool transaction that never ends is an intentd bug: the drain
 /// times out on it and the tick counts the connections still in use.
 #[tokio::test]
