@@ -149,7 +149,7 @@ async fn antigravity_probe_runs_agy_acp_in_a_separate_gemini_dir() {
         serde_json::from_str(include_str!("antigravity-session-new.json")).unwrap();
     let response = json!({"jsonrpc": "2.0", "id": 2, "result": payload}).to_string();
     let bin = antigravity_mock_adapter(dir.path(), &response);
-    let fetched = super::fetch_antigravity_models_in(Some(bin), None).await;
+    let fetched = super::fetch_antigravity_models_in(Some(bin), None, None).await;
     assert_eq!(fetched.models.unwrap().len(), 6, "{:?}", fetched.warning);
     let argv = std::fs::read_to_string(dir.path().join("argv.txt")).unwrap();
     let parts: Vec<&str> = argv.split_whitespace().collect();
@@ -294,7 +294,7 @@ fi
 
     // Signed out before login.
     assert_eq!(
-        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data)).await,
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), None).await,
         Some(false)
     );
 
@@ -307,10 +307,11 @@ fi
     .unwrap();
 
     assert_eq!(
-        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data)).await,
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), None).await,
         Some(true)
     );
-    let fetched = super::fetch_antigravity_models_in(Some(bin.clone()), Some(&user_app_data)).await;
+    let fetched =
+        super::fetch_antigravity_models_in(Some(bin.clone()), Some(&user_app_data), None).await;
     assert_eq!(fetched.models.unwrap().len(), 6, "{:?}", fetched.warning);
     assert!(
         !user_app_data.join("conversations").exists(),
@@ -320,10 +321,10 @@ fi
     // Signing out removes the token; the next probe must immediately report signed-out.
     std::fs::remove_file(user_app_data.join("antigravity-oauth-token")).unwrap();
     assert_eq!(
-        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data)).await,
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), None).await,
         Some(false)
     );
-    let fetched = super::fetch_antigravity_models_in(Some(bin), Some(&user_app_data)).await;
+    let fetched = super::fetch_antigravity_models_in(Some(bin), Some(&user_app_data), None).await;
     assert!(fetched.models.is_none());
     assert_eq!(
         fetched.warning.as_deref(),
@@ -340,7 +341,7 @@ async fn antigravity_auth_accepts_valid_empty_catalog_and_detects_sign_out() {
         r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"authenticated","models":{"availableModels":[]}}}"#,
     );
     assert_eq!(
-        super::probe_antigravity_auth_in(bin, None).await,
+        super::probe_antigravity_auth_in(bin, None, None).await,
         Some(true)
     );
     let notification_then_error = format!(
@@ -350,15 +351,84 @@ async fn antigravity_auth_accepts_valid_empty_catalog_and_detects_sign_out() {
     );
     let bin = antigravity_mock_adapter(dir.path(), &notification_then_error);
     assert_eq!(
-        super::probe_antigravity_auth_in(bin.clone(), None).await,
+        super::probe_antigravity_auth_in(bin.clone(), None, None).await,
         Some(false)
     );
-    let fetched = super::fetch_antigravity_models_in(Some(bin), None).await;
+    let fetched = super::fetch_antigravity_models_in(Some(bin), None, None).await;
     assert!(fetched.models.is_none());
     assert_eq!(
         fetched.warning.as_deref(),
         Some("antigravity: authentication required")
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_api_key_profile_probe_seeds_gemini_settings_and_excludes_oauth() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let user_app_data = dir.path().join("user-home/.gemini/antigravity-cli");
+    std::fs::create_dir_all(&user_app_data).unwrap();
+    std::fs::write(user_app_data.join("antigravity-oauth-token"), "user-oauth").unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(include_str!("antigravity-session-new.json")).unwrap();
+    let session_ok = json!({"jsonrpc": "2.0", "id": 2, "result": payload}).to_string();
+    let session_unauth =
+        json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}})
+            .to_string();
+
+    let bin = dir.path().join("agy");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 1.5.25; exit 0; fi
+gemini_dir=""
+shift
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --gemini-dir ]; then gemini_dir="$2"; shift 2; continue; fi
+  shift
+done
+app_dir="$gemini_dir/antigravity-cli"
+IFS= read -r _init
+printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}'
+IFS= read -r _session
+if [ ! -f "$app_dir/antigravity-oauth-token" ] \
+  && grep -q '"modelProvider":"gemini"' "$app_dir/settings.json" 2>/dev/null \
+  && [ "$GEMINI_API_KEY" = "AIzaProbeKey123" ] \
+  && [ "$GOOGLE_GEMINI_BASE_URL" = "https://gemini.probe.invalid" ] \
+  && [ -z "${{INTENTD_ANTIGRAVITY_GEMINI_DIR:-}}" ]; then
+  printf '%s\n' '{}'
+else
+  printf '%s\n' '{}'
+fi
+"#,
+        session_ok.replace('\'', "'\"'\"'"),
+        session_unauth.replace('\'', "'\"'\"'"),
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let home = dir.path().join("profile-home");
+    let profile = intent_acp::ProfileEnv::new(
+        "antigravity@p1",
+        "f1",
+        vec![
+            ("GEMINI_API_KEY".into(), Some("AIzaProbeKey123".into())),
+            (
+                "GOOGLE_GEMINI_BASE_URL".into(),
+                Some("https://gemini.probe.invalid".into()),
+            ),
+        ],
+    )
+    .with_api_key_home(Some(&home));
+
+    assert_eq!(
+        super::probe_antigravity_auth_in(bin.clone(), Some(&user_app_data), Some(profile.clone()))
+            .await,
+        Some(true)
+    );
+    let fetched =
+        super::fetch_antigravity_models_in(Some(bin), Some(&user_app_data), Some(profile)).await;
+    assert_eq!(fetched.models.unwrap().len(), 6, "{:?}", fetched.warning);
 }
 
 /// Serializes the child-spawning timeout/PID tests against each other and the

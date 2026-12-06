@@ -182,10 +182,18 @@ impl ProfileEnv {
     /// whatever else it sets.
     #[must_use]
     pub fn with_api_key_home(mut self, home: Option<&Path>) -> Self {
-        let Some((base, _)) = self.provider_ref.split_once('@') else {
-            return self;
+        let (base, id) = match self.provider_ref.split_once('@') {
+            Some((base, id)) => (base.to_owned(), id.to_owned()),
+            // `agy acp` ignores a bare `GEMINI_API_KEY` without `modelProvider: "gemini"`,
+            // so Antigravity's Default configuration also gets a launch-only `--gemini-dir`
+            // whenever it sets `GEMINI_API_KEY` ("Set API key" on Default).
+            None if self.provider_ref == intent_providers::antigravity::PROVIDER_ID => (
+                intent_providers::antigravity::PROVIDER_ID.to_owned(),
+                "default".to_owned(),
+            ),
+            None => return self,
         };
-        let Some(spec) = intent_providers::profile_spec(base) else {
+        let Some(spec) = intent_providers::profile_spec(&base) else {
             return self;
         };
         let sets_credential = spec
@@ -204,23 +212,18 @@ impl ProfileEnv {
                 }
             }
         }
-        self.with_own_home(home, spec.api_key_home)
+        self.with_own_home(&base, &id, home, spec.api_key_home)
     }
 
     fn with_own_home(
         mut self,
+        base: &str,
+        id: &str,
         home: Option<&Path>,
         spec: Option<intent_providers::ApiKeyHome>,
     ) -> Self {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;
-        let Some(id) = self
-            .provider_ref
-            .split_once('@')
-            .map(|(_, id)| id.to_owned())
-        else {
-            return self;
-        };
         let Some(spec) = spec else {
             return self;
         };
@@ -256,6 +259,13 @@ impl ProfileEnv {
                 home_key = spec.home_key,
                 "could not create the home of an API key profile: {e}"
             );
+        } else if base == intent_providers::antigravity::PROVIDER_ID {
+            if let Err(e) = seed_antigravity_api_key_settings(&api_key_home) {
+                tracing::warn!(
+                    home_key = spec.home_key,
+                    "could not seed settings.json in Antigravity API key home: {e}"
+                );
+            }
         }
         self.entries.push((
             spec.home_key.to_owned(),
@@ -266,6 +276,14 @@ impl ProfileEnv {
                 .push(((*key).to_owned(), Some((*value).to_owned())));
         }
         self
+    }
+
+    /// Launch-only `--gemini-dir` path derived for an Antigravity Gemini API key
+    /// configuration (`antigravity@<id>` or Default `antigravity`). Passed on
+    /// `agy acp` argv and stripped from the child process environment.
+    #[must_use]
+    pub fn antigravity_gemini_dir(&self) -> Option<&str> {
+        self.set_value_ignoring_case(intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV)
     }
 
     /// Whether [`Self::with_api_key_home`] applied to a Codex profile: the adapter signs
@@ -294,6 +312,9 @@ impl ProfileEnv {
     /// Apply the overlay to a resolved environment map.
     pub fn apply_to_map(&self, env: &mut BTreeMap<OsString, OsString>) {
         for (key, value) in &self.entries {
+            if is_argv_only_launch_key(key) {
+                continue;
+            }
             match value {
                 Some(value) => {
                     env.insert(OsString::from(key), OsString::from(value));
@@ -390,6 +411,9 @@ impl ProfileEnv {
     /// Apply the overlay to a command as explicit overrides.
     pub fn apply_to_command(&self, command: &mut tokio::process::Command) {
         for (key, value) in &self.entries {
+            if is_argv_only_launch_key(key) {
+                continue;
+            }
             match value {
                 Some(value) => command.env(key, value),
                 None => command.env_remove(key),
@@ -398,12 +422,33 @@ impl ProfileEnv {
     }
 }
 
+fn is_argv_only_launch_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case(intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV)
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn seed_antigravity_api_key_settings(gemini_dir: &Path) -> std::io::Result<()> {
+    let app_data = gemini_dir.join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
+    create_private_dir(&app_data)?;
+    let settings_path = app_data.join(intent_providers::antigravity::SETTINGS_FILE);
+    let expected = intent_providers::antigravity::GEMINI_API_SETTINGS_JSON;
+    if std::fs::read_to_string(&settings_path).ok().as_deref() == Some(expected) {
+        return Ok(());
+    }
+    std::fs::write(&settings_path, expected)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
@@ -562,6 +607,60 @@ mod tests {
         );
         let after = own.clone().with_api_key_home(Some(home.path()));
         assert_eq!(value(&after, "DSH_HOME"), Some("/d"));
+    }
+
+    #[test]
+    fn antigravity_api_key_profile_and_default_seed_isolated_gemini_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let one = profile("antigravity@p1", &[("GEMINI_API_KEY", Some("AIzaOne"))])
+            .with_api_key_home(Some(home.path()));
+        let path = std::path::PathBuf::from(one.antigravity_gemini_dir().unwrap());
+        assert!(path.starts_with(home.path().join(".intent/antigravity-api-key")));
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("p1-"));
+        assert_eq!(
+            std::fs::read_to_string(path.join("antigravity-cli/settings.json")).unwrap(),
+            intent_providers::antigravity::GEMINI_API_SETTINGS_JSON
+        );
+        // Changing the key gets a new directory; applying twice is idempotent.
+        let two = profile("antigravity@p1", &[("GEMINI_API_KEY", Some("AIzaTwo"))])
+            .with_api_key_home(Some(home.path()));
+        assert_ne!(two.antigravity_gemini_dir(), one.antigravity_gemini_dir());
+        let twice = one.clone().with_api_key_home(Some(home.path()));
+        assert_eq!(twice.entries().count(), one.entries().count());
+
+        // Antigravity Default with GEMINI_API_KEY also gets a default-<digest> home.
+        let default_key = profile("antigravity", &[("GEMINI_API_KEY", Some("AIzaDef"))])
+            .with_api_key_home(Some(home.path()));
+        let default_path = std::path::PathBuf::from(default_key.antigravity_gemini_dir().unwrap());
+        assert!(default_path.starts_with(home.path().join(".intent/antigravity-api-key")));
+        assert!(default_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("default-"));
+        assert_eq!(
+            std::fs::read_to_string(default_path.join("antigravity-cli/settings.json")).unwrap(),
+            intent_providers::antigravity::GEMINI_API_SETTINGS_JSON
+        );
+
+        // Antigravity without GEMINI_API_KEY stays untouched.
+        let no_key = profile("antigravity", &[("HTTPS_PROXY", Some("http://p"))])
+            .with_api_key_home(Some(home.path()));
+        assert!(no_key.antigravity_gemini_dir().is_none());
+
+        // Argv-only wiring never leaks into the child environment map.
+        let mut env = BTreeMap::new();
+        one.apply_to_map(&mut env);
+        assert_eq!(env[OsStr::new("GEMINI_API_KEY")], "AIzaOne");
+        assert!(!env.contains_key(OsStr::new(
+            intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV
+        )));
     }
 
     #[test]

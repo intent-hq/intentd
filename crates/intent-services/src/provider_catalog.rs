@@ -115,6 +115,7 @@ mod tests {
     #[test]
     fn supports_profiles_follows_the_profile_spec() {
         let bases = [
+            "antigravity",
             "auggie",
             "claude-code",
             "codex",

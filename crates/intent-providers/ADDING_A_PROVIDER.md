@@ -520,13 +520,19 @@ Intent's instructions ride `session/new` as
 system prompt and keeps them across `session/load`, so a resume does not resend them.
 Ambient `GEMINI_API_KEY` / `GOOGLE_*` variables do not override a saved `agy acp
 --login` sign-in (checked on agy 1.5.6), so the launch keeps them for API key and
-Agent Platform users.
+Agent Platform users. A named Antigravity profile (`antigravity@<id>`) or Default
+configuration (`antigravity`) that sets `GEMINI_API_KEY` runs in its own launch-only
+`--gemini-dir` (`~/.intent/antigravity-api-key/<id-or-default>-<digest>`) seeded with
+`antigravity-cli/settings.json` (`{"modelProvider":"gemini"}`), so `agy acp` uses the
+API key (and optional `GOOGLE_GEMINI_BASE_URL`) without touching `~/.gemini/antigravity-cli`
+or falling back to a stored Google sign-in.
 
 Catalog and auth probes start `agy acp --gemini-dir <tempdir>` with a fresh
-ephemeral directory (keeping the default `--app-data-dir antigravity-cli`),
-seeding only file-backed auth files (`antigravity-oauth-token` and
+ephemeral directory (keeping the default `--app-data-dir antigravity-cli`). For OAuth
+configurations, it seeds only file-backed auth files (`antigravity-oauth-token` and
 `cache/acp-auth-state.json`) from `~/.gemini/antigravity-cli` with private
-permissions (`0700`/`0600`). This keeps probe sessions out of the user's agy
+permissions (`0700`/`0600`); for Gemini API key configurations, it seeds only
+`settings.json` (`{"modelProvider":"gemini"}`) and excludes the user's OAuth files. This keeps probe sessions out of the user's agy
 history while recognizing standard `agy acp --login` sign-in on headless Linux
 hosts without an OS keyring.
 Intent itself never reads, parses, or sends these files: Google's Antigravity terms
