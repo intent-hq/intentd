@@ -1513,13 +1513,16 @@ async fn force_after_draining(
 ) -> WalTickOutcome {
     let started = std::time::Instant::now();
     let (held, drained) = drain_read_pool(read_pool, drain_wait).await;
+    if matches!(drained, Err(DrainError::Closed)) {
+        return WalTickOutcome::Failed;
+    }
     let closed_stale_readers = close_stale_readers(held).await;
     match drained {
-        Ok(()) => {}
-        Err(DrainError::Closed) => return WalTickOutcome::Failed,
+        Ok(()) | Err(DrainError::Closed) => {}
         Err(DrainError::InUse(connections_busy)) => {
             tracing::warn!(
                 connections_busy,
+                closed_stale_readers,
                 frames,
                 checkpointed = pinned_at,
                 "forced WAL checkpoint stayed busy, and intentd read connections stayed checked \
@@ -1548,6 +1551,7 @@ async fn force_after_draining(
         tracing::warn!(
             frames = log,
             checkpointed,
+            closed_stale_readers,
             "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
              from before (idle ones included); another process (or a connection outside the \
              read pool) holds a read transaction on the database, for example a SQLite browser \
@@ -1573,6 +1577,7 @@ async fn force_after_draining(
                 busy,
                 frames,
                 checkpointed,
+                closed_stale_readers,
                 "forced WAL checkpoint after draining the read pool stayed busy behind short \
                  readers; the next tick retries"
             );
@@ -1627,11 +1632,15 @@ async fn drain_read_pool(
 
 type PooledReader = sqlx::pool::PoolConnection<sqlx::Sqlite>;
 
+/// How long closing one stale read connection may take before the tick moves on.
+const STALE_READER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Close every idle read connection the drain holds that still has a read
 /// transaction open, and hand the rest back to the pool. An idle connection
 /// should never hold one; one that does pins the WAL for good
-/// (intent-hq/intent#10613), so each is logged with the SQL still running on
-/// it, which names the code that left it open. Returns how many were closed.
+/// (intent-hq/intent#10613). Each is logged with what `SQLite` still knows
+/// about it, as a lead to the code that left it open. Returns how many were
+/// taken out of the pool, whether or not their close succeeded.
 async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
     use sqlx::Connection;
 
@@ -1646,51 +1655,85 @@ async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
             }
         };
         tracing::warn!(
-            running_sql = %open,
+            explicit_transaction = open.explicit_transaction,
+            running_sql = %open.running_sql,
+            recently_prepared = %open.recently_prepared,
             "an idle intentd read connection still held a read transaction, pinning the WAL; \
              closing it"
         );
-        if let Err(e) = conn.detach().close().await {
-            tracing::warn!(error = %e, "closing a stale idle read connection failed");
+        match tokio::time::timeout(STALE_READER_CLOSE_TIMEOUT, conn.detach().close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "closing a stale idle read connection failed"),
+            Err(_) => tracing::warn!("closing a stale idle read connection timed out"),
         }
         closed += 1;
     }
     closed
 }
 
-/// `Some` when `conn` holds a transaction, describing the statements still
-/// running on it (or that none is, for a `BEGIN` left open).
-async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<String>> {
-    const SQL_CHARS: usize = 300;
+/// What an idle connection still holding a transaction shows about it.
+struct OpenRead {
+    /// A `BEGIN` without its `COMMIT`/`ROLLBACK` (autocommit off), rather than
+    /// a statement that was never reset.
+    explicit_transaction: bool,
+    /// Statements stepped but not reset; `SQLx` resets each after use, so
+    /// usually none.
+    running_sql: String,
+    /// The newest statements prepared on the connection. Cached statements
+    /// are reused, so this hints at, but does not prove, what it ran.
+    recently_prepared: String,
+}
+
+/// `Some` when `conn` holds a transaction.
+async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<OpenRead>> {
+    const SQL_CHARS: usize = 200;
+    const RECENT_STATEMENTS: usize = 3;
     let mut handle = conn.lock_handle().await?;
     let db = handle.as_raw_handle().as_ptr();
     let mut running = Vec::new();
+    let mut recent = Vec::new();
     // SAFETY: `handle` locks the connection for this scope, so no statement
     // runs on `db` concurrently; the statement pointers come from `db` and
     // are only read here, and `sqlite3_sql` text lives as long as its
     // statement, which is not finalized while the lock is held.
-    unsafe {
+    let explicit_transaction = unsafe {
         if libsqlite3_sys::sqlite3_txn_state(db, std::ptr::null())
             == libsqlite3_sys::SQLITE_TXN_NONE
         {
             return Ok(None);
         }
+        // `sqlite3_next_stmt` lists the newest prepared statement first.
         let mut stmt = libsqlite3_sys::sqlite3_next_stmt(db, std::ptr::null_mut());
         while !stmt.is_null() {
-            if libsqlite3_sys::sqlite3_stmt_busy(stmt) != 0 {
+            let busy = libsqlite3_sys::sqlite3_stmt_busy(stmt) != 0;
+            if busy || recent.len() < RECENT_STATEMENTS {
                 let sql = libsqlite3_sys::sqlite3_sql(stmt);
                 if !sql.is_null() {
                     let text = std::ffi::CStr::from_ptr(sql).to_string_lossy();
-                    running.push(text.chars().take(SQL_CHARS).collect::<String>());
+                    let text = text.chars().take(SQL_CHARS).collect::<String>();
+                    if busy {
+                        running.push(text.clone());
+                    }
+                    if recent.len() < RECENT_STATEMENTS {
+                        recent.push(text);
+                    }
                 }
             }
             stmt = libsqlite3_sys::sqlite3_next_stmt(db, stmt);
         }
-    }
-    Ok(Some(if running.is_empty() {
-        "no statement running (a transaction left open)".to_string()
-    } else {
-        running.join(" | ")
+        libsqlite3_sys::sqlite3_get_autocommit(db) == 0
+    };
+    let list = |sql: Vec<String>| {
+        if sql.is_empty() {
+            "none".to_string()
+        } else {
+            sql.join(" | ")
+        }
+    };
+    Ok(Some(OpenRead {
+        explicit_transaction,
+        running_sql: list(running),
+        recently_prepared: list(recent),
     }))
 }
 
