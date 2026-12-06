@@ -73,7 +73,7 @@ mod tests {
             platform: None,
             capabilities: None,
             observed_at: None,
-            state: RemoteMachineState::Disconnected,
+            state: RemoteMachineState::Standby,
             added_at: "2026-10-01T00:00:00Z".into(),
             last_connected_at: Some("2026-11-01T08:00:00Z".into()),
             node_protocol: None,

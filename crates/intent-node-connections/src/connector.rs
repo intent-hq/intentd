@@ -1660,7 +1660,7 @@ impl Shared {
                 .record_exposed_machine_protocol(&id, welcome.protocol)
                 .await?;
             self.store
-                .set_exposed_machine_state(&id, RemoteMachineState::Disconnected)
+                .set_exposed_machine_state(&id, RemoteMachineState::Standby)
                 .await
         };
         if let Err(error) = recorded.await {

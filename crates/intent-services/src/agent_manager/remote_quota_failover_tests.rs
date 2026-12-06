@@ -1160,7 +1160,7 @@ async fn expose_claude_node(mgr: &AgentManager, models: &[&str]) {
                 homes: None,
             }),
             observed_at: Some(observed_at),
-            state: intent_core::machines::RemoteMachineState::Disconnected,
+            state: intent_core::machines::RemoteMachineState::Standby,
             added_at: now_iso(),
             last_connected_at: None,
             node_protocol: None,
