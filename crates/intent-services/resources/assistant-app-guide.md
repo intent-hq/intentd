@@ -646,10 +646,9 @@ provider's install command, and a card that needs sign-in shows **Log in** for C
 Code or a provider whose catalog lists a login command. These buttons run that command
 in Intent's terminal drawer, and the drawer closes when the card's check passes.
 Otherwise the card shows a plain status: send the user to the provider's docs, linked
-from the card, to run the command in a terminal. Pending frontend release: a sign-in
-link clicked in that drawer opens in the system browser (in current builds the click
-does nothing; open the link from a workspace terminal instead, which uses Intent's
-browser panel).
+from the card, to run the command in a terminal. A sign-in link clicked in that drawer
+opens in the system browser (older versions may differ: the click did nothing and
+required opening the link from a workspace terminal).
 
 Pending frontend release: on Intent OS, which has no system browser, every web link
 Intent would send to the system browser (sign-in and help links, "open externally",
@@ -1852,18 +1851,19 @@ expand its diff in place. Multiple files
 can stay open, and the preview scrolls through them together. If a patch is
 unavailable, use **Open file on GitHub** when offered or **Review on GitHub**.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/{LinkActionMenu.svelte,link-action-menu-state.svelte.ts}; messages/en.json. Daemon: workspace.findByPullRequest, packages/intentd/crates/intent-store/migrations/0161_pull_request_workspace.sql. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/{LinkActionMenu.svelte,link-action-menu-state.svelte.ts,link-handler.ts}; src/features/terminal/TerminalAdapter.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; messages/en.json. Daemon: workspace.findByPullRequest, packages/intentd/crates/intent-store/migrations/0161_pull_request_workspace.sql. -->
 
-Clicking a GitHub pull request link opens the link menu (when **GitHub link
-behavior** is **Show choices**, the default). If another workspace worked on that
-PR, the last menu item is **Open in original workspace**, which opens it; with
-several such workspaces it opens a submenu of their names, most recent first.
-Archived workspaces are included, and the submenu marks them **Archived**. Intent
-links a PR to a workspace when it discovers the PR on that workspace's branch or
-one of its submodules, or when an agent (on this computer or a remote machine) opens
-it with `gh pr create` in one of its submodules; such a PR stays listed after the
-agent leaves that branch. PRs seen only before this feature shipped are not linked
-until Intent sees them again; older versions may differ.
+Clicking a GitHub issue or pull request link in a chat, a note, a terminal, or script
+output opens the link menu (when **GitHub link behavior** is **Show choices**, the
+default); in root and onboarding terminals the menu omits **Open in app**. If another
+workspace worked on that PR, the last menu item is **Open in original workspace**, which
+opens it; with several such workspaces it opens a submenu of their names, most recent
+first. Archived workspaces are included, and the submenu marks them **Archived**. Intent
+links a PR to a workspace when it discovers the PR on that workspace's branch or one of
+its submodules, or when an agent (on this computer or a remote machine) opens it with
+`gh pr create` in one of its submodules; such a PR stays listed after the agent leaves
+that branch. PRs seen only before this feature shipped are not linked until Intent sees
+them again; older versions may differ.
 
 ## Rename a workspace
 
@@ -2353,15 +2353,19 @@ If the page closed itself, its empty page shows the message and **Retry** direct
 
 ## Open daemon links in the workspace browser
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/link-handler.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; src/lib/components/ui/tooltip/LinkTooltip.svelte; src/shared/utils/link-helpers.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/navigation/link-handler.ts; src/features/terminal/TerminalAdapter.ts; src/lib/components/terminal/ScriptOutputViewer.svelte; src/lib/components/ui/tooltip/LinkTooltip.svelte; src/shared/utils/link-helpers.ts; messages/en.json. -->
 
 In a workspace, clicking a `daemon.localhost` or `client.localhost` link in a chat,
-a note or script output opens it in the workspace browser, not the system browser:
-only Intent resolves these names, `daemon.localhost` to the daemon's machine and
-`client.localhost` to yours. Hovering one shows **Click to open in app**. Most
-other web links open in the system browser unless you hold **⌘** (**Ctrl** on
-Windows and Linux) while clicking. Outside a workspace, such as in Settings, these
-links open in the system browser. Older versions may differ.
+a note, a terminal, or script output opens it in the workspace browser, not the system
+browser: only Intent resolves these names, `daemon.localhost` to the daemon's machine
+and `client.localhost` to yours. In workspace terminals and script output, non-auth
+`localhost`, `127.0.0.1`, and `[::1]` links also open in the workspace browser so
+remote-daemon dev servers auto-tunnel; sign-in/OAuth callbacks still open in the system
+browser. Hovering a `daemon.localhost` or `client.localhost` link in chat or a note
+shows **Click to open in app**. Most other web links open in the system browser unless
+you hold **⌘** (**Ctrl** on Windows and Linux) while clicking. Outside a workspace,
+such as in Settings or a root terminal, these links open in the system browser. Older
+versions may differ.
 
 ## View images in desktop browser popups
 
