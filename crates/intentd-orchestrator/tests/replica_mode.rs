@@ -212,9 +212,13 @@ async fn owner_starters_do_nothing_on_a_replica() {
     let sweeps = intent_app::tenant::start_job_runner(
         services,
         &Open,
+        &Open,
         intent_services::retention::TenantSweepTiming::default(),
     );
-    assert!(sweeps.is_none(), "a replica runs no store sweep jobs");
+    assert!(
+        sweeps.is_none(),
+        "a replica runs no store sweep or scan jobs"
+    );
     assert_eq!(state.refused_starts(), 3);
     let jobs = services.spawn_job_runner(Vec::new(), intent_services::jobs::JobLimits::default());
     assert!(jobs.is_none(), "a replica builds no job runner");

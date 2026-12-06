@@ -37,6 +37,7 @@ mod e2e_services_note_ops;
 mod e2e_sitter_staged_restart;
 mod e2e_startup_ordering;
 mod e2e_test_egress_guard;
+mod e2e_token_usage_scan_job;
 mod e2e_transport;
 mod e2e_voice_whisper;
 mod hermetic_serve_command;
