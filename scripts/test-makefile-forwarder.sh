@@ -31,7 +31,7 @@ fail() {
 # it.
 targets=$(grep -E '^FORWARDED_TARGETS[[:space:]]*:=' "$forwarder" | sed 's/^[^=]*:=[[:space:]]*//')
 [[ -n "$targets" ]] || fail "could not read FORWARDED_TARGETS from $forwarder"
-for required in check test test-changed test-select test-stress gate list-tests update-method-goldens; do
+for required in check test test-changed test-select test-stress gate list-tests update-method-goldens update-surface-goldens; do
   [[ " $targets " == *" $required "* ]] || fail "FORWARDED_TARGETS lacks '$required': $targets"
 done
 
