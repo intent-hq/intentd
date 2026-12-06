@@ -26,6 +26,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -43,6 +45,9 @@ pub const SELF_UPDATE_ENV: &str = "INTENTD_SITTER_SELF_UPDATE";
 
 /// Path of the sitter manifest under a release download base URL.
 pub const SELF_MANIFEST_PATH: &str = "sitter-latest/sitter.json";
+
+/// File-name prefix of a new binary staged next to the installed one.
+pub const STAGING_PREFIX: &str = ".intentd.self-update-";
 
 /// Who owns the sitter binary on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +85,9 @@ pub enum SkipReason {
     DevBuild,
     /// The binary's directory is not writable by this user.
     NotWritable,
+    /// The release has no archive for this platform (the optional Intel
+    /// macOS build was omitted).
+    NoPlatformBuild,
 }
 
 /// Result of one self-update check.
@@ -111,6 +119,10 @@ pub fn classify(exe: &Path) -> InstallKind {
     let dir = &parts[..parts.len().saturating_sub(1)];
     // target/<profile>/ or target/<triple>/<profile>/
     let profile = |p: &str| p == "debug" || p == "release";
+    let dir = match dir.split_last() {
+        Some((&("deps" | "examples"), rest)) => rest,
+        _ => dir,
+    };
     let n = dir.len();
     if (n >= 2 && dir[n - 2] == "target" && profile(dir[n - 1]))
         || (n >= 3 && dir[n - 3] == "target" && profile(dir[n - 1]))
@@ -177,6 +189,7 @@ impl Updater {
                     return Ok(SelfUpdateOutcome::Skipped(SkipReason::DevBuild));
                 }
                 remove_replaced(exe);
+                remove_stale_staging(dir);
                 if !writable(dir) {
                     return Ok(SelfUpdateOutcome::Skipped(SkipReason::NotWritable));
                 }
@@ -185,6 +198,14 @@ impl Updater {
         };
 
         let manifest = self.fetch_self_manifest()?;
+        // A daemon manifest uploaded here by mistake must never install the
+        // daemon over the sitter.
+        if manifest.channel.as_deref() != Some("sitter") {
+            return Err(UpdateError::Io(io::Error::other(format!(
+                "{SELF_MANIFEST_PATH} is for channel {:?}, not \"sitter\"",
+                manifest.channel
+            ))));
+        }
         semver::Version::parse(&manifest.version).map_err(|source| {
             UpdateError::InvalidManifestVersion {
                 version: manifest.version.clone(),
@@ -208,23 +229,16 @@ impl Updater {
         if !manifest_is_newer(&manifest.version, &current)? {
             return Ok(SelfUpdateOutcome::AlreadyCurrent { version: current });
         }
-        let entry = manifest
-            .platforms
-            .get(TARGET_TRIPLE)
-            .ok_or(UpdateError::NoPlatformEntry {
-                triple: TARGET_TRIPLE,
-            })?;
+        let Some(entry) = manifest.platforms.get(TARGET_TRIPLE) else {
+            return Ok(SelfUpdateOutcome::Skipped(SkipReason::NoPlatformBuild));
+        };
 
-        let tmp_dir = self.paths.tmp_dir.join(format!(
-            "self-update-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
+        let tmp_dir = self
+            .paths
+            .tmp_dir
+            .join(format!("self-update-{}", unique_suffix()));
         fs::create_dir_all(&tmp_dir)?;
-        let staged = dir.join(format!(".intentd.self-update-{}", std::process::id()));
+        let staged = dir.join(format!("{STAGING_PREFIX}{}", std::process::id()));
         let result = (|| {
             let archive = tmp_dir.join(&entry.asset);
             self.download_verified(entry, &archive)?;
@@ -242,24 +256,30 @@ impl Updater {
                 fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
             }
             sync_file(&staged)?;
+            // The supervisor and `intentd update` can both get here: check
+            // again, replace, and record under one cross-process lock, so a
+            // slower older download never replaces a newer install and the
+            // recorded version always matches the recorded hash.
+            let _lock = state::lock(&self.paths.state_path)?;
+            let current = self.on_disk_version(exe, running);
+            if !manifest_is_newer(&manifest.version, &current)? {
+                return Ok(SelfUpdateOutcome::AlreadyCurrent { version: current });
+            }
             replace(&staged, exe)?;
-            Ok::<_, UpdateError>(())
+            let mut s = state::load(&self.paths.state_path);
+            s.self_update_version = Some(manifest.version.clone());
+            s.self_update_sha256 = file_sha256(exe).ok();
+            if let Err(e) = state::save(&self.paths.state_path, &s) {
+                eprintln!("intentd-sitter: failed to persist state.json: {e}");
+            }
+            Ok::<_, UpdateError>(SelfUpdateOutcome::Installed {
+                version: manifest.version.clone(),
+                path: exe.to_path_buf(),
+            })
         })();
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_dir_all(&tmp_dir);
-        result?;
-
-        let sha = file_sha256(exe).ok();
-        let version = manifest.version.clone();
-        self.update_state(|s| {
-            s.self_update_version = Some(version);
-            s.self_update_sha256 = sha;
-            true
-        });
-        Ok(SelfUpdateOutcome::Installed {
-            version: manifest.version,
-            path: exe.to_path_buf(),
-        })
+        result
     }
 
     /// The first parseable `sitter.json` across the base URLs.
@@ -334,6 +354,32 @@ pub fn check_and_log(updater: &Updater) {
     }
 }
 
+static CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`CHECK_RUNNING`] when the background check ends, even by panic.
+struct CheckRunning;
+
+impl Drop for CheckRunning {
+    fn drop(&mut self) {
+        CHECK_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Start [`check_and_log`] on the blocking pool and return at once; a call
+/// while one is still running does nothing. The supervisor's daemon checks
+/// (startup, crash recovery) must never wait on the sitter's own download.
+/// Must be called inside a tokio runtime.
+pub fn spawn_check(updater: Arc<Updater>) {
+    if CHECK_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let release = CheckRunning;
+    tokio::task::spawn_blocking(move || {
+        let _release = release;
+        check_and_log(&updater);
+    });
+}
+
 /// Probe by creating a file: permission bits alone miss ACLs and read-only
 /// mounts.
 fn writable(dir: &Path) -> bool {
@@ -361,8 +407,12 @@ fn replace(staged: &Path, exe: &Path) -> io::Result<()> {
 /// Windows cannot overwrite a running executable but can rename it.
 #[cfg(windows)]
 fn replace(staged: &Path, exe: &Path) -> io::Result<()> {
-    let old = replaced_path(exe);
-    let _ = fs::remove_file(&old);
+    let mut old = replaced_prefix(exe);
+    // A second release before the service restarts: `.old` is still the
+    // running image and cannot be removed, so move this one aside too.
+    if fs::remove_file(&old).is_err() && old.exists() {
+        old.as_mut_os_string().push(format!("-{}", unique_suffix()));
+    }
     fs::rename(exe, &old)?;
     if let Err(e) = fs::rename(staged, exe) {
         let _ = fs::rename(&old, exe);
@@ -371,19 +421,67 @@ fn replace(staged: &Path, exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn replaced_path(exe: &Path) -> PathBuf {
+/// `<exe>.old`: where a Windows replacement moves the running binary
+/// (`<exe>.old-<suffix>` when that name is still in use).
+fn replaced_prefix(exe: &Path) -> PathBuf {
     let mut name = exe.file_name().unwrap_or_default().to_os_string();
     name.push(".old");
     exe.with_file_name(name)
 }
 
-/// Remove the binary a previous Windows replacement renamed aside (fails
-/// harmlessly while that old sitter is still running).
+/// Remove binaries earlier Windows replacements moved aside (each removal
+/// fails harmlessly while that old sitter is still running).
 fn remove_replaced(exe: &Path) {
-    let old = replaced_path(exe);
-    if old.exists() {
-        let _ = fs::remove_file(old);
+    let prefix = replaced_prefix(exe);
+    let (Some(dir), Some(prefix)) = (exe.parent(), prefix.file_name().and_then(|p| p.to_str()))
+    else {
+        return;
+    };
+    for_each_entry(dir, |name, path| {
+        if name.starts_with(prefix) {
+            let _ = fs::remove_file(path);
+        }
+    });
+}
+
+/// Remove staged binaries a crashed self-update left behind. Recent ones may
+/// belong to a check still running (`intentd update` beside the service).
+fn remove_stale_staging(dir: &Path) {
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    for_each_entry(dir, |name, path| {
+        let stale = || {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE_AFTER)
+        };
+        if name.starts_with(STAGING_PREFIX) && stale() {
+            let _ = fs::remove_file(path);
+        }
+    });
+}
+
+fn for_each_entry(dir: &Path, mut f: impl FnMut(&str, &Path)) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            f(name, &entry.path());
+        }
     }
+}
+
+fn unique_suffix() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    )
 }
 
 fn file_sha256(path: &Path) -> io::Result<String> {

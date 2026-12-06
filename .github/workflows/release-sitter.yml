@@ -335,11 +335,10 @@ jobs:
           gh release upload sitter-latest scripts/install.sh scripts/install.ps1 \
             --repo "$GITHUB_REPOSITORY" --clobber
           # Self-update manifest the sitter polls (sitter-latest/sitter.json):
-          # archive URLs point at the immutable sitter-vX.Y.Z release on the
-          # public mirror, which the mirror job fills before it refreshes
-          # sitter-latest there.
-          ASSET_REPO=intent-hq/intentd-releases \
-            ./scripts/make-channel-manifest.sh "$TAG" sitter "$RUNNER_TEMP/sitter.json"
+          # archive URLs point at this repo's immutable sitter-vX.Y.Z release,
+          # uploaded by the step above. The mirror job writes the mirror's
+          # own copy, pointing at the mirror.
+          ./scripts/make-channel-manifest.sh "$TAG" sitter "$RUNNER_TEMP/sitter.json"
           gh release upload sitter-latest "$RUNNER_TEMP/sitter.json" \
             --repo "$GITHUB_REPOSITORY" --clobber
           # Re-stamp published_at so the fixed release reflects this refresh
@@ -420,6 +419,12 @@ jobs:
           PRUNE_STALE: "true"
         run: |
           ./scripts/mirror-release-assets.sh sitter-latest
+          # The copied sitter.json points at this repo; point the mirror's at
+          # the mirror's sitter-vX.Y.Z release, mirrored in the step above.
+          ASSET_REPO="$DEST_REPO" \
+            ./scripts/make-channel-manifest.sh "$TAG" sitter "$RUNNER_TEMP/sitter.json"
+          GH_TOKEN="$DEST_GH_TOKEN" \
+            gh release upload sitter-latest "$RUNNER_TEMP/sitter.json" --repo "$DEST_REPO" --clobber
           # Re-stamp published_at on the mirrored fixed release too.
           GH_TOKEN="$DEST_GH_TOKEN" \
             ./scripts/refresh-release-published-at.sh sitter-latest "$DEST_REPO"

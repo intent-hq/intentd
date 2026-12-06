@@ -1335,15 +1335,15 @@ impl Supervisor {
         trigger: CheckTrigger,
     ) -> Result<UpdateOutcome, UpdateError> {
         let updater = Arc::clone(&self.updater);
-        tokio::task::spawn_blocking(move || {
-            let outcome = updater.check_and_install(channel, trigger);
-            // The sitter's own binary rides the same cadence; it never
-            // restarts anything (the next service start runs it).
-            crate::self_update::check_and_log(&updater);
-            outcome
-        })
-        .await
-        .map_err(|e| UpdateError::Io(io::Error::other(e)))?
+        let outcome =
+            tokio::task::spawn_blocking(move || updater.check_and_install(channel, trigger))
+                .await
+                .map_err(|e| UpdateError::Io(io::Error::other(e)))?;
+        // The sitter's own binary rides the same cadence, in the background
+        // so no daemon check waits on it; it never restarts anything (the
+        // next service start runs it).
+        crate::self_update::spawn_check(Arc::clone(&self.updater));
+        outcome
     }
 
     /// The next stable tick delay, in [`tick_min`, `tick_max`).

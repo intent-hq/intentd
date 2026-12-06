@@ -312,7 +312,7 @@ shutil.copy(pathlib.Path(os.environ['TEST_RELEASES']) / 'sitter-latest' / url.rs
             self.assertTrue(manifest['platforms'])
             for entry in manifest['platforms'].values():
                 self.assertTrue(entry['url'].startswith(
-                    'https://github.com/intent-hq/intentd-releases/releases/download/sitter-v1.2.3/'), entry)
+                    'https://github.com/intent-hq/intentd/releases/download/sitter-v1.2.3/'), entry)
             installer = ['sh', str(ROOT / 'scripts/install.sh'), '--no-service']
             result = run_installer(installer, env)
             self.assertEqual(result.returncode, 0, result.stderr)

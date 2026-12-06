@@ -12,13 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
 use intentd_sitter::manifest::TARGET_TRIPLE;
 use intentd_sitter::paths::{SitterPaths, DAEMON_BIN_NAME};
 use intentd_sitter::self_update::{
-    classify, opted_out, InstallKind, SelfUpdateOutcome, SkipReason,
+    classify, opted_out, InstallKind, SelfUpdateOutcome, SkipReason, STAGING_PREFIX,
 };
 use intentd_sitter::updater::{UpdateError, Updater};
 
@@ -85,7 +86,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Serve `sitter-latest/sitter.json` for `version` plus its archive.
 fn serve_sitter(version: &str, bin_contents: &[u8], tamper_sha: bool) -> Server {
-    let asset = format!("intentd-{TARGET_TRIPLE}.tar.xz");
+    serve_manifest(version, bin_contents, tamper_sha, "sitter", TARGET_TRIPLE)
+}
+
+/// [`serve_sitter`] with the manifest's channel and platform key chosen.
+fn serve_manifest(
+    version: &str,
+    bin_contents: &[u8],
+    tamper_sha: bool,
+    channel: &str,
+    triple: &str,
+) -> Server {
+    let asset = format!("intentd-{triple}.tar.xz");
     let archive = make_tar_xz(bin_contents);
     let sha = if tamper_sha {
         sha256_hex(b"something else")
@@ -96,12 +108,12 @@ fn serve_sitter(version: &str, bin_contents: &[u8], tamper_sha: bool) -> Server 
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let manifest = serde_json::json!({
         "schema": 1,
-        "channel": "sitter",
+        "channel": channel,
         "version": version,
         "tag": format!("sitter-v{version}"),
         "published_at": "2026-12-06T00:00:00Z",
         "platforms": {
-            TARGET_TRIPLE: {
+            triple: {
                 "asset": asset,
                 "url": format!("{base_url}/sitter-v{version}/{asset}"),
                 "sha256": sha,
@@ -262,6 +274,55 @@ fn missing_manifest_is_a_soft_error() {
 }
 
 #[test]
+fn a_manifest_for_another_channel_is_refused() {
+    let f = fixture();
+    let server = serve_manifest("0.12.0", b"a daemon", false, "stable", TARGET_TRIPLE);
+    let err = updater(&f.paths, &server)
+        .self_update(&f.exe, "0.1.51")
+        .unwrap_err();
+    assert!(err.to_string().contains("not \"sitter\""), "{err}");
+    assert_eq!(fs::read(&f.exe).unwrap(), b"old sitter");
+    assert_eq!(server.archive_hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_release_without_this_platform_is_skipped_quietly() {
+    let f = fixture();
+    let server = serve_manifest("0.1.60", b"new", false, "sitter", "x86_64-other-platform");
+    let outcome = updater(&f.paths, &server)
+        .self_update(&f.exe, "0.1.51")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        SelfUpdateOutcome::Skipped(SkipReason::NoPlatformBuild)
+    );
+    assert_eq!(fs::read(&f.exe).unwrap(), b"old sitter");
+}
+
+#[test]
+fn staged_files_a_crash_left_behind_are_removed_once_stale() {
+    let f = fixture();
+    let dir = f.exe.parent().unwrap();
+    let stale = dir.join(format!("{STAGING_PREFIX}1"));
+    let fresh = dir.join(format!("{STAGING_PREFIX}2"));
+    fs::write(&stale, b"half").unwrap();
+    fs::write(&fresh, b"in progress").unwrap();
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(two_hours_ago)
+        .unwrap();
+    let server = serve_sitter("0.1.51", b"same", false);
+    updater(&f.paths, &server)
+        .self_update(&f.exe, "0.1.51")
+        .unwrap();
+    assert!(!stale.exists());
+    assert!(fresh.exists());
+}
+
+#[test]
 fn config_opt_out_skips_without_network() {
     let f = fixture();
     fs::create_dir_all(f.paths.config_path.parent().unwrap()).unwrap();
@@ -358,7 +419,16 @@ fn install_kinds() {
             "/home/u/src/intentd/target/x86_64-unknown-linux-musl/debug/intentd",
             InstallKind::DevBuild,
         ),
+        (
+            "/home/u/src/intentd/target/debug/deps/intentd-0123abcd",
+            InstallKind::DevBuild,
+        ),
+        (
+            "/home/u/src/intentd/target/release/examples/intentd",
+            InstallKind::DevBuild,
+        ),
         ("/home/u/target/intentd", InstallKind::SelfManaged),
+        ("/home/u/deps/intentd", InstallKind::SelfManaged),
     ] {
         assert_eq!(classify(Path::new(path)), kind, "{path}");
     }
