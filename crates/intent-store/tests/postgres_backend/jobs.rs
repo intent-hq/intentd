@@ -1039,9 +1039,11 @@ parity_test!(due_jobs_lists_only_the_given_kinds, |store| {
 parity_test!(
     next_job_lease_expiry_in_reads_the_earliest_live_job_lease,
     |store| {
+        // Every lease in this test lapses after this.
+        let window = tokio::time::Instant::now();
         assert_eq!(
             store
-                .next_job_lease_expiry_in(Duration::ZERO)
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
                 .await
                 .unwrap(),
             None
@@ -1055,7 +1057,7 @@ parity_test!(
             .expect("free");
         assert_eq!(
             store
-                .next_job_lease_expiry_in(Duration::ZERO)
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
                 .await
                 .unwrap(),
             None,
@@ -1069,7 +1071,7 @@ parity_test!(
             .unwrap()
             .expect("free");
         let expiry = store
-            .next_job_lease_expiry_in(Duration::ZERO)
+            .next_job_lease_expiry_in(tokio::time::Instant::now())
             .await
             .unwrap()
             .expect("a live job lease");
@@ -1082,7 +1084,7 @@ parity_test!(
             .unwrap()
             .expect("free");
         let expiry = store
-            .next_job_lease_expiry_in(Duration::ZERO)
+            .next_job_lease_expiry_in(tokio::time::Instant::now())
             .await
             .unwrap()
             .expect("live job leases");
@@ -1095,7 +1097,7 @@ parity_test!(
         store.release_lease(short).await.unwrap();
         assert_about(
             store
-                .next_job_lease_expiry_in(HOUR)
+                .next_job_lease_expiry_in(window)
                 .await
                 .unwrap()
                 .expect("the long lease"),
@@ -1104,7 +1106,7 @@ parity_test!(
         );
         assert_about(
             store
-                .next_job_lease_expiry_in(Duration::ZERO)
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
                 .await
                 .unwrap()
                 .expect("the long lease"),
@@ -1123,7 +1125,7 @@ parity_test!(
         tokio::time::sleep(SHORT_TTL + PAST).await;
         assert_eq!(
             store
-                .next_job_lease_expiry_in(Duration::ZERO)
+                .next_job_lease_expiry_in(tokio::time::Instant::now())
                 .await
                 .unwrap(),
             None,
@@ -1132,7 +1134,7 @@ parity_test!(
         // Unless it lapsed within the window the caller asks about: then it
         // lapsed just now (its job may be free).
         assert_eq!(
-            store.next_job_lease_expiry_in(HOUR).await.unwrap(),
+            store.next_job_lease_expiry_in(window).await.unwrap(),
             Some(Duration::ZERO),
             "a lease that lapsed within the window counts as zero"
         );
@@ -1155,7 +1157,7 @@ async fn next_job_lease_expiry_in_reads_only_the_tenants_leases() {
         .expect("free");
     assert_about(
         other
-            .next_job_lease_expiry_in(Duration::ZERO)
+            .next_job_lease_expiry_in(tokio::time::Instant::now())
             .await
             .unwrap()
             .expect("its own lease"),
@@ -1163,7 +1165,9 @@ async fn next_job_lease_expiry_in_reads_only_the_tenants_leases() {
         "the holder's tenant sees it",
     );
     assert_eq!(
-        mine.next_job_lease_expiry_in(Duration::ZERO).await.unwrap(),
+        mine.next_job_lease_expiry_in(tokio::time::Instant::now())
+            .await
+            .unwrap(),
         None,
         "another tenant's lease does not count"
     );

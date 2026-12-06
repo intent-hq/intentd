@@ -168,9 +168,12 @@ impl PgStore {
 
     pub async fn next_job_lease_expiry_in(
         &self,
-        lapsed_within: Duration,
+        lapsed_since: tokio::time::Instant,
     ) -> Result<Option<Duration>> {
         let mut tx = self.begin().await?;
+        // Measured once the connection is held, so the wait for it does not
+        // move the cutoff (the statement's own round trip still does).
+        let lapsed_within = lapsed_since.elapsed().min(crate::JOB_DELAY_MAX);
         let ms = sqlx::query_scalar::<_, i64>(NEXT_LEASE_EXPIRY_SQL)
             .bind(self.tenant())
             .bind(millis(lapsed_within))

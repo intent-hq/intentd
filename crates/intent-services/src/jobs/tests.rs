@@ -769,7 +769,7 @@ async fn with_no_live_job_lease_the_held_wait_is_poll_min() {
     };
     let runner = super::runner::JobRunner::new(services.clone(), Vec::new(), limits);
     assert_eq!(
-        runner.held_lease_wait(Duration::ZERO).await,
+        runner.held_lease_wait(tokio::time::Instant::now()).await,
         limits.poll_min
     );
 
@@ -780,7 +780,7 @@ async fn with_no_live_job_lease_the_held_wait_is_poll_min() {
         .await
         .unwrap()
         .expect("no other holder");
-    let wait = runner.held_lease_wait(Duration::ZERO).await;
+    let wait = runner.held_lease_wait(tokio::time::Instant::now()).await;
     assert_within(
         wait,
         ttl.saturating_sub(SLACK),
@@ -789,7 +789,7 @@ async fn with_no_live_job_lease_the_held_wait_is_poll_min() {
     );
     services.store().release_lease(held).await.unwrap();
     assert_eq!(
-        runner.held_lease_wait(Duration::ZERO).await,
+        runner.held_lease_wait(tokio::time::Instant::now()).await,
         limits.poll_min
     );
 }
@@ -835,6 +835,7 @@ async fn a_blocker_that_lapsed_during_the_pass_is_not_masked_by_a_longer_lease()
         .await
         .unwrap()
         .expect("free");
+    let pass_started = tokio::time::Instant::now();
     let short = Duration::from_millis(100);
     let _blocker = store
         .acquire_job_lease("test.blocked", "", short, 4)
@@ -843,14 +844,13 @@ async fn a_blocker_that_lapsed_during_the_pass_is_not_masked_by_a_longer_lease()
         .expect("free");
     // timing-guard: the blocker must lapse; nothing to observe before it
     tokio::time::sleep(short * 3).await;
-    let pass = Duration::from_secs(5);
     assert_eq!(
-        runner.held_lease_wait(pass).await,
+        runner.held_lease_wait(pass_started).await,
         limits.poll_min,
         "the blocker lapsed during the pass"
     );
     assert_within(
-        runner.held_lease_wait(Duration::ZERO).await,
+        runner.held_lease_wait(tokio::time::Instant::now()).await,
         ttl.saturating_sub(SLACK),
         ttl,
         "a lapse before the pass does not count",

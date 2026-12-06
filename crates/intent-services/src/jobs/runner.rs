@@ -298,7 +298,14 @@ impl JobRunner {
         if self.take_failed {
             return self.limits.poll_max;
         }
-        self.held_lease_wait(self.pass_started.elapsed()).await
+        // A `poll_min` before the pass, so the read's own round trip cannot
+        // leave out a blocker that lapsed at its start (at worst one more
+        // `poll_min` wake for a lease that lapsed just before the pass).
+        let since = self
+            .pass_started
+            .checked_sub(self.limits.poll_min)
+            .unwrap_or(self.pass_started);
+        self.held_lease_wait(since).await
     }
 
     /// Marks this pass's take as failed, as a store error in `take` does.
@@ -311,11 +318,11 @@ impl JobRunner {
     /// earliest job lease lapses (a dead runner's lease lapses then and
     /// frees its job or a place under the cap; a live one is renewed
     /// before it), between `poll_min` and `poll_max`. A lease that lapsed
-    /// within `lapsed_within` (the blocker may have lapsed during the
+    /// at or after `lapsed_since` (the blocker may have lapsed during the
     /// pass), or no job lease at all, means the job may be free now:
     /// `poll_min`.
-    pub(super) async fn held_lease_wait(&self, lapsed_within: Duration) -> Duration {
-        match self.store.next_job_lease_expiry_in(lapsed_within).await {
+    pub(super) async fn held_lease_wait(&self, lapsed_since: tokio::time::Instant) -> Duration {
+        match self.store.next_job_lease_expiry_in(lapsed_since).await {
             Ok(Some(expiry_in)) => expiry_in.clamp(self.limits.poll_min, self.limits.poll_max),
             Ok(None) => self.limits.poll_min,
             Err(e) => {
