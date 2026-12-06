@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.363] - 2026-12-06
+
+### 🐛 Bug Fixes
+
+- *(store)* Log the statements that opened a stale read connection's transaction ([#4134](https://github.com/intent-hq/intentd/pull/4134))
+- *(models)* Pin Unix ConfigLock folder identity instead of relying on mtime ([#4142](https://github.com/intent-hq/intentd/pull/4142))
+- *(acp)* Map Antigravity Run mcp_ tool call titles ([#4139](https://github.com/intent-hq/intentd/pull/4139))
+- Resolve workspace IDs, git rebase/commit, repo config, rules, scripts, PRs, and push relay bugs ([#4115](https://github.com/intent-hq/intentd/pull/4115))
+
+### 🧪 Testing
+
+- Give the stalled config lock its old stamp ([#4147](https://github.com/intent-hq/intentd/pull/4147))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update Cargo.toml dependencies
+
+
 ## [0.11.362] - 2026-12-06
 
 ### 🐛 Bug Fixes
