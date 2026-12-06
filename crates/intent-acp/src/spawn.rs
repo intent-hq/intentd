@@ -525,6 +525,15 @@ pub fn build_args(opts: &SpawnOptions) -> Vec<String> {
         },
     );
     args.extend(provider_args);
+    if opts.provider.id == intent_providers::antigravity::PROVIDER_ID {
+        if let Some(gemini_dir) = opts
+            .profile_env
+            .and_then(ProfileEnv::antigravity_gemini_dir)
+        {
+            args.push("--gemini-dir".to_owned());
+            args.push(gemini_dir.to_owned());
+        }
+    }
     args
 }
 
@@ -1423,6 +1432,26 @@ mod build_args_tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["--remove-tool", "sub-agent-explore"]));
+    }
+
+    #[test]
+    fn build_args_passes_gemini_dir_for_antigravity_api_key_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let antigravity = intent_providers::find_provider("antigravity").unwrap();
+        let profile = ProfileEnv::new(
+            "antigravity@p1",
+            "f1",
+            vec![("GEMINI_API_KEY".into(), Some("AIzaTest123".into()))],
+        )
+        .with_api_key_home(Some(home.path()));
+        let expected_dir = profile.antigravity_gemini_dir().unwrap().to_owned();
+        let mut opts = SpawnOptions::new(antigravity);
+        opts.profile_env = Some(&profile);
+        let args = build_args(&opts);
+        assert_eq!(args, vec!["acp", "--gemini-dir", expected_dir.as_str()]);
+
+        let plain = build_args(&SpawnOptions::new(antigravity));
+        assert_eq!(plain, vec!["acp"]);
     }
 
     #[test]

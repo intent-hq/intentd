@@ -31,6 +31,7 @@ enum Provider {
     Auggie,
     Cursor,
     Dsh,
+    Antigravity,
 }
 
 /// Every kind the profile dialog saves (cloudlands-fe
@@ -53,7 +54,7 @@ enum Kind {
 }
 
 impl Provider {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Claude,
         Self::Codex,
         Self::Grok,
@@ -61,6 +62,7 @@ impl Provider {
         Self::Auggie,
         Self::Cursor,
         Self::Dsh,
+        Self::Antigravity,
     ];
 
     fn base(self) -> &'static str {
@@ -72,6 +74,7 @@ impl Provider {
             Self::Auggie => "auggie",
             Self::Cursor => "cursor",
             Self::Dsh => "dsh",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -134,8 +137,19 @@ impl Kind {
                 ("CURSOR_AUTH_TOKEN", None),
             ],
             (Provider::Dsh, Self::ApiKey) => vec![("DEEPSEEK_API_KEY", Some("sk-parity"))],
+            (Provider::Antigravity, Self::ApiKey) => vec![
+                ("GEMINI_API_KEY", Some("AIzaSyParityKey1234567890")),
+                (
+                    "GOOGLE_GEMINI_BASE_URL",
+                    Some("https://gemini.parity.invalid"),
+                ),
+            ],
             (
-                Provider::Grok | Provider::Droid | Provider::Cursor | Provider::Dsh,
+                Provider::Grok
+                | Provider::Droid
+                | Provider::Cursor
+                | Provider::Dsh
+                | Provider::Antigravity,
                 Self::Token | Self::DifferentLogin,
             )
             | (Provider::Auggie, Self::ApiKey | Self::DifferentLogin) => return None,
@@ -165,6 +179,10 @@ impl Kind {
                 Some(("CURSOR_CONFIG_DIR", ".intent/cursor-api-key/"))
             }
             (Provider::Dsh, Self::ApiKey) if !default => Some(("DSH_HOME", ".intent/dsh-api-key/")),
+            (Provider::Antigravity, Self::ApiKey) => Some((
+                intent_providers::antigravity::GEMINI_DIR_LAUNCH_ENV,
+                ".intent/antigravity-api-key/",
+            )),
             (Provider::Codex, Self::DifferentLogin) => {
                 Some(("CODEX_HOME", "intent/profiles/codex/work"))
             }

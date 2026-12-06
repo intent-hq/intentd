@@ -74,6 +74,30 @@ fn failure_reason(err: &OneShotError) -> &'static str {
     }
 }
 
+/// `agy acp` returns `stopReason: "end_turn"` even when the model request fails
+/// (for example an invalid `GEMINI_API_KEY`), streaming the failure as an
+/// `agent_message_chunk` starting with `⚠ agent executor error:`. Classify that
+/// output so `host.providerTestPrompt` rejects invalid keys instead of
+/// reporting `{ ok: true }`.
+fn antigravity_test_prompt_error(text: &str) -> Option<(&'static str, String)> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("⚠ agent executor error:") || lower.starts_with("agent executor error:"))
+    {
+        return None;
+    }
+    let is_auth = lower.contains("api key not valid")
+        || lower.contains("api_key_invalid")
+        || lower.contains("invalid api key")
+        || lower.contains("authentication required")
+        || lower.contains("unauthenticated")
+        || lower.contains("permission_denied")
+        || lower.contains("error 401")
+        || lower.contains("error 403");
+    let reason = if is_auth { "auth-required" } else { "error" };
+    Some((reason, trimmed.to_owned()))
+}
+
 /// A structured failure result: `{ ok: false, reason, message }`.
 fn failure(reason: &str, message: impl Into<String>) -> Value {
     json!({ "ok": false, "reason": reason, "message": message.into() })
@@ -238,6 +262,23 @@ pub(crate) async fn provider_test_prompt_for<S: std::hash::BuildHasher>(
     )
     .await;
     Ok(match outcome {
+        Ok(output) if provider_id == intent_providers::antigravity::PROVIDER_ID => {
+            if let Some((reason, message)) = antigravity_test_prompt_error(&output) {
+                if reason == "auth-required" {
+                    match &profile {
+                        Some(profile) => crate::provider_auth::demote_profile_auth_verdict(profile),
+                        None => crate::provider_auth::demote_auth_verdict(provider_id),
+                    }
+                }
+                failure(reason, message)
+            } else {
+                match &profile {
+                    Some(profile) => crate::provider_auth::promote_profile_auth_verdict(profile),
+                    None => crate::provider_auth::promote_auth_verdict(provider_id),
+                }
+                json!({ "ok": true })
+            }
+        }
         // Any successfully completed turn is a pass — including one that
         // streamed no assistant text (`Empty`): the adapter accepted the
         // prompt and finished the turn, which is the end-to-end signal the
@@ -327,6 +368,26 @@ mod tests {
             assert_eq!(v["reason"], "unsupported");
             assert!(v["message"].as_str().unwrap().contains(provider));
         }
+    }
+
+    #[test]
+    fn antigravity_streamed_executor_errors_fail_test_prompt() {
+        assert_eq!(antigravity_test_prompt_error("Hello!"), None);
+        let invalid_key = "\n⚠ agent executor error: generating and executing: Error 400, Message: API key not valid. Please pass a valid API key., Status: INVALID_ARGUMENT";
+        assert_eq!(
+            antigravity_test_prompt_error(invalid_key).map(|(r, _)| r),
+            Some("auth-required")
+        );
+        let forbidden = "⚠ agent executor error: Error 403, Status: PERMISSION_DENIED";
+        assert_eq!(
+            antigravity_test_prompt_error(forbidden).map(|(r, _)| r),
+            Some("auth-required")
+        );
+        let other = "⚠ agent executor error: dial tcp 127.0.0.1:1: connection refused";
+        assert_eq!(
+            antigravity_test_prompt_error(other).map(|(r, _)| r),
+            Some("error")
+        );
     }
 
     /// An unknown provider id is the caller's `-32602`, mirroring

@@ -231,7 +231,13 @@ impl AcpAdapterCommand {
         // profile in their prepared context instead.
         if self.installed_cli.is_none() {
             if let Some(profile) = &self.profile {
-                crate::agent_manager::local_launch_overlay(profile).apply_to_command(&mut command);
+                let overlay = crate::agent_manager::local_launch_overlay(profile);
+                overlay.apply_to_command(&mut command);
+                if let Some(gemini_dir) = overlay.antigravity_gemini_dir() {
+                    if !self.args.iter().any(|arg| arg == "--gemini-dir") {
+                        command.args(["--gemini-dir", gemini_dir]);
+                    }
+                }
             }
         }
         for (key, value) in &self.envs {

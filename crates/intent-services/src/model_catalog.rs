@@ -271,6 +271,9 @@ pub(crate) fn profile_base_version_key(base: &str, override_path: Option<&str>) 
     match base {
         "cursor" => CursorModelSource::resolve(override_path).version_key,
         intent_providers::dsh::PROVIDER_ID => DshModelSource::resolve(override_path).version_key,
+        intent_providers::antigravity::PROVIDER_ID => {
+            AntigravityModelSource::resolve(override_path).version_key
+        }
         _ => source_for(base)
             .map(|source| (source.version_key)())
             .unwrap_or_default(),

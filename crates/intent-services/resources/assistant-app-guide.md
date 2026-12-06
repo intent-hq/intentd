@@ -732,20 +732,20 @@ credentials that would otherwise win. Pending frontend release (not in current b
 keys); Intent signs Codex in with it in a folder of its own on the machine that runs the
 agent (`~/.intent/codex-api-key/`), so the user's own Codex login is never changed. On an
 orchestrator, **API key** and **Token** check only the key's format before **Create**,
-because an orchestrator runs no test prompt. Grok, Cursor, DeepSeek Harness and Factory
+because an orchestrator runs no test prompt. Grok, Cursor, DeepSeek Harness, Antigravity and Factory
 Droid (only while Droid is enabled) also offer **Add profile** with an **API key**
-(`xai-…`, a Cursor user API key, a DeepSeek key `sk-…`, `fk-…`), and Auggie with an **Access token**: paste what `auggie token print`
+(`xai-…`, a Cursor user API key, a DeepSeek key `sk-…`, a Gemini API key `AIza…` with optional **Custom endpoint** `GOOGLE_GEMINI_BASE_URL`, `fk-…`), and Auggie with an **Access token**: paste what `auggie token print`
 shows, and Intent keeps only the session after `SESSION=`. These providers have one kind,
-so the dialog opens on it; **Switch to Advanced** opens the raw editor. Grok and Cursor
-prefer a saved login over a key, so their API key profiles run in a folder of their own
-on the machine that runs the agent (`~/.intent/grok-api-key/`, `~/.intent/cursor-api-key/`):
-the user's own login is never used or changed, and a Grok key profile does not see the
-user's own Grok settings or skills. Cursor has no npm package, so each runner needs
-`cursor-agent` installed. Grok, Cursor and DeepSeek Harness also offer **Set API key**,
+so the dialog opens on it; **Switch to Advanced** opens the raw editor. Grok, Cursor and Antigravity
+prefer a saved login over a key (and `agy` ignores a bare `GEMINI_API_KEY` without `modelProvider: "gemini"`), so their API key profiles run in a folder of their own
+on the machine that runs the agent (`~/.intent/grok-api-key/`, `~/.intent/cursor-api-key/`, `~/.intent/antigravity-api-key/`):
+the user's own login is never used or changed, and a Grok or Antigravity key profile does not see the
+user's own CLI settings or skills. Cursor and Antigravity have no npm package, so each runner needs
+their CLI installed. Grok, Cursor, DeepSeek Harness and Antigravity also offer **Set API key**,
 which saves the key on the provider's Default configuration instead of a profile, so
-agents that pick the provider without a profile use it; there a saved Grok or Cursor
-login (or a key saved with `dsh web`) still takes priority. Older versions may offer
-profiles for Claude Code and Codex only, or lack **Set API key**. **Advanced** is the raw editor: a name and
+agents that pick the provider without a profile use it; for Grok, Cursor and DeepSeek Harness a saved CLI
+login (or a key saved with `dsh web`) still takes priority, while Antigravity's Default key runs in its own isolated `~/.intent/antigravity-api-key/` folder instead of the user's `agy` Google sign-in. Older versions may offer
+profiles for Claude Code and Codex only, or lack **Set API key** or the Antigravity API key screen (use **Environment variables** or **Advanced** with `GEMINI_API_KEY` instead). **Advanced** is the raw editor: a name and
 environment variables (literal values, **Empty value**, or **Unset**; no shell
 expansion). Use `CODEX_HOME`, `CLAUDE_CONFIG_DIR` or `GROK_HOME` to choose an account folder; there
 only, a leading `~` or `~/` means the provider host user's home folder (`~user` stays
@@ -772,7 +772,7 @@ provider's own ⋯ menu lists provider-wide actions first (**Set custom path**, 
 profile**, **Install**, **Disable**, as they apply), then a **Default (name)**
 section with the Default profile's actions: **Log in**, **Fast mode** (**Service
 Tier** for Codex) and **Recheck**, plus **Environment variables**, **Use on remote
-machines** and (DeepSeek Harness, Grok, Cursor) **Set API key** on providers with
+machines** and (DeepSeek Harness, Grok, Cursor, Antigravity) **Set API key** on providers with
 profiles, whether or not profiles exist yet. To rename
 it or give it its own environment variables (same rules as a profile, without the
 backup switch), choose **Environment variables** in the provider's ⋯ menu; a blank
@@ -1178,7 +1178,14 @@ starts an agent or refreshes models. Sign in once on that host with
 `agy acp --login`. Intent runs `agy acp`; a custom path in **Providers** must point to
 the `agy` executable.
 
-Antigravity agents use the user's own agy settings, hooks, and MCP servers. Model
+Antigravity agents use the user's own agy settings, hooks, and MCP servers. You can
+also use a Gemini API key from Google AI Studio (with an optional custom endpoint
+`GOOGLE_GEMINI_BASE_URL`): on the Antigravity row in **Providers**, **Add profile**
+creates a Gemini API key profile and **Set API key** saves a key on Antigravity's
+Default configuration. Both run `agy acp` in a separate `~/.intent/antigravity-api-key/`
+folder with `modelProvider: "gemini"`, so your `~/.gemini/antigravity-cli` sign-in and
+settings are not used or changed. Older versions may lack **Set API key** or the
+Antigravity API key screen. Model
 lists and sign-in checks run in a separate agy data folder, so they do not appear in
 the user's agy history. Choose the thinking level as the reasoning effort. Intent adds
 its instructions to agy's own system prompt when a new session starts. Older versions

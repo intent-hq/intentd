@@ -3587,7 +3587,7 @@ pub(crate) fn local_launch_profile(
 /// [`local_launch_profile`] against the daemon user's home: the overlay a
 /// probe or one-shot of a provider without an installed context runs with.
 pub(crate) fn local_launch_overlay(profile: &intent_acp::ProfileEnv) -> intent_acp::ProfileEnv {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = crate::provider_profiles::daemon_home();
     local_launch_overlay_in(profile, home.as_deref())
 }
 
@@ -13729,7 +13729,7 @@ impl AgentManager {
         // command is built, so a login-shell home variable never fills in
         // over it.
         let profile_env = profile_env.map(|profile| {
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = crate::provider_profiles::daemon_home();
             local_launch_profile(&profile, home.as_deref())
         });
         let mut opts = SpawnOptions::new(&resolved.provider);
