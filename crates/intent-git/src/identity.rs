@@ -302,9 +302,9 @@ mod tests {
             return;
         }
         for var in [
+            "GIT_CONFIG",
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_SYSTEM",
-            "GIT_CONFIG_PARAMETERS",
             "GIT_AUTHOR_NAME",
             "GIT_AUTHOR_EMAIL",
             "GIT_COMMITTER_NAME",
@@ -314,6 +314,16 @@ mod tests {
             assert!(
                 std::env::var_os(var).is_none(),
                 "{var} must be unset in hermetic/CI runs"
+            );
+        }
+        // Under single-process `cargo test`, sibling tests calling
+        // `testutil::allow_file_submodules()` set `GIT_CONFIG_PARAMETERS`
+        // process-wide to `'protocol.file.allow=always'`; under nextest
+        // (one test per process), it must be unset.
+        if let Some(params) = std::env::var_os("GIT_CONFIG_PARAMETERS") {
+            assert!(
+                std::env::var_os("NEXTEST").is_none() && params == "'protocol.file.allow=always'",
+                "GIT_CONFIG_PARAMETERS must be unset in hermetic/CI runs, got {params:?}"
             );
         }
 
@@ -336,10 +346,13 @@ mod tests {
             .args(["config", "--get", "user.name"])
             .output()
             .expect("run git");
-        assert!(
-            !out.status.success(),
-            "git CLI must not resolve host user.name, got: {:?}",
-            String::from_utf8_lossy(&out.stdout)
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "git CLI must report missing user.name (exit 1), got {:?} stdout={:?} stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
         );
     }
 }

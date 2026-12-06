@@ -256,6 +256,7 @@ for git_dir in "${git_config_dirs[@]}"; do
   args+=(--tmpfs "$git_dir_real")
 done
 git_env_vars=(
+  GIT_CONFIG
   GIT_CONFIG_GLOBAL
   GIT_CONFIG_SYSTEM
   GIT_CONFIG_NOSYSTEM
@@ -292,7 +293,9 @@ if [[ "${SKIP_SELF_CHECK:-0}" != 1 ]]; then
     -- --ignored --exact provider_cli_guard::no_provider_cli_visible) ||
     die "self-check failed: a provider CLI is still visible (see the test output above)"
   if command -v git >/dev/null 2>&1; then
-    leaked_git=$(bwrap "${args[@]}" git -C / config --show-origin --list 2>/dev/null || true)
+    if ! leaked_git=$(bwrap "${args[@]}" git -C / config --show-origin --list 2>&1); then
+      die "self-check failed: could not inspect git config inside sandbox: $leaked_git"
+    fi
     [[ -z "$leaked_git" ]] || die "self-check failed: host git config is still visible: $leaked_git"
   fi
 fi
