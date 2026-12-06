@@ -655,9 +655,10 @@ Code or a provider whose catalog lists a login command. These buttons run that c
 in Intent's terminal drawer, and the drawer closes when the card's check passes.
 Otherwise the card shows a plain status: send the user to the provider's docs, linked
 from the card, to run the command in a terminal. A sign-in link clicked in that drawer
-opens in the system browser (right-click it for **Open in browser** and **Copy link**);
-older versions may differ (they showed the link menu, or did nothing and required
-opening the link from a workspace terminal).
+follows the **Terminal links** setting (see the link menu section): with the default,
+**Open in browser**, it opens in the system browser, and right-clicking it shows **Open in
+browser** and **Copy link**. Older versions may differ (they showed the link menu, or did
+nothing and required opening the link from a workspace terminal).
 
 Pending frontend release: on Intent OS, which has no system browser, every web link
 Intent would send to the system browser (sign-in and help links, "open externally",
@@ -1873,7 +1874,9 @@ choices**, the default). In terminals and script output, a plain click on an `ht
 `https` link does what **Terminal links** in the same card says: **Open in browser** (the
 default), **Show choices**, **Open in app**, or **Copy link**. A GitHub issue or pull
 request setting other than **Show choices** takes precedence for those links.
-`daemon.localhost` links always open in the app, and sign-in links never open in the app.
+When that action opens the link, `daemon.localhost` links open in the app (the system
+browser cannot reach them), and with **Open in app** sign-in links open in the system
+browser.
 Right-click a terminal link (or **Ctrl**-click on macOS) for the link menu with **Open in
 browser**, **Open in app**, and **Copy link**; root and onboarding terminals omit **Open
 in app**, and popped-out tab windows open directly in the system browser. Hold **⌘**
