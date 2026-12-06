@@ -3,13 +3,17 @@
 //! (intent-hq/intent#10613).
 //!
 //! A `sqlite3_trace_v2` statement hook runs on the connection's worker thread
-//! as each statement starts. A statement started outside any transaction
-//! (autocommit on, no read open) becomes the opener; when it was a `BEGIN`,
-//! the first statement after it is kept too. The copy is bounded and does
-//! not allocate.
+//! as each statement starts, before it takes a read lock. A statement started
+//! outside any transaction (autocommit on, no read open) becomes the opener.
+//! Inside a deferred `BEGIN` that holds no read yet, each statement replaces
+//! the second entry, which ends as the one that took the read. The copy is
+//! bounded and does not allocate.
+//!
+//! This module owns the connection's trace hook: another `sqlite3_trace_v2`
+//! call on a read connection would leak the tracker and leave a stale entry.
 
 use std::collections::HashMap;
-use std::ffi::{c_int, c_uint, c_void, CStr};
+use std::ffi::{c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -29,6 +33,22 @@ impl Sql {
         let mut bytes = [0; SQL_BYTES];
         bytes[..len].copy_from_slice(&text[..len]);
         Self { bytes, len }
+    }
+
+    /// Copy at most [`SQL_BYTES`] of a NUL-terminated string, without
+    /// scanning past them.
+    ///
+    /// # Safety
+    /// `text` must point to a NUL-terminated string.
+    unsafe fn copy_c(text: *const u8) -> Self {
+        let mut len = 0;
+        // SAFETY: the caller guarantees a terminator; reading stops at it or
+        // at SQL_BYTES, whichever comes first.
+        while len < SQL_BYTES && unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: the first `len` bytes were just read.
+        Self::copy(unsafe { std::slice::from_raw_parts(text, len) })
     }
 
     fn text(&self) -> std::borrow::Cow<'_, str> {
@@ -108,6 +128,14 @@ pub(crate) fn opened_by(db: *mut ffi::sqlite3) -> Option<(String, Option<Duratio
     Some((sql, opener.at.map(|at| at.elapsed())))
 }
 
+/// Whether a connection is tracked, by raw address.
+#[cfg(test)]
+pub(crate) fn is_tracked(db: usize) -> bool {
+    registry()
+        .lock()
+        .is_ok_and(|registry| registry.contains_key(&db))
+}
+
 /// The `sqlite3_trace_v2` hook. Never panics: a poisoned lock skips the
 /// record.
 unsafe extern "C" fn trace(
@@ -127,23 +155,22 @@ unsafe extern "C" fn trace(
             // tracker reference until SQLITE_TRACE_CLOSE.
             unsafe {
                 let db = ffi::sqlite3_db_handle(p.cast::<ffi::sqlite3_stmt>());
+                // A statement started with a read already open cannot have
+                // opened it; triggers ("-- " text) always run inside one.
+                if ffi::sqlite3_txn_state(db, std::ptr::null()) != ffi::SQLITE_TXN_NONE {
+                    return 0;
+                }
                 let autocommit = ffi::sqlite3_get_autocommit(db) != 0;
-                let fresh = autocommit
-                    && ffi::sqlite3_txn_state(db, std::ptr::null()) == ffi::SQLITE_TXN_NONE;
-                let text = CStr::from_ptr(x.cast_const().cast()).to_bytes();
+                let text = Sql::copy_c(x.cast_const().cast::<u8>());
                 let Ok(mut opener) = (*tracker).lock() else {
                     return 0;
                 };
-                if fresh {
-                    opener.first = Some(Sql::copy(text));
+                if autocommit {
+                    opener.first = Some(text);
                     opener.second = None;
                     opener.at = Some(Instant::now());
-                } else if !autocommit
-                    && opener.first.is_some()
-                    && opener.second.is_none()
-                    && !text.starts_with(b"--")
-                {
-                    opener.second = Some(Sql::copy(text));
+                } else if opener.first.is_some() {
+                    opener.second = Some(text);
                 }
             }
         }
