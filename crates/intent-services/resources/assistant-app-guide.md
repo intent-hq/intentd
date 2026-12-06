@@ -2292,7 +2292,7 @@ shows a warning. Refreshing the model list then removes the saved list from
 Claude Code's `.claude.json`, so the picker shows Claude Code's built-in models.
 A saved list from a full sign-in in the last two weeks is kept. Older versions
 may show no warning and keep the old list; there, run `claude` on that host
-without the token (`env -u CLAUDE_CODE_OAUTH_TOKEN claude`), run `/login`, send
+without the token (`env -u CLAUDE_CODE_OAUTH_TOKEN claude`), sign in with its login command, send
 one message, then refresh the picker.
 
 <!-- Sources: packages/intentd/crates/intent-services/src/{pi_cli.rs,agent_manager.rs,pi_mcp_wrapper.cmd}; packages/intentd/crates/intent-providers/src/config.rs. -->

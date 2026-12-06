@@ -996,10 +996,13 @@ impl ModelCatalogCache {
         let account_models = selection.account_models.clone();
         if let Some(check) = account_models.as_ref().filter(|_| force) {
             match check.clear_stale(Self::now_ms()).await {
-                Ok(true) => tracing::info!(
-                    provider,
-                    "cleared Claude Code's stale saved account models before the refresh"
-                ),
+                Ok(true) => {
+                    tracing::info!(
+                        provider,
+                        "cleared Claude Code's stale saved account models before the refresh"
+                    );
+                    self.retire_inflight(provider, &key).await;
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
                     provider,
@@ -1249,6 +1252,24 @@ impl ModelCatalogCache {
                 Some(slot.insert(InflightCell::default()).clone())
             }
         }
+    }
+
+    /// Let a probe already running for this key record its outcome, then drop
+    /// its slot, so the next read starts a new probe instead of joining one
+    /// whose inputs changed after it started (a cleared Claude config).
+    pub(crate) async fn retire_inflight(&self, provider_id: &str, version_key: &str) {
+        let cell = self
+            .inflight
+            .lock()
+            .expect("model inflight map poisoned")
+            .get(&(provider_id.to_string(), version_key.to_string()))
+            .cloned();
+        let Some(cell) = cell else { return };
+        // Waits for a running initializer; never sets a value of its own.
+        let _ = cell
+            .get_or_try_init(|| async { Err::<ModelFetchResult, ()>(()) })
+            .await;
+        self.finish_inflight(provider_id, version_key, &cell);
     }
 
     /// Release the in-flight slot once its outcome has been recorded in the

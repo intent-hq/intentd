@@ -236,3 +236,65 @@ async fn refresh_writes_through_a_symlinked_config() {
         serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
     assert!(after.get("additionalModelOptionsCache").is_none());
 }
+
+fn lock_dir(dir: &std::path::Path) -> PathBuf {
+    dir.join(".claude.json.lock")
+}
+
+#[tokio::test]
+async fn refresh_waits_for_claude_codes_config_lock_and_keeps_its_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".claude.json");
+    std::fs::write(&file, config(Some(NOW - 25 * DAY), FABLE)).unwrap();
+    std::fs::create_dir(lock_dir(dir.path())).unwrap();
+
+    let path = file.clone();
+    let clearing = tokio::task::spawn_blocking(move || {
+        clear_stale_at(&path, NOW, std::time::Duration::from_secs(600))
+    });
+    // Claude Code saves an unrelated change under its lock, then releases it.
+    let mut changed = saved(dir.path());
+    changed["mcpServers"] = serde_json::json!({"docs": {"command": "docs-mcp"}});
+    std::fs::write(&file, serde_json::to_string(&changed).unwrap()).unwrap();
+    std::fs::remove_dir(lock_dir(dir.path())).unwrap();
+
+    assert!(clearing.await.unwrap().unwrap());
+    let after = saved(dir.path());
+    assert_eq!(after["mcpServers"]["docs"]["command"], "docs-mcp");
+    assert!(after.get("additionalModelOptionsCache").is_none());
+    assert!(!lock_dir(dir.path()).exists(), "the lock is released");
+}
+
+#[tokio::test]
+async fn refresh_gives_up_while_claude_code_holds_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".claude.json");
+    let before = config(Some(NOW - 25 * DAY), FABLE);
+    std::fs::write(&file, &before).unwrap();
+    std::fs::create_dir(lock_dir(dir.path())).unwrap();
+
+    let err = clear_stale_at(&file, NOW, std::time::Duration::ZERO).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert!(
+        lock_dir(dir.path()).exists(),
+        "another holder's lock is kept"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refresh_takes_over_an_abandoned_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".claude.json");
+    std::fs::write(&file, config(Some(NOW - 25 * DAY), FABLE)).unwrap();
+    std::fs::create_dir(lock_dir(dir.path())).unwrap();
+    let old = std::time::SystemTime::now() - LOCK_STALE - std::time::Duration::from_secs(5);
+    std::fs::File::open(lock_dir(dir.path()))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    assert!(clear_stale_at(&file, NOW, std::time::Duration::ZERO).unwrap());
+    assert!(!lock_dir(dir.path()).exists());
+}

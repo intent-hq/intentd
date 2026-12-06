@@ -10,7 +10,8 @@
 //! explicit catalog refresh drops a stale answer.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// How old the saved answer may get before the catalog warns.
 pub(crate) const STALE_AFTER_MS: u64 = 14 * 24 * 60 * 60 * 1000;
@@ -53,29 +54,48 @@ impl AccountModelsCheck {
 
     /// The warning to serve with the catalog, when the saved answer is stale.
     pub(crate) async fn warning(&self, now_ms: u64) -> Option<String> {
-        let config = tokio::fs::read_to_string(&self.config_file).await.ok()?;
-        stale_days(&config, now_ms).map(warning_text)
+        let path = self.config_file.clone();
+        // The file holds Claude Code's project history and can be large.
+        tokio::task::spawn_blocking(move || {
+            let config = std::fs::read_to_string(path).ok()?;
+            stale_days(&config, now_ms).map(warning_text)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Remove a stale saved answer, keeping every other key, its order and the
     /// file mode. `Ok(false)` when there is nothing stale to remove. A recent
     /// answer came from a full sign-in and may list models the built-in list
-    /// lacks, so it stays.
+    /// lacks, so it stays. Runs under Claude Code's own config lock, so a save
+    /// it makes meanwhile is never overwritten.
     pub(crate) async fn clear_stale(&self, now_ms: u64) -> std::io::Result<bool> {
         let path = self.config_file.clone();
-        tokio::task::spawn_blocking(move || clear_stale_at(&path, now_ms))
+        tokio::task::spawn_blocking(move || clear_stale_at(&path, now_ms, LOCK_WAIT))
             .await
             .map_err(std::io::Error::other)?
     }
 }
 
-fn clear_stale_at(path: &std::path::Path, now_ms: u64) -> std::io::Result<bool> {
-    let path = match std::fs::canonicalize(path) {
-        Ok(path) => path,
+/// How long a refresh waits for Claude Code to release its config lock.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// proper-lockfile's default, which Claude Code's config lock uses: a lock
+/// folder not touched for this long belongs to a process that died.
+const LOCK_STALE: Duration = Duration::from_secs(10);
+
+fn clear_stale_at(path: &Path, now_ms: u64, wait: Duration) -> std::io::Result<bool> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if stale_days(&text, now_ms).is_some() => {}
+        Ok(_) => return Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
-    };
-    let text = std::fs::read_to_string(&path)?;
+    }
+    let _lock = ConfigLock::acquire(path, wait)?;
+    // Claude Code may have saved while this waited: decide on the current file.
+    let target = std::fs::canonicalize(path)?;
+    let text = std::fs::read_to_string(&target)?;
     if stale_days(&text, now_ms).is_none() {
         return Ok(false);
     }
@@ -86,13 +106,54 @@ fn clear_stale_at(path: &std::path::Path, now_ms: u64) -> std::io::Result<bool> 
     config.shift_remove(ANSWERED_AT_KEY);
     let mut out = serde_json::to_string_pretty(&serde_json::Value::Object(config))?;
     out.push('\n');
-    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     std::io::Write::write_all(&mut tmp, out.as_bytes())?;
     tmp.as_file()
-        .set_permissions(std::fs::metadata(&path)?.permissions())?;
-    tmp.persist(&path).map_err(|e| e.error)?;
+        .set_permissions(std::fs::metadata(&target)?.permissions())?;
+    tmp.persist(&target).map_err(|e| e.error)?;
     Ok(true)
+}
+
+/// Claude Code's config lock: the folder `<config path>.lock`, made with
+/// proper-lockfile next to the path it opens (not a symlink's target).
+struct ConfigLock(PathBuf);
+
+impl ConfigLock {
+    fn acquire(config: &Path, wait: Duration) -> std::io::Result<Self> {
+        let mut lock = config.as_os_str().to_owned();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let deadline = Instant::now() + wait;
+        loop {
+            match std::fs::create_dir(&lock) {
+                Ok(()) => return Ok(Self(lock)),
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                Err(_) => {}
+            }
+            let abandoned = std::fs::metadata(&lock)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > LOCK_STALE);
+            if abandoned && std::fs::remove_dir(&lock).is_ok() {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "Claude Code is saving its config; refresh again",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
 }
 
 /// Whole days since a non-empty saved answer, when at least [`STALE_AFTER_MS`].
