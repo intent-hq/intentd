@@ -385,6 +385,19 @@ impl LocalLeases {
         }
     }
 
+    /// The time until the earliest live lease of `scopes` lapses.
+    pub(crate) fn next_expiry_in(&self, scopes: &[String]) -> Option<Duration> {
+        let leases = self.lock();
+        let now = Instant::now();
+        leases
+            .iter()
+            .filter(|((scope, _), slot)| {
+                slot.lease_id.is_some() && slot.deadline > now && scopes.contains(scope)
+            })
+            .map(|(_, slot)| slot.deadline.saturating_duration_since(now))
+            .min()
+    }
+
     fn is_held(&self, lease: &Lease) -> bool {
         let leases = self.lock();
         let now = Instant::now();

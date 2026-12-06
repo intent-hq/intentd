@@ -318,6 +318,29 @@ impl Store {
         dispatch!(self, backend => backend.next_job_due_in(kinds).await)
     }
 
+    /// The time until the earliest live job lease of `kinds` lapses (zero
+    /// at the moment it does), by the clock the leases expire by: the
+    /// database clock on Postgres, this process's clock on `SQLite`;
+    /// `None` without one. A read. A runner that could not take a due job
+    /// (another runner holds its lease, or the tenant cap is full) sleeps
+    /// until then rather than its longest poll, so a dead runner's job is
+    /// taken soon after its lease lapses. A live holder renews before
+    /// then, so the runner finds it held and sleeps again.
+    ///
+    /// # Errors
+    ///
+    /// `Error::Internal` if the read fails.
+    pub async fn next_job_lease_expiry_in(&self, kinds: &[&str]) -> Result<Option<Duration>> {
+        if kinds.is_empty() {
+            return Ok(None);
+        }
+        let scopes: Vec<String> = kinds
+            .iter()
+            .map(|kind| format!("{JOB_LEASE_SCOPE_PREFIX}{kind}"))
+            .collect();
+        dispatch!(self, backend => backend.next_job_lease_expiry_in(&scopes).await)
+    }
+
     /// Acquires the lease of job (`kind`, `key`) for `ttl`, as
     /// [`Store::acquire_lease`] of scope `job.<kind>`. `None` while another
     /// lease holds the key, or while the tenant holds `tenant_cap` live job
@@ -469,6 +492,11 @@ impl crate::SqliteStore {
         .await
         .map_err(internal("read next job due time"))?;
         Ok(due.map(|due| from_millis(due.saturating_sub(now_ms()))))
+    }
+
+    #[expect(clippy::unused_async, reason = "mirrors the Postgres read")]
+    pub async fn next_job_lease_expiry_in(&self, scopes: &[String]) -> Result<Option<Duration>> {
+        Ok(self.leases.next_expiry_in(scopes))
     }
 
     #[expect(clippy::unused_async, reason = "mirrors the Postgres lease")]

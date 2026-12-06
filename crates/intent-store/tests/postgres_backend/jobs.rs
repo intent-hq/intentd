@@ -1035,3 +1035,99 @@ parity_test!(due_jobs_lists_only_the_given_kinds, |store| {
     assert!(store.due_jobs(&[], 2).await.unwrap().is_empty());
     assert_eq!(store.next_job_due_in(&[]).await.unwrap(), None);
 });
+
+parity_test!(
+    next_job_lease_expiry_in_reads_the_earliest_live_job_lease_of_the_kinds,
+    |store| {
+        let kinds = ["test.long", "test.short"];
+        assert_eq!(store.next_job_lease_expiry_in(&kinds).await.unwrap(), None);
+        assert_eq!(store.next_job_lease_expiry_in(&[]).await.unwrap(), None);
+
+        // A lease of another scope with a job kind's name is not a job lease.
+        let plain = store
+            .acquire_lease("test.short", "", SHORT_TTL)
+            .await
+            .unwrap()
+            .expect("free");
+        assert_eq!(
+            store.next_job_lease_expiry_in(&kinds).await.unwrap(),
+            None,
+            "only job leases count"
+        );
+        store.release_lease(plain).await.unwrap();
+
+        let long = store
+            .acquire_job_lease("test.long", "", TTL, 4)
+            .await
+            .unwrap()
+            .expect("free");
+        let expiry = store
+            .next_job_lease_expiry_in(&kinds)
+            .await
+            .unwrap()
+            .expect("a live job lease");
+        assert_about(expiry, TTL, "the long lease's expiry");
+
+        let short = store
+            .acquire_job_lease("test.short", "k", SHORT_TTL, 4)
+            .await
+            .unwrap()
+            .expect("free");
+        let expiry = store
+            .next_job_lease_expiry_in(&kinds)
+            .await
+            .unwrap()
+            .expect("live job leases");
+        assert!(
+            expiry <= SHORT_TTL,
+            "the earliest expiry: {expiry:?} > {SHORT_TTL:?}"
+        );
+        assert_about(
+            store
+                .next_job_lease_expiry_in(&["test.long"])
+                .await
+                .unwrap()
+                .expect("the long lease"),
+            TTL,
+            "only the given kinds count",
+        );
+        assert_eq!(
+            store
+                .next_job_lease_expiry_in(&["test.other"])
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A released lease no longer counts.
+        store.release_lease(short).await.unwrap();
+        assert_about(
+            store
+                .next_job_lease_expiry_in(&kinds)
+                .await
+                .unwrap()
+                .expect("the long lease"),
+            TTL,
+            "a released lease does not count",
+        );
+
+        // Nor does a lapsed one.
+        let _lapsing = store
+            .acquire_job_lease("test.short", "k", SHORT_TTL, 4)
+            .await
+            .unwrap()
+            .expect("released");
+        // timing-guard: the lease must lapse by the store clock; nothing to observe before it
+        tokio::time::sleep(SHORT_TTL + PAST).await;
+        assert_eq!(
+            store
+                .next_job_lease_expiry_in(&["test.short"])
+                .await
+                .unwrap(),
+            None,
+            "a lapsed lease does not count"
+        );
+        store.release_lease(long).await.unwrap();
+        assert_eq!(store.next_job_lease_expiry_in(&kinds).await.unwrap(), None);
+    }
+);

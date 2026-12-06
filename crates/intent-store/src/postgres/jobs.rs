@@ -46,6 +46,16 @@ const NEXT_DUE_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM \
        WHERE tenant_id = $1 AND state = 'scheduled' AND kind = ANY($2)) AS earliest \
      WHERE next_due IS NOT NULL";
 
+/// Milliseconds until tenant $1's earliest live lease of scopes $2 (job
+/// lease scopes, `job.<kind>`) expires, by the database clock (at least 0);
+/// no row without one. Filtered as [`NEXT_DUE_SQL`] is.
+const NEXT_LEASE_EXPIRY_SQL: &str = "SELECT GREATEST(0, CEIL(EXTRACT(EPOCH FROM \
+     (next_expiry - clock_timestamp())) * 1000))::bigint \
+     FROM (SELECT MIN(expires_at) AS next_expiry FROM lease \
+       WHERE tenant_id = $1 AND scope = ANY($2) AND lease_id IS NOT NULL \
+       AND expires_at > clock_timestamp()) AS earliest \
+     WHERE next_expiry IS NOT NULL";
+
 /// Starts job ($2 kind, $3 key) of tenant $1 while it is due: counts the
 /// attempt, records lease token $4 and lease id $6, clears the last finish
 /// (this run has none yet), and makes it due again $5 ms from now.
@@ -150,6 +160,18 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal("read next job due time"))?;
+        tx.commit().await.map_err(db)?;
+        Ok(ms.map(from_millis))
+    }
+
+    pub async fn next_job_lease_expiry_in(&self, scopes: &[String]) -> Result<Option<Duration>> {
+        let mut tx = self.begin().await?;
+        let ms = sqlx::query_scalar::<_, i64>(NEXT_LEASE_EXPIRY_SQL)
+            .bind(self.tenant())
+            .bind(scopes)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal("read next job lease expiry"))?;
         tx.commit().await.map_err(db)?;
         Ok(ms.map(from_millis))
     }
