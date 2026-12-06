@@ -637,9 +637,14 @@ impl ClaudeOutputParser {
             }
             self.pending_line.push(ch);
             if self.pending_line.len() > MAX_PARSER_TAIL_BYTES {
-                if let Some(ws_idx) = self.pending_line.rfind(char::is_whitespace) {
+                if let Some((ws_idx, ws_ch)) = self
+                    .pending_line
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| c.is_whitespace())
+                {
                     let prefix = self.pending_line[..ws_idx].to_owned();
-                    let tail = self.pending_line[ws_idx + 1..].to_owned();
+                    let tail = self.pending_line[ws_idx + ws_ch.len_utf8()..].to_owned();
                     let redacted_prefix = redact_line(&prefix);
                     self.push_redacted_line(redacted_prefix);
                     self.pending_line.clear();
@@ -763,13 +768,19 @@ impl ClaudeOutputParser {
             }
         }
 
-        // Keep scan_buf bounded on a whitespace boundary while preserving any
-        // in-progress trailing token/URL.
+        // Keep scan_buf bounded on a UTF-8 whitespace boundary while preserving
+        // any in-progress trailing token/URL.
         if self.scan_buf.len() > MAX_PARSER_TAIL_BYTES * 2 {
-            let target_cut = self.scan_buf.len().saturating_sub(MAX_PARSER_TAIL_BYTES);
+            let mut target_cut = self.scan_buf.len().saturating_sub(MAX_PARSER_TAIL_BYTES);
+            while target_cut < self.scan_buf.len() && !self.scan_buf.is_char_boundary(target_cut) {
+                target_cut += 1;
+            }
             let cut = self.scan_buf[target_cut..]
-                .find(char::is_whitespace)
-                .map_or(self.scan_buf.len(), |rel| target_cut + rel + 1);
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(self.scan_buf.len(), |(rel, c)| {
+                    target_cut + rel + c.len_utf8()
+                });
             if cut > 0 && cut <= self.scan_buf.len() {
                 let tail = self.scan_buf[cut..].to_owned();
                 *self.scan_buf = tail;

@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use intent_core::{Error, WorkspaceApi as _};
 use intent_store::Store;
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(unix)]
+use serde_json::Value;
 
 use super::*;
 use crate::events::EventBus;
@@ -23,7 +25,10 @@ const FAKE_SETUP_TOKEN: &str = "sk-ant-oat01-TESTSECRETTOKEN1234567890abcdef";
 
 struct Fixture {
     _db: TempDb,
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "TempDir kept alive; only unix tests read path")
+    )]
     root: tempfile::TempDir,
     svc: Services,
     #[cfg(unix)]
@@ -259,6 +264,33 @@ fn parser_waits_for_delimiter_before_locking_in_split_manual_url() {
         parser.manual_auth_url.as_deref(),
         Some("https://claude.ai/oauth/authorize?z-firstSecondPart")
     );
+}
+
+#[test]
+fn parser_trims_multibyte_utf8_and_unicode_whitespace_without_panicking() {
+    let mut parser = ClaudeOutputParser::new(AuthFlowMode::SetupToken);
+    // Feed > 8 KiB of multibyte UTF-8 text separated by multibyte Unicode
+    // whitespace (U+00A0 NBSP and U+2003 EM SPACE) with no ASCII newlines so
+    // both `ingest_diagnostic_text` (> 4 KiB) and `scan_buf` (> 8 KiB) trim
+    // across multibyte char boundaries.
+    let unit = "é—日本語\u{00A0}サインイン\u{2003}";
+    let mut payload = String::new();
+    while payload.len() <= 9000 {
+        payload.push_str(unit);
+    }
+    let d1 = parser.push_bytes(payload.as_bytes());
+    assert!(!d1.token_captured);
+
+    // A token following the multibyte flood must still be captured and redacted.
+    let after = format!(" {FAKE_SETUP_TOKEN}\r\n");
+    let d2 = parser.push_bytes(after.as_bytes());
+    assert!(d2.token_captured);
+    assert_eq!(
+        parser.setup_token.as_deref().map(String::as_str),
+        Some(FAKE_SETUP_TOKEN)
+    );
+    let diag = parser.redacted_diagnostic().unwrap_or_default();
+    assert!(!diag.contains("TESTSECRETTOKEN"));
 }
 
 // ---------------------------------------------------------------------------
