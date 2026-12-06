@@ -491,6 +491,113 @@ mod tests {
         assert!(!svc.compacted_since_last_turn(&agent).await.unwrap());
     }
 
+    /// `(case name, the rows in order, already compacted?)`.
+    type Case = (
+        &'static str,
+        Vec<(&'static str, Option<serde_json::Value>)>,
+        bool,
+    );
+
+    /// Any compaction counts toward once per idle period whatever its
+    /// outcome: a failed or cancelled compaction notice newer than the last
+    /// turn's rows means "already compacted", so auto-compaction does not
+    /// retry in that idle period. A notice older than the last user or
+    /// assistant row belongs to an earlier period and does not count.
+    #[tokio::test]
+    async fn every_compaction_outcome_counts_and_an_older_one_does_not() {
+        use crate::test_support::fixtures::{session, workspace, TempDb};
+        use serde_json::json;
+        let tmp = TempDb::new();
+        let store = intent_store::Store::open(&tmp.path)
+            .await
+            .expect("open store");
+        let ws = intent_core::WorkspaceId::new();
+        store.insert_workspace(&workspace(&ws)).await.expect("ws");
+        let svc = Services::new_isolated(store.clone());
+        let notice =
+            |status: &str| json!({ "type": NOTICE_TYPE, "trigger": "auto", "status": status });
+        // Each case: the rows in order, and whether the agent counts as
+        // already compacted in its current idle period.
+        let cases: [Case; 6] = [
+            (
+                "failed after the turn",
+                vec![
+                    ("user", None),
+                    ("assistant", None),
+                    ("system", Some(notice("failed"))),
+                ],
+                true,
+            ),
+            (
+                "cancelled after the turn",
+                vec![
+                    ("user", None),
+                    ("assistant", None),
+                    ("system", Some(notice("cancelled"))),
+                ],
+                true,
+            ),
+            (
+                "completed before the last user row",
+                vec![("system", Some(notice("completed"))), ("user", None)],
+                false,
+            ),
+            (
+                "failed before the last assistant row",
+                vec![
+                    ("user", None),
+                    ("system", Some(notice("failed"))),
+                    ("assistant", None),
+                ],
+                false,
+            ),
+            (
+                "cancelled before the last turn",
+                vec![
+                    ("user", None),
+                    ("assistant", None),
+                    ("system", Some(notice("cancelled"))),
+                    ("user", None),
+                    ("assistant", None),
+                ],
+                false,
+            ),
+            (
+                "failed, then an unrelated system row",
+                vec![
+                    ("user", None),
+                    ("system", Some(notice("failed"))),
+                    ("system", Some(json!({ "type": "model_changed" }))),
+                ],
+                true,
+            ),
+        ];
+        for (name, rows, expected) in cases {
+            let agent = AgentId::new();
+            store
+                .insert_agent_session(&session(&agent, &ws))
+                .await
+                .expect("session");
+            for (role, metadata) in rows {
+                store
+                    .append_agent_message_with_metadata(
+                        &agent,
+                        role,
+                        &json!([{ "type": "text", "text": role }]),
+                        metadata.as_ref(),
+                        &intent_core::now_iso(),
+                    )
+                    .await
+                    .expect("append");
+            }
+            assert_eq!(
+                svc.compacted_since_last_turn(&agent).await.unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn the_long_cache_mock_model_is_eligible() {
         let mut facts = due();
