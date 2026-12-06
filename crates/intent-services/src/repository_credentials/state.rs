@@ -6,6 +6,8 @@ impl RepositoryConnectionDirectory {
             epoch: Uuid::new_v4(),
             daemon_id,
             native_contexts: crate::repository_admission::lifecycle::native_allocation::NativeContextRetirements::default(),
+            #[cfg(test)]
+            provider_clock: Mutex::new(None),
             state: Mutex::new(State {
                 status: RepositoryConnectionState::Unverified,
                 published: None,
@@ -20,6 +22,17 @@ impl RepositoryConnectionDirectory {
                 backoff_until: None,
             }),
         }
+    }
+
+    /// Test-only: resolve GitLab quota deadlines against `clock`.
+    #[cfg(test)]
+    pub(crate) fn set_provider_clock(&self, clock: intent_sourcecontrol::WallClock) {
+        *self.provider_clock.lock().unwrap() = Some(clock);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn provider_clock(&self) -> Option<intent_sourcecontrol::WallClock> {
+        self.provider_clock.lock().unwrap().clone()
     }
 
     pub(crate) fn reserve_mutation(
