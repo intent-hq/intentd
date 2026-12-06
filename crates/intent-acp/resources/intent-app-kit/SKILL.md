@@ -155,6 +155,9 @@ const { text, provider, model } = await intent.models.complete({
   prompt: "Summarize: ...",
   system: "Answer in one paragraph.", // optional; also provider, model, reasoningEffort, timeoutMs
 });
+// Web search and web fetch (no other tools) on providers with webTools: true in models.list.
+// The result then also has tools (["web"], or [] without support) and toolUses ({ name, title }[]).
+const { text: answer, toolUses } = await intent.models.complete({ prompt: "Latest Node LTS?", tools: ["web"] });
 
 intent.on("session-ended", ({ reason }) => { /* save state; the window closes */ });
 
