@@ -18,6 +18,7 @@ export const MOCK_PROVIDERS = {
                 { id: "mock-echo", displayName: "Mock echo" },
                 { id: "mock-upper", displayName: "Mock upper case" },
             ],
+            webTools: true,
         },
         {
             providerId: "mock-offline",
@@ -384,6 +385,9 @@ export function createMockBridge(options = {}) {
                     throw invalidParams("provider must be a string");
                 if (req.model !== undefined && typeof req.model !== "string")
                     throw invalidParams("model must be a string");
+                if (req.tools !== undefined && (!Array.isArray(req.tools) || !req.tools.every((t) => t === "web"))) {
+                    throw invalidParams('tools must be an array of tool names ("web")');
+                }
                 const providerId = req.provider ?? models.defaultProvider;
                 if (providerId === null) {
                     throw new IntentError("unavailable", "No model provider is available");
@@ -418,9 +422,19 @@ export function createMockBridge(options = {}) {
                     const out = await Promise.race([call, timeout]);
                     if (ended !== null)
                         throw new IntentError("disconnected", "The app session ended");
-                    if (typeof out !== "string")
+                    if (typeof out !== "string" && "available" in out) {
                         throw new IntentError("unavailable", out.reason);
-                    return { text: out, provider: providerId, model: modelId };
+                    }
+                    const result = {
+                        text: typeof out === "string" ? out : out.text,
+                        provider: providerId,
+                        model: modelId,
+                    };
+                    if (req.tools !== undefined) {
+                        result.tools = req.tools.includes("web") && provider.webTools === true ? ["web"] : [];
+                        result.toolUses = typeof out === "string" ? [] : out.toolUses ?? [];
+                    }
+                    return result;
                 }
                 finally {
                     clearTimeout(timer);
