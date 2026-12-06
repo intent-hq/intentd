@@ -1184,9 +1184,10 @@ async fn stored_remote_prompt(mgr: &AgentManager, id: &AgentId, ws: &WorkspaceId
         .unwrap_or_default()
 }
 
-/// The app reads `intent://local/file/` links from the backend's checkout,
-/// which a remote agent's own checkout never writes into
-/// (intent-hq/intent#10853): its prompt sends media to `ws.note.saveAsset`.
+/// The app reads `intent://local/file/` links from the workspace's own
+/// checkout, which a remote agent's checkout never writes into
+/// (intent-hq/intent#10853): its instructions end with the notice, after
+/// the link and embed guidance it replaces.
 #[tokio::test]
 async fn a_remote_agent_is_told_its_files_do_not_reach_the_app() {
     let ws = WorkspaceId::from("ws-remote-files");
@@ -1198,16 +1199,36 @@ async fn a_remote_agent_is_told_its_files_do_not_reach_the_app() {
     let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
     let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
     assert!(
-        prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
+        prompt.ends_with(crate::agent_manager::REMOTE_FILES_NOTICE),
         "{prompt}"
     );
-    assert!(prompt.contains("ws.note.saveAsset"), "{prompt}");
 }
 
-/// An agent in the workspace home's checkout needs no notice: the backend
-/// reads that checkout's files through home calls.
+/// An Assistant chat on a machine works in its own directory, not a
+/// workspace checkout, so the notice does not describe it.
 #[tokio::test]
-async fn an_agent_in_the_workspace_home_gets_no_remote_files_notice() {
+async fn an_assistant_agent_on_a_machine_gets_no_remote_files_notice() {
+    let ws = WorkspaceId::chief();
+    let id = AgentId::from("agent-chief-files");
+    let port = Arc::new(RemoteRuntimes {
+        runtime: None,
+        asked: AtomicUsize::new(0),
+    });
+    let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(!prompt.is_empty());
+    assert!(
+        !prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
+        "{prompt}"
+    );
+}
+
+/// Only an agent in the checkout of the workspace's home, on the home's
+/// machine, skips the notice: the backend reads that checkout's files
+/// through home calls. The test matches the launch's, which runs after the
+/// prompt is stored.
+#[tokio::test]
+async fn only_an_agent_in_the_workspace_home_skips_the_remote_files_notice() {
     let ws = WorkspaceId::from("ws-home-files");
     let id = AgentId::from("agent-home-files");
     let port = Arc::new(RemoteRuntimes {
@@ -1216,24 +1237,25 @@ async fn an_agent_in_the_workspace_home_gets_no_remote_files_notice() {
     });
     let (_tmp, mgr) = remote_manager_in_mode(port, &id, &ws, true).await;
     let store = &mgr.services.store;
+    let notice = crate::agent_manager::REMOTE_FILES_NOTICE;
     let home_id = intent_core::HomeId::new();
-    store
-        .set_workspace_home(
-            &ws,
-            &intent_core::WorkspaceHome {
-                home_id: home_id.clone(),
-                node_id: Some("node-1".into()),
-                cloud_machine_id: None,
-                name: "Mac".into(),
-                state: intent_core::HomeState::Attached,
-                since: now_iso(),
-                last_backup_at: None,
-                backup_warning: false,
-                setup: None,
-            },
-        )
-        .await
-        .unwrap();
+    let home = intent_core::WorkspaceHome {
+        home_id: home_id.clone(),
+        node_id: Some("node-1".into()),
+        cloud_machine_id: None,
+        name: "Mac".into(),
+        state: intent_core::HomeState::Attached,
+        since: now_iso(),
+        last_backup_at: None,
+        backup_warning: false,
+        setup: None,
+    };
+    store.set_workspace_home(&ws, &home).await.unwrap();
+
+    // Its own checkout on the home's machine.
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.ends_with(notice), "{prompt}");
+
     let mut view = remote_view();
     view.home_checkout = Some(home_id);
     store
@@ -1247,20 +1269,36 @@ async fn an_agent_in_the_workspace_home_gets_no_remote_files_notice() {
         .await
         .unwrap();
     let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
-    assert!(
-        !prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
-        "{prompt}"
-    );
+    assert!(!prompt.contains(notice), "{prompt}");
 
-    // A home that has since moved no longer serves this agent's checkout.
-    let mut moved = store.get_workspace_home(&ws).await.unwrap().unwrap();
-    moved.home_id = intent_core::HomeId::new();
+    // The same home on another machine (a cloud home keeps its id across
+    // sandboxes): the launch leaves it for a checkout of its own.
+    let elsewhere = intent_core::WorkspaceHome {
+        node_id: Some("node-2".into()),
+        ..home.clone()
+    };
+    store.set_workspace_home(&ws, &elsewhere).await.unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.ends_with(notice), "{prompt}");
+
+    // A cloud home not yet on any machine.
+    let unlinked = intent_core::WorkspaceHome {
+        node_id: None,
+        cloud_machine_id: Some("machine-1".into()),
+        ..home.clone()
+    };
+    store.set_workspace_home(&ws, &unlinked).await.unwrap();
+    let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
+    assert!(prompt.ends_with(notice), "{prompt}");
+
+    // A home that has since moved.
+    let moved = intent_core::WorkspaceHome {
+        home_id: intent_core::HomeId::new(),
+        ..home
+    };
     store.set_workspace_home(&ws, &moved).await.unwrap();
     let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
-    assert!(
-        prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
-        "{prompt}"
-    );
+    assert!(prompt.ends_with(notice), "{prompt}");
 }
 
 /// A machine that put the instructions in the provider session
