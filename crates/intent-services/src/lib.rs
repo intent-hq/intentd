@@ -128,6 +128,7 @@ mod bundled_cli;
 mod capability;
 #[doc(hidden)]
 pub mod checkout_transfer;
+mod claude_account_models;
 #[cfg(all(test, unix))]
 mod claude_adapter_contract;
 mod clone_ops;

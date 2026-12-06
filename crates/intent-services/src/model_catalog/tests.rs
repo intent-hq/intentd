@@ -1199,7 +1199,110 @@ fn installed_selection(key: &str) -> super::InstalledSelection {
         profile_key: None,
         key: key.into(),
         command: Err("must not start a CLI on a cached read".into()),
+        account_models: None,
     }
+}
+
+#[tokio::test]
+async fn forced_read_after_a_clear_never_reuses_a_probe_started_before_it() {
+    let cache = Arc::new(ModelCatalogCache::new(None));
+    let key = "claude-test:v1";
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let other = cache.clone();
+    let before_clear = tokio::spawn(async move {
+        resolve_with_cache(&other, "claude-code", key, false, 1, || {
+            Box::pin(async {
+                started_tx.send(()).unwrap();
+                finish_rx.await.unwrap();
+                ModelFetchResult {
+                    models: Some(rows("claude-fable-5-1[1m]")),
+                    warning: None,
+                    warning_kind: None,
+                }
+            })
+        })
+        .await
+    });
+    started_rx.await.unwrap();
+
+    let other = cache.clone();
+    let refresh = tokio::spawn(async move {
+        other.retire_inflight("claude-code", key).await;
+        resolve_with_cache(&other, "claude-code", key, true, 2, ok_fetch("fable")).await
+    });
+    // Let the refresh reach the running probe before that probe finishes.
+    tokio::task::yield_now().await;
+    finish_tx.send(()).unwrap();
+
+    let old = before_clear.await.unwrap().models.unwrap();
+    assert_eq!(old[0]["id"], "claude-fable-5-1[1m]");
+    let fresh = refresh.await.unwrap().models.unwrap();
+    assert_eq!(
+        fresh[0]["id"], "fable",
+        "the refresh probed after the clear"
+    );
+    assert_eq!(
+        cache.last_good("claude-code", key).unwrap()[0]["id"],
+        "fable",
+        "the earlier probe cannot overwrite the refreshed list"
+    );
+}
+
+#[tokio::test]
+async fn claude_cached_catalog_warns_when_account_models_cannot_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let answered = ModelCatalogCache::now_ms() - 30 * 24 * 60 * 60 * 1000;
+    std::fs::write(
+        home.path().join(".claude.json"),
+        format!(
+            r#"{{"additionalModelOptionsAnsweredAt":{answered},
+                "additionalModelOptionsCache":[{{"value":"claude-fable-5-1[1m]"}}]}}"#
+        ),
+    )
+    .unwrap();
+    let check = crate::claude_account_models::AccountModelsCheck::from_env(|key| match key {
+        "CLAUDE_CODE_OAUTH_TOKEN" => Some("tok".into()),
+        "HOME" => Some(home.path().into()),
+        _ => None,
+    });
+    assert!(check.is_some());
+    let cache = Arc::new(ModelCatalogCache::new(None));
+    let key = "installed-test:claude";
+    let insert = |account_models| {
+        cache.installed.lock().unwrap().insert(
+            "claude-code".into(),
+            super::InstalledSelection {
+                account_models,
+                ..installed_selection(key)
+            },
+        );
+    };
+    insert(check);
+    cache.test_store(
+        "claude-code",
+        key,
+        vec![json!({"id":"claude-fable-5-1[1m]"})],
+        ModelCatalogCache::now_ms(),
+    );
+    for _ in 0..2 {
+        let resolved = cache.resolve_installed("claude-code", false).await;
+        assert_eq!(resolved.models.unwrap()[0]["id"], "claude-fable-5-1[1m]");
+        assert!(!resolved.stale);
+        assert_eq!(resolved.warning_kind, None);
+        assert_eq!(
+            resolved.warning,
+            Some(crate::claude_account_models::warning_text(30)),
+            "every cached read carries the warning"
+        );
+    }
+
+    insert(None);
+    let resolved = cache.resolve_installed("claude-code", false).await;
+    assert_eq!(
+        resolved.warning, None,
+        "a full sign-in refreshes on its own"
+    );
 }
 
 #[tokio::test]
