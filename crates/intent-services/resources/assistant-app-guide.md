@@ -1395,7 +1395,8 @@ asks first:
   read a retired agent's conversation, so the new agent can look things up there. If the
   old agent still has sub-agents running, it stays active until they finish; if a move
   fails, the dialog says what did not move and the old agent stays. Delegated agents
-  cannot be handed off.
+  cannot be handed off, and in a shared workspace only the owner and Managers can hand
+  off.
 - **Compact first** asks the agent to compact its conversation, then sends your
   message. This saves usage on later messages, not on this one. It appears only for
   providers that can compact.
