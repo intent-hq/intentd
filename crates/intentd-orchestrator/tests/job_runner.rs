@@ -355,6 +355,7 @@ struct ScanAfterLosingTheLease {
     tenant: String,
     other: Store,
     taken: Arc<AtomicU32>,
+    ended: Arc<AtomicU32>,
 }
 
 impl JobHandler for ScanAfterLosingTheLease {
@@ -367,6 +368,7 @@ impl JobHandler for ScanAfterLosingTheLease {
         let tenant = self.tenant.clone();
         let other = self.other.clone();
         let taken = Arc::clone(&self.taken);
+        let ended = Arc::clone(&self.ended);
         let scan = self.scan.run(ctx);
         Box::pin(async move {
             lapse_job_leases(&pool, &tenant).await;
@@ -382,7 +384,9 @@ impl JobHandler for ScanAfterLosingTheLease {
                 .expect("the lapsed lease is free");
             assert!(lease.token() >= 2, "a newer holder");
             taken.fetch_add(1, Ordering::SeqCst);
-            scan.await
+            let result = scan.await;
+            ended.fetch_add(1, Ordering::SeqCst);
+            result
         })
     }
 }
@@ -428,6 +432,7 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
         .await
         .expect("insert a workspace");
     let taken = Arc::new(AtomicU32::new(0));
+    let ended = Arc::new(AtomicU32::new(0));
     let runner = services
         .spawn_job_runner(
             vec![Arc::new(ScanAfterLosingTheLease {
@@ -436,6 +441,7 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
                 tenant: tenant.clone(),
                 other: other.clone(),
                 taken: Arc::clone(&taken),
+                ended: Arc::clone(&ended),
             })],
             fast(),
         )
@@ -444,8 +450,8 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
         taken.load(Ordering::SeqCst) == 1
     })
     .await;
-    // timing-guard: the scan of one workspace, then its result write, run well within this
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The run awaited its tally writes, so they have landed or failed.
+    until("the scan to end", || ended.load(Ordering::SeqCst) == 1).await;
     assert!(
         services
             .store()

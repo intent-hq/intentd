@@ -338,8 +338,9 @@ pub fn shared_jobs(
 ///
 /// Three periodic jobs share the tenant's job cap
 /// ([`JobLimits::tenant_cap`](intent_services::jobs::JobLimits), 2): each
-/// job is single-flight under its own lease, so a long scan holds one place
-/// and the short sweeps take turns on the other.
+/// job is single-flight under its own lease, so the three can never hold
+/// both places with one job, and the earliest due job takes the next free
+/// place: a long run delays the others, it cannot starve them.
 #[must_use]
 pub fn start_job_runner(
     services: &Services,

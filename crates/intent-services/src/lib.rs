@@ -8871,7 +8871,9 @@ impl Services {
     /// Errors are logged per workspace and never abort the sweep. One run of
     /// the token-usage scan job (`token_usage_scan::TokenUsageScanJob`):
     /// before each workspace it stops once `fence` (the job lease's) fired
-    /// or the settings drain began. Returns whether it swept to the end.
+    /// or the settings drain began, and it stops when a write fails with
+    /// `LeaseLost` (the lease was lost before its keeper noticed). Returns
+    /// whether it swept to the end.
     pub(crate) async fn scan_all_token_usage(
         &self,
         fence: Option<&lease_keeper::LeaseFence>,
@@ -8888,8 +8890,9 @@ impl Services {
             }
         };
         for ws in workspaces {
-            // The drain ends the sweep here, so the run stops between
-            // workspaces and the runner releases its job lease.
+            // Under the job runner the drain drops the run at its next
+            // await instead (a tally already handed to its writer task
+            // still commits); this check covers a direct caller.
             if self.settings_tasks.is_closed() {
                 return false;
             }
@@ -8898,6 +8901,12 @@ impl Services {
                 return false;
             }
             if let Err(e) = self.scan_workspace_token_usage(&ws.id).await {
+                if matches!(e, Error::LeaseLost(_)) {
+                    // The job lease is gone before its keeper noticed: every
+                    // later write would fail the same way.
+                    tracing::info!(error = %e, "token usage scan: job lease lost; stopping");
+                    return false;
+                }
                 tracing::warn!(
                     workspace = %ws.id.as_str(),
                     error = %e,

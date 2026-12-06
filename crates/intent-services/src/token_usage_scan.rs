@@ -16,8 +16,11 @@
 //! (`job.usage.token-scan`) replaces the old loop's own lease. The run's
 //! tally writes guard that lease (they inherit its write guard on the store
 //! writer task that runs them), so on Postgres a run whose lease was lost
-//! writes nothing. The sweep stops before the next workspace once the lease
-//! is lost or the drain began. Repeating a run is harmless: it re-tallies
+//! writes nothing, and the sweep stops at that write or before the next
+//! workspace once the lease's fence fired. The drain drops a run at its
+//! next await (a tally already handed to its writer task still commits);
+//! the run records nothing and is due again at its retry time. Repeating a
+//! run is harmless: it re-tallies
 //! and writes only a change.
 
 use std::time::Duration;
