@@ -311,6 +311,62 @@ async fn native_monitor_qualified_list_uses_original_target_without_runtime_auth
     assert_eq!(services.store.get_pr_monitor(&id).await.unwrap(), before);
 }
 
+#[cfg(unix)]
+#[intent_test_macros::daemon_test]
+async fn native_monitor_check_honours_quota_pause_on_the_provider_clock() {
+    let provider = ReadServer::new().await;
+    let f = ActualRead::new(&provider).await;
+    routing_options(&f);
+    let registered = routing_json(&run(&f.server(), "return await ws.mr.monitor(4);").await);
+    let id = intent_core::PrMonitorId(registered["monitor"]["monitorId"].as_str().unwrap().into());
+    let services = &f.auth.service;
+    // Pause two hours behind the wall clock: retryAt (start + 60 s) is still
+    // ahead on the provider clock but long past on the wall clock, so a Check
+    // that reads the wall clock polls the provider every run.
+    let start = time::OffsetDateTime::now_utc() - time::Duration::hours(2);
+    let fixed = std::time::SystemTime::from(start);
+    services
+        .repository_connection_directory()
+        .set_provider_clock(Arc::new(move || fixed));
+    provider.replies.quota_headers.lock().unwrap().insert(
+        MR.into(),
+        "RateLimit-Remaining: 0\r\nRateLimit-Reset: 0\r\n".into(),
+    );
+    provider.status(MR, 429);
+    with_caller(
+        Caller::Daemon,
+        services.sweep_qualified_pr_monitors_at(false, start),
+    )
+    .await;
+    let paused = services.store.get_pr_monitor(&id).await.unwrap();
+    let envelope: Value = serde_json::from_str(paused.last_snapshot.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        intent_core::parse_iso(envelope["retryAt"].as_str().unwrap()).unwrap(),
+        start + time::Duration::seconds(60)
+    );
+    provider.status(MR, 200);
+    provider.replies.quota_headers.lock().unwrap().remove(MR);
+    let calls = provider.count();
+    let native = NativeRecipient::new(services.clone()).await;
+    let _ = native
+        .flush(f.git.workspace.id.clone(), id.clone(), true)
+        .await;
+    assert_eq!(
+        provider.count(),
+        calls,
+        "Check must honour the quota pause on the provider clock"
+    );
+    assert_eq!(
+        services
+            .store
+            .get_pr_monitor(&id)
+            .await
+            .unwrap()
+            .last_snapshot,
+        paused.last_snapshot
+    );
+}
+
 #[intent_test_macros::daemon_test]
 async fn native_monitor_qualified_list_account_replacement_retires_queued_output() {
     let provider = ReadServer::new().await;
