@@ -188,6 +188,7 @@ crates/intent-sourcecontrol/src/github_transport.rs  intentd::suite_wss_repo  e2
 crates/intent-services/src/*.rs                       intent-transport::lib          events::tests::emit_path_taxonomy
 crates/*/src/*.rs                                     intent-core::secret_store_roots
 crates/*/src/*.rs                                     intent-app::token_usage_scan_is_a_job
+crates/*/src/*.rs                                     intent-app::attachment_sweep_is_a_job
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity

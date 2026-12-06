@@ -141,7 +141,6 @@ const STEPS: &[(&str, Step)] = &[
         "intent_app::tenant::start_background",
         Wired("start_background"),
     ),
-    ("settle_startup_attachment_retention", Wired("into_tasks")),
     // Run as jobs on the tenant's job runner (`start_job_runner`).
     (
         "spawn_stream_retention_loop",

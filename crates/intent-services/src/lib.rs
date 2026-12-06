@@ -41189,6 +41189,7 @@ mod settings_store_tests;
 mod tracked_changes_sweep;
 
 // Integrations & Ops modules (§19).
+pub mod attachment_idempotency_sweep;
 pub mod token_usage;
 pub mod token_usage_scan;
 pub(crate) mod usage_rate;

@@ -215,9 +215,10 @@ pub const EVENT_RETENTION_JOB: &str = "store.event-retention";
 pub const IDEMPOTENCY_REAP_JOB: &str = "store.idempotency-reap";
 
 /// When a job runner's jobs run, and the runner's limits: a tenant
-/// runtime's store sweeps, and the token-usage scan that both daemons run
-/// (`crate::token_usage_scan`; the desktop daemon's runner reads only the
-/// scan interval and the limits). The default matches the desktop daemon's
+/// runtime's store sweeps, and the jobs both daemons run, the attachment
+/// idempotency sweep (`crate::attachment_idempotency_sweep`) and the
+/// token-usage scan (`crate::token_usage_scan`; the desktop daemon's runner
+/// reads only their timings and the limits). The default matches the desktop daemon's
 /// loops; tests shorten it. The start delays only apply to a job's first
 /// run: a job row that exists keeps its due time across restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +237,15 @@ pub struct TenantSweepTiming {
     /// once its row is first seeded
     /// ([`crate::token_usage_scan::DEFAULT_SCAN_INTERVAL`] by default).
     pub token_usage_scan_interval: StdDuration,
+    /// The attachment idempotency sweep's period
+    /// ([`crate::attachment_idempotency_sweep::DEFAULT_SWEEP_INTERVAL`],
+    /// daily, by default).
+    pub attachment_sweep_interval: StdDuration,
+    /// The delay before the attachment idempotency sweep's first run once
+    /// its row is first seeded
+    /// ([`crate::attachment_idempotency_sweep::DEFAULT_SWEEP_START_DELAY`]
+    /// by default).
+    pub attachment_sweep_start_delay: StdDuration,
     /// The tenant's job runner limits. A handler's next delay is at least
     /// [`crate::jobs::JobLimits::poll_min`].
     pub limits: crate::jobs::JobLimits,
@@ -248,6 +258,9 @@ impl Default for TenantSweepTiming {
             retention_interval: None,
             reap_interval: StdDuration::from_secs(3600),
             token_usage_scan_interval: crate::token_usage_scan::DEFAULT_SCAN_INTERVAL,
+            attachment_sweep_interval: crate::attachment_idempotency_sweep::DEFAULT_SWEEP_INTERVAL,
+            attachment_sweep_start_delay:
+                crate::attachment_idempotency_sweep::DEFAULT_SWEEP_START_DELAY,
             limits: crate::jobs::JobLimits::default(),
         }
     }

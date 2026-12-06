@@ -2870,11 +2870,15 @@ async fn cmd_serve_owned(
         &orchestration,
     );
     // Background jobs (`intent_services::jobs`), the same as an orchestrator
-    // tenant's shared jobs: the token-usage reconciliation scan
+    // tenant's shared jobs: the attachment idempotency-key sweep (7-day
+    // retention, intent-hq/intent#4691; daily, the first 30 s after its job
+    // row is first seeded) and the token-usage reconciliation scan
     // (§5.23/§19.1; every 300 s, the first 300 s after its job row is first
-    // seeded; the row keeps its due time across restarts). The drain
-    // (`close_admission`) stops it; joined before the loops stop. None in
-    // node mode.
+    // seeded). The rows keep their due times across restarts. The drain
+    // (`close_admission`) cancels a run in flight (it records nothing and is
+    // due again at its retry time) and the runner is joined before the loops
+    // stop, long before the store closes. Node mode runs only the attachment
+    // sweep.
     let job_runner = intent_app::tenant::JobRunnerSlot::new(
         intent_app::tenant::start_daemon_job_runner(
             &services,
@@ -3681,9 +3685,6 @@ async fn cmd_serve_owned(
     // Stop the periodic WAL checkpoint task before closing the store.
     checkpoint_handle.abort();
     let _ = checkpoint_handle.await;
-
-    // The boot sweep is finite; join its admitted database write before close.
-    settle_startup_attachment_retention(tenant_background.attachment_retention).await;
 
     let phase = shutdown::Phase::start("writer_drain");
     services.shutdown_store_writers().await;
@@ -8696,12 +8697,6 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn settle_startup_attachment_retention(handle: tokio::task::JoinHandle<()>) {
-    if let Err(error) = handle.await {
-        tracing::warn!(%error, "startup attachment retention worker failed");
-    }
-}
-
 /// Deliberate test composition only. Neither normal builds nor the private app
 /// profile interprets this environment input as provider authority.
 #[cfg(feature = "repository-test-fixtures")]
@@ -8850,86 +8845,6 @@ for line in sys.stdin:
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
             Err(nix::errno::Errno::ESRCH)
         );
-        reopened.close().await;
-    }
-
-    #[tokio::test]
-    async fn startup_attachment_retention_settles_before_store_close() {
-        use std::future::{poll_fn, Future};
-        use std::task::Poll;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.db");
-        let store = Store::open(&path).await.unwrap();
-        let record = intent_store::AttachmentRecord {
-            id: "0193e001-0000-7000-8000-000000000011".into(),
-            workspace_id: intent_core::WorkspaceId::new(),
-            file_name: "held.txt".into(),
-            mime_type: None,
-            size: 1,
-            uploaded_at: "2000-01-02T00:00:00Z".into(),
-            stored_path: ".intent/attachments/held.txt".into(),
-        };
-        store
-            .insert_attachment_with_idempotency_key(
-                &record,
-                "expired",
-                "fingerprint",
-                "2000-01-01T00:00:00Z",
-            )
-            .await
-            .unwrap();
-        let sweep_store = store.clone();
-        let connection = store.write_pool().acquire().await.unwrap();
-        let (entered, entering) = tokio::sync::oneshot::channel();
-        let sweep = intent_core::spawn_daemon(async move {
-            let mut entered = Some(entered);
-            // Exercise the same database sweep used by the startup service
-            // wrapper without constructing unrelated credential backends.
-            let mut work = Box::pin(
-                sweep_store.sweep_expired_attachment_idempotency_keys("2001-01-01T00:00:00Z"),
-            );
-            poll_fn(move |cx| {
-                let result = work.as_mut().poll(cx);
-                if result.is_pending() {
-                    if let Some(entered) = entered.take() {
-                        let _ = entered.send(());
-                    }
-                }
-                result
-            })
-            .await
-            .unwrap();
-        });
-        tokio::time::timeout(
-            intentd_test_support::test_timeout(std::time::Duration::from_secs(5)),
-            entering,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut settlement = Box::pin(settle_startup_attachment_retention(sweep));
-        let pending = poll_fn(|cx| Poll::Ready(settlement.as_mut().poll(cx).is_pending())).await;
-        // Always release the physical writer before asserting the regression.
-        drop(connection);
-        if pending {
-            settlement.await;
-        }
-        assert!(
-            pending,
-            "shutdown discarded an admitted attachment retention writer"
-        );
-        store.close().await;
-        let reopened = Store::open(&path).await.unwrap();
-        assert!(reopened
-            .get_attachment_by_idempotency_key(
-                &record.workspace_id,
-                "expired",
-                "1999-01-01T00:00:00Z"
-            )
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(reopened.get_attachment(&record.id).await.unwrap(), record);
         reopened.close().await;
     }
 
