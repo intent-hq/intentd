@@ -18,6 +18,15 @@
 //! commits after the sweep's last read still wins. Each workspace is
 //! archived independently: a failure is logged and counted, never aborts the
 //! sweep. Archived rows are not due any more, so a sweep is idempotent.
+//!
+//! The sweep runs as the hourly job [`AUTO_ARCHIVE_JOB`]
+//! ([`AutoArchiveJob`]) on the job runner of both daemons (`crate::jobs`),
+//! where orchestration runs (not node mode). Its archive flip runs inside the
+//! job lease's write guard as well as the workspace's archive fence, so on
+//! Postgres a run whose job lease was lost archives nothing; the sweep then
+//! stops before the next workspace. The archive script runs on this
+//! process's disk (`archive_script_gates`): only the owner runs jobs, so a
+//! runner in a non-owner process would need that gated first.
 
 use std::time::Duration;
 
@@ -27,14 +36,82 @@ use intent_core::{
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use intent_core::Error;
+use intent_store::LeaseFence;
+
+use crate::jobs::{JobContext, JobFuture, JobHandler, JobNext, JobSpec};
 use crate::Services;
 
-/// Time between sweeps. The window is configured in days.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+/// The job kind of the auto-archive sweep ([`AutoArchiveJob`]).
+pub const AUTO_ARCHIVE_JOB: &str = "workspace.auto-archive";
 
-/// Delay before the first sweep, so it stays clear of the startup burst (and
-/// of the auto-retire sweep's first run).
-const FIRST_SWEEP_DELAY: Duration = Duration::from_secs(180);
+/// Time between sweeps. The window is configured in days.
+pub const DEFAULT_AUTO_ARCHIVE_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Delay before the first sweep once the job's row is first seeded, so it
+/// stays clear of the startup burst (and of the auto-retire sweep's first
+/// run).
+pub const DEFAULT_AUTO_ARCHIVE_START_DELAY: Duration = Duration::from_secs(180);
+
+/// The auto-archive sweep as a periodic job: one sweep per run, reading
+/// `workspace.autoArchiveIdleAfterDays` live (`0` = off: the run archives
+/// nothing and the job stays on its period), every `interval`, the first
+/// `start_delay` after its row is first seeded. A row that exists keeps its
+/// due time, so a restart runs an overdue sweep on the runner's first pass.
+/// See the [module docs](self).
+#[derive(Debug, Clone, Copy)]
+pub struct AutoArchiveJob {
+    interval: Duration,
+    start_delay: Duration,
+}
+
+impl AutoArchiveJob {
+    #[must_use]
+    pub fn new(interval: Duration, start_delay: Duration) -> Self {
+        Self {
+            interval,
+            start_delay,
+        }
+    }
+}
+
+impl Default for AutoArchiveJob {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_AUTO_ARCHIVE_INTERVAL,
+            DEFAULT_AUTO_ARCHIVE_START_DELAY,
+        )
+    }
+}
+
+impl JobHandler for AutoArchiveJob {
+    fn spec(&self) -> JobSpec {
+        JobSpec::periodic(AUTO_ARCHIVE_JOB, self.interval).with_first_delay(self.start_delay)
+    }
+
+    fn run(&self, ctx: JobContext) -> JobFuture {
+        Box::pin(async move {
+            // Per-workspace failures are logged and counted; the run still
+            // succeeds and the next one is a period later, as the loop's
+            // next tick was.
+            let services = ctx.services();
+            let days =
+                crate::settings::auto_archive_idle_after_days(&services.effective_settings());
+            let report = services
+                .sweep_auto_archive_fenced(days, OffsetDateTime::now_utc(), Some(ctx.fence()))
+                .await;
+            if report != AutoArchiveReport::default() {
+                tracing::info!(
+                    archived = report.archived,
+                    skipped = report.skipped,
+                    failed = report.failed,
+                    "auto-archive: sweep complete"
+                );
+            }
+            Ok(JobNext::Period)
+        })
+    }
+}
 
 /// What one auto-archive sweep did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,6 +134,9 @@ pub(crate) enum IdleArchive {
     NoLongerDue,
     AgentRunning,
     Failed,
+    /// The archive failed with `LeaseLost`: the job lease (or the archive
+    /// fence) is gone, and every later write would fail the same way.
+    LeaseLost,
 }
 
 /// The newest parseable idle-clock timestamp of `ws`: `lastContentActivity`,
@@ -106,6 +186,18 @@ impl Services {
         days: Option<u32>,
         now: OffsetDateTime,
     ) -> AutoArchiveReport {
+        self.sweep_auto_archive_fenced(days, now, None).await
+    }
+
+    /// [`Self::sweep_auto_archive_after`] under a job lease's `fence`: the
+    /// sweep stops before the next workspace once the fence fired, the
+    /// drain began, or an archive failed with `LeaseLost`.
+    async fn sweep_auto_archive_fenced(
+        &self,
+        days: Option<u32>,
+        now: OffsetDateTime,
+        fence: Option<&LeaseFence>,
+    ) -> AutoArchiveReport {
         let mut report = AutoArchiveReport::default();
         let Some(days) = days else {
             return report;
@@ -127,6 +219,15 @@ impl Services {
         for ws in workspaces {
             if !auto_archive_due(&ws, cutoff) {
                 continue;
+            }
+            // Under the job runner the drain drops the run at its next
+            // await instead; this check covers a direct caller.
+            if self.settings_tasks.is_closed() {
+                break;
+            }
+            if fence.is_some_and(LeaseFence::is_fired) {
+                tracing::info!("auto-archive: job lease lost mid-sweep; stopping");
+                break;
             }
             if let Some(reason) = self.auto_archive_blocker(&ws).await {
                 tracing::debug!(workspace = %ws.id, reason, "auto-archive: skipped");
@@ -166,6 +267,10 @@ impl Services {
                 IdleArchive::NoLongerDue => {}
                 IdleArchive::AgentRunning => report.skipped += 1,
                 IdleArchive::Failed => report.failed += 1,
+                IdleArchive::LeaseLost => {
+                    report.failed += 1;
+                    break;
+                }
             }
         }
         report
@@ -199,6 +304,10 @@ impl Services {
         {
             Ok(Some(_)) => IdleArchive::Archived,
             Ok(None) => IdleArchive::NoLongerDue,
+            Err(e @ Error::LeaseLost(_)) => {
+                tracing::info!(workspace = %id, error = %e, "auto-archive: lease lost; stopping");
+                IdleArchive::LeaseLost
+            }
             Err(e) => {
                 tracing::warn!(workspace = %id, error = %e, "auto-archive: archive failed");
                 IdleArchive::Failed
@@ -246,38 +355,6 @@ impl Services {
             Err(_) => return Some("PR monitor lookup failed"),
         }
         None
-    }
-
-    /// Spawn the auto-archive loop: a first sweep shortly after startup,
-    /// then one every hour, each reading the setting live (so changing it
-    /// from Settings applies within the hour, without a restart). Stops when
-    /// the settings task group closes; the composition root also aborts it
-    /// on shutdown.
-    #[must_use]
-    pub fn spawn_auto_archive_loop(&self) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            let mut delay = FIRST_SWEEP_DELAY;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    () = tokio::time::sleep(delay) => {}
-                }
-                delay = SWEEP_INTERVAL;
-                let report = services
-                    .sweep_auto_archive_at(OffsetDateTime::now_utc())
-                    .await;
-                if report != AutoArchiveReport::default() {
-                    tracing::info!(
-                        archived = report.archived,
-                        skipped = report.skipped,
-                        failed = report.failed,
-                        "auto-archive: sweep complete"
-                    );
-                }
-            }
-        })
     }
 }
 
@@ -375,5 +452,184 @@ mod tests {
         assert!(!auto_archive_due(&idle, cutoff));
         idle.auto_archive_disabled = false;
         assert!(auto_archive_due(&idle, cutoff));
+    }
+
+    /// The auto-archive sweep as a job on the job runner.
+    mod job {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use intent_core::WorkspaceId;
+        use intent_store::{JobSeed, Store};
+        use time::format_description::well_known::Rfc3339;
+        use time::OffsetDateTime;
+
+        use crate::auto_archive::{
+            AutoArchiveJob, AUTO_ARCHIVE_JOB, DEFAULT_AUTO_ARCHIVE_INTERVAL,
+            DEFAULT_AUTO_ARCHIVE_START_DELAY,
+        };
+        use crate::jobs::{JobHandler, JobLimits};
+        use crate::test_support::retire_workspace::{create_workspace, fixture, Fixture};
+        use crate::Services;
+
+        const HOUR: Duration = Duration::from_secs(3600);
+
+        fn wait() -> Duration {
+            intentd_test_support::test_timeout(Duration::from_secs(30))
+        }
+
+        fn fast() -> JobLimits {
+            JobLimits {
+                tenant_cap: 2,
+                poll_min: Duration::from_millis(10),
+                poll_max: Duration::from_millis(50),
+                stop_grace: Duration::from_secs(5),
+            }
+        }
+
+        /// `svc` with `workspace.autoArchiveIdleAfterDays` set to `days`.
+        fn with_idle_days(f: &Fixture, days: u32) -> Services {
+            let registry = Arc::new(
+                crate::SettingsRegistry::load(f.root.join("auto-archive-job.config.toml"))
+                    .expect("registry"),
+            );
+            registry
+                .apply(&[(
+                    "workspace.autoArchiveIdleAfterDays".to_string(),
+                    serde_json::json!(days),
+                )])
+                .expect("set the idle window");
+            f.svc.clone().with_settings_registry(registry)
+        }
+
+        /// Make `id` idle for `days`: its only activity stamp is its
+        /// creation, `days` ago.
+        async fn idle_for(store: &Store, id: &WorkspaceId, days: i64) {
+            let stamp = (OffsetDateTime::now_utc() - time::Duration::days(days))
+                .format(&Rfc3339)
+                .unwrap();
+            sqlx::query(
+                "UPDATE workspace SET created_at = ?, last_activity = NULL, \
+                 last_content_activity = NULL WHERE id = ?",
+            )
+            .bind(stamp)
+            .bind(id.as_str())
+            .execute(store.write_pool())
+            .await
+            .unwrap();
+        }
+
+        /// Make the job due now, as a row an earlier run left behind would be.
+        async fn due_now(store: &Store) {
+            store
+                .ensure_job(&JobSeed {
+                    kind: AUTO_ARCHIVE_JOB,
+                    key: "",
+                    period: Some(HOUR),
+                    first_delay: Duration::ZERO,
+                    payload: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        /// Wait until a run newer than `after` (a run token) recorded its
+        /// result.
+        async fn finished_run(store: &Store, after: Option<u64>) -> intent_store::JobStatus {
+            tokio::time::timeout(wait(), async {
+                loop {
+                    let status = store.job_status(AUTO_ARCHIVE_JOB, "").await.unwrap();
+                    if let Some(status) = status {
+                        if status.finished && status.last_token != after {
+                            break status;
+                        }
+                    }
+                    // timing-guard: poll until the run recorded its result
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the auto-archive job runs")
+        }
+
+        async fn archived(store: &Store, id: &WorkspaceId) -> bool {
+            store.get_workspace(id).await.unwrap().archived
+        }
+
+        /// One sweep an hour, the first three minutes after its row is
+        /// first seeded, as the loop it replaces ran.
+        #[test]
+        fn the_sweep_is_one_hourly_job_that_waits_out_the_startup_burst() {
+            assert_eq!(AUTO_ARCHIVE_JOB, "workspace.auto-archive");
+            assert_eq!(DEFAULT_AUTO_ARCHIVE_INTERVAL, HOUR);
+            assert_eq!(DEFAULT_AUTO_ARCHIVE_START_DELAY, Duration::from_secs(180));
+            let spec = AutoArchiveJob::default().spec();
+            assert_eq!(spec.kind, AUTO_ARCHIVE_JOB);
+            assert_eq!(spec.key, "");
+            assert_eq!(spec.period, Some(HOUR));
+            assert_eq!(spec.first_delay, Duration::from_secs(180));
+            let fast = AutoArchiveJob::new(Duration::from_secs(60), Duration::ZERO).spec();
+            assert_eq!(fast.period, Some(Duration::from_secs(60)));
+            assert_eq!(fast.first_delay, Duration::ZERO);
+        }
+
+        /// A due run reads the window live and archives the workspace idle
+        /// past it, keeps the recent one, and the job is due again after
+        /// its period. A repeated run archives nothing more.
+        #[intent_test_macros::daemon_test]
+        async fn a_due_run_archives_idle_workspaces_and_repeats_harmlessly() {
+            let f = fixture().await;
+            let idle = create_workspace(&f).await;
+            let recent = create_workspace(&f).await;
+            idle_for(&f.store, &idle.id, 30).await;
+            idle_for(&f.store, &recent.id, 2).await;
+            let svc = with_idle_days(&f, 7);
+            due_now(&f.store).await;
+            let job = || -> Vec<Arc<dyn JobHandler>> {
+                vec![Arc::new(AutoArchiveJob::new(HOUR, Duration::ZERO))]
+            };
+            let runner = svc.spawn_job_runner(job(), fast()).expect("a runner");
+            let first = finished_run(&f.store, None).await;
+            runner.abort();
+            assert!(
+                first.due_in > HOUR.saturating_sub(Duration::from_secs(60)),
+                "due again after its period"
+            );
+            assert!(archived(&f.store, &idle.id).await, "idle past 7 days");
+            assert!(!archived(&f.store, &recent.id).await, "idle 2 days");
+
+            sqlx::query("UPDATE job SET due_at = 0 WHERE kind = ?")
+                .bind(AUTO_ARCHIVE_JOB)
+                .execute(f.store.write_pool())
+                .await
+                .unwrap();
+            let runner = svc.spawn_job_runner(job(), fast()).expect("a runner");
+            finished_run(&f.store, first.last_token).await;
+            runner.abort();
+            assert!(archived(&f.store, &idle.id).await);
+            assert!(!archived(&f.store, &recent.id).await);
+        }
+
+        /// With the window off (the default), a run archives nothing and
+        /// still succeeds: the job stays on its period, so turning the
+        /// setting on applies at the next run, without a restart.
+        #[intent_test_macros::daemon_test]
+        async fn a_run_with_auto_archive_off_archives_nothing() {
+            let f = fixture().await;
+            let idle = create_workspace(&f).await;
+            idle_for(&f.store, &idle.id, 3650).await;
+            due_now(&f.store).await;
+            let runner = f
+                .svc
+                .spawn_job_runner(
+                    vec![Arc::new(AutoArchiveJob::new(HOUR, Duration::ZERO))],
+                    fast(),
+                )
+                .expect("a runner");
+            let status = finished_run(&f.store, None).await;
+            runner.abort();
+            assert_eq!(status.period, Some(HOUR));
+            assert!(!archived(&f.store, &idle.id).await);
+        }
     }
 }

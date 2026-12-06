@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFence;
 use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
+use intent_services::auto_archive::AutoArchiveJob;
 use intent_services::jobs::JobHandler;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::token_usage_scan::TokenUsageScanJob;
@@ -43,7 +44,7 @@ pub trait Admission {
 
 /// How many loops [`start_background`] keeps in [`Background`] when both
 /// admissions allow them.
-pub const LOOPS: usize = 12;
+pub const LOOPS: usize = 11;
 
 /// How many of them are the backend's own upkeep (`startup_work`), started
 /// in node mode too.
@@ -270,11 +271,7 @@ pub fn start_background(
     // `workspace.purgeArchivedAfterDays` (read live; absent = off).
     // Aborted on clean shutdown.
     let auto_retire_loop = orchestration.spawn(|| services.spawn_auto_retire_loop());
-    // Automatic archive (PROTOCOL §5.1): shortly after startup and then
-    // hourly, archive workspaces idle longer than
-    // `workspace.autoArchiveIdleAfterDays` (read live; default 0 = off).
-    // Aborted on clean shutdown.
-    let auto_archive_loop = orchestration.spawn(|| services.spawn_auto_archive_loop());
+    // Automatic archive (PROTOCOL §5.1) runs as a job: see `shared_jobs`.
     let execution_context_loop = startup_work.spawn(|| services.spawn_execution_context_loop());
     Background {
         sweeps,
@@ -289,7 +286,6 @@ pub fn start_background(
             tracked_changes_sweep,
             script_output_sweep,
             auto_retire_loop,
-            auto_archive_loop,
             execution_context_loop,
         ],
     }
@@ -303,8 +299,10 @@ pub fn start_background(
 ///   daily by default): backend upkeep, as the boot sweep it replaces was,
 ///   so node mode runs it too.
 /// - The token-usage scan ([`TokenUsageScanJob`], every 300 s by default;
-///   there is no scan RPC): orchestration work, as the scan's loop was, so
-///   none when `orchestration` refuses (node mode).
+///   there is no scan RPC) and the auto-archive sweep ([`AutoArchiveJob`],
+///   hourly by default, reading `workspace.autoArchiveIdleAfterDays` live):
+///   orchestration work, as their loops were, so none when `orchestration`
+///   refuses (node mode).
 #[must_use]
 pub fn shared_jobs(
     orchestration: &impl Admission,
@@ -317,6 +315,10 @@ pub fn shared_jobs(
     if orchestration.allowed() {
         jobs.push(Arc::new(TokenUsageScanJob::new(
             timing.token_usage_scan_interval,
+        )));
+        jobs.push(Arc::new(AutoArchiveJob::new(
+            timing.auto_archive_interval,
+            timing.auto_archive_start_delay,
         )));
     }
     jobs
@@ -333,11 +335,13 @@ pub fn shared_jobs(
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 ///
-/// Four periodic jobs share the tenant's job cap
+/// Five periodic jobs share the tenant's job cap
 /// ([`JobLimits::tenant_cap`](intent_services::jobs::JobLimits), 2): each
 /// job is single-flight under its own lease, so no job can hold both
 /// places, and the earliest due job takes the next free place: a long run
-/// delays the others, it cannot starve them.
+/// delays the others, it cannot starve them. The long ones are the scan
+/// and the auto-archive sweep (a git check per idle workspace); while both
+/// run, the three short sweeps wait for the first to end.
 #[must_use]
 pub fn start_job_runner(
     services: &Services,

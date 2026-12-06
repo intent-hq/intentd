@@ -82,7 +82,7 @@ mod agent_subscriptions;
 mod agent_wake;
 mod agent_workers;
 mod archive_script;
-mod auto_archive;
+pub mod auto_archive;
 mod auto_retire;
 mod autocomplete_ops;
 #[cfg(test)]

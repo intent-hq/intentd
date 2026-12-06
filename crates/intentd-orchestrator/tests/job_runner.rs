@@ -349,8 +349,8 @@ async fn a_graceful_stop_releases_the_job_lease_of_a_run_in_flight() {
 /// Runs the token-usage scan job after its job lease went to another
 /// process: the lease lapses and process B takes it, while this run's
 /// keeper has not noticed yet (it renews at half the TTL).
-struct ScanAfterLosingTheLease {
-    scan: intent_services::token_usage_scan::TokenUsageScanJob,
+struct AfterLosingTheLease {
+    job: Arc<dyn JobHandler>,
     pool: PgPool,
     tenant: String,
     other: Store,
@@ -358,9 +358,9 @@ struct ScanAfterLosingTheLease {
     ended: Arc<AtomicU32>,
 }
 
-impl JobHandler for ScanAfterLosingTheLease {
+impl JobHandler for AfterLosingTheLease {
     fn spec(&self) -> JobSpec {
-        self.scan.spec().with_first_delay(Duration::ZERO)
+        self.job.spec().with_first_delay(Duration::ZERO)
     }
 
     fn run(&self, ctx: JobContext) -> JobFuture {
@@ -369,22 +369,18 @@ impl JobHandler for ScanAfterLosingTheLease {
         let other = self.other.clone();
         let taken = Arc::clone(&self.taken);
         let ended = Arc::clone(&self.ended);
-        let scan = self.scan.run(ctx);
+        let kind = self.job.spec().kind;
+        let job = self.job.run(ctx);
         Box::pin(async move {
             lapse_job_leases(&pool, &tenant).await;
             let lease = other
-                .acquire_job_lease(
-                    intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB,
-                    "",
-                    HOUR,
-                    2,
-                )
+                .acquire_job_lease(&kind, "", HOUR, 2)
                 .await
                 .expect("acquire the lapsed lease")
                 .expect("the lapsed lease is free");
             assert!(lease.token() >= 2, "a newer holder");
             taken.fetch_add(1, Ordering::SeqCst);
-            let result = scan.await;
+            let result = job.await;
             ended.fetch_add(1, Ordering::SeqCst);
             result
         })
@@ -435,8 +431,10 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
     let ended = Arc::new(AtomicU32::new(0));
     let runner = services
         .spawn_job_runner(
-            vec![Arc::new(ScanAfterLosingTheLease {
-                scan: intent_services::token_usage_scan::TokenUsageScanJob::new(HOUR),
+            vec![Arc::new(AfterLosingTheLease {
+                job: Arc::new(intent_services::token_usage_scan::TokenUsageScanJob::new(
+                    HOUR,
+                )),
                 pool: pool.clone(),
                 tenant: tenant.clone(),
                 other: other.clone(),
@@ -464,6 +462,76 @@ async fn a_token_usage_scan_that_lost_its_job_lease_writes_nothing() {
     );
     let status = other
         .job_status(intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB, "")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.finished, "the lost run records no result");
+    runner.abort();
+}
+
+/// The auto-archive's flip runs inside the job lease's write guard (with
+/// the archive fence's): a sweep whose job lease another process took
+/// archives nothing (`LeaseLost`), and its run records no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_auto_archive_that_lost_its_job_lease_archives_nothing() {
+    let Some(pool) = pool().await else { return };
+    let tenant = format!("job-runner-archive-guard-{}", run_id());
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(
+        intent_services::SettingsRegistry::load(dir.path().join("config.toml")).expect("registry"),
+    );
+    registry
+        .apply(&[(
+            "workspace.autoArchiveIdleAfterDays".to_string(),
+            serde_json::json!(7),
+        )])
+        .expect("turn auto-archive on");
+    let services = Services::new_isolated(open_as_process(&pool, &tenant, "process-a").await)
+        .with_settings_registry(registry);
+    let other = open_as_process(&pool, &tenant, "process-b").await;
+    let mut idle = Vec::new();
+    for _ in 0..2 {
+        let id = intent_core::WorkspaceId::new();
+        let mut ws = intent_services::test_support::fixtures::workspace(&id);
+        ws.created_at = "2020-01-01T00:00:00Z".into();
+        services
+            .store()
+            .insert_workspace(&ws)
+            .await
+            .expect("insert an idle workspace");
+        idle.push(id);
+    }
+    let taken = Arc::new(AtomicU32::new(0));
+    let ended = Arc::new(AtomicU32::new(0));
+    let runner = services
+        .spawn_job_runner(
+            vec![Arc::new(AfterLosingTheLease {
+                job: Arc::new(intent_services::auto_archive::AutoArchiveJob::new(
+                    HOUR,
+                    Duration::ZERO,
+                )),
+                pool: pool.clone(),
+                tenant: tenant.clone(),
+                other: other.clone(),
+                taken: Arc::clone(&taken),
+                ended: Arc::clone(&ended),
+            })],
+            fast(),
+        )
+        .unwrap();
+    until("the sweep to lose its lease", || {
+        taken.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    until("the sweep to end", || ended.load(Ordering::SeqCst) == 1).await;
+    for id in &idle {
+        assert!(
+            !services.store().get_workspace(id).await.unwrap().archived,
+            "a sweep that lost its job lease archives nothing"
+        );
+    }
+    let status = other
+        .job_status(intent_services::auto_archive::AUTO_ARCHIVE_JOB, "")
         .await
         .unwrap()
         .unwrap();

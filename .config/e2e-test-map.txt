@@ -189,6 +189,7 @@ crates/intent-services/src/*.rs                       intent-transport::lib     
 crates/*/src/*.rs                                     intent-core::secret_store_roots
 crates/*/src/*.rs                                     intent-app::token_usage_scan_is_a_job
 crates/*/src/*.rs                                     intent-app::attachment_sweep_is_a_job
+crates/*/src/*.rs                                     intent-app::auto_archive_is_a_job
 crates/intentd/src/main.rs                            intentd-orchestrator::startup_parity
 crates/intent-app/src/lib.rs                          intentd-orchestrator::startup_parity
 crates/intent-app/src/tenant.rs                       intentd-orchestrator::startup_parity
