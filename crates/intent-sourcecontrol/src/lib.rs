@@ -36,7 +36,7 @@ use async_trait::async_trait;
 pub use device_flow::{DeviceFlow, PollStatus};
 pub use error::{Error, Result};
 pub use github::GitHubSourceControl;
-pub use gitlab::{GitLabSourceControl, GitlabRequestCredentials};
+pub use gitlab::{GitLabSourceControl, GitlabRequestCredentials, WallClock};
 pub use gitlab_auth::{
     GitlabDeviceAuthorization, GitlabDeviceFlow, GitlabExchange, GitlabGrant, GitlabHost,
     GitlabPollStatus, GitlabUser, StoredCredential,

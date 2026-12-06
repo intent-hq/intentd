@@ -1815,6 +1815,28 @@ async fn optional_rate_limit_retains_retry_after_despite_later_success_headers()
     ));
 }
 
+#[tokio::test]
+async fn retry_after_resolves_against_the_injected_clock() {
+    use std::time::{Duration, UNIX_EPOCH};
+    // Far from the real clock, so the exact deadline proves which clock was read.
+    let fixed = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+    let f = Fixture::new(|_| {
+        let mut response = reply(429, json!({"message":"slow down"}));
+        response.headers = vec![("retry-after".into(), "30".into())];
+        response
+    })
+    .await;
+    let sc = f
+        .provider()
+        .with_clock(Arc::new(move || fixed) as intent_sourcecontrol::WallClock);
+    assert!(matches!(
+        sc.pr_observation(&repo(), 7).await,
+        Err(Error::RateLimited(_))
+    ));
+    let quota = sc.rate_limit_status().await.unwrap();
+    assert_eq!(quota.reset_at, Some(2_000_000_030));
+}
+
 #[derive(Clone, Copy, Debug)]
 enum LegacyProjection {
     ReviewDecision,
