@@ -1732,12 +1732,16 @@ the images needed if sending fewer images still fails.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/input/image-context-items.ts (REFERENCE_IMAGE_MAX_BYTES, INLINE_IMAGE_MAX_BYTES, admitImageItems); src/lib/components/chat/input/SimpleRichInput.svelte (imageMaxBytes). Daemon: packages/intentd/crates/intent-services/src/agent_ops.rs (IMAGE_REF_MAX_BYTES). -->
 
-<!-- Sources: packages/intentd/crates/intent-services/src/lib.rs (SETUP_TERMINAL_NAME); packages/intentd/crates/intent-pty/src/host.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/lib.rs (SETUP_TERMINAL_NAME); packages/intentd/crates/intent-pty/src/host.rs; packages/cloudlands-fe/src/lib/components/terminal/SetupScriptBanner.svelte; packages/cloudlands-fe/src/store/renderer/slices/setup-scripts/setup-scripts-slice.ts. -->
 
 Workspace setup runs in the **Setup Script** terminal and can finish without that
 terminal being open. If setup stays running, inspect its last output before
 retrying. Include that output, the Intent version, and the operating system when
-reporting the problem.
+reporting the problem. In workspaces without a setup script, the terminal drawer
+shows a setup-script suggestion bar with **Create setup script** and **Don't show
+again**; choosing **Don't show again** hides the bar for that repository or
+folder on the daemon so it is not asked again across reloads or other workspaces
+for the same path (older versions may differ).
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/terminal/QuakeTerminalOverlay.svelte; src/lib/components/terminal/TerminalSidebar.svelte; src/features/layout/tab-types/TerminalTabType.svelte; src/lib/components/workspace/WorkspaceShellList.svelte (Start automatically toggle, ordering); src/features/scripts/confirm-script-deletion.ts; src/store/renderer/slices/scripts/scripts-selectors.ts; src/lib/components/chat/EventSubscriptionsCard.svelte; messages/en.json. Backend sources: packages/intentd/crates/intent-svc-runtime/src/script_monitor.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs (boot restore of running services); packages/intentd/crates/intent-svc-runtime/src/script_ops/home_runs.rs (autoStart); packages/intentd/crates/intent-svc-runtime/src/script_ops/machine_runs.rs (remote agents' runs, stopped on archive); packages/intentd/crates/intentd/src/main.rs (staged update restart watcher); packages/intentd/crates/intentd/src/executor.rs (other backends' work counted before an update). -->
 

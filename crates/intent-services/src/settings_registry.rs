@@ -2108,6 +2108,7 @@ mod tests {
             "workspaceInitializer.state",
             "hardwareConsole.state",
             "providerSwitch.state",
+            "setupScriptBanner.state",
             "repos.known",
             "endUserRules",
             "permissions.rules",
