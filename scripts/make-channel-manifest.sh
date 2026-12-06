@@ -4,6 +4,9 @@
 #
 # Usage: make-channel-manifest.sh <tag> <channel> <output-file>
 #
+# The "sitter" channel takes a sitter-vX.Y.Z tag and writes the self-update
+# manifest the sitter reads from sitter-latest/sitter.json.
+#
 # <channel> is "stable", "beta", or "alpha". The caller decides the routing:
 # CI writes alpha.json for every release (publish-channel-manifest.yml),
 # beta.json when a release is promoted to beta (promote-beta.yml), and
@@ -21,7 +24,7 @@
 # Manifest schema (schema version 1):
 # {
 #   "schema": 1,
-#   "channel": "stable" | "beta" | "alpha",
+#   "channel": "stable" | "beta" | "alpha" | "sitter",
 #   "version": "0.1.0",
 #   "tag": "v0.1.0",
 #   "published_at": "2026-07-21T00:00:00Z",
@@ -42,17 +45,28 @@ OUT="${3:?$usage}"
 REPO="${GITHUB_REPOSITORY:-intent-hq/intentd}"
 ASSET_REPO="${ASSET_REPO:-$REPO}"
 
-if [[ "$CHANNEL" != "stable" && "$CHANNEL" != "beta" && "$CHANNEL" != "alpha" ]]; then
-  echo "error: channel must be 'stable', 'beta', or 'alpha', got: $CHANNEL" >&2
-  exit 1
+# "sitter" builds the sitter's self-update manifest (sitter-latest/sitter.json,
+# release-sitter.yml) from a sitter-vX.Y.Z release; the others are daemon
+# channels.
+if [[ "$CHANNEL" == "sitter" ]]; then
+  if [[ ! "$TAG" =~ ^sitter-v[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
+    echo "error: the sitter manifest needs a sitter-vX.Y.Z tag, got: $TAG" >&2
+    exit 1
+  fi
+  VERSION="${TAG#sitter-v}"
+else
+  if [[ "$CHANNEL" != "stable" && "$CHANNEL" != "beta" && "$CHANNEL" != "alpha" ]]; then
+    echo "error: channel must be 'stable', 'beta', 'alpha', or 'sitter', got: $CHANNEL" >&2
+    exit 1
+  fi
+  # Leading v is optional to match dist's tag parsing (release tags are vX.Y.Z;
+  # v-release.yml only triggers on v-prefixed tags via tag-namespace).
+  if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
+    echo "error: tag must look like [v]X.Y.Z or [v]X.Y.Z-<prerelease>, got: $TAG" >&2
+    exit 1
+  fi
+  VERSION="${TAG#v}"
 fi
-# Leading v is optional to match dist's tag parsing (release tags are vX.Y.Z;
-# v-release.yml only triggers on v-prefixed tags via tag-namespace).
-if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-.+)?$ ]]; then
-  echo "error: tag must look like [v]X.Y.Z or [v]X.Y.Z-<prerelease>, got: $TAG" >&2
-  exit 1
-fi
-VERSION="${TAG#v}"
 
 release_json=$(gh release view "$TAG" --repo "$REPO" --json assets,publishedAt)
 published_at=$(jq -r '.publishedAt // empty' <<<"$release_json")

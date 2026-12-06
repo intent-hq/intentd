@@ -525,7 +525,15 @@ first hour after midnight UTC) and restarts into an update once no agent turn is
 running, forcing the restart only after 24 hours. Alpha and beta still check
 hourly when idle. `intentd update` always checks immediately.
 
-<!-- Sources: packages/intentd/crates/intentd-sitter/src/{telemetry.rs,activity.rs,updater.rs,config.rs,supervisor.rs}; packages/cloudlands-fe/src/features/auto-update/main/auto-update.service.ts. -->
+The same checks also update the `intentd` launcher itself (the sitter) when it was
+installed with the install script or by direct download: the newer launcher is
+saved in place and used the next time the service starts, with no restart of its
+own. Homebrew and `.deb` installs only log that a newer launcher is available
+(`brew upgrade intentd`, or install the new `.deb`). Turn it off with
+`INTENTD_SITTER_SELF_UPDATE=0` or `self_update = false` in
+`<data-dir>/sitter/config.toml`. Older versions do not update the launcher.
+
+<!-- Sources: packages/intentd/crates/intentd-sitter/src/{telemetry.rs,activity.rs,updater.rs,config.rs,supervisor.rs,self_update.rs}; packages/cloudlands-fe/src/features/auto-update/main/auto-update.service.ts. -->
 
 ## Manage Assistant chats
 

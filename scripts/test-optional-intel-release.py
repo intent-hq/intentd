@@ -34,7 +34,8 @@ def module(name):
 # The publish steps run these from a scratch root; their helpers and sibling
 # loads are derived, and a missing one stops the harness here (intentd#2896).
 PUBLISH_SCRIPTS = module('script_helpers').closure(
-    ['install.sh', 'install.ps1', 'refresh-release-published-at.sh', 'reconcile-sitter-intel.py'])
+    ['install.sh', 'install.ps1', 'refresh-release-published-at.sh', 'reconcile-sitter-intel.py',
+     'make-channel-manifest.sh'])
 
 
 def run_installer(command, env):
@@ -203,6 +204,22 @@ else:
                 manifest = json.loads(out.read_text())
                 self.assertEqual(set(manifest['platforms']), set(REQUIRED))
                 self.assertTrue(all('intentd-releases' in p['url'] for p in manifest['platforms'].values()))
+            # The sitter's self-update manifest (sitter-latest/sitter.json):
+            # channel "sitter", version without the sitter-v prefix, archive
+            # URLs on the immutable mirror tag.
+            out = root / 'sitter.json'
+            subprocess.run(['bash', str(ROOT / 'scripts/make-channel-manifest.sh'),
+                            'sitter-v1.2.3', 'sitter', str(out)], env=env, check=True, capture_output=True)
+            manifest = json.loads(out.read_text())
+            self.assertEqual((manifest['channel'], manifest['version'], manifest['tag']),
+                             ('sitter', '1.2.3', 'sitter-v1.2.3'))
+            self.assertEqual(set(manifest['platforms']), set(REQUIRED))
+            self.assertTrue(all(p['url'].startswith('https://github.com/intent-hq/intentd-releases/releases/download/sitter-v1.2.3/')
+                                for p in manifest['platforms'].values()))
+            for tag, channel in (('v1.2.3', 'sitter'), ('sitter-v1.2.3', 'stable')):
+                bad = subprocess.run(['bash', str(ROOT / 'scripts/make-channel-manifest.sh'),
+                                      tag, channel, str(root / 'bad.json')], env=env, capture_output=True)
+                self.assertNotEqual(bad.returncode, 0, (tag, channel))
 
     def test_fixed_sitter_retains_pair_and_installer_resolves_exact_intel(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -281,13 +298,21 @@ shutil.copy(pathlib.Path(os.environ['TEST_RELEASES']) / 'sitter-latest' / url.rs
                    'TEST_RELEASES': str(releases), 'GITHUB_REPOSITORY': 'intent-hq/intentd',
                    'TAG': 'sitter-v1.2.3', 'VERSION': '1.2.3', 'PRERELEASE': 'false',
                    'RELEASE_COMMIT': 'abc', 'INTENTD_INSTALL_DIR': str(install_dir),
-                   'INTENTD_INSTALL_SERVICE': '0', 'INTENTD_CHANNEL': 'stable'}
+                   'INTENTD_INSTALL_SERVICE': '0', 'INTENTD_CHANNEL': 'stable',
+                   'RUNNER_TEMP': str(root)}
             jobs = yaml.safe_load((ROOT / '.github/workflows/release-sitter.yml').read_text())['jobs']
             for label in ('Create GitHub Release on the tag', 'Refresh sitter-latest release'):
                 step = next(s for s in jobs['publish']['steps'] if s.get('name') == label)
                 subprocess.run(['bash', '-e', '-c', step['run']], cwd=root, env=env, check=True, capture_output=True)
             self.assertEqual((old.read_bytes(), checksum.read_bytes()), old_pair)
             self.assertFalse(list((releases / 'sitter-v1.2.3').glob(f'*{INTEL}*')))
+            manifest = json.loads((latest / 'sitter.json').read_text())
+            self.assertEqual((manifest['channel'], manifest['version'], manifest['tag']),
+                             ('sitter', '1.2.3', 'sitter-v1.2.3'))
+            self.assertTrue(manifest['platforms'])
+            for entry in manifest['platforms'].values():
+                self.assertTrue(entry['url'].startswith(
+                    'https://github.com/intent-hq/intentd-releases/releases/download/sitter-v1.2.3/'), entry)
             installer = ['sh', str(ROOT / 'scripts/install.sh'), '--no-service']
             result = run_installer(installer, env)
             self.assertEqual(result.returncode, 0, result.stderr)
