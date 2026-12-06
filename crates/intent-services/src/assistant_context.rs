@@ -123,34 +123,43 @@ impl Guide {
             })
     }
 
-    /// The whole sections whose heading and text contain every word: the
-    /// rules for every answer first when they match, then sections with the
-    /// most words in their heading, then the most mentions. The best section
-    /// is never cut; later ones follow while they fit
-    /// [`SEARCH_LIMIT_CHARS`], and the rest are listed by slug.
+    /// The whole sections whose heading and text contain every word (see
+    /// [`word_hits`]): the rules for every answer first when they match,
+    /// then sections with the most words in their heading, then the densest
+    /// mentions. A best section whose heading matches is never cut; others
+    /// follow while they fit [`SEARCH_LIMIT_CHARS`], and the rest are listed
+    /// by slug.
     fn search(&self, query: &str) -> String {
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let contains_all =
-            |haystack: &str| words.iter().all(|word| haystack.contains(word.as_str()));
-        let mut matches: Vec<(usize, usize, &Section)> = self
+        let all: Vec<String> = words(query).collect();
+        let kept: Vec<String> = all
+            .iter()
+            .filter(|word| !FILLER_WORDS.contains(&word.as_str()))
+            .cloned()
+            .collect();
+        let query = if kept.is_empty() { all } else { kept };
+        let contains_all = |words: &[String]| query.iter().all(|q| word_hits(words, q) > 0);
+        let mut matches: Vec<(usize, f64, &Section)> = self
             .sections
             .iter()
             .filter_map(|section| {
-                let title = section.title.to_lowercase();
-                let text = section.text.to_lowercase();
-                contains_all(&format!("{title} {text}")).then(|| {
-                    let in_title = words.iter().filter(|w| title.contains(w.as_str())).count();
-                    let mentions = words.iter().map(|w| text.matches(w.as_str()).count()).sum();
-                    (in_title, mentions, section)
+                let title: Vec<String> = words(&section.title).collect();
+                let text: Vec<String> = words(&section.text).collect();
+                let both: Vec<String> = title.iter().chain(&text).cloned().collect();
+                contains_all(&both).then(|| {
+                    let in_title = query.iter().filter(|q| word_hits(&title, q) > 0).count();
+                    let mentions: usize = query.iter().map(|q| word_hits(&text, q)).sum();
+                    #[expect(clippy::cast_precision_loss)]
+                    let density = mentions as f64 / text.len().max(1) as f64;
+                    (in_title, density, section)
                 })
             })
             .collect();
-        matches.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-        let rules = contains_all(&format!("{RULES_TITLE} {}", self.preamble).to_lowercase());
+        matches.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        let rules = contains_all(&words(&self.preamble).collect::<Vec<_>>());
         if matches.is_empty() && !rules {
             return format!(
                 "No guide section contains all of: {}. ws.help(\"guide\") lists the sections.",
-                words.join(", ")
+                query.join(", ")
             );
         }
         let mut out = String::new();
@@ -158,9 +167,9 @@ impl Guide {
             let _ = write!(out, "## {RULES_TITLE}\n\n{}", self.preamble);
         }
         let mut listed: Vec<&str> = Vec::new();
-        for (rank, (_, _, section)) in matches.iter().enumerate() {
+        for (rank, (in_title, _, section)) in matches.iter().enumerate() {
             let fits = out.len() + section.text.len() + 2 <= SEARCH_LIMIT_CHARS;
-            if rank == 0 || fits {
+            if (rank == 0 && *in_title > 0) || fits {
                 if !out.is_empty() {
                     out.push_str("\n\n");
                 }
@@ -170,10 +179,38 @@ impl Guide {
             }
         }
         if !listed.is_empty() {
-            let _ = write!(out, "{MORE_SECTIONS}{}.", listed.join(", "));
+            let more = if out.is_empty() {
+                MORE_SECTIONS.trim_start()
+            } else {
+                MORE_SECTIONS
+            };
+            let _ = write!(out, "{more}{}.", listed.join(", "));
         }
         out
     }
+}
+
+/// Words a search ignores, unless the query has nothing else.
+const FILLER_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "i", "in", "is", "it",
+    "my", "of", "on", "or", "the", "to", "what", "where", "with",
+];
+
+/// The lowercase words of `text`: runs of letters and digits.
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+}
+
+/// How many of `words` match the search word `query`: the same word, or,
+/// for a search word of four letters or more, a longer word it starts
+/// (`workspace` finds `workspaces`).
+fn word_hits(words: &[String], query: &str) -> usize {
+    words
+        .iter()
+        .filter(|word| *word == query || (query.len() >= 4 && word.starts_with(query)))
+        .count()
 }
 
 /// The text without its `<!-- … -->` comments (source notes for maintainers).
@@ -358,46 +395,63 @@ mod tests {
             found.starts_with(&format!("{}\n\n", qr.text)) || found == qr.text,
             "{found}"
         );
-        let none = help("guide mobile zzqx-not-in-the-guide").unwrap().unwrap();
-        assert!(
-            none.starts_with("No guide section contains all of: mobile, zzqx-not-in-the-guide.")
-        );
+        let none = help("guide mobile zzqxnothere").unwrap().unwrap();
+        assert!(none.starts_with("No guide section contains all of: mobile, zzqxnothere."));
+    }
+
+    /// A small guide with known section sizes, so the cap is tested
+    /// without depending on how writers split the bundled guide.
+    fn fixture() -> Guide {
+        let filler = |word: &str, chars: usize| {
+            let mut text = String::new();
+            while text.len() < chars {
+                text.push_str("Plain filler words about the app. ");
+                if text.len().is_multiple_of(7) {
+                    text.push_str(word);
+                    text.push(' ');
+                }
+            }
+            text.push_str(word);
+            text
+        };
+        Guide::parse(&format!(
+            "# Guide\n\nRules: be honest.\n\n\
+             ## Huge reference\n\n{}\n\n\
+             ## Widget setup\n\n{}\n\n\
+             ## Gadgets in depth\n\n{}\n\n\
+             ## Notes\n\n{}\n\n\
+             ## Extras\n\n{}",
+            filler("widget", 20_000),
+            filler("widget", 1_000),
+            filler("widget", 15_000),
+            filler("widget", 6_000),
+            filler("widget", 7_000),
+        ))
+    }
+
+    fn shown_and_listed(reply: &str) -> (&str, Vec<&str>) {
+        match reply.split_once(MORE_SECTIONS) {
+            Some((shown, listed)) => (shown, listed.trim_end_matches('.').split(", ").collect()),
+            None => (reply, Vec::new()),
+        }
     }
 
     #[test]
-    fn search_keeps_the_best_section_whole_and_lists_the_rest() {
-        let guide = guide();
-        let largest = guide
-            .sections
-            .iter()
-            .max_by_key(|section| section.text.len())
-            .unwrap();
-        assert!(largest.text.len() > SEARCH_LIMIT_CHARS);
-        let found = help(&format!("guide {}", largest.title)).unwrap().unwrap();
+    fn search_keeps_a_heading_match_whole_and_lists_what_does_not_fit() {
+        let guide = fixture();
+        let huge = &guide.sections[0];
+        assert!(huge.text.len() > SEARCH_LIMIT_CHARS);
+        let reply = guide.search(" huge reference");
         assert!(
-            found.starts_with(&largest.text),
-            "the best match is never cut"
+            reply.starts_with(&huge.text),
+            "a heading match is never cut"
         );
 
-        let common = help("guide the").unwrap().unwrap();
-        let (shown, listed) = common
-            .split_once(MORE_SECTIONS)
-            .expect("the rest are listed");
-        let best = guide
-            .sections
-            .iter()
-            .filter(|section| shown.contains(&section.text))
-            .map(|section| section.text.len())
-            .max()
-            .expect("one section shown");
-        let rules = format!("## {RULES_TITLE}\n\n{}", guide.preamble).len();
-        assert!(shown.len() <= SEARCH_LIMIT_CHARS.max(rules + 2 + best));
-        let listed: Vec<&str> = listed.trim_end_matches('.').split(", ").collect();
+        let reply = guide.search(" widget");
+        let (shown, listed) = shown_and_listed(&reply);
+        assert!(shown.starts_with("## Widget setup\n"), "{shown}");
+        assert!(shown.len() <= SEARCH_LIMIT_CHARS);
         for section in &guide.sections {
-            let haystack = format!("{} {}", section.title, section.text).to_lowercase();
-            if !haystack.contains("the") {
-                continue;
-            }
             let is_shown = shown.contains(&section.text);
             let is_listed = listed.contains(&section.slug.as_str());
             assert!(
@@ -406,6 +460,25 @@ mod tests {
                 section.slug
             );
         }
+        assert!(
+            listed.contains(&"huge-reference"),
+            "a mention-only match obeys the cap"
+        );
+    }
+
+    #[test]
+    fn search_matches_whole_words_and_ignores_filler_words() {
+        let guide = fixture();
+        assert!(guide
+            .search(" wid")
+            .starts_with("No guide section contains all of: wid."));
+        let plural = guide.search(" gadget");
+        assert!(plural.starts_with("## Gadgets in depth\n"), "{plural}");
+        let filler = guide.search(" the widget");
+        assert_eq!(filler, guide.search(" widget"));
+        let filler_only = guide.search(" a");
+        let (shown, _) = shown_and_listed(&filler_only);
+        assert!(shown.len() <= SEARCH_LIMIT_CHARS, "{}", shown.len());
     }
 
     #[test]
