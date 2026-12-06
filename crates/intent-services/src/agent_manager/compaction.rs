@@ -534,9 +534,14 @@ impl Services {
             ));
         }
         let session = self.require_agent_session(&agent_id).await?;
+        // Membership is checked whether or not the caller names the
+        // workspace, as `agent.stop` / `agent.handOff` do: omitting
+        // `workspaceId` must not skip it.
         if let Some(workspace_id) = workspace_id.as_ref() {
             self.require_agent_member_in(&agent_id, workspace_id)
                 .await?;
+        } else {
+            self.require_agent_member(&agent_id).await?;
         }
         let workspace_id = session.workspace_id.clone();
         let then = match then {
