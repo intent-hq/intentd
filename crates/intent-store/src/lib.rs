@@ -1390,8 +1390,9 @@ pub(crate) enum WalTickOutcome {
     /// The forced TRUNCATE checkpoint rewound the WAL.
     Truncated,
     /// The forced checkpoint stayed busy; after the drain saw every earlier
-    /// intentd read end, a second one rewound the WAL.
-    TruncatedAfterDrain,
+    /// intentd read end (closing idle read connections that still held a
+    /// read transaction), a second one rewound the WAL.
+    TruncatedAfterDrain { closed_stale_readers: u32 },
     /// The old pin is gone, but short readers kept the second checkpoint
     /// busy; the next tick retries.
     BusyAfterDrain,
@@ -1511,12 +1512,17 @@ async fn force_after_draining(
     pinned_at: i64,
 ) -> WalTickOutcome {
     let started = std::time::Instant::now();
-    match drain_read_pool(read_pool, drain_wait).await {
-        Ok(()) => {}
-        Err(DrainError::Closed) => return WalTickOutcome::Failed,
+    let (held, drained) = drain_read_pool(read_pool, drain_wait).await;
+    if matches!(drained, Err(DrainError::Closed)) {
+        return WalTickOutcome::Failed;
+    }
+    let closed_stale_readers = close_stale_readers(held).await;
+    match drained {
+        Ok(()) | Err(DrainError::Closed) => {}
         Err(DrainError::InUse(connections_busy)) => {
             tracing::warn!(
                 connections_busy,
+                closed_stale_readers,
                 frames,
                 checkpointed = pinned_at,
                 "forced WAL checkpoint stayed busy, and intentd read connections stayed checked \
@@ -1545,9 +1551,11 @@ async fn force_after_draining(
         tracing::warn!(
             frames = log,
             checkpointed,
-            "WAL checkpoint stayed pinned with no intentd read open from before; another \
-             process (or a connection outside the read pool) holds a read transaction on the \
-             database, for example a SQLite browser or script. Close it so the WAL can shrink"
+            closed_stale_readers,
+            "WAL checkpoint stayed pinned with no intentd read-pool connection holding a read \
+             from before (idle ones included); another process (or a connection outside the \
+             read pool) holds a read transaction on the database, for example a SQLite browser \
+             or script. Close it so the WAL can shrink"
         );
         return WalTickOutcome::PinnedOutside;
     }
@@ -1556,16 +1564,20 @@ async fn force_after_draining(
             tracing::info!(
                 frames,
                 checkpointed,
+                closed_stale_readers,
                 elapsed_ms = elapsed_ms(started),
                 "forced WAL checkpoint truncated the WAL after draining the read pool"
             );
-            WalTickOutcome::TruncatedAfterDrain
+            WalTickOutcome::TruncatedAfterDrain {
+                closed_stale_readers,
+            }
         }
         Ok((busy, frames, checkpointed)) => {
             tracing::info!(
                 busy,
                 frames,
                 checkpointed,
+                closed_stale_readers,
                 "forced WAL checkpoint after draining the read pool stayed busy behind short \
                  readers; the next tick retries"
             );
@@ -1579,17 +1591,18 @@ async fn force_after_draining(
 }
 
 /// Wait until every read-pool connection is idle or held here: then no read
-/// transaction open before the drain is still open. Idle connections are
-/// taken as they appear so other readers cannot reuse them; the drain never
-/// opens one, so slow connection setup is never counted as a reader. The
-/// held connections go back to the pool on return. `InUse` carries the
-/// fewest connections seen checked out by others or still opening (`SQLx`
-/// counts a connection in `size` before its setup ends); a pinning reader is
-/// one of them at every sample.
+/// transaction open before the drain is still open on a checked-out
+/// connection. Idle connections are taken as they appear so other readers
+/// cannot reuse them; the drain never opens one, so slow connection setup is
+/// never counted as a reader. Returns the held connections, for
+/// [`close_stale_readers`]. `InUse` carries the fewest connections seen
+/// checked out by others or still opening (`SQLx` counts a connection in
+/// `size` before its setup ends); a pinning reader is one of them at every
+/// sample.
 async fn drain_read_pool(
     read_pool: &StorePool,
     wait: Duration,
-) -> std::result::Result<(), DrainError> {
+) -> (Vec<PooledReader>, std::result::Result<(), DrainError>) {
     let deadline = tokio::time::Instant::now() + wait;
     let mut held = Vec::new();
     let mut fewest_in_use = usize::MAX;
@@ -1598,7 +1611,7 @@ async fn drain_read_pool(
             held.push(conn);
         }
         if read_pool.is_closed() {
-            return Err(DrainError::Closed);
+            return (held, Err(DrainError::Closed));
         }
         // Idle first: a connection checked out between the reads lowers
         // `idle`, which only makes the check stricter.
@@ -1606,16 +1619,122 @@ async fn drain_read_pool(
         let size = read_pool.size() as usize;
         let in_use = size.saturating_sub(idle + held.len());
         if in_use == 0 {
-            return Ok(());
+            return (held, Ok(()));
         }
         fewest_in_use = fewest_in_use.min(in_use);
         if tokio::time::Instant::now() >= deadline {
-            return Err(DrainError::InUse(
-                u32::try_from(fewest_in_use).unwrap_or(u32::MAX),
-            ));
+            let busy = u32::try_from(fewest_in_use).unwrap_or(u32::MAX);
+            return (held, Err(DrainError::InUse(busy)));
         }
         tokio::time::sleep(WAL_DRAIN_POLL).await;
     }
+}
+
+type PooledReader = sqlx::pool::PoolConnection<sqlx::Sqlite>;
+
+/// How long closing one stale read connection may take before the tick moves on.
+const STALE_READER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Close every idle read connection the drain holds that still has a read
+/// transaction open, and hand the rest back to the pool. An idle connection
+/// should never hold one; one that does pins the WAL for good
+/// (intent-hq/intent#10613). Each is logged with what `SQLite` still knows
+/// about it, as a lead to the code that left it open. Returns how many were
+/// taken out of the pool, whether or not their close succeeded.
+async fn close_stale_readers(held: Vec<PooledReader>) -> u32 {
+    use sqlx::Connection;
+
+    let mut closed = 0;
+    for mut conn in held {
+        let open = match open_read_state(&mut conn).await {
+            Ok(Some(open)) => open,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not inspect an idle read connection");
+                continue;
+            }
+        };
+        tracing::warn!(
+            explicit_transaction = open.explicit_transaction,
+            running_sql = %open.running_sql,
+            recently_prepared = %open.recently_prepared,
+            "an idle intentd read connection still held a read transaction, pinning the WAL; \
+             closing it"
+        );
+        match tokio::time::timeout(STALE_READER_CLOSE_TIMEOUT, conn.detach().close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "closing a stale idle read connection failed"),
+            Err(_) => tracing::warn!("closing a stale idle read connection timed out"),
+        }
+        closed += 1;
+    }
+    closed
+}
+
+/// What an idle connection still holding a transaction shows about it.
+struct OpenRead {
+    /// A `BEGIN` without its `COMMIT`/`ROLLBACK` (autocommit off), rather than
+    /// a statement that was never reset.
+    explicit_transaction: bool,
+    /// Statements stepped but not reset; `SQLx` resets each after use, so
+    /// usually none.
+    running_sql: String,
+    /// The newest statements prepared on the connection. Cached statements
+    /// are reused, so this hints at, but does not prove, what it ran.
+    recently_prepared: String,
+}
+
+/// `Some` when `conn` holds a transaction.
+async fn open_read_state(conn: &mut PooledReader) -> sqlx::Result<Option<OpenRead>> {
+    const SQL_CHARS: usize = 200;
+    const RECENT_STATEMENTS: usize = 3;
+    let mut handle = conn.lock_handle().await?;
+    let db = handle.as_raw_handle().as_ptr();
+    let mut running = Vec::new();
+    let mut recent = Vec::new();
+    // SAFETY: `handle` locks the connection for this scope, so no statement
+    // runs on `db` concurrently; the statement pointers come from `db` and
+    // are only read here, and `sqlite3_sql` text lives as long as its
+    // statement, which is not finalized while the lock is held.
+    let explicit_transaction = unsafe {
+        if libsqlite3_sys::sqlite3_txn_state(db, std::ptr::null())
+            == libsqlite3_sys::SQLITE_TXN_NONE
+        {
+            return Ok(None);
+        }
+        // `sqlite3_next_stmt` lists the newest prepared statement first.
+        let mut stmt = libsqlite3_sys::sqlite3_next_stmt(db, std::ptr::null_mut());
+        while !stmt.is_null() {
+            let busy = libsqlite3_sys::sqlite3_stmt_busy(stmt) != 0;
+            if busy || recent.len() < RECENT_STATEMENTS {
+                let sql = libsqlite3_sys::sqlite3_sql(stmt);
+                if !sql.is_null() {
+                    let text = std::ffi::CStr::from_ptr(sql).to_string_lossy();
+                    let text = text.chars().take(SQL_CHARS).collect::<String>();
+                    if busy {
+                        running.push(text.clone());
+                    }
+                    if recent.len() < RECENT_STATEMENTS {
+                        recent.push(text);
+                    }
+                }
+            }
+            stmt = libsqlite3_sys::sqlite3_next_stmt(db, stmt);
+        }
+        libsqlite3_sys::sqlite3_get_autocommit(db) == 0
+    };
+    let list = |sql: Vec<String>| {
+        if sql.is_empty() {
+            "none".to_string()
+        } else {
+            sql.join(" | ")
+        }
+    };
+    Ok(Some(OpenRead {
+        explicit_transaction,
+        running_sql: list(running),
+        recently_prepared: list(recent),
+    }))
 }
 
 enum DrainError {
