@@ -420,6 +420,9 @@ fn build_command_with_captured(
     for (k, v) in intent_git::identity::commit_identity_env(cwd_resolved) {
         cmd.env(k, v);
     }
+    // Strip macOS launchd's `XPC_FLAGS` before applying caller overrides so
+    // inherited launchd state does not break child DNS resolution.
+    cmd.env_remove(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV);
     for (k, v) in &args.env {
         cmd.env(k, v);
     }
@@ -1087,6 +1090,28 @@ mod tests {
     /// lifetime: the harness itself may inherit them (agent-spawned shells
     /// do, post-#4142), and `commit_identity_env` correctly gap-fills nothing
     /// then (intent-hq/monorepo#4191).
+    #[test]
+    fn build_command_scrubs_launchd_xpc_flags() {
+        let mut captured = BTreeMap::new();
+        captured.insert(
+            intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV.to_string(),
+            "0x2".to_string(),
+        );
+        let args = HostExecArgs {
+            command: "echo".to_string(),
+            args: vec![],
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: None,
+            workspace_id: None,
+        };
+        let cmd = build_command_with_captured(&args, None, &captured);
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+    }
+
     #[test]
     fn build_command_injects_commit_identity_caller_wins() {
         let _env = crate::agent_manager::tests::EnvGuard::apply(&[

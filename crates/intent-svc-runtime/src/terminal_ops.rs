@@ -1351,7 +1351,7 @@ mod tests {
             let spec = terminal_spawn_spec_for("ws-1", shell, true, false, Vec::new());
             assert_eq!(spec.command, shell);
             assert_eq!(spec.args, ["-l"]);
-            assert_eq!(spec.env_remove, ["npm_config_prefix"]);
+            assert_eq!(spec.env_remove, ["npm_config_prefix", "XPC_FLAGS"]);
         }
 
         let sh = terminal_spawn_spec_for("ws-1", "/bin/sh", true, false, Vec::new());
@@ -1360,11 +1360,11 @@ mod tests {
         let explicit = terminal_spawn_spec_for("ws-1", "/usr/bin/env", false, false, Vec::new());
         assert_eq!(explicit.command, "/usr/bin/env");
         assert!(explicit.args.is_empty());
-        assert_eq!(explicit.env_remove, ["npm_config_prefix"]);
+        assert_eq!(explicit.env_remove, ["npm_config_prefix", "XPC_FLAGS"]);
 
         let overlay = vec![("npm_config_prefix".to_string(), "/custom".to_string())];
         let user_value = terminal_spawn_spec_for("ws-1", "/bin/zsh", true, false, overlay);
-        assert!(user_value.env_remove.is_empty());
+        assert_eq!(user_value.env_remove, ["XPC_FLAGS"]);
         assert_eq!(
             user_value.env,
             [("npm_config_prefix".to_string(), "/custom".to_string())]

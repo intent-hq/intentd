@@ -28,7 +28,7 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use intent_acp::spawn::npm_workspace_selector_env_keys;
+use intent_acp::spawn::{npm_workspace_selector_env_keys, LAUNCHD_XPC_FLAGS_ENV};
 #[cfg(unix)]
 use intent_acp::{descendant_pids, sweep_escaped_descendants};
 use intent_acp::{
@@ -250,6 +250,9 @@ impl AcpAdapterCommand {
                 command.env_remove(key);
             }
         }
+        // Strip macOS launchd's `XPC_FLAGS` so ephemeral adapter/npx probes
+        // never inherit it and fail DNS lookup with `ENOTFOUND`.
+        command.env_remove(LAUNCHD_XPC_FLAGS_ENV);
         #[cfg(unix)]
         command.process_group(0);
         // An ephemeral adapter chain (npx → adapter → provider CLI) competes
@@ -1365,6 +1368,27 @@ mod slot_tests {
             .as_std()
             .get_envs()
             .any(|(k, _)| k == "FACTORY_API_KEY"));
+    }
+
+    #[test]
+    fn adapter_command_scrubs_launchd_xpc_flags() {
+        let npx_cmd = AcpAdapterCommand::npx(
+            PathBuf::from("/usr/local/bin/npx"),
+            intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE,
+        )
+        .env(LAUNCHD_XPC_FLAGS_ENV, "0x2");
+        let built = npx_cmd.command_in(&std::env::temp_dir());
+        assert!(built
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+
+        let bin_cmd = AcpAdapterCommand::binary(PathBuf::from("droid"), Vec::new())
+            .command_in(&std::env::temp_dir());
+        assert!(bin_cmd
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
     }
 
     /// The bound admits exactly `limit` holders at once; the next caller waits
