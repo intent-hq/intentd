@@ -1400,6 +1400,7 @@ const PROPOSAL_EXCLUDED_PATHS: &[&str] = &[
     "workspaceInitializer.state",
     "hardwareConsole.state",
     "providerSwitch.state",
+    "setupScriptBanner.state",
     "daemon.mode",
     "agents.permissionPolicy",
 ];
@@ -2468,6 +2469,16 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             "Provider switch choices",
             "Last provider and model chosen per failed provider and model when switching failed agents in bulk",
             "providers",
+            Some(json!({})),
+        ),
+        // --- Group A: setup script banner state -------------------------------
+        // FE-owned per-repository/folder dismissal memory for the terminal
+        // setup-script suggestion banner.
+        object(
+            "setupScriptBanner.state",
+            "Setup script banner state",
+            "Per-repository and per-folder dismissals for the terminal setup script suggestion banner",
+            "workspace",
             Some(json!({})),
         ),
         // --- Group B: context engine ----------------------------------------
@@ -5215,6 +5226,7 @@ mod tests {
             "workspaceInitializer.state",
             "hardwareConsole.state",
             "providerSwitch.state",
+            "setupScriptBanner.state",
         ] {
             let def = find_definition(path).unwrap_or_else(|| panic!("{path} missing"));
             assert!(!def.sensitive, "{path} must be non-secret");
