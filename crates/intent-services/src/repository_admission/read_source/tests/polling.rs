@@ -27,7 +27,16 @@ async fn qualified_scheduler_quota_recovery_preserves_baseline_until_observed_ch
         "RateLimit-Remaining: 0\r\nRateLimit-Reset: 0\r\nRetry-After: 0\r\n".into(),
     );
     provider.status(MR, 429);
-    let start = time::OffsetDateTime::now_utc();
+    // One clock: the GitLab client resolves Retry-After against the scheduler's
+    // explicit time, not the wall clock (intentd run 47498314534 crossed a
+    // second boundary and kept a 0 s Retry-After deadline after `start`).
+    // `start` trails the wall clock, so a client still reading the wall clock
+    // fails this test every run instead of at random.
+    let start = time::OffsetDateTime::now_utc() - time::Duration::seconds(5);
+    let fixed = std::time::SystemTime::from(start);
+    service
+        .repository_connection_directory()
+        .set_provider_clock(std::sync::Arc::new(move || fixed));
     let poll = |at| {
         intent_core::with_caller(
             intent_core::Caller::Daemon,

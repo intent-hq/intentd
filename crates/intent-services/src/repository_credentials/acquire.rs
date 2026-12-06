@@ -294,7 +294,15 @@ impl BoundGitlabRequestCredentials {
     }
 
     pub(crate) fn into_provider(self) -> intent_sourcecontrol::Result<GitLabSourceControl> {
-        GitLabSourceControl::new(self.admission.descriptor.clone(), Arc::new(self))
+        #[cfg(test)]
+        let clock = self.directory.provider_clock();
+        let provider = GitLabSourceControl::new(self.admission.descriptor.clone(), Arc::new(self))?;
+        #[cfg(test)]
+        let provider = match clock {
+            Some(clock) => provider.with_clock(clock),
+            None => provider,
+        };
+        Ok(provider)
     }
 
     fn validate_request(

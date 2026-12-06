@@ -200,6 +200,11 @@ impl GitlabCredentialRequest<'_> {
     }
 }
 
+/// Wall-clock source for quota deadlines. `Retry-After` is relative, so it is
+/// resolved against this clock; a caller that drives its own explicit time
+/// injects the same time here so both sides agree on one clock.
+pub type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
 /// One injected connection scope. HTTP pools contain no persistent auth header.
 pub struct GitLabSourceControl {
     client: reqwest::Client,
@@ -208,6 +213,7 @@ pub struct GitLabSourceControl {
     credentials: Arc<dyn GitlabRequestCredentials>,
     rate_limit: RwLock<RateLimitStatus>,
     pagination_scope: String,
+    clock: WallClock,
 }
 
 impl GitLabSourceControl {
@@ -234,6 +240,7 @@ impl GitLabSourceControl {
             credentials,
             rate_limit: RwLock::default(),
             pagination_scope: String::new(),
+            clock: Arc::new(SystemTime::now),
         })
     }
 
@@ -242,6 +249,14 @@ impl GitLabSourceControl {
     #[must_use]
     pub fn with_pagination_scope(mut self, scope: String) -> Self {
         self.pagination_scope = scope;
+        self
+    }
+
+    /// Resolve quota deadlines (`Retry-After`, active-window checks) against
+    /// `clock` instead of the system wall clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: WallClock) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -344,7 +359,7 @@ impl GitLabSourceControl {
 
     fn observe_rate_limit(&self, headers: &HeaderMap, throttled: bool) {
         let header_number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
-        let now = SystemTime::now()
+        let now = (self.clock)()
             .duration_since(UNIX_EPOCH)
             .ok()
             .map(|t| t.as_secs());
