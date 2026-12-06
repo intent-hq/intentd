@@ -1915,6 +1915,41 @@ mod build_command_tests {
     }
 
     #[test]
+    fn build_command_scrubs_launchd_xpc_flags() {
+        let provider = intent_providers::find_provider("claude-code").unwrap();
+        let mut captured = BTreeMap::new();
+        captured.insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
+
+        let mut npx_opts = SpawnOptions::new(provider);
+        npx_opts
+            .extra_env
+            .insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
+        npx_opts.npx_fallback_binary = Some(Path::new("/usr/local/bin/npx"));
+        npx_opts.npx_fallback_package = Some(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE);
+        let npx_cmd = build_command_in(
+            &npx_opts,
+            &captured,
+            AgentPriority::from_env(),
+            None,
+            None,
+            None,
+        );
+        assert!(env_removed(&npx_cmd, LAUNCHD_XPC_FLAGS_ENV));
+
+        let mut bin_opts = SpawnOptions::new(provider);
+        bin_opts.provider_binary = Some(Path::new("/usr/local/bin/claude"));
+        let bin_cmd = build_command_in(
+            &bin_opts,
+            &captured,
+            AgentPriority::from_env(),
+            None,
+            None,
+            None,
+        );
+        assert!(env_removed(&bin_cmd, LAUNCHD_XPC_FLAGS_ENV));
+    }
+
+    #[test]
     fn build_command_codex_initial_mode_default_and_extra_env_precedence() {
         let provider = intent_providers::find_provider("codex").unwrap();
         let npx = Path::new("/usr/local/bin/npx");
@@ -2859,47 +2894,6 @@ mod agent_tmp_tests {
         let cmd = build_command_with_captured_env(&opts, &BTreeMap::new(), 0);
         assert_eq!(env_value(&cmd, "TMPDIR").as_deref(), Some("/shared/tmp"));
         assert_eq!(env_value(&cmd, "TEMP"), None);
-    }
-
-    #[test]
-    fn build_command_scrubs_launchd_xpc_flags() {
-        let provider = intent_providers::find_provider("claude-code").unwrap();
-        let mut captured = BTreeMap::new();
-        captured.insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
-
-        let mut npx_opts = SpawnOptions::new(provider);
-        npx_opts
-            .extra_env
-            .insert(LAUNCHD_XPC_FLAGS_ENV.to_string(), "0x2".to_string());
-        npx_opts.npx_fallback_binary = Some(Path::new("/usr/local/bin/npx"));
-        npx_opts.npx_fallback_package = Some(intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE);
-        let npx_cmd = build_command_in(
-            &npx_opts,
-            &captured,
-            AgentPriority::from_env(),
-            None,
-            None,
-            None,
-        );
-        assert!(npx_cmd
-            .as_std()
-            .get_envs()
-            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
-
-        let mut bin_opts = SpawnOptions::new(provider);
-        bin_opts.provider_binary = Some(Path::new("/usr/local/bin/claude"));
-        let bin_cmd = build_command_in(
-            &bin_opts,
-            &captured,
-            AgentPriority::from_env(),
-            None,
-            None,
-            None,
-        );
-        assert!(bin_cmd
-            .as_std()
-            .get_envs()
-            .any(|(k, v)| k == LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
     }
 
     /// A launch whose root cannot hold a folder still starts, inheriting the

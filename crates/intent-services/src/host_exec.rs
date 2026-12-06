@@ -1084,14 +1084,8 @@ mod tests {
         );
     }
 
-    /// intent-hq/intent#4142: an exec resolved into a repository cwd carries
-    /// the commit-identity `GIT_*` vars; a caller-set key still wins, and no
-    /// cwd means no identity vars. The four vars are unset for the test's
-    /// lifetime: the harness itself may inherit them (agent-spawned shells
-    /// do, post-#4142), and `commit_identity_env` correctly gap-fills nothing
-    /// then (intent-hq/monorepo#4191).
     #[test]
-    fn build_command_scrubs_launchd_xpc_flags() {
+    fn build_command_scrubs_launchd_xpc_flags_unless_caller_overrides() {
         let mut captured = BTreeMap::new();
         captured.insert(
             intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV.to_string(),
@@ -1110,8 +1104,26 @@ mod tests {
             .as_std()
             .get_envs()
             .any(|(k, v)| k == intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV && v.is_none()));
+
+        let override_args = HostExecArgs {
+            env: btree(&[(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV, "explicit")]),
+            ..args
+        };
+        let override_cmd = build_command_with_captured(&override_args, None, &captured);
+        assert_eq!(
+            cmd_envs(&override_cmd)
+                .get(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV)
+                .map(String::as_str),
+            Some("explicit")
+        );
     }
 
+    /// intent-hq/intent#4142: an exec resolved into a repository cwd carries
+    /// the commit-identity `GIT_*` vars; a caller-set key still wins, and no
+    /// cwd means no identity vars. The four vars are unset for the test's
+    /// lifetime: the harness itself may inherit them (agent-spawned shells
+    /// do, post-#4142), and `commit_identity_env` correctly gap-fills nothing
+    /// then (intent-hq/monorepo#4191).
     #[test]
     fn build_command_injects_commit_identity_caller_wins() {
         let _env = crate::agent_manager::tests::EnvGuard::apply(&[

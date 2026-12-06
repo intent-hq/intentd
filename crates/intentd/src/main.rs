@@ -401,6 +401,10 @@ fn main() -> ExitCode {
         std::sync::atomic::Ordering::Relaxed,
     );
     std::env::remove_var(SITTER_IDLE_RESTART_ENV);
+    // Strip macOS launchd's `XPC_FLAGS` while single-threaded so no daemon
+    // subprocess (`npx`, provider CLIs, MCP servers, scripts, git/gh helpers)
+    // inherits it and suffers `ENOTFOUND` DNS failures.
+    std::env::remove_var(intent_acp::spawn::LAUNCHD_XPC_FLAGS_ENV);
     exact_update::capture_sitter_handshake();
     // Parse the CLI here too — before the tokio runtime — so `serve
     // --specialists-dir` can fold into INTENTD_SPECIALISTS_DIR while

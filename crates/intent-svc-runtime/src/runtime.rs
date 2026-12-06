@@ -1695,6 +1695,8 @@ impl RuntimePort for RuntimeFeature {
                     spec.env.push(("PATH".to_string(), path));
                 }
                 spec.env.extend(extra_env);
+                spec.env_remove =
+                    intent_services::feature_api::shell::scrubbed_env_vars_except(&spec.env);
                 match pty_for_setup.spawn(spec) {
                     Ok(pty_id) => {
                         let terminal_id = pty_id.to_string();
