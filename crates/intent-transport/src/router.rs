@@ -3615,6 +3615,7 @@ async fn agent_methods(
                     .map(|value| serde_json::from_value(value.clone()))
                     .transpose()
                     .map_err(|e| invalid_params(format!("placement: {e}")))?,
+                isolated: opt_bool_strict(params, "isolated")?,
             };
             // FE/RPC front door: top-level creates stay parentless.
             let result = api
