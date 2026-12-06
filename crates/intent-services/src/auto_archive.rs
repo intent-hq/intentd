@@ -175,6 +175,7 @@ pub(crate) fn auto_archive_due(ws: &Workspace, cutoff: OffsetDateTime) -> bool {
 impl Services {
     /// One sweep at `now`, reading `workspace.autoArchiveIdleAfterDays`
     /// from the live settings snapshot. A no-op when the setting is `0`.
+    #[cfg(test)]
     pub(crate) async fn sweep_auto_archive_at(&self, now: OffsetDateTime) -> AutoArchiveReport {
         let days = crate::settings::auto_archive_idle_after_days(&self.effective_settings());
         self.sweep_auto_archive_after(days, now).await
@@ -182,6 +183,7 @@ impl Services {
 
     /// One sweep at `now` with an explicit window: archive every eligible
     /// workspace idle since before `now − days`. `None` does nothing.
+    #[cfg(test)]
     pub(crate) async fn sweep_auto_archive_after(
         &self,
         days: Option<u32>,
