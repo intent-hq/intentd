@@ -33,9 +33,15 @@ const CLIENT_NAME: &str = "Intent";
 /// generous than the 5s [`DEFAULT_REQUEST_TIMEOUT`](crate::transport::DEFAULT_REQUEST_TIMEOUT):
 /// `initialize` is the first reply from a freshly spawned agent process, so it
 /// absorbs node cold-start and provider startup work, which under host load
-/// spikes can far exceed 5s (monorepo#616). Compare: the npx provider probe
-/// allows 45s and the daemon's own MCP handshake 10s.
+/// spikes can far exceed 5s (monorepo#616). Compare: the npx provider budget
+/// ([`NPX_INITIALIZE_TIMEOUT`]) allows 45s and the daemon's own MCP handshake 10s.
 const DEFAULT_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `initialize` budget for npx-run adapters and remote node npx launches: an
+/// `npx -y <pkg>@<version>` invocation may download, verify, or cold-boot Node
+/// before the adapter can answer. Shared so warm remote npx starts never get a
+/// shorter `initialize` budget than local npx adapter launches.
+pub const NPX_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Timeout for the `initialize` handshake request. Overridable via
 /// `INTENTD_ACP_INITIALIZE_TIMEOUT_MS` (positive integer milliseconds;

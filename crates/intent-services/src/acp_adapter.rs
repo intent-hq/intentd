@@ -47,11 +47,8 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-request timeout for `initialize` for resolved binaries (FE: 4s).
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(4);
-/// `initialize` budget for npx-run adapters: a cold `npx -y <pkg>@<version>`
-/// downloads and installs the package before the adapter can answer, which
-/// routinely takes tens of seconds. A pinned-version bump must not guarantee
-/// a static-fallback cycle just because the cache is cold.
-const NPX_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+/// `initialize` budget for npx-run adapters: shared with remote node npx launches.
+const NPX_INITIALIZE_TIMEOUT: Duration = intent_acp::NPX_INITIALIZE_TIMEOUT;
 /// Overall setup cap for npx-run adapters, kept bounded but sized to cover
 /// the full per-stage sum (45s initialize + 20s session/new + 2s grace) so a
 /// cold install that eats the initialize budget cannot starve `session/new`

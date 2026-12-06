@@ -894,6 +894,91 @@ async fn node_runner_allows_a_slow_start_only_for_the_first_launch_after_a_bind(
     assert!(!all.iter().any(exited("a1")), "{all:#?}");
 }
 
+/// Default `initialize` budgets give warm npx launches at least the local
+/// npx budget (`NPX_INITIALIZE_TIMEOUT`), on both first start and retry.
+#[test]
+fn node_runner_default_warm_npx_timeout_matches_local_npx_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(dir.path().join("node"), 1, &[]);
+    h.runner.adopt_head(Some("hs-1"), &[]);
+    let expected_warm_npx =
+        intent_acp::initialize_timeout().max(intent_acp::NPX_INITIALIZE_TIMEOUT);
+    assert!(h.runner.initialize_timeout(false, true) >= COLD_INITIALIZE_TIMEOUT);
+    assert_eq!(h.runner.initialize_timeout(false, true), expected_warm_npx);
+    assert_eq!(h.runner.initialize_timeout(true, true), expected_warm_npx);
+    assert_eq!(
+        h.runner.initialize_timeout(false, false),
+        intent_acp::initialize_timeout()
+    );
+}
+
+/// A warm remote launch through `npx` must not get a shorter `initialize`
+/// budget than a local npx launch: after the first launch consumes the cold
+/// allowance, a second npx agent answering slower than the non-npx warm
+/// timeout still starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn node_runner_warm_npx_start_gets_at_least_npx_initialize_timeout() {
+    let Some(node) = intent_providers::resolve_on_path("node") else {
+        eprintln!("skipping node runner test: node not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}/tests/fixtures/node-test-agent.mjs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let package = intent_providers::CLAUDE_AGENT_ACP_NPX_PACKAGE;
+    let fake_npx = dir.path().join("fake-npx");
+    intent_acp::fake_npx::FakeNpx::new(package)
+        .then(&format!(
+            "exec {} {} --slow-initialize 1000",
+            intent_acp::fake_npx::sh_quote(&node.to_string_lossy()),
+            intent_acp::fake_npx::sh_quote(&script),
+        ))
+        .write(&fake_npx)
+        .unwrap();
+    let config = ProviderConfig {
+        base_args: &[],
+        ..*intent_providers::find_provider(PROVIDER).unwrap()
+    };
+    let storage = Arc::new(Storage::open(&dir.path().join("node"), None).unwrap());
+    let journal = Journal::open(&storage.journal_dir()).unwrap();
+    let checkouts = crate::executor::checkout::PlainCheckouts::new(storage.clone());
+    let runner = Runner::new(RunnerConfig {
+        one_shot: None,
+        home_records: None,
+        admission: Arc::new(CountAdmission::new(2)),
+        launch: Arc::new(FixtureLaunch(ProviderLaunch {
+            config,
+            binary: None,
+            npx_fallback_binary: Some(fake_npx),
+            npx_fallback_package: Some(package),
+            extra_env: BTreeMap::new(),
+        })),
+        checkouts,
+        journal,
+        mcp_bridge_exe: std::env::current_exe().unwrap(),
+        git_socket: None,
+        pull_staging: storage.pull_staging_dir(),
+        forge_git: None,
+        home: Some(dir.path().join("home")),
+        auth_failed: Arc::new(|_| {}),
+    });
+    // Non-npx warm timeout (300ms) is shorter than the fake npx's 1000ms
+    // `initialize` delay; warm npx starts must still keep at least
+    // `NPX_INITIALIZE_TIMEOUT`.
+    runner.set_initialize_timeouts(Duration::from_millis(300), Duration::from_secs(20));
+    runner.adopt_head(Some("hs-1"), &[]);
+    runner.launch(launch("a1")).await;
+    wait_for(&runner, "cold npx start", started("a1")).await;
+    runner.launch(launch("a2")).await;
+    let all = wait_for(&runner, "warm npx start", started("a2")).await;
+    assert!(!all.iter().any(exited("a1")), "{all:#?}");
+    assert!(!all.iter().any(exited("a2")), "{all:#?}");
+    runner.shutdown().await;
+}
+
 #[tokio::test]
 async fn node_runner_stop_during_setup_ends_waiting_turns() {
     let Some(h) = harness(1, &["--hang-setup"]) else {
