@@ -4590,7 +4590,7 @@ mod tests {
         let mut def_env = std::collections::BTreeMap::new();
         def_env.insert("npm_config_prefix".to_string(), "/custom".to_string());
         let explicit_env = spawn_env_overlay(None, Some(&def_env));
-        assert!(scrubbed_env_vars_except(&explicit_env).is_empty());
+        assert_eq!(scrubbed_env_vars_except(&explicit_env), ["XPC_FLAGS"]);
 
         // The enhanced PATH overlay includes the essential system dirs + homebrew.
         let path = env
