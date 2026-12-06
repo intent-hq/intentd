@@ -15391,7 +15391,7 @@ mod kill_sweep_tests {
         loop {
             match waitid(Id::Pid(pgid), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
                 Ok(_) => break,
-                Err(Errno::EINTR) => continue,
+                Err(Errno::EINTR) => {}
                 Err(e) => panic!("waitid failed: {e}"),
             }
         }
