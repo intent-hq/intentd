@@ -910,6 +910,9 @@ mod tests_delegate_provider_resolution;
 mod tests_settings_default_effort;
 
 #[cfg(test)]
+mod tests_compact;
+
+#[cfg(test)]
 mod tests_hand_off;
 
 #[cfg(test)]
