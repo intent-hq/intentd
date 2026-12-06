@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.365] - 2026-12-06
+
+### 🚀 Features
+
+- Run the attachment idempotency sweep as a daily job ([#4157](https://github.com/intent-hq/intentd/pull/4157))
+
+
 ## [0.11.364] - 2026-12-06
 
 ### 🚀 Features
