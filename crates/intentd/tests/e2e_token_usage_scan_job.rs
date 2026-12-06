@@ -140,7 +140,7 @@ async fn a_desktop_start_runs_a_due_token_usage_scan_job() {
     if status.finished {
         assert_eq!(status.attempt, 0);
         assert!(
-            status.due_in > SCAN_PERIOD - Duration::from_secs(120),
+            status.due_in > SCAN_PERIOD.saturating_sub(Duration::from_secs(120)),
             "the next scan is a period later: {:?}",
             status.due_in
         );

@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(status.attempt, 0);
         assert_eq!(status.last_error, None);
         assert!(
-            status.due_in > HOUR - Duration::from_secs(60),
+            status.due_in > HOUR.saturating_sub(Duration::from_secs(60)),
             "due after its period"
         );
         assert_eq!(scanned(&store, &workspaces).await, workspaces.len());
