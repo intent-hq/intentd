@@ -125,15 +125,29 @@ fn rewrite_locked(path: &Path, now_ms: u64, lock: &ConfigLock) -> std::io::Resul
     Ok(true)
 }
 
-/// Claude Code's config lock: the folder `<config path>.lock`, made with
+/// Claude Code's config lock: the empty folder `<config path>.lock`, made with
 /// proper-lockfile next to the path it opens (not a symlink's target).
-/// Other writers take over a lock untouched for [`LOCK_STALE`], so this one
-/// is never refreshed and must commit well inside that lease.
+/// The folder must stay empty so proper-lockfile (`rmdir`) can reclaim a stale
+/// lock. Other writers take over a lock untouched for [`LOCK_STALE`], so this
+/// one is never refreshed and must commit well inside that lease.
 struct ConfigLock {
     path: PathBuf,
-    /// The lock folder's mtime at creation; a successor's folder differs.
+    /// The lock folder's mtime at creation.
     stamp: std::time::SystemTime,
+    /// On Unix, an open handle to the folder we created. Keeping it open pins
+    /// `(dev, ino)` so no successor can reuse the inode while we live, and
+    /// `rmdir` drops its link count to 0 even when a successor's `mkdir` lands
+    /// in the same coarse filesystem mtime tick.
+    #[cfg(unix)]
+    identity: UnixLockIdentity,
     since: Instant,
+}
+
+#[cfg(unix)]
+struct UnixLockIdentity {
+    dir: std::fs::File,
+    dev: u64,
+    ino: u64,
 }
 
 impl ConfigLock {
@@ -143,25 +157,13 @@ impl ConfigLock {
         let lock = PathBuf::from(lock);
         let deadline = Instant::now() + wait;
         loop {
+            let since = Instant::now();
             match std::fs::create_dir(&lock) {
-                Ok(()) => {
-                    let since = Instant::now();
-                    return match std::fs::metadata(&lock).and_then(|m| m.modified()) {
-                        Ok(stamp) => Ok(Self {
-                            path: lock,
-                            stamp,
-                            since,
-                        }),
-                        Err(e) => {
-                            let _ = std::fs::remove_dir(&lock);
-                            Err(e)
-                        }
-                    };
-                }
+                Ok(()) => return Self::finish_acquire(lock, since),
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
                 Err(_) => {}
             }
-            let abandoned = std::fs::metadata(&lock)
+            let abandoned = std::fs::symlink_metadata(&lock)
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
@@ -179,13 +181,92 @@ impl ConfigLock {
         }
     }
 
+    #[cfg(unix)]
+    fn finish_acquire(path: PathBuf, since: Instant) -> std::io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(dir) => dir,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound && since.elapsed() < LOCK_STALE / 2 {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                return Err(e);
+            }
+        };
+        let meta = match dir.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                if since.elapsed() < LOCK_STALE / 2 {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                return Err(e);
+            }
+        };
+        if meta.nlink() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "lost Claude Code's config lock while acquiring; refresh again",
+            ));
+        }
+        let stamp = match meta.modified() {
+            Ok(stamp) => stamp,
+            Err(e) => {
+                if since.elapsed() < LOCK_STALE / 2 {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            path,
+            stamp,
+            identity: UnixLockIdentity {
+                dir,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+            since,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn finish_acquire(path: PathBuf, since: Instant) -> std::io::Result<Self> {
+        match std::fs::symlink_metadata(&path).and_then(|m| m.modified()) {
+            Ok(stamp) => Ok(Self { path, stamp, since }),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound && since.elapsed() < LOCK_STALE / 2 {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Inside half the lease, and no successor replaced the folder.
     fn still_held(&self) -> bool {
         self.since.elapsed() < LOCK_STALE / 2 && self.owns_folder()
     }
 
+    #[cfg(unix)]
     fn owns_folder(&self) -> bool {
-        std::fs::metadata(&self.path)
+        use std::os::unix::fs::MetadataExt;
+        if !self.identity.dir.metadata().is_ok_and(|m| m.nlink() > 0) {
+            return false;
+        }
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| {
+            m.dev() == self.identity.dev
+                && m.ino() == self.identity.ino
+                && m.modified().ok() == Some(self.stamp)
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn owns_folder(&self) -> bool {
+        std::fs::symlink_metadata(&self.path)
             .and_then(|m| m.modified())
             .is_ok_and(|t| t == self.stamp)
     }

@@ -252,10 +252,16 @@ async fn refresh_waits_for_claude_codes_config_lock_and_keeps_its_save() {
     let clearing = tokio::task::spawn_blocking(move || {
         clear_stale_at(&path, NOW, std::time::Duration::from_secs(600))
     });
-    // Claude Code saves an unrelated change under its lock, then releases it.
+    // Claude Code saves an unrelated change atomically under its lock, then releases it.
     let mut changed = saved(dir.path());
     changed["mcpServers"] = serde_json::json!({"docs": {"command": "docs-mcp"}});
-    std::fs::write(&file, serde_json::to_string(&changed).unwrap()).unwrap();
+    let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::io::Write::write_all(
+        &mut tmp,
+        serde_json::to_string(&changed).unwrap().as_bytes(),
+    )
+    .unwrap();
+    tmp.persist(&file).unwrap();
     std::fs::remove_dir(lock_dir(dir.path())).unwrap();
 
     assert!(clearing.await.unwrap().unwrap());
@@ -346,4 +352,36 @@ fn a_stalled_refresh_keeps_its_successors_lock_and_save() {
     assert!(successor.still_held());
     drop(successor);
     assert!(!lock_dir(dir.path()).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_refresh_detects_a_same_tick_proper_lockfile_takeover() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".claude.json");
+    std::fs::write(&file, config(Some(NOW - 25 * DAY), FABLE)).unwrap();
+
+    let stalled = ConfigLock::acquire(&file, std::time::Duration::ZERO).unwrap();
+    // Simulate Claude Code's proper-lockfile reclaiming the stale lock with
+    // `rmdir` + `mkdir` inside the exact same coarse filesystem mtime tick.
+    std::fs::remove_dir(lock_dir(dir.path())).expect("lock dir must stay empty for rmdir");
+    std::fs::create_dir(lock_dir(dir.path())).unwrap();
+    std::fs::File::open(lock_dir(dir.path()))
+        .unwrap()
+        .set_modified(stalled.stamp)
+        .unwrap();
+    let mut changed = saved(dir.path());
+    changed["mcpServers"] = serde_json::json!({"docs": {}});
+    let successor_save = serde_json::to_string(&changed).unwrap();
+    std::fs::write(&file, &successor_save).unwrap();
+
+    let err = rewrite_locked(&file, NOW, &stalled).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), successor_save);
+    drop(stalled);
+    assert!(
+        lock_dir(dir.path()).exists(),
+        "the successor's same-tick lock is kept"
+    );
+    std::fs::remove_dir(lock_dir(dir.path())).unwrap();
 }
