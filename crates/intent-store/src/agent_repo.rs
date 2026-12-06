@@ -1828,7 +1828,7 @@ impl Store {
     }
 
     /// Get the `agent_message` watermark for a workspace: the count of messages
-    /// across all agents. This is used by the token-usage scan loop to skip
+    /// across all agents. This is used by the token-usage scan job to skip
     /// workspaces that have not changed since the last scan (finding F2).
     /// Returns 0 for workspaces with no agents or no messages.
     ///

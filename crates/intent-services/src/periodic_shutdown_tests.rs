@@ -69,7 +69,7 @@ pub(crate) async fn drain_held(svc: &Services, commit: &PausePoint) {
 }
 
 #[tokio::test]
-async fn token_scan_committed_tally_survives_loop_abort() {
+async fn token_scan_committed_tally_survives_job_runner_abort() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
     let store = Store::open(&path).await.unwrap();
@@ -84,8 +84,29 @@ async fn token_scan_committed_tally_survives_loop_abort() {
         intent_core::FileSecretStore::with_path(dir.path().join("secrets.json")),
     )
     .with_event_bus(bus.clone());
+    store
+        .ensure_job(&intent_store::JobSeed {
+            kind: crate::token_usage_scan::TOKEN_USAGE_SCAN_JOB,
+            key: "",
+            period: Some(Duration::from_secs(3600)),
+            first_delay: Duration::ZERO,
+            payload: None,
+        })
+        .await
+        .unwrap();
     let commit = hold(&svc, "token");
-    let task = svc.spawn_token_usage_scan_loop(Duration::from_millis(1));
+    let task = svc
+        .spawn_job_runner(
+            vec![std::sync::Arc::new(
+                crate::token_usage_scan::TokenUsageScanJob::new(Duration::from_secs(3600)),
+            )],
+            crate::jobs::JobLimits {
+                poll_min: Duration::from_millis(10),
+                poll_max: Duration::from_millis(50),
+                ..crate::jobs::JobLimits::default()
+            },
+        )
+        .expect("a runner");
     entered(&commit).await;
     assert!(store
         .get_workspace(&ws)

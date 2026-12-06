@@ -2869,6 +2869,21 @@ async fn cmd_serve_owned(
         &startup_work,
         &orchestration,
     );
+    // Background jobs (`intent_services::jobs`), the same as an orchestrator
+    // tenant's shared jobs: the token-usage reconciliation scan
+    // (§5.23/§19.1; every 300 s, the first 300 s after its job row is first
+    // seeded; the row keeps its due time across restarts). The drain
+    // (`close_admission`) stops it; joined before the loops stop. None in
+    // node mode.
+    let job_runner = intent_app::tenant::JobRunnerSlot::new(
+        intent_app::tenant::start_daemon_job_runner(
+            &services,
+            &startup_work,
+            &orchestration,
+            intent_services::retention::TenantSweepTiming::default(),
+        ),
+        &intent_services::jobs::JobLimits::default(),
+    );
     // Idle agent reaping (§5.6/§6.7): periodically evict agents idle past the
     // configured TTL, killing each one's whole process group — and, when an
     // aggregate memory budget is installed (monorepo#2063), drain idle agents
@@ -3624,6 +3639,9 @@ async fn cmd_serve_owned(
     phase.complete();
     // Only stop recurrence here. Each admitted refresh, monitor publication,
     // tally write, or Git commit retains its finite service writer owner.
+    // The drain already stopped the job runner; this joins it (and frees
+    // its job leases) before the loops stop.
+    job_runner.stop(&services).await;
     tenant_background.stop_loops().await;
     if let Some(reap_task) = reap_task {
         reap_task.abort();

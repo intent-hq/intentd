@@ -1904,7 +1904,7 @@ pub struct Services {
 }
 
 /// Pause inserted between per-workspace iterations of the background sweeps
-/// ([`Services::refresh_all_workspace_prs`] / [`Services::scan_all_token_usage_claimed`])
+/// ([`Services::refresh_all_workspace_prs`] / [`Services::scan_all_token_usage`])
 /// so a single sweep never monopolizes `SQLite` pool slots: a real sleep (not a
 /// bare `yield_now`) lets queued interactive acquires win the slot between
 /// workspaces (intent-hq/monorepo#703).
@@ -8678,11 +8678,13 @@ impl Services {
         let workspace_id = workspace_id.clone();
         let owner = self
             .store_tasks
-            .spawn_draining(async move {
+            // The scan job's write keeps guarding its job lease on this
+            // writer task (a no-op outside a lease's write guard).
+            .spawn_draining(intent_store::inherit_lease_write_guards(async move {
                 services
                     .recompute_workspace_token_usage_owned(&workspace_id, guard_zero_regression)
                     .await
-            })
+            }))
             .ok_or_else(|| Error::Internal("token usage writers are shutting down".into()))?;
         owner
             .await
@@ -8877,19 +8879,15 @@ impl Services {
     /// is the primary writer; this sweep catches sessions it cannot see),
     /// pausing [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so the
     /// sweep never monopolizes `SQLite` pool slots (intent-hq/monorepo#703).
-    /// Errors are logged per workspace and never abort the sweep.
-    #[cfg(test)]
-    async fn scan_all_token_usage(&self) {
-        self.scan_all_token_usage_claimed(&mut None).await;
-    }
-
-    /// The token-usage sweep under the lease kept in `held` (see
-    /// `lease_keeper`, which renews it in the background): before each
-    /// workspace it stops the sweep once the lease's fence fired or
-    /// settings shutdown began. Returns whether the sweep ran to the end.
-    async fn scan_all_token_usage_claimed(
+    /// Errors are logged per workspace and never abort the sweep. One run of
+    /// the token-usage scan job (`token_usage_scan::TokenUsageScanJob`):
+    /// before each workspace it stops once `fence` (the job lease's) fired
+    /// or the settings drain began, and it stops when a write fails with
+    /// `LeaseLost` (the lease was lost before its keeper noticed). Returns
+    /// whether it swept to the end.
+    pub(crate) async fn scan_all_token_usage(
         &self,
-        held: &mut Option<lease_keeper::LeaseKeeper>,
+        fence: Option<&lease_keeper::LeaseFence>,
     ) -> bool {
         let workspaces = match self
             .store
@@ -8903,19 +8901,23 @@ impl Services {
             }
         };
         for ws in workspaces {
-            // A settings shutdown ends the sweep here, so the loop reaches
-            // its lease release before the drain aborts it.
+            // Under the job runner the drain drops the run at its next
+            // await instead (a tally already handed to its writer task
+            // still commits); this check covers a direct caller.
             if self.settings_tasks.is_closed() {
                 return false;
             }
-            if held
-                .as_ref()
-                .is_some_and(lease_keeper::LeaseKeeper::is_fired)
-            {
-                tracing::info!("token usage scan: lease lost mid-sweep; stopping");
+            if fence.is_some_and(lease_keeper::LeaseFence::is_fired) {
+                tracing::info!("token usage scan: job lease lost mid-sweep; stopping");
                 return false;
             }
             if let Err(e) = self.scan_workspace_token_usage(&ws.id).await {
+                if matches!(e, Error::LeaseLost(_)) {
+                    // The job lease is gone before its keeper noticed: every
+                    // later write would fail the same way.
+                    tracing::info!(error = %e, "token usage scan: job lease lost; stopping");
+                    return false;
+                }
                 tracing::warn!(
                     workspace = %ws.id.as_str(),
                     error = %e,
@@ -8927,123 +8929,6 @@ impl Services {
             tokio::time::sleep(SWEEP_INTER_WORKSPACE_PAUSE).await;
         }
         true
-    }
-
-    /// Before a sweep: keeps the `token-usage-scan` lease in `held` or
-    /// acquires a fresh one for `ttl`. `true` when this process holds it
-    /// and should sweep. A lost lease (its fence fired) is dropped and
-    /// acquired again at once; a failed acquire skips this tick.
-    pub(crate) async fn hold_token_usage_lease(
-        &self,
-        held: &mut Option<lease_keeper::LeaseKeeper>,
-        ttl: std::time::Duration,
-    ) -> bool {
-        if let Some(keeper) = held.as_ref() {
-            if !keeper.is_fired() {
-                return true;
-            }
-            tracing::info!("token usage scan: lease lost; acquiring again");
-            *held = None;
-        }
-        match lease_keeper::LeaseKeeper::acquire(
-            &self.store,
-            lease_keeper::TOKEN_USAGE_SCAN_SCOPE,
-            "",
-            ttl,
-        )
-        .await
-        {
-            Ok(Some(keeper)) => {
-                *held = Some(keeper);
-                true
-            }
-            Ok(None) => {
-                tracing::debug!("token usage scan: leased by another process; skipping");
-                false
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "token usage scan: lease acquire failed; skipping");
-                false
-            }
-        }
-    }
-
-    /// Frees the token-usage lease in `held` at a clean stop, so another
-    /// process can take the work without waiting for the TTL.
-    pub(crate) async fn release_token_usage_lease(&self, held: Option<lease_keeper::LeaseKeeper>) {
-        if let Some(keeper) = held {
-            keeper.release(&self.store).await;
-        }
-    }
-
-    /// One tick of the token-usage loop: hold the `token-usage-scan` lease
-    /// (keep it, or acquire it for `ttl`) and sweep, or skip the tick when
-    /// another process holds it. Returns whether it swept.
-    pub(crate) async fn token_usage_scan_tick(
-        &self,
-        held: &mut Option<lease_keeper::LeaseKeeper>,
-        ttl: std::time::Duration,
-    ) -> bool {
-        if !self.hold_token_usage_lease(held, ttl).await {
-            return false;
-        }
-        self.scan_all_token_usage_claimed(held).await;
-        true
-    }
-
-    /// Spawn the daemon-internal periodic token-usage **reconciliation** loop
-    /// (§5.23 / §19.1): every `interval` (300 s at the composition root) it
-    /// re-tallies each workspace's usage, persisting deltas and pushing
-    /// `workspace:tokenUsage-changed`. The end-of-turn live update in
-    /// `agent_session.rs` is the primary source of `TokenUsage` freshness;
-    /// this loop only reconciles sessions the live path cannot see (providers
-    /// without end-of-turn usage reports / legacy per-message metadata) and
-    /// never regresses a live-updated tally to zeros. Each sweep pauses
-    /// [`SWEEP_INTER_WORKSPACE_PAUSE`] between workspaces so it never
-    /// monopolizes `SQLite` pool slots. The first sweep runs after one
-    /// `interval`; missed ticks are skipped (no pile-up). Each tick runs
-    /// under the `token-usage-scan` lease (TTL two intervals, renewed in the
-    /// background at half TTL by its `LeaseKeeper`): the holder keeps it
-    /// across ticks and a process without it skips the tick, so processes
-    /// sharing a tenant sweep once per interval between them. Settings
-    /// shutdown (`begin_settings_shutdown`, which a graceful drain runs
-    /// before it aborts the loops) ends a sweep between workspaces and the
-    /// loop then releases the lease. An abort that lands first (mid
-    /// workspace, or during the release) leaves the lease to lapse after its
-    /// TTL. Returns the task handle so the
-    /// composition root can hold/abort it.
-    #[must_use]
-    pub fn spawn_token_usage_scan_loop(
-        &self,
-        interval: std::time::Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        self.spawn_token_usage_scan_loop_with_ttl(interval, interval.saturating_mul(2))
-    }
-
-    /// [`Services::spawn_token_usage_scan_loop`] with the lease TTL given
-    /// apart from the interval (tests tick fast under a long claim).
-    pub(crate) fn spawn_token_usage_scan_loop_with_ttl(
-        &self,
-        interval: std::time::Duration,
-        ttl: std::time::Duration,
-    ) -> tokio::task::JoinHandle<()> {
-        let services = self.clone();
-        intent_core::spawn_daemon(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate first tick so the loop waits one interval.
-            ticker.tick().await;
-            let mut held = None;
-            loop {
-                tokio::select! {
-                    biased;
-                    () = services.settings_tasks.closed() => break,
-                    _ = ticker.tick() => {}
-                }
-                services.token_usage_scan_tick(&mut held, ttl).await;
-            }
-            services.release_token_usage_lease(held).await;
-        })
     }
 
     /// Spawn the AS-3 completion-delivery worker: subscribe to the AGENT
@@ -41305,6 +41190,7 @@ mod tracked_changes_sweep;
 
 // Integrations & Ops modules (§19).
 pub mod token_usage;
+pub mod token_usage_scan;
 pub(crate) mod usage_rate;
 pub(crate) mod usage_semantics;
 pub(crate) mod usage_stats;
