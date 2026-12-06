@@ -23771,7 +23771,12 @@ mod file_tracking {
             .submodule(&url, std::path::Path::new(sub_rel), true)
             .unwrap();
         let _ = std::fs::remove_dir_all(&sub_path);
-        Repository::clone(&url, &sub_path).unwrap();
+        let sub_repo = Repository::clone(&url, &sub_path).unwrap();
+        {
+            let mut cfg = sub_repo.config().unwrap();
+            cfg.set_str("user.name", "Test").unwrap();
+            cfg.set_str("user.email", "test@example.com").unwrap();
+        }
         sm.add_to_index(true).unwrap();
         sm.add_finalize().unwrap();
 
@@ -24690,12 +24695,6 @@ mod file_tracking {
         add_submodule(&repo.dir, &child.dir, "packages/sub");
         let (_t, svc, ws) = svc_with_repo(&repo).await;
         let sub_dir = repo.dir.join("packages").join("sub");
-        {
-            let sub_git = Repository::open(&sub_dir).unwrap();
-            let mut cfg = sub_git.config().unwrap();
-            cfg.set_str("user.name", "Test").unwrap();
-            cfg.set_str("user.email", "test@example.com").unwrap();
-        }
         let reg = svc
             .git_root_register(
                 ws.clone(),

@@ -67,8 +67,14 @@ fn add_submodule(parent: &Path, child: &Path, sub_rel: &str) {
     let repo = Repository::open(parent).unwrap();
     let url = child.to_string_lossy().to_string();
     let mut sm = repo.submodule(&url, Path::new(sub_rel), true).unwrap();
-    let _ = std::fs::remove_dir_all(parent.join(sub_rel));
-    Repository::clone(&url, parent.join(sub_rel)).unwrap();
+    let sub_path = parent.join(sub_rel);
+    let _ = std::fs::remove_dir_all(&sub_path);
+    let sub_repo = Repository::clone(&url, &sub_path).unwrap();
+    {
+        let mut cfg = sub_repo.config().unwrap();
+        cfg.set_str("user.name", "Test").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+    }
     sm.add_to_index(true).unwrap();
     sm.add_finalize().unwrap();
     let mut index = repo.index().unwrap();
