@@ -13,6 +13,7 @@ accept-changes.release refuse
 agent.appendMessage refuse
 agent.cancelDelete refuse
 agent.cancelSubscriptions refuse
+agent.compact refuse
 agent.completeOnce refuse
 agent.create refuse
 agent.delegate refuse

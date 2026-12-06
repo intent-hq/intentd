@@ -22,6 +22,7 @@ mod e2e_mock_agent_workspace_api_bindings2;
 mod e2e_mock_agent_workspace_lineage;
 mod e2e_mock_agent_workspace_title;
 mod e2e_mock_agent_ws_app;
+mod e2e_wss_agent_compact;
 mod e2e_wss_agent_config_option;
 mod e2e_wss_agent_create_name_explicitly_set;
 mod e2e_wss_agent_cross_provider_history;

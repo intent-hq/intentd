@@ -1674,6 +1674,71 @@ pub(crate) type LiveTurns = Arc<Mutex<HashMap<AgentId, LiveTurn>>>;
 pub(crate) struct AgentContextState {
     pub(crate) usage: Option<ContextUsage>,
     pub(crate) compactable: bool,
+    /// The agent's latest compaction (in memory only).
+    pub(crate) compaction: Option<crate::agent_manager::compaction::CompactionTracker>,
+    /// `agent:updated` rate state (§6.5): a prompt turn is running, the last
+    /// context emit, and a change held back by the in-turn rate.
+    pub(crate) turn_open: bool,
+    pub(crate) last_emit: Option<std::time::Instant>,
+    pub(crate) emit_pending: bool,
+}
+
+/// While a turn runs, at most one context `agent:updated` per agent in this
+/// window; the value current at turn end is always emitted (§6.5).
+pub(crate) const CONTEXT_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl AgentContextState {
+    /// Whether a context change may be emitted at `now`: always outside a
+    /// turn; inside one, once per [`CONTEXT_EMIT_INTERVAL`] (a held-back
+    /// change is marked pending). Records the emit.
+    pub(crate) fn take_emit(&mut self, now: std::time::Instant) -> bool {
+        if self.turn_open
+            && self
+                .last_emit
+                .is_some_and(|at| now.duration_since(at) < CONTEXT_EMIT_INTERVAL)
+        {
+            self.emit_pending = true;
+            return false;
+        }
+        self.emit_pending = false;
+        self.last_emit = Some(now);
+        true
+    }
+
+    /// Close the turn window at `now`. Returns whether a held-back change
+    /// must be emitted now (and records that emit).
+    pub(crate) fn end_turn(&mut self, now: std::time::Instant) -> bool {
+        self.turn_open = false;
+        if !self.emit_pending {
+            return false;
+        }
+        self.emit_pending = false;
+        self.last_emit = Some(now);
+        true
+    }
+}
+
+/// Closes the context-emit turn window on any exit of the prompt turn
+/// (including an aborted worker) and flushes a held-back change.
+pub(crate) struct ContextTurnGuard {
+    services: Services,
+    agent_id: AgentId,
+}
+
+impl Drop for ContextTurnGuard {
+    fn drop(&mut self) {
+        if !self.services.end_context_turn(&self.agent_id) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let services = self.services.clone();
+        let agent_id = self.agent_id.clone();
+        drop(intent_core::spawn_daemon(async move {
+            services.emit_context_state(&agent_id).await;
+        }));
+    }
 }
 
 /// Per-agent context state, latest-wins — never a token-tally input. A
@@ -1697,14 +1762,20 @@ pub(crate) fn with_cache_expiry(
     usage
 }
 
-fn context_state_row(agent_id: &AgentId, state: &AgentContextState) -> intent_store::AgentContextUsageRow {
+fn context_state_row(
+    agent_id: &AgentId,
+    state: &AgentContextState,
+) -> intent_store::AgentContextUsageRow {
     intent_store::AgentContextUsageRow {
         agent_id: agent_id.clone(),
-        usage: state.usage.as_ref().map(|u| intent_store::StoredContextUsage {
-            used: u.used,
-            size: u.size,
-            updated_at: u.updated_at.clone(),
-        }),
+        usage: state
+            .usage
+            .as_ref()
+            .map(|u| intent_store::StoredContextUsage {
+                used: u.used,
+                size: u.size,
+                updated_at: u.updated_at.clone(),
+            }),
         compactable: state.compactable,
     }
 }
@@ -2864,6 +2935,8 @@ impl Services {
             context_state_row(agent_id, state)
         };
         self.persist_context_state(row).await;
+        self.note_compaction_usage(agent_id, used).await;
+        self.publish_context_state(agent_id).await;
     }
 
     /// Record whether the agent's adapter advertised a `compact` command in
@@ -2882,6 +2955,7 @@ impl Services {
             context_state_row(agent_id, state)
         };
         self.persist_context_state(row).await;
+        self.publish_context_state(agent_id).await;
     }
 
     async fn persist_context_state(&self, row: intent_store::AgentContextUsageRow) {
@@ -2912,6 +2986,7 @@ impl Services {
                             cache_lifetime_ms: None,
                         }),
                         compactable: row.compactable,
+                        ..AgentContextState::default()
                     },
                 );
             }
@@ -2950,10 +3025,58 @@ impl Services {
     /// Drop an agent's context state, in memory and in the store: a session
     /// recreate that starts a fresh provider context (intent-hq/intent#10787).
     pub(crate) async fn reset_context_usage(&self, agent_id: &AgentId) {
+        // A compaction tracked for this agent outlives the reset: its turn
+        // still settles its notice row.
+        let compaction = self
+            .context_usages
+            .lock()
+            .ok()
+            .and_then(|mut states| states.get_mut(agent_id).and_then(|s| s.compaction.take()));
         self.clear_context_usage(agent_id);
+        if let Some(compaction) = compaction {
+            if let Ok(mut states) = self.context_usages.lock() {
+                states.entry(agent_id.clone()).or_default().compaction = Some(compaction);
+            }
+        }
         if let Err(e) = self.store.delete_agent_context_usage(agent_id).await {
             tracing::debug!(agent = %agent_id, error = %e, "clear persisted context usage failed");
         }
+        self.publish_context_state(agent_id).await;
+    }
+
+    /// Open the agent's context-emit turn window (a prompt turn starts).
+    pub(crate) fn begin_context_turn(&self, agent_id: &AgentId) -> ContextTurnGuard {
+        if let Ok(mut states) = self.context_usages.lock() {
+            states.entry(agent_id.clone()).or_default().turn_open = true;
+        }
+        ContextTurnGuard {
+            services: self.clone(),
+            agent_id: agent_id.clone(),
+        }
+    }
+
+    /// Close the window. Returns whether a held-back change must be emitted
+    /// now (and marks it emitted).
+    pub(crate) fn end_context_turn(&self, agent_id: &AgentId) -> bool {
+        let Ok(mut states) = self.context_usages.lock() else {
+            return false;
+        };
+        states
+            .get_mut(agent_id)
+            .is_some_and(|state| state.end_turn(std::time::Instant::now()))
+    }
+
+    /// Whether a context change may be emitted now: always outside a turn;
+    /// inside one, once per [`CONTEXT_EMIT_INTERVAL`] (a held-back change is
+    /// emitted when the turn ends). Records the emit.
+    pub(crate) fn context_emit_due(&self, agent_id: &AgentId) -> bool {
+        let Ok(mut states) = self.context_usages.lock() else {
+            return true;
+        };
+        states
+            .entry(agent_id.clone())
+            .or_default()
+            .take_emit(std::time::Instant::now())
     }
 
     /// Record the just-ended turn's silent tail (intent-hq/monorepo#2669) —
@@ -4755,6 +4878,14 @@ impl Services {
         // first-turn context. Persisted originals and local capture are untouched.
         let prompt = prompt.into_blocks();
         let required = local.as_ref().is_some_and(|input| input.required.is_some());
+        // An `agent.compact` turn (intent-hq/intent#10787) is not a
+        // completion: it persists no assistant row, never parks the agent in
+        // Error, and emits no `agent:idle` / `agent:failed`. Its notice row
+        // is the transcript record; the worker settles it.
+        let compaction = self.compaction_running(agent_id);
+        // Context `agent:updated` emits are rate-limited while this turn
+        // runs; the guard emits the value current at its end (§6.5).
+        let _context_turn = self.begin_context_turn(agent_id);
         // Mint the assistant message id at turn START (CS-0 D1) so streaming
         // block ids `{messageId}:{index}` match the blocks ultimately persisted.
         let message_id = Uuid::now_v7().to_string();
@@ -5453,6 +5584,7 @@ impl Services {
         // episode is over.
         let mut truncation_terminal_outcome = "suspected_truncated_ineligible";
         let truncation_redrive = if suspected_truncated
+            && !compaction
             && !questions_persisted
             && !self.has_ready_to_send(agent_id)
             && self.truncation_redrive_eligible(agent_id).await
@@ -5495,6 +5627,7 @@ impl Services {
         // stamps. The reminder-turn marker is consumed on every turn end.
         let reminder_turn = self.take_background_job_reminder_turn(agent_id);
         let unwatched_jobs = if matches!(&result, Ok(stop) if *stop != StopReason::Cancelled)
+            && !compaction
             && !truncation_redrive
             && !questions_persisted
             && !self.has_ready_to_send(agent_id)
@@ -5521,7 +5654,10 @@ impl Services {
             .ok()
             .map(|stop| serde_json::to_value(stop).unwrap_or(Value::Null))
             .filter(|v| !matches!(v.as_str(), Some("end_turn" | "stream_complete") | None));
-        if !spurious_cancel && (!blocks.is_empty() || abnormal_finish_reason.is_some()) {
+        if !compaction
+            && !spurious_cancel
+            && (!blocks.is_empty() || abnormal_finish_reason.is_some())
+        {
             let ended_at = now_iso();
             let mut row_metadata = turn_timing_metadata(&turn_started_at, &ended_at);
             if let Some(reason) = &abnormal_finish_reason {
@@ -5952,28 +6088,33 @@ impl Services {
         // redrives the same user message on the backup. Output this attempt
         // already persisted stays in the transcript. Only a worker-armed turn
         // can fail over, and the chain is bounded per user turn.
-        let quota_outcome = if prompt_quota_failure && prompt_actionable_error.is_none() {
-            self.try_quota_failover(
-                workspace_id,
-                agent_id,
-                prompt_quota_provider.as_deref(),
-                &result
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-            )
-            .await
-        } else {
-            crate::quota_failover::QuotaFailoverOutcome::Terminal
-        };
+        let quota_outcome =
+            if !compaction && prompt_quota_failure && prompt_actionable_error.is_none() {
+                self.try_quota_failover(
+                    workspace_id,
+                    agent_id,
+                    prompt_quota_provider.as_deref(),
+                    &result
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                )
+                .await
+            } else {
+                crate::quota_failover::QuotaFailoverOutcome::Terminal
+            };
         let quota_failover = quota_outcome.switched();
         // A remote agent whose backups cannot run on its machine fails with
         // the actionable message instead of the raw quota error.
         let prompt_actionable_error =
             prompt_actionable_error.or_else(|| quota_outcome.into_refusal());
         if let Err(e) = &result {
-            if !pre_output_transport_failure && !prompt_idle_timeout && !quota_failover {
+            if !compaction
+                && !pre_output_transport_failure
+                && !prompt_idle_timeout
+                && !quota_failover
+            {
                 let fallback = Error::Internal(format!("session/prompt failed: {e}"));
                 let wrapped = prompt_actionable_error.as_ref().unwrap_or(&fallback);
                 if !crate::agent_manager::prompt_cancellation_error(wrapped) {
@@ -6082,7 +6223,19 @@ impl Services {
             self.clear_daemon_stall_blocker_after_success(workspace_id, agent_id)
                 .await;
         }
+        // The context value current at turn end reaches clients before the
+        // turn's terminal events (§6.5); the guard then has nothing left.
+        if self.end_context_turn(agent_id) {
+            self.emit_context_state(agent_id).await;
+        }
         match &result {
+            _ if compaction => {
+                tracing::debug!(
+                    agent = %agent_id,
+                    ok = result.is_ok(),
+                    "agent:idle / agent:failed suppressed — compaction turn (intent#10787)",
+                );
+            }
             Ok(_) if truncation_redrive => {
                 tracing::debug!(
                     agent = %agent_id,
@@ -7752,6 +7905,7 @@ impl Services {
             self.record_compact_command(agent_id, compactable).await;
             return false;
         }
+        self.observe_compaction_update(agent_id, &note.params["update"]);
         let Some(mut mapped) =
             session::map_notification_with_callback_routes(note, &transcript.callback_routes)
         else {

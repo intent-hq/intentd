@@ -51,6 +51,7 @@ pub(crate) const REQUEST_WRITE_LABELS: &[(&str, RequestLabel)] = &[
     ("agent.appendMessage", OwnerOnly),
     ("agent.cancelDelete", OwnerOnly),
     ("agent.cancelSubscriptions", OwnerOnly),
+    ("agent.compact", OwnerOnly),
     ("agent.completeOnce", OwnerOnly),
     ("agent.create", OwnerOnly),
     ("agent.delegate", OwnerOnly),

@@ -27,6 +27,7 @@ pub(crate) const RETIRED_GATED_METHODS: &[&str] = &[
     "agent.appendMessage",
     "agent.cancelDelete",
     "agent.cancelSubscriptions",
+    "agent.compact",
     "agent.create",
     "agent.delegate",
     "agent.delete",

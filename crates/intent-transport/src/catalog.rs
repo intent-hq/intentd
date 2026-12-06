@@ -54,6 +54,7 @@ pub const ROUTER_METHODS: &[&str] = &[
     "agent.appendMessage",
     "agent.cancelDelete",
     "agent.cancelSubscriptions",
+    "agent.compact",
     "agent.completeOnce",
     "agent.create",
     "agent.delegate",
@@ -693,6 +694,7 @@ pub(crate) const REVERSE_METHODS: &[&str] = &[
 pub const COLLABORATOR_METHODS: &[(&str, &str)] = &[
     ("agent.appendMessage", "Steer: appends a row to a workspace agent conversation; the caller's principal is stamped on user rows and, for a collaborator member, a user row's content carries the sender preamble (other roles byte-identical). Workspace-scoped, no host reach."),
     ("agent.cancelSubscriptions", "Steer: cancels an agent's own event subscriptions / delegation groups. Agent-scoped bookkeeping, no host reach."),
+    ("agent.compact", "Steer: compacts an agent's context, then sends an optional message; same callers as agent.sendMessage. Writes a compaction notice row."),
     ("agent.create", "Manager: creates agents with workspace-scoped configuration; services check the durable role and reject protected overrides."),
     ("agent.dismissQuestions", "Steer: dismisses an agent's pending structured questions. Agent-scoped state only."),
     ("agent.editAndRegenerate", "Steer: edits a user message and regenerates from it; the edited content carries the collaborator sender preamble. Conversation write, workspace-scoped."),
@@ -1194,6 +1196,10 @@ pub(crate) fn member_may_call(method: &str) -> bool {
 /// agent tools.
 pub const AGENT_FORBIDDEN_METHODS: &[(&str, &str)] = &[
     (
+        "agent.compact",
+        "Compaction is the user's resume-cost choice; agents cannot compact an agent.",
+    ),
+    (
         "agent.dismissQuestions",
         "Answers the user's pending question cards.",
     ),
@@ -1691,6 +1697,7 @@ pub const PAYLOAD_CLASSES: &[PayloadBudget] = &[
     mutation("agent.appendMessage", "Appends a conversation row."),
     mutation("agent.cancelDelete", "Cancels a pending agent deletion."),
     mutation("agent.cancelSubscriptions", "Cancels an agent's event subscriptions."),
+    mutation("agent.compact", "Compacts an agent's context, then sends a message."),
     mutation("agent.completeOnce", "One-shot model completion; spends tokens."),
     mutation("agent.create", "Creates an agent."),
     mutation("agent.delegate", "Creates and starts a delegated agent."),

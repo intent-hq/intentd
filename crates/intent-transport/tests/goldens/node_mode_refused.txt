@@ -13,6 +13,7 @@ accept-changes.release
 agent.appendMessage
 agent.cancelDelete
 agent.cancelSubscriptions
+agent.compact
 agent.completeOnce
 agent.create
 agent.delegate

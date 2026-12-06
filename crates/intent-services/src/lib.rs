@@ -21146,6 +21146,9 @@ impl WorkspaceApi for Services {
             if !self.orchestrator_mode() && !self.node_mode() {
                 caps.insert("providerAuthFlow".into(), serde_json::json!(1));
             }
+            // Resume cost (§5.5): persisted `contextUsage` with its cache
+            // expiry, `compactable` and `agent.compact`.
+            caps.insert("agentCompact".into(), serde_json::json!(1));
             Ok(serde_json::Value::Object(caps))
         })
     }
@@ -33267,6 +33270,21 @@ impl WorkspaceApi for Services {
         }))
     }
 
+    fn agent_compact(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        agent_id: AgentId,
+        then_message: Option<serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        self.execution_call(self.instruction_admission(async move {
+            let then = then_message
+                .as_ref()
+                .map(crate::agent_manager::compaction::ThenMessage::from_wire)
+                .transpose()?;
+            self.agent_compact_op(workspace_id, agent_id, then).await
+        }))
+    }
+
     fn agent_goal_command(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -34278,7 +34296,23 @@ impl WorkspaceApi for Services {
             // terminal `agent:stream:end`; falls back to a hard kill only when no
             // live session can be interrupted. `{ success: true }` either way (§5.5).
             if let Some(manager) = self.agent_manager() {
-                manager.interrupt(&agent_id).await;
+                // A running compaction (§5.5 "Resume cost") is only
+                // cancelled: its turn ends as cancelled and the worker then
+                // delivers the queued `thenMessage`. A second stop takes the
+                // full interrupt, which aborts the worker, so the drain is
+                // kicked for that `thenMessage` afterwards.
+                if !manager.cancel_compaction(&agent_id).await {
+                    let compacting = self.compaction_running(&agent_id);
+                    manager.interrupt(&agent_id).await;
+                    if compacting {
+                        if let Ok(session) = self.store.get_agent_session_summary(&agent_id).await {
+                            manager
+                                .clone()
+                                .try_drain_queue(agent_id.clone(), session.workspace_id.clone())
+                                .await;
+                        }
+                    }
+                }
             }
             Ok(serde_json::json!({ "success": true }))
         })
