@@ -9,6 +9,7 @@
       "startupStatus": true,
       "remoteMachines": true,
       "capabilities": {
+        "agentCompact": 1,
         "agentIsolation": 2,
         "agentPlugins": 1,
         "agentRetire": 1,
@@ -87,6 +88,7 @@
       "startupStatus": true,
       "remoteMachines": true,
       "capabilities": {
+        "agentCompact": 1,
         "agentIsolation": 2,
         "agentPlugins": 1,
         "agentRetire": 1,
@@ -164,6 +166,7 @@
       "startupStatus": true,
       "remoteMachines": false,
       "capabilities": {
+        "agentCompact": 1,
         "agentIsolation": 2,
         "agentPlugins": 1,
         "agentRetire": 1,
