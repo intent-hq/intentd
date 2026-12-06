@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.362] - 2026-12-06
+
+### 🐛 Bug Fixes
+
+- Resolve agent replay, ACP read/terminals, skills env, seen CAS, and usage stats bugs ([#4114](https://github.com/intent-hq/intentd/pull/4114))
+
+### 🧪 Testing
+
+- Judge every GitLab quota deadline on the injected clock ([#4137](https://github.com/intent-hq/intentd/pull/4137))
+
+
 ## [0.11.361] - 2026-12-06
 
 ### 🚀 Features
