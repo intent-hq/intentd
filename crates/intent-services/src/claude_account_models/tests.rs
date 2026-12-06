@@ -322,13 +322,18 @@ fn a_stalled_refresh_keeps_its_successors_lock_and_save() {
     let file = dir.path().join(".claude.json");
     std::fs::write(&file, config(Some(NOW - 25 * DAY), FABLE)).unwrap();
 
-    let stalled = ConfigLock::acquire(&file, std::time::Duration::ZERO).unwrap();
+    let mut stalled = ConfigLock::acquire(&file, std::time::Duration::ZERO).unwrap();
     // It stops touching the lock; another writer takes it over and saves.
     let old = std::time::SystemTime::now() - LOCK_STALE - std::time::Duration::from_secs(5);
     std::fs::File::open(lock_dir(dir.path()))
         .unwrap()
         .set_modified(old)
         .unwrap();
+    // As made that long ago: its stamp is the old folder's mtime. A stamp
+    // from just now can equal the successor's folder mtime (both made in
+    // one filesystem timestamp tick), so the stalled lock would still seem
+    // to own the successor's folder.
+    stalled.stamp = old;
     let successor = ConfigLock::acquire(&file, std::time::Duration::ZERO).unwrap();
     let mut changed = saved(dir.path());
     changed["mcpServers"] = serde_json::json!({"docs": {}});
