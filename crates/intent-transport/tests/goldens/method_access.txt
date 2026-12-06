@@ -357,6 +357,11 @@ primitive.addReference guest=allowed member=allowed chat=none
 principal.list guest=refused member=allowed chat=none
 principal.me guest=allowed member=allowed chat=none
 principal.revokeSelf guest=allowed member=allowed chat=none
+providers.authFlow.cancel guest=refused member=refused chat=none
+providers.authFlow.deliverCallback guest=refused member=refused chat=none
+providers.authFlow.start guest=refused member=refused chat=none
+providers.authFlow.status guest=refused member=refused chat=none
+providers.authFlow.submitCode guest=refused member=refused chat=none
 providers.catalog guest=allowed member=allowed chat=none
 providers.profiles.create guest=refused member=refused chat=none
 providers.profiles.delete guest=refused member=refused chat=none

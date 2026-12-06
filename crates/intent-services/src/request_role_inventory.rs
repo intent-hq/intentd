@@ -201,6 +201,7 @@ const SERVICES: &[(&str, Kind)] = &[
     ("invite_links", Wired("the transport's invite link builder")),
     ("token_usage_watermarks", Local),
     ("github_auth_flow", Local),
+    ("provider_auth_flow", Local),
     ("collaboration_auth", Local),
     ("github_login_base_uri", Handle),
     ("gitlab_auth", Local),

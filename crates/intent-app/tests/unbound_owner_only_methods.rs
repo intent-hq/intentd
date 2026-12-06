@@ -494,6 +494,20 @@ fn minimal_params(f: &Fixture) -> Vec<(&'static str, Value)> {
             "scriptMonitor.cancelRun",
             json!({ "workspaceId": ws, "monitorId": "m1" }),
         ),
+        ("providers.authFlow.cancel", json!({})),
+        (
+            "providers.authFlow.deliverCallback",
+            json!({ "flowId": "f1", "query": "code=c&state=s" }),
+        ),
+        (
+            "providers.authFlow.start",
+            json!({ "providerId": "claude-code", "mode": "authLogin" }),
+        ),
+        ("providers.authFlow.status", json!({})),
+        (
+            "providers.authFlow.submitCode",
+            json!({ "flowId": "f1", "code": "c#s" }),
+        ),
         (
             "providers.profiles.create",
             json!({ "baseProviderId": "codex", "name": "n" }),

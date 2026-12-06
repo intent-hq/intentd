@@ -365,6 +365,11 @@ router primitive.addReference
 router principal.list
 router principal.me
 router principal.revokeSelf
+router providers.authFlow.cancel
+router providers.authFlow.deliverCallback
+router providers.authFlow.start
+router providers.authFlow.status
+router providers.authFlow.submitCode
 router providers.catalog
 router providers.profiles.create
 router providers.profiles.delete

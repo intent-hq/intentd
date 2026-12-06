@@ -346,6 +346,11 @@ mutating primitive.addReference
 read principal.list
 read principal.me
 forbidden-to-agent principal.revokeSelf
+forbidden-to-agent providers.authFlow.cancel
+forbidden-to-agent providers.authFlow.deliverCallback
+forbidden-to-agent providers.authFlow.start
+forbidden-to-agent providers.authFlow.status
+forbidden-to-agent providers.authFlow.submitCode
 read providers.catalog
 forbidden-to-agent providers.profiles.create
 mutating providers.profiles.delete

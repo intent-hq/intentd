@@ -506,6 +506,12 @@ pub const SETTINGS_CHANGED: &str = "settings:changed";
 pub const STORAGE_UPDATED: &str = "storage:updated";
 pub const STORAGE_CLEANUP_COMPLETED: &str = "storage:cleanup-completed";
 
+// Guided provider auth flow events (PROTOCOL §5.62/§6.5). Emitted on each
+// phase transition or auth-URL/code-prompt update of a daemon-owned provider
+// CLI sign-in flow; global (empty workspace id) and administrator-only. Never
+// carries secret tokens or OAuth callback codes.
+pub const PROVIDERS_AUTH_FLOW_CHANGED: &str = "providers:auth-flow-changed";
+
 // Provider profile events (PROTOCOL §5.54/§6.5). Emitted once per committed
 // `providers.profiles.*` mutation (exactly one profile each); global like
 // `settings:changed` (empty workspace id) and administrator-only. The payload
@@ -803,6 +809,7 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     SETTINGS_CHANGED,
     STORAGE_UPDATED,
     STORAGE_CLEANUP_COMPLETED,
+    PROVIDERS_AUTH_FLOW_CHANGED,
     PROVIDERS_PROFILES_CHANGED,
     GITHUB_AUTH_CHANGED,
     SOURCE_CONTROL_AUTH_CHANGED,

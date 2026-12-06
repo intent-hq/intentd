@@ -1544,6 +1544,14 @@ pub fn rows(c: &Ctx<'_>) -> Vec<Row> {
             vec![v("default", json!({}), Fixed("/id"))],
         ),
         fixed(
+            "providers.authFlow.status",
+            "Active guided provider sign-in flow snapshot (at most one).",
+            vec![
+                v("default", json!({}), Fixed("")),
+                v("flowId", json!({ "flowId": "auth-flow-none" }), Fixed("")),
+            ],
+        ),
+        fixed(
             "providers.catalog",
             "The compiled-in provider registry.",
             vec![v("default", json!({}), Fixed("/providers"))],

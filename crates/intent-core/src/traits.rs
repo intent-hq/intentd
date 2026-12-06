@@ -7687,6 +7687,81 @@ pub trait WorkspaceApi: Send + Sync {
     /// `providers.profiles.list` (PROTOCOL §5.54): `{ profiles, revision }`,
     /// optionally filtered by `baseProviderId`. Env values are masked.
     /// Administrator-only.
+    /// `providers.authFlow.start` (PROTOCOL §5.62): start a daemon-owned guided
+    /// provider CLI sign-in flow (`authLogin` or `setupToken`) inside a private
+    /// PTY; returns the initial `ProviderAuthFlowSnapshot` and emits
+    /// `providers:auth-flow-changed`.
+    fn provider_auth_flow_start(
+        &self,
+        params: serde_json::Value,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = params;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_start not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.status` (PROTOCOL §5.62): return the current (or
+    /// `flowId`-matched) `ProviderAuthFlowSnapshot` without secrets.
+    fn provider_auth_flow_status(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = flow_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_status not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.submitCode` (PROTOCOL §5.62): submit a pasted
+    /// verification code or localhost callback URL to the active auth flow.
+    fn provider_auth_flow_submit_code(
+        &self,
+        flow_id: String,
+        code: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (flow_id, code);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_submit_code not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.deliverCallback` (PROTOCOL §5.62): forward a
+    /// client-captured OAuth callback query string to the active flow's local
+    /// loopback listener on the daemon host.
+    fn provider_auth_flow_deliver_callback(
+        &self,
+        flow_id: String,
+        query: String,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = (flow_id, query);
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_deliver_callback not implemented".to_string(),
+            ))
+        })
+    }
+
+    /// `providers.authFlow.cancel` (PROTOCOL §5.62): cooperatively cancel the
+    /// active auth flow (optionally scoped to `flowId`) and reap its PTY.
+    fn provider_auth_flow_cancel(
+        &self,
+        flow_id: Option<String>,
+    ) -> BoxFuture<'_, Result<serde_json::Value>> {
+        let _ = flow_id;
+        Box::pin(async {
+            Err(Error::Internal(
+                "WorkspaceApi::provider_auth_flow_cancel not implemented".to_string(),
+            ))
+        })
+    }
+
     fn provider_profiles_list(
         &self,
         base_provider_id: Option<String>,
