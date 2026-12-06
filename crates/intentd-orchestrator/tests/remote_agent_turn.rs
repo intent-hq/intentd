@@ -270,7 +270,7 @@ impl Machine {
                 .await;
             let launch = end
                 .next(wait(), |frame| match frame {
-                    LinkFrame::Launch(command) => Some(command),
+                    LinkFrame::Launch(command) => Some(*command),
                     _ => None,
                 })
                 .await;
@@ -1075,7 +1075,7 @@ async fn remote_agents_do_not_count_against_the_tenant_cap() {
     let launch = running
         .end
         .next(wait(), |frame| match frame {
-            LinkFrame::Launch(command) => Some(command),
+            LinkFrame::Launch(command) => Some(*command),
             _ => None,
         })
         .await
