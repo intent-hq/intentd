@@ -1053,19 +1053,41 @@ async fn steer_backgrounded_task_keeps_one_implicit_turn_open_over_wss() {
     let Some(script) = gate("WSS steer background-task E2E") else {
         return;
     };
+    assert_steer_background_holds_one_turn(&script, None).await;
+}
+
+/// The adapter reports the backgrounded task before it answers the steer
+/// (worker reports reach the daemon on their own path, so they can win that
+/// race): the task still counts as caused by the steer and holds the turn.
+#[tokio::test]
+async fn steer_background_reported_before_the_steer_reply_still_holds_the_turn_over_wss() {
+    let Some(script) = gate("WSS steer background-before-ack E2E") else {
+        return;
+    };
+    assert_steer_background_holds_one_turn(&script, Some(300)).await;
+}
+
+async fn assert_steer_background_holds_one_turn(
+    script: &str,
+    background_before_ack_ms: Option<u64>,
+) {
+    let mut steering = json!({
+        "advertise": true, "holdOn": "HOLD_FOR_STEER",
+        "backgroundOnSteer": {
+            "command": "npm run build", "completeAfterMs": 10000,
+            "tailText": "TAIL_START moved to the background. ", "tailDelayMs": 1500,
+            "tailAfterText": "TAIL_END all done.",
+        },
+    });
+    if let Some(ms) = background_before_ack_ms {
+        steering["backgroundBeforeAckMs"] = json!(ms);
+    }
     let behavior = json!({
         "response": "BG_TURN_REPLY",
         "agentInfo": claude_info(),
-        "steering": {
-            "advertise": true, "holdOn": "HOLD_FOR_STEER",
-            "backgroundOnSteer": {
-                "command": "npm run build", "completeAfterMs": 10000,
-                "tailText": "TAIL_START moved to the background. ", "tailDelayMs": 1500,
-                "tailAfterText": "TAIL_END all done.",
-            },
-        },
+        "steering": steering,
     });
-    let mut rig = start_rig(&script, &behavior).await;
+    let mut rig = start_rig(script, &behavior).await;
     let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
     let sent = wss_rpc(
         &mut rig.rpc,
@@ -1097,6 +1119,79 @@ async fn steer_backgrounded_task_keeps_one_implicit_turn_open_over_wss() {
         rows[0].contains("TAIL_START") && rows[0].contains("TAIL_END"),
         "both halves in one row: {rows:?}"
     );
+}
+
+/// A task already running when the steer is sent stays outside the hold: the
+/// silent gap still splits its tail into two turns.
+#[tokio::test]
+async fn task_running_before_the_steer_does_not_hold_the_implicit_turn_over_wss() {
+    let Some(script) = gate("WSS steer pre-existing task E2E") else {
+        return;
+    };
+    let behavior = json!({
+        "response": "BG_TURN_REPLY",
+        "agentInfo": claude_info(),
+        "asyncTasks": {
+            "spawnOn": "RUN_BG", "command": "npm run dev",
+            "autoCompleteOn": "AUTO_DONE", "completeAfterMs": 12000,
+            "tailText": "TAIL_START serving. ", "tailDelayMs": 4000,
+            "tailAfterText": "TAIL_END stopped.",
+        },
+        "steering": {
+            "advertise": true, "holdOn": "HOLD_FOR_STEER", "backgroundBeforeAckMs": 300,
+        },
+    });
+    let mut rig = start_rig(&script, &behavior).await;
+    let (ws_id, agent_id) = (rig.ws_id.clone(), rig.agent_id.clone());
+    let sent = wss_rpc(
+        &mut rig.rpc,
+        20,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "HOLD_FOR_STEER RUN_BG then AUTO_DONE" }),
+    )
+    .await;
+    assert_eq!(sent["queued"], json!(false), "{sent}");
+    await_running_worker(&mut rig.sub, &agent_id, "bg-1").await;
+    let steered = wss_rpc(
+        &mut rig.rpc,
+        21,
+        "agent.sendMessage",
+        json!({ "workspaceId": ws_id, "agentId": agent_id, "content": "ALSO_PINEAPPLE", "priority": "steer" }),
+    )
+    .await;
+    assert_eq!(steered["queued"], json!(false), "{steered}");
+    turn_events(&mut rig.sub, &agent_id).await;
+    let (tail, rows) = tail_turns(&mut rig, 22).await;
+    assert_eq!(
+        wake_starts(&tail),
+        2,
+        "a task from before the steer holds nothing: {tail:?}"
+    );
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+/// Wait until `agent:workers-changed` reports `task_id` running for the agent.
+async fn await_running_worker<S>(sub: &mut WebSocketStream<S>, agent_id: &str, task_id: &str)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    for _ in 0..400 {
+        let frame = wss_event(sub, 60).await;
+        let ev = &frame["params"]["event"];
+        if ev["type"] != "agent:workers-changed" || ev["data"]["agentId"].as_str() != Some(agent_id)
+        {
+            continue;
+        }
+        let running = ev["data"]["workers"].as_array().is_some_and(|workers| {
+            workers.iter().any(|w| {
+                w["identity"]["asyncTaskId"] == json!(task_id) && w["providerState"] == "running"
+            })
+        });
+        if running {
+            return;
+        }
+    }
+    panic!("{task_id} never reported running for {agent_id}");
 }
 
 /// A background task no steer caused (a dev server, say) does not hold the
