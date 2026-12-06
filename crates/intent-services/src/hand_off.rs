@@ -6,9 +6,11 @@
 //! monitors, completion watches and task assignment to it, then retire the
 //! source directly (no model turn). The source receives nothing.
 //!
-//! Step 2 runs per category; each category moves completely or not at all,
-//! and moved categories stay moved. Retirement is skipped when a transfer
-//! failed or the source has a descendant still running a turn.
+//! Step 2 runs per category, and moved categories stay moved. PR monitors,
+//! watch rows and task assignments each move in one statement; only the
+//! watches' delegation-group saves can fail after their rows moved, and the
+//! response then still counts the moved watches. Retirement is skipped when
+//! a transfer failed or the source has a descendant still running a turn.
 //!
 //! Step 1 is all-or-nothing: the kickoff's attachments are validated before
 //! the successor is created, and a successor whose kickoff the send path
@@ -20,7 +22,9 @@
 //! the whole result once every step succeeded. Both records are read before
 //! the source guards, so a retry after the source was retired finds the same
 //! successor, re-runs only the idempotent steps 2 and 3, and never starts a
-//! second kickoff.
+//! second kickoff. A watch transfer whose delegation-group save failed is
+//! finished by the retry, which saves every group naming the successor
+//! again before it retires the source.
 
 use intent_core::placement::AgentPlacement;
 use intent_core::{AgentId, Error, MessageOrigin, Result, WorkspaceApi, WorkspaceId};
@@ -238,17 +242,13 @@ impl Services {
                 0
             }
         };
-        let watches = match self
+        let (watches, saved) = self
             .hand_off_transfer_watches(workspace_id, from, &to, &successor.agent_name)
-            .await
-        {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::warn!(from = %from, to = %to, error = %e, "hand-off: watch transfer failed");
-                failed.get_or_insert(HandOffStep::TransferWatches);
-                0
-            }
-        };
+            .await;
+        if let Err(e) = saved {
+            tracing::warn!(from = %from, to = %to, error = %e, "hand-off: watch transfer failed");
+            failed.get_or_insert(HandOffStep::TransferWatches);
+        }
         let task = match self.hand_off_transfer_task(workspace_id, from, &to).await {
             Ok(task) => task,
             Err(e) => {
@@ -419,29 +419,46 @@ impl Services {
 
     /// Step 2b: the watches the source holds and the watches on it, persisted
     /// in one transaction, then in memory (with their delegation groups).
+    /// Returns how many watches moved, which stays true when a group save
+    /// fails after the move; the error then keeps the source unretired, and
+    /// a keyed retry saves every group naming the successor again.
     async fn hand_off_transfer_watches(
         &self,
         workspace_id: &WorkspaceId,
         from: &AgentId,
         to: &AgentId,
         to_name: &str,
-    ) -> Result<usize> {
-        hand_off_failpoint(from, HandOffStep::TransferWatches)?;
-        self.store
-            .transfer_completion_watches(from, to, to_name)
-            .await?;
-        let (moved, groups) = self.transfer_watches_in_memory(from, to, to_name);
-        for group in groups {
-            let ack = self.enqueue_group_persist_acked(
-                crate::agent_subscriptions::GroupPersistOp::Upsert(group),
-            );
-            Self::await_group_persist(ack).await?;
+    ) -> (usize, Result<()>) {
+        if let Err(e) = hand_off_failpoint(from, HandOffStep::TransferWatches) {
+            return (0, Err(e));
         }
+        if let Err(e) = self
+            .store
+            .transfer_completion_watches(from, to, to_name)
+            .await
+        {
+            return (0, Err(e));
+        }
+        let (moved, groups) = self.transfer_watches_in_memory(from, to, to_name);
         if moved > 0 {
             self.publish_subscriptions_changed(workspace_id, from).await;
             self.publish_subscriptions_changed(workspace_id, to).await;
         }
-        Ok(moved)
+        for group in groups {
+            let saved = match hand_off_fault(from, HandOffFault::GroupSave) {
+                Ok(()) => {
+                    let ack = self.enqueue_group_persist_acked(
+                        crate::agent_subscriptions::GroupPersistOp::Upsert(group),
+                    );
+                    Self::await_group_persist(ack).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = saved {
+                return (moved, Err(e));
+            }
+        }
+        (moved, Ok(()))
     }
 
     /// Step 2c: the task notes listing the source list the successor in its
@@ -519,6 +536,8 @@ fn hand_off_failpoint(_from: &AgentId, _step: HandOffStep) -> Result<()> {
 pub(crate) enum HandOffFault {
     /// The kickoff send fails after the successor was created.
     KickoffSend,
+    /// Saving a delegation group fails after the watches moved.
+    GroupSave,
 }
 
 #[cfg(test)]

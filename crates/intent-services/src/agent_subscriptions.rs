@@ -862,7 +862,9 @@ impl Services {
     /// Move `from`'s in-memory watches to `to` (`agent.handOff`): the watches
     /// it holds (renamed to `to_name`) and the watches on it, plus its
     /// delegation groups and its membership in others'. Returns how many
-    /// watches moved and the changed groups, for the caller to persist.
+    /// watches moved and every group that names `to` afterwards, for the
+    /// caller to persist: a replay after a failed save finds nothing left to
+    /// rewrite but still gets the groups, so it saves them again.
     pub(crate) fn transfer_watches_in_memory(
         &self,
         from: &AgentId,
@@ -887,10 +889,8 @@ impl Services {
         }
         let mut groups = Vec::new();
         for group in &mut registry.delegation_groups {
-            let mut changed = false;
             if &group.parent_agent_id == from {
                 group.parent_agent_id = to.clone();
-                changed = true;
             }
             for list in [
                 &mut group.expected_agent_ids,
@@ -899,10 +899,16 @@ impl Services {
             ] {
                 for id in list.iter_mut().filter(|id| *id == from) {
                     *id = to.clone();
-                    changed = true;
                 }
             }
-            if changed {
+            let names_to = &group.parent_agent_id == to
+                || group
+                    .expected_agent_ids
+                    .iter()
+                    .chain(&group.completed_agent_ids)
+                    .chain(&group.deleted_agent_ids)
+                    .any(|id| id == to);
+            if names_to {
                 groups.push(group.clone());
             }
         }

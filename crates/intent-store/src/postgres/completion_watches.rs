@@ -414,6 +414,7 @@ impl PgStore {
              delivered, event_summaries, raw_events, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
              ON CONFLICT (tenant_id, group_id) DO UPDATE SET \
+             parent_agent_id = excluded.parent_agent_id, \
              expected_agent_ids = excluded.expected_agent_ids, \
              completed_agent_ids = excluded.completed_agent_ids, \
              deleted_agent_ids = excluded.deleted_agent_ids, \

@@ -396,3 +396,69 @@ async fn a_failed_kickoff_send_deletes_the_successor_and_a_retry_creates_one() {
         .collect();
     assert_eq!(kickoffs.len(), 1, "one kickoff: {kickoffs:?}");
 }
+
+/// A delegation-group save that fails after the watches moved reports the
+/// watches that moved, names `transfer_watches` and keeps the source. A
+/// retry with the same key saves the group again and only then retires.
+#[intent_test_macros::daemon_test]
+async fn a_group_save_failure_reports_the_moved_watches_and_a_retry_finishes() {
+    let (_t, svc, ws) = setup().await;
+    let source = create_agent(&svc, &ws, "Grouper").await;
+    let child = create_agent(&svc, &ws, "Member").await;
+    let group = svc.get_or_create_delegation_group(&ws, &source);
+    svc.enroll_child_in_group(&group, &child);
+    svc.register_completion_watch_durable(
+        &ws,
+        &ws,
+        source.clone(),
+        "Grouper".into(),
+        child.clone(),
+        None,
+    )
+    .await
+    .expect("watch");
+    let keyed = HandOffParams {
+        idempotency_key: Some("k-group".into()),
+        ..params(&source, "kickoff")
+    };
+    fail_hand_off_at(&source, HandOffFault::GroupSave);
+
+    let first = svc
+        .agent_hand_off_op(keyed.clone())
+        .await
+        .expect("hand off");
+    assert_eq!(first["failedStep"], "transfer_watches", "{first}");
+    assert_eq!(first["transferred"]["watches"], 1, "{first}");
+    assert_eq!(first["retired"], false, "{first}");
+    let kept = svc.store.get_agent_session_summary(&source).await.unwrap();
+    assert!(
+        kept.retired_at.is_none(),
+        "source kept while a group is unsaved"
+    );
+    let to = AgentId::from(first["agentId"].as_str().unwrap());
+    let persisted_parents = || async {
+        svc.store
+            .list_undelivered_groups(&ws)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| g.parent_agent_id)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        !persisted_parents().await.contains(&to),
+        "the failed save left no group naming the successor"
+    );
+
+    let retry = svc.agent_hand_off_op(keyed).await.expect("retry");
+    assert!(retry.get("failedStep").is_none(), "{retry}");
+    assert_eq!(retry["agentId"], first["agentId"], "same successor");
+    assert_eq!(retry["retired"], true, "{retry}");
+    assert_eq!(
+        persisted_parents().await,
+        vec![to.clone()],
+        "saved on the retry (source {source}, child {child})"
+    );
+    assert_eq!(svc.list_groups_for_parent(&to).len(), 1);
+    assert_eq!(svc.list_watches_for_parent(&to).len(), 1);
+}
