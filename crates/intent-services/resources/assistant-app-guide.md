@@ -1874,9 +1874,9 @@ choices**, the default). In terminals and script output, a plain click on an `ht
 `https` link does what **Terminal links** in the same card says: **Open in browser** (the
 default), **Show choices**, **Open in app**, or **Copy link**. A GitHub issue or pull
 request setting other than **Show choices** takes precedence for those links.
-When that action opens the link, `daemon.localhost` links open in the app (the system
-browser cannot reach them), and with **Open in app** sign-in links open in the system
-browser.
+When that plain-click action opens a link from a workspace terminal, `daemon.localhost`
+links open in the app (the system browser cannot reach them), and with **Open in app**
+sign-in links open in the system browser.
 Right-click a terminal link (or **Ctrl**-click on macOS) for the link menu with **Open in
 browser**, **Open in app**, and **Copy link**; root and onboarding terminals omit **Open
 in app**, and popped-out tab windows open directly in the system browser. Hold **⌘**
