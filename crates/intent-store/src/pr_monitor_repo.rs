@@ -1582,6 +1582,25 @@ impl Store {
     ) -> Result<bool> {
         dispatch!(self, backend => backend.adopt_pr_monitor(monitor_id, from_agent_id, to_agent_id, update).await)
     }
+
+    /// Move every ACTIVE monitor owned by `from_agent_id` to `to_agent_id`
+    /// in one statement (`agent.handOff`, intent-hq/intent#10787), so the
+    /// PRs stay watched with no gap and the move is all or nothing. The
+    /// baseline and pending changes move with the row; `updated_at` is
+    /// stamped, so a poll that read the row before the move loses its
+    /// guarded write-back and re-reads it. Returns the moved monitor ids.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Internal` if the database operation fails.
+    pub async fn transfer_active_pr_monitors(
+        &self,
+        from_agent_id: &AgentId,
+        to_agent_id: &AgentId,
+        updated_at: &str,
+    ) -> Result<Vec<PrMonitorId>> {
+        dispatch!(self, backend => backend.transfer_active_pr_monitors(from_agent_id, to_agent_id, updated_at).await)
+    }
 }
 
 impl crate::SqliteStore {
@@ -1942,6 +1961,28 @@ impl crate::SqliteStore {
             .await
             .map_err(|e| intent_core::Error::Internal(format!("adopt pr monitor failed: {e}")))?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn transfer_active_pr_monitors(
+        &self,
+        from_agent_id: &AgentId,
+        to_agent_id: &AgentId,
+        updated_at: &str,
+    ) -> Result<Vec<PrMonitorId>> {
+        let rows = sqlx::query(
+            "UPDATE pr_monitor SET agent_id = ?1, updated_at = ?2 \
+             WHERE agent_id = ?3 AND state = 'active' RETURNING monitor_id",
+        )
+        .bind(&to_agent_id.0)
+        .bind(updated_at)
+        .bind(&from_agent_id.0)
+        .fetch_all(self.write_pool())
+        .await
+        .map_err(|e| intent_core::Error::Internal(format!("transfer pr monitors failed: {e}")))?;
+        Ok(rows
+            .iter()
+            .map(|row| PrMonitorId(row.get::<String, _>(0)))
+            .collect())
     }
 }
 

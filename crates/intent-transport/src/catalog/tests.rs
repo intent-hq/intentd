@@ -558,6 +558,10 @@ const USER_ORIGIN_MESSAGE_ENTRY_POINTS: &[(&str, &str)] = &[
         "role `user` rows are stamped in `WorkspaceApi::agent_append_message`; other roles strip",
     ),
     (
+        "agent.compact",
+        "`thenMessage` is stamped in `Services::agent_compact_op` (`admit_then_message`) before it is queued; the drain re-persists it",
+    ),
+    (
         "agent.create",
         "stores `initialMessage` on the session only — no transcript row; the kickoff arrives through agent.sendMessage",
     ),
@@ -568,6 +572,10 @@ const USER_ORIGIN_MESSAGE_ENTRY_POINTS: &[(&str, &str)] = &[
     (
         "agent.editQueuedMessage",
         "a wire edit of a human-authored entry (stamped, or user-origin) re-stamps the editor; agent/daemon edits keep the author",
+    ),
+    (
+        "agent.handOff",
+        "the kickoff is a user-origin send through `WorkspaceApi::agent_send_message` from `Services::agent_hand_off_op`, which stamps it (`kickoff_is_stamped_with_the_calling_person`)",
     ),
     (
         "agent.queueMessage",
@@ -674,10 +682,10 @@ fn user_origin_message_entry_points_frozen() {
     }
     assert_eq!(
         USER_ORIGIN_MESSAGE_ENTRY_POINTS.len(),
-        14,
+        16,
         "the user-origin entry points including explicit queue batching, \
-         workspace.create's initialAgent kickoff and the §5.56 secret-request \
-         notices; a change here needs \
+         workspace.create's initialAgent kickoff, the §5.56 secret-request \
+         notices, agent.compact's thenMessage and agent.handOff's kickoff; a change here needs \
          attribution coverage and docs/protocol/ updated alongside"
     );
 

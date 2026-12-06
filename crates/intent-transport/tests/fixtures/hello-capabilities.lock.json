@@ -2,6 +2,6 @@
   "lockVersion": 1,
   "sourceRepository": "intent-hq/intent",
   "sourcePath": "docs/protocol/fixtures/hello/capabilities.json",
-  "sourceCommit": "0974b4a140a71f767d75cae1b6206e86522ddf31",
-  "fileSha256": "29e076a7e892533a54a03e0ba6c408cdfbd0adc476814fcb065ccd92582fc3b2"
+  "sourceCommit": "1284397df709e0cc50a52ece8d0b7b9032fcaad9",
+  "fileSha256": "460fcaf7e4fb510e0346660cd461df74fd6070a6b2f97be84717c6f89ba3319e"
 }

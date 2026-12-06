@@ -40,7 +40,7 @@ pub trait Admission {
 
 /// How many loops [`start_background`] keeps in [`Background`] when both
 /// admissions allow them.
-pub const LOOPS: usize = 13;
+pub const LOOPS: usize = 14;
 
 /// How many of them are the backend's own upkeep (`startup_work`), started
 /// in node mode too.
@@ -91,6 +91,17 @@ pub async fn restore_registries(
             Ok(0) => {}
             Ok(loaded) => tracing::info!(loaded, "hydrated persisted script definitions"),
             Err(e) => tracing::warn!(error = %e, "script registry hydration failed"),
+        }
+    }
+
+    // Load persisted per-agent context usage (intent-hq/intent#10787) so
+    // `contextUsage`, its cache expiry and `compactable` survive a restart.
+    // Best-effort: the next provider report refills an agent's entry.
+    if orchestration.allowed() {
+        match services.hydrate_context_usages().await {
+            Ok(0) => {}
+            Ok(loaded) => tracing::info!(loaded, "hydrated persisted agent context usage"),
+            Err(e) => tracing::warn!(error = %e, "agent context usage hydration failed"),
         }
     }
 
@@ -287,6 +298,12 @@ pub fn start_background(
     // `workspace.autoArchiveIdleAfterDays` (read live; default 0 = off).
     // Aborted on clean shutdown.
     let auto_archive_loop = orchestration.spawn(|| services.spawn_auto_archive_loop());
+    // Idle auto-compaction (PROTOCOL §5.5): every 30 s, compact a large idle
+    // agent shortly before its prompt cache expires when
+    // `agents.autoCompactEnabled` is on (read live). Started after the
+    // context-usage hydration, so agents already in their window are
+    // considered. Aborted on clean shutdown.
+    let auto_compact_loop = orchestration.spawn(|| services.spawn_auto_compact_loop());
     let execution_context_loop = startup_work.spawn(|| services.spawn_execution_context_loop());
     Background {
         attachment_retention,
@@ -304,6 +321,7 @@ pub fn start_background(
             script_output_sweep,
             auto_retire_loop,
             auto_archive_loop,
+            auto_compact_loop,
             execution_context_loop,
         ],
     }

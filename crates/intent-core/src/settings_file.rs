@@ -55,6 +55,9 @@ use crate::config::{
     TOOL_PAYLOAD_RETENTION_DAYS_MAX,
 };
 use crate::config::{
+    CONTEXT_THRESHOLD_TOKENS_MAX, CONTEXT_THRESHOLD_TOKENS_MIN, DEFAULT_CONTEXT_THRESHOLD_TOKENS,
+};
+use crate::config::{
     DEFAULT_SCRIPT_OUTPUT_MAX_BYTES_PER_RUN, DEFAULT_SCRIPT_OUTPUT_RETENTION_HOURS,
     SCRIPT_OUTPUT_MAX_BYTES_PER_RUN_MAX, SCRIPT_OUTPUT_MAX_BYTES_PER_RUN_MIN,
     SCRIPT_OUTPUT_RETENTION_HOURS_MAX,
@@ -1071,6 +1074,20 @@ pub struct AgentsSettings {
     /// `INTENTD_PERMISSION_POLICY` env var overrides this setting. Applies
     /// at each agent's next turn.
     pub permission_policy: AgentPermissionPolicy,
+    /// `agents.resumePromptEnabled` — whether clients ask before a user send
+    /// re-sends a large, cache-expired context (client-consumed;
+    /// intent-hq/intent#10787).
+    pub resume_prompt_enabled: bool,
+    /// `agents.resumePromptThresholdTokens` — the minimum
+    /// `contextUsage.used` for that prompt (client-consumed; range
+    /// [`CONTEXT_THRESHOLD_TOKENS_MIN`]–[`CONTEXT_THRESHOLD_TOKENS_MAX`]).
+    pub resume_prompt_threshold_tokens: u32,
+    /// `agents.autoCompactEnabled` — whether the daemon compacts a large idle
+    /// agent shortly before its prompt cache expires (read live).
+    pub auto_compact_enabled: bool,
+    /// `agents.autoCompactThresholdTokens` — the minimum `contextUsage.used`
+    /// for auto-compaction (read live; same range as the prompt threshold).
+    pub auto_compact_threshold_tokens: u32,
 }
 
 /// `agents.permissionPolicy` values (PROTOCOL §8).
@@ -1112,6 +1129,10 @@ impl Default for AgentsSettings {
             tool_payload_retention_days: DEFAULT_TOOL_PAYLOAD_RETENTION_DAYS,
             resume_interrupted_on_start: ResumeInterruptedOnStart::Auto,
             permission_policy: AgentPermissionPolicy::Allow,
+            resume_prompt_enabled: true,
+            resume_prompt_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
+            auto_compact_enabled: false,
+            auto_compact_threshold_tokens: DEFAULT_CONTEXT_THRESHOLD_TOKENS,
         }
     }
 }
@@ -1914,6 +1935,25 @@ impl SettingsFile {
                 ),
             ));
         }
+        for (path, tokens) in [
+            (
+                "agents.resumePromptThresholdTokens",
+                self.agents.resume_prompt_threshold_tokens,
+            ),
+            (
+                "agents.autoCompactThresholdTokens",
+                self.agents.auto_compact_threshold_tokens,
+            ),
+        ] {
+            if !(CONTEXT_THRESHOLD_TOKENS_MIN..=CONTEXT_THRESHOLD_TOKENS_MAX).contains(&tokens) {
+                return Err(bad(
+                    path,
+                    &format!(
+                        "must be between {CONTEXT_THRESHOLD_TOKENS_MIN} and {CONTEXT_THRESHOLD_TOKENS_MAX}, got {tokens}"
+                    ),
+                ));
+            }
+        }
         let cache_hours = self.workspace.repo_cache_refresh_hours;
         if cache_hours > REPO_CACHE_REFRESH_HOURS_MAX {
             return Err(bad(
@@ -2522,6 +2562,17 @@ toolPayloadRetentionDays = 0
 # headless hosts (no display detected), "on" always resumes, "off" never
 # resumes. --resume-all forces the sweep regardless of this setting.
 resumeInterruptedOnStart = "auto"
+# Resume prompt -- whether the app asks before a send re-sends a large
+# conversation whose prompt cache has expired, and the minimum context size in
+# tokens for that prompt (10000-10000000).
+resumePromptEnabled = true
+resumePromptThresholdTokens = 200000
+# Auto-compaction -- when on, the daemon compacts a large idle agent shortly
+# before its prompt cache expires (only providers with a cache of at least 30
+# minutes); the threshold is the minimum context size in tokens
+# (10000-10000000). Read live, no restart required.
+autoCompactEnabled = false
+autoCompactThresholdTokens = 200000
 
 [events]
 # Stream retention hours -- hours ephemeral events are retained before the
@@ -4130,6 +4181,45 @@ mod tests {
                 msg.contains("agents.toolPayloadRetentionDays"),
                 "error names the offending key: {msg}"
             );
+        }
+    }
+
+    /// The resume-cost keys (intent-hq/intent#10787): defaults, the template,
+    /// a TOML round trip, and the shared 10k–10M threshold range.
+    #[test]
+    fn resume_cost_settings_defaults_template_and_ranges() {
+        let d = SettingsFile::default().agents;
+        assert!(d.resume_prompt_enabled);
+        assert!(!d.auto_compact_enabled);
+        assert_eq!(d.resume_prompt_threshold_tokens, 200_000);
+        assert_eq!(d.auto_compact_threshold_tokens, 200_000);
+        let templated = SettingsFile::parse_str(DEFAULT_CONFIG_TEMPLATE).expect("template parses");
+        assert_eq!(templated.agents, d);
+
+        let parsed = SettingsFile::parse_str(
+            "[agents]\nresumePromptEnabled = false\nresumePromptThresholdTokens = 50000\n\
+             autoCompactEnabled = true\nautoCompactThresholdTokens = 10000\n",
+        )
+        .expect("legal values parse");
+        assert!(!parsed.agents.resume_prompt_enabled);
+        assert_eq!(parsed.agents.resume_prompt_threshold_tokens, 50_000);
+        assert!(parsed.agents.auto_compact_enabled);
+        assert_eq!(parsed.agents.auto_compact_threshold_tokens, 10_000);
+
+        for key in ["resumePromptThresholdTokens", "autoCompactThresholdTokens"] {
+            for bound in [CONTEXT_THRESHOLD_TOKENS_MIN, CONTEXT_THRESHOLD_TOKENS_MAX] {
+                SettingsFile::parse_str(&format!("[agents]\n{key} = {bound}\n"))
+                    .expect("both bounds are legal");
+            }
+            for bad in ["9999", "10000001", "0"] {
+                let err = SettingsFile::parse_str(&format!("[agents]\n{key} = {bad}\n"))
+                    .expect_err("out-of-range value must be rejected");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(&format!("agents.{key}")) && msg.contains(bad),
+                    "error names the key and value: {msg}"
+                );
+            }
         }
     }
 

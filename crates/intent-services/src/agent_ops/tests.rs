@@ -818,7 +818,7 @@ async fn retire_and_restore_reject_cross_workspace_targets() {
 
 /// Link `child` under `parent` and pin its persisted status — the fixture
 /// for the retire guard/cascade tests below.
-async fn link_child(
+pub(super) async fn link_child(
     svc: &Services,
     ws: &WorkspaceId,
     child: &AgentId,
@@ -10926,7 +10926,7 @@ async fn worst_case_agent_list_row(
     seed_active_hook(svc, ws, &id, "Wait for shipped alpha").await;
     seed_active_pr_monitor(svc, ws, &id, 1993).await;
     seed_active_pr_monitor(svc, ws, &id, 5383).await;
-    svc.record_context_usage(&id, 123_456, 200_000);
+    svc.record_context_usage(&id, 123_456, 200_000).await;
     svc.register_completion_watch(ws, ws, id.clone(), "Worst-case row".into(), child, None)
         .expect("outgoing watch");
     svc.agent_schedule_delete_op(id.clone(), Some(ws.clone()), 60_000)
@@ -22388,7 +22388,7 @@ async fn get_subscriptions_preserves_chief_identity_and_runtime_overlays() {
     .unwrap();
     seed_active_hook(&svc, &ws, &child, "Build watcher").await;
     seed_active_pr_monitor(&svc, &ws, &child, 42).await;
-    svc.record_context_usage(&child, 123, 1000);
+    svc.record_context_usage(&child, 123, 1000).await;
     let _admission = manager.try_begin_turn(&child, &ws).await.unwrap();
     svc.set_live_turn(
         &child,
@@ -25639,7 +25639,7 @@ async fn seed_active_hook(
 /// the idle-visibility lookups read persisted monitor rows, so no poll loop
 /// is needed. Mirrors [`seed_active_hook`] for the pr-monitor-waiting
 /// classification.
-async fn seed_active_pr_monitor(
+pub(super) async fn seed_active_pr_monitor(
     svc: &Services,
     ws: &WorkspaceId,
     agent: &AgentId,

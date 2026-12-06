@@ -138,6 +138,12 @@ pub(crate) fn server_json(
     // Agent steer (§5.5 "Steering a running turn"): `steerable`,
     // `priority: "steer"` and `agent.sendQueuedMessageNow { mode: "steer" }`.
     capabilities["agentSteer"] = json!(1);
+    // Resume cost (§5.5): persisted `contextUsage` with its cache expiry,
+    // `compactable` and `agent.compact`.
+    capabilities["agentCompact"] = json!(1);
+    // `agent.handOff` and read-only retired transcript reads on the agent
+    // surface (§5.5).
+    capabilities["agentHandOff"] = json!(1);
     // `script.output` `cursor: true` and positioned `script:output` (§5.8).
     capabilities["scriptOutputCursor"] = json!(1);
     // Per-agent CoW sandboxes are retired (protocol 16).

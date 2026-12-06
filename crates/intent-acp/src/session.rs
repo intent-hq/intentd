@@ -753,6 +753,26 @@ pub fn map_notification(note: &IncomingNotification) -> Option<MappedUpdate> {
     map_session_update(&parsed.update)
 }
 
+/// For an ACP `available_commands_update` notification, whether the adapter
+/// advertised a `compact` command (intent-hq/intent#10787); `None` for any
+/// other notification. Read on every path that consumes notifications, since
+/// adapters send the list after `session/new` / `session/load` and when it
+/// changes.
+#[must_use]
+pub fn advertised_compact_command(note: &IncomingNotification) -> Option<bool> {
+    if note.method != "session/update"
+        || note.params["update"]["sessionUpdate"] != "available_commands_update"
+    {
+        return None;
+    }
+    let commands = note.params["update"]["availableCommands"].as_array()?;
+    Some(
+        commands
+            .iter()
+            .any(|c| c["name"].as_str().map(|n| n.trim_start_matches('/')) == Some("compact")),
+    )
+}
+
 /// Map with exact historical callback names from this original connection.
 /// Only tool attribution changes; titles, authority markers and results remain intact.
 #[must_use]

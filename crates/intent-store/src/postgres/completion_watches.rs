@@ -346,6 +346,42 @@ impl PgStore {
         .await
     }
 
+    pub async fn transfer_completion_watches(
+        &self,
+        from: &AgentId,
+        to: &AgentId,
+        to_name: &str,
+    ) -> Result<u64> {
+        let fail =
+            |e: sqlx::Error| Error::Internal(format!("transfer completion watches failed: {e}"));
+        let mut tx = self.begin_write().await?;
+        let parents = sqlx::query(
+            "UPDATE completion_watch SET parent_agent_id = $2, parent_agent_name = $3 \
+             WHERE tenant_id = $1 AND parent_agent_id = $4",
+        )
+        .bind(self.tenant())
+        .bind(&to.0)
+        .bind(to_name)
+        .bind(&from.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        let children = sqlx::query(
+            "UPDATE completion_watch SET child_agent_id = $2 \
+             WHERE tenant_id = $1 AND child_agent_id = $3",
+        )
+        .bind(self.tenant())
+        .bind(&to.0)
+        .bind(&from.0)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        tx.commit().await.map_err(db)?;
+        Ok(parents + children)
+    }
+
     pub async fn update_completion_watch_parent(
         &self,
         id: &str,
@@ -378,6 +414,7 @@ impl PgStore {
              delivered, event_summaries, raw_events, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
              ON CONFLICT (tenant_id, group_id) DO UPDATE SET \
+             parent_agent_id = excluded.parent_agent_id, \
              expected_agent_ids = excluded.expected_agent_ids, \
              completed_agent_ids = excluded.completed_agent_ids, \
              deleted_agent_ids = excluded.deleted_agent_ids, \

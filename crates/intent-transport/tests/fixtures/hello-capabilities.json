@@ -9,6 +9,8 @@
       "startupStatus": true,
       "remoteMachines": true,
       "capabilities": {
+        "agentCompact": 1,
+        "agentHandOff": 1,
         "agentIsolation": 2,
         "agentPlugins": 1,
         "agentRetire": 1,
@@ -50,6 +52,7 @@
         "noteTruncatedRead": 1,
         "personalPairing": 1,
         "prWorkspaceLookup": 1,
+        "providerAuthFlow": 1,
         "remoteAgentSkills": 1,
         "remoteInitialAgent": 1,
         "remoteLinkTraffic": 1,
@@ -86,6 +89,8 @@
       "startupStatus": true,
       "remoteMachines": true,
       "capabilities": {
+        "agentCompact": 1,
+        "agentHandOff": 1,
         "agentIsolation": 2,
         "agentPlugins": 1,
         "agentRetire": 1,
@@ -163,6 +168,8 @@
       "startupStatus": true,
       "remoteMachines": false,
       "capabilities": {
+        "agentCompact": 1,
+        "agentHandOff": 1,
         "agentIsolation": 2,
         "agentPlugins": 1,
         "agentRetire": 1,

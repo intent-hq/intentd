@@ -3228,6 +3228,46 @@ mod session_tests {
             }))
         );
     }
+
+    /// `available_commands_update` reports whether `compact` is advertised
+    /// (intent-hq/intent#10787): claude-code, codex, pi and antigravity list
+    /// it; cursor and opencode do not. Other notifications are `None`.
+    #[test]
+    fn advertised_compact_command_reads_the_command_list() {
+        let commands = |names: &[&str]| IncomingNotification {
+            method: "session/update".to_string(),
+            params: json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": names
+                        .iter()
+                        .map(|n| json!({ "name": n, "description": "", "input": null }))
+                        .collect::<Vec<_>>(),
+                },
+            }),
+        };
+        assert_eq!(
+            session::advertised_compact_command(&commands(&["goal", "compact", "review"])),
+            Some(true)
+        );
+        assert_eq!(
+            session::advertised_compact_command(&commands(&["init", "review"])),
+            Some(false)
+        );
+        assert_eq!(
+            session::advertised_compact_command(&commands(&[])),
+            Some(false)
+        );
+        let usage = IncomingNotification {
+            method: "session/update".to_string(),
+            params: json!({
+                "sessionId": "s",
+                "update": { "sessionUpdate": "usage_update", "used": 1, "size": 2 },
+            }),
+        };
+        assert_eq!(session::advertised_compact_command(&usage), None);
+    }
 }
 
 /// Agent→BE MCP server, config conversions, env baseline/redaction, and the
@@ -11721,6 +11761,7 @@ mod wsapi4_bindings_tests {
             steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -15511,6 +15552,7 @@ mod workspace_apply_proposal_tests {
             steerable: false,
             last_stream_activity_at: None,
             context_usage: None,
+            compactable: false,
             stats: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),

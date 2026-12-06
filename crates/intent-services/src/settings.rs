@@ -2712,6 +2712,41 @@ pub(crate) fn definitions() -> Vec<SettingDefinition> {
             &["interactive", "allow", "auto", "deny"],
             "allow",
         ),
+        boolean(
+            "agents.resumePromptEnabled",
+            "Ask before resuming a large conversation",
+            "Ask before a message re-sends a large conversation whose prompt cache has expired, \
+             and offer to compact it or hand it off first (read by the app)",
+            "agents",
+            true,
+        ),
+        number(
+            "agents.resumePromptThresholdTokens",
+            "Resume prompt threshold (tokens)",
+            "Minimum context size in tokens for the resume prompt (10000-10000000; read by the app)",
+            "agents",
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MIN)),
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MAX)),
+            f64::from(intent_core::config::DEFAULT_CONTEXT_THRESHOLD_TOKENS),
+        ),
+        boolean(
+            "agents.autoCompactEnabled",
+            "Auto-compact idle agents",
+            "Compact a large idle agent's conversation shortly before its prompt cache expires, \
+             so the next message does not re-send the whole context; only for providers whose \
+             cache lasts at least 30 minutes (applies live, no restart required)",
+            "agents",
+            false,
+        ),
+        number(
+            "agents.autoCompactThresholdTokens",
+            "Auto-compaction threshold (tokens)",
+            "Minimum context size in tokens for auto-compaction (10000-10000000; applies live, no restart required)",
+            "agents",
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MIN)),
+            Some(f64::from(intent_core::config::CONTEXT_THRESHOLD_TOKENS_MAX)),
+            f64::from(intent_core::config::DEFAULT_CONTEXT_THRESHOLD_TOKENS),
+        ),
         number(
             "events.streamRetentionHours",
             "Event stream retention hours",
@@ -3173,6 +3208,17 @@ pub fn migrate_auto_retire_setting(registry: &SettingsRegistry) {
              the already-set workspace.purgeArchivedAfterDays wins"
         );
     }
+}
+
+/// The effective auto-compaction settings (`agents.autoCompactEnabled`,
+/// `agents.autoCompactThresholdTokens`): `Some(threshold)` when on, `None`
+/// when off. Read live at each scheduler tick.
+#[must_use]
+pub fn auto_compact_threshold(settings: &SettingsFile) -> Option<u64> {
+    settings
+        .agents
+        .auto_compact_enabled
+        .then(|| u64::from(settings.agents.auto_compact_threshold_tokens))
 }
 
 /// The effective `agents.toolPayloadRetentionDays` setting: `Some(days)` when
@@ -4991,6 +5037,10 @@ mod tests {
             "agents.historyReplayToolContentChars",
             "agents.toolPayloadRetentionDays",
             "agents.resumeInterruptedOnStart",
+            "agents.resumePromptEnabled",
+            "agents.resumePromptThresholdTokens",
+            "agents.autoCompactEnabled",
+            "agents.autoCompactThresholdTokens",
             "events.streamRetentionHours",
             "scripts.outputRetentionHours",
             "scripts.outputMaxBytesPerRun",
@@ -7715,6 +7765,78 @@ mod tests {
                 tmp.display()
             )));
         }
+    }
+
+    /// The resume-cost keys (intent-hq/intent#10787) are TOML-backed under
+    /// `[agents]` with the documented defaults; updates land in config.toml
+    /// and on the live snapshot the auto-compaction scheduler reads, and an
+    /// out-of-range threshold rejects with `-32602`.
+    #[tokio::test]
+    async fn resume_cost_settings_round_trip_via_registry() {
+        let dir = crate::test_support::test_tempdir("settings-resume-cost-");
+        let store = Store::open(&dir.path().join("intentd.db"))
+            .await
+            .expect("open store");
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "").expect("write empty config");
+        let registry = SettingsRegistry::load(&config_path).expect("load registry");
+        let secrets: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::default());
+        let secrets = AsyncSecretStore::new(secrets);
+        let svc = SettingsService::new(&store, &secrets, Some(&registry));
+
+        for (path, value) in [
+            ("agents.resumePromptEnabled", json!(true)),
+            ("agents.resumePromptThresholdTokens", json!(200_000.0)),
+            ("agents.autoCompactEnabled", json!(false)),
+            ("agents.autoCompactThresholdTokens", json!(200_000.0)),
+        ] {
+            let def = find_definition(path).expect("catalog entry");
+            assert_eq!(def.category, "agents", "{path}");
+            assert!(KNOWN_PATHS.contains(&path), "{path}");
+            let got = svc.get(path).await.expect("get");
+            assert_eq!(got["value"], value, "{path}");
+            assert_eq!(got["origin"], json!("default"), "{path}");
+        }
+        assert_eq!(auto_compact_threshold(&registry.snapshot().effective), None);
+
+        svc.update(&json!([
+            { "path": "agents.autoCompactEnabled", "value": true },
+            { "path": "agents.autoCompactThresholdTokens", "value": 50_000 },
+        ]))
+        .await
+        .expect("update");
+        assert_eq!(
+            auto_compact_threshold(&registry.snapshot().effective),
+            Some(50_000)
+        );
+        let text = std::fs::read_to_string(&config_path).expect("read config");
+        assert!(text.contains("autoCompactEnabled = true"), "{text}");
+        assert_eq!(
+            store
+                .get_setting("agents.autoCompactEnabled")
+                .await
+                .expect("read settings table"),
+            None,
+            "TOML-backed keys never write a SQLite settings row"
+        );
+
+        for (path, value) in [
+            ("agents.autoCompactThresholdTokens", 9_999),
+            ("agents.resumePromptThresholdTokens", 10_000_001),
+        ] {
+            let err = svc
+                .update(&json!([{ "path": path, "value": value }]))
+                .await
+                .expect_err("out-of-range value must reject");
+            assert!(
+                matches!(err, Error::InvalidParams(ref msg) if msg.contains(path)),
+                "expected InvalidParams naming {path}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            auto_compact_threshold(&registry.snapshot().effective),
+            Some(50_000)
+        );
     }
 
     /// `workspace.purgeArchivedAfterDays` (PROTOCOL §5.12) is a TOML-backed

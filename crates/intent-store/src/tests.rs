@@ -28,6 +28,7 @@ mod workspace_label;
 mod workspace_plain_folder;
 mod workspace_retired;
 
+mod context_usage;
 mod derived_index;
 mod message_search_id;
 mod metadata_key_json;
@@ -38,6 +39,7 @@ mod note_write_lock;
 mod pull_request_workspace;
 mod sandbox_removal;
 mod session_prompt_table;
+mod system_notice;
 mod workspace_pr_settled;
 mod write_acquire_retry;
 

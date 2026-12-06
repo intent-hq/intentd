@@ -13,6 +13,7 @@ accept-changes.release
 agent.appendMessage
 agent.cancelDelete
 agent.cancelSubscriptions
+agent.compact
 agent.completeOnce
 agent.create
 agent.delegate
@@ -31,6 +32,7 @@ agent.getQueue
 agent.getSession
 agent.getSessionStats
 agent.getSubscriptions
+agent.handOff
 agent.importSession
 agent.importableSessions.list
 agent.list
