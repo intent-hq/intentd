@@ -876,6 +876,8 @@ struct InstalledSelection {
     key: String,
     command:
         Result<crate::acp_adapter::AcpAdapterCommand, crate::provider_models::CatalogUnavailable>,
+    /// Claude only: set when the launch cannot refresh its account models.
+    account_models: Option<crate::claude_account_models::AccountModelsCheck>,
 }
 
 /// Whether a prior installed selection still describes the requested launch:
@@ -967,11 +969,21 @@ impl ModelCatalogCache {
                     .unwrap_or_else(|| {
                         unavailable_key(provider, command.as_ref().err().and_then(|e| e.kind))
                     });
+                let account_models = command
+                    .as_ref()
+                    .ok()
+                    .filter(|_| base == "claude-code")
+                    .and_then(|c| {
+                        crate::claude_account_models::AccountModelsCheck::from_env(|k| {
+                            c.installed_env_var(k)
+                        })
+                    });
                 let selection = InstalledSelection {
                     observed: tokio::time::Instant::now(),
                     profile_key: profile_key.clone(),
                     key,
                     command,
+                    account_models,
                 };
                 self.installed
                     .lock()
@@ -981,6 +993,7 @@ impl ModelCatalogCache {
             }
         };
         let key = selection.key.clone();
+        let account_models = selection.account_models.clone();
         let cache = self.clone();
         let provider_owned = provider.to_owned();
         let fetch_key = key.clone();
@@ -1024,6 +1037,13 @@ impl ModelCatalogCache {
                 warning: Some(crate::provider_models::INSTALLED_SOURCE_CHANGED.to_owned()),
                 warning_kind: None,
             };
+        }
+        let mut result = result;
+        // Checked on every read: a cache hit would otherwise drop it.
+        if let Some(check) = account_models.filter(|_| {
+            result.warning.is_none() && result.models.as_ref().is_some_and(|m| !m.is_empty())
+        }) {
+            result.warning = check.warning(Self::now_ms()).await;
         }
         result
     }
@@ -1261,6 +1281,7 @@ impl ModelCatalogCache {
                     profile_key: None,
                     key: unavailable_key(provider, err.kind),
                     command: Err(err),
+                    account_models: None,
                 },
             );
     }

@@ -390,6 +390,17 @@ impl AcpAdapterCommand {
             .and_then(|p| p.context.key(&p.identity))
     }
 
+    /// A variable of the prepared installed-CLI launch environment (the
+    /// complete environment: the launch clears the inherited one).
+    pub(crate) fn installed_env_var(&self, key: &str) -> Option<OsString> {
+        let prepared = self.installed.as_ref()?;
+        prepared
+            .env
+            .iter()
+            .find(|(k, _)| k.as_os_str() == key)
+            .and_then(|(_, v)| v.clone())
+    }
+
     pub(crate) async fn installed_still_current(&self) -> bool {
         let Some(p) = self.installed.clone() else {
             return true;

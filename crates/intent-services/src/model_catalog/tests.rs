@@ -1199,7 +1199,64 @@ fn installed_selection(key: &str) -> super::InstalledSelection {
         profile_key: None,
         key: key.into(),
         command: Err("must not start a CLI on a cached read".into()),
+        account_models: None,
     }
+}
+
+#[tokio::test]
+async fn claude_cached_catalog_warns_when_account_models_cannot_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let answered = ModelCatalogCache::now_ms() - 30 * 24 * 60 * 60 * 1000;
+    std::fs::write(
+        home.path().join(".claude.json"),
+        format!(
+            r#"{{"additionalModelOptionsAnsweredAt":{answered},
+                "additionalModelOptionsCache":[{{"value":"claude-fable-5-1[1m]"}}]}}"#
+        ),
+    )
+    .unwrap();
+    let check = crate::claude_account_models::AccountModelsCheck::from_env(|key| match key {
+        "CLAUDE_CODE_OAUTH_TOKEN" => Some("tok".into()),
+        "HOME" => Some(home.path().into()),
+        _ => None,
+    });
+    assert!(check.is_some());
+    let cache = Arc::new(ModelCatalogCache::new(None));
+    let key = "installed-test:claude";
+    let insert = |account_models| {
+        cache.installed.lock().unwrap().insert(
+            "claude-code".into(),
+            super::InstalledSelection {
+                account_models,
+                ..installed_selection(key)
+            },
+        );
+    };
+    insert(check);
+    cache.test_store(
+        "claude-code",
+        key,
+        vec![json!({"id":"claude-fable-5-1[1m]"})],
+        ModelCatalogCache::now_ms(),
+    );
+    for _ in 0..2 {
+        let resolved = cache.resolve_installed("claude-code", false).await;
+        assert_eq!(resolved.models.unwrap()[0]["id"], "claude-fable-5-1[1m]");
+        assert!(!resolved.stale);
+        assert_eq!(resolved.warning_kind, None);
+        assert_eq!(
+            resolved.warning,
+            Some(crate::claude_account_models::warning_text(30)),
+            "every cached read carries the warning"
+        );
+    }
+
+    insert(None);
+    let resolved = cache.resolve_installed("claude-code", false).await;
+    assert_eq!(
+        resolved.warning, None,
+        "a full sign-in refreshes on its own"
+    );
 }
 
 #[tokio::test]

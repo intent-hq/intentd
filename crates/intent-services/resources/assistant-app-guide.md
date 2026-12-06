@@ -2281,6 +2281,16 @@ host's login shell, including `CLAUDE_CODE_OAUTH_TOKEN`. Restart that host's
 daemon after changing shell exports so it reloads them; an existing daemon
 environment value takes precedence. Never paste tokens into chat.
 
+<!-- Sources: packages/intentd/crates/intent-services/src/{claude_account_models.rs,model_catalog.rs}. -->
+
+Claude Code lists account models such as Fable from a list it saves after a full
+sign-in; a `CLAUDE_CODE_OAUTH_TOKEN` token cannot refresh that list, so a newer
+model (for example a new Fable version) can be missing. When Claude Code uses
+only that token and the saved list is two weeks old or more, the Claude Code
+model picker shows a warning. To refresh it, run `claude` on that host without
+the token (`env -u CLAUDE_CODE_OAUTH_TOKEN claude`), run `/login`, send one
+message, then refresh the picker. Older versions may show no warning.
+
 <!-- Sources: packages/intentd/crates/intent-services/src/{pi_cli.rs,agent_manager.rs,pi_mcp_wrapper.cmd}; packages/intentd/crates/intent-providers/src/config.rs. -->
 
 Pi requires the installed Pi CLI version shown in **Providers**. Intent supplies
