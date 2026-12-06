@@ -32176,7 +32176,16 @@ impl WorkspaceApi for Services {
                 let explicit_files = files.as_deref().is_some_and(|f| !f.is_empty());
                 let (to_commit, needs_stage, attribution_filtered) = match files {
                     Some(f) if !f.is_empty() => {
-                        git_ops::reject_submodule_internal_files(&worktree, &f)?;
+                        let registered_roots = store
+                            .list_workspace_git_roots(&workspace_id)
+                            .await
+                            .unwrap_or_default();
+                        git_ops::reject_submodule_or_git_root_files(
+                            &worktree,
+                            &f,
+                            &registered_roots,
+                            git_root_id.as_ref(),
+                        )?;
                         (f, true, false)
                     }
                     _ if user_requested => {
