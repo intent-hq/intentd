@@ -14233,10 +14233,10 @@ impl AgentManager {
         workspace_id: &WorkspaceId,
         session: &AgentSession,
     ) -> bool {
-        let Some(checkout) =
-            intent_core::remote_launch::RemotePlacementView::from_metadata(session.metadata.as_ref())
-                .and_then(|view| view.home_checkout)
-        else {
+        let Some(checkout) = intent_core::remote_launch::RemotePlacementView::from_metadata(
+            session.metadata.as_ref(),
+        )
+        .and_then(|view| view.home_checkout) else {
             return false;
         };
         matches!(

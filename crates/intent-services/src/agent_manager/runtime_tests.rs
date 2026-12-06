@@ -1197,7 +1197,10 @@ async fn a_remote_agent_is_told_its_files_do_not_reach_the_app() {
     });
     let (_tmp, mgr) = remote_manager(port, &id, &ws).await;
     let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
-    assert!(prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE), "{prompt}");
+    assert!(
+        prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
+        "{prompt}"
+    );
     assert!(prompt.contains("ws.note.saveAsset"), "{prompt}");
 }
 
@@ -1244,14 +1247,20 @@ async fn an_agent_in_the_workspace_home_gets_no_remote_files_notice() {
         .await
         .unwrap();
     let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
-    assert!(!prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE), "{prompt}");
+    assert!(
+        !prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
+        "{prompt}"
+    );
 
     // A home that has since moved no longer serves this agent's checkout.
     let mut moved = store.get_workspace_home(&ws).await.unwrap().unwrap();
     moved.home_id = intent_core::HomeId::new();
     store.set_workspace_home(&ws, &moved).await.unwrap();
     let prompt = stored_remote_prompt(&mgr, &id, &ws).await;
-    assert!(prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE), "{prompt}");
+    assert!(
+        prompt.contains(crate::agent_manager::REMOTE_FILES_NOTICE),
+        "{prompt}"
+    );
 }
 
 /// A machine that put the instructions in the provider session
