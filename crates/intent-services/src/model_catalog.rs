@@ -994,6 +994,20 @@ impl ModelCatalogCache {
         };
         let key = selection.key.clone();
         let account_models = selection.account_models.clone();
+        if let Some(check) = account_models.as_ref().filter(|_| force) {
+            match check.clear_stale(Self::now_ms()).await {
+                Ok(true) => tracing::info!(
+                    provider,
+                    "cleared Claude Code's stale saved account models before the refresh"
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    provider,
+                    error = %e,
+                    "could not clear Claude Code's stale saved account models"
+                ),
+            }
+        }
         let cache = self.clone();
         let provider_owned = provider.to_owned();
         let fetch_key = key.clone();

@@ -114,7 +114,7 @@ fn warning_fits_the_picker_row_and_names_the_fix() {
     assert!(text.chars().count() <= 160, "{} chars: {text}", text.len());
     assert!(text.contains("1000 days"));
     assert!(text.contains("CLAUDE_CODE_OAUTH_TOKEN"));
-    assert!(text.contains("/login"));
+    assert!(text.contains("Refresh the model list"));
 }
 
 #[tokio::test]
@@ -138,4 +138,101 @@ async fn warning_reads_the_launch_config_file() {
     )
     .unwrap();
     assert_eq!(check.warning(NOW).await, None, "refreshed by a sign-in");
+}
+
+fn check_in(dir: &std::path::Path) -> AccountModelsCheck {
+    AccountModelsCheck {
+        config_file: dir.join(".claude.json"),
+    }
+}
+
+fn saved(dir: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(".claude.json")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn refresh_clears_a_stale_saved_answer_and_keeps_everything_else() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".claude.json"),
+        format!(
+            r#"{{"numStartups":9,"oauthAccount":{{"accountUuid":"a"}},
+                "additionalModelOptionsCache":{FABLE},
+                "additionalModelOptionsAnsweredAt":{},"projects":{{}}}}"#,
+            NOW - 25 * DAY
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.path().join(".claude.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+
+    assert!(check_in(dir.path()).clear_stale(NOW).await.unwrap());
+
+    let after = saved(dir.path());
+    let keys: Vec<_> = after.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        keys,
+        ["numStartups", "oauthAccount", "projects"],
+        "order kept"
+    );
+    assert_eq!(after["oauthAccount"]["accountUuid"], "a");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join(".claude.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the private mode survives");
+    }
+    assert_eq!(check_in(dir.path()).warning(NOW).await, None);
+}
+
+#[tokio::test]
+async fn refresh_keeps_a_recent_or_unreadable_saved_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = check_in(dir.path());
+    assert!(!check.clear_stale(NOW).await.unwrap(), "missing file");
+
+    let recent = config(Some(NOW - DAY), FABLE);
+    std::fs::write(dir.path().join(".claude.json"), &recent).unwrap();
+    assert!(!check.clear_stale(NOW).await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".claude.json")).unwrap(),
+        recent,
+        "a recent answer from a full sign-in is left alone"
+    );
+
+    std::fs::write(dir.path().join(".claude.json"), "{ torn").unwrap();
+    assert!(!check.clear_stale(NOW).await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".claude.json")).unwrap(),
+        "{ torn"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refresh_writes_through_a_symlinked_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.json");
+    std::fs::write(&real, config(Some(NOW - 25 * DAY), FABLE)).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join(".claude.json")).unwrap();
+
+    assert!(check_in(dir.path()).clear_stale(NOW).await.unwrap());
+
+    assert!(std::fs::symlink_metadata(dir.path().join(".claude.json"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+    assert!(after.get("additionalModelOptionsCache").is_none());
 }

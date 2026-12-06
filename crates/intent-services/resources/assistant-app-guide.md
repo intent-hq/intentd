@@ -2283,13 +2283,17 @@ environment value takes precedence. Never paste tokens into chat.
 
 <!-- Sources: packages/intentd/crates/intent-services/src/{claude_account_models.rs,model_catalog.rs}. -->
 
-Claude Code lists account models such as Fable from a list it saves after a full
-sign-in; a `CLAUDE_CODE_OAUTH_TOKEN` token cannot refresh that list, so a newer
-model (for example a new Fable version) can be missing. When Claude Code uses
-only that token and the saved list is two weeks old or more, the Claude Code
-model picker shows a warning. To refresh it, run `claude` on that host without
-the token (`env -u CLAUDE_CODE_OAUTH_TOKEN claude`), run `/login`, send one
-message, then refresh the picker. Older versions may show no warning.
+Claude Code can save a list of account models such as Fable after a full
+sign-in, and that saved list replaces its built-in entries. A
+`CLAUDE_CODE_OAUTH_TOKEN` token cannot update it, so an old saved list can hide a
+newer model (for example a new Fable version). When Claude Code uses only that
+token and the saved list is two weeks old or more, the Claude Code model picker
+shows a warning. Refreshing the model list then removes the saved list from
+Claude Code's `.claude.json`, so the picker shows Claude Code's built-in models.
+A saved list from a full sign-in in the last two weeks is kept. Older versions
+may show no warning and keep the old list; there, run `claude` on that host
+without the token (`env -u CLAUDE_CODE_OAUTH_TOKEN claude`), run `/login`, send
+one message, then refresh the picker.
 
 <!-- Sources: packages/intentd/crates/intent-services/src/{pi_cli.rs,agent_manager.rs,pi_mcp_wrapper.cmd}; packages/intentd/crates/intent-providers/src/config.rs. -->
 
