@@ -2261,7 +2261,7 @@ impl ScriptManager {
             let Some(tail) = store.tail(&ws, &id, &run, line_count)? else {
                 return Ok(Value::String("No output yet.".to_string()));
             };
-            if tail.text.trim().is_empty() {
+            if !tail.has_output {
                 return Ok(Value::String("No output yet.".to_string()));
             }
             Ok(Value::String(format_output_tail(
@@ -3583,16 +3583,16 @@ impl ScriptManager {
                 m.state.error = Some(reason.message().to_owned());
             }
             if code == EXIT_CODE_UNOBSERVABLE {
-                // A home run (nodeProtocol 19) lost with its machine says
-                // why; one the user stopped ends on the machine, which
-                // reports no status for a released run, so it has no error.
+                // A run stopped by the user (`script.stop`, restart, remove,
+                // archive) tears down its PTY directly so no exit status is
+                // observed; do not stamp an unobservable-exit error on it.
                 let remote = m
                     .pty_id
                     .filter(|id| self.home_ptys.lock().unwrap().contains(id));
                 let lost = remote.and_then(|id| self.pty.remote_lost_reason(id));
                 m.state.error = match lost {
                     Some(lost) => Some(lost),
-                    None if remote.is_some() && m.stopped_by_user => None,
+                    None if m.stopped_by_user => None,
                     None => Some(EXIT_UNOBSERVABLE_ERROR.to_string()),
                 };
             }

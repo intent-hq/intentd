@@ -1341,6 +1341,9 @@ pub struct RepoScript {
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_start: Option<bool>,
+    /// Unknown/extra keys preserved on round-trip to avoid dropping fields other tools add.
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Per-repository configuration stored in `.intent/config.json` in a repo root.
@@ -9138,6 +9141,7 @@ mod tests {
                 Some(m)
             },
             auto_start: Some(true),
+            extra: BTreeMap::new(),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["name"], "dev");
@@ -9159,6 +9163,7 @@ mod tests {
             cwd: None,
             env: None,
             auto_start: None,
+            extra: BTreeMap::new(),
         };
         let v = serde_json::to_value(&bare).unwrap();
         assert_eq!(v.get("category"), None);
@@ -9190,6 +9195,7 @@ mod tests {
                 cwd: None,
                 env: None,
                 auto_start: None,
+                extra: BTreeMap::new(),
             }]),
             extra: {
                 let mut m = BTreeMap::new();

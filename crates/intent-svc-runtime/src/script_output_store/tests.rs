@@ -223,8 +223,12 @@ fn tail_matches_legacy_last_n_lines_model() {
     });
     w.append(body.as_bytes());
     let tail = store.tail("ws", "s", "r", 3).unwrap().unwrap();
-    assert_eq!(tail.text, "row 998\nrow 999\n");
+    assert_eq!(tail.text, "row 997\nrow 998\nrow 999\n");
     assert_eq!(tail.total_lines, body.split('\n').count());
+    assert!(tail.has_output);
+    let one = store.tail("ws", "s", "r", 1).unwrap().unwrap();
+    assert_eq!(one.text, "row 999\n");
+    assert!(one.has_output);
     let all = store.tail("ws", "s", "r", 5000).unwrap().unwrap();
     assert_eq!(all.text, body);
 }
@@ -250,7 +254,8 @@ fn tail_of_missing_and_empty_logs() {
         tail,
         TailText {
             text: String::new(),
-            total_lines: 1
+            total_lines: 1,
+            has_output: false,
         }
     );
 }
