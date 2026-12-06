@@ -241,6 +241,7 @@ async fn the_catalog_says_every_default_runs_on_a_machine() {
     assert_eq!(
         catalog["defaultRemoteLaunch"],
         json!({
+            "antigravity": "machine-sign-in",
             "auggie": "machine-sign-in",
             "claude-code": "machine-sign-in",
             "codex": "machine-sign-in",

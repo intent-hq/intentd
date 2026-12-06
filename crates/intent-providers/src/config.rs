@@ -982,9 +982,25 @@ pub static ACP_PROVIDERS: &[ProviderConfig] = &[
         // No spawn-time tool removal: `agy acp` has no disable-tool flag.
         // Role restrictions are prompt-only; MCP-side filtering still covers
         // workspace tools.
+        // `agy acp` ignores a bare `GEMINI_API_KEY` unless `settings.json`
+        // sets `modelProvider: "gemini"`, and takes `--gemini-dir` on argv
+        // (no env var). An API key configuration runs in its own launch-only
+        // `--gemini-dir` seeded with that setting.
+        profile: Some(ProfileSpec {
+            credential_keys: &[crate::antigravity::API_KEY_ENV],
+            account_dir_keys: &[],
+            api_key_home: Some(ApiKeyHome {
+                key: crate::antigravity::API_KEY_ENV,
+                home_key: crate::antigravity::GEMINI_DIR_LAUNCH_ENV,
+                dir_name: "antigravity-api-key",
+                launch_env: &[],
+            }),
+            credential_launch_env: &[],
+            reserved_keys: &[],
+        }),
         home_dirs: &[crate::antigravity::DEFAULT_GEMINI_DIR],
         ..ProviderConfig::empty(
-            "antigravity",
+            crate::antigravity::PROVIDER_ID,
             "Google Antigravity",
             crate::antigravity::COMMAND,
         )

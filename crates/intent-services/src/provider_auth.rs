@@ -763,9 +763,9 @@ async fn probe_provider(
             crate::provider_models::probe_droid_auth(program.into(), profile.clone()).await,
         ),
         "pi" => AuthVerdict::plain(crate::provider_models::probe_pi_auth().await),
-        "antigravity" => {
-            AuthVerdict::plain(crate::provider_models::probe_antigravity_auth(program.into()).await)
-        }
+        "antigravity" => AuthVerdict::plain(
+            crate::provider_models::probe_antigravity_auth_for(program.into(), overlay).await,
+        ),
         // DSH has no ACP sign-in; its `deepseek-official` route needs a
         // DeepSeek API key (a key profile's overlay carries it). Presence
         // check only — no DSH process starts.

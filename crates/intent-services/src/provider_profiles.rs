@@ -613,11 +613,15 @@ pub(crate) fn expand_account_dir(key: &str, value: &str, home: Option<&Path>) ->
 }
 
 /// The daemon user's home directory, as the installed-CLI context resolves
-/// it for the Default configuration (`HOME`, else `USERPROFILE`).
-fn daemon_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
+/// it for the Default configuration (`HOME`, else `USERPROFILE`, ignoring empty values).
+pub(crate) fn daemon_home() -> Option<PathBuf> {
+    daemon_home_from(|key| std::env::var_os(key))
+}
+
+fn daemon_home_from(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|h| !h.is_empty()))
         .map(PathBuf::from)
 }
 

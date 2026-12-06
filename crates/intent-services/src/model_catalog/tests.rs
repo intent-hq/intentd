@@ -1820,7 +1820,11 @@ async fn a_changed_installed_cli_failure_is_not_served_the_old_cached_kind() {
 fn profile_cache_key_follows_the_configured_executable() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    for command in ["cursor-agent", "dsh"] {
+    for (command, base) in [
+        ("cursor-agent", "cursor"),
+        ("dsh", "dsh"),
+        ("agy", "antigravity"),
+    ] {
         let [a, b] = ["a", "b"].map(|name| {
             let path = dir.path().join(command).join(name).join(command);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1828,7 +1832,6 @@ fn profile_cache_key_follows_the_configured_executable() {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             path
         });
-        let base = if command == "dsh" { "dsh" } else { "cursor" };
         let key_a = super::profile_base_version_key(base, a.to_str());
         let key_b = super::profile_base_version_key(base, b.to_str());
         assert_ne!(key_a, key_b, "{base}");

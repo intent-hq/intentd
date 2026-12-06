@@ -203,6 +203,13 @@ pub(crate) async fn fetch_profile_models(
             )
             .await
         }
+        intent_providers::antigravity::PROVIDER_ID => {
+            fetch_antigravity_models_for(
+                antigravity_binary(override_path.as_deref()),
+                Some(crate::agent_manager::local_launch_overlay(&profile)),
+            )
+            .await
+        }
         "auggie" => match crate::agent_ops::fetch_auggie_models_for(None, Some(&profile)).await {
             Some(models) => ProviderModelsFetch::ok(models),
             None => ProviderModelsFetch::unavailable(
@@ -312,20 +319,38 @@ pub(crate) async fn fetch_dsh_models_for(
     )
 }
 
+/// The `agy` a launch would exec: `providers.paths.antigravity`, else PATH.
+pub(crate) fn antigravity_binary(explicit_path: Option<&str>) -> Option<PathBuf> {
+    find_provider_binary(
+        intent_providers::antigravity::PROVIDER_ID,
+        intent_providers::antigravity::COMMAND,
+        explicit_path,
+    )
+}
+
 /// `agy acp` catalog: the base models of `configOptions[id="model"]` with the
 /// `thought_level` efforts. The probe never sends `authenticate` or a prompt.
 pub(crate) async fn fetch_antigravity_models_at(binary: Option<PathBuf>) -> ProviderModelsFetch {
-    fetch_antigravity_models_in(binary, user_antigravity_app_data_dir().as_deref()).await
+    fetch_antigravity_models_for(binary, None).await
+}
+
+/// [`fetch_antigravity_models_at`] under a profile's launch overlay (`None` = Default).
+pub(crate) async fn fetch_antigravity_models_for(
+    binary: Option<PathBuf>,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> ProviderModelsFetch {
+    fetch_antigravity_models_in(binary, user_antigravity_app_data_dir().as_deref(), profile).await
 }
 
 async fn fetch_antigravity_models_in(
     binary: Option<PathBuf>,
     user_app_data_dir: Option<&Path>,
+    profile: Option<intent_acp::ProfileEnv>,
 ) -> ProviderModelsFetch {
     let Some(bin) = binary else {
         return ProviderModelsFetch::unavailable("antigravity", "agy binary not found");
     };
-    match antigravity_probe_in(bin, user_app_data_dir, false, |value| {
+    match antigravity_probe_in(bin, user_app_data_dir, profile, false, |value| {
         parse::parse_acp_config_option_models(value, "antigravity")
     })
     .await
@@ -337,14 +362,22 @@ async fn fetch_antigravity_models_in(
     }
 }
 
-/// A valid `session/new` proves authentication, even with an empty catalog.
-pub(crate) async fn probe_antigravity_auth(bin: PathBuf) -> Option<bool> {
-    probe_antigravity_auth_in(bin, user_antigravity_app_data_dir().as_deref()).await
+/// A valid `session/new` proves authentication, even with an empty catalog,
+/// under a profile's launch overlay (`None` = Default).
+pub(crate) async fn probe_antigravity_auth_for(
+    bin: PathBuf,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> Option<bool> {
+    probe_antigravity_auth_in(bin, user_antigravity_app_data_dir().as_deref(), profile).await
 }
 
-async fn probe_antigravity_auth_in(bin: PathBuf, user_app_data_dir: Option<&Path>) -> Option<bool> {
+async fn probe_antigravity_auth_in(
+    bin: PathBuf,
+    user_app_data_dir: Option<&Path>,
+    profile: Option<intent_acp::ProfileEnv>,
+) -> Option<bool> {
     antigravity_auth_outcome(
-        antigravity_probe_in(bin, user_app_data_dir, true, |value| {
+        antigravity_probe_in(bin, user_app_data_dir, profile, true, |value| {
             value
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -448,16 +481,57 @@ fn isolated_antigravity_gemini_dir(
     Ok(dir)
 }
 
+/// Create a fresh ephemeral `--gemini-dir` for one Antigravity Gemini API key
+/// probe, seeding only `antigravity-cli/settings.json` (`modelProvider: "gemini"`)
+/// so the probe never reads the user's OAuth files and never writes probe
+/// sessions into the profile's persistent directory.
+fn isolated_antigravity_api_key_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::io::Write as _;
+    let dir = isolated_antigravity_gemini_dir(None)?;
+    let app_data = dir
+        .path()
+        .join(intent_providers::antigravity::DEFAULT_APP_DATA_DIR);
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&app_data)?;
+    let settings = app_data.join(intent_providers::antigravity::SETTINGS_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&settings)?
+        .write_all(intent_providers::antigravity::GEMINI_API_SETTINGS_JSON.as_bytes())?;
+    Ok(dir)
+}
+
 async fn antigravity_probe_in<F>(
     bin: PathBuf,
     user_app_data_dir: Option<&Path>,
+    profile: Option<intent_acp::ProfileEnv>,
     session_only: bool,
     extract: F,
 ) -> Result<Vec<Value>, ProbeError>
 where
     F: Fn(&Value) -> Vec<Value>,
 {
-    let probe_dir = isolated_antigravity_gemini_dir(user_app_data_dir).map_err(|e| {
+    let api_key_mode = profile
+        .as_ref()
+        .is_some_and(intent_acp::ProfileEnv::uses_antigravity_api_key);
+    let probe_dir = if api_key_mode {
+        isolated_antigravity_api_key_dir()
+    } else {
+        isolated_antigravity_gemini_dir(user_app_data_dir)
+    }
+    .map_err(|e| {
         ProbeError::Spawn(format!(
             "failed to create isolated antigravity probe dir: {e}"
         ))
@@ -477,7 +551,7 @@ where
             .await
             .map_err(ProbeError::Spawn)?;
     }
-    let cmd = AcpProbeCommand::binary(bin, args);
+    let cmd = AcpProbeCommand::binary(bin, args).with_profile(profile.map(std::sync::Arc::new));
     let outcome = if session_only {
         probe::run_acp_session_probe(cmd, extract).await
     } else {

@@ -224,7 +224,20 @@
       "installedCli": null,
       "cliRequirement": null,
       "cliVersionGate": null,
-      "profile": null
+      "profile": {
+        "credentialKeys": [
+          "GEMINI_API_KEY"
+        ],
+        "accountDirKeys": [],
+        "apiKeyHome": {
+          "key": "GEMINI_API_KEY",
+          "homeKey": "INTENTD_ANTIGRAVITY_GEMINI_DIR",
+          "dirName": "antigravity-api-key",
+          "launchEnv": []
+        },
+        "credentialLaunchEnv": [],
+        "reservedKeys": []
+      }
     },
     {
       "id": "cursor",

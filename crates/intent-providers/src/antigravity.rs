@@ -1,7 +1,20 @@
 //! Google Antigravity runs the user's `agy` CLI as an ACP server: `agy acp`
 //! (agy `MIN_VERSION` or later).
 
+pub const PROVIDER_ID: &str = "antigravity";
+
 pub const COMMAND: &str = "agy";
+
+/// Gemini Developer API key environment variable for `agy` (`modelProvider: "gemini"`).
+pub const API_KEY_ENV: &str = "GEMINI_API_KEY";
+
+/// Optional custom Gemini-compatible API endpoint environment variable.
+pub const BASE_URL_ENV: &str = "GOOGLE_GEMINI_BASE_URL";
+
+/// Launch-only variable carrying the isolated `--gemini-dir` path for an
+/// Antigravity Gemini API key configuration (never saved, never passed to the
+/// child process; translated into `--gemini-dir <path>` on `agy acp` argv).
+pub const GEMINI_DIR_LAUNCH_ENV: &str = "INTENTD_ANTIGRAVITY_GEMINI_DIR";
 
 /// Default Gemini root directory under the user's home directory
 /// (`agy acp --gemini-dir`).
@@ -14,6 +27,14 @@ pub const DEFAULT_GEMINI_DIR: &str = ".gemini";
 /// keyring) sees standard `agy acp --login` credentials without writing probe
 /// sessions into the user's conversation history.
 pub const DEFAULT_APP_DATA_DIR: &str = "antigravity-cli";
+
+/// `agy` CLI settings file under `<gemini-dir>/<app-data-dir>`.
+pub const SETTINGS_FILE: &str = "settings.json";
+
+/// Minimal `settings.json` enabling Gemini API key mode (`GEMINI_API_KEY`) in an
+/// isolated `--gemini-dir` so `agy acp` uses the API key instead of a stored
+/// Google OAuth login.
+pub const GEMINI_API_SETTINGS_JSON: &str = "{\"modelProvider\":\"gemini\"}\n";
 
 /// File-backed OAuth token stored inside `<gemini-dir>/<app-data-dir>` when no
 /// OS keyring / Secret Service is available (e.g. headless Linux).
