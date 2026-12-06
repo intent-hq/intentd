@@ -268,9 +268,11 @@ fn replayed_placement_result(record: &intent_store::AttachmentRecord) -> serde_j
 
 impl Services {
     /// Best-effort retention sweep of expired idempotency-key bindings
-    /// (intent-hq/intent#4691): runs at boot and lazily on every keyed
-    /// placement / `begin`. A failed sweep never fails the caller.
-    pub async fn sweep_expired_attachment_idempotency_keys(&self) {
+    /// (intent-hq/intent#4691): the daily job
+    /// ([`crate::attachment_idempotency_sweep`]) runs it, and every keyed
+    /// placement / `begin` sweeps lazily. A failed sweep never fails the
+    /// caller.
+    pub(crate) async fn sweep_expired_attachment_idempotency_keys(&self) {
         self.sweep_expired_attachment_idempotency_keys_before(&idempotency_retention_cutoff())
             .await;
     }

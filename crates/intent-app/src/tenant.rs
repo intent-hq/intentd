@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use intent_core::tenant_fence::SelfFence;
+use intent_services::attachment_idempotency_sweep::AttachmentIdempotencySweepJob;
 use intent_services::jobs::JobHandler;
 use intent_services::retention::{EventRetentionJob, IdempotencyReapJob, TenantSweepTiming};
 use intent_services::token_usage_scan::TokenUsageScanJob;
@@ -146,7 +147,6 @@ pub fn start_background(
     // A replica starts no sweep or loop: the lease holder runs them.
     if services.refuse_owner_start("start_background") {
         return Background {
-            attachment_retention: intent_core::spawn_daemon(async {}),
             sweeps: Vec::new(),
             loops: Vec::new(),
         };
@@ -211,16 +211,6 @@ pub fn start_background(
             services_remote_resume.resume_exposed_machines().await;
         })
     }));
-    // Sweep expired attachment idempotency-key bindings (7-day retention,
-    // intent-hq/intent#4691); also swept lazily by keyed placements/begins.
-    let services_idempotency_sweep = services.clone();
-    let attachment_retention = startup_work.spawn(|| {
-        intent_core::spawn_daemon(async move {
-            services_idempotency_sweep
-                .sweep_expired_attachment_idempotency_keys()
-                .await;
-        })
-    });
     // Background PR refresh (§7.6): periodically re-fetch linked PRs (and
     // discover/link PRs for workspaces without one), persist any change, and
     // emit `pr:*` events so clients update without polling.
@@ -287,7 +277,6 @@ pub fn start_background(
     let auto_archive_loop = orchestration.spawn(|| services.spawn_auto_archive_loop());
     let execution_context_loop = startup_work.spawn(|| services.spawn_execution_context_loop());
     Background {
-        attachment_retention,
         sweeps,
         loops: vec![
             pr_refresh,
@@ -308,21 +297,29 @@ pub fn start_background(
 
 /// The jobs both daemons run, the desktop daemon on its own runner
 /// ([`start_daemon_job_runner`]) and each orchestrator tenant on its tenant
-/// runner ([`start_job_runner`]), on `timing`: the token-usage scan
-/// ([`TokenUsageScanJob`], every 300 s by default; there is no scan RPC).
-/// They are orchestration work, as the scan's loop was: none when
-/// `orchestration` refuses (node mode).
+/// runner ([`start_job_runner`]), on `timing`. Both runners start only
+/// when `startup_work` admits.
+/// - The attachment idempotency sweep ([`AttachmentIdempotencySweepJob`],
+///   daily by default): backend upkeep, as the boot sweep it replaces was,
+///   so node mode runs it too.
+/// - The token-usage scan ([`TokenUsageScanJob`], every 300 s by default;
+///   there is no scan RPC): orchestration work, as the scan's loop was, so
+///   none when `orchestration` refuses (node mode).
 #[must_use]
 pub fn shared_jobs(
     orchestration: &impl Admission,
     timing: &TenantSweepTiming,
 ) -> Vec<Arc<dyn JobHandler>> {
-    if !orchestration.allowed() {
-        return Vec::new();
+    let mut jobs: Vec<Arc<dyn JobHandler>> = vec![Arc::new(AttachmentIdempotencySweepJob::new(
+        timing.attachment_sweep_interval,
+        timing.attachment_sweep_start_delay,
+    ))];
+    if orchestration.allowed() {
+        jobs.push(Arc::new(TokenUsageScanJob::new(
+            timing.token_usage_scan_interval,
+        )));
     }
-    vec![Arc::new(TokenUsageScanJob::new(
-        timing.token_usage_scan_interval,
-    ))]
+    jobs
 }
 
 /// Start the tenant's job runner under `startup_work` (backend upkeep),
@@ -336,11 +333,11 @@ pub fn shared_jobs(
 /// (nothing is counted), and on a replica, which runs no jobs
 /// ([`Services::spawn_job_runner`] refuses there and counts the refusal).
 ///
-/// Three periodic jobs share the tenant's job cap
+/// Four periodic jobs share the tenant's job cap
 /// ([`JobLimits::tenant_cap`](intent_services::jobs::JobLimits), 2): each
-/// job is single-flight under its own lease, so the three can never hold
-/// both places with one job, and the earliest due job takes the next free
-/// place: a long run delays the others, it cannot starve them.
+/// job is single-flight under its own lease, so no job can hold both
+/// places, and the earliest due job takes the next free place: a long run
+/// delays the others, it cannot starve them.
 #[must_use]
 pub fn start_job_runner(
     services: &Services,
@@ -363,13 +360,12 @@ pub fn start_job_runner(
 }
 
 /// Start the desktop daemon's job runner with the [`shared_jobs`], on
-/// `timing`'s scan interval and limits, as an orchestrator tenant runs them
+/// `timing`'s job timings and limits, as an orchestrator tenant runs them
 /// (one code path; the daemon reads no switch for it). The runner ends when
 /// the daemon's drain closes the settings task group; hold it in a
 /// [`JobRunnerSlot`] and stop it ([`JobRunnerSlot::stop`]) before the
-/// loops. `None` when `startup_work` refuses, or when there is no shared
-/// job to run: node mode refuses `orchestration`, so a node runs no job
-/// runner (the scan's loop did not run there either).
+/// loops. `None` when `startup_work` refuses. In node mode
+/// (`orchestration` refused) it runs only the attachment sweep.
 #[must_use]
 pub fn start_daemon_job_runner(
     services: &Services,
@@ -380,18 +376,11 @@ pub fn start_daemon_job_runner(
     if !startup_work.allowed() {
         return None;
     }
-    let handlers = shared_jobs(orchestration, &timing);
-    if handlers.is_empty() {
-        return None;
-    }
-    services.spawn_job_runner(handlers, timing.limits)
+    services.spawn_job_runner(shared_jobs(orchestration, &timing), timing.limits)
 }
 
 /// The handles of what [`start_background`] started.
 pub struct Background {
-    /// The boot sweep of expired attachment idempotency keys: finite, and
-    /// joined before the store closes.
-    pub attachment_retention: JoinHandle<()>,
     /// The other startup sweeps (finite, except the hourly agent temp
     /// sweep): the daemon lets them run until the process ends; a tenant's
     /// self-fence cancels them.
@@ -410,11 +399,10 @@ impl Background {
             .count()
     }
 
-    /// Every handle: the sweeps, the attachment sweep and the loops.
+    /// Every handle: the sweeps and the loops.
     #[must_use]
     pub fn into_tasks(self) -> Vec<JoinHandle<()>> {
         let mut tasks = self.sweeps;
-        tasks.push(self.attachment_retention);
         tasks.extend(self.loops);
         tasks
     }

@@ -48,6 +48,8 @@ fn fast() -> TenantSweepTiming {
         retention_interval: Some(Duration::from_millis(100)),
         reap_interval: Duration::from_millis(100),
         token_usage_scan_interval: Duration::from_millis(100),
+        attachment_sweep_interval: Duration::from_millis(100),
+        attachment_sweep_start_delay: Duration::ZERO,
         limits: JobLimits {
             poll_min: Duration::from_millis(50),
             poll_max: Duration::from_millis(100),
@@ -287,6 +289,88 @@ async fn the_token_usage_scan_runs_as_the_tenants_job() {
     .expect("count the old loop's leases");
     assert_eq!(loop_leases, 0, "no process takes the old loop's lease");
     assert!(served.fence().fire("test over"));
+}
+
+/// The attachment idempotency sweep runs as the tenant's job, shared with
+/// the desktop daemon: its `store.attachment-idempotency-sweep` row records
+/// finished runs, and it deletes the tenant's bindings past their 7-day
+/// retention, keeping its live ones and another tenant's expired one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_attachment_sweep_runs_as_the_tenants_job() {
+    let Some(pool) = pool().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let run = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+    let tenant = format!("attach-sweep-{run}");
+    let other = format!("attach-other-{run}");
+    seed_attachment_keys(&pool, &tenant).await;
+    seed_attachment_keys(&pool, &other).await;
+    let served = serve(&pool, &tenant, dir.path(), fast()).await;
+    let store = served.services().store().clone();
+    let kind = intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB;
+    let finished = tokio::time::timeout(wait(), async {
+        loop {
+            let status = store.job_status(kind, "").await.expect("read the job");
+            if status.as_ref().is_some_and(|s| s.finished) {
+                return status.unwrap();
+            }
+            // timing-guard: poll until a sweep run recorded its result
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the attachment sweep ran as the tenant's job");
+    assert_eq!(finished.period, Some(Duration::from_millis(100)));
+    assert_eq!(finished.last_error, None);
+    assert_eq!(attachment_keys(&pool, &tenant).await, ["live"]);
+    assert_eq!(
+        attachment_keys(&pool, &other).await,
+        ["expired", "live"],
+        "another tenant's bindings are not this tenant's to sweep"
+    );
+    assert!(served.fence().fire("test over"));
+}
+
+/// Bind an `expired` (8 days old) and a `live` attachment idempotency key
+/// in `tenant`, as another session would, holding the tenant's writer lock.
+async fn seed_attachment_keys(pool: &PgPool, tenant: &str) {
+    let long = Duration::from_secs(60);
+    let limits = WriterLimits {
+        wait_budget: long,
+        lock_attempt: long,
+        statement_timeout: long,
+        idle_in_transaction_timeout: long,
+    };
+    let now = intent_core::now_iso();
+    let mut tx = pool.begin().await.expect("begin");
+    postgres::lock_tenant_writer(&mut tx, tenant, long, &limits)
+        .await
+        .expect("take the writer lock");
+    let sql = format!(
+        "INSERT INTO attachments (tenant_id, id, workspace_id, file_name, size, uploaded_at, \
+           stored_path) VALUES \
+           ('{tenant}', 'a-expired', 'ws', 'e.txt', 1, '{OLD}', 'e.txt'), \
+           ('{tenant}', 'a-live', 'ws', 'l.txt', 1, '{now}', 'l.txt'); \
+         INSERT INTO attachment_idempotency_keys (tenant_id, workspace_id, \"key\", \
+           attachment_id, fingerprint, created_at) VALUES \
+           ('{tenant}', 'ws', 'expired', 'a-expired', 'f', '{OLD}'), \
+           ('{tenant}', 'ws', 'live', 'a-live', 'f', '{now}');"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *tx)
+        .await
+        .expect("seed attachment keys");
+    tx.commit().await.expect("commit seed");
+}
+
+/// `tenant`'s bound attachment idempotency keys, sorted.
+async fn attachment_keys(pool: &PgPool, tenant: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT \"key\" FROM attachment_idempotency_keys WHERE tenant_id = $1 ORDER BY 1",
+    )
+    .bind(tenant)
+    .fetch_all(pool)
+    .await
+    .expect("read attachment keys")
 }
 
 /// A sweep's cadence survives a restart: the next holder runs a sweep that

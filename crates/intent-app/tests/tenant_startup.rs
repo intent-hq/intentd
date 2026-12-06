@@ -45,10 +45,6 @@ async fn refused_admissions_start_no_loop() {
     settled().await;
     assert_eq!(background.loops_running(), 0);
     background.stop_loops().await;
-    background
-        .attachment_retention
-        .await
-        .expect("a refused sweep settles");
 }
 
 #[tokio::test]
@@ -76,10 +72,13 @@ async fn node_mode_runs_only_the_backends_own_upkeep() {
     assert_eq!(background.loops_running(), 0);
 }
 
-/// The scan every 50 ms, the first at once; the runner polls fast.
+/// The scan and the attachment sweep every 50 ms, the sweep's first at
+/// once; the runner polls fast.
 fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
     intent_services::retention::TenantSweepTiming {
         token_usage_scan_interval: std::time::Duration::from_millis(50),
+        attachment_sweep_interval: std::time::Duration::from_millis(50),
+        attachment_sweep_start_delay: std::time::Duration::ZERO,
         limits: intent_services::jobs::JobLimits {
             poll_min: std::time::Duration::from_millis(10),
             poll_max: std::time::Duration::from_millis(50),
@@ -89,22 +88,38 @@ fn fast_jobs() -> intent_services::retention::TenantSweepTiming {
     }
 }
 
-/// Both daemons run the same shared jobs: today the token-usage scan. They
-/// are orchestration work, so node mode runs none.
+/// Both daemons run the same shared jobs: the attachment idempotency
+/// sweep (backend upkeep, so node mode runs it too) and the token-usage
+/// scan (orchestration work, which node mode does not run).
 #[test]
-fn the_shared_jobs_are_the_token_usage_scan() {
+fn the_shared_jobs_are_the_attachment_sweep_and_the_token_usage_scan() {
     let timing = intent_services::retention::TenantSweepTiming::default();
-    let kinds: Vec<String> = tenant::shared_jobs(&Fixed(true), &timing)
+    let kinds = |orchestration: bool| -> Vec<String> {
+        tenant::shared_jobs(&Fixed(orchestration), &timing)
+            .iter()
+            .map(|job| job.spec().kind)
+            .collect()
+    };
+    assert_eq!(
+        kinds(true),
+        [
+            intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB,
+            intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB,
+        ]
+    );
+    assert_eq!(
+        kinds(false),
+        [intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB]
+    );
+    let specs: Vec<_> = tenant::shared_jobs(&Fixed(true), &timing)
         .iter()
-        .map(|job| job.spec().kind)
+        .map(|job| job.spec())
         .collect();
     assert_eq!(
-        kinds,
-        [intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB]
+        specs[0].period,
+        Some(std::time::Duration::from_secs(24 * 3600))
     );
-    let spec = tenant::shared_jobs(&Fixed(true), &timing)[0].spec();
-    assert_eq!(spec.period, Some(std::time::Duration::from_secs(300)));
-    assert!(tenant::shared_jobs(&Fixed(false), &timing).is_empty());
+    assert_eq!(specs[1].period, Some(std::time::Duration::from_secs(300)));
 }
 
 /// The desktop daemon's job runner runs the token-usage scan: a scan job
@@ -150,15 +165,98 @@ async fn the_daemon_job_runner_runs_the_token_usage_scan() {
     runner.abort();
 }
 
-/// Node mode (orchestration refused) and a refused upkeep start no job
-/// runner: the daemon has no job to run there.
+/// Bind `key` to a new attachment row, the binding created `minutes_ago`.
+async fn bind_attachment_key(store: &Store, key: &str, minutes_ago: i64) {
+    let record = intent_store::AttachmentRecord {
+        id: format!("attachment-{key}"),
+        workspace_id: intent_core::WorkspaceId("ws-attach-sweep".into()),
+        file_name: format!("{key}.txt"),
+        mime_type: None,
+        size: 1,
+        uploaded_at: intent_core::now_iso(),
+        stored_path: format!(".intent/attachments/{key}.txt"),
+    };
+    store
+        .insert_attachment_with_idempotency_key(&record, key, "fingerprint", "2000-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE attachment_idempotency_keys SET created_at = ? WHERE key = ?")
+        .bind(intent_core::iso_minutes_ago(minutes_ago))
+        .bind(key)
+        .execute(store.write_pool())
+        .await
+        .unwrap();
+}
+
+/// The attachment idempotency keys still bound, sorted.
+async fn attachment_keys(store: &Store) -> Vec<String> {
+    sqlx::query_scalar("SELECT key FROM attachment_idempotency_keys ORDER BY key")
+        .fetch_all(store.write_pool())
+        .await
+        .unwrap()
+}
+
+/// Run a daemon job runner until its attachment sweep job finished a run,
+/// then return the bindings left.
+async fn swept_keys(services: &Services, orchestration: bool) -> Vec<String> {
+    let runner =
+        tenant::start_daemon_job_runner(services, &Fixed(true), &Fixed(orchestration), fast_jobs())
+            .expect("the daemon starts a job runner");
+    let store = services.store().clone();
+    tokio::time::timeout(
+        intentd_test_support::test_timeout(std::time::Duration::from_secs(20)),
+        async {
+            loop {
+                let status = store
+                    .job_status(
+                        intent_services::attachment_idempotency_sweep::ATTACHMENT_IDEMPOTENCY_SWEEP_JOB,
+                        "",
+                    )
+                    .await
+                    .unwrap();
+                if status.is_some_and(|s| s.finished) {
+                    break;
+                }
+                // timing-guard: poll until the sweep job ran
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        },
+    )
+    .await
+    .expect("the attachment sweep runs as the daemon's job");
+    runner.abort();
+    attachment_keys(&store).await
+}
+
+/// The desktop daemon's job runner sweeps expired attachment idempotency
+/// keys (7-day retention) as a job, instead of once per start, and keeps
+/// the live ones.
 #[tokio::test]
-async fn node_mode_starts_no_daemon_job_runner() {
+async fn the_daemon_job_runner_sweeps_expired_attachment_keys() {
     let dir = tempfile::tempdir().unwrap();
     let services = composed(&dir).await;
+    bind_attachment_key(services.store(), "expired", 8 * 24 * 60).await;
+    bind_attachment_key(services.store(), "live", 60).await;
+    assert_eq!(swept_keys(&services, true).await, ["live"]);
+}
+
+/// Node mode (orchestration refused) still runs the backend's own upkeep:
+/// its daemon job runner runs the attachment sweep and no scan. A refused
+/// upkeep starts no job runner.
+#[tokio::test]
+async fn node_mode_runs_only_the_attachment_sweep_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let services = composed(&dir).await;
+    bind_attachment_key(services.store(), "expired", 8 * 24 * 60).await;
+    assert!(swept_keys(&services, false).await.is_empty());
     assert!(
-        tenant::start_daemon_job_runner(&services, &Fixed(true), &Fixed(false), fast_jobs())
-            .is_none()
+        services
+            .store()
+            .job_status(intent_services::token_usage_scan::TOKEN_USAGE_SCAN_JOB, "")
+            .await
+            .unwrap()
+            .is_none(),
+        "node mode seeds no scan job"
     );
     assert!(
         tenant::start_daemon_job_runner(&services, &Fixed(false), &Fixed(true), fast_jobs())

@@ -27,11 +27,14 @@ intent-sentry = { workspace = true }
 # large-state fixture and stub forge.
 intent-services = { workspace = true, features = ["repository-test-fixtures", "test-hooks"] }
 intent-sourcecontrol = { workspace = true }
-intent-store = { workspace = true }
+# `test-support`: the raw pool, to back-date attachment idempotency keys
+# (`tests/tenant_startup.rs`).
+intent-store = { workspace = true, features = ["test-support"] }
 intent-transport = { workspace = true }
 intentd-test-support = { path = "../intentd-test-support" }
 serde_json = { workspace = true }
 sha2 = "0.11"
+sqlx.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 zip = { version = "9.4.2", default-features = false, features = ["deflate"] }
