@@ -225,7 +225,7 @@ impl Updater {
             });
         };
 
-        let current = self.on_disk_version(exe, running);
+        let current = on_disk_version(exe, running);
         if !manifest_is_newer(&manifest.version, &current)? {
             return Ok(SelfUpdateOutcome::AlreadyCurrent { version: current });
         }
@@ -256,21 +256,19 @@ impl Updater {
                 fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
             }
             sync_file(&staged)?;
-            // The supervisor and `intentd update` can both get here: check
-            // again, replace, and record under one cross-process lock, so a
-            // slower older download never replaces a newer install and the
-            // recorded version always matches the recorded hash.
-            let _lock = state::lock(&self.paths.state_path)?;
-            let current = self.on_disk_version(exe, running);
+            // Every sitter running this binary (any data dir, the service or
+            // `intentd update`) can get here: check again, replace, and
+            // record under one lock kept beside the binary, so a slower older
+            // download never replaces a newer install and the recorded
+            // version always matches the recorded hash.
+            let _lock = state::exclusive_lock(&sidecar(exe, LOCK_SUFFIX))?;
+            let current = on_disk_version(exe, running);
             if !manifest_is_newer(&manifest.version, &current)? {
                 return Ok(SelfUpdateOutcome::AlreadyCurrent { version: current });
             }
             replace(&staged, exe)?;
-            let mut s = state::load(&self.paths.state_path);
-            s.self_update_version = Some(manifest.version.clone());
-            s.self_update_sha256 = file_sha256(exe).ok();
-            if let Err(e) = state::save(&self.paths.state_path, &s) {
-                eprintln!("intentd-sitter: failed to persist state.json: {e}");
+            if let Err(e) = write_record(exe, &manifest.version) {
+                eprintln!("intentd-sitter: failed to record the sitter self-update: {e}");
             }
             Ok::<_, UpdateError>(SelfUpdateOutcome::Installed {
                 version: manifest.version.clone(),
@@ -297,20 +295,51 @@ impl Updater {
         }
         Err(last.unwrap_or(UpdateError::NoBaseUrls))
     }
+}
 
-    /// The newer of `running` and the version self-update last wrote, while
-    /// the binary on disk is still that file.
-    fn on_disk_version(&self, exe: &Path, running: &str) -> String {
-        let state = state::load(&self.paths.state_path);
-        if let (Some(version), Some(sha)) = (state.self_update_version, state.self_update_sha256) {
-            if file_sha256(exe).is_ok_and(|actual| actual == sha)
-                && manifest_is_newer(&version, running).unwrap_or(false)
-            {
-                return version;
-            }
+/// What self-update last wrote over a binary, kept beside it
+/// (`.<name>.self-update.json`) so every sitter sharing that binary sees it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
+    version: String,
+    sha256: String,
+}
+
+const RECORD_SUFFIX: &str = "self-update.json";
+const LOCK_SUFFIX: &str = "self-update.lock";
+
+/// `<dir>/.<exe name>.<suffix>`.
+fn sidecar(exe: &Path, suffix: &str) -> PathBuf {
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    exe.with_file_name(format!(".{name}.{suffix}"))
+}
+
+/// The newer of `running` and the version self-update last wrote, while
+/// the binary on disk is still that file (a reinstall by hand voids it).
+fn on_disk_version(exe: &Path, running: &str) -> String {
+    let record = fs::read(sidecar(exe, RECORD_SUFFIX))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
+    if let Some(record) = record {
+        if file_sha256(exe).is_ok_and(|actual| actual == record.sha256)
+            && manifest_is_newer(&record.version, running).unwrap_or(false)
+        {
+            return record.version;
         }
-        running.to_string()
     }
+    running.to_string()
+}
+
+/// Record `version` as written over `exe` (call with the lock held).
+fn write_record(exe: &Path, version: &str) -> io::Result<()> {
+    let record = Record {
+        version: version.to_string(),
+        sha256: file_sha256(exe)?,
+    };
+    let path = sidecar(exe, RECORD_SUFFIX);
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_vec(&record).map_err(io::Error::other)?)?;
+    fs::rename(&tmp, &path)
 }
 
 /// The running sitter's canonical path. After a replacement Linux reports

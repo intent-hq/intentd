@@ -193,7 +193,15 @@ fn newer_release_replaces_the_binary_for_the_next_restart() {
         }
     );
     assert_eq!(fs::read(&f.exe).unwrap(), b"new sitter 0.1.60");
-    assert_eq!(dir_entries(f.exe.parent().unwrap()), vec![DAEMON_BIN_NAME]);
+    // Only the binary plus its self-update record and lock.
+    assert_eq!(
+        dir_entries(f.exe.parent().unwrap()),
+        vec![
+            format!(".{DAEMON_BIN_NAME}.self-update.json"),
+            format!(".{DAEMON_BIN_NAME}.self-update.lock"),
+            DAEMON_BIN_NAME.to_string(),
+        ]
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -217,6 +225,31 @@ fn an_installed_but_not_yet_running_version_is_not_downloaded_again() {
         }
     );
     assert_eq!(server.archive_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn sitters_with_other_data_dirs_see_the_shared_binarys_record() {
+    let f = fixture();
+    let newer = serve_sitter("0.1.70", b"new sitter 0.1.70", false);
+    updater(&f.paths, &newer)
+        .self_update(&f.exe, "0.1.51")
+        .unwrap();
+    // A second supervisor with its own data dir, still running 0.1.51 and
+    // reading an older manifest, must not put 0.1.60 over 0.1.70.
+    let other = tempfile::tempdir().unwrap();
+    let other_paths = SitterPaths::from_data_dir(other.path());
+    let older = serve_sitter("0.1.60", b"new sitter 0.1.60", false);
+    let outcome = updater(&other_paths, &older)
+        .self_update(&f.exe, "0.1.51")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        SelfUpdateOutcome::AlreadyCurrent {
+            version: "0.1.70".into()
+        }
+    );
+    assert_eq!(fs::read(&f.exe).unwrap(), b"new sitter 0.1.70");
+    assert_eq!(older.archive_hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]

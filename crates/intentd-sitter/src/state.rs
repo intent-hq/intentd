@@ -45,6 +45,16 @@ pub fn activity_lock(state_path: &Path) -> io::Result<ActivityLock> {
         .and_then(|lock| lock.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock)))
 }
 
+/// Blocking exclusive lock on `lock_path` across processes on every
+/// platform (`flock` on Unix, `LockFileEx` on Windows).
+///
+/// # Errors
+/// Returns an I/O error if the lock cannot be created or acquired.
+pub fn exclusive_lock(lock_path: &Path) -> io::Result<ActivityLock> {
+    ActivityLock::acquire(lock_path, true)
+        .and_then(|lock| lock.ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock)))
+}
+
 /// Non-blocking [`activity_lock`]: `None` while another holder has it.
 ///
 /// # Errors
@@ -205,14 +215,6 @@ pub struct SitterState {
     /// it (such installs never send `i=1`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_seen_estimated: bool,
-    /// Sitter version that self-update last wrote over the sitter binary
-    /// (it runs from the next restart on); see [`crate::self_update`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_update_version: Option<String>,
-    /// sha256 of the file self-update wrote: the record only counts while
-    /// the binary on disk still has it (a reinstall by hand voids it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_update_sha256: Option<String>,
 }
 
 impl Default for SitterState {
@@ -228,8 +230,6 @@ impl Default for SitterState {
             last_month: None,
             first_seen_day: None,
             first_seen_estimated: false,
-            self_update_version: None,
-            self_update_sha256: None,
         }
     }
 }
@@ -296,8 +296,6 @@ mod tests {
             last_month: Some("2026-07".to_string()),
             first_seen_day: Some("2026-01-02".to_string()),
             first_seen_estimated: true,
-            self_update_version: Some("0.1.30".to_string()),
-            self_update_sha256: Some("ab".repeat(32)),
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path), state);
