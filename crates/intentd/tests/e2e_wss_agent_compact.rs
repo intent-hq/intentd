@@ -406,6 +406,52 @@ impl Default for Setup<'_> {
     }
 }
 
+/// A socket subscribed to the workspace's `workspace:attention-changed`
+/// events (the turn-end Unread mark is published there).
+async fn attention_socket(data_dir: &Path, workspace: &str) -> Ws {
+    let socket = data_dir.join("intentd.sock");
+    let status = common::await_wss_status(&socket).await;
+    let port = u16::try_from(status["result"]["port"].as_u64().expect("port")).unwrap();
+    let cfg = client_config(status["result"]["fingerprint"].as_str().expect("fp"));
+    let mut ws = connect_ws(port, cfg).await;
+    let subscribed = wss_rpc(
+        &mut ws,
+        1,
+        "events.subscribe",
+        json!({ "workspaceId": workspace, "eventTypes": ["workspace:attention-changed"] }),
+    )
+    .await;
+    assert!(subscribed["subscriptionId"].is_string(), "{subscribed}");
+    ws
+}
+
+/// The next `workspace:attention-changed` level on an [`attention_socket`].
+async fn next_attention(ws: &mut Ws) -> Value {
+    loop {
+        let next = timeout(
+            intentd_test_support::test_timeout(Duration::from_secs(60)),
+            ws.next(),
+        )
+        .await
+        .expect("attention event timed out");
+        match next {
+            Some(Ok(Message::Text(text))) => {
+                let v: Value = serde_json::from_str(&text).expect("json frame");
+                if v["method"] == "events.event"
+                    && v["params"]["event"]["type"] == "workspace:attention-changed"
+                {
+                    return v["params"]["event"]["data"]["attention"].clone();
+                }
+            }
+            Some(Ok(Message::Ping(p))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Some(Ok(_)) => {}
+            other => panic!("expected text frame, got {other:?}"),
+        }
+    }
+}
+
 /// Connect the subscriber and RPC sockets of a daemon on `data_dir`.
 async fn connect(data_dir: &Path, workspace: &str) -> (Ws, Ws) {
     let socket = data_dir.join("intentd.sock");
@@ -1294,6 +1340,66 @@ impl Fixture {
             "{count} /compact prompt(s) expected: {:#?}",
             self.prompts()
         );
+    }
+}
+
+/// A compaction-only turn gives the user nothing new to read (PROTOCOL §5.5:
+/// "no unread mark"): after the warm-up's turn-end Unread mark is raised and
+/// dismissed, a compaction with no `thenMessage` publishes no new Unread
+/// mark. Auto-compaction ends through the same worker exit.
+#[tokio::test]
+async fn compaction_alone_raises_no_unread_mark() {
+    let Some(mut fixture) = Fixture::start(
+        "compact no unread",
+        &behavior(claude_tool_call("completed"), true),
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    let workspace = fixture.workspace.clone();
+    let mut marks = attention_socket(&fixture.data_dir, &workspace).await;
+    fixture.warm_up().await;
+    // The warm-up's worker raises its mark just after it releases the slot.
+    assert_eq!(
+        next_attention(&mut marks).await,
+        "unread",
+        "the warm-up raised it"
+    );
+    let dismissed = wss_rpc(
+        &mut fixture.rpc,
+        61,
+        "workspace.dismissAttention",
+        json!({ "workspaceId": workspace }),
+    )
+    .await;
+    assert_eq!(dismissed["workspace"]["attention"], "none", "{dismissed}");
+    assert_eq!(next_attention(&mut marks).await, "none", "dismissed");
+
+    let started = fixture.compact_alone().await;
+    assert_eq!(started["success"], true, "{started}");
+    timeout(common::rpc_read_timeout(), async {
+        loop {
+            let rows = transcript(&fixture.data_dir, &fixture.agent).await;
+            if rows.iter().any(|r| {
+                r.metadata["type"] == "context_compaction" && r.metadata["status"] == "completed"
+            }) {
+                return;
+            }
+            // timing-guard: poll the transcript until the notice settles
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the compaction completes");
+    let _ = fixture.idle_row().await;
+    // The worker raises the turn-end mark right after it releases the slot.
+    // timing-guard: proving an absence needs a bounded wait
+    let deadline =
+        tokio::time::Instant::now() + intentd_test_support::test_timeout(Duration::from_secs(2));
+    while let Ok(level) = tokio::time::timeout_at(deadline, next_attention(&mut marks)).await {
+        assert_ne!(level, "unread", "a compaction raises no unread mark");
     }
 }
 
