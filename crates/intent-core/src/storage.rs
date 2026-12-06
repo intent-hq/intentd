@@ -75,6 +75,8 @@ pub struct StorageReclaimableItem {
     pub idle_days: f64,
     pub workspace_id: Option<String>,
     pub workspace_title: Option<String>,
+    #[serde(default)]
+    pub repository: Option<String>,
     pub artifact_type: Option<String>,
     pub auto_eligible: bool,
     pub reason: String,

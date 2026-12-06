@@ -18,7 +18,9 @@ use intent_core::storage::{
     StorageReclaimableItem, StorageRunCleanupResponse, StorageScanResponse, StorageStatusResponse,
     StorageVolumeSnapshot,
 };
-use intent_core::{Error, Result, Workspace, WorkspaceId, WorkspaceListFilter, WorkspaceStatus};
+use intent_core::{
+    Error, GitRemoteUrl, Result, Workspace, WorkspaceId, WorkspaceListFilter, WorkspaceStatus,
+};
 use intent_store::NewEvent;
 use sha2::{Digest, Sha256};
 
@@ -531,6 +533,147 @@ fn git_workspace_is_clean(ws_dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn strip_git_suffix(name: &str) -> &str {
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".git") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+fn workspace_display_title(ws: &Workspace) -> Option<String> {
+    let trimmed = ws.title.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn format_git_remote_repository(url: &str) -> Option<String> {
+    if let Some(parsed) = GitRemoteUrl::parse(url) {
+        let is_remote_host =
+            !parsed.host().is_empty() && !parsed.host().eq_ignore_ascii_case("localhost");
+        let mut segments: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+        let last = strip_git_suffix(segments.pop()?);
+        if last.is_empty() {
+            return None;
+        }
+        if is_remote_host && !segments.is_empty() {
+            segments.push(last);
+            return Some(segments.join("/"));
+        }
+        return Some(last.to_string());
+    }
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let leaf = Path::new(trimmed).file_name()?.to_str()?;
+    let clean = strip_git_suffix(leaf);
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn detect_git_repository_in_dir(dir: &Path) -> Option<String> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    if dir.join(".git").exists() {
+        candidates.push((dir.to_path_buf(), false));
+    } else if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut children: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            })
+            .map(|entry| entry.path())
+            .filter(|path| path.join(".git").exists())
+            .collect();
+        children.sort();
+        for child in children {
+            candidates.push((child, true));
+        }
+    }
+
+    for (git_dir, is_child) in candidates {
+        if let Ok(Some(url)) = intent_git::remote::origin_url(&git_dir) {
+            if let Some(repo) = format_git_remote_repository(&url) {
+                return Some(repo);
+            }
+        }
+        if is_child {
+            if let Some(name) = git_dir.file_name().and_then(|n| n.to_str()) {
+                let clean = strip_git_suffix(name.trim());
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_workspace_repository(ws: Option<&Workspace>, ws_dir: Option<&Path>) -> Option<String> {
+    if ws.is_some_and(|w| w.plain_folder) {
+        return None;
+    }
+
+    if let Some(w) = ws {
+        let owner = w
+            .repository_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = w
+            .repository_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(owner), Some(name)) = (owner, name) {
+            return Some(format!("{owner}/{name}"));
+        }
+    }
+
+    if let Some(repo) = ws_dir.and_then(detect_git_repository_in_dir) {
+        return Some(repo);
+    }
+
+    if let Some(w) = ws {
+        for candidate in [w.worktree_path.as_deref(), w.repository_path.as_deref()] {
+            if let Some(path) = candidate
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(Path::new)
+                .filter(|p| p.exists())
+            {
+                if let Some(repo) = detect_git_repository_in_dir(path) {
+                    return Some(repo);
+                }
+            }
+        }
+
+        if let Some(name) = w
+            .repository_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_string());
+        }
+
+        if !w.branch.trim().is_empty() || w.worktree_path.is_some() {
+            if let Some(repo_path) = w
+                .repository_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(leaf) = Path::new(repo_path).file_name().and_then(|n| n.to_str()) {
+                    let clean = strip_git_suffix(leaf.trim());
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Scan individual per-repo slots under `<workspaces_root>/.repo-cache` via
 /// the canonical upkeep slot list (leaving `.evicted` recovery metadata,
 /// `.staging`, `.warm-state`, and `qualified` untouched). Only `.trash` is
@@ -559,6 +702,7 @@ fn collect_repo_cache_slots(
                     idle_days: age / 86_400.0,
                     workspace_id: None,
                     workspace_title: None,
+                    repository: None,
                     artifact_type: None,
                     auto_eligible: true,
                     reason: "Trashed repo cache directory".to_string(),
@@ -574,17 +718,19 @@ fn collect_repo_cache_slots(
         }
         let stats = measure_tree_parallel(&slot.path);
         if stats.bytes >= MIN_ARTIFACT_ITEM_BYTES {
+            let repo_slug = format!("{}/{}", slot.owner, slot.repo);
             items.push(StorageReclaimableItem {
                 id: stable_item_id(&slot.path),
                 tier: 2,
                 category: "repo_cache".to_string(),
-                label: format!("Repo cache · {}/{}", slot.owner, slot.repo),
+                label: format!("Repo cache · {repo_slug}"),
                 path: slot.path.to_string_lossy().into_owned(),
                 bytes: stats.bytes,
                 file_count: stats.file_count,
                 idle_days: age / 86_400.0,
                 workspace_id: None,
                 workspace_title: None,
+                repository: Some(repo_slug),
                 artifact_type: None,
                 auto_eligible: true,
                 reason: "Warm repository cache (automatically rebuilt on next checkout)"
@@ -618,6 +764,9 @@ struct ScanInputs {
     workspaces: Vec<Workspace>,
     active_workspace_ids: HashSet<String>,
     active_agent_tmp_dirs: HashSet<PathBuf>,
+    active_agent_ids: HashSet<String>,
+    agent_id_to_workspace_id: HashMap<String, String>,
+    agent_tmp_name_to_workspace_id: HashMap<String, String>,
     policy: StoragePolicy,
 }
 
@@ -636,6 +785,29 @@ fn run_blocking_scan(
     let mut active_workspaces_bytes: u64 = 0;
     let mut protected_dirty_count: u64 = 0;
     let mut protected_tracked_count: u64 = 0;
+
+    let ws_by_id: HashMap<String, &Workspace> = inputs
+        .workspaces
+        .iter()
+        .map(|w| (w.id.as_str().to_string(), w))
+        .collect();
+    let mut ws_repo_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut resolve_repo_for_ws = |ws: &Workspace, ws_dir: Option<&Path>| -> Option<String> {
+        let key = ws.id.as_str();
+        if let Some(cached) = ws_repo_cache.get(key) {
+            return cached.clone();
+        }
+        let fallback_dir = ws_dir.map(Path::to_path_buf).or_else(|| {
+            inputs
+                .workspaces_root
+                .as_ref()
+                .map(|root| root.join(key))
+                .filter(|dir| dir.is_dir())
+        });
+        let repo = resolve_workspace_repository(Some(ws), fallback_dir.as_deref());
+        ws_repo_cache.insert(key.to_string(), repo.clone());
+        repo
+    };
 
     let current_agent_tmp_root = intent_core::agent_tmp::agent_tmp_root(&inputs.data_dir);
     let current_agent_tmp_canon = current_agent_tmp_root
@@ -671,20 +843,28 @@ fn run_blocking_scan(
                         }
                         let stats = measure_tree_parallel(&sp);
                         if stats.bytes >= MIN_TEMP_ITEM_BYTES {
+                            let sub_name = sub.file_name().to_string_lossy().into_owned();
+                            let ws = inputs
+                                .agent_tmp_name_to_workspace_id
+                                .get(&sub_name)
+                                .and_then(|ws_id| ws_by_id.get(ws_id).copied());
+                            let ws_title = ws.and_then(workspace_display_title);
+                            let ws_repo = ws.and_then(|w| resolve_repo_for_ws(w, None));
                             items.push(StorageReclaimableItem {
                                 id: stable_item_id(&sp),
                                 tier: 1,
                                 category: "agent_tmp".to_string(),
                                 label: format!(
                                     "Agent temp · {}",
-                                    sub.file_name().to_string_lossy()
+                                    ws_title.as_deref().unwrap_or(&sub_name)
                                 ),
                                 path: sp.to_string_lossy().into_owned(),
                                 bytes: stats.bytes,
                                 file_count: stats.file_count,
                                 idle_days: age / 86_400.0,
-                                workspace_id: None,
-                                workspace_title: None,
+                                workspace_id: ws.map(|w| w.id.as_str().to_string()),
+                                workspace_title: ws_title,
+                                repository: ws_repo,
                                 artifact_type: None,
                                 auto_eligible: true,
                                 reason: "Stale per-agent temp folder".to_string(),
@@ -712,6 +892,7 @@ fn run_blocking_scan(
                     idle_days: age / 86_400.0,
                     workspace_id: None,
                     workspace_title: None,
+                    repository: None,
                     artifact_type: None,
                     auto_eligible: true,
                     reason: "Stale Intent temporary artifact in OS temp directory".to_string(),
@@ -751,6 +932,7 @@ fn run_blocking_scan(
                                 idle_days: age / 86_400.0,
                                 workspace_id: None,
                                 workspace_title: None,
+                                repository: None,
                                 artifact_type: None,
                                 auto_eligible: true,
                                 reason: "Stale checkout transfer staging folder".to_string(),
@@ -771,17 +953,24 @@ fn run_blocking_scan(
                             }
                             let stats = measure_tree_parallel(&wp);
                             if stats.bytes >= MIN_TEMP_ITEM_BYTES {
+                                let ws = ws_by_id.get(&ws_name).copied();
+                                let ws_title = ws.and_then(workspace_display_title);
+                                let ws_repo = ws.and_then(|w| resolve_repo_for_ws(w, None));
                                 items.push(StorageReclaimableItem {
                                     id: stable_item_id(&wp),
                                     tier: 2,
                                     category: "daemon_script_output".to_string(),
-                                    label: format!("Script logs · {ws_name}"),
+                                    label: format!(
+                                        "Script logs · {}",
+                                        ws_title.as_deref().unwrap_or(&ws_name)
+                                    ),
                                     path: wp.to_string_lossy().into_owned(),
                                     bytes: stats.bytes,
                                     file_count: stats.file_count,
                                     idle_days: age / 86_400.0,
                                     workspace_id: Some(ws_name),
-                                    workspace_title: None,
+                                    workspace_title: ws_title,
+                                    repository: ws_repo,
                                     artifact_type: None,
                                     auto_eligible: true,
                                     reason: "Saved script output logs for inactive workspace"
@@ -793,6 +982,10 @@ fn run_blocking_scan(
                 } else if name == "agent-logs" && p.is_dir() {
                     if let Ok(agent_dirs) = std::fs::read_dir(&p) {
                         for agent_dir in agent_dirs.flatten() {
+                            let agent_name = agent_dir.file_name().to_string_lossy().into_owned();
+                            if inputs.active_agent_ids.contains(&agent_name) {
+                                continue;
+                            }
                             let ap = agent_dir.path();
                             let age = mtime_age_secs(&ap, now_secs);
                             if age < 86_400.0 {
@@ -800,20 +993,27 @@ fn run_blocking_scan(
                             }
                             let stats = measure_tree_parallel(&ap);
                             if stats.bytes >= MIN_TEMP_ITEM_BYTES {
+                                let ws = inputs
+                                    .agent_id_to_workspace_id
+                                    .get(&agent_name)
+                                    .and_then(|ws_id| ws_by_id.get(ws_id).copied());
+                                let ws_title = ws.and_then(workspace_display_title);
+                                let ws_repo = ws.and_then(|w| resolve_repo_for_ws(w, None));
                                 items.push(StorageReclaimableItem {
                                     id: stable_item_id(&ap),
                                     tier: 2,
                                     category: "daemon_agent_logs".to_string(),
                                     label: format!(
                                         "Agent logs · {}",
-                                        agent_dir.file_name().to_string_lossy()
+                                        ws_title.as_deref().unwrap_or(&agent_name)
                                     ),
                                     path: ap.to_string_lossy().into_owned(),
                                     bytes: stats.bytes,
                                     file_count: stats.file_count,
                                     idle_days: age / 86_400.0,
-                                    workspace_id: None,
-                                    workspace_title: None,
+                                    workspace_id: ws.map(|w| w.id.as_str().to_string()),
+                                    workspace_title: ws_title,
+                                    repository: ws_repo,
                                     artifact_type: None,
                                     auto_eligible: true,
                                     reason: "Agent stderr logs older than 24 hours".to_string(),
@@ -835,6 +1035,7 @@ fn run_blocking_scan(
                             idle_days: mtime_age_secs(&p, now_secs) / 86_400.0,
                             workspace_id: None,
                             workspace_title: None,
+                            repository: None,
                             artifact_type: None,
                             auto_eligible: true,
                             reason: "Rotated daemon log file".to_string(),
@@ -847,11 +1048,6 @@ fn run_blocking_scan(
 
     // 3. Workspaces root — Tiers 1–5
     if let Some(ws_root) = inputs.workspaces_root.as_ref().filter(|p| p.exists()) {
-        let ws_by_id: HashMap<String, &Workspace> = inputs
-            .workspaces
-            .iter()
-            .map(|w| (w.id.as_str().to_string(), w))
-            .collect();
         let idle_cutoff_secs = f64::from(inputs.policy.idle_artifact_age_hours) * 3600.0;
 
         if let Ok(entries) = std::fs::read_dir(ws_root) {
@@ -873,6 +1069,13 @@ fn run_blocking_scan(
                     if age >= TRASH_GRACE_SECS {
                         let stats = measure_tree_parallel(&p);
                         if stats.bytes >= MIN_TEMP_ITEM_BYTES {
+                            let deleting_ws = name
+                                .split_once(".deleting-")
+                                .map(|(prefix, _)| prefix)
+                                .filter(|prefix| !prefix.is_empty())
+                                .and_then(|prefix| ws_by_id.get(prefix).copied());
+                            let ws_title = deleting_ws.and_then(workspace_display_title);
+                            let ws_repo = resolve_workspace_repository(deleting_ws, Some(&p));
                             items.push(StorageReclaimableItem {
                                 id: stable_item_id(&p),
                                 tier: 1,
@@ -883,7 +1086,8 @@ fn run_blocking_scan(
                                 file_count: stats.file_count,
                                 idle_days: age / 86_400.0,
                                 workspace_id: None,
-                                workspace_title: None,
+                                workspace_title: ws_title,
+                                repository: ws_repo,
                                 artifact_type: None,
                                 auto_eligible: true,
                                 reason: "Orphaned worktree trash or transfer staging folder"
@@ -905,7 +1109,7 @@ fn run_blocking_scan(
 
                 let ws = ws_by_id.get(&name).copied();
                 let is_active_agent = inputs.active_workspace_ids.contains(&name);
-                let ws_title = ws.map(|w| w.title.clone());
+                let ws_title = ws.and_then(workspace_display_title);
 
                 let (ws_state, idle_secs) = match ws {
                     None => ("orphaned", mtime_age_secs(&p, now_secs)),
@@ -944,6 +1148,11 @@ fn run_blocking_scan(
                     continue;
                 }
 
+                let ws_repo = match ws {
+                    Some(w) => resolve_repo_for_ws(w, Some(&p)),
+                    None => resolve_workspace_repository(None, Some(&p)),
+                };
+
                 // Spilled tool outputs inside inactive/archived workspaces (Tier 2).
                 let tool_outputs = p.join("tool-outputs");
                 if tool_outputs.is_dir() {
@@ -963,6 +1172,7 @@ fn run_blocking_scan(
                             idle_days: idle_secs / 86_400.0,
                             workspace_id: ws.map(|w| w.id.as_str().to_string()),
                             workspace_title: ws_title.clone(),
+                            repository: ws_repo.clone(),
                             artifact_type: Some("tool-outputs".to_string()),
                             auto_eligible: true,
                             reason: format!("Spilled tool outputs in {ws_state} workspace"),
@@ -992,6 +1202,7 @@ fn run_blocking_scan(
                                 idle_days: idle_secs / 86_400.0,
                                 workspace_id: ws.map(|w| w.id.as_str().to_string()),
                                 workspace_title: ws_title,
+                                repository: ws_repo,
                                 artifact_type: None,
                                 auto_eligible: inputs.policy.auto_cleanup_include_archived_workspaces,
                                 reason: format!(
@@ -1031,6 +1242,7 @@ fn run_blocking_scan(
                         idle_days: idle_secs / 86_400.0,
                         workspace_id: ws.map(|w| w.id.as_str().to_string()),
                         workspace_title: ws_title.clone(),
+                        repository: ws_repo.clone(),
                         artifact_type: Some(art_name.clone()),
                         auto_eligible: true,
                         reason: if ws_state == "active" {
@@ -1357,11 +1569,14 @@ impl Services {
         &self.script_output_config.data_dir
     }
 
-    /// Collect active workspace IDs (running/active agents or live scripts)
-    /// and active agent temp dirs.
-    async fn collect_active_usage_guards(&self) -> (HashSet<String>, HashSet<PathBuf>) {
+    /// Collect active workspace IDs (running/active agents or live scripts),
+    /// active agent temp dirs, and active agent IDs.
+    async fn collect_active_usage_guards(
+        &self,
+    ) -> (HashSet<String>, HashSet<PathBuf>, HashSet<String>) {
         let mut active_ws = HashSet::new();
         let mut active_tmp = HashSet::new();
+        let mut active_agents = HashSet::new();
         let tmp_root = intent_core::agent_tmp::agent_tmp_root(self.storage_data_dir());
         if let Ok(workspaces) = self
             .store
@@ -1380,6 +1595,7 @@ impl Services {
                     for agent in agents {
                         if agent.is_active && agent.retired_at.is_none() {
                             active_ws.insert(ws.id.as_str().to_string());
+                            active_agents.insert(agent.id.as_str().to_string());
                             let tmp = intent_core::agent_tmp::agent_dir_path(
                                 &tmp_root,
                                 agent.id.as_str(),
@@ -1390,7 +1606,7 @@ impl Services {
                 }
             }
         }
-        (active_ws, active_tmp)
+        (active_ws, active_tmp, active_agents)
     }
 
     async fn workspace_has_active_agent(&self, ws_id: &WorkspaceId) -> bool {
@@ -1474,15 +1690,44 @@ impl Services {
 
         let workspaces = self
             .store
-            .list_workspaces(WorkspaceListFilter::WITH_ARCHIVED)
+            .list_workspaces(WorkspaceListFilter::ALL)
             .await
             .unwrap_or_default();
-        let (active_workspace_ids, active_agent_tmp_dirs) =
+        let (active_workspace_ids, active_agent_tmp_dirs, active_agent_ids) =
             self.collect_active_usage_guards().await;
         let ws_root = self.resolved_workspaces_root();
         let policy = self.storage_policy();
         let temp_roots = self.storage_guard.resolve_temp_roots();
         let data_dir = self.storage_data_dir().to_path_buf();
+
+        let workspace_ids: Vec<WorkspaceId> = workspaces.iter().map(|w| w.id.clone()).collect();
+        let mut agent_id_to_workspace_id = HashMap::new();
+        let mut agent_tmp_name_to_workspace_id = HashMap::new();
+        if !workspace_ids.is_empty() {
+            let tmp_root = intent_core::agent_tmp::agent_tmp_root(&data_dir);
+            if let Ok(agents_by_ws) = self
+                .store
+                .list_agent_session_summaries_by_workspace(&workspace_ids)
+                .await
+            {
+                for (ws_id, agents) in agents_by_ws {
+                    let ws_id_str = ws_id.as_str();
+                    for agent in agents {
+                        let agent_id_str = agent.id.as_str();
+                        agent_id_to_workspace_id
+                            .insert(agent_id_str.to_string(), ws_id_str.to_string());
+                        if let Some(tmp_name) =
+                            intent_core::agent_tmp::agent_dir_path(&tmp_root, agent_id_str)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                        {
+                            agent_tmp_name_to_workspace_id
+                                .insert(tmp_name.to_string(), ws_id_str.to_string());
+                        }
+                    }
+                }
+            }
+        }
 
         let volume = ws_root
             .as_deref()
@@ -1497,6 +1742,9 @@ impl Services {
                 workspaces,
                 active_workspace_ids,
                 active_agent_tmp_dirs,
+                active_agent_ids,
+                agent_id_to_workspace_id,
+                agent_tmp_name_to_workspace_id,
                 policy,
             })
         })
@@ -1657,7 +1905,7 @@ impl Services {
             (list, cutoff)
         };
 
-        let (active_ws, active_tmp) = self.collect_active_usage_guards().await;
+        let (active_ws, active_tmp, active_agents) = self.collect_active_usage_guards().await;
         let ws_root = self.resolved_workspaces_root();
         let data_dir = self.storage_data_dir().to_path_buf();
         let temp_roots = self.storage_guard.resolve_temp_roots();
@@ -1703,16 +1951,34 @@ impl Services {
                 continue;
             }
 
-            if let Some(ref ws_id) = item.workspace_id {
-                if active_ws.contains(ws_id) {
-                    failed.push(StorageCleanupFailure {
-                        id,
-                        path: item.path,
-                        error: "refused: workspace currently has active agents or running scripts"
-                            .to_string(),
-                    });
-                    continue;
+            let is_per_agent_item =
+                matches!(item.category.as_str(), "agent_tmp" | "daemon_agent_logs");
+            if !is_per_agent_item {
+                if let Some(ref ws_id) = item.workspace_id {
+                    if active_ws.contains(ws_id) {
+                        failed.push(StorageCleanupFailure {
+                            id,
+                            path: item.path,
+                            error:
+                                "refused: workspace currently has active agents or running scripts"
+                                    .to_string(),
+                        });
+                        continue;
+                    }
                 }
+            }
+            if item.category == "daemon_agent_logs"
+                && target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|agent_id| active_agents.contains(agent_id))
+            {
+                failed.push(StorageCleanupFailure {
+                    id,
+                    path: item.path,
+                    error: "refused: log directory belongs to an active agent".to_string(),
+                });
+                continue;
             }
             if let Ok(canon) = target.canonicalize() {
                 if active_tmp.contains(&canon) {
@@ -1728,7 +1994,9 @@ impl Services {
             // Coordinate with script-start admission for every workspace-scoped
             // deletion (including `archived_workspace`) so a script or agent
             // cannot become active between the check and removal.
-            let _script_guard = if let Some(ref ws_id_str) = item.workspace_id {
+            let _script_guard = if is_per_agent_item {
+                None
+            } else if let Some(ref ws_id_str) = item.workspace_id {
                 let ws_id = WorkspaceId::from(ws_id_str.clone());
                 let Some(guard) = self
                     .ports

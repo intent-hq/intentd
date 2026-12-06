@@ -2087,8 +2087,10 @@ For broader temporary-work cleanup and disk pressure monitoring, apps with the
 available disk space (left axis) and consumption rate (right axis), and a prioritized
 list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
 staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
-workspaces, and clean archived workspaces) that you can delete manually; older
-versions without that tab still apply configured `storage.*` settings in `config.toml`.
+workspaces, and clean archived workspaces) that you can delete manually. Each entry
+shows its workspace name and targeted git repository when applicable (older versions may
+omit the repository). Older versions without that tab still apply configured `storage.*`
+settings in `config.toml`.
 Workspaces in active use, actual source repositories, git-tracked build directories,
 and workspaces with uncommitted or unpushed work are never included. **Proactive disk
 cleanup** (`storage.autoCleanupEnabled`) is off by default; when turned on, Intent
